@@ -312,11 +312,9 @@ pub fn close_pin_window(
             .pins
             .lock()
             .map_err(|_| "pins lock poisoned".to_string())?;
-        if let Some(pos) = pins.iter().position(|p| p.pin_id == pin_id) {
-            Some(pins.remove(pos))
-        } else {
-            None
-        }
+        pins.iter()
+            .position(|p| p.pin_id == pin_id)
+            .map(|pos| pins.remove(pos))
     };
     if let Some(meta) = removed {
         windows::close_window_if_open(&app, &meta.window_label);

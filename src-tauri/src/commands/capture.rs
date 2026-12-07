@@ -78,12 +78,10 @@ pub fn start_capture(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    let chosen_display = display_id.or_else(|| {
-        if settings.selected_display_id >= 0 {
-            Some(settings.selected_display_id as u32)
-        } else {
-            None
-        }
+    let chosen_display = display_id.or(if settings.selected_display_id >= 0 {
+        Some(settings.selected_display_id as u32)
+    } else {
+        None
     });
 
     windows::hide_main_window(&app);

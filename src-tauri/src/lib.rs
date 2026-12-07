@@ -146,8 +146,13 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let tray_icon = tauri::image::Image::from_bytes(icon_bytes).map_err(|e| e.to_string())?;
 
-    let builder = TrayIconBuilder::with_id("pinshot_tray")
-        .icon(tray_icon)
+    let builder = TrayIconBuilder::with_id("pinshot_tray");
+    #[cfg(target_os = "macos")]
+    let builder = builder.icon_templated(tray_icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.icon(tray_icon);
+
+    builder
         .tooltip("瞬贴 PinShot")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -188,12 +193,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                     }
                 }
             }
-        });
-
-    #[cfg(target_os = "macos")]
-    let builder = builder.icon_as_template(true);
-
-    builder.build(app).map_err(|e| e.to_string())?;
+        })
+        .build(app)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
