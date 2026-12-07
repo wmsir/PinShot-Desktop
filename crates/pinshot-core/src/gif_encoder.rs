@@ -106,20 +106,13 @@ pub fn encode_gif89a(
     let safe_fps = fps.clamp(1, 30);
     let delay_cs = ((100.0 / (safe_fps as f64)).round() as u16).max(2);
 
-    // 1. Build RGB555 histogram across all frames.
+    // 1. Build exact RGB555 histogram across all pixels of all frames so even
+    //    odd-index colors on >1.5M-pixel animations are preserved in the palette.
     let mut hist = vec![0u64; HIST_SIZE];
-    let sample_step = if frames_rgba.len() * pixel_count > 1_500_000 {
-        2
-    } else {
-        1
-    };
     for frame in frames_rgba {
-        let mut p = 0usize;
-        while p < pixel_count {
-            let off = p * 4;
-            let key = rgb_to_555(frame[off], frame[off + 1], frame[off + 2]);
+        for px in frame[..expected_bytes].as_chunks::<4>().0 {
+            let key = rgb_to_555(px[0], px[1], px[2]);
             hist[usize::from(key)] += 1;
-            p += sample_step;
         }
     }
 
@@ -161,32 +154,9 @@ pub fn encode_gif89a(
         palette[idx] = b.average_rgb();
     }
 
-    // 3. Build RGB555 -> palette index lookup table for fast frame quantization.
-    let mut lut = vec![0u8; HIST_SIZE];
-    for (k, slot) in lut.iter_mut().enumerate() {
-        if hist[k] == 0 {
-            continue;
-        }
-        let r = (((k >> 10) & 31) * 255 / 31) as i32;
-        let g = (((k >> 5) & 31) * 255 / 31) as i32;
-        let b = ((k & 31) * 255 / 31) as i32;
-        let mut best_i = 0u8;
-        let mut best_d = i32::MAX;
-        for (pi, pal) in palette.iter().take(palette_len).enumerate() {
-            let dr = r - i32::from(pal[0]);
-            let dg = g - i32::from(pal[1]);
-            let db = b - i32::from(pal[2]);
-            let d = dr * dr + dg * dg + db * db;
-            if d < best_d {
-                best_d = d;
-                best_i = pi as u8;
-                if d == 0 {
-                    break;
-                }
-            }
-        }
-        *slot = best_i;
-    }
+    // 3. Lazy RGB555 -> palette index lookup cache (u16::MAX = uncomputed sentinel)
+    //    so no color can ever silently fall back to palette index 0.
+    let mut lut = vec![u16::MAX; HIST_SIZE];
 
     // 4. Write GIF89a header + Logical Screen Descriptor + 256-entry Global Color Table.
     let mut out = Vec::with_capacity((pixel_count / 2).max(1024));
@@ -211,10 +181,22 @@ pub fn encode_gif89a(
     let mut indices = vec![0u8; pixel_count];
 
     for frame in frames_rgba {
-        for (p, slot) in indices.iter_mut().enumerate() {
-            let off = p * 4;
-            let key = rgb_to_555(frame[off], frame[off + 1], frame[off + 2]);
-            *slot = lut[usize::from(key)];
+        for (px, slot) in frame[..expected_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(indices.iter_mut())
+        {
+            let key = rgb_to_555(px[0], px[1], px[2]);
+            let k = usize::from(key);
+            let mapped = if lut[k] != u16::MAX {
+                lut[k] as u8
+            } else {
+                let nearest = nearest_palette_index(key, &palette[..palette_len]);
+                lut[k] = u16::from(nearest);
+                nearest
+            };
+            *slot = mapped;
         }
 
         // Graphic Control Extension
@@ -245,6 +227,29 @@ pub fn encode_gif89a(
 #[inline]
 fn rgb_to_555(r: u8, g: u8, b: u8) -> u16 {
     (u16::from(r >> 3) << 10) | (u16::from(g >> 3) << 5) | u16::from(b >> 3)
+}
+
+fn nearest_palette_index(key: u16, palette: &[[u8; 3]]) -> u8 {
+    let k = usize::from(key);
+    let r = (((k >> 10) & 31) * 255 / 31) as i32;
+    let g = (((k >> 5) & 31) * 255 / 31) as i32;
+    let b = ((k & 31) * 255 / 31) as i32;
+    let mut best_i = 0u8;
+    let mut best_d = i32::MAX;
+    for (pi, pal) in palette.iter().enumerate() {
+        let dr = r - i32::from(pal[0]);
+        let dg = g - i32::from(pal[1]);
+        let db = b - i32::from(pal[2]);
+        let d = dr * dr + dg * dg + db * db;
+        if d < best_d {
+            best_d = d;
+            best_i = pi as u8;
+            if d == 0 {
+                break;
+            }
+        }
+    }
+    best_i
 }
 
 fn lzw_encode_frame(indices: &[u8], out: &mut Vec<u8>) {
@@ -382,5 +387,137 @@ mod tests {
     fn rejects_empty_or_truncated_frames() {
         assert!(encode_gif89a(&[], 16, 16, 10).is_err());
         assert!(encode_gif89a(&[&[0u8; 8]], 16, 16, 10).is_err());
+    }
+
+    fn decode_first_gif_frame_rgb(gif: &[u8]) -> Vec<[u8; 3]> {
+        assert_eq!(&gif[..6], b"GIF89a");
+        let gct = &gif[13..(13 + 256 * 3)];
+        let mut pos = 13 + 256 * 3;
+        while pos < gif.len() {
+            match gif[pos] {
+                0x21 => {
+                    // Skip extension block
+                    pos += 2;
+                    while pos < gif.len() && gif[pos] != 0 {
+                        pos += 1 + usize::from(gif[pos]);
+                    }
+                    pos += 1;
+                }
+                0x2C => {
+                    // Image descriptor (10 bytes) + min_code_size (1 byte)
+                    let min_code_size = gif[pos + 10];
+                    pos += 11;
+                    let mut lzw_data = Vec::new();
+                    while pos < gif.len() && gif[pos] != 0 {
+                        let len = usize::from(gif[pos]);
+                        pos += 1;
+                        lzw_data.extend_from_slice(&gif[pos..(pos + len)]);
+                        pos += len;
+                    }
+                    let indices = lzw_decode_test(&lzw_data, min_code_size);
+                    return indices
+                        .into_iter()
+                        .map(|idx| {
+                            let off = usize::from(idx) * 3;
+                            [gct[off], gct[off + 1], gct[off + 2]]
+                        })
+                        .collect();
+                }
+                _ => break,
+            }
+        }
+        Vec::new()
+    }
+
+    fn lzw_decode_test(data: &[u8], min_code_size: u8) -> Vec<u8> {
+        let clear = 1u16 << min_code_size;
+        let eoi = clear + 1;
+        let mut code_size = u32::from(min_code_size) + 1;
+        let mut dict: Vec<Vec<u8>> = (0..clear).map(|i| vec![i as u8]).collect();
+        dict.push(Vec::new()); // clear
+        dict.push(Vec::new()); // eoi
+
+        let mut bit_pos = 0usize;
+        let read_code = |bit_pos: &mut usize, bits: u32| -> Option<u16> {
+            let mut val = 0u32;
+            for b in 0..(bits as usize) {
+                let idx = (*bit_pos + b) / 8;
+                let shift = (*bit_pos + b) % 8;
+                if idx >= data.len() {
+                    return None;
+                }
+                if (data[idx] >> shift) & 1 != 0 {
+                    val |= 1u32 << b;
+                }
+            }
+            *bit_pos += bits as usize;
+            Some(val as u16)
+        };
+
+        let mut out = Vec::new();
+        let mut prev: Option<Vec<u8>> = None;
+        while let Some(code) = read_code(&mut bit_pos, code_size) {
+            if code == clear {
+                dict.truncate(usize::from(eoi) + 1);
+                code_size = u32::from(min_code_size) + 1;
+                prev = None;
+                continue;
+            }
+            if code == eoi {
+                break;
+            }
+            let entry = if usize::from(code) < dict.len() {
+                dict[usize::from(code)].clone()
+            } else if let Some(ref p) = prev {
+                let mut e = p.clone();
+                e.push(p[0]);
+                e
+            } else {
+                break;
+            };
+            out.extend_from_slice(&entry);
+            if let Some(p) = prev.as_ref().filter(|_| dict.len() < 4096) {
+                let mut next = p.clone();
+                next.push(entry[0]);
+                dict.push(next);
+                if dict.len() == (1usize << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+            prev = Some(entry);
+        }
+        out
+    }
+
+    #[test]
+    fn preserves_odd_index_colors_above_1_5m_pixels() {
+        // 800 x 940 x 2 frames = 1,504,000 pixels (> 1,500,000 threshold).
+        // Even pixels = dark blue [16, 24, 48], odd pixels = vivid red [240, 24, 24].
+        let (w, h) = (800u16, 940u16);
+        let n = usize::from(w) * usize::from(h);
+        let mut frame = vec![0u8; n * 4];
+        for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i.is_multiple_of(2) {
+                *px = [16, 24, 48, 255];
+            } else {
+                *px = [240, 24, 24, 255];
+            }
+        }
+        let gif = encode_gif89a(&[&frame, &frame], w, h, 10).expect("encode >1.5M gif");
+        let decoded = decode_first_gif_frame_rgb(&gif);
+        assert_eq!(decoded.len(), n);
+        // Verify even pixels stay dark blue and odd pixels stay vivid red (start & end of frame).
+        for &(even_idx, odd_idx) in &[(0usize, 1usize), (n - 2, n - 1)] {
+            let even_rgb = decoded[even_idx];
+            let odd_rgb = decoded[odd_idx];
+            assert!(
+                even_rgb[0] < 40 && even_rgb[2] > 30,
+                "even pixel[{even_idx}]={even_rgb:?}"
+            );
+            assert!(
+                odd_rgb[0] > 210 && odd_rgb[1] < 45 && odd_rgb[2] < 45,
+                "odd pixel[{odd_idx}] corrupted to {odd_rgb:?}"
+            );
+        }
     }
 }

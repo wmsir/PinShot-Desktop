@@ -14,12 +14,14 @@ use serde::{Deserialize, Serialize};
 
 pub use common::{
     build_pixel_color_sample, capture_display, capture_display_region, capture_window_by_id,
-    copy_file_to_download_dir, copy_rgba_to_clipboard, copy_text_to_clipboard,
-    create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
-    get_or_create_device_id, keyring_delete_secret, keyring_get_secret, keyring_set_secret,
-    list_displays, list_visible_window_rects, now_epoch_ms, pinshot_download_dir,
-    read_clipboard_payload, render_text_card_rgba, resolve_unique_file_path, rgb_to_hsl_string,
-    sample_rgba_color, save_bytes_to_download_dir, save_rgba_to_download_dir, scroll_wheel_down,
+    compute_ocr_downscale_dims, copy_file_to_download_dir, copy_rgba_to_clipboard,
+    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
+    encode_rgba_image, get_or_create_device_id, keyring_delete_secret, keyring_get_secret,
+    keyring_set_secret, list_displays, list_visible_window_rects, now_epoch_ms,
+    pinshot_download_dir, project_window_rect_to_display, read_clipboard_payload,
+    render_text_card_rgba, rescale_ocr_bounds, resize_rgba_bilinear_platform,
+    resolve_unique_file_path, rgb_to_hsl_string, sample_rgba_color, save_bytes_to_download_dir,
+    save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical, scroll_wheel_down,
     ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
 };
 
@@ -159,5 +161,82 @@ mod tests {
         let p2 = resolve_unique_file_path(&tmp, "Shot.png");
         assert_eq!(p2.file_name().and_then(|s| s.to_str()), Some("Shot_1.png"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn retina_and_negative_secondary_monitor_projection_aligns_physical_pixels() {
+        // macOS 2x Retina secondary monitor positioned to the left of primary at logical (-1440, 0)
+        let (dx, dy, dw, dh) =
+            scale_monitor_origin_and_size_to_physical(-1440, 0, 1440, 900, 2.0, true);
+        assert_eq!((dx, dy, dw, dh), (-2880, 0, 2880, 1800));
+
+        // Window on that macOS secondary monitor in logical coords (-1300, 100, 800, 500)
+        let win_rect =
+            project_window_rect_to_display(-1300, 100, 800, 500, dx, dy, dw, dh, 2.0, true)
+                .expect("visible window on Retina secondary monitor");
+        assert_eq!(
+            win_rect,
+            RectArea {
+                x: 280,
+                y: 200,
+                width: 1600,
+                height: 1000
+            }
+        );
+
+        // Windows/Linux negative secondary monitor already in physical pixels (no double scaling)
+        let win_phys =
+            project_window_rect_to_display(-1800, -900, 900, 600, -1920, -1080, 1920, 1080, 1.5, false)
+                .expect("visible window on Windows negative secondary monitor");
+        assert_eq!(
+            win_phys,
+            RectArea {
+                x: 120,
+                y: 180,
+                width: 900,
+                height: 600
+            }
+        );
+    }
+
+    #[test]
+    fn text_card_rgba_renders_non_uniform_ink_pixels_in_body() {
+        let frame = render_text_card_rgba("Hello PinShot 123\n中文测试行");
+        assert!(frame.width >= 400);
+        assert!(frame.height >= 140);
+
+        let mut dark_ink_pixels = 0usize;
+        for y in 42..(frame.height - 4) {
+            for x in 10..(frame.width - 10) {
+                let idx = ((y as usize) * (frame.width as usize) + (x as usize)) * 4;
+                if frame.rgba[idx] < 80 && frame.rgba[idx + 1] < 80 && frame.rgba[idx + 2] < 80 {
+                    dark_ink_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_ink_pixels > 150,
+            "expected rendered text ink pixels in card body, got {dark_ink_pixels}"
+        );
+    }
+
+    #[test]
+    fn ocr_downscale_and_bounds_rescale_preserve_4k_coordinates() {
+        let (ocr_w, ocr_h) = compute_ocr_downscale_dims(3840, 2160, 2600);
+        assert!(ocr_w <= 2600 && ocr_h <= 2600);
+        assert_eq!(ocr_w, 2600);
+        assert_eq!(ocr_h, 1462);
+
+        let scaled_box = RectArea {
+            x: 1300,
+            y: 731,
+            width: 260,
+            height: 73,
+        };
+        let restored = rescale_ocr_bounds(scaled_box, ocr_w, ocr_h, 3840, 2160);
+        assert!((restored.x - 1920).abs() <= 2);
+        assert!((restored.y - 1080).abs() <= 2);
+        assert!((restored.width as i32 - 384).abs() <= 3);
+        assert!((restored.height as i32 - 108).abs() <= 3);
     }
 }

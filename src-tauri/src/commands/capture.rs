@@ -95,6 +95,7 @@ pub fn start_capture(
         display_info.y,
         display_info.width_px,
         display_info.height_px,
+        display_info.scale_factor,
     );
     let smart_snap_rects = if settings.enable_smart_snap && target_mode != CaptureMode::Eyedropper {
         detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
@@ -112,6 +113,8 @@ pub fn start_capture(
         session_id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
         frame_id,
         display_id: display_info.display_id,
+        display_origin_x: display_info.x,
+        display_origin_y: display_info.y,
         screen_width_px: display_info.width_px,
         screen_height_px: display_info.height_px,
         scale_factor: display_info.scale_factor,
@@ -202,6 +205,8 @@ pub fn open_frame_in_reannotate_overlay(
         session_id: format!("{prefix}_{}", uuid::Uuid::new_v4().simple()),
         frame_id,
         display_id: display.display_id,
+        display_origin_x: display.x,
+        display_origin_y: display.y,
         screen_width_px: w,
         screen_height_px: h,
         scale_factor: display.scale_factor,
@@ -314,12 +319,14 @@ pub fn complete_capture_action(
     let mut frame = decode_image_bytes(&png_bytes)
         .map_err(|e| format!("解码标注画布图像失败: {e}"))?;
 
+    let mut beautify_applied = false;
     if let Some(cfg) = beautify {
         if cfg.enabled {
             if state.is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation) {
                 let (rgba, w, h) =
                     render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
                 frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
+                beautify_applied = true;
             } else {
                 state.track_paywall_view(Some(ProFeatureKey::AdvancedAnnotation));
             }
@@ -378,6 +385,45 @@ pub fn complete_capture_action(
             })
         }
         "pin" => {
+            let active_session = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let source_pin_id = active_session
+                .as_ref()
+                .and_then(|s| s.source_pin_id.clone());
+
+            if let Some(existing_pin_id) = source_pin_id {
+                state.save_capture_to_history_if_enabled(
+                    &frame,
+                    "贴图二次标注",
+                    CaptureHistoryKind::Screenshot,
+                    "",
+                );
+                let meta = crate::commands::pin::replace_existing_pin_frame(
+                    &app,
+                    &state,
+                    &existing_pin_id,
+                    frame,
+                )?;
+                let updated_fid = meta.frame_id.clone();
+                if let Ok(mut active) = state.active_capture.lock() {
+                    *active = None;
+                }
+                state.increment_completed_capture_count();
+                windows::hide_overlay_window(&app);
+                let _ = app.emit("history-updated", true);
+                return Ok(CaptureActionResponse {
+                    action: "pin".to_string(),
+                    success: true,
+                    saved_path: String::new(),
+                    frame_id: updated_fid,
+                    message: "已更新原置顶贴图".to_string(),
+                    pin_meta: Some(meta),
+                });
+            }
+
             if !state.is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin) {
                 state.track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
                 if let Ok(mut trig) = state.active_paywall_trigger.lock() {
@@ -396,12 +442,31 @@ pub fn complete_capture_action(
                 CaptureHistoryKind::Screenshot,
                 "",
             );
+            let target_rect = resolve_pin_placement_rect(
+                rect,
+                active_session.as_ref(),
+                frame.width,
+                frame.height,
+                beautify_applied,
+            );
             let frame_id = state
                 .frames
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
                 .insert_pinned(frame.clone(), "pin");
-            let meta = crate::commands::pin::create_and_open_pin(&app, &state, frame_id.clone(), frame.width, frame.height, rect, false)?;
+            let meta = crate::commands::pin::create_and_open_pin(
+                &app,
+                &state,
+                frame_id.clone(),
+                frame.width,
+                frame.height,
+                target_rect,
+                false,
+                None,
+            )?;
+            if let Ok(mut active) = state.active_capture.lock() {
+                *active = None;
+            }
             state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
             let _ = app.emit("history-updated", true);
@@ -513,5 +578,74 @@ fn infer_format_from_path(path: &str) -> Option<ImageExportFormat> {
         Some(ImageExportFormat::Png)
     } else {
         None
+    }
+}
+
+/// Computes global desktop pin placement coordinates: offsets fullscreen captures by display origin
+/// (for negative/multi-monitor setups) and adopts beautified canvas dimensions when beautify is active.
+pub fn resolve_pin_placement_rect(
+    rect: Option<RectArea>,
+    session: Option<&CaptureSessionData>,
+    final_width: u32,
+    final_height: u32,
+    beautify_applied: bool,
+) -> Option<RectArea> {
+    let mut r = rect?;
+    if let Some(s) = session {
+        if s.mode != CaptureMode::ReAnnotate {
+            r.x = r.x.saturating_add(s.display_origin_x);
+            r.y = r.y.saturating_add(s.display_origin_y);
+        }
+    }
+    if beautify_applied {
+        r.width = final_width.max(80);
+        r.height = final_height.max(60);
+    }
+    Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_placement_offsets_by_negative_monitor_origin_and_uses_beautified_size() {
+        let session = CaptureSessionData {
+            session_id: "cap_1".to_string(),
+            frame_id: "f_1".to_string(),
+            display_id: 2,
+            display_origin_x: -1920,
+            display_origin_y: -100,
+            screen_width_px: 1920,
+            screen_height_px: 1080,
+            scale_factor: 1.0,
+            mode: CaptureMode::Standard,
+            window_rects: Vec::new(),
+            smart_snap_rects: Vec::new(),
+            created_at: 0,
+            source_pin_id: None,
+        };
+        let placed = resolve_pin_placement_rect(
+            Some(RectArea {
+                x: 200,
+                y: 150,
+                width: 400,
+                height: 300,
+            }),
+            Some(&session),
+            520,
+            420,
+            true,
+        )
+        .expect("placed rect");
+        assert_eq!(
+            placed,
+            RectArea {
+                x: -1720,
+                y: 50,
+                width: 520,
+                height: 420
+            }
+        );
     }
 }

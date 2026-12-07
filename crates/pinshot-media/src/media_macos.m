@@ -212,6 +212,11 @@ int pinshot_macos_recorder_finish(void *handle, char *err_buf, size_t err_len) {
             return 0;
         }
         PinShotMacRecorder *rec = (__bridge_transfer PinShotMacRecorder *)handle;
+        if (!rec.started) {
+            [rec.writer cancelWriting];
+            pinshot_media_write_err(err_buf, err_len, @"未录制到有效画面帧");
+            return -3;
+        }
         [rec.videoInput markAsFinished];
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);

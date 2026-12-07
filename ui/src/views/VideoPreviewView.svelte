@@ -7,9 +7,11 @@
     extractActiveVideoCover,
     frameUrl,
     getActiveVideoExport,
+    getAppSettings,
     getEntitlementStatus,
     getFfmpegPluginStatus,
     openPaywall,
+    resolveSaveTargetPath,
     subscribeEvent,
     transcodeActiveVideo,
   } from '../lib/api';
@@ -17,6 +19,7 @@
     createDefaultEntitlementStatus,
     formatDurationMmSs,
     formatFileSize,
+    previewFilenameTemplate,
     type EntitlementStatus,
     type FfmpegPluginStatus,
     type VideoExportSession,
@@ -39,14 +42,17 @@
   const isPro = $derived(entitlement.isPro);
 
   onMount(() => {
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
 
     const refresh = async (): Promise<void> => {
+      if (disposed) return;
       const [s, e, f] = await Promise.all([
         getActiveVideoExport(),
         getEntitlementStatus(),
         getFfmpegPluginStatus(),
       ]);
+      if (disposed) return;
       session = s;
       entitlement = e;
       ffmpegStatus = f;
@@ -54,15 +60,23 @@
 
     void (async () => {
       await refresh();
-      unlisteners.push(
-        await subscribeEvent('video-preview-updated', refresh),
-        await subscribeEvent('entitlement-updated', async () => {
-          entitlement = await getEntitlementStatus();
-        })
-      );
+      if (disposed) return;
+      const subs = await Promise.all([
+        subscribeEvent('video-preview-updated', () => {
+          if (!disposed) void refresh();
+        }),
+        subscribeEvent('entitlement-updated', async () => {
+          if (!disposed) entitlement = await getEntitlementStatus();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }
     })();
 
     return () => {
+      disposed = true;
       for (const fn of unlisteners) fn();
     };
   });
@@ -74,7 +88,18 @@
   async function handleExportRaw(): Promise<void> {
     busyLabel = '正在导出原始 MP4…';
     try {
-      const saved = await exportActiveVideoRaw();
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'video'),
+        'mp4',
+        'MP4 视频'
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const saved = await exportActiveVideoRaw(targetPath);
       statusMsg = saved ? `原始 MP4 已导出：${saved}` : '已取消导出';
     } catch (err) {
       statusMsg = `导出失败：${errText(err)}`;
@@ -86,7 +111,22 @@
   async function handleExtractCover(pinAfter: boolean): Promise<void> {
     busyLabel = pinAfter ? '正在提取封面并置顶贴图…' : '正在导出高清封面 PNG…';
     try {
-      const out = await extractActiveVideoCover(pinAfter);
+      let targetPath: string | undefined = undefined;
+      if (!pinAfter) {
+        const st = await getAppSettings();
+        const picked = await resolveSaveTargetPath(
+          st.autoSaveToDownloadDir,
+          previewFilenameTemplate(st.filenameTemplate, 'cover'),
+          'png',
+          'PNG 封面图'
+        );
+        if (picked === null) {
+          busyLabel = '';
+          return;
+        }
+        targetPath = picked;
+      }
+      const out = await extractActiveVideoCover(pinAfter, targetPath);
       statusMsg = pinAfter ? '已将视频高清封面置顶贴图' : `高清封面已保存：${out}`;
     } catch (err) {
       statusMsg = `提取封面失败：${errText(err)}`;
@@ -102,7 +142,26 @@
     }
     busyLabel = `正在执行 ${title}…`;
     try {
-      const out = await transcodeActiveVideo(profile);
+      const st = await getAppSettings();
+      const ext =
+        profile === 'ffmpeg_webm_vp9'
+          ? 'webm'
+          : profile === 'ffmpeg_audio_mp3'
+            ? 'mp3'
+            : 'mp4';
+      const filterName =
+        ext === 'webm' ? 'WebM 视频' : ext === 'mp3' ? 'MP3 音频' : 'MP4 视频';
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, profile),
+        ext,
+        filterName
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const out = await transcodeActiveVideo(profile, targetPath);
       statusMsg = `${title} 已完成：${out}`;
     } catch (err) {
       statusMsg = `${title} 失败：${errText(err)}`;
@@ -118,7 +177,18 @@
     }
     busyLabel = '正在采样并编码 GIF 动图…';
     try {
-      const out = await convertActiveVideoToGif(15);
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'clip'),
+        'gif',
+        'GIF 动图'
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const out = await convertActiveVideoToGif(15, targetPath);
       statusMsg = `GIF 动图已导出：${out}`;
     } catch (err) {
       statusMsg = `转 GIF 失败：${errText(err)}`;

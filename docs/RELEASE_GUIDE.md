@@ -2,7 +2,7 @@
 
 > **适用仓库**：`wmsir/PinShot-Desktop`（独立私有仓库，与鸿蒙版 `wmsir/PinShot` 完全隔离）  
 > **研发与运营主体**：包头市青山区精诚科创网络科技工作室（`admin@fwpt.cn`）  
-> **工程规范**：所有正式 Release 编译与打包均在 **GitHub Actions 云端**（`ubuntu-22.04` / `windows-latest` / `macos-15`）执行，**严禁在本地执行 `cargo build` / `cargo tauri build` 产生重型编译缓存**。
+> **工程规范**：所有正式 Release 编译与打包均在 **GitHub Actions 云端**（`ubuntu-24.04` / `windows-latest` / `macos-latest`）执行，**严禁在本地执行 `cargo build` / `cargo tauri build` 产生重型编译缓存**。
 
 ---
 
@@ -30,11 +30,11 @@ Pop-Location
 
 ### 2.1 持续集成（`.github/workflows/ci.yml`）
 - 触发：`push` (`main`)、`pull_request` (`main`)、`workflow_dispatch`。
-- **Job 1 `frontend-and-static`**（`ubuntu-22.04`）：运行 `verify_desktop_project.mjs`、`npm ci`、`npm run check`、`npm test`、`npm run build`，并上传 `ui/dist` 供后端编译嵌入。
-- **Job 2 `rust-check-matrix`**（`ubuntu-22.04` × `windows-latest` × `macos-15`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
+- **Job 1 `frontend-and-static`**（`ubuntu-24.04`）：运行 `verify_desktop_project.mjs`、`npm ci`、`npm run check`、`npm test`、`npm run build`，并上传 `ui/dist` 供后端编译嵌入。
+- **Job 2 `rust-check-matrix`**（`ubuntu-24.04` × `windows-latest` × `macos-latest`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
 
 ### 2.2 正式版本发布（`.github/workflows/release.yml`）
-- 触发：推送 `v*` 标签（如 `v1.0.0`）或手动 `workflow_dispatch`。
+- 触发：推送 `v*` 标签（如 `v1.0.1`）或手动 `workflow_dispatch`。
 - **并行打包产物**：
   - **Windows x64**：`PinShot-<ver>-windows-x64-setup.exe`（NSIS 安装包）、`PinShot-<ver>-windows-x64.msi`（企业 MSI）、`PinShot-<ver>-windows-x64-portable.exe`（免安装绿色便携版）。
   - **macOS Apple Silicon (arm64)**：`PinShot-<ver>-macos-arm64.dmg`（以及签名模式下 `.app.tar.gz` + `.sig`）。
@@ -89,7 +89,7 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json` 三处版本号完全一致。
+- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号完全一致。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `ci.yml` 全部 4 个任务（前端 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。
 - [ ] `release.yml` 产出的 Windows（NSIS/MSI/Portable）与 macOS（arm64/x64 DMG）及 `latest.json`、`SHA256SUMS.txt` 下载校验无误。

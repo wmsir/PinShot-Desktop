@@ -163,13 +163,13 @@
   <!-- Offline Ed25519 License Key Activation -->
   <section class="card block">
     <h3>离线 Ed25519 授权码激活</h3>
-    <p class="subtitle">购买后您将收到 `PINSHOT-...` 签章授权码，粘贴下方即可在完全离线环境下完成签名校验与本机系统凭据库加密保存。</p>
+    <p class="subtitle">购买后您将收到 <code>PINSHOT1.&lt;payload&gt;.&lt;signature&gt;</code> 签章授权码，粘贴下方即可在完全离线环境下完成签名校验与本机系统凭据库加密保存。</p>
     <div class="license-row">
       <input
         type="text"
         class="license-input mono"
         bind:value={licenseInput}
-        placeholder="粘贴您的 PINSHOT-V1-... 离线授权码"
+        placeholder="粘贴您的 PINSHOT1.<payload>.<signature> 离线授权码"
         aria-label="输入离线 Ed25519 专业版授权码"
         onkeydown={(e) => e.key === 'Enter' && submitLicense()}
       />

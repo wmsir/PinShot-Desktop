@@ -2,12 +2,19 @@
   import { onMount } from 'svelte';
   import {
     cancelGifRecording,
+    getAppSettings,
     getGifRecordingState,
-    startWindowDragging,
+    resolveSaveTargetPath,
+    startWindowDragFromEvent,
     stopGifRecording,
     subscribeEvent,
   } from '../lib/api';
-  import { formatDurationMmSs, formatFileSize, type GifRecordingState } from '../lib/types';
+  import {
+    formatDurationMmSs,
+    formatFileSize,
+    previewFilenameTemplate,
+    type GifRecordingState,
+  } from '../lib/types';
 
   let gifState = $state<GifRecordingState>({
     status: 'recording',
@@ -20,14 +27,18 @@
   });
 
   let busy = $state(false);
+  let errorTip = $state('');
 
   onMount(() => {
+    let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
 
     const refresh = async (): Promise<void> => {
+      if (disposed) return;
       try {
-        gifState = await getGifRecordingState();
+        const next = await getGifRecordingState();
+        if (!disposed) gifState = next;
       } catch {
         // Ignore poll error
       }
@@ -35,11 +46,20 @@
 
     void (async () => {
       await refresh();
-      unlisten = await subscribeEvent('gif-bar-updated', refresh);
+      if (disposed) return;
+      const fn = await subscribeEvent('gif-bar-updated', () => {
+        if (!disposed) void refresh();
+      });
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
       timer = setInterval(refresh, 350);
     })();
 
     return () => {
+      disposed = true;
       if (timer) clearInterval(timer);
       if (unlisten) unlisten();
     };
@@ -48,8 +68,23 @@
   async function handleStop(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
-      await stopGifRecording();
+      const st = await getAppSettings();
+      const baseName = previewFilenameTemplate(st.filenameTemplate, 'gif');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        'gif',
+        'GIF 动图'
+      );
+      if (targetPath === null) {
+        busy = false;
+        return;
+      }
+      await stopGifRecording(targetPath);
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -58,8 +93,11 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
       await cancelGifRecording();
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -68,7 +106,7 @@
 
 <div class="hud-root" role="region" aria-label="区域 GIF 录制控制条">
   <div class="pill hud-glass">
-    <div class="drag-handle" role="presentation" onmousedown={() => startWindowDragging()}>
+    <div class="drag-handle" role="presentation" onmousedown={startWindowDragFromEvent}>
       <span class="gif-dot"></span>
       <span class="badge-gif">GIF</span>
       <span class="mono timer">{formatDurationMmSs(Math.floor(gifState.elapsedMs / 1000))}</span>
@@ -98,6 +136,9 @@
       ✕
     </button>
   </div>
+  {#if errorTip}
+    <div class="err-tip" role="alert" title={errorTip}>{errorTip}</div>
+  {/if}
 </div>
 
 <style>
@@ -105,9 +146,23 @@
     width: 100%;
     height: 100%;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 4px;
     padding: 4px;
+  }
+
+  .err-tip {
+    max-width: 96%;
+    padding: 2px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    background: rgba(200, 30, 30, 0.9);
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .pill {

@@ -81,18 +81,199 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Enumerates all connected physical displays via `xcap`.
+/// Normalizes OS monitor or window geometry into physical pixels.
+/// On macOS, `xcap 0.9` reports `Monitor`/`Window` origin and dimensions in logical points while
+/// `capture_image()` returns physical backing pixels (`scale_factor`× on Retina displays).
+pub fn scale_monitor_origin_and_size_to_physical(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_factor: f64,
+    is_logical_coords: bool,
+) -> (i32, i32, u32, u32) {
+    if !is_logical_coords {
+        return (x, y, width, height);
+    }
+    let scale = scale_factor.max(0.5);
+    let px_x = (f64::from(x) * scale).round() as i32;
+    let px_y = (f64::from(y) * scale).round() as i32;
+    let px_w = ((f64::from(width) * scale).round().max(1.0)) as u32;
+    let px_h = ((f64::from(height) * scale).round().max(1.0)) as u32;
+    (px_x, px_y, px_w, px_h)
+}
+
+/// Projects a top-level window rectangle into a target display's local physical-pixel coordinate space.
+#[allow(clippy::too_many_arguments)]
+pub fn project_window_rect_to_display(
+    wx: i32,
+    wy: i32,
+    width: u32,
+    height: u32,
+    display_origin_x: i32,
+    display_origin_y: i32,
+    display_width: u32,
+    display_height: u32,
+    scale_factor: f64,
+    is_logical_coords: bool,
+) -> Option<RectArea> {
+    let (phys_x, phys_y, phys_w, phys_h) = scale_monitor_origin_and_size_to_physical(
+        wx,
+        wy,
+        width,
+        height,
+        scale_factor,
+        is_logical_coords,
+    );
+    if phys_w < 32 || phys_h < 32 {
+        return None;
+    }
+
+    let disp_right = display_origin_x.saturating_add(display_width as i32);
+    let disp_bottom = display_origin_y.saturating_add(display_height as i32);
+    let w_right = phys_x.saturating_add(phys_w as i32);
+    let w_bottom = phys_y.saturating_add(phys_h as i32);
+
+    let left = phys_x.max(display_origin_x);
+    let top = phys_y.max(display_origin_y);
+    let right = w_right.min(disp_right);
+    let bottom = w_bottom.min(disp_bottom);
+    if right - left < 32 || bottom - top < 32 {
+        return None;
+    }
+
+    Some(RectArea {
+        x: left - display_origin_x,
+        y: top - display_origin_y,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    })
+}
+
+/// Computes OCR-safe downscaled dimensions that stay strictly within `max_dim` while preserving aspect ratio.
+pub fn compute_ocr_downscale_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let limit = max_dim.max(64);
+    let long_edge = width.max(height);
+    if long_edge <= limit {
+        return (width.max(1), height.max(1));
+    }
+    let scale = f64::from(limit) / f64::from(long_edge);
+    let dst_w = ((f64::from(width) * scale).floor() as u32).clamp(1, limit);
+    let dst_h = ((f64::from(height) * scale).floor() as u32).clamp(1, limit);
+    (dst_w, dst_h)
+}
+
+/// Rescales OCR bounding boxes produced on a downscaled buffer back into source pixel coordinates.
+pub fn rescale_ocr_bounds(
+    bounds: RectArea,
+    ocr_w: u32,
+    ocr_h: u32,
+    src_w: u32,
+    src_h: u32,
+) -> RectArea {
+    if ocr_w == 0 || ocr_h == 0 || (ocr_w == src_w && ocr_h == src_h) {
+        return bounds;
+    }
+    let sx = f64::from(src_w) / f64::from(ocr_w);
+    let sy = f64::from(src_h) / f64::from(ocr_h);
+    let max_x = src_w.saturating_sub(1) as i32;
+    let max_y = src_h.saturating_sub(1) as i32;
+    let x = ((f64::from(bounds.x) * sx).round() as i32).clamp(0, max_x);
+    let y = ((f64::from(bounds.y) * sy).round() as i32).clamp(0, max_y);
+    let w = ((f64::from(bounds.width) * sx).round().max(1.0) as u32)
+        .min(src_w.saturating_sub(x as u32).max(1));
+    let h = ((f64::from(bounds.height) * sy).round().max(1.0) as u32)
+        .min(src_h.saturating_sub(y as u32).max(1));
+    RectArea {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+/// Pure-Rust bilinear RGBA image resizer used for OCR dimension normalization.
+pub fn resize_rgba_bilinear_platform(frame: &RgbaFrame, dst_w: u32, dst_h: u32) -> RgbaFrame {
+    let target_w = dst_w.max(1);
+    let target_h = dst_h.max(1);
+    if frame.width == target_w && frame.height == target_h {
+        return frame.clone();
+    }
+
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let out_w = target_w as usize;
+    let out_h = target_h as usize;
+    let mut out = vec![0u8; out_w * out_h * 4];
+
+    let x_ratio = if out_w > 1 {
+        (src_w.saturating_sub(1)) as f64 / (out_w - 1) as f64
+    } else {
+        0.0
+    };
+    let y_ratio = if out_h > 1 {
+        (src_h.saturating_sub(1)) as f64 / (out_h - 1) as f64
+    } else {
+        0.0
+    };
+
+    for y in 0..out_h {
+        let sy = (y as f64) * y_ratio;
+        let y0 = (sy.floor() as usize).min(src_h.saturating_sub(1));
+        let y1 = (y0 + 1).min(src_h.saturating_sub(1));
+        let fy = sy - y0 as f64;
+
+        for x in 0..out_w {
+            let sx = (x as f64) * x_ratio;
+            let x0 = (sx.floor() as usize).min(src_w.saturating_sub(1));
+            let x1 = (x0 + 1).min(src_w.saturating_sub(1));
+            let fx = sx - x0 as f64;
+
+            let i00 = (y0 * src_w + x0) * 4;
+            let i10 = (y0 * src_w + x1) * 4;
+            let i01 = (y1 * src_w + x0) * 4;
+            let i11 = (y1 * src_w + x1) * 4;
+            let dst_i = (y * out_w + x) * 4;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            for c in 0..4 {
+                let val = f64::from(frame.rgba[i00 + c]) * w00
+                    + f64::from(frame.rgba[i10 + c]) * w10
+                    + f64::from(frame.rgba[i01 + c]) * w01
+                    + f64::from(frame.rgba[i11 + c]) * w11;
+                out[dst_i + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbaFrame {
+        width: target_w,
+        height: target_h,
+        rgba: out,
+    }
+}
+
+/// Enumerates all connected physical displays via `xcap` (normalized into physical pixels on macOS Retina).
 pub fn list_displays() -> PlatformResult<Vec<DisplayTargetInfo>> {
     let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
+    let is_macos = cfg!(target_os = "macos");
     let mut out = Vec::with_capacity(monitors.len());
     for (idx, m) in monitors.iter().enumerate() {
         let display_id = m.id().unwrap_or(idx as u32);
         let raw_name = m.name().unwrap_or_else(|_| format!("Display {}", idx + 1));
-        let x = m.x().unwrap_or(0);
-        let y = m.y().unwrap_or(0);
-        let width_px = m.width().unwrap_or(1920);
-        let height_px = m.height().unwrap_or(1080);
         let scale_factor = f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5);
+        let (x, y, width_px, height_px) = scale_monitor_origin_and_size_to_physical(
+            m.x().unwrap_or(0),
+            m.y().unwrap_or(0),
+            m.width().unwrap_or(1920),
+            m.height().unwrap_or(1080),
+            scale_factor,
+            is_macos,
+        );
         let is_default = m.is_primary().unwrap_or(idx == 0);
         let name = if is_default {
             format!("主屏幕 · {} ({}×{})", raw_name, width_px, height_px)
@@ -142,14 +323,23 @@ pub fn capture_display(display_id: Option<u32>) -> PlatformResult<(DisplayTarget
     let raw_name = monitor
         .name()
         .unwrap_or_else(|_| format!("Display {}", selected_idx + 1));
+    let scale_factor = f64::from(monitor.scale_factor().unwrap_or(1.0)).max(0.5);
+    let (phys_x, phys_y, _, _) = scale_monitor_origin_and_size_to_physical(
+        monitor.x().unwrap_or(0),
+        monitor.y().unwrap_or(0),
+        monitor.width().unwrap_or(captured_w),
+        monitor.height().unwrap_or(captured_h),
+        scale_factor,
+        cfg!(target_os = "macos"),
+    );
     let info = DisplayTargetInfo {
         display_id: monitor.id().unwrap_or(selected_idx as u32),
         name: raw_name,
-        x: monitor.x().unwrap_or(0),
-        y: monitor.y().unwrap_or(0),
+        x: phys_x,
+        y: phys_y,
         width_px: captured_w,
         height_px: captured_h,
-        scale_factor: f64::from(monitor.scale_factor().unwrap_or(1.0)).max(0.5),
+        scale_factor,
         is_default: monitor.is_primary().unwrap_or(selected_idx == 0),
     };
     let frame = RgbaFrame::new(captured_w, captured_h, img.into_raw())?;
@@ -171,15 +361,15 @@ pub fn list_visible_window_rects(
     display_origin_y: i32,
     display_width: u32,
     display_height: u32,
+    display_scale_factor: f64,
 ) -> Vec<WindowSnapRect> {
     let windows = match Window::all() {
         Ok(list) => list,
         Err(_) => return Vec::new(),
     };
 
+    let is_macos = cfg!(target_os = "macos");
     let mut rects = Vec::new();
-    let disp_right = display_origin_x.saturating_add(display_width as i32);
-    let disp_bottom = display_origin_y.saturating_add(display_height as i32);
 
     for (idx, win) in windows.iter().enumerate() {
         if win.is_minimized().unwrap_or(false) {
@@ -187,22 +377,23 @@ pub fn list_visible_window_rects(
         }
         let width = win.width().unwrap_or(0);
         let height = win.height().unwrap_or(0);
-        if width < 32 || height < 32 {
-            continue;
-        }
         let wx = win.x().unwrap_or(0);
         let wy = win.y().unwrap_or(0);
-        let w_right = wx.saturating_add(width as i32);
-        let w_bottom = wy.saturating_add(height as i32);
 
-        // Intersect against target display bounds
-        let left = wx.max(display_origin_x);
-        let top = wy.max(display_origin_y);
-        let right = w_right.min(disp_right);
-        let bottom = w_bottom.min(disp_bottom);
-        if right - left < 32 || bottom - top < 32 {
+        let Some(rect) = project_window_rect_to_display(
+            wx,
+            wy,
+            width,
+            height,
+            display_origin_x,
+            display_origin_y,
+            display_width,
+            display_height,
+            display_scale_factor,
+            is_macos,
+        ) else {
             continue;
-        }
+        };
 
         let title = win.title().unwrap_or_default();
         let app_name = win.app_name().unwrap_or_default();
@@ -219,12 +410,7 @@ pub fn list_visible_window_rects(
             window_id: win.id().unwrap_or(idx as u32),
             title,
             app_name,
-            rect: RectArea {
-                x: left - display_origin_x,
-                y: top - display_origin_y,
-                width: (right - left) as u32,
-                height: (bottom - top) as u32,
-            },
+            rect,
             z_order: idx as i32,
         });
     }
@@ -608,29 +794,285 @@ pub fn scroll_wheel_down(notches: i32) -> PlatformResult<()> {
         .map_err(|e| PlatformError::Input(format!("mouse wheel scroll failed: {e}")))
 }
 
-/// Renders a crisp multi-line text card RGBA image for clipboard text pinning (pure Rust fallback).
+/// Renders a crisp multi-line text card RGBA image for clipboard text pinning (with built-in 5×7 bitmap glyphs).
 pub fn render_text_card_rgba(text: &str) -> RgbaFrame {
-    let width: u32 = 460;
-    let line_count = text.lines().count().clamp(1, 18) as u32;
-    let height: u32 = (72 + line_count * 26).clamp(132, 560);
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    const WIDTH: u32 = 520;
+    const HEADER_H: u32 = 38;
+    const PAD_X: u32 = 18;
+    const PAD_Y: u32 = 16;
+    const SCALE: u32 = 2;
+    const CELL_W: u32 = 6 * SCALE; // 12px per ASCII char
+    const LINE_H: u32 = 10 * SCALE + 4; // 24px per line
+    const MAX_LINES: usize = 18;
+
+    let max_cols = ((WIDTH - PAD_X * 2) / CELL_W).max(16) as usize;
+    let mut wrapped_lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            wrapped_lines.push(String::new());
+            if wrapped_lines.len() >= MAX_LINES {
+                break;
+            }
+            continue;
+        }
+        let mut current = String::new();
+        let mut col_w = 0usize;
+        for ch in raw_line.chars() {
+            let ch_cols = if ch.is_ascii() { 1 } else { 2 };
+            if col_w + ch_cols > max_cols && !current.is_empty() {
+                wrapped_lines.push(std::mem::take(&mut current));
+                col_w = 0;
+                if wrapped_lines.len() >= MAX_LINES {
+                    break;
+                }
+            }
+            current.push(ch);
+            col_w += ch_cols;
+        }
+        if !current.is_empty() && wrapped_lines.len() < MAX_LINES {
+            wrapped_lines.push(current);
+        }
+        if wrapped_lines.len() >= MAX_LINES {
+            break;
+        }
+    }
+    if wrapped_lines.is_empty() {
+        wrapped_lines.push("(Empty Text)".to_string());
+    }
+
+    let line_count = wrapped_lines.len().clamp(1, MAX_LINES) as u32;
+    let height: u32 = (HEADER_H + PAD_Y * 2 + line_count * LINE_H).clamp(140, 560);
+    let mut rgba = vec![0u8; (WIDTH as usize) * (height as usize) * 4];
+
     for y in 0..height {
-        for x in 0..width {
-            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            let is_border = x < 2 || y < 2 || x + 2 >= width || y + 2 >= height;
-            let is_header = y < 34;
+        for x in 0..WIDTH {
+            let idx = ((y as usize) * (WIDTH as usize) + (x as usize)) * 4;
+            let is_border = x < 2 || y < 2 || x + 2 >= WIDTH || y + 2 >= height;
+            let is_header = y < HEADER_H;
+            let is_divider = y == HEADER_H;
             if is_border {
                 rgba[idx..idx + 4].copy_from_slice(&[59, 130, 246, 255]);
             } else if is_header {
-                rgba[idx..idx + 4].copy_from_slice(&[30, 41, 59, 255]);
+                rgba[idx..idx + 4].copy_from_slice(&[15, 23, 42, 255]);
+            } else if is_divider {
+                rgba[idx..idx + 4].copy_from_slice(&[203, 213, 225, 255]);
             } else {
                 rgba[idx..idx + 4].copy_from_slice(&[248, 250, 252, 255]);
             }
         }
     }
+
+    // Accent dot + crisp header title
+    draw_filled_rect_rgba(&mut rgba, WIDTH, height, 14, 14, 10, 10, [56, 189, 248, 255]);
+    draw_bitmap_text_line(
+        &mut rgba,
+        WIDTH,
+        height,
+        32,
+        12,
+        2,
+        "PINSHOT NOTE",
+        [241, 245, 249, 255],
+    );
+
+    // Body text lines
+    for (idx, line) in wrapped_lines.iter().enumerate() {
+        let baseline_y = HEADER_H + PAD_Y + (idx as u32) * LINE_H;
+        if baseline_y + 7 * SCALE >= height - 4 {
+            break;
+        }
+        draw_bitmap_text_line(
+            &mut rgba,
+            WIDTH,
+            height,
+            PAD_X,
+            baseline_y,
+            SCALE,
+            line,
+            [15, 23, 42, 255],
+        );
+    }
+
     RgbaFrame {
-        width,
+        width: WIDTH,
         height,
         rgba,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filled_rect_rgba(
+    rgba: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    color: [u8; 4],
+) {
+    let x1 = x0.saturating_add(w).min(canvas_w);
+    let y1 = y0.saturating_add(h).min(canvas_h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y as usize) * (canvas_w as usize) + (x as usize)) * 4;
+            if idx + 3 < rgba.len() {
+                rgba[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bitmap_text_line(
+    rgba: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    start_x: u32,
+    start_y: u32,
+    scale: u32,
+    line: &str,
+    color: [u8; 4],
+) {
+    let mut cursor_x = start_x;
+    for ch in line.chars() {
+        if cursor_x + 5 * scale >= canvas_w.saturating_sub(8) {
+            break;
+        }
+        if ch.is_ascii() {
+            let glyph = bitmap_glyph_5x7(ch);
+            for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5u32 {
+                    if ((row_bits >> (4 - col_idx)) & 1) != 0 {
+                        draw_filled_rect_rgba(
+                            rgba,
+                            canvas_w,
+                            canvas_h,
+                            cursor_x + col_idx * scale,
+                            start_y + (row_idx as u32) * scale,
+                            scale,
+                            scale,
+                            color,
+                        );
+                    }
+                }
+            }
+            cursor_x = cursor_x.saturating_add(6 * scale);
+        } else {
+            // Render a structured double-width CJK/Unicode token glyph for exported PNGs
+            // (live PinWindowView renders crisp native system typography from `meta.cardText`).
+            let glyph_w = 10 * scale;
+            let glyph_h = 7 * scale;
+            let code = ch as u32;
+            draw_filled_rect_rgba(rgba, canvas_w, canvas_h, cursor_x, start_y, glyph_w, scale, color);
+            draw_filled_rect_rgba(
+                rgba,
+                canvas_w,
+                canvas_h,
+                cursor_x,
+                start_y + glyph_h - scale,
+                glyph_w,
+                scale,
+                color,
+            );
+            draw_filled_rect_rgba(rgba, canvas_w, canvas_h, cursor_x, start_y, scale, glyph_h, color);
+            draw_filled_rect_rgba(
+                rgba,
+                canvas_w,
+                canvas_h,
+                cursor_x + glyph_w - scale,
+                start_y,
+                scale,
+                glyph_h,
+                color,
+            );
+            // Deterministic inner strokes derived from Unicode codepoint
+            for r in 0..3u32 {
+                if ((code >> r) & 1) != 0 || r == 1 {
+                    draw_filled_rect_rgba(
+                        rgba,
+                        canvas_w,
+                        canvas_h,
+                        cursor_x + 2 * scale,
+                        start_y + (r * 2 + 1) * scale,
+                        glyph_w.saturating_sub(4 * scale),
+                        scale,
+                        color,
+                    );
+                }
+            }
+            draw_filled_rect_rgba(
+                rgba,
+                canvas_w,
+                canvas_h,
+                cursor_x + 4 * scale + ((code % 3) * scale),
+                start_y + scale,
+                scale,
+                glyph_h.saturating_sub(2 * scale),
+                color,
+            );
+            cursor_x = cursor_x.saturating_add(12 * scale);
+        }
+    }
+}
+
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '\\' => [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
     }
 }

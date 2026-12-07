@@ -20,31 +20,39 @@
   const pinIdParam = params.get('pinId') || '';
 
   onMount(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
 
     void (async () => {
       try {
         const settings = await getAppSettings();
-        applyThemePreference(settings.themeMode);
+        if (!disposed) applyThemePreference(settings.themeMode);
       } catch {
-        applyThemePreference('system');
+        if (!disposed) applyThemePreference('system');
       }
 
-      unlisten = await subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
+      const fn = await subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
+        if (disposed) return;
         if (payload && typeof payload === 'object' && 'themeMode' in payload) {
           applyThemePreference(payload.themeMode);
         } else {
           try {
             const fresh = await getAppSettings();
-            applyThemePreference(fresh.themeMode);
+            if (!disposed) applyThemePreference(fresh.themeMode);
           } catch {
             // Keep active theme
           }
         }
       });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     })();
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   });

@@ -28,6 +28,7 @@
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
     onResetHotkeys: () => void;
     onInstallFfmpeg: (source: string, expectedSha256: string) => void;
+    onPickFfmpegBinary?: () => Promise<string | null>;
     onUninstallFfmpeg: () => void;
     onCheckUpdate: () => void;
     onReplayOnboarding: () => void;
@@ -44,6 +45,7 @@
     onUpdateHotkey,
     onResetHotkeys,
     onInstallFfmpeg,
+    onPickFfmpegBinary,
     onUninstallFfmpeg,
     onCheckUpdate,
     onReplayOnboarding,
@@ -59,6 +61,15 @@
   let showWithdrawConfirm = $state(false);
 
   const filenamePreview = $derived(previewFilenameTemplate(settings.filenameTemplate, 'shot'));
+  const isValidSha256 = $derived(/^[a-fA-F0-9]{64}$/.test(ffmpegSha256Input.trim()));
+
+  async function handleBrowseFfmpeg(): Promise<void> {
+    if (!onPickFfmpegBinary) return;
+    const picked = await onPickFfmpegBinary();
+    if (picked) {
+      ffmpegSourceInput = picked;
+    }
+  }
 
   function patch<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
     onUpdateSettings({ ...settings, [key]: value });
@@ -396,29 +407,49 @@
       </div>
     {:else}
       <div class="plugin-install-form">
-        <input
-          type="text"
-          class="text-input"
-          bind:value={ffmpegSourceInput}
-          placeholder="输入官方镜像 URL 或本机 ffmpeg 可执行文件路径"
-          aria-label="输入 FFmpeg 插件下载地址或本地路径"
-        />
+        <div class="plugin-path-row">
+          <input
+            type="text"
+            class="text-input"
+            bind:value={ffmpegSourceInput}
+            placeholder="选择本机已下载的 ffmpeg / ffmpeg.exe 可执行文件路径"
+            aria-label="输入本机 FFmpeg 可执行文件路径"
+          />
+          {#if onPickFfmpegBinary}
+            <button
+              type="button"
+              class="btn btn-secondary"
+              aria-label="浏览选择本机 ffmpeg 可执行文件"
+              onclick={handleBrowseFfmpeg}
+            >
+              📂 浏览本地文件
+            </button>
+          {/if}
+        </div>
         <input
           type="text"
           class="text-input mono"
           bind:value={ffmpegSha256Input}
-          placeholder="预期 SHA-256 校验值（64 位十六进制，强烈建议填写）"
-          aria-label="输入 FFmpeg 插件 SHA-256 校验哈希"
+          maxlength="64"
+          placeholder="必填：64 位十六进制 SHA-256 校验值（防篡改核验）"
+          aria-label="输入必填的 64 位 FFmpeg SHA-256 校验哈希"
         />
-        <button
-          type="button"
-          class="btn btn-primary"
-          disabled={installingFfmpeg || !ffmpegSourceInput.trim()}
-          aria-label="校验并安装可选 FFmpeg 插件"
-          onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim())}
-        >
-          {installingFfmpeg ? '校验安装中…' : '下载 / 导入并校验安装'}
-        </button>
+        <div class="plugin-submit-row">
+          <span class="sha-hint" class:ok={isValidSha256}>
+            {isValidSha256
+              ? '✓ SHA-256 格式有效，可导入校验'
+              : `需提供完整 64 位 SHA-256 十六进制哈希（当前 ${ffmpegSha256Input.trim().length}/64 位）`}
+          </span>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={installingFfmpeg || !ffmpegSourceInput.trim() || !isValidSha256}
+            aria-label="校验并安装可选 FFmpeg 插件"
+            onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim().toLowerCase())}
+          >
+            {installingFfmpeg ? '校验安装中…' : '导入并校验安装'}
+          </button>
+        </div>
       </div>
     {/if}
   </section>
@@ -733,13 +764,37 @@
 
   .plugin-install-form {
     display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .plugin-path-row {
+    display: flex;
     gap: 8px;
     flex-wrap: wrap;
   }
 
-  .plugin-install-form .text-input {
+  .plugin-path-row .text-input {
     flex: 1;
     min-width: 220px;
+  }
+
+  .plugin-submit-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .sha-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .sha-hint.ok {
+    color: var(--status-success);
+    font-weight: 600;
   }
 
   .hotkey-list {

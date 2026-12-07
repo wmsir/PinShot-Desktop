@@ -3,7 +3,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { frameUrl } from '../api';
 import { formatRgbSample } from '../colorUtils';
-import { formatDurationMmSs, formatFileSize, previewFilenameTemplate } from '../types';
+import { APP_VERSION, formatDurationMmSs, formatFileSize, previewFilenameTemplate } from '../types';
 
 function walkFiles(dir: string, exts: string[]): string[] {
   const out: string[] = [];
@@ -36,6 +36,24 @@ describe('api.ts contract & UI compliance', () => {
       const pattern = new RegExp(`::${cmd}\\s*,`);
       expect(pattern.test(handlerBlock), `Command "${cmd}" missing from Rust generate_handler![]`).toBe(true);
     }
+    expect(invoked).toContain('exit_application');
+    expect(invoked).toContain('save_text_file');
+  });
+
+  it('prevents macOS WKWebView blob download hacks and unfiltered window-drag handlers', () => {
+    const srcRoot = resolve(__dirname, '../..');
+    const files = walkFiles(srcRoot, ['.ts', '.svelte']);
+    for (const file of files) {
+      const content = readFileSync(file, 'utf8');
+      expect(content, `Blob <a download> hack found in ${file}`).not.toMatch(/\.download\s*=|<a[^>]+download\b/i);
+      expect(content, `Unfiltered startWindowDragging handler found in ${file}`).not.toMatch(
+        /onmousedown=\{\s*\(\)\s*=>\s*startWindowDragging\(\)\s*\}/
+      );
+    }
+
+    const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
+    expect(APP_VERSION).toBe(pkg.version);
+    expect(APP_VERSION).toBe('1.0.1');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {
@@ -80,6 +98,7 @@ describe('api.ts contract & UI compliance', () => {
     const preview = previewFilenameTemplate('PinShot_{type}_{seq}:bad*', 'clip');
     expect(preview).toBe('PinShot_clip_001_bad_');
 
-    expect(frameUrl('f_123')).toMatch(/(pinshot:\/\/|http:\/\/pinshot\.localhost\/)frame\/f_123$/);
+    expect(frameUrl('f_123', false)).toBe('pinshot://localhost/frame/f_123');
+    expect(frameUrl('f_123', true)).toBe('http://pinshot.localhost/frame/f_123');
   });
 });

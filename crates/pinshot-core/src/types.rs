@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 pub const APP_DISPLAY_NAME: &str = "瞬贴 PinShot";
 pub const APP_IDENTIFIER: &str = "cn.fwpt.pinshot.desktop";
-pub const APP_VERSION: &str = "1.0.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEVELOPER_LEGAL_ENTITY: &str = "包头市青山区精诚科创网络科技工作室";
 pub const DEVELOPER_CREDIT_CODE: &str = "92150204MA7N301753";
 pub const DEVELOPER_ENTITY_ICP: &str = "陕ICP备2026025219号";
@@ -141,6 +141,10 @@ pub struct CaptureSessionData {
     pub session_id: String,
     pub frame_id: String,
     pub display_id: u32,
+    #[serde(default)]
+    pub display_origin_x: i32,
+    #[serde(default)]
+    pub display_origin_y: i32,
     pub screen_width_px: u32,
     pub screen_height_px: u32,
     pub scale_factor: f64,
@@ -193,6 +197,8 @@ pub struct PinWindowMeta {
     pub flip_horizontal: bool,
     pub grayscale: bool,
     pub is_text_card: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1125,5 +1131,62 @@ mod tests {
         assert_eq!(partial.export_format, ImageExportFormat::Webp);
         assert_eq!(partial.record_countdown_seconds, 3);
         assert_eq!(partial.filename_template, FILENAME_TEMPLATE_DEFAULT);
+    }
+
+    #[test]
+    fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
+        assert_eq!(APP_VERSION, "1.0.1");
+
+        let meta = PinWindowMeta {
+            pin_id: "pin_1".to_string(),
+            window_label: "pin-1".to_string(),
+            frame_id: "f1".to_string(),
+            x: -1920,
+            y: 0,
+            width: 320,
+            height: 180,
+            original_width: 320,
+            original_height: 180,
+            scale: 1.0,
+            opacity: 1.0,
+            collapsed: false,
+            topmost: true,
+            created_at: 1,
+            group_id: DEFAULT_PIN_GROUP_ID.to_string(),
+            click_through: false,
+            rotation_deg: 0,
+            flip_horizontal: false,
+            grayscale: false,
+            is_text_card: true,
+            card_text: Some("剪贴板文本卡片".to_string()),
+        };
+        let meta_json = serde_json::to_string(&meta).expect("serialize PinWindowMeta");
+        assert!(meta_json.contains("\"cardText\":\"剪贴板文本卡片\""));
+        let decoded_meta: PinWindowMeta =
+            serde_json::from_str(&meta_json).expect("deserialize PinWindowMeta");
+        assert_eq!(decoded_meta.card_text.as_deref(), Some("剪贴板文本卡片"));
+
+        let session = CaptureSessionData {
+            session_id: "s1".to_string(),
+            frame_id: "f1".to_string(),
+            display_id: 2,
+            display_origin_x: -1920,
+            display_origin_y: -120,
+            screen_width_px: 1920,
+            screen_height_px: 1080,
+            scale_factor: 2.0,
+            mode: CaptureMode::Standard,
+            window_rects: Vec::new(),
+            smart_snap_rects: Vec::new(),
+            created_at: 1,
+            source_pin_id: None,
+        };
+        let sess_json = serde_json::to_string(&session).expect("serialize CaptureSessionData");
+        assert!(sess_json.contains("\"displayOriginX\":-1920"));
+        assert!(sess_json.contains("\"displayOriginY\":-120"));
+        let decoded_sess: CaptureSessionData =
+            serde_json::from_str(&sess_json).expect("deserialize CaptureSessionData");
+        assert_eq!(decoded_sess.display_origin_x, -1920);
+        assert_eq!(decoded_sess.display_origin_y, -120);
     }
 }

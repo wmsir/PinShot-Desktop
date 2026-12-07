@@ -16,6 +16,19 @@ struct FfmpegPluginManifest {
     verified: bool,
 }
 
+fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Optional on-demand FFmpeg external binary plugin manager.
 /// Core screenshot/pin/OCR/H.264/H.265/720p/cover/GIF features require ZERO FFmpeg.
 /// Installing this user-managed child-process binary unlocks WebM (VP9), MOV, MP3 extraction,
@@ -182,6 +195,7 @@ impl FfmpegPluginManager {
     ) -> MediaResult<PathBuf> {
         let bin = self.require_verified_binary()?;
         let mut cmd = Command::new(&bin);
+        configure_hidden_command(&mut cmd);
         cmd.arg("-y").arg("-i").arg(input_path);
 
         match profile {
@@ -241,6 +255,15 @@ impl FfmpegPluginManager {
             .map_err(|e| MediaError::Plugin(format!("failed to launch ffmpeg: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_ascii_lowercase();
+            if profile == VideoTranscodeProfile::FfmpegAudioMp3
+                && (lower.contains("does not contain any stream")
+                    || lower.contains("matches no streams"))
+            {
+                return Err(MediaError::Plugin(
+                    "该录屏文件不包含音频轨道，无法提取 MP3 音频".to_string(),
+                ));
+            }
             return Err(MediaError::Plugin(format!(
                 "ffmpeg exited with {}: {}",
                 output.status,
@@ -264,6 +287,7 @@ impl FfmpegPluginManager {
         let pts_expr = format!("setpts={:.4}*PTS", 1.0 / safe_speed);
 
         let mut cmd = Command::new(&bin);
+        configure_hidden_command(&mut cmd);
         cmd.arg("-y")
             .arg("-ss")
             .arg(format!("{safe_start:.3}"))
@@ -310,7 +334,9 @@ pub fn compute_file_sha256(path: &Path) -> MediaResult<String> {
 }
 
 fn probe_ffmpeg_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin).arg("-version").output().ok()?;
+    let mut cmd = Command::new(bin);
+    configure_hidden_command(&mut cmd);
+    let out = cmd.arg("-version").output().ok()?;
     if !out.status.success() {
         return None;
     }

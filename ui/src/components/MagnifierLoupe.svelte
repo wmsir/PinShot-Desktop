@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { computeLoupePosition } from '../lib/toolbarLayout';
+  import { computeLoupeBlitRects, computeLoupePosition } from '../lib/toolbarLayout';
 
   interface Props {
     sourceCanvas: HTMLCanvasElement | null;
@@ -34,9 +34,9 @@
   }: Props = $props();
 
   const LOUPE_W = 196;
-  const LOUPE_H = 194;
+  const LOUPE_H = 224;
   const GRID_PX = 148;
-  const SAMPLE_CELLS = 11; // 11x11 centered grid (~13.5x zoom)
+  const SAMPLE_CELLS = 11; // 11x11 centered square grid (~13.5x zoom)
 
   let gridCanvas = $state<HTMLCanvasElement | null>(null);
 
@@ -62,17 +62,28 @@
     ctx.fillStyle = '#0B0F17';
     ctx.fillRect(0, 0, GRID_PX, GRID_PX);
 
-    ctx.drawImage(
-      sourceCanvas,
-      px - half,
-      py - half,
+    // Clamp source rect strictly inside [0, sourceCanvas.width/height] for macOS Safari/WKWebView safety
+    const blit = computeLoupeBlitRects(
+      px,
+      py,
+      sourceCanvas.width,
+      sourceCanvas.height,
       SAMPLE_CELLS,
-      SAMPLE_CELLS,
-      0,
-      0,
-      GRID_PX,
       GRID_PX
     );
+    if (!blit.empty) {
+      ctx.drawImage(
+        sourceCanvas,
+        blit.sx,
+        blit.sy,
+        blit.sw,
+        blit.sh,
+        blit.dx,
+        blit.dy,
+        blit.dw,
+        blit.dh
+      );
+    }
 
     // Subtle 1px pixel grid lines
     const cell = GRID_PX / SAMPLE_CELLS;
@@ -148,7 +159,7 @@
 
   .grid-canvas {
     width: 148px;
-    height: 112px;
+    height: 148px;
     image-rendering: pixelated;
     display: block;
   }

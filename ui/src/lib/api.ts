@@ -72,15 +72,19 @@ export function isTauriRuntime(): boolean {
 
 /**
  * Zero-Base64 binary frame URI served directly by Rust `register_uri_scheme_protocol("pinshot")`.
- * Uses `http://pinshot.localhost/frame/<id>` on Windows WebView2 and `pinshot://frame/<id>` on macOS/Linux.
+ * Uses `http://pinshot.localhost/frame/<id>` on Windows WebView2 and
+ * canonical `pinshot://localhost/frame/<id>` on macOS WKWebView / Linux WebKitGTK.
  */
-export function frameUrl(frameId: string): string {
+export function frameUrl(frameId: string, forceWindows?: boolean): string {
   if (!frameId) return '';
-  const isWin = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const isWin =
+    forceWindows !== undefined
+      ? forceWindows
+      : typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
   const encoded = encodeURIComponent(frameId);
   return isWin
     ? `http://pinshot.localhost/frame/${encoded}`
-    : `pinshot://frame/${encoded}`;
+    : `pinshot://localhost/frame/${encoded}`;
 }
 
 export async function subscribeEvent<T>(
@@ -100,6 +104,17 @@ export async function startWindowDragging(): Promise<void> {
   } catch {
     // Ignore drag cancel errors
   }
+}
+
+/**
+ * Initiates native OS window drag on primary mouse-down ONLY when the target is not
+ * an interactive child control (`button`, `a`, `input`, `select`, `textarea`).
+ */
+export function startWindowDragFromEvent(e: MouseEvent): void {
+  if (e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  if (target && target.closest('button, a, input, select, textarea')) return;
+  void startWindowDragging();
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -129,6 +144,21 @@ export async function pickLocalImagePath(): Promise<string | null> {
   return null;
 }
 
+export async function pickLocalExecutablePath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const isWin = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const selected = await openFileDialog({
+    multiple: false,
+    directory: false,
+    title: '选择本机 ffmpeg 可执行文件',
+    filters: isWin ? [{ name: '可执行文件', extensions: ['exe'] }] : undefined,
+  });
+  if (typeof selected === 'string' && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
 export async function pickSaveFilePath(
   defaultPath: string,
   filterName: string,
@@ -142,13 +172,27 @@ export async function pickSaveFilePath(
   return typeof picked === 'string' && picked.length > 0 ? picked : null;
 }
 
+/**
+ * Resolves the target save path honoring `autoSaveToDownloadDir`:
+ * - `true`: returns `undefined` so the backend writes directly to `Download/PinShot`.
+ * - `false`: prompts a native Save-As dialog; returns chosen path or `null` if user canceled.
+ */
+export async function resolveSaveTargetPath(
+  autoSaveToDownloadDir: boolean,
+  fileBaseName: string,
+  extension: string,
+  filterName: string
+): Promise<string | null | undefined> {
+  if (autoSaveToDownloadDir || !isTauriRuntime()) {
+    return undefined;
+  }
+  const cleanExt = extension.replace(/^\./, '');
+  return pickSaveFilePath(`${fileBaseName}.${cleanExt}`, filterName, [cleanExt]);
+}
+
 export async function exitApplication(): Promise<void> {
   if (!isTauriRuntime()) return;
-  try {
-    await getCurrentWindow().close();
-  } catch {
-    // Fallback ignored
-  }
+  await invoke<void>('exit_application');
 }
 
 // ---------- Capture Commands ----------
@@ -554,6 +598,21 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     return;
   }
   await invoke<void>('copy_text_to_clipboard', { text });
+}
+
+export async function saveTextFile(
+  content: string,
+  targetPath?: string,
+  prefix?: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return targetPath ?? '';
+  }
+  return invoke<string>('save_text_file', {
+    content,
+    targetPath: targetPath ?? null,
+    prefix: prefix ?? null,
+  });
 }
 
 export async function beautifyPngPreview(

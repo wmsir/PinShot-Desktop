@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { computeFloatingToolbarPosition, computeLoupePosition } from '../toolbarLayout';
+import {
+  applyAspectRatioToRect,
+  computeFloatingToolbarPosition,
+  computeLoupeBlitRects,
+  computeLoupePosition,
+} from '../toolbarLayout';
 
 describe('toolbarLayout', () => {
   it('places toolbar below selection when vertical room exists and clamps horizontal edges', () => {
@@ -42,8 +47,42 @@ describe('toolbarLayout', () => {
   });
 
   it('flips magnifier loupe away from bottom-right screen edge', () => {
-    const pos = computeLoupePosition(1880, 1040, 196, 194, 1920, 1080);
+    const pos = computeLoupePosition(1880, 1040, 196, 224, 1920, 1080);
     expect(pos.x + 196).toBeLessThanOrEqual(1920 - 10);
-    expect(pos.y + 194).toBeLessThanOrEqual(1080 - 10);
+    expect(pos.y + 224).toBeLessThanOrEqual(1080 - 10);
+  });
+
+  it('computeLoupeBlitRects clamps Safari/WKWebView source coordinates cleanly at all 4 screen edges', () => {
+    // Top-left corner (0, 0): must never emit negative sx/sy and must shift dx/dy to keep center aligned
+    const tl = computeLoupeBlitRects(0, 0, 1920, 1080, 11, 148);
+    expect(tl.empty).toBe(false);
+    expect(tl.sx).toBe(0);
+    expect(tl.sy).toBe(0);
+    expect(tl.sw).toBe(6);
+    expect(tl.sh).toBe(6);
+    expect(tl.dx).toBeCloseTo((5 * 148) / 11, 5);
+    expect(tl.dy).toBeCloseTo((5 * 148) / 11, 5);
+
+    // Bottom-right corner (1919, 1079): sx + sw <= 1920 and sy + sh <= 1080
+    const br = computeLoupeBlitRects(1919, 1079, 1920, 1080, 11, 148);
+    expect(br.empty).toBe(false);
+    expect(br.sx + br.sw).toBeLessThanOrEqual(1920);
+    expect(br.sy + br.sh).toBeLessThanOrEqual(1080);
+    expect(br.dx).toBe(0);
+    expect(br.dy).toBe(0);
+
+    // Center pixel: full 11x11 sample fills 148x148 square
+    const mid = computeLoupeBlitRects(500, 400, 1920, 1080, 11, 148);
+    expect(mid).toMatchObject({ empty: false, sx: 495, sy: 395, sw: 11, sh: 11, dx: 0, dy: 0, dw: 148, dh: 148 });
+  });
+
+  it('applyAspectRatioToRect locks selection ratio immediately and stays inside viewport', () => {
+    const locked = applyAspectRatioToRect({ x: 100, y: 100, width: 320, height: 300 }, 16 / 9, 1920, 1080);
+    expect(locked.width).toBe(320);
+    expect(locked.height).toBe(180);
+    expect(locked.x).toBeGreaterThanOrEqual(0);
+    expect(locked.y).toBeGreaterThanOrEqual(0);
+    expect(locked.x + locked.width).toBeLessThanOrEqual(1920);
+    expect(locked.y + locked.height).toBeLessThanOrEqual(1080);
   });
 });

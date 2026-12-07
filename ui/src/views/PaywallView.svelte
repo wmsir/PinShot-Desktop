@@ -9,6 +9,7 @@
     getPaywallTrigger,
     openExternalUrl,
     startFreeTrial,
+    subscribeEvent,
   } from '../lib/api';
   import {
     createDefaultEntitlementStatus,
@@ -41,20 +42,47 @@
   };
 
   onMount(() => {
-    void (async () => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    const refresh = async (): Promise<void> => {
+      if (disposed) return;
       try {
         const [ent, m, trig] = await Promise.all([
           getEntitlementStatus(),
           getLocalFunnelMetrics(),
           getPaywallTrigger(),
         ]);
+        if (disposed) return;
         entitlement = ent;
         metrics = m;
         trigger = trig;
       } catch {
         // Fallback defaults
       }
+    };
+
+    void (async () => {
+      await refresh();
+      if (disposed) return;
+      const subs = await Promise.all([
+        subscribeEvent('paywall-updated', () => {
+          if (!disposed) void refresh();
+        }),
+        subscribeEvent('entitlement-updated', () => {
+          if (!disposed) void refresh();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }
     })();
+
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+    };
   });
 
   function handleKeyDown(e: KeyboardEvent): void {

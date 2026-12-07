@@ -24,15 +24,22 @@ pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, Strin
 pub fn save_app_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    {
+    let hotkeys_changed = {
         let mut guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
+        let changed = guard.hotkeys != settings.hotkeys;
         *guard = settings.clone();
         state.persist_settings(&guard);
+        changed
+    };
+    if hotkeys_changed {
+        let updated_hotkeys = crate::apply_registered_hotkeys(&app, &state);
+        settings.hotkeys = updated_hotkeys.clone();
+        let _ = app.emit("hotkeys-updated", &updated_hotkeys);
     }
     let _ = app.emit("settings-updated", &settings);
     Ok(settings)
@@ -149,7 +156,9 @@ pub fn complete_onboarding(
         guard.clone()
     };
     if start_trial_now {
-        let _ = state.start_trial();
+        if let Ok(ent) = state.start_trial() {
+            let _ = app.emit("entitlement-updated", &ent);
+        }
     }
     let _ = app.emit("settings-updated", &updated);
     Ok(updated)
@@ -198,6 +207,12 @@ pub fn copy_support_diagnostics(state: State<'_, AppState>) -> Result<String, St
 #[tauri::command]
 pub fn show_main_window(app: AppHandle) -> Result<(), String> {
     windows::show_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn exit_application(app: AppHandle) -> Result<(), String> {
+    app.exit(0);
     Ok(())
 }
 

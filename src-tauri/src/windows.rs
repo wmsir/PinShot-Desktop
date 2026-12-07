@@ -1,7 +1,7 @@
 use pinshot_core::{CaptureSessionData, DisplayTargetInfo, PinWindowMeta};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 
 pub const WINDOW_MAIN: &str = "main";
@@ -49,8 +49,12 @@ pub fn show_overlay_for_display(
     let win = app
         .get_webview_window(WINDOW_OVERLAY)
         .ok_or_else(|| "overlay window unavailable".to_string())?;
-    let _ = win.set_position(PhysicalPosition::new(display.x, display.y));
-    let _ = win.set_size(PhysicalSize::new(display.width_px.max(320), display.height_px.max(240)));
+    let target_pos = PhysicalPosition::new(display.x, display.y);
+    let target_size = PhysicalSize::new(display.width_px.max(320), display.height_px.max(240));
+    let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
+    // Re-apply position after size change to neutralize Windows mixed-DPI WM_DPICHANGED drift.
+    let _ = win.set_position(target_pos);
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     let _ = win.set_focus();
@@ -111,9 +115,11 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
 
 pub fn update_pin_window_geometry(app: &AppHandle, meta: &PinWindowMeta) {
     if let Some(win) = app.get_webview_window(&meta.window_label) {
-        let target_w = if meta.collapsed { 220 } else { meta.width.max(80) };
-        let target_h = if meta.collapsed { 44 } else { meta.height.max(60) };
-        let _ = win.set_size(PhysicalSize::new(target_w, target_h));
+        if meta.collapsed {
+            let _ = win.set_size(LogicalSize::new(220.0, 44.0));
+        } else {
+            let _ = win.set_size(PhysicalSize::new(meta.width.max(80), meta.height.max(60)));
+        }
         let _ = win.set_ignore_cursor_events(meta.click_through);
         let _ = app.emit("pin-updated", meta);
     }

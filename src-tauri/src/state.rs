@@ -11,8 +11,9 @@ use pinshot_core::{
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
-    capture_display_region, encode_rgba_image, get_or_create_device_id, keyring_delete_secret,
-    keyring_get_secret, keyring_set_secret, now_epoch_ms, scroll_wheel_down, RgbaFrame,
+    capture_display_region, decode_image_file, encode_rgba_image, get_or_create_device_id,
+    keyring_delete_secret, keyring_get_secret, keyring_set_secret, now_epoch_ms,
+    scroll_wheel_down, RgbaFrame,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -110,6 +111,7 @@ pub struct ActiveScrollSession {
     auto_scroll_flag: Arc<AtomicBool>,
     progress: Arc<Mutex<ScrollStitchProgress>>,
     captured_frames: ScrollCapturedFrames,
+    frames_store: Arc<Mutex<PixelFrameStore>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -119,6 +121,7 @@ impl ActiveScrollSession {
         region: RectArea,
         max_height_px: u32,
         enable_auto_scroll: bool,
+        frames_store: Arc<Mutex<PixelFrameStore>>,
     ) -> Result<Self, String> {
         if region.width < 32 || region.height < 48 {
             return Err("长截图选区过小（至少 32×48 像素）".to_string());
@@ -131,6 +134,11 @@ impl ActiveScrollSession {
             max_height_px
         };
 
+        let initial_preview_id = frames_store
+            .lock()
+            .map(|mut store| store.insert(first_frame.clone(), "scroll_prev"))
+            .unwrap_or_default();
+
         let init_progress = ScrollStitchProgress {
             session_id: format!("scroll_{}", uuid::Uuid::new_v4().simple()),
             status: ScrollStitchStatus::Capturing,
@@ -140,7 +148,7 @@ impl ActiveScrollSession {
             output_width: first_frame.width,
             output_height: first_frame.height,
             max_height_px: cap_h,
-            preview_frame_id: String::new(),
+            preview_frame_id: initial_preview_id.clone(),
             result_frame_id: String::new(),
             status_message: if enable_auto_scroll {
                 "正在自动滚动并实时拼接（也可随时手动滚动）".to_string()
@@ -161,6 +169,7 @@ impl ActiveScrollSession {
         let auto_c = Arc::clone(&auto_scroll_flag);
         let prog_c = Arc::clone(&progress);
         let frames_c = Arc::clone(&captured_frames);
+        let store_c = Arc::clone(&frames_store);
 
         let handle = thread::spawn(move || {
             let mut prev = first_frame;
@@ -168,6 +177,7 @@ impl ActiveScrollSession {
             let mut max_sticky_header: u32 = 0;
             let mut max_sticky_footer: u32 = 0;
             let mut consecutive_static: u32 = 0;
+            let mut last_preview_id = initial_preview_id;
 
             while !stop_c.load(Ordering::SeqCst) {
                 if auto_c.load(Ordering::SeqCst) && scroll_wheel_down(3).is_err() {
@@ -205,14 +215,55 @@ impl ActiveScrollSession {
                         max_sticky_footer = max_sticky_footer.max(res.sticky_footer_px);
                         accumulated_h = accumulated_h.saturating_add(dy).min(cap_h);
 
-                        if let Ok(mut list) = frames_c.lock() {
+                        let preview_frame_opt = if let Ok(mut list) = frames_c.lock() {
                             list.push((curr.clone(), dy));
-                        }
+                            // Compose a bounded live preview (capped at 2400px height) for ScrollHudView
+                            let tail_start = list.len().saturating_sub(12);
+                            let slice = &list[tail_start..];
+                            let refs: Vec<(&[u8], u32)> = slice
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, (f, step))| {
+                                    (f.rgba.as_slice(), if idx == 0 { 0 } else { *step })
+                                })
+                                .collect();
+                            compose_scroll_rgba(
+                                &refs,
+                                curr.width,
+                                curr.height,
+                                max_sticky_header,
+                                max_sticky_footer,
+                                2400,
+                            )
+                            .ok()
+                            .and_then(|(rgba, pw, ph)| RgbaFrame::new(pw, ph, rgba).ok())
+                        } else {
+                            None
+                        };
+
+                        let next_preview_id = if let Some(prev_img) = preview_frame_opt {
+                            if let Ok(mut store) = store_c.lock() {
+                                if !last_preview_id.is_empty() {
+                                    store.remove(&last_preview_id);
+                                }
+                                let nid = store.insert(prev_img, "scroll_prev");
+                                last_preview_id = nid.clone();
+                                Some(nid)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
                         if let Ok(mut p) = prog_c.lock() {
                             p.merged_frames = p.merged_frames.saturating_add(1);
                             p.output_height = accumulated_h;
                             p.sticky_header_px = max_sticky_header;
                             p.sticky_footer_px = max_sticky_footer;
+                            if let Some(nid) = next_preview_id {
+                                p.preview_frame_id = nid;
+                            }
                             p.status_message = format!(
                                 "已拼接 {} 帧 · 总高度 {} px",
                                 p.merged_frames, p.output_height
@@ -261,6 +312,7 @@ impl ActiveScrollSession {
             auto_scroll_flag,
             progress,
             captured_frames,
+            frames_store,
             handle: Some(handle),
         })
     }
@@ -312,6 +364,11 @@ impl ActiveScrollSession {
             prog.max_height_px,
         )?;
         let composed = RgbaFrame::new(out_w, out_h, rgba).map_err(|e| e.to_string())?;
+        if !prog.preview_frame_id.is_empty() {
+            if let Ok(mut store) = self.frames_store.lock() {
+                store.remove(&prog.preview_frame_id);
+            }
+        }
         prog.status = ScrollStitchStatus::Completed;
         prog.output_width = out_w;
         prog.output_height = out_h;
@@ -324,6 +381,12 @@ impl ActiveScrollSession {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        let prev_id = self.progress_snapshot().preview_frame_id;
+        if !prev_id.is_empty() {
+            if let Ok(mut store) = self.frames_store.lock() {
+                store.remove(&prev_id);
+            }
+        }
     }
 }
 
@@ -332,7 +395,7 @@ pub struct AppState {
     pub crash_log_path: PathBuf,
     pub device_id: Mutex<Option<String>>,
     pub media_manager: MediaEngineManager,
-    pub frames: Mutex<PixelFrameStore>,
+    pub frames: Arc<Mutex<PixelFrameStore>>,
     pub active_capture: Mutex<Option<CaptureSessionData>>,
     pub active_capture_preserved: Mutex<bool>,
     pub pins: Mutex<Vec<PinWindowMeta>>,
@@ -368,8 +431,20 @@ impl AppState {
         let settings: AppSettings = load_json_or_default(&app_data_dir.join("settings.json"));
         let privacy_consent: PrivacyConsentState =
             load_json_or_default(&app_data_dir.join("privacy.json"));
-        let history: Vec<CaptureHistoryItem> =
+        let mut history: Vec<CaptureHistoryItem> =
             load_json_or_default(&app_data_dir.join("history.json"));
+        for item in &mut history {
+            if item.frame_id.is_empty() && !item.id.is_empty() {
+                let has_thumb = item
+                    .thumbnail_path
+                    .as_deref()
+                    .map(|p| !p.is_empty())
+                    .unwrap_or(false);
+                if has_thumb || item.kind != CaptureHistoryKind::Recording {
+                    item.frame_id = item.id.clone();
+                }
+            }
+        }
         let mut pin_groups: Vec<PinGroupInfo> =
             load_json_or_default(&app_data_dir.join("pin_groups.json"));
         if pin_groups.is_empty() {
@@ -396,7 +471,7 @@ impl AppState {
             crash_log_path,
             device_id: Mutex::new(device_id),
             media_manager,
-            frames: Mutex::new(PixelFrameStore::new()),
+            frames: Arc::new(Mutex::new(PixelFrameStore::new())),
             active_capture: Mutex::new(None),
             active_capture_preserved: Mutex::new(false),
             pins: Mutex::new(Vec::new()),
@@ -499,8 +574,8 @@ impl AppState {
         let png = encode_rgba_image(frame, pinshot_core::ImageExportFormat::Png, 100).ok()?;
         fs::write(&path, &png).ok()?;
         let item = CaptureHistoryItem {
-            id,
-            frame_id: String::new(),
+            id: id.clone(),
+            frame_id: id,
             file_path: path.to_string_lossy().into_owned(),
             title: title.to_string(),
             kind,
@@ -513,6 +588,61 @@ impl AppState {
         };
         self.record_history_item(item.clone());
         Some(item)
+    }
+
+    /// Resolves persisted history thumbnail/image bytes on disk when an in-memory frame has been evicted or after restart.
+    pub fn resolve_history_media_bytes(&self, frame_id: &str) -> Option<(Vec<u8>, &'static str)> {
+        let candidate_path = {
+            let guard = self.history.lock().ok()?;
+            let item = guard
+                .iter()
+                .find(|h| h.frame_id == frame_id || h.id == frame_id)?;
+            let thumb = item
+                .thumbnail_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty());
+            if let Some(t) = thumb {
+                t.to_string()
+            } else if item.kind != CaptureHistoryKind::Recording && !item.file_path.is_empty() {
+                item.file_path.clone()
+            } else {
+                return None;
+            }
+        };
+
+        let bytes = fs::read(&candidate_path).ok()?;
+        let lower = candidate_path.to_ascii_lowercase();
+        let mime = if lower.ends_with(".gif") {
+            "image/gif"
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/png"
+        };
+        Some((bytes, mime))
+    }
+
+    /// Loads an RGBA frame from the in-memory `PixelFrameStore`, transparently falling back to
+    /// decoding the persisted history image file on disk (so History OCR/QR works after restart).
+    pub fn load_frame_or_history(&self, frame_id: &str) -> Option<Arc<RgbaFrame>> {
+        if let Ok(store) = self.frames.lock() {
+            if let Some(found) = store.get(frame_id) {
+                return Some(found);
+            }
+        }
+        let file_path = {
+            let guard = self.history.lock().ok()?;
+            let item = guard
+                .iter()
+                .find(|h| h.frame_id == frame_id || h.id == frame_id)?;
+            if matches!(item.kind, CaptureHistoryKind::Recording) || item.file_path.is_empty() {
+                return None;
+            }
+            item.file_path.clone()
+        };
+        decode_image_file(Path::new(&file_path)).ok().map(Arc::new)
     }
 
     pub fn prune_orphaned_history_files(&self) -> u32 {
@@ -837,5 +967,41 @@ mod tests {
         }
         assert!(store.get(&pinned_id).is_some());
         assert!(store.frames.len() <= MAX_IN_MEMORY_FRAMES);
+    }
+
+    #[test]
+    fn history_media_and_ocr_fallback_survive_empty_frame_store_restart() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_hist_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::initialize(base.clone());
+        let sample_frame = RgbaFrame::new(4, 4, [12u8, 34, 56, 255].repeat(16)).expect("frame");
+        let saved = state
+            .save_capture_to_history_if_enabled(
+                &sample_frame,
+                "Restart Test",
+                CaptureHistoryKind::Screenshot,
+                "",
+            )
+            .expect("saved history");
+        assert_eq!(saved.frame_id, saved.id);
+
+        // Simulate app restart with fresh AppState and empty in-memory PixelFrameStore
+        drop(state);
+        let restarted = AppState::initialize(base.clone());
+        let (bytes, mime) = restarted
+            .resolve_history_media_bytes(&saved.frame_id)
+            .expect("disk fallback thumbnail bytes");
+        assert_eq!(mime, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG"));
+
+        let decoded = restarted
+            .load_frame_or_history(&saved.frame_id)
+            .expect("disk fallback RGBA decode for OCR");
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 4);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

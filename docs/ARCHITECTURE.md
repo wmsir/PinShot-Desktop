@@ -41,7 +41,7 @@ pinshot-desktop/
 │           └── ffmpeg_plugin.rs# 可选按需下载独立 FFmpeg 子进程插件（SHA-256 校验 + 严格 LGPL 进程隔离）
 ├── src-tauri/                  # Tauri v2 轻量多窗口桌面宿主
 │   └── src/
-│       ├── lib.rs              # 单实例锁、托盘菜单、全局热键、开机自启、pinshot://frame/<id> 二进制协议、CrashGuard
+│       ├── lib.rs              # 单实例锁、托盘菜单、全局热键、开机自启、pinshot://localhost/frame/<id> 二进制协议(含 CORS)、CrashGuard
 │       ├── state.rs            # 线程安全有界 PixelFrameStore、设置/历史/贴图分组与本地转化漏斗统计
 │       ├── windows.rs          # 预热隐身 overlay、无边框置顶 pin-*（原生鼠标穿透）、录屏/GIF/长图 HUD
 │       └── commands/           # 按领域拆分的 typed #[tauri::command] 命令模块
@@ -55,7 +55,7 @@ pinshot-desktop/
 ### 2.1 `<40ms` 瞬时截屏与零 Base64 帧传输
 
 1. **预热隐藏覆盖窗口（Pre-warmed Overlay）**：应用启动后在后台预创建透明无边框 `overlay` WebView 窗口；用户按下 `F1` / `Ctrl+Shift+A` 时，Rust 后端先通过 `xcap` 抓取目标屏幕原始帧并存入有界 `PixelFrameStore`，再瞬间展示预热窗口并触发渲染，彻底消除冷建窗口白屏。
-2. **自定义二进制协议 `pinshot://frame/<id>`**：WebView 直接以 `<img src="pinshot://frame/...">` 或 `fetch` 拉取原始 PNG/RGBA 二进制帧，避免数 MB 图像经过 Base64 + JSON IPC 序列化导致的卡顿与内存峰值翻倍。
+2. **自定义二进制协议 `pinshot://localhost/frame/<id>` / `http://pinshot.localhost/frame/<id>`**：WebView 直接以 `<img crossOrigin="anonymous" src="...">` 拉取原始 PNG/RGBA 二进制帧（后端携带 `Access-Control-Allow-Origin: *` 响应头防止 Canvas2D 污染），避免数 MB 图像经过 Base64 + JSON IPC 序列化导致的卡顿与内存峰值翻倍。
 3. **120fps 高 DPI Canvas2D 标注引擎**：`ui/src/lib/annotationEngine.ts` 支持全部 13 种工具（选择/矩形/椭圆/箭头/直线/画笔/荧光笔/步骤序号/文字/手动马赛克/手动模糊/聚光灯/像素标尺），支持绘制后二次选中、拖拽、端点缩放、换色、删除与完整撤销/重做栈；放大镜取色器在前端像素缓冲中 O(1) 同步采样，零跨进程 IPC。
 
 ### 2.2 真原生无边框置顶贴图与鼠标穿透

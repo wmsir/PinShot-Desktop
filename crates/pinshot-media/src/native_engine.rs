@@ -137,6 +137,24 @@ impl ActiveGifRecorder {
     }
 }
 
+/// Normalizes recording `display_id` so `0` maps to `None` (true OS primary monitor selection).
+pub fn normalize_recording_display_id(display_id: u32) -> Option<u32> {
+    if display_id == 0 {
+        None
+    } else {
+        Some(display_id)
+    }
+}
+
+/// Resolves source clip duration for MP4 -> GIF sampling without inflating short clips.
+pub fn resolve_gif_source_duration_ms(probed_duration_ms: u64, max_seconds: u32) -> u64 {
+    if probed_duration_ms > 0 {
+        probed_duration_ms
+    } else {
+        u64::from(max_seconds) * 1000
+    }
+}
+
 /// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
 pub fn start_native_video_recording(
     config: RecordingConfig,
@@ -147,7 +165,7 @@ pub fn start_native_video_recording(
             .map_err(|e| MediaError::Recording(format!("create recording dir failed: {e}")))?;
     }
 
-    let display_opt = Some(config.display_id);
+    let display_opt = normalize_recording_display_id(config.display_id);
     let probe_frame = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
         capture_display_region(display_opt, config.region)
             .map_err(|e| MediaError::Recording(e.to_string()))?
@@ -444,25 +462,37 @@ pub fn convert_video_to_gif_native(
     max_width: u32,
 ) -> MediaResult<(PathBuf, u32, u32, usize)> {
     let probe = probe_video_native(input_path)?;
-    let duration_ms = probe.duration_ms.max(u64::from(max_seconds) * 1000);
+    let duration_ms = resolve_gif_source_duration_ms(probe.duration_ms, max_seconds);
     let timestamps = compute_gif_sample_timestamps_ms(duration_ms, max_seconds, fps);
     if timestamps.is_empty() {
         return Err(MediaError::Gif("视频时长为 0，无法转换为 GIF".to_string()));
     }
 
-    let mut frames: Vec<RgbaFrame> = Vec::with_capacity(timestamps.len());
+    #[cfg(target_os = "windows")]
+    let raw_frames = windows_impl::extract_frames_rgba_batch(input_path, &timestamps, max_width)?;
+
+    #[cfg(not(target_os = "windows"))]
+    let raw_frames: Vec<RgbaFrame> = {
+        let mut collected = Vec::with_capacity(timestamps.len());
+        for ts in timestamps {
+            if let Ok(frame) = extract_cover_rgba_native(input_path, ts, max_width) {
+                collected.push(frame);
+            }
+        }
+        collected
+    };
+
+    let mut frames: Vec<RgbaFrame> = Vec::with_capacity(raw_frames.len());
     let mut target_w: u32 = 0;
     let mut target_h: u32 = 0;
 
-    for ts in timestamps {
-        if let Ok(frame) = extract_cover_rgba_native(input_path, ts, max_width) {
-            if target_w == 0 {
-                target_w = frame.width;
-                target_h = frame.height;
-            }
-            let normalized = resize_rgba_bilinear(&frame, target_w, target_h);
-            frames.push(normalized);
+    for frame in raw_frames {
+        if target_w == 0 {
+            target_w = frame.width;
+            target_h = frame.height;
         }
+        let normalized = resize_rgba_bilinear(&frame, target_w, target_h);
+        frames.push(normalized);
     }
 
     if frames.is_empty() {
@@ -589,7 +619,7 @@ mod macos_impl {
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let mut active_pts_ms: i64 = 0;
         let mut last_tick = Instant::now();
-        let display_opt = Some(config.display_id);
+        let display_opt = normalize_recording_display_id(config.display_id);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let frame_start = Instant::now();
@@ -758,15 +788,20 @@ mod windows_impl {
                 MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
                 MFVideoFormat_RGB32, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
                 MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-                MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
+                MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
             },
-            System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+            System::Com::{
+                CoInitializeEx, CoUninitialize, StructuredStorage::PropVariantToUInt64,
+                COINIT_MULTITHREADED,
+            },
         },
     };
 
     const MF_API_VERSION: u32 = 0x0002_0070;
     const MF_STARTUP_FULL_FLAG: u32 = 0;
     const MF_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+    const MF_MEDIASOURCE_STREAM: u32 = 0xFFFF_FFFF;
     const MF_READERF_ENDOFSTREAM_FLAG: u32 = 0x0000_0002;
     const MF_INTERLACE_PROGRESSIVE: u32 = 2;
 
@@ -815,7 +850,7 @@ mod windows_impl {
         ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
     }
 
-    unsafe fn create_sink_writer(
+    unsafe fn create_sink_writer_with_codec(
         output_path: &Path,
         width: u32,
         height: u32,
@@ -906,6 +941,27 @@ mod windows_impl {
         Ok((writer, stream_index))
     }
 
+    /// Creates a hardware-accelerated SinkWriter, gracefully falling back from HEVC to H.264
+    /// on Windows machines without Microsoft's paid HEVC Video Extensions installed.
+    unsafe fn create_sink_writer(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+    ) -> MediaResult<(IMFSinkWriter, u32)> {
+        match create_sink_writer_with_codec(output_path, width, height, fps, bitrate, use_hevc) {
+            Ok(pair) => Ok(pair),
+            Err(hevc_err) if use_hevc => {
+                let _ = fs::remove_file(output_path);
+                create_sink_writer_with_codec(output_path, width, height, fps, bitrate, false)
+                    .map_err(|_| hevc_err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Writes an RGBA frame into an `IMFSample` formatted as top-down RGB32 (BGRA, positive stride).
     unsafe fn write_rgba_sample(
         writer: &IMFSinkWriter,
@@ -980,8 +1036,9 @@ mod windows_impl {
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let frame_dur_hns: i64 = 10_000_000 / i64::from(fps.max(1));
         let mut active_ms: i64 = 0;
+        let mut frames_written: u64 = 0;
         let mut last_tick = Instant::now();
-        let display_opt = Some(config.display_id);
+        let display_opt = normalize_recording_display_id(config.display_id);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
@@ -1008,12 +1065,19 @@ mod windows_impl {
                 unsafe {
                     write_rgba_sample(&writer, stream_index, &scaled, pts_hns, frame_dur_hns)?;
                 }
+                frames_written = frames_written.saturating_add(1);
             }
 
             let spent = tick.elapsed();
             if spent < interval {
                 thread::sleep(interval - spent);
             }
+        }
+
+        if frames_written == 0 {
+            drop(writer);
+            let _ = fs::remove_file(&output_path);
+            return Err(MediaError::Recording("未录制到有效画面帧".to_string()));
         }
 
         unsafe {
@@ -1114,12 +1178,108 @@ mod windows_impl {
         RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
     }
 
+    /// O(1) MP4 metadata probe reading native stream dimensions & `MF_PD_DURATION` directly,
+    /// falling back to a lightweight compressed-sample timestamp scan (zero RGB32 frame decoding).
     pub fn probe_video(input_path: &Path, file_size_bytes: u64) -> MediaResult<VideoProbeInfo> {
         let _mf = MfSessionGuard::start()?;
-        let (reader, w, h, _bottom_up) = unsafe { create_rgb32_reader(input_path)? };
-        let mut last_ts_hns: i64 = 0;
+        let (w, h, duration_ms) = unsafe {
+            let wide = path_to_wide_null(input_path);
+            let reader: IMFSourceReader =
+                MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(|e| {
+                    MediaError::Probe(format!("MFCreateSourceReaderFromURL failed: {e}"))
+                })?;
+
+            let native_type = reader
+                .GetNativeMediaType(MF_FIRST_VIDEO_STREAM, 0)
+                .map_err(|e| MediaError::Probe(format!("GetNativeMediaType failed: {e}")))?;
+            let packed = native_type
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map_err(|e| MediaError::Probe(format!("GetUINT64 MF_MT_FRAME_SIZE failed: {e}")))?;
+            let (raw_w, raw_h) = unpack_u32_pair(packed);
+
+            let mut dur_ms: u64 = reader
+                .GetPresentationAttribute(MF_MEDIASOURCE_STREAM, &MF_PD_DURATION)
+                .ok()
+                .and_then(|pv| PropVariantToUInt64(&pv).ok())
+                .map(|hns| hns / 10_000)
+                .unwrap_or(0);
+
+            if dur_ms == 0 {
+                // Lightweight compressed-sample fallback (no RGB32 software decode)
+                let mut last_ts_hns: i64 = 0;
+                loop {
+                    let mut flags: u32 = 0;
+                    let mut ts: i64 = 0;
+                    let mut sample: Option<IMFSample> = None;
+                    if reader
+                        .ReadSample(
+                            MF_FIRST_VIDEO_STREAM,
+                            0,
+                            None,
+                            Some(std::ptr::from_mut(&mut flags)),
+                            Some(std::ptr::from_mut(&mut ts)),
+                            Some(std::ptr::from_mut(&mut sample)),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if ts > last_ts_hns {
+                        last_ts_hns = ts;
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        break;
+                    }
+                }
+                dur_ms = (last_ts_hns.max(0) / 10_000) as u64;
+            }
+            (raw_w.max(2), raw_h.max(2), dur_ms)
+        };
+
+        Ok(VideoProbeInfo {
+            path: input_path.to_path_buf(),
+            duration_ms,
+            width: w,
+            height: h,
+            file_size_bytes,
+        })
+    }
+
+    fn scale_frame_to_max_width(frame: RgbaFrame, max_width: u32) -> RgbaFrame {
+        if max_width > 0 && frame.width > max_width {
+            let scale = f64::from(max_width) / f64::from(frame.width);
+            let dst_h = ((f64::from(frame.height) * scale).round() as u32).max(2);
+            resize_rgba_bilinear(&frame, max_width, dst_h)
+        } else {
+            frame
+        }
+    }
+
+    /// Single-pass O(N) batch frame extractor for Windows MP4 -> GIF conversion.
+    /// Opens `IMFSourceReader` ONCE instead of reopening for each timestamp.
+    pub fn extract_frames_rgba_batch(
+        input_path: &Path,
+        timestamps_ms: &[u64],
+        max_width: u32,
+    ) -> MediaResult<Vec<RgbaFrame>> {
+        if timestamps_ms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _mf = MfSessionGuard::start()?;
+        let (reader, w, h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+
+        let mut sorted_targets: Vec<i64> = timestamps_ms
+            .iter()
+            .map(|&ms| (ms as i64) * 10_000)
+            .collect();
+        sorted_targets.sort_unstable();
+
+        let mut out: Vec<RgbaFrame> = Vec::with_capacity(sorted_targets.len());
+        let mut target_idx = 0usize;
+        let mut last_sample: Option<IMFSample> = None;
+
         unsafe {
-            loop {
+            while target_idx < sorted_targets.len() {
                 let mut flags: u32 = 0;
                 let mut ts: i64 = 0;
                 let mut sample: Option<IMFSample> = None;
@@ -1132,22 +1292,39 @@ mod windows_impl {
                         Some(std::ptr::from_mut(&mut ts)),
                         Some(std::ptr::from_mut(&mut sample)),
                     )
-                    .map_err(|e| MediaError::Probe(format!("ReadSample probe failed: {e}")))?;
-                if ts > last_ts_hns {
-                    last_ts_hns = ts;
+                    .map_err(|e| MediaError::Probe(format!("ReadSample batch failed: {e}")))?;
+
+                if let Some(smp) = sample {
+                    if ts >= sorted_targets[target_idx] {
+                        let decoded = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
+                        let resized = scale_frame_to_max_width(decoded, max_width);
+                        while target_idx < sorted_targets.len() && ts >= sorted_targets[target_idx]
+                        {
+                            out.push(resized.clone());
+                            target_idx += 1;
+                        }
+                    }
+                    last_sample = Some(smp);
                 }
+
                 if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
                     break;
                 }
             }
+
+            if target_idx < sorted_targets.len() {
+                if let Some(smp) = last_sample {
+                    let decoded = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
+                    let resized = scale_frame_to_max_width(decoded, max_width);
+                    while target_idx < sorted_targets.len() {
+                        out.push(resized.clone());
+                        target_idx += 1;
+                    }
+                }
+            }
         }
-        Ok(VideoProbeInfo {
-            path: input_path.to_path_buf(),
-            duration_ms: (last_ts_hns.max(0) / 10_000) as u64,
-            width: w,
-            height: h,
-            file_size_bytes,
-        })
+
+        Ok(out)
     }
 
     pub fn extract_frame_rgba(
@@ -1155,49 +1332,10 @@ mod windows_impl {
         timestamp_ms: u64,
         max_width: u32,
     ) -> MediaResult<RgbaFrame> {
-        let _mf = MfSessionGuard::start()?;
-        let (reader, w, h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
-        let target_hns = (timestamp_ms as i64) * 10_000;
-        let mut best_frame: Option<RgbaFrame> = None;
-
-        unsafe {
-            loop {
-                let mut flags: u32 = 0;
-                let mut ts: i64 = 0;
-                let mut sample: Option<IMFSample> = None;
-                reader
-                    .ReadSample(
-                        MF_FIRST_VIDEO_STREAM,
-                        0,
-                        None,
-                        Some(std::ptr::from_mut(&mut flags)),
-                        Some(std::ptr::from_mut(&mut ts)),
-                        Some(std::ptr::from_mut(&mut sample)),
-                    )
-                    .map_err(|e| MediaError::Probe(format!("ReadSample extract failed: {e}")))?;
-
-                if let Some(smp) = sample {
-                    let frame = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
-                    best_frame = Some(frame);
-                    if ts >= target_hns {
-                        break;
-                    }
-                }
-                if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
-                    break;
-                }
-            }
-        }
-
-        let frame = best_frame
-            .ok_or_else(|| MediaError::Probe("no video frames decoded from MP4".to_string()))?;
-        if max_width > 0 && frame.width > max_width {
-            let scale = f64::from(max_width) / f64::from(frame.width);
-            let dst_h = ((f64::from(frame.height) * scale).round() as u32).max(2);
-            Ok(resize_rgba_bilinear(&frame, max_width, dst_h))
-        } else {
-            Ok(frame)
-        }
+        let mut batch = extract_frames_rgba_batch(input_path, &[timestamp_ms], max_width)?;
+        batch
+            .pop()
+            .ok_or_else(|| MediaError::Probe("no video frames decoded from MP4".to_string()))
     }
 
     pub fn transcode_mp4(
@@ -1245,5 +1383,23 @@ mod windows_impl {
                 .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gif_source_duration_does_not_pad_short_clips() {
+        assert_eq!(resolve_gif_source_duration_ms(2_000, 8), 2_000);
+        assert_eq!(resolve_gif_source_duration_ms(15_000, 8), 15_000);
+        assert_eq!(resolve_gif_source_duration_ms(0, 8), 8_000);
+    }
+
+    #[test]
+    fn recording_display_id_zero_maps_to_none_for_true_primary_monitor() {
+        assert_eq!(normalize_recording_display_id(0), None);
+        assert_eq!(normalize_recording_display_id(2), Some(2));
     }
 }

@@ -5,10 +5,13 @@
     copyTextToClipboard,
     frameUrl,
     getActiveOcrResult,
+    getAppSettings,
     pinFrame,
+    resolveSaveTargetPath,
+    saveTextFile,
     subscribeEvent,
   } from '../lib/api';
-  import type { OcrResultData } from '../lib/types';
+  import { previewFilenameTemplate, type OcrResultData } from '../lib/types';
 
   let result = $state<OcrResultData | null>(null);
   let editableText = $state('');
@@ -41,12 +44,22 @@
   }
 
   onMount(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void (async () => {
       await loadResult();
-      unlisten = await subscribeEvent('ocr-result-updated', loadResult);
+      if (disposed) return;
+      const fn = await subscribeEvent('ocr-result-updated', () => {
+        if (!disposed) void loadResult();
+      });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     })();
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   });
@@ -58,15 +71,24 @@
     }, 2600);
   }
 
-  function handleExportTxt(): void {
-    const blob = new Blob([editableText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `PinShot_OCR_${Date.now()}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showNotice('已导出 .txt 文本文件');
+  async function handleExportTxt(): Promise<void> {
+    try {
+      const st = await getAppSettings();
+      const baseName = previewFilenameTemplate(st.filenameTemplate, 'ocr');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        'txt',
+        '文本文档'
+      );
+      if (targetPath === null) {
+        return;
+      }
+      const saved = await saveTextFile(editableText, targetPath, 'ocr');
+      showNotice(saved ? `已保存文本文件：${saved}` : '已导出 .txt 文本文件');
+    } catch (err) {
+      showNotice(`导出文本失败：${String(err)}`);
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
@@ -112,8 +134,12 @@
             aria-label="将识别原图创建为桌面置顶贴图"
             onclick={async () => {
               if (!result) return;
-              await pinFrame(result.sourceFrameId);
-              showNotice('已将原图置顶贴图');
+              try {
+                await pinFrame(result.sourceFrameId);
+                showNotice('已将原图置顶贴图');
+              } catch (err) {
+                showNotice(`贴图失败：${String(err)}`);
+              }
             }}
           >
             📌 贴图原图

@@ -640,6 +640,138 @@ runSection('f', 'Strict isolation from sibling HarmonyOS pinshot/ repo', () => {
 });
 
 // ============================================================================
+// (g) Real-Runtime Regression Guards (v1.0.1+: Version, CORS/URI, Capabilities, WKWebView, HUD Drag)
+// ============================================================================
+runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS/URI, WKWebView, HUD drag)', () => {
+  // 1. APP_VERSION parity across ui/src/lib/types.ts & crates/pinshot-core/src/types.rs
+  const uiTypesPath = path.join(ROOT, 'ui/src/lib/types.ts');
+  if (fs.existsSync(uiTypesPath) && workspaceVersion) {
+    const uiTypesRaw = readUtf8(uiTypesPath);
+    const m = uiTypesRaw.match(/\bAPP_VERSION(?:\s*:\s*string)?\s*=\s*['"]([^'"]+)['"]/);
+    if (!m) {
+      addError(uiTypesPath, 1, 'ui-app-version-missing', 'ui/src/lib/types.ts must export APP_VERSION');
+    } else if (m[1] !== workspaceVersion) {
+      addError(
+        uiTypesPath,
+        lineNumberAt(uiTypesRaw, m.index),
+        'app-version-mismatch',
+        `ui/src/lib/types.ts APP_VERSION='${m[1]}' does not match Cargo workspace version '${workspaceVersion}'`
+      );
+    }
+  }
+
+  const coreTypesPath = path.join(ROOT, 'crates/pinshot-core/src/types.rs');
+  if (fs.existsSync(coreTypesPath) && workspaceVersion) {
+    const coreTypesRaw = readUtf8(coreTypesPath);
+    const usesCargoEnv = /pub\s+const\s+APP_VERSION\s*:\s*&str\s*=\s*env!\s*\(\s*"CARGO_PKG_VERSION"\s*\)/.test(coreTypesRaw);
+    if (!usesCargoEnv) {
+      const m = coreTypesRaw.match(/pub\s+const\s+APP_VERSION\s*:\s*&str\s*=\s*"([^"]+)"/);
+      if (!m) {
+        addError(coreTypesPath, 1, 'core-app-version-missing', 'crates/pinshot-core/src/types.rs must define APP_VERSION');
+      } else if (m[1] !== workspaceVersion) {
+        addError(
+          coreTypesPath,
+          lineNumberAt(coreTypesRaw, m.index),
+          'app-version-mismatch',
+          `crates/pinshot-core/src/types.rs APP_VERSION="${m[1]}" does not match Cargo workspace version "${workspaceVersion}"`
+        );
+      }
+    }
+  }
+
+  // 2. capabilities/default.json must include core:webview:default and opener:default
+  const capPath = path.join(ROOT, 'src-tauri/capabilities/default.json');
+  if (fs.existsSync(capPath)) {
+    try {
+      const cap = JSON.parse(readUtf8(capPath));
+      const perms = Array.isArray(cap.permissions) ? cap.permissions : [];
+      for (const reqPerm of ['core:webview:default', 'opener:default']) {
+        const hasPerm = perms.some((p) => (typeof p === 'string' ? p === reqPerm : p && p.identifier === reqPerm));
+        if (!hasPerm) {
+          addError(
+            capPath,
+            1,
+            'capability-permission-missing',
+            `capabilities/default.json permissions must include "${reqPerm}"`
+          );
+        }
+      }
+    } catch {
+      // JSON syntax error already reported in section (b)
+    }
+  }
+
+  // 3. Canonical custom URI host (pinshot://localhost/frame/ & http://pinshot.localhost/frame/) + Rust CORS header
+  const apiPath = path.join(ROOT, 'ui/src/lib/api.ts');
+  if (fs.existsSync(apiPath)) {
+    const apiRaw = readUtf8(apiPath);
+    if (!apiRaw.includes('pinshot://localhost/frame/')) {
+      addError(
+        apiPath,
+        1,
+        'custom-uri-macos-host',
+        'ui/src/lib/api.ts frameUrl() must use canonical "pinshot://localhost/frame/" for macOS/Linux WKWebView'
+      );
+    }
+    if (!apiRaw.includes('http://pinshot.localhost/frame/')) {
+      addError(
+        apiPath,
+        1,
+        'custom-uri-windows-host',
+        'ui/src/lib/api.ts frameUrl() must use "http://pinshot.localhost/frame/" for Windows WebView2'
+      );
+    }
+  }
+
+  const tauriLibPath = path.join(ROOT, 'src-tauri/src/lib.rs');
+  if (fs.existsSync(tauriLibPath)) {
+    const libRaw = readUtf8(tauriLibPath);
+    if (!/Access-Control-Allow-Origin/i.test(libRaw)) {
+      addError(
+        tauriLibPath,
+        1,
+        'custom-uri-cors-missing',
+        'src-tauri/src/lib.rs pinshot URI scheme handler must return Access-Control-Allow-Origin header to prevent tainted Canvas2D'
+      );
+    }
+  }
+
+  // 4. Ban <a ... download> / .download = blob download anti-pattern (broken in macOS WKWebView)
+  // 5. Ban unfiltered onmousedown={() => startWindowDragging()} swallowing interactive child <button> clicks
+  const blobDownloadRe = /<a\b[^>]*\bdownload\b|\b\.download\s*=|setAttribute\s*\(\s*['"]download['"]/g;
+  const unfilteredDragRe = /onmousedown\s*=\s*\{\s*\(\s*\)\s*=>\s*(?:void\s+)?startWindowDragging\s*\(\s*\)\s*\}/g;
+
+  for (const uf of uiFiles) {
+    if (uf.includes('__tests__') || uf.endsWith('.test.ts') || uf.endsWith('.spec.ts')) continue;
+    const raw = readUtf8(uf);
+
+    blobDownloadRe.lastIndex = 0;
+    let dm;
+    while ((dm = blobDownloadRe.exec(raw)) !== null) {
+      addError(
+        uf,
+        lineNumberAt(raw, dm.index),
+        'wkwebview-blob-download-banned',
+        'Do not use <a download> / .download = for file export (silently fails on macOS WKWebView); use native saveTextFile() / Tauri file commands'
+      );
+    }
+
+    if (uf.endsWith('.svelte')) {
+      unfilteredDragRe.lastIndex = 0;
+      let gm;
+      while ((gm = unfilteredDragRe.exec(raw)) !== null) {
+        addError(
+          uf,
+          lineNumberAt(raw, gm.index),
+          'unfiltered-window-drag-handler',
+          'Unfiltered onmousedown={() => startWindowDragging()} swallows child button/input clicks; pass MouseEvent and ignore target.closest("button, input, select, textarea, a")'
+        );
+      }
+    }
+  }
+});
+
+// ============================================================================
 // Report Summary
 // ============================================================================
 const elapsedMs = Date.now() - startTime;

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.0.1';
 export const DEVELOPER_LEGAL_ENTITY = '包头市青山区精诚科创网络科技工作室';
 export const DEVELOPER_CREDIT_CODE = '92150204MA7N301753';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
@@ -92,6 +92,8 @@ export interface CaptureSessionData {
   sessionId: string;
   frameId: string;
   displayId: number;
+  displayOriginX?: number;
+  displayOriginY?: number;
   screenWidthPx: number;
   screenHeightPx: number;
   scaleFactor: number;
@@ -130,6 +132,7 @@ export interface PinWindowMeta {
   flipHorizontal: boolean;
   grayscale: boolean;
   isTextCard: boolean;
+  cardText?: string;
 }
 
 export type ImageExportFormat = 'png' | 'jpeg' | 'webp';

@@ -9,15 +9,16 @@
     getPinMeta,
     openExternalUrl,
     reAnnotatePin,
+    resolveSaveTargetPath,
     runOcrOnFrame,
     savePinImage,
     scanQrOnFrame,
     setPinClickThrough,
-    startWindowDragging,
+    startWindowDragFromEvent,
     subscribeEvent,
     updatePinTransform,
   } from '../lib/api';
-  import type { PinWindowMeta, QrScanResultData } from '../lib/types';
+  import { previewFilenameTemplate, type PinWindowMeta, type QrScanResultData } from '../lib/types';
 
   interface Props {
     pinId: string;
@@ -47,20 +48,36 @@
   }
 
   onMount(() => {
+    let disposed = false;
     let un1: (() => void) | null = null;
     let un2: (() => void) | null = null;
 
     void (async () => {
       await refreshMeta();
-      un1 = await subscribeEvent<PinWindowMeta>('pin-updated', (updated) => {
-        if (updated && updated.pinId === pinId) {
+      if (disposed) return;
+      const fn1 = await subscribeEvent<PinWindowMeta>('pin-updated', (updated) => {
+        if (!disposed && updated && updated.pinId === pinId) {
           meta = updated;
         }
       });
-      un2 = await subscribeEvent('pins-updated', refreshMeta);
+      if (disposed) {
+        fn1();
+        return;
+      }
+      un1 = fn1;
+
+      const fn2 = await subscribeEvent('pins-updated', () => {
+        if (!disposed) void refreshMeta();
+      });
+      if (disposed) {
+        fn2();
+      } else {
+        un2 = fn2;
+      }
     })();
 
     return () => {
+      disposed = true;
       if (un1) un1();
       if (un2) un2();
       if (badgeTimer) clearTimeout(badgeTimer);
@@ -128,20 +145,51 @@
 
   async function handleCopy(): Promise<void> {
     if (!meta) return;
-    await copyPinImage(meta.pinId);
-    flashHud('已复制贴图');
+    try {
+      if (meta.isTextCard && meta.cardText) {
+        await copyTextToClipboard(meta.cardText);
+        flashHud('已复制贴图文字');
+      } else {
+        await copyPinImage(meta.pinId);
+        flashHud('已复制贴图');
+      }
+    } catch (err) {
+      flashHud(String(err));
+    }
+  }
+
+  async function handleCopyTextOnly(): Promise<void> {
+    if (!meta?.cardText) return;
+    try {
+      await copyTextToClipboard(meta.cardText);
+      flashHud('已复制文字内容');
+    } catch (err) {
+      flashHud(String(err));
+    }
   }
 
   async function handleSave(withBeautify: boolean): Promise<void> {
     if (!meta) return;
-    let beautify = undefined;
-    if (withBeautify) {
+    try {
       const st = await getAppSettings();
-      beautify = { ...st.beautifyConfig, enabled: true };
-    }
-    const saved = await savePinImage(meta.pinId, undefined, beautify);
-    if (saved) {
-      flashHud(withBeautify ? '美化图已保存' : '已保存文件');
+      const beautify = withBeautify ? { ...st.beautifyConfig, enabled: true } : undefined;
+      const ext = withBeautify ? 'png' : st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
+      const baseName = previewFilenameTemplate(st.filenameTemplate, withBeautify ? 'beautify' : 'pin');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        ext,
+        `${ext.toUpperCase()} 图片`
+      );
+      if (targetPath === null) {
+        return;
+      }
+      const saved = await savePinImage(meta.pinId, targetPath, beautify);
+      if (saved) {
+        flashHud(withBeautify ? '美化图已保存' : '已保存文件');
+      }
+    } catch (err) {
+      flashHud(`保存失败：${String(err)}`);
     }
   }
 
@@ -215,13 +263,15 @@
     onwheel={handleWheel}
     oncontextmenu={(e) => {
       e.preventDefault();
-      menuPos = { x: Math.min(e.clientX, window.innerWidth - 170), y: Math.min(e.clientY, window.innerHeight - 240) };
+      const clampedX = Math.max(4, Math.min(e.clientX, window.innerWidth - 176));
+      const clampedY = Math.max(4, Math.min(e.clientY, window.innerHeight - 280));
+      menuPos = { x: clampedX, y: clampedY };
       menuOpen = true;
     }}
   >
     {#if meta.collapsed}
       <!-- Compact Collapsed Title Chip -->
-      <div class="collapsed-bar hud-glass" role="presentation" onmousedown={() => startWindowDragging()}>
+      <div class="collapsed-bar hud-glass" role="presentation" onmousedown={startWindowDragFromEvent}>
         <span>📌 贴图 · {Math.round(meta.scale * 100)}%</span>
         <div class="collapsed-btns">
           <button
@@ -243,27 +293,37 @@
         </div>
       </div>
     {:else}
-      <!-- Edge-to-Edge Pinned Image (Drag Anywhere) -->
+      <!-- Edge-to-Edge Pinned Image or Native-Font Text Card (Drag Anywhere) -->
       <div
         class="img-stage"
         role="presentation"
         onmousedown={(e) => {
-          if (e.button === 0) {
-            menuOpen = false;
-            void startWindowDragging();
-          }
+          menuOpen = false;
+          startWindowDragFromEvent(e);
         }}
         ondblclick={handleToggleCollapse}
       >
-        <img
-          src={frameUrl(meta.frameId)}
-          alt="桌面置顶贴图内容"
-          class="pin-img"
-          draggable="false"
-          style:opacity={meta.opacity}
-          style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
-          style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
-        />
+        {#if meta.isTextCard && meta.cardText}
+          <div
+            class="text-pin-card"
+            style:opacity={meta.opacity}
+            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
+            style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
+          >
+            <div class="text-pin-head">📝 剪贴板文字贴图</div>
+            <pre class="text-pin-body selectable">{meta.cardText}</pre>
+          </div>
+        {:else}
+          <img
+            src={frameUrl(meta.frameId)}
+            alt="桌面置顶贴图内容"
+            class="pin-img"
+            draggable="false"
+            style:opacity={meta.opacity}
+            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
+            style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
+          />
+        {/if}
       </div>
 
       {#if meta.clickThrough}
@@ -276,6 +336,9 @@
 
       {#if hovered && !meta.clickThrough}
         <div class="hover-bar hud-glass" role="toolbar" aria-label="贴图快捷操作栏">
+          {#if meta.isTextCard && meta.cardText}
+            <button type="button" class="micro-btn primary" aria-label="复制文字贴图内容" onclick={handleCopyTextOnly}>复制文字</button>
+          {/if}
           <button type="button" class="micro-btn" aria-label="二次标注此贴图" onclick={() => meta && reAnnotatePin(meta.pinId)}>标注</button>
           <button type="button" class="micro-btn" aria-label="一键美化保存此贴图" onclick={() => handleSave(true)}>美化</button>
           <button type="button" class="micro-btn" aria-label="复制贴图到剪贴板" onclick={handleCopy}>复制</button>
@@ -326,6 +389,9 @@
 
       {#if menuOpen}
         <div class="ctx-menu hud-glass" style:left="{menuPos.x}px" style:top="{menuPos.y}px" role="menu">
+          {#if meta.isTextCard && meta.cardText}
+            <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleCopyTextOnly(); }}>复制文字内容</button>
+          {/if}
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleCopy(); }}>复制图片 (Ctrl+C)</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleSave(false); }}>保存文件 (Ctrl+S)</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleSave(true); }}>一键美化保存</button>
@@ -381,6 +447,37 @@
     object-fit: contain;
     display: block;
     user-select: none;
+  }
+
+  .text-pin-card {
+    width: 100%;
+    height: 100%;
+    padding: 14px 16px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .text-pin-head {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--brand-text);
+    flex-shrink: 0;
+  }
+
+  .text-pin-body {
+    margin: 0;
+    flex: 1;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-primary);
   }
 
   .collapsed-bar {

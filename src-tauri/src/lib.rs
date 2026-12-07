@@ -230,22 +230,42 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // Zero-Base64 binary frame protocol: pinshot://frame/<id>
+        // Zero-Base64 binary frame protocol: pinshot://localhost/frame/<id> & http://pinshot.localhost/frame/<id>
         .register_uri_scheme_protocol("pinshot", |ctx, request| {
+            if request.method() == tauri::http::Method::OPTIONS {
+                return tauri::http::Response::builder()
+                    .status(204)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "*")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+
             let uri = request.uri().to_string();
             let app = ctx.app_handle();
             if let Some(frame_id) = extract_frame_id_from_uri(&uri) {
-                let png_opt = app
-                    .try_state::<AppState>()
-                    .and_then(|st| st.frames.lock().ok().and_then(|fs| fs.encode_png(&frame_id)));
-                if let Some(png_bytes) = png_opt {
-                    return tauri::http::Response::builder()
-                        .status(200)
-                        .header("Content-Type", "image/png")
-                        .header("Cache-Control", "no-store")
-                        .header("Access-Control-Allow-Origin", "*")
-                        .body(png_bytes)
-                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                if let Some(st) = app.try_state::<AppState>() {
+                    if let Some(png_bytes) =
+                        st.frames.lock().ok().and_then(|fs| fs.encode_png(&frame_id))
+                    {
+                        return tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", "image/png")
+                            .header("Cache-Control", "no-store")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(png_bytes)
+                            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                    }
+                    if let Some((disk_bytes, mime)) = st.resolve_history_media_bytes(&frame_id) {
+                        return tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "no-store")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(disk_bytes)
+                            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                    }
                 }
             }
             tauri::http::Response::builder()
@@ -276,6 +296,9 @@ pub fn run() {
             if consented {
                 let managed = app.state::<AppState>();
                 let _ = apply_registered_hotkeys(app.handle(), &managed);
+                if std::env::args().any(|arg| arg == "--minimized") {
+                    windows::hide_main_window(app.handle());
+                }
             }
             Ok(())
         })
@@ -283,11 +306,23 @@ pub fn run() {
             WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == windows::WINDOW_MAIN {
                     let app = window.app_handle();
-                    let min_to_tray = app
+                    let should_hide = app
                         .try_state::<AppState>()
-                        .and_then(|s| s.settings.lock().ok().map(|cfg| cfg.minimize_to_tray_on_close))
-                        .unwrap_or(true);
-                    if min_to_tray {
+                        .map(|s| {
+                            let consented = s
+                                .privacy_consent
+                                .lock()
+                                .map(|c| c.accepted)
+                                .unwrap_or(false);
+                            let min_to_tray = s
+                                .settings
+                                .lock()
+                                .map(|cfg| cfg.minimize_to_tray_on_close)
+                                .unwrap_or(true);
+                            consented && min_to_tray
+                        })
+                        .unwrap_or(false);
+                    if should_hide {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -380,6 +415,7 @@ pub fn run() {
             commands::tools::scan_qr_on_png,
             commands::tools::get_active_qr_result,
             commands::tools::copy_text_to_clipboard,
+            commands::tools::save_text_file,
             commands::tools::beautify_png_preview,
             commands::tools::list_history,
             commands::tools::delete_history_item,
@@ -413,6 +449,7 @@ pub fn run() {
             commands::settings::build_support_diagnostics,
             commands::settings::copy_support_diagnostics,
             commands::settings::show_main_window,
+            commands::settings::exit_application,
         ])
         .run(tauri::generate_context!())
         .expect("error while running 瞬贴 PinShot Desktop");
@@ -424,6 +461,10 @@ mod tests {
 
     #[test]
     fn extract_frame_id_supports_both_macos_scheme_and_windows_localhost() {
+        assert_eq!(
+            extract_frame_id_from_uri("pinshot://localhost/frame/cap_12345?t=1"),
+            Some("cap_12345".to_string())
+        );
         assert_eq!(
             extract_frame_id_from_uri("pinshot://frame/cap_12345"),
             Some("cap_12345".to_string())

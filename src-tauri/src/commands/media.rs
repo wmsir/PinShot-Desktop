@@ -15,6 +15,7 @@ use pinshot_platform::{
 };
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 fn ensure_pro_or_paywall(app: &AppHandle, state: &AppState, feature: ProFeatureKey, label: &str) -> Result<(), String> {
@@ -48,7 +49,13 @@ pub fn start_scroll_capture(
         .map(|s| s.max_scroll_height_px)
         .unwrap_or(16000);
 
-    let session = ActiveScrollSession::start(display_id, region, max_h, auto_scroll.unwrap_or(true))?;
+    let session = ActiveScrollSession::start(
+        display_id,
+        region,
+        max_h,
+        auto_scroll.unwrap_or(true),
+        Arc::clone(&state.frames),
+    )?;
     let progress = session.progress_snapshot();
     if let Ok(mut guard) = state.scroll_session.lock() {
         if let Some(prev) = guard.take() {
@@ -135,7 +142,8 @@ pub fn finish_scroll_capture(
                 .lock()
                 .map_err(|_| "frames lock poisoned".to_string())?
                 .insert_pinned(frame, "scroll_pin");
-            let meta = create_and_open_pin(&app, &state, frame_id.clone(), w, h, None, false)?;
+            let meta =
+                create_and_open_pin(&app, &state, frame_id.clone(), w, h, None, false, None)?;
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
                 success: true,
@@ -242,6 +250,11 @@ pub fn get_gif_recording_state(state: State<'_, AppState>) -> Result<GifRecordin
         if let Some(rec) = rec_guard.as_ref() {
             st.frame_count = rec.frame_count();
             st.elapsed_ms = rec.elapsed_ms();
+            if st.status == GifRecordingStatus::Recording && st.frame_count > 0 {
+                let est_w = u64::from(st.region.width.clamp(64, 720));
+                let est_h = u64::from(st.region.height.clamp(64, 720));
+                st.estimated_bytes = ((est_w * est_h) / 8).max(4096) * u64::from(st.frame_count);
+            }
         }
     }
     Ok(st)
@@ -264,9 +277,10 @@ pub fn stop_gif_recording(
     let (gif_path, w, h, frame_count) = recorder.stop().map_err(|e| e.to_string())?;
     let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
+    let hist_id = format!("gif_{}", uuid::Uuid::new_v4().simple());
     let item = CaptureHistoryItem {
-        id: format!("gif_{}", uuid::Uuid::new_v4().simple()),
-        frame_id: String::new(),
+        id: hist_id.clone(),
+        frame_id: hist_id,
         file_path: gif_path.to_string_lossy().into_owned(),
         title: format!("区域 GIF 动图 ({frame_count} 帧)"),
         kind: CaptureHistoryKind::Gif,
@@ -453,9 +467,14 @@ pub fn stop_screen_recording(
     }
 
     let video_path_str = probe.path.to_string_lossy().into_owned();
+    let rec_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
     let hist = CaptureHistoryItem {
-        id: format!("rec_{}", uuid::Uuid::new_v4().simple()),
-        frame_id: String::new(),
+        id: rec_id.clone(),
+        frame_id: if cover_path_str.is_empty() {
+            String::new()
+        } else {
+            rec_id
+        },
         file_path: video_path_str.clone(),
         title: format!("高清录屏 ({}×{})", probe.width, probe.height),
         kind: CaptureHistoryKind::Recording,
@@ -622,7 +641,7 @@ pub fn extract_active_video_cover(
             .lock()
             .map_err(|_| "frames lock poisoned".to_string())?
             .insert_pinned(frame.clone(), "cover_pin");
-        let _ = create_and_open_pin(&app, &state, fid, w, h, None, false)?;
+        let _ = create_and_open_pin(&app, &state, fid, w, h, None, false, None)?;
     }
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
@@ -695,9 +714,10 @@ pub fn convert_active_video_to_gif(
         .map_err(|e| e.to_string())?;
     let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
+    let vgif_id = format!("vgif_{}", uuid::Uuid::new_v4().simple());
     state.record_history_item(CaptureHistoryItem {
-        id: format!("vgif_{}", uuid::Uuid::new_v4().simple()),
-        frame_id: String::new(),
+        id: vgif_id.clone(),
+        frame_id: vgif_id,
         file_path: gif_path.to_string_lossy().into_owned(),
         title: format!("录屏转 GIF ({frames} 帧)"),
         kind: CaptureHistoryKind::Gif,

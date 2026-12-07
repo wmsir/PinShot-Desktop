@@ -245,7 +245,7 @@ pub fn render_beautified_rgba(
         let positions: Vec<(usize, usize)> = match config.watermark.position.as_str() {
             "top_right" => vec![(cw.saturating_sub(140), 22)],
             "bottom_left" => vec![(22, ch.saturating_sub(32))],
-            "tile" => {
+            "tile" | "center_tile" => {
                 let mut pts = Vec::new();
                 let mut yy = 36usize;
                 while yy < ch.saturating_sub(16) {
@@ -578,6 +578,33 @@ mod tests {
         let src = vec![200u8; 64 * 48 * 4];
         let (rendered, rw, rh) = render_beautified_rgba(&src, 64, 48, &cfg).expect("render");
         assert_eq!(rendered.len(), (rw * rh * 4) as usize);
+    }
+
+    #[test]
+    fn beautifier_watermark_center_tile_matches_tile_and_differs_from_bottom_right() {
+        let src = vec![32u8; 260 * 180 * 4];
+        let mut cfg_tile = BeautifyConfig::default();
+        cfg_tile.watermark.enabled = true;
+        cfg_tile.watermark.text = "瞬贴 PinShot".to_string();
+        cfg_tile.watermark.opacity = 0.45;
+        cfg_tile.watermark.position = "tile".to_string();
+
+        let mut cfg_center = cfg_tile.clone();
+        cfg_center.watermark.position = "center_tile".to_string();
+
+        let mut cfg_br = cfg_tile.clone();
+        cfg_br.watermark.position = "bottom_right".to_string();
+
+        let (img_tile, _, _) = render_beautified_rgba(&src, 260, 180, &cfg_tile).expect("tile");
+        let (img_center, _, _) =
+            render_beautified_rgba(&src, 260, 180, &cfg_center).expect("center_tile");
+        let (img_br, _, _) = render_beautified_rgba(&src, 260, 180, &cfg_br).expect("br");
+
+        assert_eq!(img_center, img_tile, "center_tile must match tile watermark layout");
+        assert_ne!(
+            img_center, img_br,
+            "center_tile must not fall back to bottom_right"
+        );
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use crate::common::{now_epoch_ms, PlatformError, PlatformResult, RgbaFrame};
+use crate::common::{
+    compute_ocr_downscale_dims, now_epoch_ms, rescale_ocr_bounds, resize_rgba_bilinear_platform,
+    PlatformError, PlatformResult, RgbaFrame,
+};
 use crate::PlatformPermissions;
 use pinshot_core::types::{OcrResultData, OcrTextBlock, RectArea};
 use std::time::Instant;
@@ -6,13 +9,36 @@ use windows::{
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
+    Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
 };
 
+struct ComMtaGuard {
+    initialized: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 pub fn check_permissions() -> PlatformPermissions {
+    let _com = ComMtaGuard::enter();
     PlatformPermissions {
         screen_capture_granted: true,
         accessibility_granted: true,
-        native_ocr_available: OcrEngine::TryCreateFromUserProfileLanguages().is_ok(),
+        native_ocr_available: create_windows_ocr_engine().is_ok(),
         platform_name: "windows".to_string(),
     }
 }
@@ -22,15 +48,27 @@ pub fn request_screen_capture_permission() -> bool {
 }
 
 /// Runs 0-MB native offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) directly from RGBA pixels.
+/// Automatically initializes COM MTA on worker threads and downscales frames exceeding `MaxImageDimension()`.
 pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> PlatformResult<OcrResultData> {
+    let _com = ComMtaGuard::enter();
     let started = Instant::now();
     if frame.width == 0 || frame.height == 0 {
         return Err(PlatformError::Ocr("empty RGBA frame for Windows OCR".to_string()));
     }
 
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
+    let (ocr_w, ocr_h) = compute_ocr_downscale_dims(frame.width, frame.height, max_dim);
+    let owned_scaled;
+    let ocr_frame: &RgbaFrame = if ocr_w != frame.width || ocr_h != frame.height {
+        owned_scaled = resize_rgba_bilinear_platform(frame, ocr_w, ocr_h);
+        &owned_scaled
+    } else {
+        frame
+    };
+
     // Convert RGBA8 -> BGRA8 expected by WinRT SoftwareBitmap::Bgra8
-    let mut bgra = vec![0u8; frame.rgba.len()];
-    for (src, dst) in frame
+    let mut bgra = vec![0u8; ocr_frame.rgba.len()];
+    for (src, dst) in ocr_frame
         .rgba
         .as_chunks::<4>()
         .0
@@ -55,8 +93,8 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
-        frame.width as i32,
-        frame.height as i32,
+        ocr_frame.width as i32,
+        ocr_frame.height as i32,
     )
     .map_err(|e| PlatformError::Ocr(format!("SoftwareBitmap creation failed: {e}")))?;
 
@@ -77,7 +115,14 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
             if text.trim().is_empty() {
                 continue;
             }
-            let bounds = compute_line_bounds(&line, frame.width, frame.height);
+            let raw_bounds = compute_line_bounds(&line, ocr_frame.width, ocr_frame.height);
+            let bounds = rescale_ocr_bounds(
+                raw_bounds,
+                ocr_frame.width,
+                ocr_frame.height,
+                frame.width,
+                frame.height,
+            );
             line_texts.push(text.clone());
             blocks.push(OcrTextBlock {
                 id: format!("win_ocr_{idx}"),

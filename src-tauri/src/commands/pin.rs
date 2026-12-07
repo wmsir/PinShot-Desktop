@@ -11,6 +11,7 @@ use pinshot_platform::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_and_open_pin(
     app: &AppHandle,
     state: &AppState,
@@ -19,6 +20,7 @@ pub fn create_and_open_pin(
     height: u32,
     rect: Option<RectArea>,
     is_text_card: bool,
+    card_text: Option<String>,
 ) -> Result<PinWindowMeta, String> {
     let pin_id = format!("pin_{}", uuid::Uuid::new_v4().simple());
     let window_label = format!("pin-{}", &pin_id[4..14]);
@@ -57,6 +59,7 @@ pub fn create_and_open_pin(
         flip_horizontal: false,
         grayscale: false,
         is_text_card,
+        card_text,
     };
 
     windows::open_pin_window(app, &meta)?;
@@ -65,6 +68,69 @@ pub fn create_and_open_pin(
     }
     let _ = app.emit("pins-updated", true);
     Ok(meta)
+}
+
+/// Computes physical pin window dimensions honoring both `scale` and 90°/270° rotation swaps.
+pub fn compute_pin_dimensions(
+    original_width: u32,
+    original_height: u32,
+    scale: f64,
+    rotation_deg: i32,
+) -> (u32, u32) {
+    let clamped = scale.clamp(0.2, 4.0);
+    let quarter = ((rotation_deg % 360) + 360) % 360;
+    let (bw, bh) = if quarter == 90 || quarter == 270 {
+        (original_height, original_width)
+    } else {
+        (original_width, original_height)
+    };
+    let w = ((f64::from(bw) * clamped).round() as u32).max(80);
+    let h = ((f64::from(bh) * clamped).round() as u32).max(60);
+    (w, h)
+}
+
+/// Updates an existing pin's backing image frame in place after re-annotation (no duplicate window or free-limit hit).
+pub fn replace_existing_pin_frame(
+    app: &AppHandle,
+    state: &AppState,
+    pin_id: &str,
+    new_frame: RgbaFrame,
+) -> Result<PinWindowMeta, String> {
+    let (new_w, new_h) = (new_frame.width.max(1), new_frame.height.max(1));
+    let new_frame_id = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_pinned(new_frame, "pin");
+
+    let (old_frame_id, updated) = {
+        let mut pins = state
+            .pins
+            .lock()
+            .map_err(|_| "pins lock poisoned".to_string())?;
+        let meta = pins
+            .iter_mut()
+            .find(|p| p.pin_id == pin_id)
+            .ok_or_else(|| "原置顶贴图已关闭，请重新贴图".to_string())?;
+        let old_id = std::mem::replace(&mut meta.frame_id, new_frame_id);
+        meta.original_width = new_w;
+        meta.original_height = new_h;
+        let (tw, th) = compute_pin_dimensions(new_w, new_h, meta.scale, meta.rotation_deg);
+        meta.width = tw;
+        meta.height = th;
+        meta.is_text_card = false;
+        meta.card_text = None;
+        (old_id, meta.clone())
+    };
+
+    if old_frame_id != updated.frame_id {
+        if let Ok(mut store) = state.frames.lock() {
+            store.remove(&old_frame_id);
+        }
+    }
+    windows::update_pin_window_geometry(app, &updated);
+    let _ = app.emit("pins-updated", true);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -110,7 +176,7 @@ pub fn pin_from_clipboard(
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
                 .insert_pinned(frame, "pin");
-            create_and_open_pin(&app, &state, frame_id, w, h, None, false)
+            create_and_open_pin(&app, &state, frame_id, w, h, None, false, None)
         }
         ClipboardPayload::Text(text) => {
             let frame = render_text_card_rgba(&text);
@@ -120,7 +186,7 @@ pub fn pin_from_clipboard(
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
                 .insert_pinned(frame, "pin_text");
-            create_and_open_pin(&app, &state, frame_id, w, h, None, true)
+            create_and_open_pin(&app, &state, frame_id, w, h, None, true, Some(text))
         }
         ClipboardPayload::Empty => Err("系统剪贴板中没有可贴图的图片或文本".to_string()),
     }
@@ -154,7 +220,16 @@ pub fn pin_frame(
             .ok_or_else(|| "目标贴图帧不存在或已释放".to_string())?;
         (frame.width, frame.height)
     };
-    create_and_open_pin(&app, &state, frame_id, w, h, rect, is_text_card.unwrap_or(false))
+    create_and_open_pin(
+        &app,
+        &state,
+        frame_id,
+        w,
+        h,
+        rect,
+        is_text_card.unwrap_or(false),
+        None,
+    )
 }
 
 #[tauri::command]
@@ -179,23 +254,24 @@ pub fn update_pin_transform(
         .find(|p| p.pin_id == pin_id)
         .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
 
+    if let Some(rot) = rotation_deg {
+        meta.rotation_deg = ((rot % 360) + 360) % 360;
+    }
     if let Some(s) = scale {
-        let clamped = s.clamp(0.2, 4.0);
-        meta.scale = clamped;
-        let quarter = ((meta.rotation_deg % 360) + 360) % 360;
-        let (bw, bh) = if quarter == 90 || quarter == 270 {
-            (meta.original_height, meta.original_width)
-        } else {
-            (meta.original_width, meta.original_height)
-        };
-        meta.width = ((f64::from(bw) * clamped).round() as u32).max(80);
-        meta.height = ((f64::from(bh) * clamped).round() as u32).max(60);
+        meta.scale = s.clamp(0.2, 4.0);
+    }
+    if scale.is_some() || rotation_deg.is_some() {
+        let (tw, th) = compute_pin_dimensions(
+            meta.original_width,
+            meta.original_height,
+            meta.scale,
+            meta.rotation_deg,
+        );
+        meta.width = tw;
+        meta.height = th;
     }
     if let Some(op) = opacity {
         meta.opacity = op.clamp(0.2, 1.0);
-    }
-    if let Some(rot) = rotation_deg {
-        meta.rotation_deg = ((rot % 360) + 360) % 360;
     }
     if let Some(flip) = flip_horizontal {
         meta.flip_horizontal = flip;
@@ -555,4 +631,18 @@ pub fn toggle_pin_group_visibility(
     let _ = app.emit("pin-groups-updated", true);
     let _ = app.emit("pins-updated", true);
     Ok(next_visible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_dimensions_swap_width_and_height_at_90_and_270_degrees() {
+        assert_eq!(compute_pin_dimensions(600, 300, 1.0, 0), (600, 300));
+        assert_eq!(compute_pin_dimensions(600, 300, 1.0, 90), (300, 600));
+        assert_eq!(compute_pin_dimensions(600, 300, 1.0, 180), (600, 300));
+        assert_eq!(compute_pin_dimensions(600, 300, 0.5, 270), (150, 300));
+        assert_eq!(compute_pin_dimensions(600, 300, 1.0, -90), (300, 600));
+    }
 }

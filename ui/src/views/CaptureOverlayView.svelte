@@ -25,6 +25,7 @@
     getEntitlementStatus,
     openExternalUrl,
     openPaywall,
+    resolveSaveTargetPath,
     runSmartAutoRedact,
     scanQrOnPng,
     startGifRecording,
@@ -33,10 +34,12 @@
     subscribeEvent,
   } from '../lib/api';
   import { formatRgbSample } from '../lib/colorUtils';
+  import { applyAspectRatioToRect } from '../lib/toolbarLayout';
   import {
     createDefaultAppSettings,
     createDefaultBeautifyConfig,
     createDefaultEntitlementStatus,
+    previewFilenameTemplate,
     type AppSettings,
     type AspectRatioPreset,
     type BeautifyConfig,
@@ -101,6 +104,13 @@
 
   // Text input overlay
   let textDraft = $state<{ x: number; y: number; value: string } | null>(null);
+  let textAreaEl = $state<HTMLTextAreaElement | null>(null);
+
+  $effect(() => {
+    if (textDraft && textAreaEl) {
+      textAreaEl.focus();
+    }
+  });
 
   // Panels & feedback
   let showBeautifyPanel = $state(false);
@@ -227,6 +237,9 @@
       }
       redrawOverlay();
     };
+    img.onerror = () => {
+      showNotice('载入截图画面失败，请按 Esc 重试');
+    };
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }
 
@@ -336,6 +349,7 @@
   });
 
   onMount(() => {
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
     const onResize = (): void => {
       viewportW = window.innerWidth;
@@ -356,6 +370,7 @@
           getEntitlementStatus(),
           getActiveCaptureSession(),
         ]);
+        if (disposed) return;
         settings = st;
         beautifyConfig = { ...st.beautifyConfig };
         entitlement = ent;
@@ -365,26 +380,33 @@
       } catch {
         // Prewarmed idle state
       }
+      if (disposed) return;
 
-      unlisteners.push(
-        await subscribeEvent<CaptureSessionData | boolean>('capture-session-updated', async (next) => {
+      const subs = await Promise.all([
+        subscribeEvent<CaptureSessionData | boolean>('capture-session-updated', async (next) => {
+          if (disposed) return;
           if (next && typeof next === 'object' && 'frameId' in next) {
             loadSessionFrame(next);
           } else {
             const fresh = await getActiveCaptureSession();
-            if (fresh) loadSessionFrame(fresh);
+            if (!disposed && fresh) loadSessionFrame(fresh);
           }
         }),
-        await subscribeEvent('capture-session-cleared', () => {
-          clearAllSessionState();
+        subscribeEvent('capture-session-cleared', () => {
+          if (!disposed) clearAllSessionState();
         }),
-        await subscribeEvent('entitlement-updated', async () => {
-          entitlement = await getEntitlementStatus();
-        })
-      );
+        subscribeEvent('entitlement-updated', async () => {
+          if (!disposed) entitlement = await getEntitlementStatus();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }
     })();
 
     return () => {
+      disposed = true;
       window.removeEventListener('resize', onResize);
       for (const fn of unlisteners) fn();
       if (noticeTimer) clearTimeout(noticeTimer);
@@ -622,11 +644,29 @@
       if (resizingEdge.includes('n')) top = Math.min(bottom - 16, r.y + dy);
       if (resizingEdge.includes('s')) bottom = Math.max(top + 16, r.y + r.height + dy);
 
+      let nextW = Math.max(16, Math.round(Math.min(viewportW, right) - Math.max(0, left)));
+      let nextH = Math.max(16, Math.round(Math.min(viewportH, bottom) - Math.max(0, top)));
+
+      // Enforce aspect ratio lock on corner resize handles
+      const isCorner = resizingEdge.length === 2;
+      if (isCorner && aspectRatio !== 'free') {
+        const ratio = aspectRatio === '16:9' ? 16 / 9 : aspectRatio === '4:3' ? 4 / 3 : 1;
+        nextH = Math.max(16, Math.round(nextW / ratio));
+        if (resizingEdge.includes('n')) {
+          top = Math.max(0, bottom - nextH);
+          nextH = Math.max(16, Math.round(bottom - top));
+          nextW = Math.max(16, Math.round(nextH * ratio));
+        }
+        if (resizingEdge.includes('w')) {
+          left = Math.max(0, right - nextW);
+        }
+      }
+
       selection = {
-        x: Math.max(0, Math.round(left)),
-        y: Math.max(0, Math.round(top)),
-        width: Math.max(16, Math.round(Math.min(viewportW, right) - Math.max(0, left))),
-        height: Math.max(16, Math.round(Math.min(viewportH, bottom) - Math.max(0, top))),
+        x: Math.max(0, Math.min(viewportW - 16, Math.round(left))),
+        y: Math.max(0, Math.min(viewportH - 16, Math.round(top))),
+        width: Math.min(viewportW - Math.max(0, Math.round(left)), nextW),
+        height: Math.min(viewportH - Math.max(0, Math.round(top)), nextH),
       };
       return;
     }
@@ -761,6 +801,45 @@
     return exportAnnotatedSelectionPng(baseCanvas, selection, annotations, dpr, imageStageRect);
   }
 
+  function handleSelectAspectRatio(ratio: AspectRatioPreset): void {
+    aspectRatio = ratio;
+    if (selection && ratio !== 'free') {
+      const targetRatio = ratio === '16:9' ? 16 / 9 : ratio === '4:3' ? 4 / 3 : 1;
+      selection = applyAspectRatioToRect(selection, targetRatio, viewportW, viewportH);
+    }
+  }
+
+  /**
+   * Returns display-local physical pixel coordinates inside the captured monitor frame
+   * (matches `capture_display_region(display_id, region)` on both primary & secondary monitors).
+   */
+  function computePhysicalRegionForSelection(): RectArea {
+    if (!selection) {
+      return { x: 0, y: 0, width: 1, height: 1 };
+    }
+    if (baseCanvas && frameLoaded) {
+      const m = computeExportCropMapping(
+        baseCanvas.width,
+        baseCanvas.height,
+        selection,
+        dpr,
+        imageStageRect
+      );
+      return {
+        x: m.sx,
+        y: m.sy,
+        width: m.sw,
+        height: m.sh,
+      };
+    }
+    return {
+      x: Math.round(selection.x * dpr),
+      y: Math.round(selection.y * dpr),
+      width: Math.max(1, Math.round(selection.width * dpr)),
+      height: Math.max(1, Math.round(selection.height * dpr)),
+    };
+  }
+
   async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr'): Promise<void> {
     if (!selection) return;
     if (textDraft) commitTextDraft();
@@ -769,6 +848,23 @@
       if (!ok) return;
     }
     try {
+      let targetPath: string | undefined = undefined;
+      if (action === 'save') {
+        const useBeautify = showBeautifyPanel && isPro;
+        const ext = useBeautify ? 'png' : settings.exportFormat === 'jpeg' ? 'jpg' : settings.exportFormat;
+        const baseName = previewFilenameTemplate(settings.filenameTemplate, useBeautify ? 'beautify' : 'shot');
+        const picked = await resolveSaveTargetPath(
+          settings.autoSaveToDownloadDir,
+          baseName,
+          ext,
+          `${ext.toUpperCase()} 图片`
+        );
+        if (picked === null) {
+          return;
+        }
+        targetPath = picked;
+      }
+
       const pngBytes = await buildCurrentPng();
       const pixelRect: RectArea = {
         x: Math.round(selection.x * dpr),
@@ -781,6 +877,7 @@
         pngBytes,
         rect: pixelRect,
         beautify: showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined,
+        targetPath,
       });
       if (!res.success && res.message) {
         showNotice(res.message);
@@ -859,55 +956,55 @@
     if (!selection || !session) return;
     const ok = await requireProPreservingCapture('long_screenshot');
     if (!ok) return;
-    const region: RectArea = {
-      x: Math.round(selection.x * dpr),
-      y: Math.round(selection.y * dpr),
-      width: Math.round(selection.width * dpr),
-      height: Math.round(selection.height * dpr),
-    };
-    await cancelCapture();
-    await startScrollCapture(region, session.displayId, true);
+    try {
+      const region = computePhysicalRegionForSelection();
+      const dispId = session.displayId;
+      await cancelCapture();
+      await startScrollCapture(region, dispId, true);
+    } catch (err) {
+      showNotice(`启动滚动长截图失败：${String(err)}`);
+    }
   }
 
   async function handleStartGif(): Promise<void> {
     if (!selection || !session) return;
     const ok = await requireProPreservingCapture('screen_record');
     if (!ok) return;
-    const region: RectArea = {
-      x: Math.round(selection.x * dpr),
-      y: Math.round(selection.y * dpr),
-      width: Math.round(selection.width * dpr),
-      height: Math.round(selection.height * dpr),
-    };
-    await cancelCapture();
-    await startGifRecording(region, session.displayId);
+    try {
+      const region = computePhysicalRegionForSelection();
+      const dispId = session.displayId;
+      await cancelCapture();
+      await startGifRecording(region, dispId);
+    } catch (err) {
+      showNotice(`启动区域 GIF 录制失败：${String(err)}`);
+    }
   }
 
   async function handleStartRecord(): Promise<void> {
     if (!selection || !session) return;
     const ok = await requireProPreservingCapture('screen_record');
     if (!ok) return;
-    const region: RectArea = {
-      x: Math.round(selection.x * dpr),
-      y: Math.round(selection.y * dpr),
-      width: Math.round(selection.width * dpr),
-      height: Math.round(selection.height * dpr),
-    };
-    await cancelCapture();
-    await startScreenRecording({
-      isRegion: true,
-      region,
-      videoWidth: region.width,
-      videoHeight: region.height,
-      frameRate: settings.recordingFps,
-      videoBitrate: 8_000_000,
-      recordSystemAudio: settings.recordingSystemAudio,
-      recordMicrophone: settings.recordingMicrophone,
-      displayId: session.displayId,
-      codecPreset: settings.videoCodecPreset,
-      qualityPreset: settings.videoQualityPreset,
-      countdownSeconds: settings.recordCountdownSeconds,
-    });
+    try {
+      const region = computePhysicalRegionForSelection();
+      const dispId = session.displayId;
+      await cancelCapture();
+      await startScreenRecording({
+        isRegion: true,
+        region,
+        videoWidth: region.width,
+        videoHeight: region.height,
+        frameRate: settings.recordingFps,
+        videoBitrate: 8_000_000,
+        recordSystemAudio: settings.recordingSystemAudio,
+        recordMicrophone: settings.recordingMicrophone,
+        displayId: dispId,
+        codecPreset: settings.videoCodecPreset,
+        qualityPreset: settings.videoQualityPreset,
+        countdownSeconds: settings.recordCountdownSeconds,
+      });
+    } catch (err) {
+      showNotice(`启动区域录屏失败：${String(err)}`);
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
@@ -1050,7 +1147,7 @@
           class="ratio-btn"
           class:active={aspectRatio === ratio}
           aria-label={`选区宽高比：${ratio === 'free' ? '自由' : ratio}`}
-          onclick={() => (aspectRatio = ratio as AspectRatioPreset)}
+          onclick={() => handleSelectAspectRatio(ratio as AspectRatioPreset)}
         >
           {ratio === 'free' ? '自由' : ratio}
         </button>
@@ -1132,6 +1229,7 @@
   <!-- Inline Text Annotation Editor -->
   {#if textDraft}
     <textarea
+      bind:this={textAreaEl}
       class="inline-text"
       style:left="{textDraft.x}px"
       style:top="{textDraft.y}px"

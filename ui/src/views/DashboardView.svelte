@@ -37,12 +37,14 @@
     openExternalUrl,
     openLocalImageForAnnotation,
     openVideoExportStudio,
+    pickLocalExecutablePath,
     pickLocalImagePath,
     pinFromClipboard,
     pinHistoryItem,
     reAnnotatePin,
     reEditHistoryItem,
     requestScreenCapturePermission,
+    resolveSaveTargetPath,
     runOcrOnFrame,
     saveAppSettings,
     setAutostartEnabled,
@@ -67,6 +69,7 @@
     LANDING_PAGE_URL,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
+    previewFilenameTemplate,
     type AppSettings,
     type CaptureHistoryItem,
     type ColorSwatchItem,
@@ -200,49 +203,64 @@
   }
 
   onMount(() => {
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
+
+    const register = (fn: () => void): void => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisteners.push(fn);
+      }
+    };
 
     void (async () => {
       try {
         await refreshAll();
       } catch (err) {
-        notify(`初始化状态失败：${errText(err)}`);
+        if (!disposed) notify(`初始化状态失败：${errText(err)}`);
       }
+      if (disposed) return;
 
-      unlisteners.push(
-        await subscribeEvent('pins-updated', async () => {
-          pins = await listPins();
+      const subs = await Promise.all([
+        subscribeEvent('pins-updated', async () => {
+          if (!disposed) pins = await listPins();
         }),
-        await subscribeEvent('pin-groups-updated', async () => {
-          pinGroups = await listPinGroups();
+        subscribeEvent('pin-groups-updated', async () => {
+          if (!disposed) pinGroups = await listPinGroups();
         }),
-        await subscribeEvent('history-updated', async () => {
+        subscribeEvent('history-updated', async () => {
+          if (disposed) return;
           history = await listHistory();
-          settings = await getAppSettings();
+          if (!disposed) settings = await getAppSettings();
         }),
-        await subscribeEvent('swatches-updated', async () => {
-          swatches = await getColorSwatches();
+        subscribeEvent('swatches-updated', async () => {
+          if (!disposed) swatches = await getColorSwatches();
         }),
-        await subscribeEvent('qr-result-updated', async () => {
-          qrResult = await getActiveQrResult();
+        subscribeEvent('qr-result-updated', async () => {
+          if (!disposed) qrResult = await getActiveQrResult();
         }),
-        await subscribeEvent('entitlement-updated', async () => {
+        subscribeEvent('entitlement-updated', async () => {
+          if (disposed) return;
           entitlement = await getEntitlementStatus();
-          funnelMetrics = await getLocalFunnelMetrics();
+          if (!disposed) funnelMetrics = await getLocalFunnelMetrics();
         }),
-        await subscribeEvent('settings-updated', async () => {
+        subscribeEvent('settings-updated', async () => {
+          if (disposed) return;
           settings = await getAppSettings();
-          applyThemePreference(settings.themeMode);
+          if (!disposed) applyThemePreference(settings.themeMode);
         }),
-        await subscribeEvent('privacy-consent-updated', async () => {
-          consent = await getPrivacyConsent();
-        })
-      );
+        subscribeEvent('privacy-consent-updated', async () => {
+          if (!disposed) consent = await getPrivacyConsent();
+        }),
+      ]);
+      for (const fn of subs) register(fn);
 
       // Native Tauri v2 OS file drag-and-drop listener
-      if (isTauriRuntime()) {
+      if (!disposed && isTauriRuntime()) {
         try {
           const unDrop = await getCurrentWindow().onDragDropEvent((event) => {
+            if (disposed) return;
             if (event.payload.type === 'enter' || event.payload.type === 'over') {
               dropActive = true;
             } else if (event.payload.type === 'leave') {
@@ -255,7 +273,7 @@
               }
             }
           });
-          unlisteners.push(unDrop);
+          register(unDrop);
         } catch {
           // Non-fatal in headless env
         }
@@ -263,6 +281,7 @@
     })();
 
     return () => {
+      disposed = true;
       for (const fn of unlisteners) fn();
       if (toastTimer) clearTimeout(toastTimer);
     };
@@ -381,6 +400,18 @@
   ): Promise<void> {
     stitching = true;
     try {
+      const ext = settings.exportFormat === 'jpeg' ? 'jpg' : settings.exportFormat;
+      const baseName = previewFilenameTemplate(settings.filenameTemplate, 'stitch');
+      const targetPath = await resolveSaveTargetPath(
+        settings.autoSaveToDownloadDir,
+        baseName,
+        ext,
+        `${ext.toUpperCase()} 拼图`
+      );
+      if (targetPath === null) {
+        stitching = false;
+        return;
+      }
       const res = await stitchHistoryItems({
         historyIds: itemIds,
         options: {
@@ -391,6 +422,7 @@
           backgroundColor: '#F8FAFC',
         },
         action: 'save',
+        targetPath,
       });
       notify(res.message || '多图拼图已生成');
       history = await listHistory();
@@ -950,6 +982,7 @@
         onUpdateHotkey={handleUpdateHotkey}
         onResetHotkeys={handleResetHotkeys}
         onInstallFfmpeg={handleInstallFfmpeg}
+        onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
         onCheckUpdate={() => {
           void openExternalUrl(LANDING_PAGE_URL);

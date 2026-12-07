@@ -5,13 +5,14 @@ use crate::commands::pin::create_and_open_pin;
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    decode_qr_from_rgba, detect_pii_in_ocr_blocks, render_beautified_rgba, stitch_rgba_frames,
-    BeautifyConfig, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, MultiStitchOptions,
-    OcrResultData, PiiMatchItem, PinWindowMeta, ProFeatureKey, QrScanResultData,
+    decode_qr_from_rgba, detect_pii_in_ocr_blocks, format_export_file_name,
+    render_beautified_rgba, stitch_rgba_frames, BeautifyConfig, CaptureHistoryItem,
+    CaptureHistoryKind, CaptureSessionData, MultiStitchOptions, OcrResultData, PiiMatchItem,
+    PinWindowMeta, ProFeatureKey, QrScanResultData,
 };
 use pinshot_platform::{
     copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text, decode_image_bytes,
-    decode_image_file, recognize_rgba_offline, RgbaFrame,
+    decode_image_file, recognize_rgba_offline, save_bytes_to_download_dir, RgbaFrame,
 };
 use std::fs;
 use std::path::Path;
@@ -33,10 +34,7 @@ pub fn run_ocr_on_frame(
     }
 
     let frame = state
-        .frames
-        .lock()
-        .map_err(|_| "frames lock poisoned".to_string())?
-        .get(&frame_id)
+        .load_frame_or_history(&frame_id)
         .ok_or_else(|| "源图像帧不存在或已释放".to_string())?;
 
     let result = recognize_rgba_offline(&frame, &frame_id).map_err(|e| e.to_string())?;
@@ -126,10 +124,7 @@ pub fn scan_qr_on_frame(
     frame_id: String,
 ) -> Result<QrScanResultData, String> {
     let frame = state
-        .frames
-        .lock()
-        .map_err(|_| "frames lock poisoned".to_string())?
-        .get(&frame_id)
+        .load_frame_or_history(&frame_id)
         .ok_or_else(|| "源图像帧不存在或已释放".to_string())?;
     let res = decode_qr_from_rgba(&frame.rgba, frame.width, frame.height);
     if let Ok(mut active) = state.active_qr.lock() {
@@ -166,6 +161,37 @@ pub fn get_active_qr_result(state: State<'_, AppState>) -> Result<Option<QrScanR
 #[tauri::command]
 pub fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     platform_copy_text(&text).map_err(|e| format!("复制文本失败: {e}"))
+}
+
+#[tauri::command]
+pub fn save_text_file(
+    state: State<'_, AppState>,
+    content: String,
+    target_path: Option<String>,
+    prefix: Option<String>,
+) -> Result<String, String> {
+    if let Some(path_str) = target_path {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            fs::write(trimmed, content.as_bytes()).map_err(|e| format!("写入文本文件失败: {e}"))?;
+            return Ok(trimmed.to_string());
+        }
+    }
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let tag = prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Text");
+    let base = format_export_file_name(&settings.filename_template, tag, None, None);
+    let file_name = format!("{base}.txt");
+    let saved = save_bytes_to_download_dir(content.as_bytes(), &file_name)
+        .map_err(|e| format!("保存文本文件失败: {e}"))?;
+    Ok(saved.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -298,7 +324,7 @@ pub fn pin_history_item(
         .lock()
         .map_err(|_| "frames lock poisoned".to_string())?
         .insert_pinned(frame, "hist_pin");
-    create_and_open_pin(&app, &state, fid, w, h, None, false)
+    create_and_open_pin(&app, &state, fid, w, h, None, false, None)
 }
 
 #[tauri::command]
@@ -380,7 +406,7 @@ pub fn stitch_history_items(
                 .lock()
                 .map_err(|_| "frames lock poisoned".to_string())?
                 .insert_pinned(stitched, "stitch_pin");
-            let meta = create_and_open_pin(&app, &state, fid.clone(), w, h, None, false)?;
+            let meta = create_and_open_pin(&app, &state, fid.clone(), w, h, None, false, None)?;
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
                 success: true,

@@ -4,12 +4,18 @@
     cancelScrollCapture,
     finishScrollCapture,
     frameUrl,
+    getAppSettings,
     getScrollProgress,
-    startWindowDragging,
+    resolveSaveTargetPath,
+    startWindowDragFromEvent,
     subscribeEvent,
     toggleScrollAuto,
   } from '../lib/api';
-  import { DEFAULT_MAX_SCROLL_HEIGHT_PX, type ScrollStitchProgress } from '../lib/types';
+  import {
+    DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    previewFilenameTemplate,
+    type ScrollStitchProgress,
+  } from '../lib/types';
 
   let progress = $state<ScrollStitchProgress>({
     sessionId: '',
@@ -30,14 +36,18 @@
 
   let busy = $state(false);
   let previewSeq = $state(0);
+  let errorTip = $state('');
 
   onMount(() => {
+    let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
 
     const refresh = async (): Promise<void> => {
+      if (disposed) return;
       try {
         const next = await getScrollProgress();
+        if (disposed) return;
         if (next.mergedFrames !== progress.mergedFrames) {
           previewSeq += 1;
         }
@@ -49,29 +59,59 @@
 
     void (async () => {
       await refresh();
-      unlisten = await subscribeEvent('scroll-hud-updated', refresh);
+      if (disposed) return;
+      const fn = await subscribeEvent('scroll-hud-updated', () => {
+        if (!disposed) void refresh();
+      });
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
       timer = setInterval(refresh, 400);
     })();
 
     return () => {
+      disposed = true;
       if (timer) clearInterval(timer);
       if (unlisten) unlisten();
     };
   });
 
   async function handleToggleAuto(): Promise<void> {
+    errorTip = '';
     try {
       progress = await toggleScrollAuto(!progress.autoScrollActive);
-    } catch {
-      // Fallback remains manual guided scroll
+    } catch (err) {
+      errorTip = String(err);
     }
   }
 
   async function handleFinish(action: 'save' | 'pin' | 'copy' | 'annotate'): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
-      await finishScrollCapture(action);
+      let targetPath: string | undefined = undefined;
+      if (action === 'save') {
+        const st = await getAppSettings();
+        const ext = st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
+        const baseName = previewFilenameTemplate(st.filenameTemplate, 'scroll');
+        const picked = await resolveSaveTargetPath(
+          st.autoSaveToDownloadDir,
+          baseName,
+          ext,
+          `${ext.toUpperCase()} 长截图`
+        );
+        if (picked === null) {
+          busy = false;
+          return;
+        }
+        targetPath = picked;
+      }
+      await finishScrollCapture(action, targetPath);
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -80,8 +120,11 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
       await cancelScrollCapture();
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -89,7 +132,7 @@
 </script>
 
 <div class="scroll-root hud-glass" role="region" aria-label="滚动长截图实时拼接悬浮面板">
-  <div class="head" role="presentation" onmousedown={() => startWindowDragging()}>
+  <div class="head" role="presentation" onmousedown={startWindowDragFromEvent}>
     <div class="title-row">
       <span class="dot"></span>
       <strong>滚动长截图拼接中</strong>
@@ -117,6 +160,10 @@
     <div class="sticky-badge">
       已自动剔除固定栏：顶栏 {progress.stickyHeaderPx}px · 底栏 {progress.stickyFooterPx}px
     </div>
+  {/if}
+
+  {#if errorTip}
+    <div class="err-banner" role="alert">{errorTip}</div>
   {/if}
 
   <div class="preview-box">
@@ -239,6 +286,14 @@
     border-radius: 6px;
     background: rgba(56, 189, 248, 0.16);
     color: #bae6fd;
+  }
+
+  .err-banner {
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(200, 30, 30, 0.85);
+    color: #ffffff;
   }
 
   .preview-box {

@@ -106,3 +106,103 @@ export function computeLoupePosition(
 
   return { x: Math.round(x), y: Math.round(y) };
 }
+
+export interface LoupeBlitRects {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+  empty: boolean;
+}
+
+/**
+ * Computes Safari/WKWebView-safe clamped source & destination rectangles for drawing a
+ * zoomed pixel grid around `(centerPx, centerPy)`. Guarantees `sx >= 0`, `sy >= 0`,
+ * `sx + sw <= sourceWidth`, and `sy + sh <= sourceHeight` so `ctx.drawImage` never
+ * fails or renders blank near screen edges while keeping the center pixel aligned.
+ */
+export function computeLoupeBlitRects(
+  centerPx: number,
+  centerPy: number,
+  sourceWidth: number,
+  sourceHeight: number,
+  sampleCells: number,
+  gridPx: number
+): LoupeBlitRects {
+  const safeSrcW = Math.max(0, Math.floor(sourceWidth));
+  const safeSrcH = Math.max(0, Math.floor(sourceHeight));
+  const cells = Math.max(1, Math.floor(sampleCells));
+  const outSize = Math.max(1, gridPx);
+
+  if (safeSrcW === 0 || safeSrcH === 0) {
+    return { sx: 0, sy: 0, sw: 0, sh: 0, dx: 0, dy: 0, dw: 0, dh: 0, empty: true };
+  }
+
+  const half = Math.floor(cells / 2);
+  const rawSx = Math.round(centerPx) - half;
+  const rawSy = Math.round(centerPy) - half;
+  const rawEx = rawSx + cells;
+  const rawEy = rawSy + cells;
+
+  const sx = Math.max(0, Math.min(safeSrcW, rawSx));
+  const sy = Math.max(0, Math.min(safeSrcH, rawSy));
+  const ex = Math.max(0, Math.min(safeSrcW, rawEx));
+  const ey = Math.max(0, Math.min(safeSrcH, rawEy));
+  const sw = ex - sx;
+  const sh = ey - sy;
+
+  if (sw <= 0 || sh <= 0) {
+    return { sx: 0, sy: 0, sw: 0, sh: 0, dx: 0, dy: 0, dw: 0, dh: 0, empty: true };
+  }
+
+  const cell = outSize / cells;
+  return {
+    sx,
+    sy,
+    sw,
+    sh,
+    dx: (sx - rawSx) * cell,
+    dy: (sy - rawSy) * cell,
+    dw: sw * cell,
+    dh: sh * cell,
+    empty: false,
+  };
+}
+
+/**
+ * Fits an existing selection rectangle cleanly to a target aspect ratio (`width / height`)
+ * while staying strictly clamped within `[0, viewportWidth] x [0, viewportHeight]`.
+ */
+export function applyAspectRatioToRect(
+  rect: BoxRect,
+  ratio: number,
+  viewportWidth: number,
+  viewportHeight: number
+): BoxRect {
+  if (!Number.isFinite(ratio) || ratio <= 0) {
+    return rect;
+  }
+  const maxW = Math.max(16, viewportWidth);
+  const maxH = Math.max(16, viewportHeight);
+  let width = Math.max(16, rect.width);
+  let height = Math.max(16, Math.round(width / ratio));
+
+  if (height > maxH) {
+    height = maxH;
+    width = Math.max(16, Math.round(height * ratio));
+  }
+  if (width > maxW) {
+    width = maxW;
+    height = Math.max(16, Math.round(width / ratio));
+  }
+
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const x = Math.max(0, Math.min(maxW - width, Math.round(cx - width / 2)));
+  const y = Math.max(0, Math.min(maxH - height, Math.round(cy - height / 2)));
+  return { x, y, width, height };
+}

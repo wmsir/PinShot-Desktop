@@ -4,7 +4,7 @@
     cancelScreenRecording,
     getRecordingState,
     pauseOrResumeRecording,
-    startWindowDragging,
+    startWindowDragFromEvent,
     stopScreenRecording,
     subscribeEvent,
   } from '../lib/api';
@@ -34,17 +34,24 @@
   });
 
   let busy = $state(false);
+  let errorTip = $state('');
 
   const isPaused = $derived(stateData.status === 'paused');
   const codecLabel = $derived(stateData.config.codecPreset === 'h265_mp4' ? 'H.265' : 'H.264');
 
   onMount(() => {
+    let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
 
     const refresh = async (): Promise<void> => {
+      if (disposed) return;
       try {
-        stateData = await getRecordingState();
+        const next = await getRecordingState();
+        if (!disposed) {
+          stateData = next;
+          if (next.errorMessage) errorTip = next.errorMessage;
+        }
       } catch {
         // Ignore transient poll errors
       }
@@ -52,11 +59,20 @@
 
     void (async () => {
       await refresh();
-      unlisten = await subscribeEvent('recorder-bar-updated', refresh);
+      if (disposed) return;
+      const fn = await subscribeEvent('recorder-bar-updated', () => {
+        if (!disposed) void refresh();
+      });
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
       timer = setInterval(refresh, 500);
     })();
 
     return () => {
+      disposed = true;
       if (timer) clearInterval(timer);
       if (unlisten) unlisten();
     };
@@ -65,8 +81,11 @@
   async function togglePause(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
       stateData = await pauseOrResumeRecording(!isPaused);
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -75,8 +94,11 @@
   async function handleStop(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
       await stopScreenRecording();
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -85,8 +107,11 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
+    errorTip = '';
     try {
       await cancelScreenRecording();
+    } catch (err) {
+      errorTip = String(err);
     } finally {
       busy = false;
     }
@@ -98,7 +123,7 @@
     <div
       class="drag-handle"
       role="presentation"
-      onmousedown={() => startWindowDragging()}
+      onmousedown={startWindowDragFromEvent}
     >
       <span class="rec-dot" class:paused={isPaused}></span>
       {#if stateData.status === 'countdown'}
@@ -147,6 +172,9 @@
       ✕
     </button>
   </div>
+  {#if errorTip}
+    <div class="err-tip" role="alert" title={errorTip}>{errorTip}</div>
+  {/if}
 </div>
 
 <style>
@@ -154,9 +182,23 @@
     width: 100%;
     height: 100%;
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 4px;
     padding: 4px;
+  }
+
+  .err-tip {
+    max-width: 96%;
+    padding: 2px 10px;
+    border-radius: 6px;
+    font-size: 11px;
+    background: rgba(200, 30, 30, 0.9);
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .pill {

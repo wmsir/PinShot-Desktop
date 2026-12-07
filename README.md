@@ -1,11 +1,11 @@
-# 瞬贴 PinShot 桌面版 (`v1.0.0`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
+# 瞬贴 PinShot 桌面版 (`v1.0.1`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具（同步支持 Linux 测试与开发），采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **包头市青山区精诚科创网络科技工作室** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，客服与退款协助：`admin@fwpt.cn`）。
 
 ## 核心架构优势
 
 - **极致轻量（~15 MB 安装包）**：不捆绑 Chromium 或 FFmpeg，直接调用操作系统原生能力实现硬解录屏、硬件转码与离线 OCR。
-- **< 40 ms 极速呼出截图**：后台预热透明无边框覆盖窗 + 零 Base64 自定义二进制协议 `pinshot://frame/<id>` 直出像素帧。
+- **< 40 ms 极速呼出截图**：后台预热透明无边框覆盖窗 + 零 Base64 自定义二进制协议 `pinshot://localhost/frame/<id>`（Windows WebView2 映射 `http://pinshot.localhost/frame/<id>`）直出像素帧。
 - **0 MB 离线原生 OCR**：Windows 调用系统 `Windows.Media.Ocr`（WinRT），macOS 调用 Apple `Vision` (`VNRecognizeTextRequest`)，零额外模型下载、100% 本地离线不上传画面。
 - **零 FFmpeg 原生硬件视频管线 + 按需扩展插件**：开箱即用支持 H.264 / H.265 区域/全屏录屏、暂停/继续、720p 压缩、封面提取与 MP4 转循环 GIF；如需 WebM (VP9)、MOV、MP3 抽音等进阶格式，可在设置中按需下载经 SHA-256 校验的独立 FFmpeg 扩展插件。
 
@@ -14,7 +14,7 @@
 | 能力模块 | 核心特性 | 版本权益 |
 | :--- | :--- | :--- |
 | **精准截屏 & 本地图片标注** | 多显示器区域冻帧截图、OS 窗口树实时吸附 + 像素智能吸附、比例锁定、方向键 `1px`/`10px` 微调、打开或拖入本地图片标注、延迟截图 | 永久免费 |
-| **常用标注与手动打码** | 矩形、椭圆、箭头、直线、画笔、带高对比胶囊底衬的文字、像素标尺测距（快捷键 `M`）、**手动马赛克与模糊打码**；全套点选移动/缩放/撤销重做 | 永久免费 |
+| **常用标注与手动打码** | 矩形、椭圆、箭头、直线、画笔、带高对比胶囊底衬的文字、像素标尺测距（快捷键 `9`）、**手动马赛克与模糊打码**；全套点选移动/缩放/撤销重做 | 永久免费 |
 | **多格式导出 & 下载目录直存** | 支持 **PNG / JPEG / WebP** 导出、自定义文件命名模板、一键直存 `Downloads/PinShot` 目录 | 永久免费 |
 | **取色器 & 离线屏幕扫码** | 120fps 16× 放大镜取色（HEX / RGB / HSL + 16 色历史色板）、纯本地离线二维码识别（URL 安全校验跳转、Wi-Fi 密码复制、纯文本提取） | 永久免费 |
 | **独立置顶贴图与鼠标穿透** | 独立无边框置顶窗（主窗口最小化到托盘后贴图仍持久置顶）、滚轮缩放、透明调节、旋转/镜像/灰阶、原生 `set_ignore_cursor_events` 鼠标穿透（`Ctrl+Shift+T` 一键解除）、分组管理与剪贴板一键贴图 | 免费 1 张 / Pro 无限张与分组穿透 |
