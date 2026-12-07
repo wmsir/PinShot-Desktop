@@ -78,7 +78,7 @@ pub fn compute_pin_dimensions(
     rotation_deg: i32,
 ) -> (u32, u32) {
     let clamped = scale.clamp(0.2, 4.0);
-    let quarter = ((rotation_deg % 360) + 360) % 360;
+    let quarter = rotation_deg.rem_euclid(360);
     let (bw, bh) = if quarter == 90 || quarter == 270 {
         (original_height, original_width)
     } else {
@@ -255,7 +255,7 @@ pub fn update_pin_transform(
         .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
 
     if let Some(rot) = rotation_deg {
-        meta.rotation_deg = ((rot % 360) + 360) % 360;
+        meta.rotation_deg = rot.rem_euclid(360);
     }
     if let Some(s) = scale {
         meta.scale = s.clamp(0.2, 4.0);
