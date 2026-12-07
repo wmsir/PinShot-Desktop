@@ -1,0 +1,1119 @@
+/**
+ * 瞬贴 PinShot Desktop — 120fps High-DPI Canvas2D Annotation Engine
+ *
+ * Supports all 13 tools:
+ *   select, rect, ellipse, arrow, line, pen, highlight, stepNumber,
+ *   text (with contrast pill backdrop), FREE mosaic & blur (true pixel redaction),
+ *   spotlight (4-rect non-overlapping dim-outside), and ruler (pixel dimension line).
+ *
+ * Pure geometric, pixel-processing, hit-testing, and Undo/Redo logic is fully
+ * decoupled from DOM globals so Vitest can test every tool headlessly.
+ */
+
+export type AnnotationToolId =
+  | 'select'
+  | 'rect'
+  | 'ellipse'
+  | 'arrow'
+  | 'line'
+  | 'pen'
+  | 'highlight'
+  | 'stepNumber'
+  | 'text'
+  | 'mosaic'
+  | 'blur'
+  | 'spotlight'
+  | 'ruler';
+
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
+export interface BoundsRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface AnnotationItem {
+  id: string;
+  tool: Exclude<AnnotationToolId, 'select'>;
+  color: string;
+  strokeWidth: number;
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  points: Vec2[];
+  text?: string;
+  stepNumber?: number;
+  fontSize?: number;
+  mosaicBlockSize?: number;
+  blurRadius?: number;
+}
+
+export type HandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'start' | 'end';
+
+export interface AnnotationHandle {
+  kind: HandleKind;
+  x: number;
+  y: number;
+}
+
+export interface HitTestResult {
+  itemId: string;
+  handle: HandleKind | null;
+}
+
+export interface RulerMetrics {
+  dx: number;
+  dy: number;
+  distancePx: number;
+  angleRad: number;
+  midX: number;
+  midY: number;
+  label: string;
+}
+
+export const ANNOTATION_COLORS: readonly string[] = [
+  '#EF4444',
+  '#F97316',
+  '#F59E0B',
+  '#10B981',
+  '#0EA5E9',
+  '#2563EB',
+  '#8B5CF6',
+  '#111827',
+  '#FFFFFF',
+];
+
+export const STROKE_WIDTH_PRESETS: readonly number[] = [2, 4, 6, 10];
+
+export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
+  return {
+    id: item.id,
+    tool: item.tool,
+    color: item.color,
+    strokeWidth: item.strokeWidth,
+    startX: item.startX,
+    startY: item.startY,
+    endX: item.endX,
+    endY: item.endY,
+    points: item.points.map((pt) => ({ x: pt.x, y: pt.y })),
+    text: item.text,
+    stepNumber: item.stepNumber,
+    fontSize: item.fontSize,
+    mosaicBlockSize: item.mosaicBlockSize,
+    blurRadius: item.blurRadius,
+  };
+}
+
+export function cloneAnnotationList(list: readonly AnnotationItem[]): AnnotationItem[] {
+  return list.map(cloneAnnotation);
+}
+
+/**
+ * Pure Undo/Redo history stack storing immutable snapshots of AnnotationItem[].
+ */
+export class AnnotationHistory {
+  private undoStack: AnnotationItem[][] = [];
+  private redoStack: AnnotationItem[][] = [];
+  private current: AnnotationItem[] = [];
+  private readonly maxDepth: number;
+
+  constructor(maxDepth: number = 80) {
+    this.maxDepth = Math.max(5, maxDepth);
+  }
+
+  get items(): AnnotationItem[] {
+    return cloneAnnotationList(this.current);
+  }
+
+  get canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  get canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  reset(initial: readonly AnnotationItem[] = []): void {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.current = cloneAnnotationList(initial);
+  }
+
+  commit(nextItems: readonly AnnotationItem[]): AnnotationItem[] {
+    this.undoStack.push(cloneAnnotationList(this.current));
+    if (this.undoStack.length > this.maxDepth) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+    this.current = cloneAnnotationList(nextItems);
+    return this.items;
+  }
+
+  undo(): AnnotationItem[] | null {
+    const prev = this.undoStack.pop();
+    if (!prev) {
+      return null;
+    }
+    this.redoStack.push(cloneAnnotationList(this.current));
+    this.current = prev;
+    return this.items;
+  }
+
+  redo(): AnnotationItem[] | null {
+    const next = this.redoStack.pop();
+    if (!next) {
+      return null;
+    }
+    this.undoStack.push(cloneAnnotationList(this.current));
+    this.current = next;
+    return this.items;
+  }
+}
+
+export function getNextStepNumber(items: readonly AnnotationItem[]): number {
+  let maxStep = 0;
+  for (const item of items) {
+    if (item.tool === 'stepNumber' && typeof item.stepNumber === 'number') {
+      if (item.stepNumber > maxStep) {
+        maxStep = item.stepNumber;
+      }
+    }
+  }
+  return maxStep + 1;
+}
+
+export function computeRulerMetrics(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  dpr: number = 1
+): RulerMetrics {
+  const dx = endX - startX;
+  const dy = endY - startY;
+  const distCss = Math.hypot(dx, dy);
+  const scale = dpr > 0 ? dpr : 1;
+  const distancePx = Math.round(distCss * scale);
+  const absDxPx = Math.round(Math.abs(dx) * scale);
+  const absDyPx = Math.round(Math.abs(dy) * scale);
+  const isAxisAligned = absDxPx <= 2 || absDyPx <= 2;
+  const label = isAxisAligned
+    ? `${distancePx} px`
+    : `${distancePx} px (${absDxPx}×${absDyPx})`;
+
+  return {
+    dx,
+    dy,
+    distancePx,
+    angleRad: Math.atan2(dy, dx),
+    midX: (startX + endX) / 2,
+    midY: (startY + endY) / 2,
+    label,
+  };
+}
+
+/**
+ * Partitions a canvas of size (canvasWidth x canvasHeight) into up to 4 exact
+ * non-overlapping rectangles around a highlighted spotlight region.
+ * Exact area conservation: sum(maskRects) + clampedSpotlightArea === canvasWidth * canvasHeight.
+ */
+export function computeSpotlightMaskRects(
+  canvasWidth: number,
+  canvasHeight: number,
+  spotlight: BoundsRect
+): BoundsRect[] {
+  const cw = Math.max(0, Math.round(canvasWidth));
+  const ch = Math.max(0, Math.round(canvasHeight));
+  if (cw === 0 || ch === 0) {
+    return [];
+  }
+
+  const sx1 = Math.max(0, Math.min(cw, Math.round(spotlight.x)));
+  const sy1 = Math.max(0, Math.min(ch, Math.round(spotlight.y)));
+  const sx2 = Math.max(sx1, Math.min(cw, Math.round(spotlight.x + spotlight.width)));
+  const sy2 = Math.max(sy1, Math.min(ch, Math.round(spotlight.y + spotlight.height)));
+  const sw = sx2 - sx1;
+  const sh = sy2 - sy1;
+
+  if (sw === 0 || sh === 0) {
+    return [{ x: 0, y: 0, width: cw, height: ch }];
+  }
+
+  const rects: BoundsRect[] = [];
+  // Top strip
+  if (sy1 > 0) {
+    rects.push({ x: 0, y: 0, width: cw, height: sy1 });
+  }
+  // Bottom strip
+  if (sy2 < ch) {
+    rects.push({ x: 0, y: sy2, width: cw, height: ch - sy2 });
+  }
+  // Left strip between sy1..sy2
+  if (sx1 > 0) {
+    rects.push({ x: 0, y: sy1, width: sx1, height: sh });
+  }
+  // Right strip between sy1..sy2
+  if (sx2 < cw) {
+    rects.push({ x: sx2, y: sy1, width: cw - sx2, height: sh });
+  }
+  return rects;
+}
+
+/**
+ * True pixel-level NxN block averaging mosaic redaction in place on an RGBA buffer.
+ */
+export function applyMosaicToRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  region: BoundsRect,
+  blockSize: number = 12
+): void {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return;
+  }
+  const bs = Math.max(2, Math.min(64, Math.round(blockSize)));
+  const x0 = Math.max(0, Math.min(width, Math.floor(region.x)));
+  const y0 = Math.max(0, Math.min(height, Math.floor(region.y)));
+  const x1 = Math.max(x0, Math.min(width, Math.ceil(region.x + region.width)));
+  const y1 = Math.max(y0, Math.min(height, Math.ceil(region.y + region.height)));
+
+  if (x1 <= x0 || y1 <= y0) {
+    return;
+  }
+
+  for (let by = y0; by < y1; by += bs) {
+    const byEnd = Math.min(y1, by + bs);
+    for (let bx = x0; bx < x1; bx += bs) {
+      const bxEnd = Math.min(x1, bx + bs);
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+      let count = 0;
+
+      for (let py = by; py < byEnd; py++) {
+        let rowOff = (py * width + bx) * 4;
+        for (let px = bx; px < bxEnd; px++) {
+          sumR += rgba[rowOff];
+          sumG += rgba[rowOff + 1];
+          sumB += rgba[rowOff + 2];
+          sumA += rgba[rowOff + 3];
+          rowOff += 4;
+          count++;
+        }
+      }
+
+      if (count === 0) {
+        continue;
+      }
+
+      const avgR = Math.round(sumR / count);
+      const avgG = Math.round(sumG / count);
+      const avgB = Math.round(sumB / count);
+      const avgA = Math.round(sumA / count);
+
+      for (let py = by; py < byEnd; py++) {
+        let rowOff = (py * width + bx) * 4;
+        for (let px = bx; px < bxEnd; px++) {
+          rgba[rowOff] = avgR;
+          rgba[rowOff + 1] = avgG;
+          rgba[rowOff + 2] = avgB;
+          rgba[rowOff + 3] = avgA;
+          rowOff += 4;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * True pixel-level 3-pass separable box blur redaction (Gaussian approximation)
+ * in place on an RGBA buffer within the specified region.
+ */
+export function applyBoxBlurToRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  region: BoundsRect,
+  radius: number = 8,
+  passes: number = 3
+): void {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return;
+  }
+  const x0 = Math.max(0, Math.min(width, Math.floor(region.x)));
+  const y0 = Math.max(0, Math.min(height, Math.floor(region.y)));
+  const x1 = Math.max(x0, Math.min(width, Math.ceil(region.x + region.width)));
+  const y1 = Math.max(y0, Math.min(height, Math.ceil(region.y + region.height)));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  if (rw <= 1 || rh <= 1) {
+    return;
+  }
+
+  const r = Math.max(1, Math.min(32, Math.round(radius)));
+  const numPasses = Math.max(1, Math.min(4, Math.round(passes)));
+
+  // Extract region copy into compact buffer for cache-friendly O(rw*rh) sliding sums.
+  const src = new Uint8ClampedArray(rw * rh * 4);
+  const tmp = new Uint8ClampedArray(rw * rh * 4);
+
+  for (let row = 0; row < rh; row++) {
+    const srcStart = ((y0 + row) * width + x0) * 4;
+    src.set(rgba.subarray(srcStart, srcStart + rw * 4), row * rw * 4);
+  }
+
+  const windowSize = r * 2 + 1;
+
+  for (let pass = 0; pass < numPasses; pass++) {
+    // Horizontal pass: src -> tmp
+    for (let y = 0; y < rh; y++) {
+      const rowBase = y * rw * 4;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+
+      for (let k = -r; k <= r; k++) {
+        const cx = Math.max(0, Math.min(rw - 1, k));
+        const off = rowBase + cx * 4;
+        sumR += src[off];
+        sumG += src[off + 1];
+        sumB += src[off + 2];
+        sumA += src[off + 3];
+      }
+
+      for (let x = 0; x < rw; x++) {
+        const outOff = rowBase + x * 4;
+        tmp[outOff] = Math.round(sumR / windowSize);
+        tmp[outOff + 1] = Math.round(sumG / windowSize);
+        tmp[outOff + 2] = Math.round(sumB / windowSize);
+        tmp[outOff + 3] = Math.round(sumA / windowSize);
+
+        const removeX = Math.max(0, Math.min(rw - 1, x - r));
+        const addX = Math.max(0, Math.min(rw - 1, x + r + 1));
+        const remOff = rowBase + removeX * 4;
+        const addOff = rowBase + addX * 4;
+
+        sumR += src[addOff] - src[remOff];
+        sumG += src[addOff + 1] - src[remOff + 1];
+        sumB += src[addOff + 2] - src[remOff + 2];
+        sumA += src[addOff + 3] - src[remOff + 3];
+      }
+    }
+
+    // Vertical pass: tmp -> src
+    for (let x = 0; x < rw; x++) {
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumA = 0;
+
+      for (let k = -r; k <= r; k++) {
+        const cy = Math.max(0, Math.min(rh - 1, k));
+        const off = (cy * rw + x) * 4;
+        sumR += tmp[off];
+        sumG += tmp[off + 1];
+        sumB += tmp[off + 2];
+        sumA += tmp[off + 3];
+      }
+
+      for (let y = 0; y < rh; y++) {
+        const outOff = (y * rw + x) * 4;
+        src[outOff] = Math.round(sumR / windowSize);
+        src[outOff + 1] = Math.round(sumG / windowSize);
+        src[outOff + 2] = Math.round(sumB / windowSize);
+        src[outOff + 3] = Math.round(sumA / windowSize);
+
+        const removeY = Math.max(0, Math.min(rh - 1, y - r));
+        const addY = Math.max(0, Math.min(rh - 1, y + r + 1));
+        const remOff = (removeY * rw + x) * 4;
+        const addOff = (addY * rw + x) * 4;
+
+        sumR += tmp[addOff] - tmp[remOff];
+        sumG += tmp[addOff + 1] - tmp[remOff + 1];
+        sumB += tmp[addOff + 2] - tmp[remOff + 2];
+        sumA += tmp[addOff + 3] - tmp[remOff + 3];
+      }
+    }
+  }
+
+  // Write blurred region back to rgba
+  for (let row = 0; row < rh; row++) {
+    const dstStart = ((y0 + row) * width + x0) * 4;
+    rgba.set(src.subarray(row * rw * 4, (row + 1) * rw * 4), dstStart);
+  }
+}
+
+export function getAnnotationBounds(item: AnnotationItem): BoundsRect {
+  if (item.tool === 'pen' || item.tool === 'highlight') {
+    if (item.points.length === 0) {
+      return { x: item.startX, y: item.startY, width: 1, height: 1 };
+    }
+    let minX = item.points[0].x;
+    let minY = item.points[0].y;
+    let maxX = minX;
+    let maxY = minY;
+    for (let i = 1; i < item.points.length; i++) {
+      const p = item.points[i];
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const pad = item.tool === 'highlight' ? Math.max(8, item.strokeWidth * 2) : Math.max(4, item.strokeWidth);
+    return {
+      x: minX - pad,
+      y: minY - pad,
+      width: Math.max(8, maxX - minX + pad * 2),
+      height: Math.max(8, maxY - minY + pad * 2),
+    };
+  }
+
+  if (item.tool === 'stepNumber') {
+    const r = Math.max(13, item.strokeWidth * 2.4 + 10);
+    return { x: item.startX - r, y: item.startY - r, width: r * 2, height: r * 2 };
+  }
+
+  if (item.tool === 'text') {
+    const fontSize = item.fontSize ?? Math.max(15, item.strokeWidth * 3 + 10);
+    const content = item.text ?? '';
+    const lines = content.length > 0 ? content.split('\n') : [' '];
+    let maxChars = 1;
+    for (const ln of lines) {
+      // CJK characters are roughly 1.0em wide, ASCII ~0.6em
+      let est = 0;
+      for (const ch of ln) {
+        est += ch.charCodeAt(0) > 127 ? 1.0 : 0.62;
+      }
+      if (est > maxChars) maxChars = est;
+    }
+    const padX = 10;
+    const padY = 6;
+    const w = Math.max(40, Math.ceil(maxChars * fontSize) + padX * 2);
+    const h = Math.max(fontSize + padY * 2, Math.ceil(lines.length * fontSize * 1.35) + padY * 2);
+    return { x: item.startX - padX, y: item.startY - padY, width: w, height: h };
+  }
+
+  const minX = Math.min(item.startX, item.endX);
+  const minY = Math.min(item.startY, item.endY);
+  const maxX = Math.max(item.startX, item.endX);
+  const maxY = Math.max(item.startY, item.endY);
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(2, maxX - minX),
+    height: Math.max(2, maxY - minY),
+  };
+}
+
+export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
+  if (item.tool === 'arrow' || item.tool === 'line' || item.tool === 'ruler') {
+    return [
+      { kind: 'start', x: item.startX, y: item.startY },
+      { kind: 'end', x: item.endX, y: item.endY },
+    ];
+  }
+
+  if (
+    item.tool === 'rect' ||
+    item.tool === 'ellipse' ||
+    item.tool === 'mosaic' ||
+    item.tool === 'blur' ||
+    item.tool === 'spotlight'
+  ) {
+    const b = getAnnotationBounds(item);
+    return [
+      { kind: 'nw', x: b.x, y: b.y },
+      { kind: 'ne', x: b.x + b.width, y: b.y },
+      { kind: 'sw', x: b.x, y: b.y + b.height },
+      { kind: 'se', x: b.x + b.width, y: b.y + b.height },
+    ];
+  }
+
+  return [];
+}
+
+function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 0.0001) {
+    return Math.hypot(px - x1, py - y1);
+  }
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+export function hitTestAnnotation(
+  items: readonly AnnotationItem[],
+  px: number,
+  py: number,
+  selectedId: string | null = null,
+  tolerance: number = 8
+): HitTestResult | null {
+  // Check resize handles of the currently selected annotation first
+  if (selectedId) {
+    const selected = items.find((i) => i.id === selectedId);
+    if (selected) {
+      for (const h of getAnnotationHandles(selected)) {
+        if (Math.hypot(px - h.x, py - h.y) <= tolerance + 2) {
+          return { itemId: selected.id, handle: h.kind };
+        }
+      }
+    }
+  }
+
+  // Hit test topmost to bottommost
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    const tol = Math.max(tolerance, item.strokeWidth + 4);
+
+    if (item.tool === 'arrow' || item.tool === 'line' || item.tool === 'ruler') {
+      if (distToSegment(px, py, item.startX, item.startY, item.endX, item.endY) <= tol) {
+        return { itemId: item.id, handle: null };
+      }
+      continue;
+    }
+
+    if (item.tool === 'pen' || item.tool === 'highlight') {
+      const pts = item.points;
+      const strokeTol = item.tool === 'highlight' ? Math.max(tol, item.strokeWidth * 2.2) : tol;
+      if (pts.length === 1) {
+        if (Math.hypot(px - pts[0].x, py - pts[0].y) <= strokeTol) {
+          return { itemId: item.id, handle: null };
+        }
+      }
+      for (let k = 0; k < pts.length - 1; k++) {
+        if (distToSegment(px, py, pts[k].x, pts[k].y, pts[k + 1].x, pts[k + 1].y) <= strokeTol) {
+          return { itemId: item.id, handle: null };
+        }
+      }
+      continue;
+    }
+
+    if (item.tool === 'stepNumber') {
+      const r = Math.max(13, item.strokeWidth * 2.4 + 10);
+      if (Math.hypot(px - item.startX, py - item.startY) <= r + 4) {
+        return { itemId: item.id, handle: null };
+      }
+      continue;
+    }
+
+    const b = getAnnotationBounds(item);
+    if (item.tool === 'rect') {
+      const insideOuter =
+        px >= b.x - tol && px <= b.x + b.width + tol && py >= b.y - tol && py <= b.y + b.height + tol;
+      const insideInner =
+        b.width > tol * 2 &&
+        b.height > tol * 2 &&
+        px > b.x + tol &&
+        px < b.x + b.width - tol &&
+        py > b.y + tol &&
+        py < b.y + b.height - tol;
+      if (insideOuter && !insideInner) {
+        return { itemId: item.id, handle: null };
+      }
+      continue;
+    }
+
+    if (item.tool === 'ellipse') {
+      const rx = Math.max(1, b.width / 2);
+      const ry = Math.max(1, b.height / 2);
+      const cx = b.x + rx;
+      const cy = b.y + ry;
+      const norm = Math.hypot((px - cx) / rx, (py - cy) / ry);
+      const edgeBand = tol / Math.min(rx, ry);
+      if (Math.abs(norm - 1) <= Math.max(0.18, edgeBand)) {
+        return { itemId: item.id, handle: null };
+      }
+      continue;
+    }
+
+    // Filled areas: text, mosaic, blur, spotlight
+    if (px >= b.x - 4 && px <= b.x + b.width + 4 && py >= b.y - 4 && py <= b.y + b.height + 4) {
+      return { itemId: item.id, handle: null };
+    }
+  }
+
+  return null;
+}
+
+export function moveAnnotation(item: AnnotationItem, dx: number, dy: number): AnnotationItem {
+  const next = cloneAnnotation(item);
+  next.startX += dx;
+  next.startY += dy;
+  next.endX += dx;
+  next.endY += dy;
+  for (const pt of next.points) {
+    pt.x += dx;
+    pt.y += dy;
+  }
+  return next;
+}
+
+export function resizeAnnotationHandle(
+  item: AnnotationItem,
+  handle: HandleKind,
+  newX: number,
+  newY: number
+): AnnotationItem {
+  const next = cloneAnnotation(item);
+  if (handle === 'start') {
+    next.startX = newX;
+    next.startY = newY;
+    return next;
+  }
+  if (handle === 'end') {
+    next.endX = newX;
+    next.endY = newY;
+    return next;
+  }
+
+  const b = getAnnotationBounds(next);
+  let left = b.x;
+  let top = b.y;
+  let right = b.x + b.width;
+  let bottom = b.y + b.height;
+
+  if (handle === 'nw') {
+    left = newX;
+    top = newY;
+  } else if (handle === 'ne') {
+    right = newX;
+    top = newY;
+  } else if (handle === 'sw') {
+    left = newX;
+    bottom = newY;
+  } else if (handle === 'se') {
+    right = newX;
+    bottom = newY;
+  }
+
+  next.startX = Math.min(left, right);
+  next.startY = Math.min(top, bottom);
+  next.endX = Math.max(left, right);
+  next.endY = Math.max(top, bottom);
+  return next;
+}
+
+function isLightHexColor(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum > 0.62;
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const radius = Math.max(0, Math.min(r, Math.min(w, h) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+/**
+ * Renders all annotations onto a Canvas2D context (either live overlay canvas or
+ * offscreen export canvas). Pixel-level mosaic & blur are computed directly on
+ * the underlying bitmap pixels first so vector shapes remain razor sharp on top!
+ */
+export function renderAnnotationsToContext(
+  ctx: CanvasRenderingContext2D,
+  items: readonly AnnotationItem[],
+  canvasCssWidth: number,
+  canvasCssHeight: number,
+  dpr: number = 1,
+  selectedId: string | null = null,
+  showSelectionChrome: boolean = false
+): void {
+  const scale = dpr > 0 ? dpr : 1;
+  const pixelW = Math.max(1, Math.round(canvasCssWidth * scale));
+  const pixelH = Math.max(1, Math.round(canvasCssHeight * scale));
+
+  // Pass 1: Pixel-level redaction tools (Mosaic & Blur) operate directly on ImageData
+  const redactionItems = items.filter((it) => it.tool === 'mosaic' || it.tool === 'blur');
+  if (redactionItems.length > 0) {
+    try {
+      const imgData = ctx.getImageData(0, 0, pixelW, pixelH);
+      for (const item of redactionItems) {
+        const b = getAnnotationBounds(item);
+        const scaledRegion: BoundsRect = {
+          x: b.x * scale,
+          y: b.y * scale,
+          width: b.width * scale,
+          height: b.height * scale,
+        };
+        if (item.tool === 'mosaic') {
+          const blockPx = Math.round((item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale);
+          applyMosaicToRgba(imgData.data, pixelW, pixelH, scaledRegion, blockPx);
+        } else {
+          const radiusPx = Math.round((item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale);
+          applyBoxBlurToRgba(imgData.data, pixelW, pixelH, scaledRegion, radiusPx, 3);
+        }
+      }
+      ctx.putImageData(imgData, 0, 0);
+    } catch {
+      // Fallback if canvas is tainted in synthetic environments
+    }
+  }
+
+  ctx.save();
+  ctx.scale(scale, scale);
+
+  // Pass 2: Spotlight masks (dim outside highlighted region)
+  const spotlights = items.filter((it) => it.tool === 'spotlight');
+  for (const sp of spotlights) {
+    const b = getAnnotationBounds(sp);
+    const masks = computeSpotlightMaskRects(canvasCssWidth, canvasCssHeight, b);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+    for (const m of masks) {
+      ctx.fillRect(m.x, m.y, m.width, m.height);
+    }
+    ctx.strokeStyle = sp.color || '#FFFFFF';
+    ctx.lineWidth = Math.max(1.5, sp.strokeWidth * 0.6);
+    ctx.strokeRect(b.x, b.y, b.width, b.height);
+  }
+
+  // Pass 3: Vector, Highlighter, Step Badges, Text & Pixel Ruler
+  for (const item of items) {
+    if (item.tool === 'mosaic' || item.tool === 'blur' || item.tool === 'spotlight') {
+      continue;
+    }
+
+    ctx.save();
+    ctx.strokeStyle = item.color;
+    ctx.fillStyle = item.color;
+    ctx.lineWidth = item.strokeWidth;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (item.tool === 'rect') {
+      const b = getAnnotationBounds(item);
+      drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, Math.min(6, item.strokeWidth));
+      ctx.stroke();
+    } else if (item.tool === 'ellipse') {
+      const b = getAnnotationBounds(item);
+      ctx.beginPath();
+      ctx.ellipse(
+        b.x + b.width / 2,
+        b.y + b.height / 2,
+        Math.max(1, b.width / 2),
+        Math.max(1, b.height / 2),
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.stroke();
+    } else if (item.tool === 'line') {
+      ctx.beginPath();
+      ctx.moveTo(item.startX, item.startY);
+      ctx.lineTo(item.endX, item.endY);
+      ctx.stroke();
+    } else if (item.tool === 'arrow') {
+      const dx = item.endX - item.startX;
+      const dy = item.endY - item.startY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 1) {
+        const angle = Math.atan2(dy, dx);
+        const headLen = Math.max(12, item.strokeWidth * 4.2);
+        const headWidth = Math.max(8, item.strokeWidth * 2.8);
+        const shaftEndX = item.endX - Math.cos(angle) * (headLen * 0.72);
+        const shaftEndY = item.endY - Math.sin(angle) * (headLen * 0.72);
+
+        ctx.beginPath();
+        ctx.moveTo(item.startX, item.startY);
+        ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.stroke();
+
+        const leftX = item.endX - headLen * Math.cos(angle) + (headWidth / 2) * Math.sin(angle);
+        const leftY = item.endY - headLen * Math.sin(angle) - (headWidth / 2) * Math.cos(angle);
+        const rightX = item.endX - headLen * Math.cos(angle) - (headWidth / 2) * Math.sin(angle);
+        const rightY = item.endY - headLen * Math.sin(angle) + (headWidth / 2) * Math.cos(angle);
+
+        ctx.beginPath();
+        ctx.moveTo(item.endX, item.endY);
+        ctx.lineTo(leftX, leftY);
+        ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.lineTo(rightX, rightY);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (item.tool === 'pen' || item.tool === 'highlight') {
+      const pts = item.points;
+      if (pts.length > 0) {
+        if (item.tool === 'highlight') {
+          ctx.globalAlpha = 0.36;
+          ctx.lineWidth = Math.max(14, item.strokeWidth * 4);
+        }
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        if (pts.length === 1) {
+          ctx.lineTo(pts[0].x + 0.5, pts[0].y + 0.5);
+        } else {
+          for (let k = 1; k < pts.length - 1; k++) {
+            const mx = (pts[k].x + pts[k + 1].x) / 2;
+            const my = (pts[k].y + pts[k + 1].y) / 2;
+            ctx.quadraticCurveTo(pts[k].x, pts[k].y, mx, my);
+          }
+          const last = pts[pts.length - 1];
+          ctx.lineTo(last.x, last.y);
+        }
+        ctx.stroke();
+      }
+    } else if (item.tool === 'stepNumber') {
+      const r = Math.max(13, item.strokeWidth * 2.2 + 10);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
+      ctx.shadowBlur = 6;
+      ctx.shadowOffsetY = 2;
+      ctx.beginPath();
+      ctx.arc(item.startX, item.startY, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.fillStyle = isLightHexColor(item.color) ? '#0F172A' : '#FFFFFF';
+      ctx.font = `700 ${Math.round(r * 1.05)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(item.stepNumber ?? 1), item.startX, item.startY + 0.5);
+    } else if (item.tool === 'text') {
+      const content = item.text ?? '';
+      if (content.length > 0) {
+        const fontSize = item.fontSize ?? Math.max(15, item.strokeWidth * 3 + 10);
+        ctx.font = `600 ${fontSize}px "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif`;
+        const lines = content.split('\n');
+        let maxW = 0;
+        for (const ln of lines) {
+          const w = ctx.measureText(ln).width;
+          if (w > maxW) maxW = w;
+        }
+        const padX = 9;
+        const padY = 5;
+        const lineHeight = fontSize * 1.35;
+        const boxW = Math.ceil(maxW) + padX * 2;
+        const boxH = Math.ceil(lines.length * lineHeight) + padY * 2;
+
+        // Contrast pill backdrop so text stays crisp over both light and dark content
+        const darkText = !isLightHexColor(item.color);
+        ctx.fillStyle = darkText ? 'rgba(255, 255, 255, 0.9)' : 'rgba(15, 23, 42, 0.84)';
+        drawRoundedRectPath(ctx, item.startX - padX, item.startY - padY, boxW, boxH, 7);
+        ctx.fill();
+        ctx.strokeStyle = darkText ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = item.color;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        for (let idx = 0; idx < lines.length; idx++) {
+          ctx.fillText(lines[idx], item.startX, item.startY + idx * lineHeight);
+        }
+      }
+    } else if (item.tool === 'ruler') {
+      const m = computeRulerMetrics(item.startX, item.startY, item.endX, item.endY, scale);
+      const tickHalf = 7;
+      const perpX = -Math.sin(m.angleRad) * tickHalf;
+      const perpY = Math.cos(m.angleRad) * tickHalf;
+
+      ctx.strokeStyle = item.color || '#0EA5E9';
+      ctx.lineWidth = Math.max(1.5, Math.min(3, item.strokeWidth * 0.7));
+      ctx.beginPath();
+      ctx.moveTo(item.startX, item.startY);
+      ctx.lineTo(item.endX, item.endY);
+      // End ticks
+      ctx.moveTo(item.startX - perpX, item.startY - perpY);
+      ctx.lineTo(item.startX + perpX, item.startY + perpY);
+      ctx.moveTo(item.endX - perpX, item.endY - perpY);
+      ctx.lineTo(item.endX + perpX, item.endY + perpY);
+      ctx.stroke();
+
+      // Dimension pill label
+      ctx.font = '600 11.5px "Cascadia Mono", "SF Mono", Consolas, monospace';
+      const labelW = Math.ceil(ctx.measureText(m.label).width) + 14;
+      const labelH = 22;
+      const pillX = m.midX - labelW / 2;
+      const pillY = m.midY - labelH / 2 - 14;
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      drawRoundedRectPath(ctx, pillX, pillY, labelW, labelH, 6);
+      ctx.fill();
+      ctx.strokeStyle = item.color || '#38BDF8';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = '#F8FAFC';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(m.label, m.midX, pillY + labelH / 2 + 0.5);
+    }
+
+    ctx.restore();
+  }
+
+  // Pass 4: Selection bounding box & resize handles (only on live interactive canvas)
+  if (showSelectionChrome && selectedId) {
+    const selected = items.find((i) => i.id === selectedId);
+    if (selected) {
+      const b = getAnnotationBounds(selected);
+      ctx.save();
+      ctx.strokeStyle = '#38BDF8';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(b.x - 3, b.y - 3, b.width + 6, b.height + 6);
+      ctx.setLineDash([]);
+
+      for (const h of getAnnotationHandles(selected)) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.strokeStyle = '#0850E0';
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.arc(h.x, h.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+}
+
+export interface ExportCropMapping {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+  outW: number;
+  outH: number;
+  pxPerCssX: number;
+  pxPerCssY: number;
+}
+
+/**
+ * Computes exact source-bitmap crop coordinates for both fullscreen desktop capture
+ * and centered/aspect-fitted local images (`re_annotate` / `window_pick`).
+ */
+export function computeExportCropMapping(
+  srcWidth: number,
+  srcHeight: number,
+  selection: BoundsRect,
+  dpr: number = 1,
+  stageRect?: BoundsRect
+): ExportCropMapping {
+  const safeSrcW = Math.max(1, Math.round(srcWidth));
+  const safeSrcH = Math.max(1, Math.round(srcHeight));
+  const scale = dpr > 0 ? dpr : 1;
+
+  const stageX = stageRect ? stageRect.x : 0;
+  const stageY = stageRect ? stageRect.y : 0;
+  const stageW = stageRect && stageRect.width > 0 ? stageRect.width : safeSrcW / scale;
+  const stageH = stageRect && stageRect.height > 0 ? stageRect.height : safeSrcH / scale;
+
+  const pxPerCssX = safeSrcW / stageW;
+  const pxPerCssY = safeSrcH / stageH;
+
+  const rawX = Math.round((selection.x - stageX) * pxPerCssX);
+  const rawY = Math.round((selection.y - stageY) * pxPerCssY);
+  const rawX2 = Math.round((selection.x + selection.width - stageX) * pxPerCssX);
+  const rawY2 = Math.round((selection.y + selection.height - stageY) * pxPerCssY);
+
+  const sx = Math.max(0, Math.min(safeSrcW - 1, rawX));
+  const sy = Math.max(0, Math.min(safeSrcH - 1, rawY));
+  const ex = Math.max(sx + 1, Math.min(safeSrcW, rawX2));
+  const ey = Math.max(sy + 1, Math.min(safeSrcH, rawY2));
+  const sw = Math.max(1, ex - sx);
+  const sh = Math.max(1, ey - sy);
+
+  return {
+    sx,
+    sy,
+    sw,
+    sh,
+    outW: sw,
+    outH: sh,
+    pxPerCssX,
+    pxPerCssY,
+  };
+}
+
+/**
+ * Flattens a cropped sub-region of a source HTMLImageElement / HTMLCanvasElement
+ * plus annotations translated to selection-local coordinates into a crisp PNG byte array.
+ */
+export async function exportAnnotatedSelectionPng(
+  sourceImage: HTMLImageElement | HTMLCanvasElement,
+  selection: BoundsRect,
+  items: readonly AnnotationItem[],
+  dpr: number = 1,
+  stageRect?: BoundsRect
+): Promise<Uint8Array> {
+  const srcW = sourceImage instanceof HTMLImageElement ? sourceImage.naturalWidth : sourceImage.width;
+  const srcH = sourceImage instanceof HTMLImageElement ? sourceImage.naturalHeight : sourceImage.height;
+  const mapping = computeExportCropMapping(srcW, srcH, selection, dpr, stageRect);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = mapping.outW;
+  canvas.height = mapping.outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Failed to create 2D export canvas context');
+  }
+
+  ctx.drawImage(
+    sourceImage,
+    mapping.sx,
+    mapping.sy,
+    mapping.sw,
+    mapping.sh,
+    0,
+    0,
+    mapping.outW,
+    mapping.outH
+  );
+
+  // Translate annotations into cropped-region local CSS coords and render at exact source pixel density
+  const stageX = stageRect ? stageRect.x : 0;
+  const stageY = stageRect ? stageRect.y : 0;
+  const cropOriginCssX = stageX + mapping.sx / mapping.pxPerCssX;
+  const cropOriginCssY = stageY + mapping.sy / mapping.pxPerCssY;
+  const cropCssW = mapping.sw / mapping.pxPerCssX;
+  const cropCssH = mapping.sh / mapping.pxPerCssY;
+  const renderScale = (mapping.pxPerCssX + mapping.pxPerCssY) / 2;
+
+  const localItems = items.map((it) => moveAnnotation(it, -cropOriginCssX, -cropOriginCssY));
+  renderAnnotationsToContext(ctx, localItems, cropCssW, cropCssH, renderScale, null, false);
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) {
+    throw new Error('Failed to encode annotated selection to PNG');
+  }
+  const buf = await blob.arrayBuffer();
+  return new Uint8Array(buf);
+}

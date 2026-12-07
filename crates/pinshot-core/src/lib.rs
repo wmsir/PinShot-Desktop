@@ -1,0 +1,34 @@
+pub mod beautifier;
+pub mod filename;
+pub mod gif_encoder;
+pub mod license;
+pub mod pii_redact;
+pub mod qr_scan;
+pub mod smart_snap;
+pub mod stitch;
+pub mod types;
+
+pub use beautifier::{
+    compute_beautify_layout, compute_multi_stitch_layout, render_beautified_rgba,
+    stitch_rgba_frames, BeautifyLayout, MultiStitchLayout, StitchImageSize, StitchPlacement,
+    MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
+};
+pub use filename::{format_export_file_name, sanitize_filename_segment};
+pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};
+pub use license::{
+    evaluate_trial_record, is_feature_unlocked, mask_sensitive_id, resolve_entitlement,
+    start_new_trial, verify_license_token, LicensePayload, StoredTrialRecord, VerifiedLicense,
+    CLOCK_ROLLBACK_TOLERANCE_MS, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
+};
+pub use pii_redact::{detect_pii_in_ocr_blocks, is_valid_cn_id_card, is_valid_luhn_card};
+pub use qr_scan::{
+    decode_qr_from_rgba, deduplicate_qr_items, is_safe_http_url, parse_qr_payload,
+    parse_wifi_qr_payload, WifiQrInfo,
+};
+pub use smart_snap::detect_smart_snap_regions;
+pub use stitch::{
+    analyze_scroll_frame, compose_scroll_rgba, ScrollMatchResult, SCROLL_STATUS_BLANK,
+    SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
+    SCROLL_STATUS_UNMATCHED,
+};
+pub use types::*;

@@ -1,0 +1,627 @@
+use crate::types::{BeautifyConfig, MultiStitchDirection, MultiStitchOptions};
+
+pub const MAX_OUTPUT_PIXELS: u64 = 16_777_216; // 16 MP (4096 x 4096)
+pub const MAX_OUTPUT_DIMENSION_PX: u32 = 8192;
+const CHROME_BAR_HEIGHT_PX: u32 = 34;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BeautifyLayout {
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub card_x: u32,
+    pub card_y: u32,
+    pub card_width: u32,
+    pub card_height: u32,
+    pub chrome_height: u32,
+    pub image_x: u32,
+    pub image_y: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub downscaled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StitchImageSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StitchPlacement {
+    pub src_index: usize,
+    pub draw_x: u32,
+    pub draw_y: u32,
+    pub draw_w: u32,
+    pub draw_h: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiStitchLayout {
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub placements: Vec<StitchPlacement>,
+    pub downscaled: bool,
+}
+
+pub fn compute_beautify_layout(
+    src_width: u32,
+    src_height: u32,
+    config: &BeautifyConfig,
+) -> BeautifyLayout {
+    let sw = src_width.max(1);
+    let sh = src_height.max(1);
+    let pad = config.padding_px.min(240);
+    let chrome = if config.show_window_chrome && sh >= 24 {
+        CHROME_BAR_HEIGHT_PX.min((sh / 2).max(20))
+    } else {
+        0
+    };
+
+    let raw_card_w = sw;
+    let raw_card_h = sh.saturating_add(chrome);
+    let raw_canvas_w = raw_card_w.saturating_add(pad.saturating_mul(2));
+    let raw_canvas_h = raw_card_h.saturating_add(pad.saturating_mul(2));
+
+    let mut scale = 1.0f64;
+    if raw_canvas_w > MAX_OUTPUT_DIMENSION_PX {
+        scale = scale.min(f64::from(MAX_OUTPUT_DIMENSION_PX) / f64::from(raw_canvas_w));
+    }
+    if raw_canvas_h > MAX_OUTPUT_DIMENSION_PX {
+        scale = scale.min(f64::from(MAX_OUTPUT_DIMENSION_PX) / f64::from(raw_canvas_h));
+    }
+    let raw_pixels = u64::from(raw_canvas_w) * u64::from(raw_canvas_h);
+    if raw_pixels > MAX_OUTPUT_PIXELS {
+        scale = scale.min((MAX_OUTPUT_PIXELS as f64 / raw_pixels as f64).sqrt());
+    }
+
+    let downscaled = scale < 0.9999;
+    let scaled_pad = ((f64::from(pad) * scale).round() as u32).min(240);
+    let scaled_chrome = if chrome > 0 {
+        ((f64::from(chrome) * scale).round() as u32).max(16)
+    } else {
+        0
+    };
+    let img_w = ((f64::from(sw) * scale).round() as u32).max(1);
+    let img_h = ((f64::from(sh) * scale).round() as u32).max(1);
+    let card_w = img_w;
+    let card_h = img_h + scaled_chrome;
+    let canvas_w = card_w + scaled_pad * 2;
+    let canvas_h = card_h + scaled_pad * 2;
+
+    BeautifyLayout {
+        canvas_width: canvas_w,
+        canvas_height: canvas_h,
+        card_x: scaled_pad,
+        card_y: scaled_pad,
+        card_width: card_w,
+        card_height: card_h,
+        chrome_height: scaled_chrome,
+        image_x: scaled_pad,
+        image_y: scaled_pad + scaled_chrome,
+        image_width: img_w,
+        image_height: img_h,
+        downscaled,
+    }
+}
+
+/// Pure Rust RGBA8888 beautify compositor: renders angled linear gradient backdrop,
+/// soft shadow, rounded corners, optional desktop window chrome bar, scaled screenshot,
+/// and subtle watermark indicator while strictly respecting the 16 MP OOM cap.
+pub fn render_beautified_rgba(
+    src_rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    config: &BeautifyConfig,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let expected = (src_width as usize)
+        .saturating_mul(src_height as usize)
+        .saturating_mul(4);
+    if src_width == 0 || src_height == 0 || src_rgba.len() < expected {
+        return Err("无效源图像，无法生成美化导出".to_string());
+    }
+
+    let layout = compute_beautify_layout(src_width, src_height, config);
+    let cw = layout.canvas_width as usize;
+    let ch = layout.canvas_height as usize;
+    let mut canvas = vec![0u8; cw * ch * 4];
+
+    // 1. Angled linear gradient background
+    let c1 = parse_hex_rgb(&config.gradient_start, [56, 189, 248]);
+    let c2 = parse_hex_rgb(&config.gradient_end, [37, 99, 235]);
+    let rad = f64::from(config.angle_deg).to_radians();
+    let dx = rad.cos();
+    let dy = rad.sin();
+    for y in 0..ch {
+        let ny = (y as f64) / (ch.max(1) as f64) - 0.5;
+        for x in 0..cw {
+            let nx = (x as f64) / (cw.max(1) as f64) - 0.5;
+            let t = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
+            let idx = (y * cw + x) * 4;
+            canvas[idx] = lerp_u8(c1[0], c2[0], t);
+            canvas[idx + 1] = lerp_u8(c1[1], c2[1], t);
+            canvas[idx + 2] = lerp_u8(c1[2], c2[2], t);
+            canvas[idx + 3] = 255;
+        }
+    }
+
+    // 2. Soft drop shadow beneath the card
+    let radius = config
+        .corner_radius_px
+        .min(layout.card_width / 2)
+        .min(layout.card_height / 2);
+    let blur = config.shadow_blur_px.min(64);
+    if blur > 0 {
+        let sy_offset = (blur / 4).max(4) as i32;
+        let expand = blur as i32;
+        let min_x = (layout.card_x as i32 - expand).max(0) as usize;
+        let max_x = ((layout.card_x + layout.card_width) as i32 + expand).min(cw as i32) as usize;
+        let min_y = (layout.card_y as i32 + sy_offset - expand).max(0) as usize;
+        let max_y = ((layout.card_y + layout.card_height) as i32 + sy_offset + expand)
+            .min(ch as i32) as usize;
+        let cx0 = layout.card_x as f64;
+        let cy0 = (layout.card_y as i32 + sy_offset) as f64;
+        let cx1 = (layout.card_x + layout.card_width) as f64;
+        let cy1 = ((layout.card_y + layout.card_height) as i32 + sy_offset) as f64;
+        let rf = f64::from(radius);
+        let bf = f64::from(blur).max(1.0);
+
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let dist = rounded_rect_sdf(x as f64 + 0.5, y as f64 + 0.5, cx0, cy0, cx1, cy1, rf);
+                if dist < bf {
+                    let falloff = (1.0 - (dist.max(0.0) / bf)).powi(2);
+                    let alpha = (falloff * 0.34).clamp(0.0, 0.38);
+                    blend_pixel(&mut canvas[(y * cw + x) * 4..][..4], [15, 23, 42], alpha);
+                }
+            }
+        }
+    }
+
+    // 3. Optional desktop window chrome bar + rounded screenshot body
+    let card_x0 = layout.card_x as f64;
+    let card_y0 = layout.card_y as f64;
+    let card_x1 = (layout.card_x + layout.card_width) as f64;
+    let card_y1 = (layout.card_y + layout.card_height) as f64;
+    let rf = f64::from(radius);
+
+    for ly in 0..layout.card_height {
+        let cy = (layout.card_y + ly) as usize;
+        for lx in 0..layout.card_width {
+            let cx = (layout.card_x + lx) as usize;
+            let dist = rounded_rect_sdf(
+                cx as f64 + 0.5,
+                cy as f64 + 0.5,
+                card_x0,
+                card_y0,
+                card_x1,
+                card_y1,
+                rf,
+            );
+            if dist > 0.75 {
+                continue;
+            }
+            let cov = (0.75 - dist).clamp(0.0, 1.0);
+            let dst = &mut canvas[(cy * cw + cx) * 4..][..4];
+            if ly < layout.chrome_height {
+                let mut bar_rgb = [30u8, 41, 59];
+                // Three macOS/PC traffic-light chrome dots on top-left
+                let dot_y = (layout.chrome_height as f64) * 0.5;
+                let dot_r = ((layout.chrome_height as f64) * 0.17).clamp(3.0, 6.0);
+                let dots: [(f64, [u8; 3]); 3] = [
+                    (18.0, [239, 68, 68]),
+                    (36.0, [245, 158, 11]),
+                    (54.0, [16, 185, 129]),
+                ];
+                for &(dx_pos, col) in &dots {
+                    let d = ((lx as f64 - dx_pos).powi(2) + (ly as f64 - dot_y).powi(2)).sqrt();
+                    if d <= dot_r {
+                        bar_rgb = col;
+                        break;
+                    }
+                }
+                blend_pixel(dst, bar_rgb, cov);
+            } else {
+                let img_ly = ly - layout.chrome_height;
+                let px = sample_bilinear_rgba(
+                    src_rgba,
+                    src_width,
+                    src_height,
+                    lx,
+                    img_ly,
+                    layout.image_width,
+                    layout.image_height,
+                );
+                let alpha = (f64::from(px[3]) / 255.0) * cov;
+                blend_pixel(dst, [px[0], px[1], px[2]], alpha);
+            }
+        }
+    }
+
+    // 4. Optional subtle watermark band when enabled (pure RGBA stamp without external font deps)
+    if config.watermark.enabled && !config.watermark.text.trim().is_empty() {
+        let wm_alpha = f64::from(config.watermark.opacity.clamp(0.08, 0.55));
+        let step_x = 180usize;
+        let step_y = 120usize;
+        let positions: Vec<(usize, usize)> = match config.watermark.position.as_str() {
+            "top_right" => vec![(cw.saturating_sub(140), 22)],
+            "bottom_left" => vec![(22, ch.saturating_sub(32))],
+            "tile" => {
+                let mut pts = Vec::new();
+                let mut yy = 36usize;
+                while yy < ch.saturating_sub(16) {
+                    let mut xx = 36usize;
+                    while xx < cw.saturating_sub(64) {
+                        pts.push((xx, yy));
+                        xx += step_x;
+                    }
+                    yy += step_y;
+                }
+                pts
+            }
+            _ => vec![(cw.saturating_sub(140), ch.saturating_sub(32))],
+        };
+        for (wx, wy) in positions {
+            let bw = 112usize.min(cw.saturating_sub(wx));
+            let bh = 14usize.min(ch.saturating_sub(wy));
+            for dy in 0..bh {
+                for dx in 0..bw {
+                    let idx = ((wy + dy) * cw + (wx + dx)) * 4;
+                    blend_pixel(&mut canvas[idx..idx + 4], [255, 255, 255], wm_alpha * 0.45);
+                }
+            }
+        }
+    }
+
+    Ok((canvas, layout.canvas_width, layout.canvas_height))
+}
+
+/// Computes normalized vertical or horizontal multi-image collage placements with
+/// gap/padding and a strict 16 MP (4096x4096) OOM downscaling cap.
+pub fn compute_multi_stitch_layout(
+    sizes: &[StitchImageSize],
+    options: &MultiStitchOptions,
+) -> MultiStitchLayout {
+    let valid: Vec<(usize, u32, u32)> = sizes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.width > 0 && s.height > 0)
+        .map(|(i, s)| (i, s.width, s.height))
+        .collect();
+
+    if valid.is_empty() {
+        return MultiStitchLayout {
+            canvas_width: 0,
+            canvas_height: 0,
+            placements: Vec::new(),
+            downscaled: false,
+        };
+    }
+
+    let pad = options.padding_px.min(120);
+    let gap = options.gap_px.min(120);
+    let mut raw_placements: Vec<StitchPlacement> = Vec::with_capacity(valid.len());
+
+    let (raw_w, raw_h) = match options.direction {
+        MultiStitchDirection::Vertical => {
+            let target_w = valid
+                .iter()
+                .map(|&(_, w, _)| w)
+                .max()
+                .unwrap_or(1)
+                .min(2560);
+            let mut cursor_y = pad;
+            for (pos, &(src_idx, sw, sh)) in valid.iter().enumerate() {
+                if pos > 0 {
+                    cursor_y = cursor_y.saturating_add(gap);
+                }
+                let scaled_h = ((f64::from(sh) * f64::from(target_w) / f64::from(sw)).round()
+                    as u32)
+                    .max(1);
+                raw_placements.push(StitchPlacement {
+                    src_index: src_idx,
+                    draw_x: pad,
+                    draw_y: cursor_y,
+                    draw_w: target_w,
+                    draw_h: scaled_h,
+                });
+                cursor_y = cursor_y.saturating_add(scaled_h);
+            }
+            (
+                target_w.saturating_add(pad.saturating_mul(2)),
+                cursor_y.saturating_add(pad),
+            )
+        }
+        MultiStitchDirection::Horizontal => {
+            let target_h = valid
+                .iter()
+                .map(|&(_, _, h)| h)
+                .max()
+                .unwrap_or(1)
+                .min(2160);
+            let mut cursor_x = pad;
+            for (pos, &(src_idx, sw, sh)) in valid.iter().enumerate() {
+                if pos > 0 {
+                    cursor_x = cursor_x.saturating_add(gap);
+                }
+                let scaled_w = ((f64::from(sw) * f64::from(target_h) / f64::from(sh)).round()
+                    as u32)
+                    .max(1);
+                raw_placements.push(StitchPlacement {
+                    src_index: src_idx,
+                    draw_x: cursor_x,
+                    draw_y: pad,
+                    draw_w: scaled_w,
+                    draw_h: target_h,
+                });
+                cursor_x = cursor_x.saturating_add(scaled_w);
+            }
+            (
+                cursor_x.saturating_add(pad),
+                target_h.saturating_add(pad.saturating_mul(2)),
+            )
+        }
+    };
+
+    let mut scale = 1.0f64;
+    if raw_w > MAX_OUTPUT_DIMENSION_PX {
+        scale = scale.min(f64::from(MAX_OUTPUT_DIMENSION_PX) / f64::from(raw_w));
+    }
+    if raw_h > MAX_OUTPUT_DIMENSION_PX {
+        scale = scale.min(f64::from(MAX_OUTPUT_DIMENSION_PX) / f64::from(raw_h));
+    }
+    let area = u64::from(raw_w) * u64::from(raw_h);
+    if area > MAX_OUTPUT_PIXELS {
+        scale = scale.min((MAX_OUTPUT_PIXELS as f64 / area as f64).sqrt());
+    }
+
+    if scale >= 0.9999 {
+        return MultiStitchLayout {
+            canvas_width: raw_w,
+            canvas_height: raw_h,
+            placements: raw_placements,
+            downscaled: false,
+        };
+    }
+
+    let cw = ((f64::from(raw_w) * scale).round() as u32).max(1);
+    let ch = ((f64::from(raw_h) * scale).round() as u32).max(1);
+    let placements = raw_placements
+        .into_iter()
+        .map(|p| StitchPlacement {
+            src_index: p.src_index,
+            draw_x: (f64::from(p.draw_x) * scale).round() as u32,
+            draw_y: (f64::from(p.draw_y) * scale).round() as u32,
+            draw_w: ((f64::from(p.draw_w) * scale).round() as u32).max(1),
+            draw_h: ((f64::from(p.draw_h) * scale).round() as u32).max(1),
+        })
+        .collect();
+
+    MultiStitchLayout {
+        canvas_width: cw,
+        canvas_height: ch,
+        placements,
+        downscaled: true,
+    }
+}
+
+/// Renders a vertical or horizontal multi-image RGBA collage with rounded corners and background color.
+pub fn stitch_rgba_frames(
+    frames: &[(&[u8], u32, u32)],
+    options: &MultiStitchOptions,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if frames.is_empty() {
+        return Err("请至少选择 1 张图片进行拼图".to_string());
+    }
+    let sizes: Vec<StitchImageSize> = frames
+        .iter()
+        .map(|&(_, w, h)| StitchImageSize { width: w, height: h })
+        .collect();
+    let layout = compute_multi_stitch_layout(&sizes, options);
+    if layout.canvas_width == 0 || layout.canvas_height == 0 {
+        return Err("无效图片尺寸，无法拼图".to_string());
+    }
+
+    let cw = layout.canvas_width as usize;
+    let ch = layout.canvas_height as usize;
+    let bg = parse_hex_rgb(&options.background_color, [248, 250, 252]);
+    let mut canvas = vec![0u8; cw * ch * 4];
+    for px in canvas.chunks_exact_mut(4) {
+        px[0] = bg[0];
+        px[1] = bg[1];
+        px[2] = bg[2];
+        px[3] = 255;
+    }
+
+    for placement in &layout.placements {
+        let (src_rgba, sw, sh) = frames[placement.src_index];
+        if src_rgba.len() < (sw as usize) * (sh as usize) * 4 {
+            return Err(format!("第 {} 张图片缓冲区长度不足", placement.src_index + 1));
+        }
+        let radius = options
+            .corner_radius_px
+            .min(placement.draw_w / 2)
+            .min(placement.draw_h / 2);
+        let rf = f64::from(radius);
+        let x0 = placement.draw_x as f64;
+        let y0 = placement.draw_y as f64;
+        let x1 = (placement.draw_x + placement.draw_w) as f64;
+        let y1 = (placement.draw_y + placement.draw_h) as f64;
+
+        for ly in 0..placement.draw_h {
+            let cy = (placement.draw_y + ly) as usize;
+            if cy >= ch {
+                break;
+            }
+            for lx in 0..placement.draw_w {
+                let cx = (placement.draw_x + lx) as usize;
+                if cx >= cw {
+                    break;
+                }
+                let dist = rounded_rect_sdf(cx as f64 + 0.5, cy as f64 + 0.5, x0, y0, x1, y1, rf);
+                if dist > 0.75 {
+                    continue;
+                }
+                let cov = (0.75 - dist).clamp(0.0, 1.0);
+                let px = sample_bilinear_rgba(
+                    src_rgba,
+                    sw,
+                    sh,
+                    lx,
+                    ly,
+                    placement.draw_w,
+                    placement.draw_h,
+                );
+                let alpha = (f64::from(px[3]) / 255.0) * cov;
+                blend_pixel(&mut canvas[(cy * cw + cx) * 4..][..4], [px[0], px[1], px[2]], alpha);
+            }
+        }
+    }
+
+    Ok((canvas, layout.canvas_width, layout.canvas_height))
+}
+
+fn parse_hex_rgb(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return fallback;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16);
+    let g = u8::from_str_radix(&s[2..4], 16);
+    let b = u8::from_str_radix(&s[4..6], 16);
+    match (r, g, b) {
+        (Ok(r), Ok(g), Ok(b)) => [r, g, b],
+        _ => fallback,
+    }
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    (f64::from(a) + (f64::from(b) - f64::from(a)) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn blend_pixel(dst: &mut [u8], src_rgb: [u8; 3], alpha: f64) {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    dst[0] = (f64::from(src_rgb[0]) * a + f64::from(dst[0]) * inv).round() as u8;
+    dst[1] = (f64::from(src_rgb[1]) * a + f64::from(dst[1]) * inv).round() as u8;
+    dst[2] = (f64::from(src_rgb[2]) * a + f64::from(dst[2]) * inv).round() as u8;
+    dst[3] = 255;
+}
+
+#[inline]
+fn rounded_rect_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> f64 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - r).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - r).max(0.0);
+    let qx = (px - cx).abs() - hx;
+    let qy = (py - cy).abs() - hy;
+    let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    let in_dist = qx.max(qy).min(0.0);
+    out_dist + in_dist - r
+}
+
+fn sample_bilinear_rgba(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dx: u32,
+    dy: u32,
+    dw: u32,
+    dh: u32,
+) -> [u8; 4] {
+    if sw == dw && sh == dh {
+        let idx = ((dy * sw + dx) * 4) as usize;
+        return [src[idx], src[idx + 1], src[idx + 2], src[idx + 3]];
+    }
+    let gx = ((f64::from(dx) + 0.5) * f64::from(sw) / f64::from(dw.max(1)) - 0.5)
+        .clamp(0.0, f64::from(sw.saturating_sub(1)));
+    let gy = ((f64::from(dy) + 0.5) * f64::from(sh) / f64::from(dh.max(1)) - 0.5)
+        .clamp(0.0, f64::from(sh.saturating_sub(1)));
+    let x0 = gx.floor() as u32;
+    let y0 = gy.floor() as u32;
+    let x1 = (x0 + 1).min(sw - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let fx = gx - f64::from(x0);
+    let fy = gy - f64::from(y0);
+
+    let i00 = ((y0 * sw + x0) * 4) as usize;
+    let i10 = ((y0 * sw + x1) * 4) as usize;
+    let i01 = ((y1 * sw + x0) * 4) as usize;
+    let i11 = ((y1 * sw + x1) * 4) as usize;
+
+    let mut out = [0u8; 4];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let top = f64::from(src[i00 + c]) * (1.0 - fx) + f64::from(src[i10 + c]) * fx;
+        let bot = f64::from(src[i01 + c]) * (1.0 - fx) + f64::from(src[i11 + c]) * fx;
+        *slot = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beautify_layout_enforces_16mp_cap_and_renders_cleanly() {
+        let cfg = BeautifyConfig::default();
+        let normal = compute_beautify_layout(1280, 720, &cfg);
+        assert!(!normal.downscaled);
+        assert_eq!(normal.canvas_width, 1280 + 96);
+        assert_eq!(normal.canvas_height, 720 + 34 + 96);
+
+        let giant = compute_beautify_layout(6000, 6000, &cfg);
+        assert!(giant.downscaled);
+        assert!(u64::from(giant.canvas_width) * u64::from(giant.canvas_height) <= MAX_OUTPUT_PIXELS);
+
+        let src = vec![200u8; 64 * 48 * 4];
+        let (rendered, rw, rh) = render_beautified_rgba(&src, 64, 48, &cfg).expect("render");
+        assert_eq!(rendered.len(), (rw * rh * 4) as usize);
+    }
+
+    #[test]
+    fn multi_stitch_normalizes_vertical_horizontal_and_caps_16mp() {
+        let opts_v = MultiStitchOptions {
+            direction: MultiStitchDirection::Vertical,
+            gap_px: 12,
+            padding_px: 16,
+            corner_radius_px: 8,
+            background_color: "#F8FAFC".to_string(),
+        };
+        let layout_v = compute_multi_stitch_layout(
+            &[
+                StitchImageSize { width: 400, height: 200 },
+                StitchImageSize { width: 800, height: 400 },
+            ],
+            &opts_v,
+        );
+        assert!(!layout_v.downscaled);
+        assert_eq!(layout_v.placements.len(), 2);
+        assert_eq!(layout_v.placements[0].draw_w, 800);
+        assert_eq!(layout_v.placements[0].draw_h, 400);
+        assert_eq!(layout_v.canvas_width, 832);
+        assert_eq!(layout_v.canvas_height, 16 + 400 + 12 + 400 + 16);
+
+        let opts_h = MultiStitchOptions {
+            direction: MultiStitchDirection::Horizontal,
+            ..opts_v.clone()
+        };
+        let huge_sizes = vec![StitchImageSize { width: 3840, height: 2160 }; 6];
+        let layout_huge = compute_multi_stitch_layout(&huge_sizes, &opts_h);
+        assert!(layout_huge.downscaled);
+        assert!(
+            u64::from(layout_huge.canvas_width) * u64::from(layout_huge.canvas_height)
+                <= MAX_OUTPUT_PIXELS
+        );
+
+        let f1 = vec![120u8; 40 * 30 * 4];
+        let f2 = vec![180u8; 80 * 60 * 4];
+        let (stitched, sw, sh) =
+            stitch_rgba_frames(&[(&f1, 40, 30), (&f2, 80, 60)], &opts_v).expect("stitch");
+        assert_eq!(stitched.len(), (sw * sh * 4) as usize);
+    }
+}

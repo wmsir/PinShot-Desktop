@@ -1,0 +1,1235 @@
+use crate::presets::{
+    compute_gif_sample_timestamps_ms, compute_transcode_spec, resize_rgba_bilinear,
+    resolve_recording_spec,
+};
+use pinshot_core::gif_encoder::encode_gif89a;
+use pinshot_core::types::{
+    GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
+};
+use pinshot_platform::{capture_display, capture_display_region, RgbaFrame};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("media recording error: {0}")]
+    Recording(String),
+    #[error("media transcode error: {0}")]
+    Transcode(String),
+    #[error("media probe error: {0}")]
+    Probe(String),
+    #[error("gif encoding error: {0}")]
+    Gif(String),
+    #[error("ffmpeg plugin error: {0}")]
+    Plugin(String),
+}
+
+pub type MediaResult<T> = Result<T, MediaError>;
+
+#[derive(Debug, Clone)]
+pub struct VideoProbeInfo {
+    pub path: PathBuf,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub file_size_bytes: u64,
+}
+
+pub struct ActiveVideoRecorder {
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    elapsed_ms: Arc<AtomicU64>,
+    output_path: PathBuf,
+    width: u32,
+    height: u32,
+    handle: Option<JoinHandle<MediaResult<VideoProbeInfo>>>,
+}
+
+impl ActiveVideoRecorder {
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn stop(mut self) -> MediaResult<VideoProbeInfo> {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(MediaError::Recording(
+                    "recording worker thread panicked".to_string(),
+                )),
+            }
+        } else {
+            Err(MediaError::Recording(
+                "recording thread already finalized".to_string(),
+            ))
+        }
+    }
+
+    pub fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.output_path);
+    }
+}
+
+pub struct ActiveGifRecorder {
+    stop_flag: Arc<AtomicBool>,
+    frame_count: Arc<AtomicU32>,
+    elapsed_ms: Arc<AtomicU64>,
+    output_path: PathBuf,
+    handle: Option<JoinHandle<MediaResult<(PathBuf, u32, u32, u32)>>>,
+}
+
+impl ActiveGifRecorder {
+    pub fn frame_count(&self) -> u32 {
+        self.frame_count.load(Ordering::Relaxed)
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(mut self) -> MediaResult<(PathBuf, u32, u32, u32)> {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(MediaError::Gif("GIF recorder thread panicked".to_string())),
+            }
+        } else {
+            Err(MediaError::Gif("GIF recorder already stopped".to_string()))
+        }
+    }
+
+    pub fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.output_path);
+    }
+}
+
+/// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
+pub fn start_native_video_recording(
+    config: RecordingConfig,
+    output_path: PathBuf,
+) -> MediaResult<ActiveVideoRecorder> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Recording(format!("create recording dir failed: {e}")))?;
+    }
+
+    let display_opt = Some(config.display_id);
+    let probe_frame = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
+        capture_display_region(display_opt, config.region)
+            .map_err(|e| MediaError::Recording(e.to_string()))?
+    } else {
+        capture_display(display_opt)
+            .map_err(|e| MediaError::Recording(e.to_string()))?
+            .1
+    };
+
+    let spec = resolve_recording_spec(
+        probe_frame.width,
+        probe_frame.height,
+        config.quality_preset,
+        config.codec_preset,
+        config.frame_rate,
+    );
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let elapsed_ms = Arc::new(AtomicU64::new(0));
+
+    let stop_c = Arc::clone(&stop_flag);
+    let paused_c = Arc::clone(&paused_flag);
+    let elapsed_c = Arc::clone(&elapsed_ms);
+    let out_c = output_path.clone();
+
+    let handle = thread::spawn(move || {
+        run_native_recording_loop(
+            config,
+            spec.width,
+            spec.height,
+            spec.fps,
+            spec.bitrate,
+            spec.use_hevc,
+            out_c,
+            stop_c,
+            paused_c,
+            elapsed_c,
+        )
+    });
+
+    Ok(ActiveVideoRecorder {
+        stop_flag,
+        paused_flag,
+        elapsed_ms,
+        output_path,
+        width: spec.width,
+        height: spec.height,
+        handle: Some(handle),
+    })
+}
+
+/// Starts a 100% cross-platform zero-dependency region GIF89a recorder.
+pub fn start_region_gif_recording(
+    display_id: Option<u32>,
+    region: RectArea,
+    config: GifRecordingConfig,
+    output_path: PathBuf,
+) -> MediaResult<ActiveGifRecorder> {
+    if region.width < 16 || region.height < 16 {
+        return Err(MediaError::Gif("GIF 录制选区过小（至少 16×16 像素）".to_string()));
+    }
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Gif(format!("create gif dir failed: {e}")))?;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let frame_count = Arc::new(AtomicU32::new(0));
+    let elapsed_ms = Arc::new(AtomicU64::new(0));
+
+    let stop_c = Arc::clone(&stop_flag);
+    let count_c = Arc::clone(&frame_count);
+    let elapsed_c = Arc::clone(&elapsed_ms);
+    let out_c = output_path.clone();
+
+    let handle = thread::spawn(move || {
+        let safe_fps = config.fps.clamp(4, 20);
+        let interval = Duration::from_millis((1000 / u64::from(safe_fps)).max(40));
+        let max_ms = u64::from(config.max_duration_sec.clamp(2, 60)) * 1000;
+        let max_w = config.max_width_px.clamp(240, 1280);
+        let started = Instant::now();
+
+        let mut frames: Vec<RgbaFrame> = Vec::new();
+        let mut target_w: u32 = 0;
+        let mut target_h: u32 = 0;
+
+        while !stop_c.load(Ordering::SeqCst) {
+            let tick = Instant::now();
+            let now_ms = started.elapsed().as_millis() as u64;
+            elapsed_c.store(now_ms, Ordering::Relaxed);
+            if now_ms >= max_ms || frames.len() >= 180 {
+                break;
+            }
+
+            if let Ok(raw) = capture_display_region(display_id, region) {
+                if target_w == 0 {
+                    if raw.width > max_w {
+                        let scale = f64::from(max_w) / f64::from(raw.width);
+                        target_w = max_w;
+                        target_h = ((f64::from(raw.height) * scale).round() as u32).max(16);
+                    } else {
+                        target_w = raw.width;
+                        target_h = raw.height;
+                    }
+                }
+                let scaled = resize_rgba_bilinear(&raw, target_w, target_h);
+                frames.push(scaled);
+                count_c.store(frames.len() as u32, Ordering::Relaxed);
+            }
+
+            let spent = tick.elapsed();
+            if spent < interval {
+                thread::sleep(interval - spent);
+            }
+        }
+
+        if frames.is_empty() {
+            return Err(MediaError::Gif("未能捕获到有效的 GIF 画面帧".to_string()));
+        }
+
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
+        let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, safe_fps)
+            .map_err(MediaError::Gif)?;
+        fs::write(&out_c, &gif_bytes)
+            .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))?;
+
+        Ok((out_c, target_w, target_h, frames.len() as u32))
+    });
+
+    Ok(ActiveGifRecorder {
+        stop_flag,
+        frame_count,
+        elapsed_ms,
+        output_path,
+        handle: Some(handle),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_recording_loop(
+    config: RecordingConfig,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    bitrate: u32,
+    use_hevc: bool,
+    output_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    elapsed_ms: Arc<AtomicU64>,
+) -> MediaResult<VideoProbeInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::record_loop(
+            config,
+            out_w,
+            out_h,
+            fps,
+            bitrate,
+            use_hevc,
+            output_path,
+            stop_flag,
+            paused_flag,
+            elapsed_ms,
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::record_loop(
+            config,
+            out_w,
+            out_h,
+            fps,
+            bitrate,
+            use_hevc,
+            output_path,
+            stop_flag,
+            paused_flag,
+            elapsed_ms,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (
+            config,
+            out_w,
+            out_h,
+            fps,
+            bitrate,
+            use_hevc,
+            output_path,
+            stop_flag,
+            paused_flag,
+            elapsed_ms,
+        );
+        Err(MediaError::Recording(
+            "Linux 原生录屏需安装可选 FFmpeg 插件，当前 Windows (Media Foundation) 与 macOS (AVFoundation) 已原生开箱支持".to_string(),
+        ))
+    }
+}
+
+pub fn probe_video_native(input_path: &Path) -> MediaResult<VideoProbeInfo> {
+    let file_size_bytes = fs::metadata(input_path)
+        .map(|m| m.len())
+        .map_err(|e| MediaError::Probe(format!("stat '{}' failed: {e}", input_path.display())))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::probe_video(input_path, file_size_bytes)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::probe_video(input_path, file_size_bytes)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(VideoProbeInfo {
+            path: input_path.to_path_buf(),
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            file_size_bytes,
+        })
+    }
+}
+
+pub fn transcode_mp4_native(
+    input_path: &Path,
+    output_path: &Path,
+    profile: VideoTranscodeProfile,
+) -> MediaResult<VideoProbeInfo> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Transcode(format!("mkdir failed: {e}")))?;
+    }
+    let probe = probe_video_native(input_path)?;
+    let spec = compute_transcode_spec(probe.width.max(1280), probe.height.max(720), profile);
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::transcode_mp4(input_path, output_path, spec.height, spec.use_hevc)?;
+        probe_video_native(output_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::transcode_mp4(
+            input_path,
+            output_path,
+            spec.width,
+            spec.height,
+            spec.bitrate,
+            spec.use_hevc,
+        )?;
+        probe_video_native(output_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (spec, output_path);
+        Err(MediaError::Transcode(
+            "Linux 平台请安装可选 FFmpeg 插件进行硬件转码".to_string(),
+        ))
+    }
+}
+
+pub fn extract_cover_rgba_native(
+    input_path: &Path,
+    timestamp_ms: u64,
+    max_width: u32,
+) -> MediaResult<RgbaFrame> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::extract_frame_rgba(input_path, timestamp_ms, max_width)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::extract_frame_rgba(input_path, timestamp_ms, max_width)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (input_path, timestamp_ms, max_width);
+        Err(MediaError::Probe(
+            "Linux 平台请安装可选 FFmpeg 插件提取视频封面帧".to_string(),
+        ))
+    }
+}
+
+/// Converts an MP4 segment into an animated GIF using OS-native frame extraction + `pinshot-core` LZW encoder.
+pub fn convert_video_to_gif_native(
+    input_path: &Path,
+    output_path: &Path,
+    max_seconds: u32,
+    fps: u32,
+    max_width: u32,
+) -> MediaResult<(PathBuf, u32, u32, usize)> {
+    let probe = probe_video_native(input_path)?;
+    let duration_ms = probe.duration_ms.max(u64::from(max_seconds) * 1000);
+    let timestamps = compute_gif_sample_timestamps_ms(duration_ms, max_seconds, fps);
+    if timestamps.is_empty() {
+        return Err(MediaError::Gif("视频时长为 0，无法转换为 GIF".to_string()));
+    }
+
+    let mut frames: Vec<RgbaFrame> = Vec::with_capacity(timestamps.len());
+    let mut target_w: u32 = 0;
+    let mut target_h: u32 = 0;
+
+    for ts in timestamps {
+        if let Ok(frame) = extract_cover_rgba_native(input_path, ts, max_width) {
+            if target_w == 0 {
+                target_w = frame.width;
+                target_h = frame.height;
+            }
+            let normalized = resize_rgba_bilinear(&frame, target_w, target_h);
+            frames.push(normalized);
+        }
+    }
+
+    if frames.is_empty() {
+        return Err(MediaError::Gif("未能从视频中抽取有效画面帧".to_string()));
+    }
+
+    let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
+    let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, fps.clamp(4, 15))
+        .map_err(MediaError::Gif)?;
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Gif(format!("mkdir gif dir failed: {e}")))?;
+    }
+    fs::write(output_path, &gif_bytes)
+        .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))?;
+
+    Ok((output_path.to_path_buf(), target_w, target_h, frames.len()))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+    extern "C" {
+        fn pinshot_macos_recorder_create(
+            output_path: *const c_char,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate: u32,
+            use_hevc: bool,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> *mut c_void;
+        fn pinshot_macos_recorder_append_rgba(
+            handle: *mut c_void,
+            rgba_bytes: *const u8,
+            width: u32,
+            height: u32,
+            pts_ms: i64,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn pinshot_macos_recorder_finish(
+            handle: *mut c_void,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn pinshot_macos_recorder_cancel(handle: *mut c_void);
+        fn pinshot_macos_probe_video(
+            input_path: *const c_char,
+            out_duration_ms: *mut u64,
+            out_width: *mut u32,
+            out_height: *mut u32,
+        ) -> c_int;
+        fn pinshot_macos_transcode_mp4(
+            input_path: *const c_char,
+            output_path: *const c_char,
+            target_height: u32,
+            use_hevc: bool,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
+        fn pinshot_macos_extract_frame_rgba(
+            input_path: *const c_char,
+            timestamp_ms: u64,
+            max_width: u32,
+            out_width: *mut u32,
+            out_height: *mut u32,
+            out_len: *mut usize,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> *mut u8;
+        fn pinshot_macos_free_bytes(ptr: *mut u8);
+    }
+
+    fn read_err_buf(buf: &[c_char], fallback: &str) -> String {
+        let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if msg.is_empty() {
+            fallback.to_string()
+        } else {
+            msg
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_loop(
+        config: RecordingConfig,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+        output_path: PathBuf,
+        stop_flag: Arc<AtomicBool>,
+        paused_flag: Arc<AtomicBool>,
+        elapsed_ms: Arc<AtomicU64>,
+    ) -> MediaResult<VideoProbeInfo> {
+        let c_out = CString::new(output_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Recording("invalid output path".to_string()))?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let handle = unsafe {
+            pinshot_macos_recorder_create(
+                c_out.as_ptr(),
+                out_w,
+                out_h,
+                fps,
+                bitrate,
+                use_hevc,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if handle.is_null() {
+            return Err(MediaError::Recording(read_err_buf(
+                &err_buf,
+                "AVAssetWriter initialization failed",
+            )));
+        }
+
+        let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
+        let mut active_pts_ms: i64 = 0;
+        let mut last_tick = Instant::now();
+        let display_opt = Some(config.display_id);
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            let frame_start = Instant::now();
+            if paused_flag.load(Ordering::SeqCst) {
+                last_tick = Instant::now();
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let delta_ms = last_tick.elapsed().as_millis() as i64;
+            last_tick = Instant::now();
+            active_pts_ms += delta_ms.max(1);
+            elapsed_ms.store(active_pts_ms as u64, Ordering::Relaxed);
+
+            let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
+                capture_display_region(display_opt, config.region)
+            } else {
+                capture_display(display_opt).map(|(_, f)| f)
+            };
+
+            if let Ok(raw) = captured {
+                let scaled = resize_rgba_bilinear(&raw, out_w, out_h);
+                let rc = unsafe {
+                    pinshot_macos_recorder_append_rgba(
+                        handle,
+                        scaled.rgba.as_ptr(),
+                        scaled.width,
+                        scaled.height,
+                        active_pts_ms,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc < 0 {
+                    unsafe { pinshot_macos_recorder_cancel(handle) };
+                    return Err(MediaError::Recording(read_err_buf(
+                        &err_buf,
+                        "AVAssetWriter append frame failed",
+                    )));
+                }
+            }
+
+            let spent = frame_start.elapsed();
+            if spent < interval {
+                thread::sleep(interval - spent);
+            }
+        }
+
+        let fin = unsafe { pinshot_macos_recorder_finish(handle, err_buf.as_mut_ptr(), err_buf.len()) };
+        if fin != 0 {
+            return Err(MediaError::Recording(read_err_buf(
+                &err_buf,
+                "AVAssetWriter finish failed",
+            )));
+        }
+
+        let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        Ok(VideoProbeInfo {
+            path: output_path,
+            duration_ms: active_pts_ms.max(0) as u64,
+            width: out_w,
+            height: out_h,
+            file_size_bytes: size,
+        })
+    }
+
+    pub fn probe_video(input_path: &Path, file_size_bytes: u64) -> MediaResult<VideoProbeInfo> {
+        let c_in = CString::new(input_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Probe("invalid input path".to_string()))?;
+        let mut dur_ms = 0u64;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let rc = unsafe { pinshot_macos_probe_video(c_in.as_ptr(), &mut dur_ms, &mut w, &mut h) };
+        if rc != 0 {
+            return Err(MediaError::Probe("AVURLAsset probe failed".to_string()));
+        }
+        Ok(VideoProbeInfo {
+            path: input_path.to_path_buf(),
+            duration_ms: dur_ms,
+            width: w,
+            height: h,
+            file_size_bytes,
+        })
+    }
+
+    pub fn transcode_mp4(
+        input_path: &Path,
+        output_path: &Path,
+        target_height: u32,
+        use_hevc: bool,
+    ) -> MediaResult<()> {
+        let c_in = CString::new(input_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Transcode("invalid input path".to_string()))?;
+        let c_out = CString::new(output_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Transcode("invalid output path".to_string()))?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let rc = unsafe {
+            pinshot_macos_transcode_mp4(
+                c_in.as_ptr(),
+                c_out.as_ptr(),
+                target_height,
+                use_hevc,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(MediaError::Transcode(read_err_buf(
+                &err_buf,
+                "AVAssetExportSession failed",
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn extract_frame_rgba(
+        input_path: &Path,
+        timestamp_ms: u64,
+        max_width: u32,
+    ) -> MediaResult<RgbaFrame> {
+        let c_in = CString::new(input_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Probe("invalid input path".to_string()))?;
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        let mut out_len = 0usize;
+        let mut err_buf = vec![0 as c_char; 512];
+        let ptr = unsafe {
+            pinshot_macos_extract_frame_rgba(
+                c_in.as_ptr(),
+                timestamp_ms,
+                max_width,
+                &mut out_w,
+                &mut out_h,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ptr.is_null() || out_w == 0 || out_h == 0 || out_len == 0 {
+            return Err(MediaError::Probe(read_err_buf(
+                &err_buf,
+                "AVAssetImageGenerator frame extraction failed",
+            )));
+        }
+        let bytes = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, out_len);
+            let vec = slice.to_vec();
+            pinshot_macos_free_bytes(ptr);
+            vec
+        };
+        RgbaFrame::new(out_w, out_h, bytes).map_err(|e| MediaError::Probe(e.to_string()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_impl {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Media::MediaFoundation::{
+                IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+                IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+                MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
+                MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
+                MFVideoFormat_RGB32, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+                MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+                MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            },
+            System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+        },
+    };
+
+    const MF_API_VERSION: u32 = 0x0002_0070;
+    const MF_STARTUP_FULL_FLAG: u32 = 0;
+    const MF_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+    const MF_READERF_ENDOFSTREAM_FLAG: u32 = 0x0000_0002;
+    const MF_INTERLACE_PROGRESSIVE: u32 = 2;
+
+    struct MfSessionGuard {
+        com_initialized: bool,
+    }
+
+    impl MfSessionGuard {
+        fn start() -> MediaResult<Self> {
+            unsafe {
+                let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                if let Err(e) = MFStartup(MF_API_VERSION, MF_STARTUP_FULL_FLAG) {
+                    if com_initialized {
+                        CoUninitialize();
+                    }
+                    return Err(MediaError::Recording(format!("MFStartup failed: {e}")));
+                }
+                Ok(Self { com_initialized })
+            }
+        }
+    }
+
+    impl Drop for MfSessionGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                if self.com_initialized {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn path_to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    fn unpack_u32_pair(val: u64) -> (u32, u32) {
+        ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
+    }
+
+    unsafe fn create_sink_writer(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+    ) -> MediaResult<(IMFSinkWriter, u32)> {
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs_opt, 1)
+            .map_err(|e| MediaError::Recording(format!("MFCreateAttributes failed: {e}")))?;
+        let attrs = attrs_opt
+            .ok_or_else(|| MediaError::Recording("MFCreateAttributes returned None".to_string()))?;
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+
+        let wide = path_to_wide_null(output_path);
+        let writer: IMFSinkWriter =
+            MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs)
+                .map_err(|e| MediaError::Recording(format!("MFCreateSinkWriterFromURL failed: {e}")))?;
+
+        let out_type: IMFMediaType = MFCreateMediaType()
+            .map_err(|e| MediaError::Recording(format!("MFCreateMediaType out failed: {e}")))?;
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        let subtype = if use_hevc {
+            &MFVideoFormat_HEVC
+        } else {
+            &MFVideoFormat_H264
+        };
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, subtype)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        out_type
+            .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        out_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MF_INTERLACE_PROGRESSIVE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(1), 1))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        out_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        let stream_index = writer
+            .AddStream(&out_type)
+            .map_err(|e| MediaError::Recording(format!("IMFSinkWriter::AddStream failed: {e}")))?;
+
+        let in_type: IMFMediaType = MFCreateMediaType()
+            .map_err(|e| MediaError::Recording(format!("MFCreateMediaType in failed: {e}")))?;
+        in_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        in_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        in_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MF_INTERLACE_PROGRESSIVE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(1), 1))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        in_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        // Positive stride explicitly declares top-down BGRA rows matching write_rgba_sample.
+        in_type
+            .SetUINT32(&MF_MT_DEFAULT_STRIDE, width.saturating_mul(4))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        writer
+            .SetInputMediaType(stream_index, &in_type, None)
+            .map_err(|e| {
+                MediaError::Recording(format!("IMFSinkWriter::SetInputMediaType failed: {e}"))
+            })?;
+
+        writer
+            .BeginWriting()
+            .map_err(|e| MediaError::Recording(format!("IMFSinkWriter::BeginWriting failed: {e}")))?;
+
+        Ok((writer, stream_index))
+    }
+
+    /// Writes an RGBA frame into an `IMFSample` formatted as top-down RGB32 (BGRA, positive stride).
+    unsafe fn write_rgba_sample(
+        writer: &IMFSinkWriter,
+        stream_index: u32,
+        frame: &RgbaFrame,
+        pts_hns: i64,
+        duration_hns: i64,
+    ) -> MediaResult<()> {
+        let byte_len = (frame.width as usize) * (frame.height as usize) * 4;
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+            .map_err(|e| MediaError::Recording(format!("MFCreateMemoryBuffer failed: {e}")))?;
+
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        buffer
+            .Lock(&mut dst_ptr, None, None)
+            .map_err(|e| MediaError::Recording(format!("IMFMediaBuffer::Lock failed: {e}")))?;
+
+        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
+        for (src_px, dst_px) in frame.rgba.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(byte_len as u32)
+            .map_err(|e| MediaError::Recording(format!("SetCurrentLength failed: {e}")))?;
+
+        let sample: IMFSample = MFCreateSample()
+            .map_err(|e| MediaError::Recording(format!("MFCreateSample failed: {e}")))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleTime(pts_hns)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        writer
+            .WriteSample(stream_index, &sample)
+            .map_err(|e| MediaError::Recording(format!("WriteSample failed: {e}")))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_loop(
+        config: RecordingConfig,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+        bitrate: u32,
+        use_hevc: bool,
+        output_path: PathBuf,
+        stop_flag: Arc<AtomicBool>,
+        paused_flag: Arc<AtomicBool>,
+        elapsed_ms: Arc<AtomicU64>,
+    ) -> MediaResult<VideoProbeInfo> {
+        let _mf = MfSessionGuard::start()?;
+        let (writer, stream_index) =
+            unsafe { create_sink_writer(&output_path, out_w, out_h, fps, bitrate, use_hevc)? };
+
+        let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
+        let frame_dur_hns: i64 = 10_000_000 / i64::from(fps.max(1));
+        let mut active_ms: i64 = 0;
+        let mut last_tick = Instant::now();
+        let display_opt = Some(config.display_id);
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            let tick = Instant::now();
+            if paused_flag.load(Ordering::SeqCst) {
+                last_tick = Instant::now();
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let delta_ms = last_tick.elapsed().as_millis() as i64;
+            last_tick = Instant::now();
+            active_ms += delta_ms.max(1);
+            elapsed_ms.store(active_ms as u64, Ordering::Relaxed);
+
+            let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
+                capture_display_region(display_opt, config.region)
+            } else {
+                capture_display(display_opt).map(|(_, f)| f)
+            };
+
+            if let Ok(raw) = captured {
+                let scaled = resize_rgba_bilinear(&raw, out_w, out_h);
+                let pts_hns = active_ms * 10_000;
+                unsafe {
+                    write_rgba_sample(&writer, stream_index, &scaled, pts_hns, frame_dur_hns)?;
+                }
+            }
+
+            let spent = tick.elapsed();
+            if spent < interval {
+                thread::sleep(interval - spent);
+            }
+        }
+
+        unsafe {
+            writer
+                .Finalize()
+                .map_err(|e| MediaError::Recording(format!("IMFSinkWriter::Finalize failed: {e}")))?;
+        }
+
+        let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        Ok(VideoProbeInfo {
+            path: output_path,
+            duration_ms: active_ms.max(0) as u64,
+            width: out_w,
+            height: out_h,
+            file_size_bytes: size,
+        })
+    }
+
+    unsafe fn create_rgb32_reader(input_path: &Path) -> MediaResult<(IMFSourceReader, u32, u32, bool)> {
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs_opt, 1)
+            .map_err(|e| MediaError::Probe(format!("MFCreateAttributes failed: {e}")))?;
+        let attrs = attrs_opt
+            .ok_or_else(|| MediaError::Probe("MFCreateAttributes returned None".to_string()))?;
+        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+
+        let wide = path_to_wide_null(input_path);
+        let reader: IMFSourceReader =
+            MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
+                .map_err(|e| MediaError::Probe(format!("MFCreateSourceReaderFromURL failed: {e}")))?;
+
+        let rgb_type: IMFMediaType = MFCreateMediaType()
+            .map_err(|e| MediaError::Probe(e.to_string()))?;
+        rgb_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| MediaError::Probe(e.to_string()))?;
+        rgb_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| MediaError::Probe(e.to_string()))?;
+        reader
+            .SetCurrentMediaType(MF_FIRST_VIDEO_STREAM, None, &rgb_type)
+            .map_err(|e| MediaError::Probe(format!("SetCurrentMediaType RGB32 failed: {e}")))?;
+
+        let current_type = reader
+            .GetCurrentMediaType(MF_FIRST_VIDEO_STREAM)
+            .map_err(|e| MediaError::Probe(e.to_string()))?;
+        let packed = current_type
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .map_err(|e| MediaError::Probe(e.to_string()))?;
+        let (w, h) = unpack_u32_pair(packed);
+        let stride_signed = current_type
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|v| v as i32)
+            .unwrap_or((w.max(2) * 4) as i32);
+        let bottom_up = stride_signed < 0;
+        Ok((reader, w.max(2), h.max(2), bottom_up))
+    }
+
+    unsafe fn sample_to_rgba_frame(
+        sample: &IMFSample,
+        width: u32,
+        height: u32,
+        bottom_up: bool,
+    ) -> MediaResult<RgbaFrame> {
+        let buffer: IMFMediaBuffer = sample
+            .ConvertToContiguousBuffer()
+            .map_err(|e| MediaError::Probe(format!("ConvertToContiguousBuffer failed: {e}")))?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut cur_len: u32 = 0;
+        buffer
+            .Lock(&mut ptr, None, Some(std::ptr::from_mut(&mut cur_len)))
+            .map_err(|e| MediaError::Probe(format!("Lock failed: {e}")))?;
+
+        let row_bytes = (width as usize) * 4;
+        let h = height as usize;
+        let expected = row_bytes * h;
+        let avail = (cur_len as usize).min(expected);
+        let src_slice = std::slice::from_raw_parts(ptr, avail);
+        let mut rgba = vec![0u8; expected];
+        let full_rows = avail / row_bytes;
+        for y in 0..full_rows.min(h) {
+            let dst_y = if bottom_up { h - 1 - y } else { y };
+            let src_row = &src_slice[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut rgba[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = 255;
+            }
+        }
+        let _ = buffer.Unlock();
+        RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+    }
+
+    pub fn probe_video(input_path: &Path, file_size_bytes: u64) -> MediaResult<VideoProbeInfo> {
+        let _mf = MfSessionGuard::start()?;
+        let (reader, w, h, _bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+        let mut last_ts_hns: i64 = 0;
+        unsafe {
+            loop {
+                let mut flags: u32 = 0;
+                let mut ts: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                reader
+                    .ReadSample(
+                        MF_FIRST_VIDEO_STREAM,
+                        0,
+                        None,
+                        Some(std::ptr::from_mut(&mut flags)),
+                        Some(std::ptr::from_mut(&mut ts)),
+                        Some(std::ptr::from_mut(&mut sample)),
+                    )
+                    .map_err(|e| MediaError::Probe(format!("ReadSample probe failed: {e}")))?;
+                if ts > last_ts_hns {
+                    last_ts_hns = ts;
+                }
+                if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    break;
+                }
+            }
+        }
+        Ok(VideoProbeInfo {
+            path: input_path.to_path_buf(),
+            duration_ms: (last_ts_hns.max(0) / 10_000) as u64,
+            width: w,
+            height: h,
+            file_size_bytes,
+        })
+    }
+
+    pub fn extract_frame_rgba(
+        input_path: &Path,
+        timestamp_ms: u64,
+        max_width: u32,
+    ) -> MediaResult<RgbaFrame> {
+        let _mf = MfSessionGuard::start()?;
+        let (reader, w, h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+        let target_hns = (timestamp_ms as i64) * 10_000;
+        let mut best_frame: Option<RgbaFrame> = None;
+
+        unsafe {
+            loop {
+                let mut flags: u32 = 0;
+                let mut ts: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                reader
+                    .ReadSample(
+                        MF_FIRST_VIDEO_STREAM,
+                        0,
+                        None,
+                        Some(std::ptr::from_mut(&mut flags)),
+                        Some(std::ptr::from_mut(&mut ts)),
+                        Some(std::ptr::from_mut(&mut sample)),
+                    )
+                    .map_err(|e| MediaError::Probe(format!("ReadSample extract failed: {e}")))?;
+
+                if let Some(smp) = sample {
+                    let frame = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
+                    best_frame = Some(frame);
+                    if ts >= target_hns {
+                        break;
+                    }
+                }
+                if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    break;
+                }
+            }
+        }
+
+        let frame = best_frame
+            .ok_or_else(|| MediaError::Probe("no video frames decoded from MP4".to_string()))?;
+        if max_width > 0 && frame.width > max_width {
+            let scale = f64::from(max_width) / f64::from(frame.width);
+            let dst_h = ((f64::from(frame.height) * scale).round() as u32).max(2);
+            Ok(resize_rgba_bilinear(&frame, max_width, dst_h))
+        } else {
+            Ok(frame)
+        }
+    }
+
+    pub fn transcode_mp4(
+        input_path: &Path,
+        output_path: &Path,
+        target_w: u32,
+        target_h: u32,
+        bitrate: u32,
+        use_hevc: bool,
+    ) -> MediaResult<()> {
+        let _mf = MfSessionGuard::start()?;
+        let (reader, src_w, src_h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+        let (writer, stream_index) =
+            unsafe { create_sink_writer(output_path, target_w, target_h, 30, bitrate, use_hevc)? };
+        let frame_dur_hns: i64 = 10_000_000 / 30;
+
+        unsafe {
+            loop {
+                let mut flags: u32 = 0;
+                let mut ts: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                reader
+                    .ReadSample(
+                        MF_FIRST_VIDEO_STREAM,
+                        0,
+                        None,
+                        Some(std::ptr::from_mut(&mut flags)),
+                        Some(std::ptr::from_mut(&mut ts)),
+                        Some(std::ptr::from_mut(&mut sample)),
+                    )
+                    .map_err(|e| MediaError::Transcode(format!("ReadSample failed: {e}")))?;
+
+                if let Some(smp) = sample {
+                    let frame = sample_to_rgba_frame(&smp, src_w, src_h, bottom_up)?;
+                    let scaled = resize_rgba_bilinear(&frame, target_w, target_h);
+                    write_rgba_sample(&writer, stream_index, &scaled, ts.max(0), frame_dur_hns)?;
+                }
+                if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    break;
+                }
+            }
+
+            writer
+                .Finalize()
+                .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
+        }
+        Ok(())
+    }
+}

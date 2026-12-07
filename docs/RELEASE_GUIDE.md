@@ -1,0 +1,96 @@
+# 瞬贴 PinShot Desktop 云端构建、签名公证与发布指南
+
+> **适用仓库**：`wmsir/PinShot-Desktop`（独立私有仓库，与鸿蒙版 `wmsir/PinShot` 完全隔离）  
+> **研发与运营主体**：包头市青山区精诚科创网络科技工作室（`admin@fwpt.cn`）  
+> **工程规范**：所有正式 Release 编译与打包均在 **GitHub Actions 云端**（`ubuntu-22.04` / `windows-latest` / `macos-15`）执行，**严禁在本地执行 `cargo build` / `cargo tauri build` 产生重型编译缓存**。
+
+---
+
+## 1. 日常本地轻量校验（零 Rust 编译）
+
+在提交代码或触发云端 CI 之前，本地仅允许执行轻量级 Node/前端静态校验（<5 秒，不产生 `target/`）：
+
+```powershell
+# 1. 全项目静态一致性与合规校验（Workspace、Tauri 配置、图标头、invoke<->command 1:1、无违禁词、无障碍）
+node scripts/verify_desktop_project.mjs
+
+# 2. 前端 Svelte 5 类型检查与 Vitest 单元测试
+Push-Location ui
+npm ci
+npm run check
+npm test
+Pop-Location
+```
+
+> 若本地调试临时运行过 `npm run build`，提交前请清理 `ui/dist/`，确保仓库工作区干净。
+
+---
+
+## 2. GitHub Actions 云端 CI 与多平台发布流水线
+
+### 2.1 持续集成（`.github/workflows/ci.yml`）
+- 触发：`push` (`main`)、`pull_request` (`main`)、`workflow_dispatch`。
+- **Job 1 `frontend-and-static`**（`ubuntu-22.04`）：运行 `verify_desktop_project.mjs`、`npm ci`、`npm run check`、`npm test`、`npm run build`，并上传 `ui/dist` 供后端编译嵌入。
+- **Job 2 `rust-check-matrix`**（`ubuntu-22.04` × `windows-latest` × `macos-15`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
+
+### 2.2 正式版本发布（`.github/workflows/release.yml`）
+- 触发：推送 `v*` 标签（如 `v1.0.0`）或手动 `workflow_dispatch`。
+- **并行打包产物**：
+  - **Windows x64**：`PinShot-<ver>-windows-x64-setup.exe`（NSIS 安装包）、`PinShot-<ver>-windows-x64.msi`（企业 MSI）、`PinShot-<ver>-windows-x64-portable.exe`（免安装绿色便携版）。
+  - **macOS Apple Silicon (arm64)**：`PinShot-<ver>-macos-arm64.dmg`（以及签名模式下 `.app.tar.gz` + `.sig`）。
+  - **macOS Intel (x64)**：`PinShot-<ver>-macos-x64.dmg`（以及签名模式下 `.app.tar.gz` + `.sig`）。
+  - **统一清单与校验**：`latest.json`（Tauri v2 自动更新清单）与 `SHA256SUMS.txt`。
+- **私有仓库安全触发原则**：遵循工作区 `try/finally` 规范，临时切换仓库为 `public` 触发云端 Actions 后，无论成功与否都在 `finally` 中强制恢复 `private=True` 并二次核验。
+
+---
+
+## 3. 代码签名、公证与自动更新 Secrets 配置
+
+未配置签名 Secrets 时，流水线自动降级为社区未签名构建（跳过 `createUpdaterArtifacts` 报错，保证 CI 始终可产出安装包）；正式面向公众分发前，请按需在 GitHub Repository Secrets 中配置以下密钥：
+
+### 3.1 Tauri v2 自动更新签名密钥（推荐优先配置）
+使用 Tauri CLI 离线生成一对 Ed25519 更新密钥：
+```bash
+npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
+```
+1. 将生成的**公钥**写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+2. 在 GitHub Secrets 中配置：
+   - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件完整文本。
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥口令（如未设口令可留空）。
+3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/downloads/pinshot-desktop/`，即可实现国内高速镜像增量热更新。
+
+### 3.2 Windows EV / OV 代码签名（消除 SmartScreen 拦截）
+支持以下两种主流方式：
+- **Azure Trusted Signing / 云端 KMS 签名**（推荐）：在 `src-tauri/tauri.conf.json` 的 `bundle.windows.signCommand` 配置 `signtool` + `Azure.CodeSigning.Dlib.dll`，在 GitHub Secrets 中配置 `AZURE_TENANT_ID`、`AZURE_CLIENT_ID`、`AZURE_CLIENT_SECRET`。
+- **传统 PFX 证书**：将 Base64 编码的 `.pfx` 与口令存入 `WINDOWS_CERTIFICATE` / `WINDOWS_CERTIFICATE_PASSWORD`，并在 Windows 构建步骤调用 `signtool.exe sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256`。
+
+### 3.3 macOS Apple Developer ID 签名与公证（消除 Gatekeeper 拦截）
+在 GitHub Secrets 中配置以下 6 项官方 Tauri v2 环境变量（`release.yml` 已原生透传）：
+- `APPLE_CERTIFICATE`：Base64 编码的 `Developer ID Application` `.p12` 证书
+- `APPLE_CERTIFICATE_PASSWORD`：`.p12` 导出密码
+- `APPLE_SIGNING_IDENTITY`：如 `Developer ID Application: BaoTou ... (TEAMID)`
+- `APPLE_ID`：Apple Developer 账号邮箱
+- `APPLE_PASSWORD`：App 专用密码（App-Specific Password）
+- `APPLE_TEAM_ID`：10 位 Apple Team ID
+
+> **未公证开发预览版临时运行提示**：在接入 Apple Developer ID 之前，若 macOS 提示“无法验证开发者”，用户可在终端执行一次 `xattr -cr "/Applications/PinShot.app"` 后打开。
+
+---
+
+## 4. Ed25519 桌面端 Pro 授权签发与退款流程
+
+1. **密钥保管**：使用离线安全环境生成 Ed25519 密钥对；仅将 32 字节公钥（Base64 / Hex）写入 `crates/pinshot-core/src/license.rs`，私钥严禁进入任何仓库或 CI 日志。
+2. **授权载荷规范**：
+   - 永久买断（`pro_lifetime`，默认展示 `¥48`，含 v1.x 全版本更新）：签发 `tier = "pro_lifetime"`、`expiresAt = 0`。
+   - 按年订阅（`pro_yearly`，默认展示 `¥18 / 年`）：必须签发有效毫秒时间戳 `expiresAt > issuedAt`（客户端对缺失 `expiresAt` 的年度授权直接拒绝）。
+3. **售后与退款**：用户通过 `admin@fwpt.cn` 提交订单号与设备脱敏 ID 后，工作日在 2 个工作日内核实办理；官网介绍与隐私条款见 https://fwpt.cn/pinshot.html 与 https://fwpt.cn/pinshot-privacy.html。
+
+---
+
+## 5. 发版前 Checklist
+
+- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json` 三处版本号完全一致。
+- [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
+- [ ] `ci.yml` 全部 4 个任务（前端 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。
+- [ ] `release.yml` 产出的 Windows（NSIS/MSI/Portable）与 macOS（arm64/x64 DMG）及 `latest.json`、`SHA256SUMS.txt` 下载校验无误。
+- [ ] `wmsir/PinShot-Desktop` 已恢复 `private=True`，且未触碰 `c:\project\fwpt\pinshot\`（鸿蒙仓库）。

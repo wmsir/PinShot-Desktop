@@ -1,0 +1,742 @@
+/**
+ * 瞬贴 PinShot Desktop — Typed Tauri v2 IPC Client
+ * Every invoke() command name & camelCase argument matches src-tauri/src/commands/*.rs 1:1.
+ * Includes safe headless/browser fallback when running outside Tauri runtime (e.g. Vitest / vite preview).
+ */
+
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import {
+  DEFAULT_PIN_GROUP_ID,
+  FEATURE_TIER_MATRIX,
+  PRIVACY_POLICY_VERSION,
+  createDefaultAppSettings,
+  createDefaultEntitlementStatus,
+  type AppSettings,
+  type BeautifyConfig,
+  type CaptureHistoryItem,
+  type CaptureMode,
+  type CaptureSessionData,
+  type ColorSwatchItem,
+  type DisplayTargetInfo,
+  type EntitlementStatus,
+  type FeatureTierSpec,
+  type FfmpegPluginStatus,
+  type GifRecordingConfig,
+  type GifRecordingState,
+  type HotkeyAction,
+  type HotkeyBinding,
+  type LocalFunnelMetrics,
+  type MultiStitchOptions,
+  type OcrResultData,
+  type PiiMatchItem,
+  type PinGroupInfo,
+  type PinWindowMeta,
+  type PixelColorSample,
+  type PrivacyConsentState,
+  type ProFeatureKey,
+  type QrScanResultData,
+  type RecordingConfig,
+  type RecordingState,
+  type RectArea,
+  type ScrollStitchProgress,
+  type VideoExportSession,
+  type VideoTranscodeProfile,
+} from './types';
+
+export interface CaptureActionResponse {
+  action: string;
+  success: boolean;
+  savedPath: string;
+  frameId: string;
+  message: string;
+  pinMeta?: PinWindowMeta;
+}
+
+export interface PlatformPermissions {
+  screenCaptureGranted: boolean;
+  accessibilityGranted: boolean;
+  nativeOcrAvailable: boolean;
+  platformName: string;
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    ('__TAURI_INTERNALS__' in window || '__TAURI__' in window)
+  );
+}
+
+/**
+ * Zero-Base64 binary frame URI served directly by Rust `register_uri_scheme_protocol("pinshot")`.
+ * Uses `http://pinshot.localhost/frame/<id>` on Windows WebView2 and `pinshot://frame/<id>` on macOS/Linux.
+ */
+export function frameUrl(frameId: string): string {
+  if (!frameId) return '';
+  const isWin = typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const encoded = encodeURIComponent(frameId);
+  return isWin
+    ? `http://pinshot.localhost/frame/${encoded}`
+    : `pinshot://frame/${encoded}`;
+}
+
+export async function subscribeEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<T>(eventName, (event) => handler(event.payload));
+}
+
+export async function startWindowDragging(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await getCurrentWindow().startDragging();
+  } catch {
+    // Ignore drag cancel errors
+  }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await openUrl(url);
+  } else if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+export async function pickLocalImagePath(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    directory: false,
+    title: '选择本地图片进入标注',
+    filters: [
+      {
+        name: '图片文件',
+        extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
+      },
+    ],
+  });
+  if (typeof selected === 'string' && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
+export async function pickSaveFilePath(
+  defaultPath: string,
+  filterName: string,
+  extensions: string[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const picked = await saveFileDialog({
+    defaultPath,
+    filters: [{ name: filterName, extensions }],
+  });
+  return typeof picked === 'string' && picked.length > 0 ? picked : null;
+}
+
+export async function exitApplication(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await getCurrentWindow().close();
+  } catch {
+    // Fallback ignored
+  }
+}
+
+// ---------- Capture Commands ----------
+
+export async function listDisplays(): Promise<DisplayTargetInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        displayId: 0,
+        name: '主显示器 (预览)',
+        x: 0,
+        y: 0,
+        widthPx: 1920,
+        heightPx: 1080,
+        scaleFactor: 1,
+        isDefault: true,
+      },
+    ];
+  }
+  return invoke<DisplayTargetInfo[]>('list_displays');
+}
+
+export async function startCapture(
+  mode?: CaptureMode,
+  displayId?: number
+): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('start_capture', {
+    mode: mode ?? null,
+    displayId: displayId ?? null,
+  });
+}
+
+export async function startWindowPickCapture(windowId: number): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('start_window_pick_capture', { windowId });
+}
+
+export async function openLocalImageForAnnotation(filePath: string): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('open_local_image_for_annotation', { filePath });
+}
+
+export async function getActiveCaptureSession(): Promise<CaptureSessionData | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<CaptureSessionData | null>('get_active_capture_session');
+}
+
+export async function cancelCapture(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('cancel_capture');
+}
+
+export async function sampleFrameColor(
+  frameId: string,
+  x: number,
+  y: number
+): Promise<PixelColorSample> {
+  return invoke<PixelColorSample>('sample_frame_color', { frameId, x, y });
+}
+
+export async function completeColorPick(
+  sample: PixelColorSample,
+  format: string
+): Promise<ColorSwatchItem> {
+  return invoke<ColorSwatchItem>('complete_color_pick', { sample, format });
+}
+
+export async function completeCaptureAction(params: {
+  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  pngBytes: Uint8Array;
+  rect?: RectArea;
+  beautify?: BeautifyConfig;
+  targetPath?: string;
+}): Promise<CaptureActionResponse> {
+  return invoke<CaptureActionResponse>('complete_capture_action', {
+    action: params.action,
+    pngBytes: Array.from(params.pngBytes),
+    rect: params.rect ?? null,
+    beautify: params.beautify ?? null,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+export async function getColorSwatches(): Promise<ColorSwatchItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ColorSwatchItem[]>('get_color_swatches');
+}
+
+export async function clearColorSwatches(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('clear_color_swatches');
+}
+
+// ---------- Pin & Group Commands ----------
+
+export async function listPins(): Promise<PinWindowMeta[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PinWindowMeta[]>('list_pins');
+}
+
+export async function getPinMeta(pinId: string): Promise<PinWindowMeta | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PinWindowMeta | null>('get_pin_meta', { pinId });
+}
+
+export async function pinFromClipboard(): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('pin_from_clipboard');
+}
+
+export async function pinFrame(
+  frameId: string,
+  rect?: RectArea,
+  isTextCard?: boolean
+): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('pin_frame', {
+    frameId,
+    rect: rect ?? null,
+    isTextCard: isTextCard ?? null,
+  });
+}
+
+export async function updatePinTransform(params: {
+  pinId: string;
+  scale?: number;
+  opacity?: number;
+  rotationDeg?: number;
+  flipHorizontal?: boolean;
+  grayscale?: boolean;
+  collapsed?: boolean;
+}): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('update_pin_transform', {
+    pinId: params.pinId,
+    scale: params.scale ?? null,
+    opacity: params.opacity ?? null,
+    rotationDeg: params.rotationDeg ?? null,
+    flipHorizontal: params.flipHorizontal ?? null,
+    grayscale: params.grayscale ?? null,
+    collapsed: params.collapsed ?? null,
+  });
+}
+
+export async function setPinClickThrough(
+  pinId: string,
+  enabled: boolean
+): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('set_pin_click_through', { pinId, enabled });
+}
+
+export async function clearAllPinClickThrough(): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>('clear_all_pin_click_through');
+}
+
+export async function toggleAllPinsVisibility(): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('toggle_all_pins_visibility');
+}
+
+export async function closePinWindow(pinId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_pin_window', { pinId });
+}
+
+export async function closeAllPins(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_all_pins');
+}
+
+export async function reAnnotatePin(pinId: string): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('re_annotate_pin', { pinId });
+}
+
+export async function savePinImage(
+  pinId: string,
+  targetPath?: string,
+  beautify?: BeautifyConfig
+): Promise<string> {
+  return invoke<string>('save_pin_image', {
+    pinId,
+    targetPath: targetPath ?? null,
+    beautify: beautify ?? null,
+  });
+}
+
+export async function copyPinImage(pinId: string): Promise<void> {
+  await invoke<void>('copy_pin_image', { pinId });
+}
+
+export async function listPinGroups(): Promise<PinGroupInfo[]> {
+  if (!isTauriRuntime()) {
+    return [{ id: DEFAULT_PIN_GROUP_ID, name: '默认分组', visible: true, createdAt: 0 }];
+  }
+  return invoke<PinGroupInfo[]>('list_pin_groups');
+}
+
+export async function createPinGroup(name: string): Promise<PinGroupInfo> {
+  return invoke<PinGroupInfo>('create_pin_group', { name });
+}
+
+export async function assignPinToGroup(pinId: string, groupId: string): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('assign_pin_to_group', { pinId, groupId });
+}
+
+export async function togglePinGroupVisibility(groupId: string): Promise<boolean> {
+  return invoke<boolean>('toggle_pin_group_visibility', { groupId });
+}
+
+// ---------- Media (Scroll, GIF, Native Video Studio, Optional FFmpeg Plugin) ----------
+
+export async function startScrollCapture(
+  region: RectArea,
+  displayId?: number,
+  autoScroll?: boolean
+): Promise<ScrollStitchProgress> {
+  return invoke<ScrollStitchProgress>('start_scroll_capture', {
+    region,
+    displayId: displayId ?? null,
+    autoScroll: autoScroll ?? null,
+  });
+}
+
+export async function getScrollProgress(): Promise<ScrollStitchProgress> {
+  return invoke<ScrollStitchProgress>('get_scroll_progress');
+}
+
+export async function toggleScrollAuto(enabled: boolean): Promise<ScrollStitchProgress> {
+  return invoke<ScrollStitchProgress>('toggle_scroll_auto', { enabled });
+}
+
+export async function finishScrollCapture(
+  action: 'save' | 'pin' | 'copy' | 'annotate',
+  targetPath?: string
+): Promise<CaptureActionResponse> {
+  return invoke<CaptureActionResponse>('finish_scroll_capture', {
+    action,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function cancelScrollCapture(): Promise<void> {
+  await invoke<void>('cancel_scroll_capture');
+}
+
+export async function startGifRecording(
+  region: RectArea,
+  displayId?: number,
+  config?: GifRecordingConfig
+): Promise<GifRecordingState> {
+  return invoke<GifRecordingState>('start_gif_recording', {
+    region,
+    displayId: displayId ?? null,
+    config: config ?? null,
+  });
+}
+
+export async function getGifRecordingState(): Promise<GifRecordingState> {
+  return invoke<GifRecordingState>('get_gif_recording_state');
+}
+
+export async function stopGifRecording(targetPath?: string): Promise<string> {
+  return invoke<string>('stop_gif_recording', { targetPath: targetPath ?? null });
+}
+
+export async function cancelGifRecording(): Promise<void> {
+  await invoke<void>('cancel_gif_recording');
+}
+
+export async function startScreenRecording(config?: RecordingConfig): Promise<RecordingState> {
+  return invoke<RecordingState>('start_screen_recording', { config: config ?? null });
+}
+
+export async function pauseOrResumeRecording(paused: boolean): Promise<RecordingState> {
+  return invoke<RecordingState>('pause_or_resume_recording', { paused });
+}
+
+export async function getRecordingState(): Promise<RecordingState> {
+  return invoke<RecordingState>('get_recording_state');
+}
+
+export async function stopScreenRecording(): Promise<VideoExportSession> {
+  return invoke<VideoExportSession>('stop_screen_recording');
+}
+
+export async function cancelScreenRecording(): Promise<void> {
+  await invoke<void>('cancel_screen_recording');
+}
+
+export async function getActiveVideoExport(): Promise<VideoExportSession | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<VideoExportSession | null>('get_active_video_export');
+}
+
+export async function openVideoExportStudio(videoPath: string): Promise<VideoExportSession> {
+  return invoke<VideoExportSession>('open_video_export_studio', { videoPath });
+}
+
+export async function closeVideoExportStudio(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_video_export_studio');
+}
+
+export async function exportActiveVideoRaw(targetPath?: string): Promise<string> {
+  return invoke<string>('export_active_video_raw', { targetPath: targetPath ?? null });
+}
+
+export async function extractActiveVideoCover(
+  pinAfter?: boolean,
+  targetPath?: string
+): Promise<string> {
+  return invoke<string>('extract_active_video_cover', {
+    pinAfter: pinAfter ?? null,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function transcodeActiveVideo(
+  profile: VideoTranscodeProfile,
+  targetPath?: string
+): Promise<string> {
+  return invoke<string>('transcode_active_video', {
+    profile,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function convertActiveVideoToGif(
+  maxSeconds?: number,
+  targetPath?: string
+): Promise<string> {
+  return invoke<string>('convert_active_video_to_gif', {
+    maxSeconds: maxSeconds ?? null,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function getFfmpegPluginStatus(): Promise<FfmpegPluginStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      binaryPath: '',
+      version: '',
+      sha256: '',
+      verified: false,
+      capabilities: [],
+    };
+  }
+  return invoke<FfmpegPluginStatus>('get_ffmpeg_plugin_status');
+}
+
+export async function installFfmpegPlugin(
+  sourcePath: string,
+  expectedSha256: string
+): Promise<FfmpegPluginStatus> {
+  return invoke<FfmpegPluginStatus>('install_ffmpeg_plugin', { sourcePath, expectedSha256 });
+}
+
+export async function uninstallFfmpegPlugin(): Promise<FfmpegPluginStatus> {
+  return invoke<FfmpegPluginStatus>('uninstall_ffmpeg_plugin');
+}
+
+// ---------- Tools, OCR, QR, Beautify & History ----------
+
+export async function runOcrOnFrame(frameId: string): Promise<OcrResultData> {
+  return invoke<OcrResultData>('run_ocr_on_frame', { frameId });
+}
+
+export async function runOcrOnPng(pngBytes: Uint8Array): Promise<OcrResultData> {
+  return invoke<OcrResultData>('run_ocr_on_png', { pngBytes: Array.from(pngBytes) });
+}
+
+export async function getActiveOcrResult(): Promise<OcrResultData | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<OcrResultData | null>('get_active_ocr_result');
+}
+
+export async function closeOcrResultWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_ocr_result_window');
+}
+
+export async function runSmartAutoRedact(pngBytes: Uint8Array): Promise<PiiMatchItem[]> {
+  return invoke<PiiMatchItem[]>('run_smart_auto_redact', {
+    pngBytes: Array.from(pngBytes),
+  });
+}
+
+export async function scanQrOnFrame(frameId: string): Promise<QrScanResultData> {
+  return invoke<QrScanResultData>('scan_qr_on_frame', { frameId });
+}
+
+export async function scanQrOnPng(pngBytes: Uint8Array): Promise<QrScanResultData> {
+  return invoke<QrScanResultData>('scan_qr_on_png', { pngBytes: Array.from(pngBytes) });
+}
+
+export async function getActiveQrResult(): Promise<QrScanResultData | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<QrScanResultData | null>('get_active_qr_result');
+}
+
+export async function copyTextToClipboard(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+    }
+    return;
+  }
+  await invoke<void>('copy_text_to_clipboard', { text });
+}
+
+export async function beautifyPngPreview(
+  pngBytes: Uint8Array,
+  config: BeautifyConfig
+): Promise<string> {
+  return invoke<string>('beautify_png_preview', {
+    pngBytes: Array.from(pngBytes),
+    config,
+  });
+}
+
+export async function listHistory(): Promise<CaptureHistoryItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CaptureHistoryItem[]>('list_history');
+}
+
+export async function deleteHistoryItem(historyId: string): Promise<void> {
+  await invoke<void>('delete_history_item', { historyId });
+}
+
+export async function clearAllHistory(): Promise<number> {
+  return invoke<number>('clear_all_history');
+}
+
+export async function reEditHistoryItem(historyId: string): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('re_edit_history_item', { historyId });
+}
+
+export async function pinHistoryItem(historyId: string): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('pin_history_item', { historyId });
+}
+
+export async function copyHistoryItem(historyId: string): Promise<void> {
+  await invoke<void>('copy_history_item', { historyId });
+}
+
+export async function stitchHistoryItems(params: {
+  historyIds: string[];
+  options: MultiStitchOptions;
+  action: 'save' | 'pin' | 'copy';
+  targetPath?: string;
+}): Promise<CaptureActionResponse> {
+  return invoke<CaptureActionResponse>('stitch_history_items', {
+    historyIds: params.historyIds,
+    options: params.options,
+    action: params.action,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+// ---------- License, Trial & Paywall ----------
+
+export async function getEntitlementStatus(): Promise<EntitlementStatus> {
+  if (!isTauriRuntime()) return createDefaultEntitlementStatus();
+  return invoke<EntitlementStatus>('get_entitlement_status');
+}
+
+export async function getFeatureTierMatrix(): Promise<FeatureTierSpec[]> {
+  if (!isTauriRuntime()) return FEATURE_TIER_MATRIX;
+  return invoke<FeatureTierSpec[]>('get_feature_tier_matrix');
+}
+
+export async function startFreeTrial(): Promise<EntitlementStatus> {
+  return invoke<EntitlementStatus>('start_free_trial');
+}
+
+export async function activateLicenseKey(licenseKey: string): Promise<EntitlementStatus> {
+  return invoke<EntitlementStatus>('activate_license_key', { licenseKey });
+}
+
+export async function deactivateLicenseKey(): Promise<EntitlementStatus> {
+  return invoke<EntitlementStatus>('deactivate_license_key');
+}
+
+export async function openPaywall(
+  triggerFeature?: ProFeatureKey,
+  preserveCapture?: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_paywall', {
+    triggerFeature: triggerFeature ?? null,
+    preserveCapture: preserveCapture ?? null,
+  });
+}
+
+export async function closePaywall(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_paywall');
+}
+
+export async function getPaywallTrigger(): Promise<ProFeatureKey | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ProFeatureKey | null>('get_paywall_trigger');
+}
+
+export async function getLocalFunnelMetrics(): Promise<LocalFunnelMetrics> {
+  if (!isTauriRuntime()) {
+    return {
+      paywallViews: 0,
+      trialStarts: 0,
+      trialConversions: 0,
+      purchaseAttempts: 0,
+      purchaseSuccesses: 0,
+      featureGateHits: {},
+      updatedAt: 0,
+    };
+  }
+  return invoke<LocalFunnelMetrics>('get_local_funnel_metrics');
+}
+
+// ---------- Settings, Hotkeys, Privacy, Permissions & Diagnostics ----------
+
+export async function getAppSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) return createDefaultAppSettings();
+  return invoke<AppSettings>('get_app_settings');
+}
+
+export async function saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+  if (!isTauriRuntime()) return settings;
+  return invoke<AppSettings>('save_app_settings', { settings });
+}
+
+export async function updateHotkeyBinding(
+  action: HotkeyAction,
+  shortcut: string,
+  enabled: boolean
+): Promise<HotkeyBinding[]> {
+  return invoke<HotkeyBinding[]>('update_hotkey_binding', { action, shortcut, enabled });
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('set_autostart_enabled', { enabled });
+}
+
+export async function getPrivacyConsent(): Promise<PrivacyConsentState> {
+  if (!isTauriRuntime()) {
+    return { accepted: true, version: PRIVACY_POLICY_VERSION, acceptedAt: Date.now() };
+  }
+  return invoke<PrivacyConsentState>('get_privacy_consent');
+}
+
+export async function acceptPrivacyConsent(): Promise<PrivacyConsentState> {
+  return invoke<PrivacyConsentState>('accept_privacy_consent');
+}
+
+export async function withdrawPrivacyConsent(): Promise<void> {
+  await invoke<void>('withdraw_privacy_consent');
+}
+
+export async function completeOnboarding(startTrialNow: boolean): Promise<AppSettings> {
+  return invoke<AppSettings>('complete_onboarding', { startTrialNow });
+}
+
+export async function dismissRatingPrompt(): Promise<AppSettings> {
+  return invoke<AppSettings>('dismiss_rating_prompt');
+}
+
+export async function getPlatformPermissions(): Promise<PlatformPermissions> {
+  if (!isTauriRuntime()) {
+    return {
+      screenCaptureGranted: true,
+      accessibilityGranted: true,
+      nativeOcrAvailable: true,
+      platformName: 'Desktop Preview',
+    };
+  }
+  return invoke<PlatformPermissions>('get_platform_permissions');
+}
+
+export async function requestScreenCapturePermission(): Promise<boolean> {
+  return invoke<boolean>('request_screen_capture_permission');
+}
+
+export async function buildSupportDiagnostics(): Promise<string> {
+  return invoke<string>('build_support_diagnostics');
+}
+
+export async function copySupportDiagnostics(): Promise<string> {
+  return invoke<string>('copy_support_diagnostics');
+}
+
+export async function showMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('show_main_window');
+}

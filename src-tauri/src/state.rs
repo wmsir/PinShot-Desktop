@@ -1,0 +1,839 @@
+use pinshot_core::{
+    analyze_scroll_frame, compose_scroll_rgba, evaluate_trial_record, is_feature_unlocked,
+    mask_sensitive_id, resolve_entitlement, start_new_trial, verify_license_token,
+    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ColorSwatchItem,
+    EntitlementStatus, EntitlementTier, GifRecordingState, LocalFunnelMetrics, OcrResultData,
+    PinGroupInfo, PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData,
+    RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord,
+    TrialStatus, VideoExportSession, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    DEFAULT_PIN_GROUP_ID, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK,
+    SCROLL_STATUS_STATIC,
+};
+use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
+use pinshot_platform::{
+    capture_display_region, encode_rgba_image, get_or_create_device_id, keyring_delete_secret,
+    keyring_get_secret, keyring_set_secret, now_epoch_ms, scroll_wheel_down, RgbaFrame,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const MAX_IN_MEMORY_FRAMES: usize = 48;
+const MAX_HISTORY_ITEMS: usize = 100;
+const MAX_COLOR_SWATCHES: usize = 16;
+const MAX_CRASH_ENTRIES: usize = 10;
+
+const KEYRING_LICENSE_TOKEN: &str = "pro_license_token_v1";
+const KEYRING_TRIAL_RECORD: &str = "pro_trial_record_v1";
+const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
+
+/// Bounded in-memory RGBA frame store served via `pinshot://frame/<id>` with zero Base64 IPC bloat.
+pub struct PixelFrameStore {
+    frames: HashMap<String, Arc<RgbaFrame>>,
+    order: VecDeque<String>,
+    pinned_ids: HashSet<String>,
+}
+
+impl PixelFrameStore {
+    pub fn new() -> Self {
+        Self {
+            frames: HashMap::new(),
+            order: VecDeque::new(),
+            pinned_ids: HashSet::new(),
+        }
+    }
+
+    pub fn insert(&mut self, frame: RgbaFrame, prefix: &str) -> String {
+        let id = format!("{}_{}", prefix, uuid::Uuid::new_v4().simple());
+        self.frames.insert(id.clone(), Arc::new(frame));
+        self.order.push_back(id.clone());
+        self.evict_if_needed();
+        id
+    }
+
+    pub fn insert_pinned(&mut self, frame: RgbaFrame, prefix: &str) -> String {
+        let id = self.insert(frame, prefix);
+        self.pinned_ids.insert(id.clone());
+        id
+    }
+
+    pub fn mark_pinned(&mut self, frame_id: &str) {
+        if self.frames.contains_key(frame_id) {
+            self.pinned_ids.insert(frame_id.to_string());
+        }
+    }
+
+    pub fn get(&self, frame_id: &str) -> Option<Arc<RgbaFrame>> {
+        self.frames.get(frame_id).cloned()
+    }
+
+    pub fn remove(&mut self, frame_id: &str) {
+        self.pinned_ids.remove(frame_id);
+        self.frames.remove(frame_id);
+        self.order.retain(|item| item != frame_id);
+    }
+
+    pub fn encode_png(&self, frame_id: &str) -> Option<Vec<u8>> {
+        let frame = self.frames.get(frame_id)?;
+        encode_rgba_image(frame, pinshot_core::ImageExportFormat::Png, 100).ok()
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.frames.len() > MAX_IN_MEMORY_FRAMES {
+            if let Some(pos) = self.order.iter().position(|id| !self.pinned_ids.contains(id)) {
+                if let Some(evicted) = self.order.remove(pos) {
+                    self.frames.remove(&evicted);
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+}
+
+impl Default for PixelFrameStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Active background scrolling long-screenshot controller (Auto-Scroll + Guided fallback).
+pub struct ActiveScrollSession {
+    stop_flag: Arc<AtomicBool>,
+    auto_scroll_flag: Arc<AtomicBool>,
+    progress: Arc<Mutex<ScrollStitchProgress>>,
+    captured_frames: Arc<Mutex<Vec<(RgbaFrame, u32)>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ActiveScrollSession {
+    pub fn start(
+        display_id: Option<u32>,
+        region: RectArea,
+        max_height_px: u32,
+        enable_auto_scroll: bool,
+    ) -> Result<Self, String> {
+        if region.width < 32 || region.height < 48 {
+            return Err("长截图选区过小（至少 32×48 像素）".to_string());
+        }
+        let first_frame = capture_display_region(display_id, region)
+            .map_err(|e| format!("初始化长截图首帧失败: {e}"))?;
+        let cap_h = if max_height_px == 0 {
+            DEFAULT_MAX_SCROLL_HEIGHT_PX
+        } else {
+            max_height_px
+        };
+
+        let init_progress = ScrollStitchProgress {
+            session_id: format!("scroll_{}", uuid::Uuid::new_v4().simple()),
+            status: ScrollStitchStatus::Capturing,
+            region,
+            frame_count: 1,
+            merged_frames: 1,
+            output_width: first_frame.width,
+            output_height: first_frame.height,
+            max_height_px: cap_h,
+            preview_frame_id: String::new(),
+            result_frame_id: String::new(),
+            status_message: if enable_auto_scroll {
+                "正在自动滚动并实时拼接（也可随时手动滚动）".to_string()
+            } else {
+                "请缓慢向下滚动目标窗口，系统将自动去重拼接".to_string()
+            },
+            sticky_header_px: 0,
+            sticky_footer_px: 0,
+            auto_scroll_active: enable_auto_scroll,
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let auto_scroll_flag = Arc::new(AtomicBool::new(enable_auto_scroll));
+        let progress = Arc::new(Mutex::new(init_progress));
+        let captured_frames = Arc::new(Mutex::new(vec![(first_frame.clone(), 0u32)]));
+
+        let stop_c = Arc::clone(&stop_flag);
+        let auto_c = Arc::clone(&auto_scroll_flag);
+        let prog_c = Arc::clone(&progress);
+        let frames_c = Arc::clone(&captured_frames);
+
+        let handle = thread::spawn(move || {
+            let mut prev = first_frame;
+            let mut accumulated_h = prev.height;
+            let mut max_sticky_header: u32 = 0;
+            let mut max_sticky_footer: u32 = 0;
+            let mut consecutive_static: u32 = 0;
+
+            while !stop_c.load(Ordering::SeqCst) {
+                if auto_c.load(Ordering::SeqCst) && scroll_wheel_down(3).is_err() {
+                    auto_c.store(false, Ordering::SeqCst);
+                    if let Ok(mut p) = prog_c.lock() {
+                        p.auto_scroll_active = false;
+                        p.status_message =
+                            "未检测到辅助功能权限，已自动切换为手动滚动引导模式".to_string();
+                    }
+                }
+
+                thread::sleep(Duration::from_millis(240));
+                if stop_c.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                let curr = match capture_display_region(display_id, region) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                if curr.width != prev.width || curr.height != prev.height {
+                    continue;
+                }
+
+                let res = analyze_scroll_frame(&prev.rgba, &curr.rgba, curr.width, curr.height, 8);
+                if let Ok(mut p) = prog_c.lock() {
+                    p.frame_count = p.frame_count.saturating_add(1);
+                }
+
+                match res.status_code {
+                    SCROLL_STATUS_MATCHED if res.delta_y > 0 => {
+                        consecutive_static = 0;
+                        let dy = res.delta_y as u32;
+                        max_sticky_header = max_sticky_header.max(res.sticky_header_px);
+                        max_sticky_footer = max_sticky_footer.max(res.sticky_footer_px);
+                        accumulated_h = accumulated_h.saturating_add(dy).min(cap_h);
+
+                        if let Ok(mut list) = frames_c.lock() {
+                            list.push((curr.clone(), dy));
+                        }
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.merged_frames = p.merged_frames.saturating_add(1);
+                            p.output_height = accumulated_h;
+                            p.sticky_header_px = max_sticky_header;
+                            p.sticky_footer_px = max_sticky_footer;
+                            p.status_message = format!(
+                                "已拼接 {} 帧 · 总高度 {} px",
+                                p.merged_frames, p.output_height
+                            );
+                        }
+                        prev = curr;
+                        if accumulated_h >= cap_h {
+                            if let Ok(mut p) = prog_c.lock() {
+                                p.status_message =
+                                    format!("已达到最大安全高度 {} px，点击完成导出", cap_h);
+                            }
+                            break;
+                        }
+                    }
+                    SCROLL_STATUS_ROLLED_BACK => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message = "检测到向上回滚，已自动忽略该帧".to_string();
+                        }
+                    }
+                    SCROLL_STATUS_STATIC => {
+                        consecutive_static = consecutive_static.saturating_add(1);
+                        if auto_c.load(Ordering::SeqCst) && consecutive_static >= 5 {
+                            auto_c.store(false, Ordering::SeqCst);
+                            if let Ok(mut p) = prog_c.lock() {
+                                p.auto_scroll_active = false;
+                                p.status_message = "已滚动至页面底部，点击「完成」导出长图".to_string();
+                            }
+                        }
+                    }
+                    SCROLL_STATUS_BLANK => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message = "当前区域内容单一，请继续滚动".to_string();
+                        }
+                    }
+                    _ => {
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.status_message = "滚动速度较快，请稍微放慢以便精准对齐".to_string();
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            stop_flag,
+            auto_scroll_flag,
+            progress,
+            captured_frames,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn progress_snapshot(&self) -> ScrollStitchProgress {
+        self.progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_auto_scroll(&self, enabled: bool) -> ScrollStitchProgress {
+        self.auto_scroll_flag.store(enabled, Ordering::SeqCst);
+        if let Ok(mut p) = self.progress.lock() {
+            p.auto_scroll_active = enabled;
+            p.status_message = if enabled {
+                "已开启自动滚动拼接".to_string()
+            } else {
+                "已切换为手动缓慢滚动模式".to_string()
+            };
+            p.clone()
+        } else {
+            ScrollStitchProgress::default()
+        }
+    }
+
+    pub fn finish_and_compose(mut self) -> Result<(RgbaFrame, ScrollStitchProgress), String> {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let mut prog = self.progress_snapshot();
+        let list = self
+            .captured_frames
+            .lock()
+            .map_err(|_| "scroll frame lock poisoned".to_string())?;
+        if list.is_empty() {
+            return Err("没有可拼接的长截图帧".to_string());
+        }
+        let width = list[0].0.width;
+        let frame_h = list[0].0.height;
+        let refs: Vec<(&[u8], u32)> = list.iter().map(|(f, dy)| (f.rgba.as_slice(), *dy)).collect();
+        let (rgba, out_w, out_h) = compose_scroll_rgba(
+            &refs,
+            width,
+            frame_h,
+            prog.sticky_header_px,
+            prog.sticky_footer_px,
+            prog.max_height_px,
+        )?;
+        let composed = RgbaFrame::new(out_w, out_h, rgba).map_err(|e| e.to_string())?;
+        prog.status = ScrollStitchStatus::Completed;
+        prog.output_width = out_w;
+        prog.output_height = out_h;
+        prog.status_message = format!("长截图拼接完成 ({out_w}×{out_h})");
+        Ok((composed, prog))
+    }
+
+    pub fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub struct AppState {
+    pub app_data_dir: PathBuf,
+    pub crash_log_path: PathBuf,
+    pub device_id: Mutex<Option<String>>,
+    pub media_manager: MediaEngineManager,
+    pub frames: Mutex<PixelFrameStore>,
+    pub active_capture: Mutex<Option<CaptureSessionData>>,
+    pub active_capture_preserved: Mutex<bool>,
+    pub pins: Mutex<Vec<PinWindowMeta>>,
+    pub pin_groups: Mutex<Vec<PinGroupInfo>>,
+    pub all_pins_hidden: Mutex<bool>,
+    pub settings: Mutex<AppSettings>,
+    pub privacy_consent: Mutex<PrivacyConsentState>,
+    pub history: Mutex<Vec<CaptureHistoryItem>>,
+    pub color_swatches: Mutex<Vec<ColorSwatchItem>>,
+    pub funnel_metrics: Mutex<LocalFunnelMetrics>,
+    pub active_ocr: Mutex<Option<OcrResultData>>,
+    pub active_qr: Mutex<Option<QrScanResultData>>,
+    pub active_video_export: Mutex<Option<VideoExportSession>>,
+    pub active_paywall_trigger: Mutex<Option<ProFeatureKey>>,
+    pub recording_state: Mutex<RecordingState>,
+    pub video_recorder: Mutex<Option<ActiveVideoRecorder>>,
+    pub gif_state: Mutex<GifRecordingState>,
+    pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
+    pub scroll_session: Mutex<Option<ActiveScrollSession>>,
+    pub cached_yearly_last_seen: Mutex<u64>,
+}
+
+impl AppState {
+    pub fn initialize(app_data_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&app_data_dir);
+        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp"] {
+            let _ = fs::create_dir_all(app_data_dir.join(sub));
+        }
+
+        let crash_log_path = app_data_dir.join("crash_log.txt");
+        let media_manager = MediaEngineManager::new(&app_data_dir);
+
+        let settings: AppSettings = load_json_or_default(&app_data_dir.join("settings.json"));
+        let privacy_consent: PrivacyConsentState =
+            load_json_or_default(&app_data_dir.join("privacy.json"));
+        let history: Vec<CaptureHistoryItem> =
+            load_json_or_default(&app_data_dir.join("history.json"));
+        let mut pin_groups: Vec<PinGroupInfo> =
+            load_json_or_default(&app_data_dir.join("pin_groups.json"));
+        if pin_groups.is_empty() {
+            pin_groups = pinshot_core::default_pin_groups();
+        }
+        let color_swatches: Vec<ColorSwatchItem> =
+            load_json_or_default(&app_data_dir.join("swatches.json"));
+        let funnel_metrics: LocalFunnelMetrics =
+            load_json_or_default(&app_data_dir.join("funnel.json"));
+
+        // Strictly avoid reading or writing OS Keyring before privacy consent is accepted.
+        let (device_id, cached_yearly_last_seen) = if privacy_consent.accepted {
+            let dev_id = get_or_create_device_id(Some(&app_data_dir));
+            let last_seen = keyring_get_secret(KEYRING_YEARLY_LAST_SEEN, Some(&app_data_dir))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            (Some(dev_id), last_seen)
+        } else {
+            (None, 0)
+        };
+
+        let state = Self {
+            app_data_dir,
+            crash_log_path,
+            device_id: Mutex::new(device_id),
+            media_manager,
+            frames: Mutex::new(PixelFrameStore::new()),
+            active_capture: Mutex::new(None),
+            active_capture_preserved: Mutex::new(false),
+            pins: Mutex::new(Vec::new()),
+            pin_groups: Mutex::new(pin_groups),
+            all_pins_hidden: Mutex::new(false),
+            settings: Mutex::new(settings),
+            privacy_consent: Mutex::new(privacy_consent),
+            history: Mutex::new(history),
+            color_swatches: Mutex::new(color_swatches),
+            funnel_metrics: Mutex::new(funnel_metrics),
+            active_ocr: Mutex::new(None),
+            active_qr: Mutex::new(None),
+            active_video_export: Mutex::new(None),
+            active_paywall_trigger: Mutex::new(None),
+            recording_state: Mutex::new(RecordingState::default()),
+            video_recorder: Mutex::new(None),
+            gif_state: Mutex::new(GifRecordingState::default()),
+            gif_recorder: Mutex::new(None),
+            scroll_session: Mutex::new(None),
+            cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
+        };
+        state.prune_orphaned_history_files();
+        state
+    }
+
+    pub fn persist_settings(&self, settings: &AppSettings) {
+        save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
+    }
+
+    pub fn persist_privacy_consent(&self, consent: &PrivacyConsentState) {
+        save_json_atomic(&self.app_data_dir.join("privacy.json"), consent);
+    }
+
+    pub fn persist_history(&self, items: &[CaptureHistoryItem]) {
+        save_json_atomic(&self.app_data_dir.join("history.json"), items);
+    }
+
+    pub fn persist_pin_groups(&self, groups: &[PinGroupInfo]) {
+        save_json_atomic(&self.app_data_dir.join("pin_groups.json"), groups);
+    }
+
+    pub fn persist_color_swatches(&self, swatches: &[ColorSwatchItem]) {
+        save_json_atomic(&self.app_data_dir.join("swatches.json"), swatches);
+    }
+
+    pub fn persist_funnel_metrics(&self, metrics: &LocalFunnelMetrics) {
+        save_json_atomic(&self.app_data_dir.join("funnel.json"), metrics);
+    }
+
+    pub fn add_color_swatch(&self, swatch: ColorSwatchItem) -> Vec<ColorSwatchItem> {
+        let mut guard = self.color_swatches.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|s| !s.hex.eq_ignore_ascii_case(&swatch.hex));
+        guard.insert(0, swatch);
+        guard.truncate(MAX_COLOR_SWATCHES);
+        let snapshot = guard.clone();
+        self.persist_color_swatches(&snapshot);
+        snapshot
+    }
+
+    pub fn increment_completed_capture_count(&self) {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.completed_capture_count = guard.completed_capture_count.saturating_add(1);
+        self.persist_settings(&guard);
+    }
+
+    pub fn record_history_item(&self, item: CaptureHistoryItem) {
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(0, item);
+        while guard.len() > MAX_HISTORY_ITEMS {
+            if let Some(removed) = guard.pop() {
+                if !removed.file_path.is_empty() {
+                    let _ = fs::remove_file(&removed.file_path);
+                }
+                if let Some(thumb) = &removed.thumbnail_path {
+                    let _ = fs::remove_file(thumb);
+                }
+            }
+        }
+        let snapshot = guard.clone();
+        self.persist_history(&snapshot);
+    }
+
+    pub fn save_capture_to_history_if_enabled(
+        &self,
+        frame: &RgbaFrame,
+        title: &str,
+        kind: CaptureHistoryKind,
+        ocr_preview: &str,
+    ) -> Option<CaptureHistoryItem> {
+        let auto_save = self
+            .settings
+            .lock()
+            .map(|s| s.auto_save_to_history)
+            .unwrap_or(true);
+        if !auto_save {
+            return None;
+        }
+        let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
+        let path = self.app_data_dir.join("captures").join(format!("{id}.png"));
+        let png = encode_rgba_image(frame, pinshot_core::ImageExportFormat::Png, 100).ok()?;
+        fs::write(&path, &png).ok()?;
+        let item = CaptureHistoryItem {
+            id,
+            frame_id: String::new(),
+            file_path: path.to_string_lossy().into_owned(),
+            title: title.to_string(),
+            kind,
+            width: frame.width,
+            height: frame.height,
+            created_at: now_epoch_ms(),
+            file_size_bytes: png.len() as u64,
+            ocr_preview: ocr_preview.chars().take(160).collect(),
+            thumbnail_path: None,
+        };
+        self.record_history_item(item.clone());
+        Some(item)
+    }
+
+    pub fn prune_orphaned_history_files(&self) -> u32 {
+        let mut live_paths: HashSet<String> = HashSet::new();
+        if let Ok(items) = self.history.lock() {
+            for item in items.iter() {
+                if !item.file_path.is_empty() {
+                    live_paths.insert(item.file_path.clone());
+                }
+                if let Some(thumb) = &item.thumbnail_path {
+                    if !thumb.is_empty() {
+                        live_paths.insert(thumb.clone());
+                    }
+                }
+            }
+        }
+        let mut removed = 0u32;
+        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp"] {
+            let dir = self.app_data_dir.join(sub);
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let s = p.to_string_lossy().into_owned();
+                        if sub == "transcode_tmp" || !live_paths.contains(&s) {
+                            if fs::remove_file(&p).is_ok() {
+                                removed = removed.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn get_or_init_device_id(&self) -> String {
+        let mut guard = self.device_id.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return existing.clone();
+        }
+        let created = get_or_create_device_id(Some(&self.app_data_dir));
+        *guard = Some(created.clone());
+        created
+    }
+
+    pub fn resolve_entitlement_status(&self) -> EntitlementStatus {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return EntitlementStatus::default();
+        }
+        let dev_id = self.get_or_init_device_id();
+        let now = now_epoch_ms();
+        let trial = self.load_and_evaluate_trial(&dev_id, now);
+        let verified_license = keyring_get_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir))
+            .and_then(|tok| {
+                verify_license_token(&tok, &DEFAULT_LICENSE_PUBLIC_KEY, &dev_id, now).ok()
+            });
+
+        let prev_yearly_seen = {
+            let mut g = self
+                .cached_yearly_last_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *g == 0 {
+                *g = keyring_get_secret(KEYRING_YEARLY_LAST_SEEN, Some(&self.app_data_dir))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+            *g
+        };
+        let status = resolve_entitlement(verified_license.as_ref(), prev_yearly_seen, trial, now);
+
+        if status.tier == EntitlementTier::ProYearly && !status.clock_tampered && now > prev_yearly_seen {
+            if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
+                *g = now;
+            }
+            let _ = keyring_set_secret(
+                KEYRING_YEARLY_LAST_SEEN,
+                &now.to_string(),
+                Some(&self.app_data_dir),
+            );
+        }
+        status
+    }
+
+    pub fn is_pro_feature_unlocked(&self, feature: ProFeatureKey) -> bool {
+        let status = self.resolve_entitlement_status();
+        let pin_count = self.pins.lock().map(|p| p.len() as u32).unwrap_or(0);
+        is_feature_unlocked(&status, feature, pin_count)
+    }
+
+    pub fn start_trial(&self) -> Result<EntitlementStatus, String> {
+        let current = self.resolve_entitlement_status();
+        if current.is_pro && current.tier != EntitlementTier::ProTrial {
+            return Err("您已拥有 瞬贴 PinShot Pro 正式版授权，无需开启试用".to_string());
+        }
+        if current.trial.used {
+            return Err("当前设备已使用过 3 天免费试用机会".to_string());
+        }
+        let dev_id = self.get_or_init_device_id();
+        let now = now_epoch_ms();
+        let record = start_new_trial(&dev_id, now);
+        let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+        keyring_set_secret(KEYRING_TRIAL_RECORD, &json, Some(&self.app_data_dir))
+            .map_err(|e| format!("保存试用记录失败: {e}"))?;
+        self.track_funnel(|m| {
+            m.trial_starts = m.trial_starts.saturating_add(1);
+        });
+        Ok(self.resolve_entitlement_status())
+    }
+
+    pub fn activate_license(&self, raw_token: &str) -> Result<EntitlementStatus, String> {
+        let dev_id = self.get_or_init_device_id();
+        let now = now_epoch_ms();
+        let was_trial = self.resolve_entitlement_status().tier == EntitlementTier::ProTrial;
+        self.track_funnel(|m| {
+            m.purchase_attempts = m.purchase_attempts.saturating_add(1);
+        });
+
+        let verified = verify_license_token(
+            raw_token,
+            &DEFAULT_LICENSE_PUBLIC_KEY,
+            &dev_id,
+            now,
+        )?;
+        keyring_set_secret(
+            KEYRING_LICENSE_TOKEN,
+            raw_token.trim(),
+            Some(&self.app_data_dir),
+        )
+        .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))?;
+
+        if verified.payload.tier == EntitlementTier::ProYearly {
+            if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
+                *g = now;
+            }
+            let _ = keyring_set_secret(
+                KEYRING_YEARLY_LAST_SEEN,
+                &now.to_string(),
+                Some(&self.app_data_dir),
+            );
+        }
+
+        self.track_funnel(|m| {
+            m.purchase_successes = m.purchase_successes.saturating_add(1);
+            if was_trial {
+                m.trial_conversions = m.trial_conversions.saturating_add(1);
+            }
+        });
+        Ok(self.resolve_entitlement_status())
+    }
+
+    pub fn deactivate_license(&self) -> EntitlementStatus {
+        keyring_delete_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir));
+        self.resolve_entitlement_status()
+    }
+
+    pub fn track_funnel<F: FnOnce(&mut LocalFunnelMetrics)>(&self, updater: F) {
+        let mut guard = self.funnel_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        updater(&mut guard);
+        guard.updated_at = now_epoch_ms();
+        self.persist_funnel_metrics(&guard);
+    }
+
+    pub fn track_paywall_view(&self, feature: Option<ProFeatureKey>) {
+        self.track_funnel(|m| {
+            m.paywall_views = m.paywall_views.saturating_add(1);
+            if let Some(f) = feature {
+                if let Ok(raw) = serde_json::to_string(&f) {
+                    let key = raw.trim_matches('"').to_string();
+                    let entry = m.feature_gate_hits.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+        });
+    }
+
+    pub fn resolve_valid_pin_group_id(&self, group_id: &str) -> String {
+        if let Ok(groups) = self.pin_groups.lock() {
+            if groups.iter().any(|g| g.id == group_id) {
+                return group_id.to_string();
+            }
+        }
+        DEFAULT_PIN_GROUP_ID.to_string()
+    }
+
+    pub fn read_recent_crash_summary(&self) -> String {
+        let content = match fs::read_to_string(&self.crash_log_path) {
+            Ok(c) => c,
+            Err(_) => return "none".to_string(),
+        };
+        let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+        if lines.is_empty() {
+            return "none".to_string();
+        }
+        let latest = lines.last().copied().unwrap_or_default();
+        let preview: String = latest.chars().take(140).collect();
+        format!("{} recent (latest: {})", lines.len(), preview)
+    }
+
+    pub fn masked_device_id(&self) -> String {
+        let guard = self.device_id.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            Some(id) => mask_sensitive_id(id),
+            None => "<pre-consent>".to_string(),
+        }
+    }
+
+    fn load_and_evaluate_trial(&self, device_id: &str, now_ms: u64) -> TrialStatus {
+        let stored_opt: Option<StoredTrialRecord> =
+            keyring_get_secret(KEYRING_TRIAL_RECORD, Some(&self.app_data_dir))
+                .and_then(|txt| serde_json::from_str(&txt).ok());
+        let Some(record) = stored_opt else {
+            return TrialStatus {
+                device_id: device_id.to_string(),
+                ..TrialStatus::default()
+            };
+        };
+        let (status, updated) = evaluate_trial_record(&record, now_ms);
+        if updated != record {
+            if let Ok(json) = serde_json::to_string(&updated) {
+                let _ = keyring_set_secret(KEYRING_TRIAL_RECORD, &json, Some(&self.app_data_dir));
+            }
+        }
+        status
+    }
+}
+
+/// Sanitizes panic/error text before persisting locally so no file paths, emails, or tokens leak.
+pub fn sanitize_crash_text(raw: &str) -> String {
+    let mut cleaned = raw.replace(['\r', '\n'], " | ");
+    for prefix in ["PINSHOT1.", "Bearer ", "ghp_", "sk-", "eyJ"] {
+        while let Some(pos) = cleaned.find(prefix) {
+            let end = cleaned[pos..]
+                .find(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '"' || c == '\'')
+                .map(|rel| pos + rel)
+                .unwrap_or(cleaned.len());
+            cleaned.replace_range(pos..end, "<redacted>");
+        }
+    }
+    let words: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|w| {
+            if w.contains('@') && w.contains('.') {
+                "<email>".to_string()
+            } else if w.starts_with('/')
+                || (w.len() > 3 && w.as_bytes()[1] == b':' && (w.as_bytes()[2] == b'\\' || w.as_bytes()[2] == b'/'))
+            {
+                "<path>".to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    let joined = words.join(" ");
+    joined.chars().take(400).collect()
+}
+
+/// Installs a global panic hook recording sanitized crash summaries to `<app_data>/crash_log.txt`.
+pub fn install_crash_guard_hook(crash_log_path: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = sanitize_crash_text(&info.to_string());
+        let line = format!("[{}] PANIC: {}", now_epoch_ms(), msg);
+        let mut entries: Vec<String> = fs::read_to_string(&crash_log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(ToString::to_string)
+            .collect();
+        entries.push(line);
+        if entries.len() > MAX_CRASH_ENTRIES {
+            let drain = entries.len() - MAX_CRASH_ENTRIES;
+            entries.drain(0..drain);
+        }
+        let _ = fs::write(&crash_log_path, format!("{}\n", entries.join("\n")));
+        prev_hook(info);
+    }));
+}
+
+fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| serde_json::from_str::<T>(&txt).ok())
+        .unwrap_or_default()
+}
+
+fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) {
+    if let Ok(json) = serde_json::to_string_pretty(value) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_sanitizer_strips_paths_emails_and_tokens() {
+        let raw = "panic at C:\\Users\\alice\\secret.png for alice@example.com PINSHOT1.abc.def";
+        let clean = sanitize_crash_text(raw);
+        assert!(!clean.contains("secret.png"));
+        assert!(!clean.contains("alice@example.com"));
+        assert!(!clean.contains("PINSHOT1."));
+    }
+
+    #[test]
+    fn pixel_frame_store_evicts_unpinned_and_protects_pinned_frames() {
+        let mut store = PixelFrameStore::new();
+        let frame = RgbaFrame::new(2, 2, vec![255u8; 16]).expect("frame");
+        let pinned_id = store.insert_pinned(frame.clone(), "pin");
+        for _ in 0..60 {
+            store.insert(frame.clone(), "cap");
+        }
+        assert!(store.get(&pinned_id).is_some());
+        assert!(store.frames.len() <= MAX_IN_MEMORY_FRAMES);
+    }
+}

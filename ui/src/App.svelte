@@ -1,0 +1,71 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { getAppSettings, subscribeEvent } from './lib/api';
+  import { applyThemePreference } from './lib/theme';
+  import type { AppSettings } from './lib/types';
+
+  import DashboardView from './views/DashboardView.svelte';
+  import CaptureOverlayView from './views/CaptureOverlayView.svelte';
+  import PinWindowView from './views/PinWindowView.svelte';
+  import RecorderBarView from './views/RecorderBarView.svelte';
+  import GifBarView from './views/GifBarView.svelte';
+  import ScrollHudView from './views/ScrollHudView.svelte';
+  import VideoPreviewView from './views/VideoPreviewView.svelte';
+  import OcrResultView from './views/OcrResultView.svelte';
+  import PaywallView from './views/PaywallView.svelte';
+
+  const params =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const activeView = params.get('view') || 'main';
+  const pinIdParam = params.get('pinId') || '';
+
+  onMount(() => {
+    let unlisten: (() => void) | null = null;
+
+    void (async () => {
+      try {
+        const settings = await getAppSettings();
+        applyThemePreference(settings.themeMode);
+      } catch {
+        applyThemePreference('system');
+      }
+
+      unlisten = await subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
+        if (payload && typeof payload === 'object' && 'themeMode' in payload) {
+          applyThemePreference(payload.themeMode);
+        } else {
+          try {
+            const fresh = await getAppSettings();
+            applyThemePreference(fresh.themeMode);
+          } catch {
+            // Keep active theme
+          }
+        }
+      });
+    })();
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  });
+</script>
+
+{#if activeView === 'overlay'}
+  <CaptureOverlayView />
+{:else if activeView === 'pin'}
+  <PinWindowView pinId={pinIdParam} />
+{:else if activeView === 'recorder'}
+  <RecorderBarView />
+{:else if activeView === 'gif'}
+  <GifBarView />
+{:else if activeView === 'scroll'}
+  <ScrollHudView />
+{:else if activeView === 'video'}
+  <VideoPreviewView />
+{:else if activeView === 'ocr'}
+  <OcrResultView />
+{:else if activeView === 'paywall'}
+  <PaywallView />
+{:else}
+  <DashboardView />
+{/if}

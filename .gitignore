@@ -1,0 +1,40 @@
+# Rust & Tauri build caches (NEVER commit)
+target/
+**/target/
+Cargo.lock
+
+# Frontend dependencies & build outputs
+ui/node_modules/
+ui/dist/
+ui/.svelte-kit/
+ui/.vite/
+
+# Installers, release packages & binary artifacts
+*.exe
+*.msi
+*.dmg
+*.app/
+*.AppImage
+*.deb
+*.rpm
+*.sig
+*.tar.gz
+*.zip
+dist/
+
+# Secrets, signing keys & local env
+.secrets/
+secrets/
+*.pfx
+*.p12
+*.key
+*.pem
+.env
+.env.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

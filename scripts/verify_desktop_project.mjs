@@ -1,0 +1,676 @@
+#!/usr/bin/env node
+/**
+ * 瞬贴 PinShot Desktop (Windows / macOS / Linux) — Fast Zero-Dependency Static Verifier (<1s)
+ *
+ * Validates:
+ *   (a) Cargo workspace structure, member manifests, release size profile & zero local `target/` cache
+ *   (b) tauri.conf.json, capabilities/default.json, version parity & real binary icon headers (PNG/ICO/ICNS)
+ *   (c) 1:1 parity between frontend `invoke('...')` calls and Rust `#[tauri::command]` + `tauri::generate_handler![...]`
+ *   (d) Brand, privacy, commercial tier & anti-hype compliance (zero competitor marks, zero "AI 脱敏", Mosaic/Blur FREE, no plaintext secret logging)
+ *   (e) Accessibility (`aria-label`) coverage across Svelte 5 UI components & views
+ *   (f) Strict isolation from sibling HarmonyOS `pinshot/` repository
+ *
+ * Usage:
+ *   node scripts/verify_desktop_project.mjs [--allow-build-dir]
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const ALLOW_BUILD_DIR = process.argv.includes('--allow-build-dir');
+
+const startTime = Date.now();
+const errors = [];
+const warnings = [];
+const sectionResults = [];
+
+function rel(absPath) {
+  return path.relative(ROOT, absPath).replace(/\\/g, '/');
+}
+
+function addError(file, line, rule, message) {
+  errors.push({ file: rel(file), line, rule, message });
+}
+
+function addWarning(file, line, rule, message) {
+  warnings.push({ file: rel(file), line, rule, message });
+}
+
+function runSection(id, title, fn) {
+  const beforeErr = errors.length;
+  const beforeWarn = warnings.length;
+  fn();
+  const errCount = errors.length - beforeErr;
+  const warnCount = warnings.length - beforeWarn;
+  sectionResults.push({ id, title, errCount, warnCount });
+}
+
+function walkFiles(dir, predicate, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  const skip = new Set(['node_modules', '.git', 'target', 'dist', '.svelte-kit']);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (skip.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, predicate, out);
+    } else if (entry.isFile() && predicate(full, entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index && i < text.length; i++) {
+    if (text[i] === '\n') line++;
+  }
+  return line;
+}
+
+function readUtf8(absPath) {
+  return fs.readFileSync(absPath, 'utf8').replace(/^\ufeff/, '');
+}
+
+function stripRustComments(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < n && src[i] !== '\n') {
+        out += src[i] === '\r' ? '\r' : ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') {
+          depth++;
+          out += '  ';
+          i += 2;
+        } else if (src[i] === '*' && src[i + 1] === '/') {
+          depth--;
+          out += '  ';
+          i += 2;
+        } else {
+          out += src[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function parseTomlStringValue(tomlText, key) {
+  const re = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, 'm');
+  const m = tomlText.match(re);
+  return m ? m[1] : null;
+}
+
+function parseWorkspaceSection(tomlText, sectionHeader) {
+  const escaped = sectionHeader.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^\\s*\\[${escaped}\\]\\s*$`, 'm');
+  const m = re.exec(tomlText);
+  if (!m) return '';
+  const rest = tomlText.slice(m.index + m[0].length);
+  const nextSec = rest.search(/^\s*\[/m);
+  return nextSec === -1 ? rest : rest.slice(0, nextSec);
+}
+
+function validateBinaryImageHeader(absPath) {
+  if (!fs.existsSync(absPath)) {
+    return 'file does not exist';
+  }
+  const buf = fs.readFileSync(absPath);
+  const ext = path.extname(absPath).toLowerCase();
+  if (ext === '.png') {
+    if (buf.length < 24) return `PNG too small (${buf.length} bytes)`;
+    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    for (let i = 0; i < 8; i++) {
+      if (buf[i] !== pngSig[i]) return 'invalid PNG magic header';
+    }
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width <= 0 || height <= 0) return `invalid PNG dimensions ${width}x${height}`;
+    return null;
+  }
+  if (ext === '.ico') {
+    if (buf.length < 22) return `ICO too small (${buf.length} bytes)`;
+    if (buf[0] !== 0x00 || buf[1] !== 0x00 || buf[2] !== 0x01 || buf[3] !== 0x00) {
+      return 'invalid ICO magic header (expected 00 00 01 00)';
+    }
+    const count = buf.readUInt16LE(4);
+    if (count < 1) return `ICO image count must be >= 1 (got ${count})`;
+    return null;
+  }
+  if (ext === '.icns') {
+    if (buf.length < 16) return `ICNS too small (${buf.length} bytes)`;
+    if (buf.subarray(0, 4).toString('ascii') !== 'icns') {
+      return 'invalid ICNS magic header (expected "icns")';
+    }
+    return null;
+  }
+  return null;
+}
+
+const rustFiles = walkFiles(ROOT, (_full, name) => name.endsWith('.rs'));
+const uiFiles = walkFiles(path.join(ROOT, 'ui/src'), (_full, name) => name.endsWith('.ts') || name.endsWith('.svelte'));
+const docFiles = walkFiles(path.join(ROOT, 'docs'), (_full, name) => name.endsWith('.md'));
+
+let workspaceVersion = null;
+let tauriConfig = null;
+let uiPkg = null;
+
+// ============================================================================
+// (a) Cargo Workspace, Crate Manifests & Zero Local Build Caches
+// ============================================================================
+runSection('a', 'Cargo workspace manifests, release profile & clean local build state', () => {
+  const rootCargoPath = path.join(ROOT, 'Cargo.toml');
+  if (!fs.existsSync(rootCargoPath)) {
+    addError(rootCargoPath, 1, 'cargo-root-missing', 'Root Cargo.toml is missing');
+    return;
+  }
+
+  const rootCargo = readUtf8(rootCargoPath);
+  const wsSection = parseWorkspaceSection(rootCargo, 'workspace');
+  if (!wsSection) {
+    addError(rootCargoPath, 1, 'cargo-workspace-missing', 'Root Cargo.toml must define [workspace]');
+  }
+
+  const wsPkgSection = parseWorkspaceSection(rootCargo, 'workspace.package');
+  workspaceVersion = parseTomlStringValue(wsPkgSection || rootCargo, 'version');
+
+  const expectedMembers = [
+    'crates/pinshot-core',
+    'crates/pinshot-platform',
+    'crates/pinshot-media',
+    'src-tauri',
+  ];
+
+  for (const member of expectedMembers) {
+    if (!wsSection.includes(`"${member}"`) && !wsSection.includes(`'${member}'`)) {
+      addError(rootCargoPath, 1, 'workspace-member-missing', `Root Cargo.toml [workspace].members must include "${member}"`);
+    }
+    const memberCargo = path.join(ROOT, member, 'Cargo.toml');
+    if (!fs.existsSync(memberCargo)) {
+      addError(memberCargo, 1, 'crate-cargo-missing', `Workspace member manifest missing: ${member}/Cargo.toml`);
+      continue;
+    }
+    const mRaw = readUtf8(memberCargo);
+    if (!/^\s*\[package\]/m.test(mRaw)) {
+      addError(memberCargo, 1, 'crate-package-missing', `${member}/Cargo.toml missing [package] table`);
+    }
+    if (!parseTomlStringValue(mRaw, 'name')) {
+      addError(memberCargo, 1, 'crate-name-missing', `${member}/Cargo.toml missing package name`);
+    }
+    if (/\.\.\/pinshot(?![a-zA-Z0-9_-])/.test(mRaw)) {
+      addError(memberCargo, 1, 'isolation-violation', `${member}/Cargo.toml must NOT reference sibling HarmonyOS pinshot/ repo`);
+    }
+  }
+
+  const releaseProfile = parseWorkspaceSection(rootCargo, 'profile.release');
+  if (!releaseProfile || !/\blto\s*=/.test(releaseProfile) || !/\bstrip\s*=/.test(releaseProfile)) {
+    addError(
+      rootCargoPath,
+      1,
+      'release-profile-incomplete',
+      'Root Cargo.toml [profile.release] must configure lto and strip for compact desktop binaries'
+    );
+  }
+
+  if (!ALLOW_BUILD_DIR) {
+    for (const forbiddenDir of ['target', 'src-tauri/target']) {
+      const abs = path.join(ROOT, forbiddenDir);
+      if (fs.existsSync(abs)) {
+        addError(
+          abs,
+          1,
+          'local-build-cache-forbidden',
+          `Forbidden local Rust build cache detected (${forbiddenDir}/); per AGENTS.md, never run local cargo builds`
+        );
+      }
+    }
+  }
+});
+
+// ============================================================================
+// (b) Tauri v2 Config, Capabilities, Version Parity & Icon Binary Headers
+// ============================================================================
+runSection('b', 'tauri.conf.json, capabilities/default.json, version parity & icons', () => {
+  const tauriConfPath = path.join(ROOT, 'src-tauri/tauri.conf.json');
+  if (!fs.existsSync(tauriConfPath)) {
+    addError(tauriConfPath, 1, 'tauri-conf-missing', 'src-tauri/tauri.conf.json is missing');
+  } else {
+    try {
+      tauriConfig = JSON.parse(readUtf8(tauriConfPath));
+    } catch (e) {
+      addError(tauriConfPath, 1, 'tauri-conf-json', `Invalid JSON in tauri.conf.json: ${e.message}`);
+    }
+  }
+
+  const uiPkgPath = path.join(ROOT, 'ui/package.json');
+  if (!fs.existsSync(uiPkgPath)) {
+    addError(uiPkgPath, 1, 'ui-pkg-missing', 'ui/package.json is missing');
+  } else {
+    try {
+      uiPkg = JSON.parse(readUtf8(uiPkgPath));
+    } catch (e) {
+      addError(uiPkgPath, 1, 'ui-pkg-json', `Invalid JSON in ui/package.json: ${e.message}`);
+    }
+  }
+
+  if (tauriConfig) {
+    if (tauriConfig.identifier !== 'cn.fwpt.pinshot.desktop') {
+      addError(
+        tauriConfPath,
+        1,
+        'tauri-identifier',
+        `tauri.conf.json identifier must be "cn.fwpt.pinshot.desktop" (got "${tauriConfig.identifier}")`
+      );
+    }
+    const prodName = String(tauriConfig.productName || '');
+    if (!prodName.includes('PinShot')) {
+      addError(tauriConfPath, 1, 'tauri-product-name', `tauri.conf.json productName should contain "PinShot" (got "${prodName}")`);
+    }
+
+    // Version parity across Cargo.toml, tauri.conf.json, ui/package.json
+    const tauriVer = String(tauriConfig.version || '');
+    if (!tauriVer) {
+      addError(tauriConfPath, 1, 'tauri-version-missing', 'tauri.conf.json missing version');
+    }
+    if (workspaceVersion && tauriVer && workspaceVersion !== tauriVer) {
+      addError(
+        tauriConfPath,
+        1,
+        'version-mismatch',
+        `Version mismatch: Cargo workspace=${workspaceVersion} vs tauri.conf.json=${tauriVer}`
+      );
+    }
+    if (uiPkg && uiPkg.version && tauriVer && uiPkg.version !== tauriVer) {
+      addError(
+        uiPkgPath,
+        1,
+        'version-mismatch',
+        `Version mismatch: ui/package.json=${uiPkg.version} vs tauri.conf.json=${tauriVer}`
+      );
+    }
+
+    // Validate all icons referenced in bundle.icon
+    const bundleIcons = Array.isArray(tauriConfig.bundle?.icon) ? tauriConfig.bundle.icon : [];
+    if (bundleIcons.length === 0) {
+      addError(tauriConfPath, 1, 'tauri-icons-empty', 'tauri.conf.json bundle.icon must list desktop app icons');
+    }
+    for (const relIcon of bundleIcons) {
+      const absIcon = path.join(ROOT, 'src-tauri', relIcon);
+      const err = validateBinaryImageHeader(absIcon);
+      if (err) {
+        addError(absIcon, 1, 'invalid-icon-asset', `Bundle icon '${relIcon}' invalid: ${err}`);
+      }
+    }
+  }
+
+  // Required baseline icon set
+  const requiredIcons = [
+    'src-tauri/icons/icon.png',
+    'src-tauri/icons/32x32.png',
+    'src-tauri/icons/128x128.png',
+    'src-tauri/icons/128x128@2x.png',
+    'src-tauri/icons/icon.ico',
+    'src-tauri/icons/tray_icon.png',
+    'src-tauri/icons/tray_icon_template.png',
+  ];
+  for (const ic of requiredIcons) {
+    const absIc = path.join(ROOT, ic);
+    const err = validateBinaryImageHeader(absIc);
+    if (err) {
+      addError(absIc, 1, 'required-icon-invalid', `Required icon '${ic}' failed validation: ${err}`);
+    }
+  }
+
+  // Capabilities JSON validation
+  const capPath = path.join(ROOT, 'src-tauri/capabilities/default.json');
+  if (!fs.existsSync(capPath)) {
+    addError(capPath, 1, 'capabilities-missing', 'src-tauri/capabilities/default.json is missing');
+  } else {
+    try {
+      const cap = JSON.parse(readUtf8(capPath));
+      const wins = Array.isArray(cap.windows) ? cap.windows : [];
+      const requiredWinLabels = [
+        'main',
+        'overlay',
+        'pin-*',
+        'recorder-bar',
+        'gif-bar',
+        'scroll-hud',
+        'video-preview',
+        'ocr-result',
+        'paywall',
+      ];
+      for (const lbl of requiredWinLabels) {
+        if (!wins.includes(lbl) && !wins.includes('*')) {
+          addError(capPath, 1, 'capability-window-missing', `capabilities/default.json windows must include "${lbl}"`);
+        }
+      }
+      if (!Array.isArray(cap.permissions) || cap.permissions.length === 0) {
+        addError(capPath, 1, 'capability-permissions-empty', 'capabilities/default.json must declare non-empty permissions');
+      }
+    } catch (e) {
+      addError(capPath, 1, 'capabilities-json', `Invalid JSON in capabilities/default.json: ${e.message}`);
+    }
+  }
+});
+
+// ============================================================================
+// (c) 1:1 Frontend `invoke('...')` <-> Rust `#[tauri::command]` + `generate_handler![]`
+// ============================================================================
+runSection('c', '1:1 frontend invoke() <-> Rust #[tauri::command] & generate_handler![] parity', () => {
+  const tauriSrcDir = path.join(ROOT, 'src-tauri/src');
+  const tauriRustFiles = walkFiles(tauriSrcDir, (_full, name) => name.endsWith('.rs'));
+  if (tauriRustFiles.length === 0) {
+    addError(tauriSrcDir, 1, 'tauri-src-missing', 'No Rust source files found under src-tauri/src/');
+    return;
+  }
+
+  const declaredCommands = new Map(); // cmdName -> { file, line }
+  const registeredCommands = new Map(); // cmdName -> { file, line }
+
+  for (const rsFile of tauriRustFiles) {
+    const raw = readUtf8(rsFile);
+    const cleaned = stripRustComments(raw);
+
+    // Match #[tauri::command] or #[tauri::command(...)] followed by optional attributes and fn definition
+    const cmdRe = /#\[\s*tauri::command(?:\([^)]*\))?\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(/g;
+    let m;
+    while ((m = cmdRe.exec(cleaned)) !== null) {
+      const name = m[1];
+      const line = lineNumberAt(cleaned, m.index);
+      if (declaredCommands.has(name)) {
+        addError(rsFile, line, 'duplicate-tauri-command', `Duplicate #[tauri::command] name '${name}'`);
+      } else {
+        declaredCommands.set(name, { file: rsFile, line });
+      }
+    }
+
+    // Parse tauri::generate_handler![ ... ]
+    const ghRe = /\b(?:tauri::)?generate_handler!\s*\[([\s\S]*?)\]/g;
+    let gm;
+    while ((gm = ghRe.exec(cleaned)) !== null) {
+      const body = gm[1];
+      const baseOffset = gm.index;
+      const itemRe = /([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)/g;
+      let im;
+      while ((im = itemRe.exec(body)) !== null) {
+        const fullPath = im[1];
+        const shortName = fullPath.split('::').pop();
+        const line = lineNumberAt(cleaned, baseOffset + im.index);
+        if (registeredCommands.has(shortName)) {
+          addError(rsFile, line, 'duplicate-handler-registration', `Command '${shortName}' registered twice in generate_handler![]`);
+        } else {
+          registeredCommands.set(shortName, { file: rsFile, line });
+        }
+      }
+    }
+  }
+
+  if (declaredCommands.size === 0) {
+    addError(tauriSrcDir, 1, 'no-tauri-commands', 'No #[tauri::command] functions found in src-tauri/src/');
+  }
+  if (registeredCommands.size === 0) {
+    addError(tauriSrcDir, 1, 'no-generate-handler', 'No tauri::generate_handler![...] block found in src-tauri/src/');
+  }
+
+  for (const [cmd, loc] of registeredCommands.entries()) {
+    if (!declaredCommands.has(cmd)) {
+      addError(
+        loc.file,
+        loc.line,
+        'handler-command-undeclared',
+        `Command '${cmd}' in generate_handler![] has no matching #[tauri::command] fn`
+      );
+    }
+  }
+
+  for (const [cmd, loc] of declaredCommands.entries()) {
+    if (!registeredCommands.has(cmd)) {
+      addWarning(
+        loc.file,
+        loc.line,
+        'command-unregistered',
+        `#[tauri::command] fn '${cmd}' is not registered in tauri::generate_handler![]`
+      );
+    }
+  }
+
+  // Scan ALL ui/src files for invoke('cmd') / invoke<T>('cmd') / invokeCmd('cmd')
+  const apiPath = path.join(ROOT, 'ui/src/lib/api.ts');
+  if (!fs.existsSync(apiPath)) {
+    addError(apiPath, 1, 'ui-api-missing', 'ui/src/lib/api.ts is missing');
+  }
+
+  let totalInvokes = 0;
+  for (const uf of uiFiles) {
+    if (uf.includes('__tests__') || uf.endsWith('.test.ts') || uf.endsWith('.spec.ts')) continue;
+    const raw = readUtf8(uf);
+    const invRe = /\binvoke(?:<[\s\S]{0,160}?>)?\s*\(\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1/g;
+    let im;
+    while ((im = invRe.exec(raw)) !== null) {
+      totalInvokes++;
+      const cmd = im[2];
+      const line = lineNumberAt(raw, im.index);
+      if (!declaredCommands.has(cmd)) {
+        addError(uf, line, 'invoke-command-missing', `Frontend invoke('${cmd}') has no matching #[tauri::command] in src-tauri/src/`);
+      } else if (!registeredCommands.has(cmd)) {
+        addError(uf, line, 'invoke-command-unregistered', `Frontend invoke('${cmd}') is declared but NOT registered in tauri::generate_handler![]`);
+      }
+    }
+  }
+
+  if (totalInvokes === 0) {
+    addError(apiPath, 1, 'no-frontend-invokes', 'No Tauri invoke(...) calls found under ui/src/');
+  }
+});
+
+// ============================================================================
+// (d) Brand, Privacy, Tier Matrix & Anti-Hype Compliance
+// ============================================================================
+runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & secret log hygiene', () => {
+  const scanFiles = [...rustFiles, ...uiFiles, ...docFiles];
+  const readmePath = path.join(ROOT, 'README.md');
+  if (fs.existsSync(readmePath)) scanFiles.push(readmePath);
+
+  const competitorRe = /\b(Snipaste|CleanShot|PixPin|FastStone|ShareX|Flameshot|PicPick|Shottr|Xnip)\b/gi;
+  const aiHypeRe = /AI\s*(?:智能)?脱敏/g;
+  const secretLogRustRe = /\b(?:println!|eprintln!|tracing::(?:info|debug|warn|error)!|log::(?:info|debug|warn|error)!)\s*\([^;\n]*(?:license_key|purchase_token|wifi_password|private_key)/g;
+  const secretLogJsRe = /\bconsole\.(?:log|info|debug|warn|error)\s*\([^;\n]*(?:licenseKey|purchaseToken|wifiPassword|privateKey)/g;
+
+  let foundEntity = false;
+  let foundEmail = false;
+  let foundPrivacyUrl = false;
+  let foundLandingUrl = false;
+
+  for (const f of scanFiles) {
+    const raw = readUtf8(f);
+    if (raw.includes('包头市青山区精诚科创网络科技工作室')) foundEntity = true;
+    if (raw.includes('admin@fwpt.cn')) foundEmail = true;
+    if (raw.includes('https://fwpt.cn/pinshot-privacy.html')) foundPrivacyUrl = true;
+    if (raw.includes('https://fwpt.cn/pinshot.html')) foundLandingUrl = true;
+
+    let m;
+    competitorRe.lastIndex = 0;
+    while ((m = competitorRe.exec(raw)) !== null) {
+      addError(f, lineNumberAt(raw, m.index), 'competitor-trademark', `Forbidden third-party trademark '${m[0]}' found`);
+    }
+
+    aiHypeRe.lastIndex = 0;
+    while ((m = aiHypeRe.exec(raw)) !== null) {
+      addError(f, lineNumberAt(raw, m.index), 'ai-hype-copy', `Forbidden marketing hype '${m[0]}' found (use '智能脱敏' or '离线智能脱敏')`);
+    }
+
+    if (f.endsWith('.rs')) {
+      const cleaned = stripRustComments(raw);
+      secretLogRustRe.lastIndex = 0;
+      while ((m = secretLogRustRe.exec(cleaned)) !== null) {
+        if (!cleaned.slice(m.index, m.index + 240).includes('mask_sensitive_id')) {
+          addError(f, lineNumberAt(cleaned, m.index), 'unmasked-secret-log', 'Potential unmasked license/token/password logging in Rust');
+        }
+      }
+    } else if (f.endsWith('.ts') || f.endsWith('.svelte')) {
+      secretLogJsRe.lastIndex = 0;
+      while ((m = secretLogJsRe.exec(raw)) !== null) {
+        addError(f, lineNumberAt(raw, m.index), 'unmasked-secret-log', 'Potential unmasked license/token/password logging in frontend');
+      }
+    }
+  }
+
+  if (!foundEntity) {
+    addError(ROOT, 1, 'entity-missing', 'Developer entity "包头市青山区精诚科创网络科技工作室" not found in project sources/docs');
+  }
+  if (!foundEmail) {
+    addError(ROOT, 1, 'support-email-missing', 'Support email "admin@fwpt.cn" not found in project sources/docs');
+  }
+  if (!foundPrivacyUrl) {
+    addError(ROOT, 1, 'privacy-url-missing', 'Privacy policy URL "https://fwpt.cn/pinshot-privacy.html" not found');
+  }
+  if (!foundLandingUrl) {
+    addError(ROOT, 1, 'landing-url-missing', 'Landing page URL "https://fwpt.cn/pinshot.html" not found');
+  }
+
+  // Verify manual Mosaic & Blur is FREE in pinshot-core canonical matrix
+  const coreTypesPath = path.join(ROOT, 'crates/pinshot-core/src/types.rs');
+  if (!fs.existsSync(coreTypesPath)) {
+    addError(coreTypesPath, 1, 'core-types-missing', 'crates/pinshot-core/src/types.rs is missing');
+  } else {
+    const coreTypes = readUtf8(coreTypesPath);
+    if (!coreTypes.includes('canonical_feature_tier_matrix')) {
+      addError(coreTypesPath, 1, 'tier-matrix-missing', 'crates/pinshot-core/src/types.rs must export canonical_feature_tier_matrix()');
+    } else if (!/manual_mosaic_blur[\s\S]{0,260}is_free\s*:\s*true/.test(coreTypes)) {
+      addError(coreTypesPath, 1, 'mosaic-blur-must-be-free', 'canonical_feature_tier_matrix() must mark manual_mosaic_blur as is_free: true');
+    }
+  }
+});
+
+// ============================================================================
+// (e) Accessibility (`aria-label`) Coverage Across Desktop Svelte UI
+// ============================================================================
+runSection('e', 'Accessibility (aria-label) coverage across Svelte 5 views & components', () => {
+  const svelteFiles = uiFiles.filter((f) => f.endsWith('.svelte'));
+  if (svelteFiles.length === 0) {
+    addError(path.join(ROOT, 'ui/src'), 1, 'no-svelte-files', 'No .svelte files found under ui/src/');
+    return;
+  }
+
+  let filesWithAria = 0;
+  let totalAriaCount = 0;
+  for (const sf of svelteFiles) {
+    const raw = readUtf8(sf);
+    const matches = raw.match(/\baria-label\s*=/g);
+    if (matches && matches.length > 0) {
+      filesWithAria++;
+      totalAriaCount += matches.length;
+    }
+  }
+
+  if (filesWithAria < 8 || totalAriaCount < 25) {
+    addError(
+      path.join(ROOT, 'ui/src'),
+      1,
+      'aria-label-coverage',
+      `Insufficient aria-label coverage across Svelte UI (${filesWithAria} files, ${totalAriaCount} attrs; require >= 8 files and >= 25 attrs)`
+    );
+  }
+
+  const requiredAriaFiles = [
+    'ui/src/components/FloatingToolbar.svelte',
+    'ui/src/views/DashboardView.svelte',
+    'ui/src/views/CaptureOverlayView.svelte',
+    'ui/src/views/PinWindowView.svelte',
+    'ui/src/components/SettingsTab.svelte',
+  ];
+  for (const rf of requiredAriaFiles) {
+    const abs = path.join(ROOT, rf);
+    if (!fs.existsSync(abs)) {
+      addError(abs, 1, 'required-ui-file-missing', `Required UI file missing: ${rf}`);
+      continue;
+    }
+    if (!/\baria-label\s*=/.test(readUtf8(abs))) {
+      addError(abs, 1, 'missing-aria-label', `${rf} must declare aria-label attributes for interactive controls`);
+    }
+  }
+});
+
+// ============================================================================
+// (f) Strict Isolation from Sibling HarmonyOS Repo (`pinshot/`)
+// ============================================================================
+runSection('f', 'Strict isolation from sibling HarmonyOS pinshot/ repo', () => {
+  const uiPkgPath = path.join(ROOT, 'ui/package.json');
+  if (fs.existsSync(uiPkgPath)) {
+    const raw = readUtf8(uiPkgPath);
+    if (/file:\.\.\/(?:\.\.\/)?pinshot\b/.test(raw)) {
+      addError(uiPkgPath, 1, 'isolation-violation', 'ui/package.json must NOT depend on sibling HarmonyOS pinshot/ repo');
+    }
+  }
+  const gitignorePath = path.join(ROOT, '.gitignore');
+  if (!fs.existsSync(gitignorePath)) {
+    addError(gitignorePath, 1, 'gitignore-missing', 'Root .gitignore is missing');
+  } else {
+    const gi = readUtf8(gitignorePath);
+    for (const pat of ['target/', 'node_modules/', '.secrets/']) {
+      if (!gi.includes(pat.replace(/\/$/, ''))) {
+        addWarning(gitignorePath, 1, 'gitignore-entry', `.gitignore should ignore '${pat}'`);
+      }
+    }
+  }
+});
+
+// ============================================================================
+// Report Summary
+// ============================================================================
+const elapsedMs = Date.now() - startTime;
+console.log(`PinShot Desktop Static Verifier — root: ${ROOT}`);
+console.log(`Scanned ${rustFiles.length} Rust files, ${uiFiles.length} UI files, ${docFiles.length} docs in ${elapsedMs}ms\n`);
+
+for (const s of sectionResults) {
+  const status = s.errCount === 0 ? '[PASS]' : '[FAIL]';
+  const suffix =
+    s.errCount > 0
+      ? ` (${s.errCount} error${s.errCount > 1 ? 's' : ''})`
+      : s.warnCount > 0
+        ? ` (${s.warnCount} warning${s.warnCount > 1 ? 's' : ''})`
+        : '';
+  console.log(`${status} (${s.id}) ${s.title}${suffix}`);
+}
+
+if (warnings.length > 0) {
+  console.log('\nWarnings:');
+  for (const w of warnings) {
+    console.log(`  WARN  ${w.file}:${w.line} [${w.rule}] ${w.message}`);
+  }
+}
+
+if (errors.length > 0) {
+  console.log('\nErrors:');
+  for (const e of errors) {
+    console.log(`  ERROR ${e.file}:${e.line} [${e.rule}] ${e.message}`);
+  }
+  console.log(`\nVerification FAILED with ${errors.length} error(s) and ${warnings.length} warning(s).`);
+  process.exit(1);
+}
+
+console.log(`\nVerification PASSED with 0 errors and ${warnings.length} warning(s).`);

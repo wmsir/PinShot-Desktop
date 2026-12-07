@@ -1,0 +1,135 @@
+pub mod ffmpeg_plugin;
+pub mod native_engine;
+pub mod presets;
+
+use pinshot_core::types::{
+    FfmpegPluginStatus, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
+};
+use pinshot_platform::RgbaFrame;
+use std::path::{Path, PathBuf};
+
+pub use ffmpeg_plugin::{compute_file_sha256, FfmpegPluginManager};
+pub use native_engine::{
+    convert_video_to_gif_native, extract_cover_rgba_native, probe_video_native,
+    start_native_video_recording, start_region_gif_recording, transcode_mp4_native,
+    ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult, VideoProbeInfo,
+};
+pub use presets::{
+    compute_gif_sample_timestamps_ms, compute_transcode_spec, format_file_size_label,
+    resize_rgba_bilinear, resolve_recording_spec, ResolvedRecordingSpec, TranscodeSpec,
+};
+
+/// Unified facade dispatching seamlessly between the zero-FFmpeg OS-native hardware engine
+/// (Windows Media Foundation / macOS AVFoundation) and the optional SHA-256 verified FFmpeg plugin.
+#[derive(Debug, Clone)]
+pub struct MediaEngineManager {
+    ffmpeg: FfmpegPluginManager,
+}
+
+impl MediaEngineManager {
+    pub fn new(app_data_dir: &Path) -> Self {
+        Self {
+            ffmpeg: FfmpegPluginManager::new(app_data_dir),
+        }
+    }
+
+    pub fn ffmpeg_status(&self) -> FfmpegPluginStatus {
+        self.ffmpeg.get_status()
+    }
+
+    pub fn install_ffmpeg_plugin(
+        &self,
+        source_binary: &Path,
+        expected_sha256: &str,
+    ) -> MediaResult<FfmpegPluginStatus> {
+        self.ffmpeg
+            .install_from_local_path(source_binary, expected_sha256)
+    }
+
+    pub fn uninstall_ffmpeg_plugin(&self) -> MediaResult<()> {
+        self.ffmpeg.uninstall()
+    }
+
+    pub fn start_video_recording(
+        &self,
+        config: RecordingConfig,
+        output_path: PathBuf,
+    ) -> MediaResult<ActiveVideoRecorder> {
+        start_native_video_recording(config, output_path)
+    }
+
+    pub fn start_gif_recording(
+        &self,
+        display_id: Option<u32>,
+        region: RectArea,
+        config: GifRecordingConfig,
+        output_path: PathBuf,
+    ) -> MediaResult<ActiveGifRecorder> {
+        start_region_gif_recording(display_id, region, config, output_path)
+    }
+
+    pub fn probe_video(&self, input_path: &Path) -> MediaResult<VideoProbeInfo> {
+        probe_video_native(input_path)
+    }
+
+    pub fn extract_cover_rgba(
+        &self,
+        input_path: &Path,
+        timestamp_ms: u64,
+        max_width: u32,
+    ) -> MediaResult<RgbaFrame> {
+        extract_cover_rgba_native(input_path, timestamp_ms, max_width)
+    }
+
+    pub fn convert_video_to_gif(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        max_seconds: u32,
+        fps: u32,
+        max_width: u32,
+    ) -> MediaResult<(PathBuf, u32, u32, usize)> {
+        convert_video_to_gif_native(input_path, output_path, max_seconds, fps, max_width)
+    }
+
+    /// Dispatches standard MP4 compression (720p/H.264/H.265) to OS-native hardware engine
+    /// and advanced formats (WebM VP9 / MP3 audio extract) to the optional FFmpeg plugin.
+    pub fn transcode_video(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        profile: VideoTranscodeProfile,
+    ) -> MediaResult<PathBuf> {
+        match profile {
+            VideoTranscodeProfile::FfmpegWebmVp9 | VideoTranscodeProfile::FfmpegAudioMp3 => {
+                self.ffmpeg.transcode_advanced(input_path, output_path, profile)
+            }
+            VideoTranscodeProfile::Compact720pH264
+            | VideoTranscodeProfile::Hevc1080pH265
+            | VideoTranscodeProfile::Balanced1080pH264 => {
+                match transcode_mp4_native(input_path, output_path, profile) {
+                    Ok(info) => Ok(info.path),
+                    Err(native_err) => {
+                        if self.ffmpeg.get_status().verified {
+                            self.ffmpeg.transcode_advanced(input_path, output_path, profile)
+                        } else {
+                            Err(native_err)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn trim_and_speed_video(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        speed_factor: f64,
+    ) -> MediaResult<PathBuf> {
+        self.ffmpeg
+            .trim_and_speed_video(input_path, output_path, start_sec, end_sec, speed_factor)
+    }
+}

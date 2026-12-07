@@ -1,0 +1,1129 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const APP_DISPLAY_NAME: &str = "瞬贴 PinShot";
+pub const APP_IDENTIFIER: &str = "cn.fwpt.pinshot.desktop";
+pub const APP_VERSION: &str = "1.0.0";
+pub const DEVELOPER_LEGAL_ENTITY: &str = "包头市青山区精诚科创网络科技工作室";
+pub const DEVELOPER_CREDIT_CODE: &str = "92150204MA7N301753";
+pub const DEVELOPER_ENTITY_ICP: &str = "陕ICP备2026025219号";
+pub const SUPPORT_EMAIL: &str = "admin@fwpt.cn";
+pub const LANDING_PAGE_URL: &str = "https://fwpt.cn/pinshot.html";
+pub const PRIVACY_POLICY_URL: &str = "https://fwpt.cn/pinshot-privacy.html";
+pub const PRIVACY_POLICY_VERSION: &str = "2.0.0";
+
+pub const DEFAULT_LIFETIME_PRICE_LABEL: &str = "¥48";
+pub const DEFAULT_YEARLY_PRICE_LABEL: &str = "¥18 / 年";
+pub const TRIAL_DURATION_DAYS: u32 = 3;
+pub const TRIAL_DURATION_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_FREE_PIN_LIMIT: u32 = 1;
+pub const DEFAULT_MAX_SCROLL_HEIGHT_PX: u32 = 16000;
+pub const DEFAULT_PIN_GROUP_ID: &str = "default";
+pub const FILENAME_TEMPLATE_DEFAULT: &str = "PinShot_{type}_{yyyyMMdd}_{HHmmss}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Point2D {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RectArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayTargetInfo {
+    pub display_id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale_factor: f64,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSnapRect {
+    pub window_id: u32,
+    pub title: String,
+    pub app_name: String,
+    pub rect: RectArea,
+    pub z_order: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSnapCandidate {
+    pub rect: RectArea,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PixelColorSample {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub hex: String,
+    pub rgb_text: String,
+    pub hsl_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorSwatchItem {
+    pub id: String,
+    pub hex: String,
+    pub rgb: String,
+    pub hsl: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Standard,
+    WindowPick,
+    Ocr,
+    Scroll,
+    GifRegion,
+    QrScan,
+    Eyedropper,
+    ReAnnotate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AspectRatioPreset {
+    #[default]
+    #[serde(rename = "free")]
+    Free,
+    #[serde(rename = "16:9")]
+    Ratio16x9,
+    #[serde(rename = "4:3")]
+    Ratio4x3,
+    #[serde(rename = "1:1")]
+    Ratio1x1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationTool {
+    #[default]
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Line,
+    Pen,
+    Highlight,
+    StepNumber,
+    Text,
+    Mosaic,
+    Blur,
+    Spotlight,
+    Ruler,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSessionData {
+    pub session_id: String,
+    pub frame_id: String,
+    pub display_id: u32,
+    pub screen_width_px: u32,
+    pub screen_height_px: u32,
+    pub scale_factor: f64,
+    pub mode: CaptureMode,
+    pub window_rects: Vec<WindowSnapRect>,
+    pub smart_snap_rects: Vec<SmartSnapCandidate>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_pin_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinGroupInfo {
+    pub id: String,
+    pub name: String,
+    pub visible: bool,
+    pub created_at: u64,
+}
+
+pub fn default_pin_groups() -> Vec<PinGroupInfo> {
+    vec![PinGroupInfo {
+        id: DEFAULT_PIN_GROUP_ID.to_string(),
+        name: "默认分组".to_string(),
+        visible: true,
+        created_at: 0,
+    }]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinWindowMeta {
+    pub pin_id: String,
+    pub window_label: String,
+    pub frame_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub scale: f64,
+    pub opacity: f64,
+    pub collapsed: bool,
+    pub topmost: bool,
+    pub created_at: u64,
+    pub group_id: String,
+    pub click_through: bool,
+    pub rotation_deg: i32,
+    pub flip_horizontal: bool,
+    pub grayscale: bool,
+    pub is_text_card: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageExportFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl ImageExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreset {
+    #[default]
+    H264Mp4,
+    H265Mp4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoQualityPreset {
+    #[serde(rename = "720p")]
+    Compact720p,
+    #[default]
+    #[serde(rename = "1080p")]
+    Hd1080p,
+    #[serde(rename = "2k")]
+    Uhd2k,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoTranscodeProfile {
+    #[default]
+    Compact720pH264,
+    Hevc1080pH265,
+    Balanced1080pH264,
+    FfmpegWebmVp9,
+    FfmpegAudioMp3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordingConfig {
+    pub is_region: bool,
+    pub region: RectArea,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub frame_rate: u32,
+    pub video_bitrate: u32,
+    pub record_system_audio: bool,
+    pub record_microphone: bool,
+    pub display_id: u32,
+    pub codec_preset: VideoCodecPreset,
+    pub quality_preset: VideoQualityPreset,
+    pub countdown_seconds: u32,
+}
+
+impl Default for RecordingConfig {
+    fn default() -> Self {
+        Self {
+            is_region: false,
+            region: RectArea::default(),
+            video_width: 1920,
+            video_height: 1080,
+            frame_rate: 30,
+            video_bitrate: 8_000_000,
+            record_system_audio: true,
+            record_microphone: false,
+            display_id: 0,
+            codec_preset: VideoCodecPreset::H264Mp4,
+            quality_preset: VideoQualityPreset::Hd1080p,
+            countdown_seconds: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingStatus {
+    #[default]
+    Idle,
+    Countdown,
+    Preparing,
+    Recording,
+    Paused,
+    Stopping,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordingState {
+    pub status: RecordingStatus,
+    pub elapsed_sec: u64,
+    pub countdown_sec: u32,
+    pub config: RecordingConfig,
+    pub output_file_path: String,
+    pub error_message: String,
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoExportSession {
+    pub video_path: String,
+    pub cover_path: String,
+    pub cover_frame_id: String,
+    pub codec_preset: VideoCodecPreset,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub file_size_bytes: u64,
+    pub created_at: u64,
+    pub transcoding: bool,
+    pub transcode_progress: f32,
+    pub transcode_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GifRecordingConfig {
+    pub fps: u32,
+    pub max_duration_sec: u32,
+    pub max_width_px: u32,
+    pub color_count: u32,
+}
+
+impl Default for GifRecordingConfig {
+    fn default() -> Self {
+        Self {
+            fps: 10,
+            max_duration_sec: 20,
+            max_width_px: 960,
+            color_count: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GifRecordingStatus {
+    #[default]
+    Idle,
+    Recording,
+    Encoding,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GifRecordingState {
+    pub status: GifRecordingStatus,
+    pub region: RectArea,
+    pub frame_count: u32,
+    pub elapsed_ms: u64,
+    pub estimated_bytes: u64,
+    pub output_path: String,
+    pub status_message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollStitchStatus {
+    #[default]
+    Idle,
+    Capturing,
+    Paused,
+    Stitching,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScrollStitchProgress {
+    pub session_id: String,
+    pub status: ScrollStitchStatus,
+    pub region: RectArea,
+    pub frame_count: u32,
+    pub merged_frames: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub max_height_px: u32,
+    pub preview_frame_id: String,
+    pub result_frame_id: String,
+    pub status_message: String,
+    pub sticky_header_px: u32,
+    pub sticky_footer_px: u32,
+    pub auto_scroll_active: bool,
+}
+
+impl Default for ScrollStitchProgress {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            status: ScrollStitchStatus::Idle,
+            region: RectArea::default(),
+            frame_count: 0,
+            merged_frames: 0,
+            output_width: 0,
+            output_height: 0,
+            max_height_px: DEFAULT_MAX_SCROLL_HEIGHT_PX,
+            preview_frame_id: String::new(),
+            result_frame_id: String::new(),
+            status_message: String::new(),
+            sticky_header_px: 0,
+            sticky_footer_px: 0,
+            auto_scroll_active: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FfmpegPluginStatus {
+    pub installed: bool,
+    pub binary_path: String,
+    pub version: String,
+    pub sha256: String,
+    pub verified: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrTextBlock {
+    pub id: String,
+    pub text: String,
+    pub bounds: RectArea,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrResultData {
+    pub result_id: String,
+    pub source_frame_id: String,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub full_text: String,
+    pub blocks: Vec<OcrTextBlock>,
+    pub char_count: usize,
+    pub line_count: usize,
+    pub elapsed_ms: u64,
+    pub engine_name: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiCategory {
+    Phone,
+    IdCard,
+    BankCard,
+    Email,
+    Ipv4,
+    ApiToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiiMatchItem {
+    pub category: PiiCategory,
+    pub masked_preview: String,
+    pub rect: RectArea,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QrPayloadKind {
+    Url,
+    Wifi,
+    Email,
+    Phone,
+    #[default]
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QrDecodedItem {
+    pub raw_value: String,
+    pub kind: QrPayloadKind,
+    pub scan_type_label: String,
+    pub display_title: String,
+    pub wifi_ssid: String,
+    pub wifi_password: String,
+    pub safe_http_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QrScanResultData {
+    pub items: Vec<QrDecodedItem>,
+    pub elapsed_ms: u64,
+    pub error_message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeautifyPreset {
+    pub id: String,
+    pub name: String,
+    pub gradient_start: String,
+    pub gradient_end: String,
+    pub angle_deg: f32,
+}
+
+pub fn default_beautify_presets() -> Vec<BeautifyPreset> {
+    vec![
+        BeautifyPreset {
+            id: "glacier_blue".to_string(),
+            name: "冰川蓝".to_string(),
+            gradient_start: "#38BDF8".to_string(),
+            gradient_end: "#2563EB".to_string(),
+            angle_deg: 135.0,
+        },
+        BeautifyPreset {
+            id: "twilight_purple".to_string(),
+            name: "暮光紫".to_string(),
+            gradient_start: "#A855F7".to_string(),
+            gradient_end: "#4F46E5".to_string(),
+            angle_deg: 135.0,
+        },
+        BeautifyPreset {
+            id: "mint_teal".to_string(),
+            name: "薄荷青".to_string(),
+            gradient_start: "#2DD4BF".to_string(),
+            gradient_end: "#0D9488".to_string(),
+            angle_deg: 135.0,
+        },
+        BeautifyPreset {
+            id: "warm_sunset".to_string(),
+            name: "暖阳橙".to_string(),
+            gradient_start: "#FB923C".to_string(),
+            gradient_end: "#F43F5E".to_string(),
+            angle_deg: 135.0,
+        },
+        BeautifyPreset {
+            id: "night_frost".to_string(),
+            name: "暗夜磨砂".to_string(),
+            gradient_start: "#1E293B".to_string(),
+            gradient_end: "#0F172A".to_string(),
+            angle_deg: 145.0,
+        },
+        BeautifyPreset {
+            id: "minimal_white".to_string(),
+            name: "极简纯白".to_string(),
+            gradient_start: "#F8FAFC".to_string(),
+            gradient_end: "#E2E8F0".to_string(),
+            angle_deg: 180.0,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WatermarkConfig {
+    pub enabled: bool,
+    pub text: String,
+    pub opacity: f32,
+    pub position: String,
+    pub font_size_px: u32,
+}
+
+impl Default for WatermarkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            text: "瞬贴 PinShot · 内部参考".to_string(),
+            opacity: 0.28,
+            position: "bottom_right".to_string(),
+            font_size_px: 18,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BeautifyConfig {
+    pub enabled: bool,
+    pub preset_id: String,
+    pub padding_px: u32,
+    pub corner_radius_px: u32,
+    pub shadow_blur_px: u32,
+    pub show_window_chrome: bool,
+    pub gradient_start: String,
+    pub gradient_end: String,
+    pub angle_deg: f32,
+    pub watermark: WatermarkConfig,
+}
+
+impl Default for BeautifyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset_id: "glacier_blue".to_string(),
+            padding_px: 48,
+            corner_radius_px: 14,
+            shadow_blur_px: 28,
+            show_window_chrome: true,
+            gradient_start: "#38BDF8".to_string(),
+            gradient_end: "#2563EB".to_string(),
+            angle_deg: 135.0,
+            watermark: WatermarkConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiStitchDirection {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MultiStitchOptions {
+    pub direction: MultiStitchDirection,
+    pub gap_px: u32,
+    pub padding_px: u32,
+    pub corner_radius_px: u32,
+    pub background_color: String,
+}
+
+impl Default for MultiStitchOptions {
+    fn default() -> Self {
+        Self {
+            direction: MultiStitchDirection::Vertical,
+            gap_px: 12,
+            padding_px: 16,
+            corner_radius_px: 10,
+            background_color: "#F8FAFC".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProFeatureKey {
+    UnlimitedPin,
+    LongScreenshot,
+    AdvancedAnnotation,
+    OfflineOcr,
+    ScreenRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EntitlementTier {
+    #[default]
+    Free,
+    ProTrial,
+    ProYearly,
+    ProLifetime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TrialStatus {
+    pub device_id: String,
+    pub used: bool,
+    pub active: bool,
+    pub expired: bool,
+    pub clock_tampered: bool,
+    pub started_at: u64,
+    pub expires_at: u64,
+    pub last_seen_at: u64,
+    pub remaining_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EntitlementStatus {
+    pub is_pro: bool,
+    pub tier: EntitlementTier,
+    pub active_product_id: String,
+    pub expires_at: u64,
+    pub last_verified_at: u64,
+    pub last_seen_at: u64,
+    pub clock_tampered: bool,
+    pub license_id: String,
+    pub free_pin_limit: u32,
+    pub verified_by_signature: bool,
+    pub trial: TrialStatus,
+}
+
+impl Default for EntitlementStatus {
+    fn default() -> Self {
+        Self {
+            is_pro: false,
+            tier: EntitlementTier::Free,
+            active_product_id: String::new(),
+            expires_at: 0,
+            last_verified_at: 0,
+            last_seen_at: 0,
+            clock_tampered: false,
+            license_id: String::new(),
+            free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
+            verified_by_signature: false,
+            trial: TrialStatus::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureTierSpec {
+    pub feature_id: String,
+    pub label: String,
+    pub free_text: String,
+    pub pro_text: String,
+    pub is_free: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pro_feature_key: Option<ProFeatureKey>,
+}
+
+/// Canonical Single Source of Truth for Free vs Pro tiers (1:1 parity with HarmonyOS v1.0.8).
+/// Manual Mosaic and Blur are permanently FREE; Pro unlocks unlimited pins, long screenshot,
+/// advanced annotations/beautify, offline OCR + smart PII redaction, and screen recording/transcode/GIF/stitch.
+pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
+    vec![
+        FeatureTierSpec {
+            feature_id: "basic_capture".to_string(),
+            label: "区域截图与系统窗口吸附截图".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "local_image_open".to_string(),
+            label: "打开 / 拖入本地图片标注".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "common_annotations".to_string(),
+            label: "常用标注（矩形 / 椭圆 / 箭头 / 画笔 / 文字 / 像素标尺）".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "manual_mosaic_blur".to_string(),
+            label: "手动马赛克与模糊打码".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "export_and_download".to_string(),
+            label: "复制 / 导出（PNG / JPEG / WebP）与一键存下载目录".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "color_and_qr".to_string(),
+            label: "独立屏幕取色与色板、离线屏幕扫码".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "pin_windows".to_string(),
+            label: "桌面置顶贴图与鼠标穿透 / 分组 / 变换".to_string(),
+            free_text: "同时 1 张".to_string(),
+            pro_text: "无限张 + 分组 / 穿透 / 变换".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::UnlimitedPin),
+        },
+        FeatureTierSpec {
+            feature_id: "long_screenshot".to_string(),
+            label: "滚动长截图（自动滚动 + 手动引导）".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::LongScreenshot),
+        },
+        FeatureTierSpec {
+            feature_id: "advanced_annotation".to_string(),
+            label: "高级标注（荧光笔 / 步骤序号 / 聚光灯 / 一键美化与水印）".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::AdvancedAnnotation),
+        },
+        FeatureTierSpec {
+            feature_id: "offline_ocr".to_string(),
+            label: "0 MB 原生离线 OCR 识字与智能敏感信息脱敏".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::OfflineOcr),
+        },
+        FeatureTierSpec {
+            feature_id: "screen_record".to_string(),
+            label: "高清录屏（H.264 / H.265）、硬件压缩转码、区域 GIF 与多图拼图".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::ScreenRecord),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayLeftClickAction {
+    #[default]
+    Capture,
+    ShowMain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyAction {
+    Capture,
+    PinClipboard,
+    ScrollCapture,
+    OcrCapture,
+    RecordScreen,
+    GifCapture,
+    ToggleClickThrough,
+    ColorPicker,
+    QrScan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyBinding {
+    pub action: HotkeyAction,
+    pub label: String,
+    pub shortcut: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub conflict_message: String,
+}
+
+pub fn default_hotkeys() -> Vec<HotkeyBinding> {
+    vec![
+        HotkeyBinding {
+            action: HotkeyAction::Capture,
+            label: "区域截图".to_string(),
+            shortcut: "F1".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::PinClipboard,
+            label: "剪贴板贴图".to_string(),
+            shortcut: "F3".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ScrollCapture,
+            label: "滚动长截图".to_string(),
+            shortcut: "CommandOrControl+Shift+L".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::OcrCapture,
+            label: "离线 OCR 识字".to_string(),
+            shortcut: "CommandOrControl+Shift+O".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::RecordScreen,
+            label: "高清录屏".to_string(),
+            shortcut: "CommandOrControl+Shift+R".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::GifCapture,
+            label: "区域 GIF 动图".to_string(),
+            shortcut: "CommandOrControl+Shift+G".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ToggleClickThrough,
+            label: "解除贴图鼠标穿透".to_string(),
+            shortcut: "CommandOrControl+Shift+T".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ColorPicker,
+            label: "屏幕取色器".to_string(),
+            shortcut: "CommandOrControl+Shift+C".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::QrScan,
+            label: "离线屏幕扫码".to_string(),
+            shortcut: "CommandOrControl+Shift+Q".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub export_format: ImageExportFormat,
+    pub jpeg_quality: u8,
+    pub auto_copy_after_capture: bool,
+    pub auto_save_to_history: bool,
+    pub auto_save_to_download_dir: bool,
+    pub minimize_to_tray_on_close: bool,
+    pub launch_at_startup: bool,
+    pub tray_left_click_action: TrayLeftClickAction,
+    pub show_magnifier: bool,
+    pub play_shutter_sound: bool,
+    pub max_scroll_height_px: u32,
+    pub recording_fps: u32,
+    pub recording_width: u32,
+    pub recording_height: u32,
+    pub recording_system_audio: bool,
+    pub recording_microphone: bool,
+    pub video_codec_preset: VideoCodecPreset,
+    pub video_quality_preset: VideoQualityPreset,
+    pub record_countdown_seconds: u32,
+    pub filename_template: String,
+    pub default_pin_opacity: f64,
+    pub default_delay_seconds: u32,
+    pub gif_fps: u32,
+    pub gif_max_duration_sec: u32,
+    pub enable_smart_snap: bool,
+    pub theme_mode: ThemeMode,
+    pub selected_display_id: i64,
+    pub onboarding_completed: bool,
+    pub completed_capture_count: u32,
+    pub rating_prompt_dismissed: bool,
+    pub hotkeys: Vec<HotkeyBinding>,
+    pub beautify_config: BeautifyConfig,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            export_format: ImageExportFormat::Png,
+            jpeg_quality: 92,
+            auto_copy_after_capture: true,
+            auto_save_to_history: true,
+            auto_save_to_download_dir: false,
+            minimize_to_tray_on_close: true,
+            launch_at_startup: false,
+            tray_left_click_action: TrayLeftClickAction::Capture,
+            show_magnifier: true,
+            play_shutter_sound: false,
+            max_scroll_height_px: DEFAULT_MAX_SCROLL_HEIGHT_PX,
+            recording_fps: 30,
+            recording_width: 1920,
+            recording_height: 1080,
+            recording_system_audio: true,
+            recording_microphone: false,
+            video_codec_preset: VideoCodecPreset::H264Mp4,
+            video_quality_preset: VideoQualityPreset::Hd1080p,
+            record_countdown_seconds: 3,
+            filename_template: FILENAME_TEMPLATE_DEFAULT.to_string(),
+            default_pin_opacity: 1.0,
+            default_delay_seconds: 3,
+            gif_fps: 10,
+            gif_max_duration_sec: 20,
+            enable_smart_snap: true,
+            theme_mode: ThemeMode::System,
+            selected_display_id: -1,
+            onboarding_completed: false,
+            completed_capture_count: 0,
+            rating_prompt_dismissed: false,
+            hotkeys: default_hotkeys(),
+            beautify_config: BeautifyConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureHistoryKind {
+    #[default]
+    Screenshot,
+    LongScreenshot,
+    Gif,
+    Ocr,
+    Recording,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureHistoryItem {
+    pub id: String,
+    #[serde(default)]
+    pub frame_id: String,
+    pub file_path: String,
+    pub title: String,
+    pub kind: CaptureHistoryKind,
+    pub width: u32,
+    pub height: u32,
+    pub created_at: u64,
+    pub file_size_bytes: u64,
+    #[serde(default)]
+    pub ocr_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalFunnelMetrics {
+    pub paywall_views: u32,
+    pub trial_starts: u32,
+    pub trial_conversions: u32,
+    pub purchase_attempts: u32,
+    pub purchase_successes: u32,
+    pub feature_gate_hits: BTreeMap<String, u32>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrivacyConsentState {
+    pub accepted: bool,
+    pub version: String,
+    pub accepted_at: u64,
+}
+
+impl Default for PrivacyConsentState {
+    fn default() -> Self {
+        Self {
+            accepted: false,
+            version: PRIVACY_POLICY_VERSION.to_string(),
+            accepted_at: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_feature_tier_matrix_keeps_mosaic_blur_free_and_covers_all_pro_keys() {
+        let matrix = canonical_feature_tier_matrix();
+        let mosaic = matrix
+            .iter()
+            .find(|item| item.feature_id == "manual_mosaic_blur")
+            .expect("manual_mosaic_blur must exist");
+        assert!(mosaic.is_free);
+        assert!(mosaic.pro_feature_key.is_none());
+
+        for key in [
+            ProFeatureKey::UnlimitedPin,
+            ProFeatureKey::LongScreenshot,
+            ProFeatureKey::AdvancedAnnotation,
+            ProFeatureKey::OfflineOcr,
+            ProFeatureKey::ScreenRecord,
+        ] {
+            assert!(
+                matrix
+                    .iter()
+                    .any(|item| !item.is_free && item.pro_feature_key == Some(key)),
+                "missing ProFeatureKey::{:?} in canonical matrix",
+                key
+            );
+        }
+    }
+
+    #[test]
+    fn settings_and_enums_roundtrip_camel_case_json() {
+        let settings = AppSettings::default();
+        let json = serde_json::to_string(&settings).expect("serialize AppSettings");
+        assert!(json.contains("\"exportFormat\":\"png\""));
+        assert!(json.contains("\"autoSaveToDownloadDir\":false"));
+        assert!(json.contains("\"videoCodecPreset\":\"h264_mp4\""));
+        assert!(json.contains("\"videoQualityPreset\":\"1080p\""));
+        assert!(json.contains("\"filenameTemplate\":\"PinShot_{type}_{yyyyMMdd}_{HHmmss}\""));
+
+        let decoded: AppSettings = serde_json::from_str(&json).expect("deserialize AppSettings");
+        assert_eq!(decoded, settings);
+
+        // Partial legacy JSON fills safe defaults cleanly
+        let partial: AppSettings =
+            serde_json::from_str("{\"exportFormat\":\"webp\"}").expect("partial AppSettings");
+        assert_eq!(partial.export_format, ImageExportFormat::Webp);
+        assert_eq!(partial.record_countdown_seconds, 3);
+        assert_eq!(partial.filename_template, FILENAME_TEMPLATE_DEFAULT);
+    }
+}

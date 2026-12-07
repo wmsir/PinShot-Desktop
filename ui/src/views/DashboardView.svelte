@@ -1,0 +1,1483 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import {
+    acceptPrivacyConsent,
+    activateLicenseKey,
+    assignPinToGroup,
+    clearAllHistory,
+    clearAllPinClickThrough,
+    clearColorSwatches,
+    closeAllPins,
+    closePinWindow,
+    completeOnboarding,
+    copyHistoryItem,
+    copySupportDiagnostics,
+    copyTextToClipboard,
+    createPinGroup,
+    deactivateLicenseKey,
+    deleteHistoryItem,
+    dismissRatingPrompt,
+    exitApplication,
+    frameUrl,
+    getActiveQrResult,
+    getAppSettings,
+    getColorSwatches,
+    getEntitlementStatus,
+    getFfmpegPluginStatus,
+    getLocalFunnelMetrics,
+    getPlatformPermissions,
+    getPrivacyConsent,
+    installFfmpegPlugin,
+    isTauriRuntime,
+    listDisplays,
+    listHistory,
+    listPinGroups,
+    listPins,
+    openExternalUrl,
+    openLocalImageForAnnotation,
+    openVideoExportStudio,
+    pickLocalImagePath,
+    pinFromClipboard,
+    pinHistoryItem,
+    reAnnotatePin,
+    reEditHistoryItem,
+    requestScreenCapturePermission,
+    runOcrOnFrame,
+    saveAppSettings,
+    setAutostartEnabled,
+    setPinClickThrough,
+    startCapture,
+    startFreeTrial,
+    startScreenRecording,
+    stitchHistoryItems,
+    subscribeEvent,
+    toggleAllPinsVisibility,
+    togglePinGroupVisibility,
+    uninstallFfmpegPlugin,
+    updateHotkeyBinding,
+    withdrawPrivacyConsent,
+    type PlatformPermissions,
+  } from '../lib/api';
+  import { applyThemePreference } from '../lib/theme';
+  import {
+    APP_DISPLAY_NAME,
+    APP_VERSION,
+    DEFAULT_PIN_GROUP_ID,
+    LANDING_PAGE_URL,
+    createDefaultAppSettings,
+    createDefaultEntitlementStatus,
+    type AppSettings,
+    type CaptureHistoryItem,
+    type ColorSwatchItem,
+    type DisplayTargetInfo,
+    type EntitlementStatus,
+    type FfmpegPluginStatus,
+    type HotkeyAction,
+    type LocalFunnelMetrics,
+    type MultiStitchDirection,
+    type PinGroupInfo,
+    type PinWindowMeta,
+    type PrivacyConsentState,
+    type QrScanResultData,
+  } from '../lib/types';
+
+  import HistoryTab from '../components/HistoryTab.svelte';
+  import PinManagerTab from '../components/PinManagerTab.svelte';
+  import SettingsTab from '../components/SettingsTab.svelte';
+  import ProMembershipTab from '../components/ProMembershipTab.svelte';
+  import PrivacyConsentModal from '../components/PrivacyConsentModal.svelte';
+  import OnboardingModal from '../components/OnboardingModal.svelte';
+  import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
+
+  type NavTab = 'launchpad' | 'pins' | 'history' | 'settings' | 'pro';
+
+  let activeTab = $state<NavTab>('launchpad');
+  let settings = $state<AppSettings>(createDefaultAppSettings());
+  let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
+  let consent = $state<PrivacyConsentState>({ accepted: true, version: '2.0.0', acceptedAt: 0 });
+  let displays = $state<DisplayTargetInfo[]>([]);
+  let pins = $state<PinWindowMeta[]>([]);
+  let pinGroups = $state<PinGroupInfo[]>([
+    { id: DEFAULT_PIN_GROUP_ID, name: '默认分组', visible: true, createdAt: 0 },
+  ]);
+  let history = $state<CaptureHistoryItem[]>([]);
+  let swatches = $state<ColorSwatchItem[]>([]);
+  let qrResult = $state<QrScanResultData | null>(null);
+  let ffmpegStatus = $state<FfmpegPluginStatus>({
+    installed: false,
+    binaryPath: '',
+    version: '',
+    sha256: '',
+    verified: false,
+    capabilities: [],
+  });
+  let permissions = $state<PlatformPermissions>({
+    screenCaptureGranted: true,
+    accessibilityGranted: true,
+    nativeOcrAvailable: true,
+    platformName: 'Desktop',
+  });
+  let funnelMetrics = $state<LocalFunnelMetrics>({
+    paywallViews: 0,
+    trialStarts: 0,
+    trialConversions: 0,
+    purchaseAttempts: 0,
+    purchaseSuccesses: 0,
+    featureGateHits: {},
+    updatedAt: 0,
+  });
+
+  let swatchFormat = $state<'hex' | 'rgb' | 'hsl'>('hex');
+  let dropActive = $state(false);
+  let showShortcutSheet = $state(false);
+  let showOnboarding = $state(false);
+  let stitching = $state(false);
+  let installingFfmpeg = $state(false);
+  let activatingLicense = $state(false);
+  let toastMessage = $state('');
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const showRatingBanner = $derived(
+    settings.completedCaptureCount >= 5 && !settings.ratingPromptDismissed
+  );
+
+  function notify(msg: string): void {
+    toastMessage = msg;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastMessage = '';
+    }, 3200);
+  }
+
+  function errText(err: unknown): string {
+    return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+  }
+
+  async function refreshAll(): Promise<void> {
+    const [
+      st,
+      ent,
+      pc,
+      disp,
+      pinList,
+      grpList,
+      hist,
+      sw,
+      qr,
+      ff,
+      perms,
+      metrics,
+    ] = await Promise.all([
+      getAppSettings(),
+      getEntitlementStatus(),
+      getPrivacyConsent(),
+      listDisplays(),
+      listPins(),
+      listPinGroups(),
+      listHistory(),
+      getColorSwatches(),
+      getActiveQrResult(),
+      getFfmpegPluginStatus(),
+      getPlatformPermissions(),
+      getLocalFunnelMetrics(),
+    ]);
+
+    settings = st;
+    applyThemePreference(st.themeMode);
+    entitlement = ent;
+    consent = pc;
+    showOnboarding = pc.accepted && !st.onboardingCompleted;
+    displays = disp;
+    pins = pinList;
+    pinGroups = grpList;
+    history = hist;
+    swatches = sw;
+    qrResult = qr;
+    ffmpegStatus = ff;
+    permissions = perms;
+    funnelMetrics = metrics;
+  }
+
+  onMount(() => {
+    const unlisteners: Array<() => void> = [];
+
+    void (async () => {
+      try {
+        await refreshAll();
+      } catch (err) {
+        notify(`初始化状态失败：${errText(err)}`);
+      }
+
+      unlisteners.push(
+        await subscribeEvent('pins-updated', async () => {
+          pins = await listPins();
+        }),
+        await subscribeEvent('pin-groups-updated', async () => {
+          pinGroups = await listPinGroups();
+        }),
+        await subscribeEvent('history-updated', async () => {
+          history = await listHistory();
+          settings = await getAppSettings();
+        }),
+        await subscribeEvent('swatches-updated', async () => {
+          swatches = await getColorSwatches();
+        }),
+        await subscribeEvent('qr-result-updated', async () => {
+          qrResult = await getActiveQrResult();
+        }),
+        await subscribeEvent('entitlement-updated', async () => {
+          entitlement = await getEntitlementStatus();
+          funnelMetrics = await getLocalFunnelMetrics();
+        }),
+        await subscribeEvent('settings-updated', async () => {
+          settings = await getAppSettings();
+          applyThemePreference(settings.themeMode);
+        }),
+        await subscribeEvent('privacy-consent-updated', async () => {
+          consent = await getPrivacyConsent();
+        })
+      );
+
+      // Native Tauri v2 OS file drag-and-drop listener
+      if (isTauriRuntime()) {
+        try {
+          const unDrop = await getCurrentWindow().onDragDropEvent((event) => {
+            if (event.payload.type === 'enter' || event.payload.type === 'over') {
+              dropActive = true;
+            } else if (event.payload.type === 'leave') {
+              dropActive = false;
+            } else if (event.payload.type === 'drop') {
+              dropActive = false;
+              const paths = event.payload.paths;
+              if (paths && paths.length > 0) {
+                void handleOpenDroppedImage(paths[0]);
+              }
+            }
+          });
+          unlisteners.push(unDrop);
+        } catch {
+          // Non-fatal in headless env
+        }
+      }
+    })();
+
+    return () => {
+      for (const fn of unlisteners) fn();
+      if (toastTimer) clearTimeout(toastTimer);
+    };
+  });
+
+  function selectedDisplayArg(): number | undefined {
+    return settings.selectedDisplayId >= 0 ? settings.selectedDisplayId : undefined;
+  }
+
+  async function runQuickAction(actionId: string): Promise<void> {
+    try {
+      const disp = selectedDisplayArg();
+      if (actionId === 'capture') {
+        await startCapture('standard', disp);
+      } else if (actionId === 'open_image') {
+        await handlePickLocalImage();
+      } else if (actionId === 'pin_clipboard') {
+        await pinFromClipboard();
+        pins = await listPins();
+        notify('已将剪贴板内容置顶贴图');
+      } else if (actionId === 'scroll') {
+        await startCapture('scroll', disp);
+      } else if (actionId === 'record') {
+        await startScreenRecording();
+      } else if (actionId === 'gif') {
+        await startCapture('gif_region', disp);
+      } else if (actionId === 'ocr') {
+        await startCapture('ocr', disp);
+      } else if (actionId === 'eyedropper') {
+        await startCapture('eyedropper', disp);
+      } else if (actionId === 'qr') {
+        await startCapture('qr_scan', disp);
+      }
+    } catch (err) {
+      notify(errText(err));
+    }
+  }
+
+  async function handlePickLocalImage(): Promise<void> {
+    try {
+      const path = await pickLocalImagePath();
+      if (!path) return;
+      await openLocalImageForAnnotation(path);
+    } catch (err) {
+      notify(`打开图片失败：${errText(err)}`);
+    }
+  }
+
+  async function handleOpenDroppedImage(filePath: string): Promise<void> {
+    try {
+      await openLocalImageForAnnotation(filePath);
+    } catch (err) {
+      notify(`载入拖入图片失败：${errText(err)}`);
+    }
+  }
+
+  async function handleSelectDisplay(displayId: number): Promise<void> {
+    try {
+      const next = { ...settings, selectedDisplayId: displayId };
+      settings = await saveAppSettings(next);
+      notify(displayId < 0 ? '已切换为自动跟随主屏' : `已锁定目标屏幕 #${displayId}`);
+    } catch (err) {
+      notify(errText(err));
+    }
+  }
+
+  async function handleUpdateSettings(next: AppSettings): Promise<void> {
+    const autostartChanged = next.launchAtStartup !== settings.launchAtStartup;
+    try {
+      settings = await saveAppSettings(next);
+      applyThemePreference(settings.themeMode);
+      if (autostartChanged) {
+        await setAutostartEnabled(next.launchAtStartup);
+      }
+      notify('设置已保存');
+    } catch (err) {
+      notify(`保存设置失败：${errText(err)}`);
+    }
+  }
+
+  async function handleUpdateHotkey(
+    action: HotkeyAction,
+    shortcut: string,
+    enabled: boolean
+  ): Promise<void> {
+    try {
+      const updated = await updateHotkeyBinding(action, shortcut, enabled);
+      settings = { ...settings, hotkeys: updated };
+      notify('全局快捷键已更新');
+    } catch (err) {
+      notify(`快捷键更新失败：${errText(err)}`);
+    }
+  }
+
+  async function handleResetHotkeys(): Promise<void> {
+    try {
+      const defaults = createDefaultAppSettings().hotkeys;
+      const next = { ...settings, hotkeys: defaults };
+      settings = await saveAppSettings(next);
+      notify('已恢复默认全局快捷键');
+    } catch (err) {
+      notify(errText(err));
+    }
+  }
+
+  async function handleCopySwatch(sw: ColorSwatchItem): Promise<void> {
+    const text = swatchFormat === 'rgb' ? sw.rgb : swatchFormat === 'hsl' ? sw.hsl : sw.hex;
+    await copyTextToClipboard(text);
+    notify(`已复制色值 ${text}`);
+  }
+
+  async function handleMultiStitch(
+    itemIds: string[],
+    direction: MultiStitchDirection,
+    gapPx: number
+  ): Promise<void> {
+    stitching = true;
+    try {
+      const res = await stitchHistoryItems({
+        historyIds: itemIds,
+        options: {
+          direction,
+          gapPx,
+          paddingPx: 16,
+          cornerRadiusPx: 10,
+          backgroundColor: '#F8FAFC',
+        },
+        action: 'save',
+      });
+      notify(res.message || '多图拼图已生成');
+      history = await listHistory();
+    } catch (err) {
+      notify(errText(err));
+    } finally {
+      stitching = false;
+    }
+  }
+
+  async function handleCloseGroupPins(groupId: string): Promise<void> {
+    const targets = pins.filter((p) => p.groupId === groupId);
+    for (const p of targets) {
+      await closePinWindow(p.pinId);
+    }
+    pins = await listPins();
+    notify(`已关闭本组 ${targets.length} 张贴图`);
+  }
+
+  async function handleInstallFfmpeg(source: string, sha256: string): Promise<void> {
+    installingFfmpeg = true;
+    try {
+      ffmpegStatus = await installFfmpegPlugin(source, sha256);
+      notify('可选 FFmpeg 插件校验并安装成功');
+    } catch (err) {
+      notify(`安装 FFmpeg 插件失败：${errText(err)}`);
+    } finally {
+      installingFfmpeg = false;
+    }
+  }
+
+  async function handleUninstallFfmpeg(): Promise<void> {
+    try {
+      ffmpegStatus = await uninstallFfmpegPlugin();
+      notify('已卸载可选 FFmpeg 插件');
+    } catch (err) {
+      notify(errText(err));
+    }
+  }
+
+  async function handleStartTrial(): Promise<void> {
+    activatingLicense = true;
+    try {
+      entitlement = await startFreeTrial();
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify('已激活 3 天专业版免费试用！');
+    } catch (err) {
+      notify(errText(err));
+    } finally {
+      activatingLicense = false;
+    }
+  }
+
+  async function handleActivateLicense(key: string): Promise<void> {
+    activatingLicense = true;
+    try {
+      entitlement = await activateLicenseKey(key);
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify('离线 Ed25519 授权码验签成功，专业版已激活！');
+    } catch (err) {
+      notify(`授权码验证失败：${errText(err)}`);
+    } finally {
+      activatingLicense = false;
+    }
+  }
+
+  async function handleDeactivateLicense(): Promise<void> {
+    try {
+      entitlement = await deactivateLicenseKey();
+      notify('已解绑当前设备授权');
+    } catch (err) {
+      notify(errText(err));
+    }
+  }
+
+  const LAUNCHPAD_CARDS = [
+    { id: 'capture', icon: '✂', title: '区域截图', desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺', kbd: 'F1', pro: false },
+    { id: 'open_image', icon: '🖼', title: '打开本地图片', desc: '载入 PNG/JPEG/WebP 直接标注与打码', kbd: '支持拖放', pro: false },
+    { id: 'pin_clipboard', icon: '📌', title: '剪贴板贴图', desc: '图片或文字一键生成桌面置顶悬浮贴图', kbd: 'F3', pro: false },
+    { id: 'eyedropper', icon: '🎨', title: '屏幕像素取色', desc: '120fps 放大镜取色 · HEX/RGB/HSL 入库', kbd: 'Ctrl+Shift+C', pro: false },
+    { id: 'qr', icon: '🔍', title: '离线屏幕扫码', desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi', kbd: 'Ctrl+Shift+Q', pro: false },
+    { id: 'scroll', icon: '↕', title: '滚动长截图', desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏', kbd: 'Ctrl+Shift+L', pro: true },
+    { id: 'record', icon: '⏺', title: '原生硬件录屏', desc: '零 FFmpeg H.264/H.265 录屏 · 支持暂停与压缩', kbd: 'Ctrl+Shift+R', pro: true },
+    { id: 'gif', icon: '🎞', title: '区域 GIF 动图', desc: '自适应 256 色 GIF89a 动图直接生成', kbd: 'Ctrl+Shift+G', pro: true },
+    { id: 'ocr', icon: '文', title: '0 MB 离线 OCR', desc: '系统原生离线识字 + 智能敏感信息脱敏', kbd: 'Ctrl+Shift+O', pro: true },
+  ];
+
+  const NAV_ITEMS: Array<{ id: NavTab; icon: string; label: string }> = [
+    { id: 'launchpad', icon: '⚡', label: '快速开始' },
+    { id: 'pins', icon: '📌', label: '贴图管理' },
+    { id: 'history', icon: '🗂', label: '历史记录' },
+    { id: 'settings', icon: '⚙', label: '设置中心' },
+    { id: 'pro', icon: '✦', label: '专业版 Pro' },
+  ];
+</script>
+
+<div class="shell">
+  <!-- Left Desktop Sidebar -->
+  <aside class="sidebar" aria-label="主导航栏">
+    <div class="brand">
+      <div class="brand-mark">瞬</div>
+      <div>
+        <div class="brand-name">{APP_DISPLAY_NAME}</div>
+        <div class="brand-ver mono">v{APP_VERSION} · {entitlement.isPro ? 'PRO' : 'FREE'}</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      {#each NAV_ITEMS as nav}
+        <button
+          type="button"
+          class="nav-item"
+          class:active={activeTab === nav.id}
+          aria-label={`切换到${nav.label}`}
+          aria-current={activeTab === nav.id ? 'page' : undefined}
+          onclick={() => (activeTab = nav.id)}
+        >
+          <span class="nav-icon">{nav.icon}</span>
+          <span>{nav.label}</span>
+          {#if nav.id === 'pins' && pins.length > 0}
+            <span class="nav-count mono">{pins.length}</span>
+          {:else if nav.id === 'history' && history.length > 0}
+            <span class="nav-count mono">{history.length}</span>
+          {/if}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="sidebar-bottom">
+      <button
+        type="button"
+        class="btn btn-secondary full"
+        aria-label="打开桌面快捷键速查表"
+        onclick={() => (showShortcutSheet = true)}
+      >
+        ⌨ 快捷键速查表
+      </button>
+
+      {#if !entitlement.isPro}
+        <div class="upgrade-box">
+          <div class="upgrade-title">解锁全部专业能力</div>
+          <p>无限贴图 · 硬件录屏 · 滚动长截图 · 0 MB 离线 OCR</p>
+          <button
+            type="button"
+            class="btn btn-primary full"
+            aria-label="前往专业版权益与免费试用页面"
+            onclick={() => (activeTab = 'pro')}
+          >
+            查看 Pro / 3 天试用
+          </button>
+        </div>
+      {/if}
+    </div>
+  </aside>
+
+  <!-- Right Main Content -->
+  <main class="content">
+    {#if activeTab === 'launchpad'}
+      <div class="launchpad">
+        <div class="hero-header">
+          <div>
+            <h1>瞬贴 PinShot 桌面工作台</h1>
+            <p class="subtitle">毫秒级预热截屏 · 独立无边框置顶贴图 · 零 FFmpeg 原生录屏 · 100% 本地离线</p>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-primary"
+            aria-label="立即开始区域截图"
+            onclick={() => runQuickAction('capture')}
+          >
+            ✂ 立即区域截图 (F1)
+          </button>
+        </div>
+
+        <!-- Gentle 5-Capture Rating Banner -->
+        {#if showRatingBanner}
+          <div class="card rating-banner">
+            <div>
+              <strong>已为您顺畅完成 {settings.completedCaptureCount} 次捕获！</strong>
+              <span>如果 瞬贴 PinShot 帮您提升了效率，欢迎反馈建议或分享给同事。</span>
+            </div>
+            <div class="rating-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                aria-label="前往官网提交反馈与好评"
+                onclick={() => openExternalUrl(LANDING_PAGE_URL)}
+              >
+                去官网支持 ↗
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="关闭此满意度提醒"
+                onclick={async () => {
+                  settings = await dismissRatingPrompt();
+                }}
+              >
+                不再提醒
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Drag-and-Drop Local Image Zone -->
+        <div
+          class="drop-zone card"
+          class:active={dropActive}
+          role="button"
+          tabindex="0"
+          aria-label="拖入本地图片或点击打开文件进入标注画布"
+          ondragover={(e) => {
+            e.preventDefault();
+            dropActive = true;
+          }}
+          ondragleave={() => (dropActive = false)}
+          ondrop={(e) => {
+            e.preventDefault();
+            dropActive = false;
+            const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined;
+            if (file?.path) {
+              void handleOpenDroppedImage(file.path);
+            } else {
+              void handlePickLocalImage();
+            }
+          }}
+          onclick={handlePickLocalImage}
+          onkeydown={(e) => e.key === 'Enter' && handlePickLocalImage()}
+        >
+          <span class="drop-icon">📂</span>
+          <div class="drop-text">
+            <strong>将本地图片拖放到此处，或点击打开 PNG / JPEG / WebP 直接标注与打码</strong>
+            <span>无需重新截屏即可使用 13 种高分标注、免费马赛克/模糊、一键美化与离线 OCR</span>
+          </div>
+          <span class="btn btn-sm btn-soft">选择图片</span>
+        </div>
+
+        <!-- Multi-Monitor Selector Bar -->
+        {#if displays.length > 0}
+          <div class="display-bar card">
+            <span class="bar-label">目标屏幕：</span>
+            <div class="display-pills">
+              <button
+                type="button"
+                class="pill"
+                class:active={settings.selectedDisplayId < 0}
+                aria-label="自动跟随主显示器"
+                onclick={() => handleSelectDisplay(-1)}
+              >
+                自动主屏
+              </button>
+              {#each displays as d (d.displayId)}
+                <button
+                  type="button"
+                  class="pill"
+                  class:active={settings.selectedDisplayId === d.displayId}
+                  aria-label={`选择目标显示器 ${d.name}`}
+                  onclick={() => handleSelectDisplay(d.displayId)}
+                >
+                  {d.name} ({d.widthPx}×{d.heightPx})
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <!-- Launchpad 9 Action Cards -->
+        <div class="cards-grid">
+          {#each LAUNCHPAD_CARDS as card (card.id)}
+            <button
+              type="button"
+              class="launch-card card"
+              aria-label={`${card.title}：${card.desc}`}
+              onclick={() => runQuickAction(card.id)}
+            >
+              <div class="lc-top">
+                <span class="lc-icon">{card.icon}</span>
+                <div class="lc-badges">
+                  {#if card.pro && !entitlement.isPro}
+                    <span class="badge-pro">PRO</span>
+                  {/if}
+                  <kbd class="mono">{card.kbd}</kbd>
+                </div>
+              </div>
+              <div class="lc-title">{card.title}</div>
+              <div class="lc-desc">{card.desc}</div>
+            </button>
+          {/each}
+        </div>
+
+        <!-- Active QR Decode Result Card -->
+        {#if qrResult && qrResult.items.length > 0}
+          <section class="card sub-panel">
+            <div class="sub-head">
+              <h3>最近离线二维码解码结果 ({qrResult.items.length})</h3>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="关闭二维码识别结果卡片"
+                onclick={() => (qrResult = null)}
+              >
+                关闭
+              </button>
+            </div>
+            <div class="qr-list">
+              {#each qrResult.items as q}
+                <div class="qr-item">
+                  <div class="qr-val mono selectable">{q.displayTitle || q.rawValue}</div>
+                  <div class="qr-btns">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-label="复制二维码解码内容"
+                      onclick={async () => {
+                        await copyTextToClipboard(q.rawValue);
+                        notify('已复制二维码内容');
+                      }}
+                    >
+                      复制内容
+                    </button>
+                    {#if q.wifiPassword}
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-secondary"
+                        aria-label="复制 Wi-Fi 密码"
+                        onclick={async () => {
+                          await copyTextToClipboard(q.wifiPassword);
+                          notify('已复制 Wi-Fi 密码');
+                        }}
+                      >
+                        复制 Wi-Fi 密码
+                      </button>
+                    {/if}
+                    {#if q.safeHttpUrl}
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        aria-label="在浏览器中安全打开此网址"
+                        onclick={() => openExternalUrl(q.safeHttpUrl)}
+                      >
+                        打开链接 ↗
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        <!-- 16-Color Swatch Library -->
+        <section class="card sub-panel">
+          <div class="sub-head">
+            <h3>屏幕色板库 ({swatches.length}/16)</h3>
+            <div class="swatch-tools">
+              <div class="seg-mini">
+                {#each ['hex', 'rgb', 'hsl'] as fmt}
+                  <button
+                    type="button"
+                    class="seg-mini-btn mono"
+                    class:active={swatchFormat === fmt}
+                    aria-label={`切换色值复制格式为 ${fmt.toUpperCase()}`}
+                    onclick={() => (swatchFormat = fmt as 'hex' | 'rgb' | 'hsl')}
+                  >
+                    {fmt.toUpperCase()}
+                  </button>
+                {/each}
+              </div>
+              {#if swatches.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="清空全部色板记录"
+                  onclick={async () => {
+                    await clearColorSwatches();
+                    swatches = [];
+                    notify('色板已清空');
+                  }}
+                >
+                  清空
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#if swatches.length === 0}
+            <p class="muted-note">按 <kbd class="mono">Ctrl+Shift+C</kbd> 拾取屏幕任意像素颜色后，将自动保存在此处供一键复制。</p>
+          {:else}
+            <div class="swatches-grid">
+              {#each swatches as sw (sw.id)}
+                <button
+                  type="button"
+                  class="swatch-tile"
+                  aria-label={`复制色值 ${sw.hex}`}
+                  onclick={() => handleCopySwatch(sw)}
+                >
+                  <span class="tile-color" style:background={sw.hex}></span>
+                  <span class="mono tile-code">{swatchFormat === 'rgb' ? sw.rgb : swatchFormat === 'hsl' ? sw.hsl : sw.hex}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- Platform Permission Health Bar -->
+        <section class="card sub-panel">
+          <div class="sub-head">
+            <h3>系统环境与权限体检 ({permissions.platformName})</h3>
+            {#if !permissions.screenCaptureGranted}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                aria-label="请求系统屏幕录制权限"
+                onclick={async () => {
+                  const ok = await requestScreenCapturePermission();
+                  permissions = await getPlatformPermissions();
+                  notify(ok ? '录屏权限已就绪' : '请在系统隐私设置中授予屏幕录制权限');
+                }}
+              >
+                授权录屏权限
+              </button>
+            {/if}
+          </div>
+          <div class="health-grid">
+            <div class="health-chip">
+              <span class="dot" class:ok={permissions.screenCaptureGranted}></span>
+              <span>屏幕捕获：{permissions.screenCaptureGranted ? '已就绪' : '待授权'}</span>
+            </div>
+            <div class="health-chip">
+              <span class="dot" class:ok={permissions.accessibilityGranted}></span>
+              <span>自动滚动辅助：{permissions.accessibilityGranted ? '已就绪' : '将自动降级为手动引导滚动'}</span>
+            </div>
+            <div class="health-chip">
+              <span class="dot" class:ok={permissions.nativeOcrAvailable}></span>
+              <span>0 MB 原生离线 OCR：{permissions.nativeOcrAvailable ? '可用' : '当前平台待扩展'}</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    {:else if activeTab === 'pins'}
+      <PinManagerTab
+        {pins}
+        groups={pinGroups}
+        onPinClipboard={() => runQuickAction('pin_clipboard')}
+        onDisableAllClickThrough={async () => {
+          const count = await clearAllPinClickThrough();
+          pins = await listPins();
+          notify(count > 0 ? `已恢复 ${count} 张贴图的鼠标交互` : '当前没有穿透中的贴图');
+        }}
+        onToggleAllVisibility={async () => {
+          const visible = await toggleAllPinsVisibility();
+          notify(visible ? '已显示全部贴图' : '已隐藏全部贴图');
+        }}
+        onCloseAllPins={async () => {
+          await closeAllPins();
+          pins = [];
+          notify('已关闭全部贴图窗口');
+        }}
+        onCreateGroup={async (name) => {
+          try {
+            await createPinGroup(name);
+            pinGroups = await listPinGroups();
+            notify(`已创建贴图分组「${name}」`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onToggleGroupVisibility={async (groupId) => {
+          await togglePinGroupVisibility(groupId);
+          pinGroups = await listPinGroups();
+        }}
+        onCloseGroupPins={handleCloseGroupPins}
+        onAssignPinGroup={async (pinId, groupId) => {
+          await assignPinToGroup(pinId, groupId);
+          pins = await listPins();
+        }}
+        onTogglePinClickThrough={async (pinId, enabled) => {
+          await setPinClickThrough(pinId, enabled);
+          pins = await listPins();
+        }}
+        onReAnnotatePin={async (pinId) => {
+          await reAnnotatePin(pinId);
+        }}
+        onClosePin={async (pinId) => {
+          await closePinWindow(pinId);
+          pins = await listPins();
+        }}
+      />
+    {:else if activeTab === 'history'}
+      <HistoryTab
+        items={history}
+        isPro={entitlement.isPro}
+        {stitching}
+        {frameUrl}
+        onOpenLocalImage={handlePickLocalImage}
+        onCopyItem={async (item) => {
+          try {
+            await copyHistoryItem(item.id);
+            notify('已复制到剪贴板');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onPinItem={async (item) => {
+          try {
+            await pinHistoryItem(item.id);
+            pins = await listPins();
+            notify('已创建置顶贴图');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onOcrItem={async (item) => {
+          try {
+            if (!item.frameId) {
+              await reEditHistoryItem(item.id);
+            } else {
+              await runOcrOnFrame(item.frameId);
+            }
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onOpenVideoStudio={async (item) => {
+          try {
+            await openVideoExportStudio(item.filePath);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onReAnnotateItem={async (item) => {
+          try {
+            await reEditHistoryItem(item.id);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onDeleteItem={async (item) => {
+          await deleteHistoryItem(item.id);
+          history = await listHistory();
+          notify('已删除记录');
+        }}
+        onClearAll={async () => {
+          const n = await clearAllHistory();
+          history = [];
+          notify(`已清理 ${n} 条历史记录`);
+        }}
+        onMultiStitch={handleMultiStitch}
+      />
+    {:else if activeTab === 'settings'}
+      <SettingsTab
+        {settings}
+        {ffmpegStatus}
+        {installingFfmpeg}
+        onUpdateSettings={handleUpdateSettings}
+        onUpdateHotkey={handleUpdateHotkey}
+        onResetHotkeys={handleResetHotkeys}
+        onInstallFfmpeg={handleInstallFfmpeg}
+        onUninstallFfmpeg={handleUninstallFfmpeg}
+        onCheckUpdate={() => {
+          void openExternalUrl(LANDING_PAGE_URL);
+          notify('已打开官网版本发布页');
+        }}
+        onReplayOnboarding={() => (showOnboarding = true)}
+        onCopyDiagnostics={async () => {
+          try {
+            await copySupportDiagnostics();
+            notify('已复制脱敏诊断报告到剪贴板');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onWithdrawConsent={async () => {
+          await withdrawPrivacyConsent();
+          consent = await getPrivacyConsent();
+        }}
+        onOpenUrl={openExternalUrl}
+      />
+    {:else}
+      <ProMembershipTab
+        {entitlement}
+        metrics={funnelMetrics}
+        activating={activatingLicense}
+        onStartTrial={handleStartTrial}
+        onActivateLicense={handleActivateLicense}
+        onDeactivateLicense={handleDeactivateLicense}
+        onOpenUrl={openExternalUrl}
+      />
+    {/if}
+  </main>
+</div>
+
+{#if toastMessage}
+  <div class="toast hud-glass" role="status" aria-live="polite">{toastMessage}</div>
+{/if}
+
+{#if showShortcutSheet}
+  <ShortcutSheetModal onClose={() => (showShortcutSheet = false)} />
+{/if}
+
+{#if consent.accepted && showOnboarding}
+  <OnboardingModal
+    onComplete={async () => {
+      showOnboarding = false;
+      try {
+        settings = await completeOnboarding(false);
+      } catch {
+        // Non-fatal
+      }
+    }}
+  />
+{/if}
+
+{#if !consent.accepted}
+  <PrivacyConsentModal
+    onAccept={async () => {
+      consent = await acceptPrivacyConsent();
+      showOnboarding = !settings.onboardingCompleted;
+    }}
+    onDecline={exitApplication}
+    onOpenUrl={openExternalUrl}
+  />
+{/if}
+
+<style>
+  .shell {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  .sidebar {
+    width: 222px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-subtle);
+    padding: 16px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 6px;
+  }
+
+  .brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 800;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .brand-name {
+    font-size: 14.5px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+
+  .brand-ver {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .nav-item {
+    height: 38px;
+    padding: 0 11px;
+    border-radius: 9px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: left;
+  }
+
+  .nav-item:hover {
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
+  }
+
+  .nav-item.active {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 700;
+  }
+
+  .nav-icon {
+    width: 18px;
+    text-align: center;
+  }
+
+  .nav-count {
+    margin-left: auto;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .sidebar-bottom {
+    margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .full {
+    width: 100%;
+  }
+
+  .upgrade-box {
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .upgrade-title {
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+
+  .upgrade-box p {
+    margin: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .content {
+    flex: 1;
+    height: 100%;
+    overflow-y: auto;
+    padding: 22px 24px;
+  }
+
+  .launchpad {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .hero-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 800;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  .subtitle {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .rating-banner {
+    padding: 12px 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-color: var(--brand-primary);
+  }
+
+  .rating-banner span {
+    margin-left: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .rating-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .drop-zone {
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border: 1.5px dashed var(--border-strong);
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .drop-zone:hover,
+  .drop-zone.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .drop-icon {
+    font-size: 22px;
+  }
+
+  .drop-text {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .drop-text strong {
+    font-size: 13px;
+  }
+
+  .drop-text span {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .display-bar {
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    overflow-x: auto;
+  }
+
+  .bar-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .display-pills {
+    display: flex;
+    gap: 6px;
+  }
+
+  .pill {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    white-space: nowrap;
+    background: var(--bg-input);
+    color: var(--text-secondary);
+  }
+
+  .pill.active {
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+    gap: 10px;
+  }
+
+  .launch-card {
+    padding: 14px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .launch-card:hover {
+    border-color: var(--brand-primary);
+    background: var(--bg-card-hover);
+    transform: translateY(-1px);
+  }
+
+  .lc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .lc-icon {
+    font-size: 18px;
+  }
+
+  .lc-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .lc-badges kbd {
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .lc-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .lc-desc {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .sub-panel {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .swatch-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .seg-mini {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 6px;
+    background: var(--bg-input);
+  }
+
+  .seg-mini-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+  }
+
+  .seg-mini-btn.active {
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 700;
+  }
+
+  .muted-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .swatches-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+
+  .swatch-tile {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .swatch-tile:hover {
+    border-color: var(--brand-primary);
+  }
+
+  .tile-color {
+    width: 14px;
+    height: 14px;
+    border-radius: 4px;
+    border: 1px solid rgba(0, 0, 0, 0.16);
+  }
+
+  .tile-code {
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .qr-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .qr-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: var(--bg-input);
+    flex-wrap: wrap;
+  }
+
+  .qr-val {
+    font-size: 12px;
+    color: var(--text-primary);
+    word-break: break-all;
+  }
+
+  .qr-btns {
+    display: flex;
+    gap: 6px;
+  }
+
+  .health-grid {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .health-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--bg-input);
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: var(--status-warning);
+  }
+
+  .dot.ok {
+    background: var(--status-success);
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 100;
+    padding: 8px 16px;
+    border-radius: var(--radius-pill);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+</style>

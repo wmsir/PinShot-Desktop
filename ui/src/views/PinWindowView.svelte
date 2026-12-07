@@ -1,0 +1,532 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    closePinWindow,
+    copyPinImage,
+    copyTextToClipboard,
+    frameUrl,
+    getAppSettings,
+    getPinMeta,
+    openExternalUrl,
+    reAnnotatePin,
+    runOcrOnFrame,
+    savePinImage,
+    scanQrOnFrame,
+    setPinClickThrough,
+    startWindowDragging,
+    subscribeEvent,
+    updatePinTransform,
+  } from '../lib/api';
+  import type { PinWindowMeta, QrScanResultData } from '../lib/types';
+
+  interface Props {
+    pinId: string;
+  }
+
+  let { pinId }: Props = $props();
+
+  let meta = $state<PinWindowMeta | null>(null);
+  let hovered = $state(false);
+  let menuOpen = $state(false);
+  let menuPos = $state({ x: 0, y: 0 });
+  let hudBadge = $state('');
+  let qrResult = $state<QrScanResultData | null>(null);
+  let badgeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function flashHud(text: string): void {
+    hudBadge = text;
+    if (badgeTimer) clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(() => {
+      hudBadge = '';
+    }, 1400);
+  }
+
+  async function refreshMeta(): Promise<void> {
+    if (!pinId) return;
+    meta = await getPinMeta(pinId);
+  }
+
+  onMount(() => {
+    let un1: (() => void) | null = null;
+    let un2: (() => void) | null = null;
+
+    void (async () => {
+      await refreshMeta();
+      un1 = await subscribeEvent<PinWindowMeta>('pin-updated', (updated) => {
+        if (updated && updated.pinId === pinId) {
+          meta = updated;
+        }
+      });
+      un2 = await subscribeEvent('pins-updated', refreshMeta);
+    })();
+
+    return () => {
+      if (un1) un1();
+      if (un2) un2();
+      if (badgeTimer) clearTimeout(badgeTimer);
+    };
+  });
+
+  async function handleWheel(e: WheelEvent): Promise<void> {
+    if (!meta || meta.collapsed) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 1 : -1;
+    if (e.ctrlKey || e.metaKey) {
+      const nextOpacity = Math.max(0.2, Math.min(1.0, Number((meta.opacity + step * 0.08).toFixed(2))));
+      meta = await updatePinTransform({ pinId: meta.pinId, opacity: nextOpacity });
+      flashHud(`透明度 ${Math.round(nextOpacity * 100)}%`);
+    } else {
+      const nextScale = Math.max(0.3, Math.min(3.0, Number((meta.scale + step * 0.1).toFixed(2))));
+      meta = await updatePinTransform({ pinId: meta.pinId, scale: nextScale });
+      flashHud(`${Math.round(nextScale * 100)}%`);
+    }
+  }
+
+  async function handleRotate90(): Promise<void> {
+    if (!meta) return;
+    const nextDeg = (meta.rotationDeg + 90) % 360;
+    meta = await updatePinTransform({ pinId: meta.pinId, rotationDeg: nextDeg });
+    flashHud(`旋转 ${nextDeg}°`);
+  }
+
+  async function handleFlipH(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({ pinId: meta.pinId, flipHorizontal: !meta.flipHorizontal });
+    flashHud(meta.flipHorizontal ? '已水平镜像' : '已取消镜像');
+  }
+
+  async function handleGrayscale(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({ pinId: meta.pinId, grayscale: !meta.grayscale });
+    flashHud(meta.grayscale ? '灰阶对比开' : '恢复彩色');
+  }
+
+  async function handleResetScale(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({
+      pinId: meta.pinId,
+      scale: 1.0,
+      opacity: 1.0,
+      rotationDeg: 0,
+      flipHorizontal: false,
+      grayscale: false,
+    });
+    flashHud('已恢复 100%');
+  }
+
+  async function handleToggleCollapse(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({ pinId: meta.pinId, collapsed: !meta.collapsed });
+  }
+
+  async function handleEnableClickThrough(): Promise<void> {
+    if (!meta) return;
+    menuOpen = false;
+    meta = await setPinClickThrough(meta.pinId, true);
+    flashHud('穿透已开启 · Ctrl+Shift+T 恢复');
+  }
+
+  async function handleCopy(): Promise<void> {
+    if (!meta) return;
+    await copyPinImage(meta.pinId);
+    flashHud('已复制贴图');
+  }
+
+  async function handleSave(withBeautify: boolean): Promise<void> {
+    if (!meta) return;
+    let beautify = undefined;
+    if (withBeautify) {
+      const st = await getAppSettings();
+      beautify = { ...st.beautifyConfig, enabled: true };
+    }
+    const saved = await savePinImage(meta.pinId, undefined, beautify);
+    if (saved) {
+      flashHud(withBeautify ? '美化图已保存' : '已保存文件');
+    }
+  }
+
+  async function handleOcr(): Promise<void> {
+    if (!meta) return;
+    try {
+      await runOcrOnFrame(meta.frameId);
+    } catch (err) {
+      flashHud(String(err));
+    }
+  }
+
+  async function handleQrScan(): Promise<void> {
+    if (!meta) return;
+    try {
+      const res = await scanQrOnFrame(meta.frameId);
+      if (res.items.length > 0) {
+        qrResult = res;
+      } else {
+        flashHud('未检测到二维码');
+      }
+    } catch (err) {
+      flashHud(String(err));
+    }
+  }
+
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (!meta) return;
+    if (e.key === 'Escape') {
+      if (menuOpen) {
+        menuOpen = false;
+      } else if (qrResult) {
+        qrResult = null;
+      } else {
+        void closePinWindow(meta.pinId);
+      }
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      void handleToggleCollapse();
+    } else if (e.key === '0') {
+      void handleResetScale();
+    } else if (e.key.toLowerCase() === 'r') {
+      void handleRotate90();
+    } else if (e.key.toLowerCase() === 'h') {
+      void handleFlipH();
+    } else if (e.key.toLowerCase() === 'g') {
+      void handleGrayscale();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      void handleCopy();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      void handleSave(false);
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleKeyDown} />
+
+{#if meta}
+  <div
+    class="pin-shell"
+    class:hovered
+    class:click-through={meta.clickThrough}
+    role="region"
+    aria-label="桌面置顶贴图窗口"
+    onmouseenter={() => (hovered = true)}
+    onmouseleave={() => {
+      hovered = false;
+      menuOpen = false;
+    }}
+    onwheel={handleWheel}
+    oncontextmenu={(e) => {
+      e.preventDefault();
+      menuPos = { x: Math.min(e.clientX, window.innerWidth - 170), y: Math.min(e.clientY, window.innerHeight - 240) };
+      menuOpen = true;
+    }}
+  >
+    {#if meta.collapsed}
+      <!-- Compact Collapsed Title Chip -->
+      <div class="collapsed-bar hud-glass" role="presentation" onmousedown={() => startWindowDragging()}>
+        <span>📌 贴图 · {Math.round(meta.scale * 100)}%</span>
+        <div class="collapsed-btns">
+          <button
+            type="button"
+            class="micro-btn primary"
+            aria-label="展开折叠的贴图窗口"
+            onclick={handleToggleCollapse}
+          >
+            展开
+          </button>
+          <button
+            type="button"
+            class="micro-btn danger"
+            aria-label="关闭折叠的贴图窗口"
+            onclick={() => meta && closePinWindow(meta.pinId)}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    {:else}
+      <!-- Edge-to-Edge Pinned Image (Drag Anywhere) -->
+      <div
+        class="img-stage"
+        role="presentation"
+        onmousedown={(e) => {
+          if (e.button === 0) {
+            menuOpen = false;
+            void startWindowDragging();
+          }
+        }}
+        ondblclick={handleToggleCollapse}
+      >
+        <img
+          src={frameUrl(meta.frameId)}
+          alt="桌面置顶贴图内容"
+          class="pin-img"
+          draggable="false"
+          style:opacity={meta.opacity}
+          style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
+          style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
+        />
+      </div>
+
+      {#if meta.clickThrough}
+        <div class="ct-badge">穿透中 · Ctrl+Shift+T 恢复</div>
+      {/if}
+
+      {#if hudBadge}
+        <div class="center-hud hud-glass">{hudBadge}</div>
+      {/if}
+
+      {#if hovered && !meta.clickThrough}
+        <div class="hover-bar hud-glass" role="toolbar" aria-label="贴图快捷操作栏">
+          <button type="button" class="micro-btn" aria-label="二次标注此贴图" onclick={() => meta && reAnnotatePin(meta.pinId)}>标注</button>
+          <button type="button" class="micro-btn" aria-label="一键美化保存此贴图" onclick={() => handleSave(true)}>美化</button>
+          <button type="button" class="micro-btn" aria-label="复制贴图到剪贴板" onclick={handleCopy}>复制</button>
+          <button type="button" class="micro-btn" aria-label="保存贴图到文件" onclick={() => handleSave(false)}>保存</button>
+          <button type="button" class="micro-btn" aria-label="离线 OCR 识别此贴图" onclick={handleOcr}>OCR</button>
+          <button type="button" class="micro-btn" aria-label="离线扫描贴图二维码" onclick={handleQrScan}>扫码</button>
+          <button type="button" class="micro-btn" aria-label="顺时针旋转 90 度" onclick={handleRotate90}>↻</button>
+          <button type="button" class="micro-btn" aria-label="水平镜像翻转" onclick={handleFlipH}>⇄</button>
+          <button type="button" class="micro-btn" aria-label="切换灰阶显示" onclick={handleGrayscale}>灰</button>
+          <button type="button" class="micro-btn" aria-label="开启鼠标穿透" onclick={handleEnableClickThrough}>穿透</button>
+          <button type="button" class="micro-btn danger" aria-label="关闭贴图窗口" onclick={() => meta && closePinWindow(meta.pinId)}>✕</button>
+        </div>
+      {/if}
+
+      {#if qrResult && qrResult.items.length > 0}
+        <div class="qr-overlay hud-glass">
+          <div class="qr-head">
+            <strong>二维码识别 ({qrResult.items.length})</strong>
+            <button type="button" class="micro-btn" aria-label="关闭二维码悬浮结果" onclick={() => (qrResult = null)}>✕</button>
+          </div>
+          {#each qrResult.items as item}
+            <div class="qr-row">
+              <div class="mono qr-text">{item.displayTitle || item.rawValue}</div>
+              <div class="qr-acts">
+                <button
+                  type="button"
+                  class="micro-btn primary"
+                  aria-label="复制二维码文本"
+                  onclick={() => copyTextToClipboard(item.rawValue).then(() => flashHud('已复制'))}
+                >
+                  复制
+                </button>
+                {#if item.safeHttpUrl}
+                  <button
+                    type="button"
+                    class="micro-btn"
+                    aria-label="打开二维码安全链接"
+                    onclick={() => openExternalUrl(item.safeHttpUrl)}
+                  >
+                    打开 ↗
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if menuOpen}
+        <div class="ctx-menu hud-glass" style:left="{menuPos.x}px" style:top="{menuPos.y}px" role="menu">
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleCopy(); }}>复制图片 (Ctrl+C)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleSave(false); }}>保存文件 (Ctrl+S)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleSave(true); }}>一键美化保存</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; if (meta) void reAnnotatePin(meta.pinId); }}>重新进入标注画布</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleOcr(); }}>离线 OCR 识字</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleQrScan(); }}>离线扫码</button>
+          <hr />
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleRotate90(); }}>旋转 90° (R)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleFlipH(); }}>水平镜像 (H)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleGrayscale(); }}>灰阶对比 (G)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleResetScale(); }}>恢复 100% (0)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleToggleCollapse(); }}>折叠为标题条 (Space)</button>
+          <button type="button" role="menuitem" onclick={handleEnableClickThrough}>开启鼠标穿透 (Ctrl+Shift+T 恢复)</button>
+          <hr />
+          <button type="button" class="danger-item" role="menuitem" onclick={() => meta && closePinWindow(meta.pinId)}>关闭贴图 (Esc)</button>
+        </div>
+      {/if}
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .pin-shell {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 5px;
+    border: 1px solid rgba(0, 0, 0, 0.25);
+    overflow: hidden;
+    background: transparent;
+  }
+
+  .pin-shell.hovered {
+    border: 2px solid #0850e0;
+  }
+
+  .pin-shell.click-through {
+    border: 1.5px dashed rgba(245, 158, 11, 0.78);
+  }
+
+  .img-stage {
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pin-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    user-select: none;
+  }
+
+  .collapsed-bar {
+    width: 100%;
+    height: 100%;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: grab;
+  }
+
+  .collapsed-btns {
+    display: flex;
+    gap: 5px;
+  }
+
+  .hover-bar {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 4px 5px;
+    border-radius: 8px;
+    display: flex;
+    gap: 3px;
+    flex-wrap: wrap;
+    max-width: calc(100% - 12px);
+  }
+
+  .micro-btn {
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .micro-btn:hover {
+    background: rgba(255, 255, 255, 0.26);
+  }
+
+  .micro-btn.primary {
+    background: #0850e0;
+  }
+
+  .micro-btn.danger {
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.22);
+  }
+
+  .ct-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(120, 53, 15, 0.85);
+    color: #fef3c7;
+    pointer-events: none;
+  }
+
+  .center-hud {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    pointer-events: none;
+  }
+
+  .qr-overlay {
+    position: absolute;
+    bottom: 8px;
+    left: 8px;
+    right: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .qr-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .qr-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .qr-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .qr-acts {
+    display: flex;
+    gap: 4px;
+  }
+
+  .ctx-menu {
+    position: fixed;
+    z-index: 60;
+    width: 168px;
+    padding: 5px;
+    border-radius: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ctx-menu button {
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: #f1f5f9;
+  }
+
+  .ctx-menu button:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .ctx-menu .danger-item {
+    color: #fca5a5;
+  }
+
+  .ctx-menu hr {
+    border: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    margin: 3px 0;
+  }
+</style>

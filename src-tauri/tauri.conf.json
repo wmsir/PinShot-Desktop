@@ -1,0 +1,92 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PinShot",
+  "mainBinaryName": "PinShot",
+  "version": "1.0.0",
+  "identifier": "cn.fwpt.pinshot.desktop",
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../ui"
+    },
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../ui"
+    },
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "瞬贴 PinShot",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 960,
+        "minHeight": 620,
+        "resizable": true,
+        "center": true,
+        "fullscreen": false,
+        "decorations": true,
+        "shadow": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: pinshot: http://pinshot.localhost https://pinshot.localhost asset: http://asset.localhost https://asset.localhost; font-src 'self' data:; media-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost pinshot: http://pinshot.localhost https://pinshot.localhost https://fwpt.cn; object-src 'none'; base-uri 'self'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)",
+    "homepage": "https://fwpt.cn/pinshot.html",
+    "copyright": "Copyright (c) 2026 FWPT.CN. All rights reserved.",
+    "category": "Productivity",
+    "shortDescription": "PinShot Desktop - Lightweight native screenshot, always-on-top pin, scroll capture, screen recording, GIF, and offline OCR tool.",
+    "longDescription": "PinShot Desktop for Windows and macOS provides fast area and window snapping screenshots, independent always-on-top pin windows with click-through, scroll stitching, hardware screen recording, GIF89a capture, offline QR scanning, and native offline OCR.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": true
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "priority": "optional"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUwNDk0RTUzNDg0RjU0MzEKUldSUVNVNVRTRTlVTVgxTkRuOWhVNmFiWWtLMUlxdSs1b1g5cEVJUGlEU3hDTU85cmphZTlVbjYK",
+      "endpoints": [
+        "https://fwpt.cn/downloads/pinshot-desktop/latest.json"
+      ]
+    }
+  }
+}

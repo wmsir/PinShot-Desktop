@@ -1,0 +1,42 @@
+[package]
+name = "pinshot-platform"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "OS-native screen capture, window tree snapping, 0-MB native OCR (WinRT/Vision), clipboard, keyring, and auto-scroll for 瞬贴 PinShot Desktop."
+
+[dependencies]
+arboard = "3.4"
+dirs = "6"
+enigo = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pinshot-core = { path = "../pinshot-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+xcap = "0.9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows = { version = "0.58", features = [
+  "Foundation",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/pinshot-core",
+  "crates/pinshot-platform",
+  "crates/pinshot-media",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["包头市青山区精诚科创网络科技工作室 <admin@fwpt.cn>"]
+license = "Proprietary"
+homepage = "https://fwpt.cn/pinshot.html"
+repository = "https://github.com/wmsir/PinShot-Desktop"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

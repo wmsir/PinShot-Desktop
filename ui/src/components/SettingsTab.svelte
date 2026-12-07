@@ -1,0 +1,842 @@
+<script lang="ts">
+  import {
+    APP_DISPLAY_NAME,
+    APP_IDENTIFIER,
+    APP_VERSION,
+    DEVELOPER_CREDIT_CODE,
+    DEVELOPER_ENTITY_ICP,
+    DEVELOPER_LEGAL_ENTITY,
+    LANDING_PAGE_URL,
+    PRIVACY_POLICY_URL,
+    SUPPORT_EMAIL,
+    previewFilenameTemplate,
+    type AppSettings,
+    type FfmpegPluginStatus,
+    type HotkeyAction,
+    type ImageExportFormat,
+    type ThemeMode,
+    type TrayLeftClickAction,
+    type VideoCodecPreset,
+    type VideoQualityPreset,
+  } from '../lib/types';
+
+  interface Props {
+    settings: AppSettings;
+    ffmpegStatus: FfmpegPluginStatus;
+    installingFfmpeg?: boolean;
+    onUpdateSettings: (next: AppSettings) => void;
+    onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
+    onResetHotkeys: () => void;
+    onInstallFfmpeg: (source: string, expectedSha256: string) => void;
+    onUninstallFfmpeg: () => void;
+    onCheckUpdate: () => void;
+    onReplayOnboarding: () => void;
+    onCopyDiagnostics: () => void;
+    onWithdrawConsent: () => void;
+    onOpenUrl: (url: string) => void;
+  }
+
+  let {
+    settings,
+    ffmpegStatus,
+    installingFfmpeg = false,
+    onUpdateSettings,
+    onUpdateHotkey,
+    onResetHotkeys,
+    onInstallFfmpeg,
+    onUninstallFfmpeg,
+    onCheckUpdate,
+    onReplayOnboarding,
+    onCopyDiagnostics,
+    onWithdrawConsent,
+    onOpenUrl,
+  }: Props = $props();
+
+  let editingHotkeyAction = $state<HotkeyAction | null>(null);
+  let editingShortcutDraft = $state('');
+  let ffmpegSourceInput = $state('');
+  let ffmpegSha256Input = $state('');
+  let showWithdrawConfirm = $state(false);
+
+  const filenamePreview = $derived(previewFilenameTemplate(settings.filenameTemplate, 'shot'));
+
+  function patch<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
+    onUpdateSettings({ ...settings, [key]: value });
+  }
+
+  function startEditHotkey(action: HotkeyAction, current: string): void {
+    editingHotkeyAction = action;
+    editingShortcutDraft = current;
+  }
+
+  function saveEditHotkey(action: HotkeyAction, enabled: boolean): void {
+    const trimmed = editingShortcutDraft.trim();
+    if (trimmed) {
+      onUpdateHotkey(action, trimmed, enabled);
+    }
+    editingHotkeyAction = null;
+  }
+
+  const FORMATS: Array<{ id: ImageExportFormat; label: string }> = [
+    { id: 'png', label: 'PNG 无损' },
+    { id: 'jpeg', label: 'JPEG 轻量' },
+    { id: 'webp', label: 'WebP 现代' },
+  ];
+
+  const CODECS: Array<{ id: VideoCodecPreset; label: string }> = [
+    { id: 'h264_mp4', label: 'H.264 (兼容性最佳)' },
+    { id: 'h265_mp4', label: 'H.265 / HEVC (省体积 35%)' },
+  ];
+
+  const QUALITIES: Array<{ id: VideoQualityPreset; label: string }> = [
+    { id: '720p', label: '720p 流畅' },
+    { id: '1080p', label: '1080p 高清' },
+    { id: '2k', label: '2K 超清' },
+  ];
+
+  const THEMES: Array<{ id: ThemeMode; label: string }> = [
+    { id: 'system', label: '跟随系统' },
+    { id: 'light', label: '浅色模式' },
+    { id: 'dark', label: '深色模式' },
+  ];
+
+  const TRAY_ACTIONS: Array<{ id: TrayLeftClickAction; label: string }> = [
+    { id: 'capture', label: '立即开始区域截图' },
+    { id: 'show_main', label: '打开主控制中心' },
+  ];
+</script>
+
+<div class="tab-wrap">
+  <div>
+    <h2>设置中心</h2>
+    <p class="subtitle">自定义导出格式、原生硬件录屏、全局快捷键、按需 FFmpeg 插件与隐私选项</p>
+  </div>
+
+  <!-- Appearance & Startup -->
+  <section class="card block">
+    <h3>外观与系统集成</h3>
+
+    <div class="setting-row">
+      <div>
+        <strong>界面主题</strong>
+        <p>所有文字与按钮均经过浅色 / 深色双主题 WCAG AA 对比度校准</p>
+      </div>
+      <div class="seg">
+        {#each THEMES as t}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.themeMode === t.id}
+            aria-label={`切换主题为${t.label}`}
+            onclick={() => patch('themeMode', t.id)}
+          >
+            {t.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>托盘图标左键点击行为</strong>
+        <p>自定义点击 Windows 系统托盘 / macOS 菜单栏图标时的快捷动作</p>
+      </div>
+      <div class="seg">
+        {#each TRAY_ACTIONS as ta}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.trayLeftClickAction === ta.id}
+            aria-label={`托盘左键行为：${ta.label}`}
+            onclick={() => patch('trayLeftClickAction', ta.id)}
+          >
+            {ta.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.launchAtStartup}
+          aria-label="开机自动启动瞬贴 PinShot"
+          onchange={(e) => patch('launchAtStartup', e.currentTarget.checked)}
+        />
+        <span>开机自动启动并常驻托盘</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.minimizeToTrayOnClose}
+          aria-label="关闭主窗口时最小化到托盘"
+          onchange={(e) => patch('minimizeToTrayOnClose', e.currentTarget.checked)}
+        />
+        <span>关闭主窗口时最小化到系统托盘</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.showMagnifier}
+          aria-label="截图时显示 16 倍放大镜与色值读取"
+          onchange={(e) => patch('showMagnifier', e.currentTarget.checked)}
+        />
+        <span>截图时显示 16× 像素放大镜与取色</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.enableSmartSnap}
+          aria-label="启用窗口与界面元素智能吸附"
+          onchange={(e) => patch('enableSmartSnap', e.currentTarget.checked)}
+        />
+        <span>启用系统窗口树与智能边缘吸附</span>
+      </label>
+    </div>
+  </section>
+
+  <!-- Export & Filename -->
+  <section class="card block">
+    <h3>图片导出与下载目录</h3>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认图片导出格式</strong>
+        <p>支持无损 PNG、高兼容 JPEG 与小体积 WebP</p>
+      </div>
+      <div class="seg">
+        {#each FORMATS as f}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.exportFormat === f.id}
+            aria-label={`设置默认导出格式为 ${f.label}`}
+            onclick={() => patch('exportFormat', f.id)}
+          >
+            {f.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    {#if settings.exportFormat !== 'png'}
+      <div class="setting-row">
+        <div>
+          <strong>有损压缩画质 ({settings.jpegQuality}%)</strong>
+          <p>仅对 JPEG / WebP 生效，推荐 85% – 95%</p>
+        </div>
+        <input
+          type="range"
+          min="60"
+          max="100"
+          step="2"
+          value={settings.jpegQuality}
+          aria-label="调节 JPEG 或 WebP 导出质量"
+          oninput={(e) => patch('jpegQuality', Number(e.currentTarget.value))}
+        />
+      </div>
+    {/if}
+
+    <div class="setting-row">
+      <div>
+        <strong>自定义导出文件名模板</strong>
+        <p class="mono preview">预览：{filenamePreview}.{settings.exportFormat === 'jpeg' ? 'jpg' : settings.exportFormat}</p>
+      </div>
+      <input
+        type="text"
+        class="text-input mono"
+        value={settings.filenameTemplate}
+        aria-label="自定义导出文件名模板"
+        oninput={(e) => patch('filenameTemplate', e.currentTarget.value)}
+      />
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.autoSaveToDownloadDir}
+          aria-label="一键直接保存到系统下载目录 PinShot 子文件夹"
+          onchange={(e) => patch('autoSaveToDownloadDir', e.currentTarget.checked)}
+        />
+        <span>保存时直接写入「下载/PinShot」目录（免重复弹窗）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.autoCopyAfterCapture}
+          aria-label="截图保存后自动复制到剪贴板"
+          onchange={(e) => patch('autoCopyAfterCapture', e.currentTarget.checked)}
+        />
+        <span>保存或贴图时同步复制到系统剪贴板</span>
+      </label>
+    </div>
+  </section>
+
+  <!-- Native Recording Defaults -->
+  <section class="card block">
+    <h3>原生硬件录屏与 GIF 预设</h3>
+
+    <div class="setting-row">
+      <div>
+        <strong>视频硬件编码器</strong>
+        <p>Windows Media Foundation / macOS VideoToolbox 零 FFmpeg 原生直出</p>
+      </div>
+      <div class="seg">
+        {#each CODECS as c}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.videoCodecPreset === c.id}
+            aria-label={`选择录屏编码器 ${c.label}`}
+            onclick={() => patch('videoCodecPreset', c.id)}
+          >
+            {c.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认分辨率档位与倒计时</strong>
+        <p>不强制拉伸低分屏，严格偶数像素对齐</p>
+      </div>
+      <div class="inline-controls">
+        <div class="seg">
+          {#each QUALITIES as q}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={settings.videoQualityPreset === q.id}
+              aria-label={`选择录屏分辨率 ${q.label}`}
+              onclick={() => patch('videoQualityPreset', q.id)}
+            >
+              {q.label}
+            </button>
+          {/each}
+        </div>
+
+        <div class="seg">
+          {#each [0, 3, 5] as sec}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={settings.recordCountdownSeconds === sec}
+              aria-label={sec === 0 ? '关闭录屏倒计时' : `录屏倒计时 ${sec} 秒`}
+              onclick={() => patch('recordCountdownSeconds', sec)}
+            >
+              {sec === 0 ? '无倒计时' : `${sec}秒`}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.recordingSystemAudio}
+          aria-label="录屏默认采集系统音频"
+          onchange={(e) => patch('recordingSystemAudio', e.currentTarget.checked)}
+        />
+        <span>录屏默认采集系统音频</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.recordingMicrophone}
+          aria-label="录屏默认开启麦克风讲解"
+          onchange={(e) => patch('recordingMicrophone', e.currentTarget.checked)}
+        />
+        <span>录屏默认开启麦克风收音</span>
+      </label>
+    </div>
+  </section>
+
+  <!-- Optional On-Demand FFmpeg Plugin Manager -->
+  <section class="card block plugin-card">
+    <div class="setting-row">
+      <div>
+        <div class="title-with-badge">
+          <h3>按需扩展：独立 FFmpeg 专业转码插件</h3>
+          <span class={ffmpegStatus.installed ? 'badge-free' : 'tag-optional'}>
+            {ffmpegStatus.installed ? `已安装 · ${ffmpegStatus.version || '已校验'}` : '未安装（非必需）'}
+          </span>
+        </div>
+        <p>
+          <strong>核心功能无需 FFmpeg</strong>（原生 H.264/H.265 MP4 录屏、720p 压缩、封面提取与区域 GIF 开箱即用）。
+          仅当您需要 <strong>WebM (VP9) / MOV / MP3 音频提取 / 剪辑倍速</strong> 时按需下载独立插件，严格 SHA-256 校验并与主程序进程隔离。
+        </p>
+      </div>
+    </div>
+
+    {#if ffmpegStatus.installed}
+      <div class="plugin-installed">
+        <div class="mono plugin-meta">
+          <div>路径：{ffmpegStatus.binaryPath}</div>
+          <div>SHA-256：{ffmpegStatus.sha256 || '已验证'}</div>
+          <div>已解锁能力：{ffmpegStatus.capabilities.join(' · ') || 'WebM / MP3 / 专业剪辑'}</div>
+        </div>
+        <button
+          type="button"
+          class="btn btn-danger"
+          aria-label="卸载可选 FFmpeg 专业转码插件"
+          onclick={onUninstallFfmpeg}
+        >
+          卸载插件释放空间
+        </button>
+      </div>
+    {:else}
+      <div class="plugin-install-form">
+        <input
+          type="text"
+          class="text-input"
+          bind:value={ffmpegSourceInput}
+          placeholder="输入官方镜像 URL 或本机 ffmpeg 可执行文件路径"
+          aria-label="输入 FFmpeg 插件下载地址或本地路径"
+        />
+        <input
+          type="text"
+          class="text-input mono"
+          bind:value={ffmpegSha256Input}
+          placeholder="预期 SHA-256 校验值（64 位十六进制，强烈建议填写）"
+          aria-label="输入 FFmpeg 插件 SHA-256 校验哈希"
+        />
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled={installingFfmpeg || !ffmpegSourceInput.trim()}
+          aria-label="校验并安装可选 FFmpeg 插件"
+          onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim())}
+        >
+          {installingFfmpeg ? '校验安装中…' : '下载 / 导入并校验安装'}
+        </button>
+      </div>
+    {/if}
+  </section>
+
+  <!-- Global Hotkeys -->
+  <section class="card block">
+    <div class="setting-row">
+      <div>
+        <h3>全局快捷键</h3>
+        <p>在任意软件界面一键触发；如与其他应用冲突会显示提醒</p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        aria-label="恢复全部默认快捷键"
+        onclick={onResetHotkeys}
+      >
+        恢复默认
+      </button>
+    </div>
+
+    <div class="hotkey-list">
+      {#each settings.hotkeys as hk (hk.action)}
+        <div class="hotkey-row">
+          <div>
+            <strong>{hk.label}</strong>
+            {#if hk.conflictMessage}
+              <span class="conflict">{hk.conflictMessage}</span>
+            {/if}
+          </div>
+
+          <div class="hotkey-controls">
+            {#if editingHotkeyAction === hk.action}
+              <input
+                type="text"
+                class="hk-input mono"
+                bind:value={editingShortcutDraft}
+                aria-label={`编辑 ${hk.label} 的快捷键组合`}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') saveEditHotkey(hk.action, hk.enabled);
+                  if (e.key === 'Escape') editingHotkeyAction = null;
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                aria-label={`保存 ${hk.label} 新快捷键`}
+                onclick={() => saveEditHotkey(hk.action, hk.enabled)}
+              >
+                保存
+              </button>
+            {:else}
+              <kbd class="mono">{hk.shortcut}</kbd>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label={`修改 ${hk.label} 快捷键`}
+                onclick={() => startEditHotkey(hk.action, hk.shortcut)}
+              >
+                修改
+              </button>
+            {/if}
+
+            <input
+              type="checkbox"
+              checked={hk.enabled}
+              aria-label={`启用或停用 ${hk.label} 全局快捷键`}
+              onchange={(e) => onUpdateHotkey(hk.action, hk.shortcut, e.currentTarget.checked)}
+            />
+          </div>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <!-- About, Support, Updates & Privacy Withdrawal -->
+  <section class="card block">
+    <h3>关于 {APP_DISPLAY_NAME} 与合规支持</h3>
+
+    <div class="about-grid">
+      <div><span class="muted">应用版本</span><strong class="mono">v{APP_VERSION} ({APP_IDENTIFIER})</strong></div>
+      <div><span class="muted">开发主体</span><strong>{DEVELOPER_LEGAL_ENTITY}</strong></div>
+      <div><span class="muted">统一社会信用代码</span><strong class="mono">{DEVELOPER_CREDIT_CODE}</strong></div>
+      <div><span class="muted">备案信息</span><strong class="mono">{DEVELOPER_ENTITY_ICP}</strong></div>
+      <div><span class="muted">技术支持与退款邮箱</span><strong class="mono selectable">{SUPPORT_EMAIL}</strong></div>
+    </div>
+
+    <div class="about-actions">
+      <button
+        type="button"
+        class="btn btn-secondary"
+        aria-label="检查瞬贴 PinShot 新版本更新"
+        onclick={onCheckUpdate}
+      >
+        检查更新
+      </button>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        aria-label="打开瞬贴 PinShot 官网与更新日志"
+        onclick={() => onOpenUrl(LANDING_PAGE_URL)}
+      >
+        官网与反馈 ↗
+      </button>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        aria-label="查看隐私政策与双清单"
+        onclick={() => onOpenUrl(PRIVACY_POLICY_URL)}
+      >
+        隐私政策与双清单 ↗
+      </button>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        aria-label="重新播放新手使用引导"
+        onclick={onReplayOnboarding}
+      >
+        重播新手引导
+      </button>
+      <button
+        type="button"
+        class="btn btn-soft"
+        aria-label="复制已脱敏的环境诊断报告到剪贴板"
+        onclick={onCopyDiagnostics}
+      >
+        复制脱敏诊断报告
+      </button>
+      <button
+        type="button"
+        class="btn btn-danger"
+        aria-label="撤回隐私政策同意并停止使用"
+        onclick={() => (showWithdrawConfirm = true)}
+      >
+        撤回隐私同意
+      </button>
+    </div>
+
+    {#if showWithdrawConfirm}
+      <div class="withdraw-box">
+        <p>撤回隐私政策同意后，应用将停用全局快捷键与托盘捕获，并在下次启动时重新请求您的授权。您的授权记录保留在系统凭据库中不会丢失。</p>
+        <div class="withdraw-btns">
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="取消撤回隐私同意"
+            onclick={() => (showWithdrawConfirm = false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            aria-label="确认撤回隐私政策同意"
+            onclick={() => {
+              showWithdrawConfirm = false;
+              onWithdrawConsent();
+            }}
+          >
+            确认撤回
+          </button>
+        </div>
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .tab-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+  }
+
+  .subtitle {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .block {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .setting-row p {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .preview {
+    color: var(--brand-text) !important;
+  }
+
+  .seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .seg-btn {
+    height: 27px;
+    padding: 0 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .seg-btn.active {
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .inline-controls {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .toggles-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 8px;
+  }
+
+  .toggle-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .text-input {
+    min-width: 260px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .plugin-card {
+    border-color: var(--border-strong);
+  }
+
+  .title-with-badge {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .tag-optional {
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 4px;
+    background: var(--bg-input);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .plugin-installed {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    flex-wrap: wrap;
+  }
+
+  .plugin-meta {
+    font-size: 11px;
+    color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .plugin-install-form {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .plugin-install-form .text-input {
+    flex: 1;
+    min-width: 220px;
+  }
+
+  .hotkey-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .hotkey-row {
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .conflict {
+    margin-left: 8px;
+    font-size: 11px;
+    color: var(--status-danger);
+    font-weight: 600;
+  }
+
+  .hotkey-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .hotkey-controls kbd {
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .hk-input {
+    width: 180px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--brand-primary);
+    background: var(--bg-card);
+    font-size: 11.5px;
+  }
+
+  .about-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+  }
+
+  .about-grid > div {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.5px;
+  }
+
+  .muted {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .about-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .withdraw-box {
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .withdraw-box p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .withdraw-btns {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+</style>

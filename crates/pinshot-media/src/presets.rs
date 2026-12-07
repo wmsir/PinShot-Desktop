@@ -1,0 +1,285 @@
+use pinshot_core::types::{VideoCodecPreset, VideoQualityPreset, VideoTranscodeProfile};
+use pinshot_platform::RgbaFrame;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedRecordingSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub use_hevc: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscodeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub bitrate: u32,
+    pub use_hevc: bool,
+}
+
+fn align_even(value: u32) -> u32 {
+    let clamped = value.max(2);
+    clamped - (clamped % 2)
+}
+
+/// Computes even-aligned, non-upscaling target dimensions and bitrate for recording.
+/// H.265 (HEVC) uses 35% lower bitrate at equivalent visual quality.
+pub fn resolve_recording_spec(
+    source_width: u32,
+    source_height: u32,
+    quality: VideoQualityPreset,
+    codec: VideoCodecPreset,
+    requested_fps: u32,
+) -> ResolvedRecordingSpec {
+    let src_w = source_width.max(16);
+    let src_h = source_height.max(16);
+    let max_long_edge: u32 = match quality {
+        VideoQualityPreset::Compact720p => 1280,
+        VideoQualityPreset::Hd1080p => 1920,
+        VideoQualityPreset::Uhd2k => 2560,
+    };
+
+    let long_edge = src_w.max(src_h);
+    let scale = if long_edge > max_long_edge {
+        f64::from(max_long_edge) / f64::from(long_edge)
+    } else {
+        1.0
+    };
+
+    let width = align_even((f64::from(src_w) * scale).round() as u32);
+    let height = align_even((f64::from(src_h) * scale).round() as u32);
+    let fps = requested_fps.clamp(15, 60);
+
+    let base_bitrate: u32 = match quality {
+        VideoQualityPreset::Compact720p => 4_000_000,
+        VideoQualityPreset::Hd1080p => 8_000_000,
+        VideoQualityPreset::Uhd2k => 14_000_000,
+    };
+    let use_hevc = codec == VideoCodecPreset::H265Mp4;
+    let bitrate = if use_hevc {
+        ((f64::from(base_bitrate)) * 0.65).round() as u32
+    } else {
+        base_bitrate
+    };
+
+    ResolvedRecordingSpec {
+        width,
+        height,
+        fps,
+        bitrate,
+        use_hevc,
+    }
+}
+
+/// Computes even-aligned, non-upscaling dimensions and bitrate for post-recording compression.
+pub fn compute_transcode_spec(
+    source_width: u32,
+    source_height: u32,
+    profile: VideoTranscodeProfile,
+) -> TranscodeSpec {
+    let src_w = source_width.max(16);
+    let src_h = source_height.max(16);
+    let (max_long_edge, bitrate, use_hevc) = match profile {
+        VideoTranscodeProfile::Compact720pH264 => (1280u32, 2_800_000u32, false),
+        VideoTranscodeProfile::Hevc1080pH265 => (1920u32, 3_600_000u32, true),
+        VideoTranscodeProfile::Balanced1080pH264 => (1920u32, 5_500_000u32, false),
+        VideoTranscodeProfile::FfmpegWebmVp9 => (1920u32, 3_200_000u32, false),
+        VideoTranscodeProfile::FfmpegAudioMp3 => (src_w, 192_000u32, false),
+    };
+
+    let long_edge = src_w.max(src_h);
+    let scale = if long_edge > max_long_edge {
+        f64::from(max_long_edge) / f64::from(long_edge)
+    } else {
+        1.0
+    };
+
+    TranscodeSpec {
+        width: align_even((f64::from(src_w) * scale).round() as u32),
+        height: align_even((f64::from(src_h) * scale).round() as u32),
+        bitrate,
+        use_hevc,
+    }
+}
+
+/// Computes evenly spaced millisecond timestamps for converting an MP4 clip into an animated GIF.
+/// Capped at 60 frames to guarantee bounded memory and fast encoding.
+pub fn compute_gif_sample_timestamps_ms(
+    duration_ms: u64,
+    max_seconds: u32,
+    fps: u32,
+) -> Vec<u64> {
+    if duration_ms == 0 || max_seconds == 0 {
+        return Vec::new();
+    }
+    let safe_fps = fps.clamp(2, 15);
+    let effective_ms = duration_ms.min(u64::from(max_seconds) * 1000);
+    let desired_frames = ((effective_ms as f64 / 1000.0) * f64::from(safe_fps))
+        .round()
+        .clamp(1.0, 60.0) as usize;
+    if desired_frames <= 1 {
+        return vec![0];
+    }
+
+    let step = effective_ms as f64 / desired_frames as f64;
+    let mut out = Vec::with_capacity(desired_frames);
+    for idx in 0..desired_frames {
+        let ts = ((idx as f64) * step).round() as u64;
+        out.push(ts.min(duration_ms.saturating_sub(1)));
+    }
+    out
+}
+
+pub fn format_file_size_label(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.2} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Fast pure-Rust bilinear RGBA image scaler (used for GIF downscaling and hardware frame sizing).
+pub fn resize_rgba_bilinear(frame: &RgbaFrame, dst_w: u32, dst_h: u32) -> RgbaFrame {
+    let target_w = dst_w.max(1);
+    let target_h = dst_h.max(1);
+    if frame.width == target_w && frame.height == target_h {
+        return frame.clone();
+    }
+
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let out_w = target_w as usize;
+    let out_h = target_h as usize;
+    let mut out = vec![0u8; out_w * out_h * 4];
+
+    let x_ratio = if out_w > 1 {
+        (src_w.saturating_sub(1)) as f64 / (out_w - 1) as f64
+    } else {
+        0.0
+    };
+    let y_ratio = if out_h > 1 {
+        (src_h.saturating_sub(1)) as f64 / (out_h - 1) as f64
+    } else {
+        0.0
+    };
+
+    for y in 0..out_h {
+        let sy = (y as f64) * y_ratio;
+        let y0 = (sy.floor() as usize).min(src_h.saturating_sub(1));
+        let y1 = (y0 + 1).min(src_h.saturating_sub(1));
+        let fy = sy - y0 as f64;
+
+        for x in 0..out_w {
+            let sx = (x as f64) * x_ratio;
+            let x0 = (sx.floor() as usize).min(src_w.saturating_sub(1));
+            let x1 = (x0 + 1).min(src_w.saturating_sub(1));
+            let fx = sx - x0 as f64;
+
+            let i00 = (y0 * src_w + x0) * 4;
+            let i10 = (y0 * src_w + x1) * 4;
+            let i01 = (y1 * src_w + x0) * 4;
+            let i11 = (y1 * src_w + x1) * 4;
+            let dst_i = (y * out_w + x) * 4;
+
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            for c in 0..4 {
+                let val = f64::from(frame.rgba[i00 + c]) * w00
+                    + f64::from(frame.rgba[i10 + c]) * w10
+                    + f64::from(frame.rgba[i01 + c]) * w01
+                    + f64::from(frame.rgba[i11 + c]) * w11;
+                out[dst_i + c] = val.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbaFrame {
+        width: target_w,
+        height: target_h,
+        rgba: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_presets_scale_4k_down_with_even_dims_and_lower_hevc_bitrate() {
+        let h264 = resolve_recording_spec(
+            3840,
+            2160,
+            VideoQualityPreset::Hd1080p,
+            VideoCodecPreset::H264Mp4,
+            30,
+        );
+        let h265 = resolve_recording_spec(
+            3840,
+            2160,
+            VideoQualityPreset::Hd1080p,
+            VideoCodecPreset::H265Mp4,
+            30,
+        );
+        assert_eq!(h264.width, 1920);
+        assert_eq!(h264.height, 1080);
+        assert_eq!(h264.width % 2, 0);
+        assert_eq!(h264.height % 2, 0);
+        assert!(h265.use_hevc);
+        assert!(h265.bitrate < h264.bitrate);
+        assert_eq!(h265.bitrate, 5_200_000);
+    }
+
+    #[test]
+    fn presets_never_upscale_small_odd_region() {
+        let spec = resolve_recording_spec(
+            641,
+            363,
+            VideoQualityPreset::Uhd2k,
+            VideoCodecPreset::H264Mp4,
+            30,
+        );
+        assert_eq!(spec.width, 640);
+        assert_eq!(spec.height, 362);
+    }
+
+    #[test]
+    fn gif_sample_timestamps_respect_cap_and_bounds() {
+        let ts = compute_gif_sample_timestamps_ms(30_000, 10, 10);
+        assert_eq!(ts.len(), 60);
+        assert_eq!(ts[0], 0);
+        assert!(*ts.last().unwrap_or(&0) < 30_000);
+        assert!(compute_gif_sample_timestamps_ms(0, 8, 8).is_empty());
+    }
+
+    #[test]
+    fn file_size_formatting_covers_units() {
+        assert_eq!(format_file_size_label(512), "512 B");
+        assert_eq!(format_file_size_label(2048), "2.0 KB");
+        assert_eq!(format_file_size_label(3 * 1024 * 1024), "3.00 MB");
+    }
+
+    #[test]
+    fn bilinear_resize_scales_cleanly() {
+        let frame = RgbaFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![100, 150, 200, 255].repeat(16),
+        };
+        let scaled = resize_rgba_bilinear(&frame, 2, 2);
+        assert_eq!(scaled.width, 2);
+        assert_eq!(scaled.height, 2);
+        assert_eq!(&scaled.rgba[0..4], &[100, 150, 200, 255]);
+    }
+}

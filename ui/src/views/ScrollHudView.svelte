@@ -1,0 +1,307 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    cancelScrollCapture,
+    finishScrollCapture,
+    frameUrl,
+    getScrollProgress,
+    startWindowDragging,
+    subscribeEvent,
+    toggleScrollAuto,
+  } from '../lib/api';
+  import { DEFAULT_MAX_SCROLL_HEIGHT_PX, type ScrollStitchProgress } from '../lib/types';
+
+  let progress = $state<ScrollStitchProgress>({
+    sessionId: '',
+    status: 'capturing',
+    region: { x: 0, y: 0, width: 800, height: 600 },
+    frameCount: 0,
+    mergedFrames: 0,
+    outputWidth: 0,
+    outputHeight: 0,
+    maxHeightPx: DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    previewFrameId: '',
+    resultFrameId: '',
+    statusMessage: '请缓慢向下滚动目标窗口，系统将自动去重无缝拼接',
+    stickyHeaderPx: 0,
+    stickyFooterPx: 0,
+    autoScrollActive: false,
+  });
+
+  let busy = $state(false);
+  let previewSeq = $state(0);
+
+  onMount(() => {
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let unlisten: (() => void) | null = null;
+
+    const refresh = async (): Promise<void> => {
+      try {
+        const next = await getScrollProgress();
+        if (next.mergedFrames !== progress.mergedFrames) {
+          previewSeq += 1;
+        }
+        progress = next;
+      } catch {
+        // Ignore poll warning
+      }
+    };
+
+    void (async () => {
+      await refresh();
+      unlisten = await subscribeEvent('scroll-hud-updated', refresh);
+      timer = setInterval(refresh, 400);
+    })();
+
+    return () => {
+      if (timer) clearInterval(timer);
+      if (unlisten) unlisten();
+    };
+  });
+
+  async function handleToggleAuto(): Promise<void> {
+    try {
+      progress = await toggleScrollAuto(!progress.autoScrollActive);
+    } catch {
+      // Fallback remains manual guided scroll
+    }
+  }
+
+  async function handleFinish(action: 'save' | 'pin' | 'copy' | 'annotate'): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      await finishScrollCapture(action);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleCancel(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      await cancelScrollCapture();
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<div class="scroll-root hud-glass" role="region" aria-label="滚动长截图实时拼接悬浮面板">
+  <div class="head" role="presentation" onmousedown={() => startWindowDragging()}>
+    <div class="title-row">
+      <span class="dot"></span>
+      <strong>滚动长截图拼接中</strong>
+    </div>
+    <button
+      type="button"
+      class="close-btn"
+      aria-label="取消并退出滚动长截图"
+      onclick={handleCancel}
+    >
+      ✕
+    </button>
+  </div>
+
+  <p class="hint">
+    {progress.statusMessage || '请缓慢向下滚动目标窗口，系统将自动去重并过滤固定栏'}
+  </p>
+
+  <div class="stats mono">
+    <span>已采集 {progress.frameCount} 帧 · 有效拼接 {progress.mergedFrames} 帧</span>
+    <span>输出 {progress.outputWidth}×{progress.outputHeight} / {progress.maxHeightPx}px</span>
+  </div>
+
+  {#if progress.stickyHeaderPx > 0 || progress.stickyFooterPx > 0}
+    <div class="sticky-badge">
+      已自动剔除固定栏：顶栏 {progress.stickyHeaderPx}px · 底栏 {progress.stickyFooterPx}px
+    </div>
+  {/if}
+
+  <div class="preview-box">
+    {#if progress.previewFrameId}
+      <img
+        src={`${frameUrl(progress.previewFrameId)}?v=${previewSeq}`}
+        alt="实时拼接长截图预览"
+        class="preview-img"
+      />
+    {:else}
+      <div class="preview-empty">等待首帧画面拼接预览…</div>
+    {/if}
+  </div>
+
+  <div class="controls">
+    <button
+      type="button"
+      class="hud-btn"
+      class:active={progress.autoScrollActive}
+      aria-label={progress.autoScrollActive ? '暂停自动滚轮滚动，切换手动滚动' : '开启自动滚轮滚动'}
+      onclick={handleToggleAuto}
+    >
+      {progress.autoScrollActive ? '⏸ 暂停自动滚轮' : '▶ 自动滚轮'}
+    </button>
+
+    <div class="finish-row">
+      <button
+        type="button"
+        class="hud-btn"
+        disabled={busy || progress.mergedFrames === 0}
+        aria-label="完成拼接并进入标注画布"
+        onclick={() => handleFinish('annotate')}
+      >
+        标注
+      </button>
+      <button
+        type="button"
+        class="hud-btn"
+        disabled={busy || progress.mergedFrames === 0}
+        aria-label="完成拼接并置顶贴图"
+        onclick={() => handleFinish('pin')}
+      >
+        📌 贴图
+      </button>
+      <button
+        type="button"
+        class="hud-btn primary"
+        disabled={busy || progress.mergedFrames === 0}
+        aria-label="完成拼接并保存长截图"
+        onclick={() => handleFinish('save')}
+      >
+        💾 保存长图
+      </button>
+    </div>
+  </div>
+</div>
+
+<style>
+  .scroll-root {
+    width: 100%;
+    height: 100%;
+    padding: 12px 14px;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: #f8fafc;
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: grab;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13.5px;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: #38bdf8;
+  }
+
+  .close-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: #cbd5e1;
+  }
+
+  .close-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+  }
+
+  .hint {
+    margin: 0;
+    font-size: 11.5px;
+    color: #cbd5e1;
+  }
+
+  .stats {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    color: #94a3b8;
+  }
+
+  .sticky-badge {
+    font-size: 11px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+  }
+
+  .preview-box {
+    flex: 1;
+    min-height: 160px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    overflow-y: auto;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding: 6px;
+  }
+
+  .preview-img {
+    width: 100%;
+    height: auto;
+    border-radius: 4px;
+  }
+
+  .preview-empty {
+    margin: auto;
+    font-size: 12px;
+    color: #94a3b8;
+  }
+
+  .controls {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .finish-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .hud-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .hud-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.22);
+  }
+
+  .hud-btn.active {
+    background: rgba(56, 189, 248, 0.3);
+    color: #e0f2fe;
+  }
+
+  .hud-btn.primary {
+    background: #0850e0;
+  }
+
+  .hud-btn.primary:hover:not(:disabled) {
+    background: #1d5ce0;
+  }
+</style>

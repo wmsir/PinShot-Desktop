@@ -1,0 +1,17 @@
+[package]
+name = "pinshot-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure Rust cross-platform visual algorithms, QR/PII/Stitch/GIF/Beautify engines, and canonical DTOs for 瞬贴 PinShot Desktop."
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = "2"
+rqrr = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"

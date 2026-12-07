@@ -1,0 +1,447 @@
+<script lang="ts">
+  import { type PinGroupInfo, type PinWindowMeta } from '../lib/types';
+
+  interface Props {
+    pins: PinWindowMeta[];
+    groups: PinGroupInfo[];
+    onPinClipboard: () => void;
+    onDisableAllClickThrough: () => void;
+    onToggleAllVisibility: () => void;
+    onCloseAllPins: () => void;
+    onCreateGroup: (name: string) => void;
+    onToggleGroupVisibility: (groupId: string) => void;
+    onCloseGroupPins: (groupId: string) => void;
+    onAssignPinGroup: (pinId: string, groupId: string) => void;
+    onTogglePinClickThrough: (pinId: string, enabled: boolean) => void;
+    onReAnnotatePin: (pinId: string) => void;
+    onClosePin: (pinId: string) => void;
+  }
+
+  let {
+    pins,
+    groups,
+    onPinClipboard,
+    onDisableAllClickThrough,
+    onToggleAllVisibility,
+    onCloseAllPins,
+    onCreateGroup,
+    onToggleGroupVisibility,
+    onCloseGroupPins,
+    onAssignPinGroup,
+    onTogglePinClickThrough,
+    onReAnnotatePin,
+    onClosePin,
+  }: Props = $props();
+
+  let newGroupName = $state('');
+
+  const clickThroughCount = $derived(pins.filter((p) => p.clickThrough).length);
+
+  function handleCreateGroup(): void {
+    const trimmed = newGroupName.trim();
+    if (!trimmed) return;
+    onCreateGroup(trimmed);
+    newGroupName = '';
+  }
+
+  function pinCountInGroup(groupId: string): number {
+    return pins.filter((p) => p.groupId === groupId).length;
+  }
+</script>
+
+<div class="tab-wrap">
+  <div class="top-bar">
+    <div>
+      <h2>桌面贴图与分组管理</h2>
+      <p class="subtitle">当前置顶 {pins.length} 张贴图 · 独立原生无边框窗口，支持跨屏置顶与鼠标穿透</p>
+    </div>
+
+    <div class="actions">
+      <button
+        type="button"
+        class="btn btn-primary"
+        aria-label="读取系统剪贴板并一键置顶贴图"
+        onclick={onPinClipboard}
+      >
+        📌 剪贴板一键贴图 (F3)
+      </button>
+
+      {#if pins.length > 0}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label="一键隐藏或显示全部桌面贴图"
+          onclick={onToggleAllVisibility}
+        >
+          隐藏 / 显示全部
+        </button>
+        <button
+          type="button"
+          class="btn btn-danger"
+          aria-label="关闭全部置顶贴图窗口"
+          onclick={onCloseAllPins}
+        >
+          关闭全部
+        </button>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Click-Through Rescue Banner -->
+  <div class="rescue-bar card" class:urgent={clickThroughCount > 0}>
+    <div>
+      <strong>
+        {clickThroughCount > 0
+          ? `当前有 ${clickThroughCount} 张贴图处于「鼠标穿透」状态`
+          : '鼠标穿透安全恢复'}
+      </strong>
+      <p>
+        开启穿透后贴图不拦截底层点击；随时按全局快捷键 <kbd class="mono">Ctrl+Shift+T</kbd> 或点击右侧按钮即可一键恢复交互。
+      </p>
+    </div>
+
+    <button
+      type="button"
+      class="btn"
+      class:btn-primary={clickThroughCount > 0}
+      class:btn-secondary={clickThroughCount === 0}
+      aria-label="解除全部贴图的鼠标穿透状态"
+      onclick={onDisableAllClickThrough}
+    >
+      解除全部鼠标穿透
+    </button>
+  </div>
+
+  <!-- Pin Groups CRUD -->
+  <section class="card section-card">
+    <div class="section-head">
+      <h3>贴图分组</h3>
+      <div class="create-group">
+        <input
+          type="text"
+          class="group-input"
+          bind:value={newGroupName}
+          maxlength="24"
+          placeholder="新建分组名称（如：设计稿、文档对照）"
+          aria-label="输入新建贴图分组名称"
+          onkeydown={(e) => e.key === 'Enter' && handleCreateGroup()}
+        />
+        <button
+          type="button"
+          class="btn btn-soft"
+          disabled={!newGroupName.trim()}
+          aria-label="创建新贴图分组"
+          onclick={handleCreateGroup}
+        >
+          + 新建分组
+        </button>
+      </div>
+    </div>
+
+    <div class="group-list">
+      {#each groups as g (g.id)}
+        <div class="group-row">
+          <div class="group-meta">
+            <span class="dot" class:on={g.visible}></span>
+            <strong>{g.name}</strong>
+            <span class="count mono">{pinCountInGroup(g.id)} 张</span>
+          </div>
+
+          <div class="group-actions">
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label={`${g.visible ? '隐藏' : '显示'}分组 ${g.name} 内的贴图`}
+              onclick={() => onToggleGroupVisibility(g.id)}
+            >
+              {g.visible ? '隐藏本组' : '显示本组'}
+            </button>
+
+            {#if pinCountInGroup(g.id) > 0}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label={`关闭分组 ${g.name} 内的全部贴图`}
+                onclick={() => onCloseGroupPins(g.id)}
+              >
+                清空贴图
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <!-- Active Pins List -->
+  <section class="card section-card">
+    <div class="section-head">
+      <h3>运行中的置顶贴图 ({pins.length})</h3>
+    </div>
+
+    {#if pins.length === 0}
+      <div class="empty-inline">
+        暂无置顶贴图。截图后点击「📌 贴图」或按 <kbd class="mono">F3</kbd> 即可将剪贴板图片/文字贴到桌面。
+      </div>
+    {:else}
+      <div class="pin-list">
+        {#each pins as pin (pin.pinId)}
+          <div class="pin-row">
+            <div class="pin-info">
+              <div class="pin-title">
+                <span>{pin.isTextCard ? '📝 文字贴图' : '🖼 图片贴图'}</span>
+                <span class="mono tag">{pin.originalWidth}×{pin.originalHeight}</span>
+                <span class="mono tag">{Math.round(pin.scale * 100)}%</span>
+                <span class="mono tag">透明度 {Math.round(pin.opacity * 100)}%</span>
+                {#if pin.clickThrough}
+                  <span class="warn-tag">穿透中</span>
+                {/if}
+                {#if pin.collapsed}
+                  <span class="tag">已折叠</span>
+                {/if}
+              </div>
+              <div class="pin-sub mono">
+                位置 ({pin.x}, {pin.y}) · 旋转 {pin.rotationDeg}°{pin.grayscale ? ' · 灰阶' : ''}{pin.flipHorizontal ? ' · 镜像' : ''}
+              </div>
+            </div>
+
+            <div class="pin-controls">
+              <select
+                class="group-select"
+                value={pin.groupId}
+                aria-label={`选择贴图 ${pin.pinId} 所属分组`}
+                onchange={(e) => onAssignPinGroup(pin.pinId, e.currentTarget.value)}
+              >
+                {#each groups as g}
+                  <option value={g.id}>{g.name}</option>
+                {/each}
+              </select>
+
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label={pin.clickThrough ? '恢复贴图鼠标交互' : '开启贴图鼠标穿透'}
+                onclick={() => onTogglePinClickThrough(pin.pinId, !pin.clickThrough)}
+              >
+                {pin.clickThrough ? '取消穿透' : '鼠标穿透'}
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="重新进入标注画布编辑此贴图"
+                onclick={() => onReAnnotatePin(pin.pinId)}
+              >
+                二次标注
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                aria-label="关闭此置顶贴图窗口"
+                onclick={() => onClosePin(pin.pinId)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .tab-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 700;
+  }
+
+  .subtitle {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rescue-bar {
+    padding: 14px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .rescue-bar.urgent {
+    border-color: var(--status-warning);
+    background: var(--status-warning-bg);
+  }
+
+  .rescue-bar p {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .section-card {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .create-group {
+    display: flex;
+    gap: 8px;
+  }
+
+  .group-input {
+    width: 240px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .group-list,
+  .pin-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .group-row,
+  .pin-row {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .group-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: var(--text-muted);
+  }
+
+  .dot.on {
+    background: var(--status-success);
+  }
+
+  .count {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .group-actions,
+  .pin-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .pin-info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pin-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    flex-wrap: wrap;
+  }
+
+  .tag {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .warn-tag {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .pin-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .group-select {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 11.5px;
+  }
+
+  .empty-inline {
+    padding: 20px 10px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+</style>

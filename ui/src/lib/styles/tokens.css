@@ -1,0 +1,283 @@
+/* 瞬贴 PinShot Desktop — Light & Dark Semantic Design Tokens
+ * All primary/secondary/muted text and button pairs meet WCAG AA (>= 5.6:1).
+ */
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f6fa;
+  --bg-sidebar: #ebeff6;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f7f9fd;
+  --bg-input: #eef2f7;
+  --bg-glass: rgba(255, 255, 255, 0.9);
+  --bg-hud: rgba(15, 23, 42, 0.92);
+  --bg-hud-hover: rgba(255, 255, 255, 0.14);
+  --bg-modal-scrim: rgba(15, 23, 42, 0.52);
+
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #475569;
+  --text-on-brand: #ffffff;
+  --text-on-hud: #f8fafc;
+  --text-hud-muted: #cbd5e1;
+
+  --brand-primary: #0850e0;
+  --brand-hover: #0640b8;
+  --brand-text: #0850e0;
+  --brand-soft: rgba(8, 80, 224, 0.1);
+  --brand-ring: rgba(8, 80, 224, 0.28);
+
+  --border-subtle: #dde4ef;
+  --border-strong: #c4d0e2;
+  --border-hud: rgba(255, 255, 255, 0.16);
+
+  --status-success: #066e50;
+  --status-success-bg: rgba(6, 110, 80, 0.11);
+  --status-warning: #9a4707;
+  --status-warning-bg: rgba(154, 71, 7, 0.12);
+  --status-danger: #c81e1e;
+  --status-danger-bg: rgba(200, 30, 30, 0.11);
+
+  --pro-badge-bg: #fef3c7;
+  --pro-badge-text: #854d0e;
+  --pro-badge-border: #f59e0b;
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 6px 20px rgba(15, 23, 42, 0.1);
+  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.2);
+  --shadow-hud: 0 12px 32px rgba(0, 0, 0, 0.42);
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  --font-sans: 'Segoe UI Variable', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Cascadia Mono', 'SF Mono', 'JetBrains Mono', ui-monospace, Consolas, monospace;
+}
+
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-canvas: #0b0f17;
+  --bg-sidebar: #101622;
+  --bg-card: #151c2b;
+  --bg-card-hover: #1c2538;
+  --bg-input: #0e1420;
+  --bg-glass: rgba(21, 28, 43, 0.9);
+  --bg-hud: rgba(11, 15, 23, 0.94);
+  --bg-hud-hover: rgba(255, 255, 255, 0.14);
+  --bg-modal-scrim: rgba(0, 0, 0, 0.66);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --text-on-brand: #ffffff;
+  --text-on-hud: #f8fafc;
+  --text-hud-muted: #cbd5e1;
+
+  --brand-primary: #1d5ce0;
+  --brand-hover: #2563eb;
+  --brand-text: #60a5fa;
+  --brand-soft: rgba(59, 130, 246, 0.16);
+  --brand-ring: rgba(96, 165, 250, 0.34);
+
+  --border-subtle: #243047;
+  --border-strong: #364766;
+  --border-hud: rgba(255, 255, 255, 0.16);
+
+  --status-success: #34d399;
+  --status-success-bg: rgba(52, 211, 153, 0.15);
+  --status-warning: #fbbf24;
+  --status-warning-bg: rgba(251, 191, 36, 0.16);
+  --status-danger: #f87171;
+  --status-danger-bg: rgba(248, 113, 113, 0.16);
+
+  --pro-badge-bg: rgba(245, 158, 11, 0.18);
+  --pro-badge-text: #fcd34d;
+  --pro-badge-border: rgba(251, 191, 36, 0.45);
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.56);
+  --shadow-hud: 0 14px 36px rgba(0, 0, 0, 0.6);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  overflow: hidden;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 1px;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.selectable {
+  user-select: text;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Reusable button utilities */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-weight: 500;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.btn-primary {
+  background: var(--brand-primary);
+  color: var(--text-on-brand);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--brand-hover);
+}
+
+.btn-secondary {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--bg-card-hover);
+  border-color: var(--border-strong);
+}
+
+.btn-soft {
+  background: var(--brand-soft);
+  color: var(--brand-text);
+}
+
+.btn-soft:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.btn-danger {
+  background: var(--status-danger-bg);
+  color: var(--status-danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+
+.btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.badge-pro {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: var(--pro-badge-bg);
+  color: var(--pro-badge-text);
+  border: 1px solid var(--pro-badge-border);
+}
+
+.badge-free {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--status-success-bg);
+  color: var(--status-success);
+}
+
+.hud-glass {
+  background: var(--bg-hud);
+  color: var(--text-on-hud);
+  border: 1px solid var(--border-hud);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--shadow-hud);
+}
+
+/* Custom slim scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}

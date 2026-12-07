@@ -1,0 +1,1362 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    AnnotationHistory,
+    computeExportCropMapping,
+    exportAnnotatedSelectionPng,
+    getAnnotationBounds,
+    getNextStepNumber,
+    hitTestAnnotation,
+    moveAnnotation,
+    renderAnnotationsToContext,
+    resizeAnnotationHandle,
+    type AnnotationItem,
+    type AnnotationToolId,
+    type HandleKind,
+  } from '../lib/annotationEngine';
+  import {
+    cancelCapture,
+    completeCaptureAction,
+    completeColorPick,
+    copyTextToClipboard,
+    frameUrl,
+    getActiveCaptureSession,
+    getAppSettings,
+    getEntitlementStatus,
+    openExternalUrl,
+    openPaywall,
+    runSmartAutoRedact,
+    scanQrOnPng,
+    startGifRecording,
+    startScreenRecording,
+    startScrollCapture,
+    subscribeEvent,
+  } from '../lib/api';
+  import { formatRgbSample } from '../lib/colorUtils';
+  import {
+    createDefaultAppSettings,
+    createDefaultBeautifyConfig,
+    createDefaultEntitlementStatus,
+    type AppSettings,
+    type AspectRatioPreset,
+    type BeautifyConfig,
+    type CaptureSessionData,
+    type EntitlementStatus,
+    type QrScanResultData,
+    type RectArea,
+  } from '../lib/types';
+
+  import FloatingToolbar from '../components/FloatingToolbar.svelte';
+  import MagnifierLoupe from '../components/MagnifierLoupe.svelte';
+  import BeautifyPanel from '../components/BeautifyPanel.svelte';
+
+  type ResizeEdge = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'move';
+
+  let session = $state<CaptureSessionData | null>(null);
+  let settings = $state<AppSettings>(createDefaultAppSettings());
+  let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
+  let beautifyConfig = $state<BeautifyConfig>(createDefaultBeautifyConfig());
+
+  let viewportW = $state(typeof window !== 'undefined' ? window.innerWidth : 1920);
+  let viewportH = $state(typeof window !== 'undefined' ? window.innerHeight : 1080);
+  let dpr = $state(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+
+  let baseCanvas = $state<HTMLCanvasElement | null>(null);
+  let overlayCanvas = $state<HTMLCanvasElement | null>(null);
+  let frameLoaded = $state(false);
+  let imageStageRect = $state<RectArea>({
+    x: 0,
+    y: 0,
+    width: typeof window !== 'undefined' ? window.innerWidth : 1920,
+    height: typeof window !== 'undefined' ? window.innerHeight : 1080,
+  });
+
+  // Selection state (CSS px in viewport)
+  let selection = $state<RectArea | null>(null);
+  let selecting = $state(false);
+  let selectOrigin = $state({ x: 0, y: 0 });
+  let resizingEdge = $state<ResizeEdge | null>(null);
+  let resizeStartPtr = $state({ x: 0, y: 0 });
+  let resizeStartRect = $state<RectArea | null>(null);
+  let aspectRatio = $state<AspectRatioPreset>('free');
+
+  // Cursor & Loupe
+  let cursorX = $state(0);
+  let cursorY = $state(0);
+  let cursorSample = $state(formatRgbSample(15, 23, 42));
+  let hoveredSnapRect = $state<RectArea | null>(null);
+
+  // Annotations (reactive historyVersion ensures Svelte 5 $derived updates Undo/Redo buttons)
+  const history = new AnnotationHistory();
+  let historyVersion = $state(0);
+  let annotations = $state<AnnotationItem[]>([]);
+  let draftItem = $state<AnnotationItem | null>(null);
+  let activeTool = $state<AnnotationToolId>('select');
+  let activeColor = $state('#EF4444');
+  let strokeWidth = $state(4);
+  let selectedAnnId = $state<string | null>(null);
+  let dragAnnMode = $state<'none' | 'move' | 'handle'>('none');
+  let dragAnnHandle = $state<HandleKind | null>(null);
+  let dragAnnPrev = $state({ x: 0, y: 0 });
+
+  // Text input overlay
+  let textDraft = $state<{ x: number; y: number; value: string } | null>(null);
+
+  // Panels & feedback
+  let showBeautifyPanel = $state(false);
+  let redacting = $state(false);
+  let scanningQr = $state(false);
+  let qrOverlay = $state<QrScanResultData | null>(null);
+  let hudNotice = $state('');
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isPro = $derived(entitlement.isPro);
+  const isEyedropper = $derived(session?.mode === 'eyedropper');
+  const canUndo = $derived.by(() => {
+    void historyVersion;
+    return history.canUndo;
+  });
+  const canRedo = $derived.by(() => {
+    void historyVersion;
+    return history.canRedo;
+  });
+
+  function resetAnnotations(next: AnnotationItem[] = []): void {
+    history.reset(next);
+    annotations = history.items;
+    historyVersion += 1;
+  }
+
+  function commitAnnotations(next: AnnotationItem[]): void {
+    annotations = history.commit(next);
+    historyVersion += 1;
+  }
+
+  function undoAnnotations(): void {
+    const prev = history.undo();
+    if (prev) {
+      annotations = prev;
+      historyVersion += 1;
+    }
+  }
+
+  function redoAnnotations(): void {
+    const next = history.redo();
+    if (next) {
+      annotations = next;
+      historyVersion += 1;
+    }
+  }
+
+  function showNotice(msg: string): void {
+    hudNotice = msg;
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      hudNotice = '';
+    }, 2400);
+  }
+
+  function clearAllSessionState(): void {
+    session = null;
+    frameLoaded = false;
+    imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
+    selection = null;
+    selecting = false;
+    resizingEdge = null;
+    hoveredSnapRect = null;
+    resetAnnotations([]);
+    draftItem = null;
+    selectedAnnId = null;
+    textDraft = null;
+    showBeautifyPanel = false;
+    qrOverlay = null;
+    activeTool = 'select';
+  }
+
+  function computeCenteredStageRect(naturalW: number, naturalH: number, scale: number): RectArea {
+    const natCssW = Math.max(1, naturalW / (scale > 0 ? scale : 1));
+    const natCssH = Math.max(1, naturalH / (scale > 0 ? scale : 1));
+    const maxFitW = Math.max(240, viewportW - 80);
+    const maxFitH = Math.max(200, viewportH - 150);
+    const fitRatio = Math.min(1, maxFitW / natCssW, maxFitH / natCssH);
+    const dispW = Math.max(1, Math.round(natCssW * fitRatio));
+    const dispH = Math.max(1, Math.round(natCssH * fitRatio));
+    const dispX = Math.max(0, Math.round((viewportW - dispW) / 2));
+    const dispY = Math.max(0, Math.round((viewportH - dispH) / 2));
+    return { x: dispX, y: dispY, width: dispW, height: dispH };
+  }
+
+  function loadSessionFrame(next: CaptureSessionData): void {
+    session = next;
+    frameLoaded = false;
+    selection = null;
+    selecting = false;
+    resizingEdge = null;
+    hoveredSnapRect = null;
+    resetAnnotations([]);
+    draftItem = null;
+    selectedAnnId = null;
+    textDraft = null;
+    qrOverlay = null;
+    showBeautifyPanel = false;
+    activeTool = 'select';
+
+    const scale = next.scaleFactor > 0 ? next.scaleFactor : window.devicePixelRatio || 1;
+    dpr = scale;
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (!baseCanvas) return;
+      baseCanvas.width = img.naturalWidth;
+      baseCanvas.height = img.naturalHeight;
+      const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
+        ctx.drawImage(img, 0, 0);
+      }
+      frameLoaded = true;
+
+      // Render local / re-annotate / window-pick images centered at natural aspect without stretching
+      if (next.mode === 're_annotate' || next.mode === 'window_pick') {
+        const fitted = computeCenteredStageRect(img.naturalWidth, img.naturalHeight, scale);
+        imageStageRect = fitted;
+        selection = { ...fitted };
+      } else {
+        imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
+      }
+      redrawOverlay();
+    };
+    img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
+  }
+
+  function sampleColorAt(cssX: number, cssY: number): void {
+    if (!baseCanvas || !frameLoaded) return;
+    const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+    const relX = imageStageRect.width > 0 ? (cssX - imageStageRect.x) / imageStageRect.width : 0;
+    const relY = imageStageRect.height > 0 ? (cssY - imageStageRect.y) / imageStageRect.height : 0;
+    const px = Math.max(0, Math.min(baseCanvas.width - 1, Math.round(relX * baseCanvas.width)));
+    const py = Math.max(0, Math.min(baseCanvas.height - 1, Math.round(relY * baseCanvas.height)));
+    try {
+      const data = ctx.getImageData(px, py, 1, 1).data;
+      cursorSample = formatRgbSample(data[0], data[1], data[2]);
+    } catch {
+      // Ignore out-of-bounds read
+    }
+  }
+
+  function redrawOverlay(): void {
+    if (!overlayCanvas || !baseCanvas || !frameLoaded) return;
+    const targetW = Math.max(1, Math.round(viewportW * dpr));
+    const targetH = Math.max(1, Math.round(viewportH * dpr));
+    if (overlayCanvas.width !== targetW || overlayCanvas.height !== targetH) {
+      overlayCanvas.width = targetW;
+      overlayCanvas.height = targetH;
+    }
+    const ctx = overlayCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    // Dark studio backdrop so centered local/window-pick images never stretch or show white edges
+    ctx.fillStyle = '#0B1120';
+    ctx.fillRect(0, 0, targetW, targetH);
+
+    // Draw source bitmap strictly into its aspect-correct stage rectangle
+    ctx.drawImage(
+      baseCanvas,
+      0,
+      0,
+      baseCanvas.width,
+      baseCanvas.height,
+      Math.round(imageStageRect.x * dpr),
+      Math.round(imageStageRect.y * dpr),
+      Math.round(imageStageRect.width * dpr),
+      Math.round(imageStageRect.height * dpr)
+    );
+
+    // Draw all annotations + live draft (pixel mosaic/blur operate on captured desktop pixels!)
+    const allItems = draftItem ? [...annotations, draftItem] : annotations;
+    if (allItems.length > 0) {
+      renderAnnotationsToContext(
+        ctx,
+        allItems,
+        viewportW,
+        viewportH,
+        dpr,
+        selectedAnnId,
+        activeTool === 'select'
+      );
+    }
+
+    // Dim scrim outside selection (or full dim before selection unless Eyedropper)
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    if (!isEyedropper) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
+      if (selection && selection.width > 1 && selection.height > 1) {
+        const s = selection;
+        ctx.fillRect(0, 0, viewportW, s.y);
+        ctx.fillRect(0, s.y + s.height, viewportW, Math.max(0, viewportH - (s.y + s.height)));
+        ctx.fillRect(0, s.y, s.x, s.height);
+        ctx.fillRect(s.x + s.width, s.y, Math.max(0, viewportW - (s.x + s.width)), s.height);
+
+        // Crisp 1px selection frame
+        ctx.strokeStyle = '#38BDF8';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(s.x + 0.5, s.y + 0.5, s.width - 1, s.height - 1);
+      } else {
+        ctx.fillRect(0, 0, viewportW, viewportH);
+
+        // OS window-tree / SmartSnap highlight
+        if (hoveredSnapRect) {
+          ctx.strokeStyle = '#38BDF8';
+          ctx.lineWidth = 2;
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+          ctx.fillRect(hoveredSnapRect.x, hoveredSnapRect.y, hoveredSnapRect.width, hoveredSnapRect.height);
+          ctx.strokeRect(hoveredSnapRect.x, hoveredSnapRect.y, hoveredSnapRect.width, hoveredSnapRect.height);
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  $effect(() => {
+    // Reactively repaint whenever annotations, selection, stage rect, or snap highlight changes
+    void annotations;
+    void draftItem;
+    void selection;
+    void imageStageRect;
+    void hoveredSnapRect;
+    void selectedAnnId;
+    void activeTool;
+    void frameLoaded;
+    redrawOverlay();
+  });
+
+  onMount(() => {
+    const unlisteners: Array<() => void> = [];
+    const onResize = (): void => {
+      viewportW = window.innerWidth;
+      viewportH = window.innerHeight;
+      if (session && (session.mode === 're_annotate' || session.mode === 'window_pick') && baseCanvas && frameLoaded) {
+        imageStageRect = computeCenteredStageRect(baseCanvas.width, baseCanvas.height, dpr);
+      } else {
+        imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
+      }
+      redrawOverlay();
+    };
+    window.addEventListener('resize', onResize);
+
+    void (async () => {
+      try {
+        const [st, ent, active] = await Promise.all([
+          getAppSettings(),
+          getEntitlementStatus(),
+          getActiveCaptureSession(),
+        ]);
+        settings = st;
+        beautifyConfig = { ...st.beautifyConfig };
+        entitlement = ent;
+        if (active) {
+          loadSessionFrame(active);
+        }
+      } catch {
+        // Prewarmed idle state
+      }
+
+      unlisteners.push(
+        await subscribeEvent<CaptureSessionData | boolean>('capture-session-updated', async (next) => {
+          if (next && typeof next === 'object' && 'frameId' in next) {
+            loadSessionFrame(next);
+          } else {
+            const fresh = await getActiveCaptureSession();
+            if (fresh) loadSessionFrame(fresh);
+          }
+        }),
+        await subscribeEvent('capture-session-cleared', () => {
+          clearAllSessionState();
+        }),
+        await subscribeEvent('entitlement-updated', async () => {
+          entitlement = await getEntitlementStatus();
+        })
+      );
+    })();
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      for (const fn of unlisteners) fn();
+      if (noticeTimer) clearTimeout(noticeTimer);
+    };
+  });
+
+  function findSnapCandidate(cssX: number, cssY: number): RectArea | null {
+    if (!session || !settings.enableSmartSnap) return null;
+    const scale = dpr > 0 ? dpr : 1;
+    const px = cssX * scale;
+    const py = cssY * scale;
+
+    // 1. Prefer visible OS window tree rects (smallest enclosing window)
+    let best: RectArea | null = null;
+    let bestArea = Number.MAX_SAFE_INTEGER;
+    for (const w of session.windowRects) {
+      const r = w.rect;
+      if (px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height) {
+        const area = r.width * r.height;
+        if (area < bestArea && r.width >= 40 && r.height >= 40) {
+          bestArea = area;
+          best = {
+            x: Math.round(r.x / scale),
+            y: Math.round(r.y / scale),
+            width: Math.round(r.width / scale),
+            height: Math.round(r.height / scale),
+          };
+        }
+      }
+    }
+    if (best) return best;
+
+    // 2. Fallback to pixel-based SmartSnap candidates
+    for (const c of session.smartSnapRects) {
+      const r = c.rect;
+      if (px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height) {
+        const area = r.width * r.height;
+        if (area < bestArea) {
+          bestArea = area;
+          best = {
+            x: Math.round(r.x / scale),
+            y: Math.round(r.y / scale),
+            width: Math.round(r.width / scale),
+            height: Math.round(r.height / scale),
+          };
+        }
+      }
+    }
+    return best;
+  }
+
+  function applyAspectConstraint(x0: number, y0: number, x1: number, y1: number): RectArea {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if (aspectRatio !== 'free') {
+      const ratio = aspectRatio === '16:9' ? 16 / 9 : aspectRatio === '4:3' ? 4 / 3 : 1;
+      const signX = dx >= 0 ? 1 : -1;
+      const signY = dy >= 0 ? 1 : -1;
+      const absW = Math.max(Math.abs(dx), Math.abs(dy) * ratio);
+      dx = signX * absW;
+      dy = signY * (absW / ratio);
+    }
+    const left = Math.max(0, Math.min(x0, x0 + dx));
+    const top = Math.max(0, Math.min(y0, y0 + dy));
+    const right = Math.min(viewportW, Math.max(x0, x0 + dx));
+    const bottom = Math.min(viewportH, Math.max(y0, y0 + dy));
+    return {
+      x: Math.round(left),
+      y: Math.round(top),
+      width: Math.max(1, Math.round(right - left)),
+      height: Math.max(1, Math.round(bottom - top)),
+    };
+  }
+
+  function isInsideSelection(x: number, y: number): boolean {
+    if (!selection) return false;
+    return (
+      x >= selection.x &&
+      x <= selection.x + selection.width &&
+      y >= selection.y &&
+      y <= selection.y + selection.height
+    );
+  }
+
+  function commitTextDraft(): void {
+    if (!textDraft) return;
+    const val = textDraft.value.trim();
+    if (val.length > 0) {
+      const item: AnnotationItem = {
+        id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        tool: 'text',
+        color: activeColor,
+        strokeWidth,
+        startX: textDraft.x,
+        startY: textDraft.y,
+        endX: textDraft.x + 120,
+        endY: textDraft.y + 32,
+        points: [],
+        text: val,
+        fontSize: Math.max(15, strokeWidth * 3 + 10),
+      };
+      commitAnnotations([...annotations, item]);
+      selectedAnnId = item.id;
+    }
+    textDraft = null;
+  }
+
+  function handleCanvasMouseDown(e: MouseEvent): void {
+    if (e.button !== 0 || !session) return;
+    const x = e.clientX;
+    const y = e.clientY;
+    cursorX = x;
+    cursorY = y;
+
+    if (isEyedropper) {
+      sampleColorAt(x, y);
+      void completeColorPick(
+        {
+          r: cursorSample.r,
+          g: cursorSample.g,
+          b: cursorSample.b,
+          a: 255,
+          hex: cursorSample.hex,
+          rgbText: cursorSample.rgb,
+          hslText: cursorSample.hsl,
+        },
+        'hex'
+      );
+      return;
+    }
+
+    if (textDraft) {
+      commitTextDraft();
+    }
+
+    // No selection yet -> start drawing selection (or click to snap window!)
+    if (!selection) {
+      selecting = true;
+      selectOrigin = { x, y };
+      return;
+    }
+
+    // Inside existing selection: interact with annotations or move selection
+    if (isInsideSelection(x, y)) {
+      if (activeTool === 'select') {
+        const hit = hitTestAnnotation(annotations, x, y, selectedAnnId);
+        if (hit) {
+          selectedAnnId = hit.itemId;
+          dragAnnPrev = { x, y };
+          if (hit.handle) {
+            dragAnnMode = 'handle';
+            dragAnnHandle = hit.handle;
+          } else {
+            dragAnnMode = 'move';
+            dragAnnHandle = null;
+          }
+          return;
+        }
+        selectedAnnId = null;
+        resizingEdge = 'move';
+        resizeStartPtr = { x, y };
+        resizeStartRect = { ...selection };
+        return;
+      }
+
+      if (activeTool === 'text') {
+        textDraft = { x, y, value: '' };
+        return;
+      }
+
+      if (activeTool === 'stepNumber') {
+        const nextNum = getNextStepNumber(annotations);
+        const item: AnnotationItem = {
+          id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          tool: 'stepNumber',
+          color: activeColor,
+          strokeWidth,
+          startX: x,
+          startY: y,
+          endX: x,
+          endY: y,
+          points: [],
+          stepNumber: nextNum,
+        };
+        commitAnnotations([...annotations, item]);
+        selectedAnnId = item.id;
+        return;
+      }
+
+      // Start drawing vector/redaction/spotlight/ruler item
+      draftItem = {
+        id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        tool: activeTool,
+        color: activeColor,
+        strokeWidth,
+        startX: x,
+        startY: y,
+        endX: x,
+        endY: y,
+        points: activeTool === 'pen' || activeTool === 'highlight' ? [{ x, y }] : [],
+      };
+      return;
+    }
+  }
+
+  function handleMouseMove(e: MouseEvent): void {
+    const x = e.clientX;
+    const y = e.clientY;
+    cursorX = x;
+    cursorY = y;
+    sampleColorAt(x, y);
+
+    if (selecting) {
+      selection = applyAspectConstraint(selectOrigin.x, selectOrigin.y, x, y);
+      return;
+    }
+
+    if (resizingEdge && resizeStartRect) {
+      const dx = x - resizeStartPtr.x;
+      const dy = y - resizeStartPtr.y;
+      const r = resizeStartRect;
+      let left = r.x;
+      let top = r.y;
+      let right = r.x + r.width;
+      let bottom = r.y + r.height;
+
+      if (resizingEdge === 'move') {
+        const nx = Math.max(0, Math.min(viewportW - r.width, r.x + dx));
+        const ny = Math.max(0, Math.min(viewportH - r.height, r.y + dy));
+        selection = { x: Math.round(nx), y: Math.round(ny), width: r.width, height: r.height };
+        return;
+      }
+      if (resizingEdge.includes('w')) left = Math.min(right - 16, r.x + dx);
+      if (resizingEdge.includes('e')) right = Math.max(left + 16, r.x + r.width + dx);
+      if (resizingEdge.includes('n')) top = Math.min(bottom - 16, r.y + dy);
+      if (resizingEdge.includes('s')) bottom = Math.max(top + 16, r.y + r.height + dy);
+
+      selection = {
+        x: Math.max(0, Math.round(left)),
+        y: Math.max(0, Math.round(top)),
+        width: Math.max(16, Math.round(Math.min(viewportW, right) - Math.max(0, left))),
+        height: Math.max(16, Math.round(Math.min(viewportH, bottom) - Math.max(0, top))),
+      };
+      return;
+    }
+
+    if (draftItem) {
+      if (draftItem.tool === 'pen' || draftItem.tool === 'highlight') {
+        draftItem = {
+          ...draftItem,
+          endX: x,
+          endY: y,
+          points: [...draftItem.points, { x, y }],
+        };
+      } else {
+        draftItem = { ...draftItem, endX: x, endY: y };
+      }
+      return;
+    }
+
+    if (dragAnnMode !== 'none' && selectedAnnId) {
+      const dx = x - dragAnnPrev.x;
+      const dy = y - dragAnnPrev.y;
+      dragAnnPrev = { x, y };
+      annotations = annotations.map((it) => {
+        if (it.id !== selectedAnnId) return it;
+        if (dragAnnMode === 'move') return moveAnnotation(it, dx, dy);
+        if (dragAnnHandle) return resizeAnnotationHandle(it, dragAnnHandle, x, y);
+        return it;
+      });
+      return;
+    }
+
+    if (!selection && !isEyedropper) {
+      hoveredSnapRect = findSnapCandidate(x, y);
+    }
+  }
+
+  function handleMouseUp(): void {
+    if (selecting) {
+      selecting = false;
+      if (!selection || (selection.width < 8 && selection.height < 8)) {
+        if (hoveredSnapRect) {
+          selection = { ...hoveredSnapRect };
+        } else {
+          selection = null;
+        }
+      }
+      // Auto-trigger special capture modes right after dragging region
+      if (selection && session) {
+        if (session.mode === 'ocr') {
+          void finalizeAction('ocr');
+        } else if (session.mode === 'qr_scan') {
+          void handleScanQr();
+        } else if (session.mode === 'scroll') {
+          void handleStartScroll();
+        } else if (session.mode === 'gif_region') {
+          void handleStartGif();
+        }
+      }
+      return;
+    }
+
+    if (resizingEdge) {
+      resizingEdge = null;
+      resizeStartRect = null;
+      return;
+    }
+
+    if (draftItem) {
+      const b = getAnnotationBounds(draftItem);
+      if (b.width >= 3 || b.height >= 3 || draftItem.points.length > 1) {
+        commitAnnotations([...annotations, draftItem]);
+        selectedAnnId = draftItem.id;
+      }
+      draftItem = null;
+      return;
+    }
+
+    if (dragAnnMode !== 'none') {
+      dragAnnMode = 'none';
+      dragAnnHandle = null;
+      commitAnnotations(annotations);
+    }
+  }
+
+  function startResize(edge: ResizeEdge, e: MouseEvent): void {
+    if (!selection) return;
+    e.stopPropagation();
+    resizingEdge = edge;
+    resizeStartPtr = { x: e.clientX, y: e.clientY };
+    resizeStartRect = { ...selection };
+  }
+
+  async function requireProPreservingCapture(feature: 'unlimited_pin' | 'long_screenshot' | 'advanced_annotation' | 'offline_ocr' | 'screen_record'): Promise<boolean> {
+    if (isPro) return true;
+    // Non-destructive paywall: NEVER cancel capture or wipe annotations!
+    await openPaywall(feature, true);
+    showNotice('当前截图标注已保留，开通 Pro 或 3 天试用后即可继续');
+    return false;
+  }
+
+  async function handleSelectTool(tool: AnnotationToolId): Promise<void> {
+    // Manual MOSAIC and BLUR are permanently FREE!
+    if (tool === 'spotlight') {
+      const ok = await requireProPreservingCapture('advanced_annotation');
+      if (!ok) return;
+    }
+    activeTool = tool;
+  }
+
+  function handleSelectColor(color: string): void {
+    activeColor = color;
+    if (selectedAnnId && activeTool === 'select') {
+      commitAnnotations(
+        annotations.map((it) => (it.id === selectedAnnId ? { ...it, color } : it))
+      );
+    }
+  }
+
+  function handleSelectStroke(w: number): void {
+    strokeWidth = w;
+    if (selectedAnnId && activeTool === 'select') {
+      commitAnnotations(
+        annotations.map((it) => (it.id === selectedAnnId ? { ...it, strokeWidth: w } : it))
+      );
+    }
+  }
+
+  async function buildCurrentPng(): Promise<Uint8Array> {
+    if (!baseCanvas || !selection) {
+      throw new Error('请先框选截图区域');
+    }
+    return exportAnnotatedSelectionPng(baseCanvas, selection, annotations, dpr, imageStageRect);
+  }
+
+  async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr'): Promise<void> {
+    if (!selection) return;
+    if (textDraft) commitTextDraft();
+    if (action === 'ocr') {
+      const ok = await requireProPreservingCapture('offline_ocr');
+      if (!ok) return;
+    }
+    try {
+      const pngBytes = await buildCurrentPng();
+      const pixelRect: RectArea = {
+        x: Math.round(selection.x * dpr),
+        y: Math.round(selection.y * dpr),
+        width: Math.round(selection.width * dpr),
+        height: Math.round(selection.height * dpr),
+      };
+      const res = await completeCaptureAction({
+        action,
+        pngBytes,
+        rect: pixelRect,
+        beautify: showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined,
+      });
+      if (!res.success && res.message) {
+        showNotice(res.message);
+      }
+    } catch (err) {
+      showNotice(String(err));
+    }
+  }
+
+  async function handleSmartRedact(): Promise<void> {
+    if (!selection) return;
+    const ok = await requireProPreservingCapture('offline_ocr');
+    if (!ok) return;
+    redacting = true;
+    try {
+      const pngBytes = await buildCurrentPng();
+      const matches = await runSmartAutoRedact(pngBytes);
+      if (matches.length === 0) {
+        showNotice('未检测到手机号、身份证、银行卡或密钥等敏感信息');
+        return;
+      }
+      const mapping = baseCanvas
+        ? computeExportCropMapping(baseCanvas.width, baseCanvas.height, selection, dpr, imageStageRect)
+        : {
+            sx: 0,
+            sy: 0,
+            sw: selection.width,
+            sh: selection.height,
+            outW: selection.width,
+            outH: selection.height,
+            pxPerCssX: dpr,
+            pxPerCssY: dpr,
+          };
+      const cropOriginCssX = imageStageRect.x + mapping.sx / mapping.pxPerCssX;
+      const cropOriginCssY = imageStageRect.y + mapping.sy / mapping.pxPerCssY;
+      const added: AnnotationItem[] = matches.map((m, idx) => ({
+        id: `pii_${Date.now()}_${idx}`,
+        tool: 'mosaic',
+        color: '#000000',
+        strokeWidth: 5,
+        startX: cropOriginCssX + m.rect.x / mapping.pxPerCssX,
+        startY: cropOriginCssY + m.rect.y / mapping.pxPerCssY,
+        endX: cropOriginCssX + (m.rect.x + m.rect.width) / mapping.pxPerCssX,
+        endY: cropOriginCssY + (m.rect.y + m.rect.height) / mapping.pxPerCssY,
+        points: [],
+        mosaicBlockSize: 12,
+      }));
+      commitAnnotations([...annotations, ...added]);
+      showNotice(`离线智能脱敏已自动打码 ${matches.length} 处敏感信息（支持撤销与微调）`);
+    } catch (err) {
+      showNotice(`智能脱敏失败：${String(err)}`);
+    } finally {
+      redacting = false;
+    }
+  }
+
+  async function handleScanQr(): Promise<void> {
+    if (!selection) return;
+    scanningQr = true;
+    try {
+      const pngBytes = await buildCurrentPng();
+      const res = await scanQrOnPng(pngBytes);
+      if (res.items.length > 0) {
+        qrOverlay = res;
+      } else {
+        showNotice('选区内未检测到可解码的二维码');
+      }
+    } catch (err) {
+      showNotice(`扫码失败：${String(err)}`);
+    } finally {
+      scanningQr = false;
+    }
+  }
+
+  async function handleStartScroll(): Promise<void> {
+    if (!selection || !session) return;
+    const ok = await requireProPreservingCapture('long_screenshot');
+    if (!ok) return;
+    const region: RectArea = {
+      x: Math.round(selection.x * dpr),
+      y: Math.round(selection.y * dpr),
+      width: Math.round(selection.width * dpr),
+      height: Math.round(selection.height * dpr),
+    };
+    await cancelCapture();
+    await startScrollCapture(region, session.displayId, true);
+  }
+
+  async function handleStartGif(): Promise<void> {
+    if (!selection || !session) return;
+    const ok = await requireProPreservingCapture('screen_record');
+    if (!ok) return;
+    const region: RectArea = {
+      x: Math.round(selection.x * dpr),
+      y: Math.round(selection.y * dpr),
+      width: Math.round(selection.width * dpr),
+      height: Math.round(selection.height * dpr),
+    };
+    await cancelCapture();
+    await startGifRecording(region, session.displayId);
+  }
+
+  async function handleStartRecord(): Promise<void> {
+    if (!selection || !session) return;
+    const ok = await requireProPreservingCapture('screen_record');
+    if (!ok) return;
+    const region: RectArea = {
+      x: Math.round(selection.x * dpr),
+      y: Math.round(selection.y * dpr),
+      width: Math.round(selection.width * dpr),
+      height: Math.round(selection.height * dpr),
+    };
+    await cancelCapture();
+    await startScreenRecording({
+      isRegion: true,
+      region,
+      videoWidth: region.width,
+      videoHeight: region.height,
+      frameRate: settings.recordingFps,
+      videoBitrate: 8_000_000,
+      recordSystemAudio: settings.recordingSystemAudio,
+      recordMicrophone: settings.recordingMicrophone,
+      displayId: session.displayId,
+      codecPreset: settings.videoCodecPreset,
+      qualityPreset: settings.videoQualityPreset,
+      countdownSeconds: settings.recordCountdownSeconds,
+    });
+  }
+
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (textDraft) {
+      if (e.key === 'Escape') {
+        textDraft = null;
+      }
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (qrOverlay) {
+        qrOverlay = null;
+      } else if (showBeautifyPanel) {
+        showBeautifyPanel = false;
+      } else {
+        void cancelCapture();
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      undoAnnotations();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      redoAnnotations();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      void finalizeAction('save');
+      return;
+    }
+
+    if (e.key === 'Enter' && selection) {
+      e.preventDefault();
+      void finalizeAction('copy');
+      return;
+    }
+
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnId) {
+      e.preventDefault();
+      commitAnnotations(annotations.filter((it) => it.id !== selectedAnnId));
+      selectedAnnId = null;
+      return;
+    }
+
+    // 1px / 10px arrow-key nudge on active selection
+    if (selection && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      selection = {
+        ...selection,
+        x: Math.max(0, Math.min(viewportW - selection.width, selection.x + dx)),
+        y: Math.max(0, Math.min(viewportH - selection.height, selection.y + dy)),
+      };
+      return;
+    }
+
+    const k = e.key.toLowerCase();
+    if (k === 'c' && !e.ctrlKey && !e.metaKey) {
+      void copyTextToClipboard(cursorSample.hex).then(() => showNotice(`已复制色值 ${cursorSample.hex}`));
+    } else if (k === 'p' && selection) {
+      void finalizeAction('pin');
+    } else if (k === 'v') {
+      void handleSelectTool('select');
+    } else if (k === '1') {
+      void handleSelectTool('rect');
+    } else if (k === '2') {
+      void handleSelectTool('ellipse');
+    } else if (k === '3') {
+      void handleSelectTool('arrow');
+    } else if (k === '4') {
+      void handleSelectTool('line');
+    } else if (k === '5') {
+      void handleSelectTool('pen');
+    } else if (k === '6') {
+      void handleSelectTool('highlight');
+    } else if (k === '7') {
+      void handleSelectTool('stepNumber');
+    } else if (k === '8') {
+      void handleSelectTool('text');
+    } else if (k === '9') {
+      void handleSelectTool('ruler');
+    } else if (k === 'm') {
+      void handleSelectTool('mosaic');
+    } else if (k === 'b') {
+      void handleSelectTool('blur');
+    } else if (k === 's' && !e.ctrlKey && !e.metaKey) {
+      void handleSelectTool('spotlight');
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleKeyDown} onmousemove={handleMouseMove} onmouseup={handleMouseUp} />
+
+<div
+  class="overlay-root"
+  role="application"
+  aria-label="瞬贴 PinShot 全屏截图标注遮罩"
+  oncontextmenu={(e) => {
+    e.preventDefault();
+    if (selection) {
+      selection = null;
+      resetAnnotations([]);
+    } else {
+      void cancelCapture();
+    }
+  }}
+>
+  <!-- Hidden original-resolution offscreen bitmap for pixel sampling & crisp export -->
+  <canvas bind:this={baseCanvas} class="hidden-canvas"></canvas>
+
+  <!-- Interactive 120fps Display Canvas -->
+  <canvas
+    bind:this={overlayCanvas}
+    class="stage-canvas"
+    class:crosshair={!selection || activeTool !== 'select'}
+    onmousedown={handleCanvasMouseDown}
+  ></canvas>
+
+  <!-- Selection Dimension Pill + Aspect Ratio Bar + 8 Resize Handles -->
+  {#if selection && !isEyedropper}
+    <div
+      class="dim-pill hud-glass mono"
+      style:left="{Math.max(8, selection.x)}px"
+      style:top="{Math.max(8, selection.y - 30)}px"
+    >
+      <span>{Math.round(selection.width * dpr)} × {Math.round(selection.height * dpr)}</span>
+      <span class="sep">|</span>
+      {#each ['free', '16:9', '4:3', '1:1'] as ratio}
+        <button
+          type="button"
+          class="ratio-btn"
+          class:active={aspectRatio === ratio}
+          aria-label={`选区宽高比：${ratio === 'free' ? '自由' : ratio}`}
+          onclick={() => (aspectRatio = ratio as AspectRatioPreset)}
+        >
+          {ratio === 'free' ? '自由' : ratio}
+        </button>
+      {/each}
+    </div>
+
+    <!-- 8 Selection Resize Handles -->
+    {#if !selecting}
+      <div class="handle nw" style:left="{selection.x - 4}px" style:top="{selection.y - 4}px" role="presentation" onmousedown={(e) => startResize('nw', e)}></div>
+      <div class="handle n" style:left="{selection.x + selection.width / 2 - 4}px" style:top="{selection.y - 4}px" role="presentation" onmousedown={(e) => startResize('n', e)}></div>
+      <div class="handle ne" style:left="{selection.x + selection.width - 4}px" style:top="{selection.y - 4}px" role="presentation" onmousedown={(e) => startResize('ne', e)}></div>
+      <div class="handle e" style:left="{selection.x + selection.width - 4}px" style:top="{selection.y + selection.height / 2 - 4}px" role="presentation" onmousedown={(e) => startResize('e', e)}></div>
+      <div class="handle se" style:left="{selection.x + selection.width - 4}px" style:top="{selection.y + selection.height - 4}px" role="presentation" onmousedown={(e) => startResize('se', e)}></div>
+      <div class="handle s" style:left="{selection.x + selection.width / 2 - 4}px" style:top="{selection.y + selection.height - 4}px" role="presentation" onmousedown={(e) => startResize('s', e)}></div>
+      <div class="handle sw" style:left="{selection.x - 4}px" style:top="{selection.y + selection.height - 4}px" role="presentation" onmousedown={(e) => startResize('sw', e)}></div>
+      <div class="handle w" style:left="{selection.x - 4}px" style:top="{selection.y + selection.height / 2 - 4}px" role="presentation" onmousedown={(e) => startResize('w', e)}></div>
+    {/if}
+
+    <!-- Floating Annotation & Action Toolbar -->
+    {#if !selecting}
+      <FloatingToolbar
+        {selection}
+        viewportWidth={viewportW}
+        viewportHeight={viewportH}
+        {activeTool}
+        {activeColor}
+        {strokeWidth}
+        {canUndo}
+        {canRedo}
+        {isPro}
+        beautifyActive={showBeautifyPanel}
+        {redacting}
+        {scanningQr}
+        onSelectTool={handleSelectTool}
+        onSelectColor={handleSelectColor}
+        onSelectStroke={handleSelectStroke}
+        onUndo={undoAnnotations}
+        onRedo={redoAnnotations}
+        onSmartRedact={handleSmartRedact}
+        onScanQr={handleScanQr}
+        onToggleBeautify={async () => {
+          if (!showBeautifyPanel) {
+            const ok = await requireProPreservingCapture('advanced_annotation');
+            if (!ok) return;
+          }
+          showBeautifyPanel = !showBeautifyPanel;
+        }}
+        onOcr={() => finalizeAction('ocr')}
+        onStartScroll={handleStartScroll}
+        onStartGif={handleStartGif}
+        onStartRecord={handleStartRecord}
+        onPin={() => finalizeAction('pin')}
+        onSave={() => finalizeAction('save')}
+        onCopy={() => finalizeAction('copy')}
+        onCancel={() => cancelCapture()}
+      />
+    {/if}
+  {/if}
+
+  <!-- Zero-IPC 16x Magnifier Loupe (during selection or Eyedropper) -->
+  {#if frameLoaded && settings.showMagnifier && (!selection || selecting || isEyedropper)}
+    <MagnifierLoupe
+      sourceCanvas={baseCanvas}
+      stageRect={imageStageRect}
+      {cursorX}
+      {cursorY}
+      viewportWidth={viewportW}
+      viewportHeight={viewportH}
+      {dpr}
+      selectionWidth={selection ? selection.width * dpr : 0}
+      selectionHeight={selection ? selection.height * dpr : 0}
+      hex={cursorSample.hex}
+      rgb={cursorSample.rgb}
+      hsl={cursorSample.hsl}
+      eyedropperMode={isEyedropper}
+    />
+  {/if}
+
+  <!-- Inline Text Annotation Editor -->
+  {#if textDraft}
+    <textarea
+      class="inline-text"
+      style:left="{textDraft.x}px"
+      style:top="{textDraft.y}px"
+      style:color={activeColor}
+      bind:value={textDraft.value}
+      placeholder="输入标注文字，Ctrl+Enter 确认…"
+      aria-label="输入截图文字标注内容"
+      onblur={commitTextDraft}
+      onkeydown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          commitTextDraft();
+        }
+      }}
+    ></textarea>
+  {/if}
+
+  <!-- Beautify Side Panel -->
+  {#if showBeautifyPanel && selection}
+    <BeautifyPanel
+      config={beautifyConfig}
+      onChange={(next) => (beautifyConfig = next)}
+      onClose={() => (showBeautifyPanel = false)}
+    />
+  {/if}
+
+  <!-- Inline Offline QR Decode Result Card -->
+  {#if qrOverlay && qrOverlay.items.length > 0}
+    <div class="qr-card hud-glass" role="dialog" aria-label="离线二维码识别结果">
+      <div class="qr-head">
+        <strong>🔍 离线扫码结果 ({qrOverlay.items.length})</strong>
+        <button type="button" class="qr-close" aria-label="关闭扫码结果卡片" onclick={() => (qrOverlay = null)}>✕</button>
+      </div>
+      {#each qrOverlay.items as item}
+        <div class="qr-entry">
+          <div class="mono qr-val selectable">{item.displayTitle || item.rawValue}</div>
+          <div class="qr-btns">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              aria-label="复制二维码解码内容"
+              onclick={() => copyTextToClipboard(item.rawValue).then(() => showNotice('已复制二维码内容'))}
+            >
+              复制
+            </button>
+            {#if item.wifiPassword}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="复制 Wi-Fi 密码"
+                onclick={() => copyTextToClipboard(item.wifiPassword).then(() => showNotice('已复制 Wi-Fi 密码'))}
+              >
+                复制密码
+              </button>
+            {/if}
+            {#if item.safeHttpUrl}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="安全打开二维码网址"
+                onclick={() => openExternalUrl(item.safeHttpUrl)}
+              >
+                打开链接 ↗
+              </button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if hudNotice}
+    <div class="notice hud-glass" role="status">{hudNotice}</div>
+  {/if}
+</div>
+
+<style>
+  .overlay-root {
+    position: fixed;
+    inset: 0;
+    overflow: hidden;
+    background: transparent;
+  }
+
+  .hidden-canvas {
+    display: none;
+  }
+
+  .stage-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .stage-canvas.crosshair {
+    cursor: crosshair;
+  }
+
+  .dim-pill {
+    position: fixed;
+    z-index: 45;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #f8fafc;
+  }
+
+  .sep {
+    opacity: 0.35;
+  }
+
+  .ratio-btn {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    color: #cbd5e1;
+  }
+
+  .ratio-btn.active {
+    background: #1d5ce0;
+    color: #ffffff;
+    font-weight: 700;
+  }
+
+  .handle {
+    position: fixed;
+    z-index: 46;
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: #ffffff;
+    border: 1.5px solid #0850e0;
+  }
+
+  .handle.nw,
+  .handle.se {
+    cursor: nwse-resize;
+  }
+  .handle.ne,
+  .handle.sw {
+    cursor: nesw-resize;
+  }
+  .handle.n,
+  .handle.s {
+    cursor: ns-resize;
+  }
+  .handle.e,
+  .handle.w {
+    cursor: ew-resize;
+  }
+
+  .inline-text {
+    position: fixed;
+    z-index: 56;
+    min-width: 180px;
+    min-height: 44px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1.5px solid #38bdf8;
+    background: rgba(15, 23, 42, 0.88);
+    font-size: 15px;
+    font-weight: 600;
+    resize: both;
+  }
+
+  .qr-card {
+    position: fixed;
+    top: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 58;
+    width: 420px;
+    max-width: calc(100vw - 32px);
+    padding: 12px 14px;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .qr-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .qr-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    color: #cbd5e1;
+  }
+
+  .qr-entry {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .qr-val {
+    font-size: 12px;
+    word-break: break-all;
+  }
+
+  .qr-btns {
+    display: flex;
+    gap: 6px;
+  }
+
+  .notice {
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 65;
+    padding: 7px 14px;
+    border-radius: var(--radius-pill);
+    font-size: 12px;
+    font-weight: 600;
+  }
+</style>

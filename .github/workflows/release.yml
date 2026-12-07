@@ -1,0 +1,425 @@
+name: Build & Release PinShot Desktop (Windows / macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Publish as GitHub prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Static Verify, UI Tests & Linux Workspace Check
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      has_updater_key: ${{ steps.meta.outputs.has_updater_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v${VER}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "has_updater_key=$HAS_UPDATER_KEY" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run static desktop verifier
+        run: node scripts/verify_desktop_project.mjs
+
+      - name: Install UI dependencies, type-check, test & build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Install Linux Tauri & capture libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libssl-dev \
+            libpipewire-0.3-dev \
+            libgbm-dev \
+            libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: pinshot-desktop-release-verify
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run Clippy strict lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build-windows:
+    name: Build Windows x64 (NSIS + MSI + Portable)
+    needs: verify
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: pinshot-desktop-win-x64
+
+      - name: Install & build Svelte 5 UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Windows native Rust tests (WinRT OCR & Media Foundation)
+        run: cargo test --workspace
+
+      - name: Build Windows NSIS, MSI & Portable binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $extraArgs = @()
+          $tmpCfg = Join-Path $PWD 'tauri.no-updater.json'
+          if ($env:HAS_UPDATER_KEY -ne 'true') {
+            '{"bundle":{"createUpdaterArtifacts":false}}' | Out-File -FilePath $tmpCfg -Encoding ascii
+            $extraArgs += @('-c', $tmpCfg)
+          }
+          try {
+            if (Test-Path '.\ui\node_modules\.bin\tauri.cmd') {
+              & .\ui\node_modules\.bin\tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis,msi @extraArgs
+            } else {
+              npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles nsis,msi @extraArgs
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $tmpCfg) { Remove-Item -Force $tmpCfg }
+          }
+
+      - name: Collect Windows release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $rel = "target/x86_64-pc-windows-msvc/release"
+
+          # Find main desktop binary (.exe) cleanly regardless of productName
+          $exe = Get-ChildItem -Path $rel -Filter "*.exe" -File |
+            Where-Object { $_.Name -notmatch '^build-script-' } |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "No release .exe found in $rel"
+            exit 1
+          }
+          Copy-Item $exe.FullName "dist-release/PinShot-$env:VERSION-windows-x64-portable.exe"
+
+          $nsisFiles = Get-ChildItem -Path "$rel/bundle/nsis" -Filter "*.exe" -File -ErrorAction SilentlyContinue
+          foreach ($f in $nsisFiles) {
+            Copy-Item $f.FullName "dist-release/PinShot-$env:VERSION-windows-x64-setup.exe"
+          }
+          Get-ChildItem -Path "$rel/bundle/nsis" -Filter "*.sig" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "dist-release/PinShot-$env:VERSION-windows-x64-setup.exe.sig"
+          }
+
+          $msiFiles = Get-ChildItem -Path "$rel/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue
+          foreach ($f in $msiFiles) {
+            Copy-Item $f.FullName "dist-release/PinShot-$env:VERSION-windows-x64.msi"
+          }
+
+          Get-ChildItem dist-release | ForEach-Object { "{0}: {1:N2} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch_label }})
+    needs: verify
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: arm64
+          - target: x86_64-apple-darwin
+            arch_label: x64
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: pinshot-desktop-macos-${{ matrix.arch_label }}
+
+      - name: Install & build Svelte 5 UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run macOS native Rust tests (Vision OCR & AVFoundation ObjC bridge)
+        if: matrix.arch_label == 'arm64'
+        run: cargo test --workspace
+
+      - name: Build macOS .app & .dmg (${{ matrix.target }})
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          TMP_CFG="$PWD/tauri.no-updater.json"
+          trap 'rm -f "$TMP_CFG"' EXIT
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$TMP_CFG"
+            EXTRA_ARGS+=(-c "$TMP_CFG")
+          fi
+          if [ -x ./ui/node_modules/.bin/tauri ]; then
+            ./ui/node_modules/.bin/tauri build --target "${{ matrix.target }}" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          else
+            npx --yes @tauri-apps/cli@2 build --target "${{ matrix.target }}" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+          fi
+
+      - name: Collect macOS DMG & updater bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          shopt -s nullglob
+          BUNDLE="target/${{ matrix.target }}/release/bundle"
+
+          DMGS=("$BUNDLE"/dmg/*.dmg)
+          if [ ${#DMGS[@]} -eq 0 ]; then
+            echo "::error::No DMG found for ${{ matrix.target }}"
+            exit 1
+          fi
+          cp "${DMGS[0]}" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.dmg"
+
+          TARS=("$BUNDLE"/macos/*.app.tar.gz)
+          if [ ${#TARS[@]} -gt 0 ]; then
+            cp "${TARS[0]}" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz"
+            if [ -f "${TARS[0]}.sig" ]; then
+              cp "${TARS[0]}.sig" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz.sig"
+            fi
+          fi
+          ls -lh dist-release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-macos-${{ matrix.arch_label }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate latest.json, SHA256SUMS & Publish Release
+    needs: [verify, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate Tauri v2 updater latest.json
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          assets_dir = "release-assets"
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def read_sig(fname):
+              p = os.path.join(assets_dir, fname)
+              if os.path.isfile(p):
+                  return open(p, "r", encoding="utf-8").read().strip()
+              return ""
+
+          platforms = {}
+
+          win_setup = f"PinShot-{version}-windows-x64-setup.exe"
+          if os.path.isfile(os.path.join(assets_dir, win_setup)):
+              platforms["windows-x86_64"] = {
+                  "signature": read_sig(f"{win_setup}.sig"),
+                  "url": f"{base_url}/{win_setup}",
+              }
+
+          for arch_label, tauri_platform in [("arm64", "darwin-aarch64"), ("x64", "darwin-x86_64")]:
+              tar_name = f"PinShot-{version}-macos-{arch_label}.app.tar.gz"
+              dmg_name = f"PinShot-{version}-macos-{arch_label}.dmg"
+              if os.path.isfile(os.path.join(assets_dir, tar_name)):
+                  platforms[tauri_platform] = {
+                      "signature": read_sig(f"{tar_name}.sig"),
+                      "url": f"{base_url}/{tar_name}",
+                  }
+              elif os.path.isfile(os.path.join(assets_dir, dmg_name)):
+                  platforms[tauri_platform] = {
+                      "signature": "",
+                      "url": f"{base_url}/{dmg_name}",
+                  }
+
+          manifest = {
+              "version": version,
+              "notes": f"瞬贴 PinShot Desktop {tag}（Windows x64 / macOS arm64 & x64）",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+
+          out_path = os.path.join(assets_dir, "latest.json")
+          with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Build release notes
+        shell: bash
+        run: |
+          cat <<EOF > release-body.md
+          ## 瞬贴 PinShot Desktop \`${TAG}\` (Windows / macOS)
+
+          由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 独立打造的跨平台原生截屏、置顶贴图、离线 OCR、智能脱敏与原生录屏桌面工具（Rust + Tauri v2 + Svelte 5）。
+
+          > 产品官网：https://fwpt.cn/pinshot.html ｜ 隐私政策：https://fwpt.cn/pinshot-privacy.html ｜ 支持与退款联系：\`admin@fwpt.cn\`
+
+          ### 安装包下载
+
+          | 平台 | 文件 | 说明 |
+          | :--- | :--- | :--- |
+          | **Windows 10/11 (x64 安装版)** | \`PinShot-${VERSION}-windows-x64-setup.exe\` / \`*.msi\` | NSIS 安装向导 / 企业 MSI |
+          | **Windows 10/11 (x64 绿色便携版)** | \`PinShot-${VERSION}-windows-x64-portable.exe\` | 免安装单文件便携版 |
+          | **macOS Apple Silicon (M1–M4)** | \`PinShot-${VERSION}-macos-arm64.dmg\` | 原生 arm64，支持 Apple Vision 离线 OCR 与 VideoToolbox 硬编录屏 |
+          | **macOS Intel (x86_64)** | \`PinShot-${VERSION}-macos-x64.dmg\` | 原生 x64 镜像 |
+          | **自动更新清单与校验** | \`latest.json\` / \`SHA256SUMS.txt\` | Tauri v2 更新清单与全平台 SHA-256 校验和 |
+
+          > **说明**：核心截屏、标注、手动马赛克/模糊、置顶贴图、离线 OCR、离线扫码与硬件 H.264/H.265 录屏 **无需安装 FFmpeg**，开箱即用；WebM/MOV/MP3 等高级格式可通过设置页按需下载独立 FFmpeg 扩展插件。
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "瞬贴 PinShot Desktop ${{ env.TAG }} (Windows / macOS)"
+          draft: false
+          prerelease: ${{ inputs.prerelease == true }}
+          make_latest: true
+          generate_release_notes: true
+          files: release-assets/*
+          body_path: release-body.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,112 @@
+name: PinShot Desktop CI (Windows / macOS / Linux)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-static:
+    name: Static Verify, Svelte Check, Vitest & Build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Run static desktop project verifier
+        run: node scripts/verify_desktop_project.mjs
+
+      - name: Install UI dependencies, type-check, test & build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm run build
+
+      - name: Upload built UI dist for Rust matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinshot-ui-dist
+          path: ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-check-matrix:
+    name: Rust Test & Clippy (${{ matrix.label }})
+    needs: frontend-and-static
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: Linux x64
+          - os: windows-latest
+            label: Windows x64
+          - os: macos-15
+            label: macOS arm64
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built UI dist (for tauri::generate_context!)
+        uses: actions/download-artifact@v4
+        with:
+          name: pinshot-ui-dist
+          path: ui/dist
+
+      - name: Install Linux Tauri & native capture dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libdbus-1-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libegl1-mesa-dev \
+            libssl-dev \
+            libpipewire-0.3-dev \
+            libgbm-dev \
+            libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: pinshot-desktop-ci-${{ runner.os }}
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked || cargo test --workspace
+
+      - name: Run Clippy strict lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
