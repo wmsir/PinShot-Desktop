@@ -106,8 +106,8 @@ mod tests {
     #[test]
     fn crop_and_sample_rgba_handle_bounds_safely() {
         let mut rgba = vec![0u8; 4 * 4 * 4];
-        // Pixel (2, 1) -> pure red
-        let idx = (1 * 4 + 2) * 4;
+        // Pixel (2, 1) in a 4px-wide image -> row 1, col 2
+        let idx = (4 + 2) * 4;
         rgba[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
         let frame = RgbaFrame::new(4, 4, rgba).expect("frame");
 
