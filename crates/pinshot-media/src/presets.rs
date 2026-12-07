@@ -275,7 +275,7 @@ mod tests {
         let frame = RgbaFrame {
             width: 4,
             height: 4,
-            rgba: vec![100, 150, 200, 255].repeat(16),
+            rgba: [100, 150, 200, 255].repeat(16),
         };
         let scaled = resize_rgba_bilinear(&frame, 2, 2);
         assert_eq!(scaled.width, 2);

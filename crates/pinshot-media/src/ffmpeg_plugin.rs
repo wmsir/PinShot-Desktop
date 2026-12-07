@@ -244,7 +244,7 @@ impl FfmpegPluginManager {
             return Err(MediaError::Plugin(format!(
                 "ffmpeg exited with {}: {}",
                 output.status,
-                stderr.lines().last().unwrap_or("unknown error")
+                stderr.lines().next_back().unwrap_or("unknown error")
             )));
         }
         Ok(output_path.to_path_buf())

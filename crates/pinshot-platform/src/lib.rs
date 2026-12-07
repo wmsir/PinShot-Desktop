@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn encode_and_decode_png_jpeg_webp_roundtrip() {
-        let rgba = vec![64u8, 128, 240, 255].repeat(16);
+        let rgba = [64u8, 128, 240, 255].repeat(16);
         let frame = RgbaFrame::new(4, 4, rgba).expect("frame");
 
         for fmt in [

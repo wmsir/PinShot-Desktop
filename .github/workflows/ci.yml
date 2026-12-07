@@ -55,7 +55,7 @@ jobs:
             label: Linux x64
           - os: windows-latest
             label: Windows x64
-          - os: macos-latest
+          - os: macos-14
             label: macOS arm64
     env:
       CARGO_TERM_COLOR: always

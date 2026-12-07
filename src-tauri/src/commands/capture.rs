@@ -158,11 +158,10 @@ pub fn open_local_image_for_annotation(
         normalized = stripped.to_string();
     }
     // Windows file URIs like `file:///C:/path/img.png` leave a leading `/` before `C:`.
-    if normalized.starts_with('/')
-        && normalized.len() > 3
-        && normalized.as_bytes()[2] == b':'
-    {
-        normalized = normalized[1..].to_string();
+    if let Some(rest) = normalized.strip_prefix('/') {
+        if rest.len() > 2 && rest.as_bytes()[1] == b':' {
+            normalized = rest.to_string();
+        }
     }
     let frame = decode_image_file(Path::new(&normalized))
         .map_err(|e| format!("无法解码本地图片（请确认格式为 PNG/JPEG/WebP）: {e}"))?;

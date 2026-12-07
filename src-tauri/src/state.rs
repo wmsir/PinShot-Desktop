@@ -102,12 +102,14 @@ impl Default for PixelFrameStore {
     }
 }
 
+type ScrollCapturedFrames = Arc<Mutex<Vec<(RgbaFrame, u32)>>>;
+
 /// Active background scrolling long-screenshot controller (Auto-Scroll + Guided fallback).
 pub struct ActiveScrollSession {
     stop_flag: Arc<AtomicBool>,
     auto_scroll_flag: Arc<AtomicBool>,
     progress: Arc<Mutex<ScrollStitchProgress>>,
-    captured_frames: Arc<Mutex<Vec<(RgbaFrame, u32)>>>,
+    captured_frames: ScrollCapturedFrames,
     handle: Option<JoinHandle<()>>,
 }
 

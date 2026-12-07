@@ -96,12 +96,15 @@ impl ActiveVideoRecorder {
     }
 }
 
+pub type GifWorkerOutput = (PathBuf, u32, u32, u32);
+type GifWorkerHandle = JoinHandle<MediaResult<GifWorkerOutput>>;
+
 pub struct ActiveGifRecorder {
     stop_flag: Arc<AtomicBool>,
     frame_count: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU64>,
     output_path: PathBuf,
-    handle: Option<JoinHandle<MediaResult<(PathBuf, u32, u32, u32)>>>,
+    handle: Option<GifWorkerHandle>,
 }
 
 impl ActiveGifRecorder {
@@ -113,7 +116,7 @@ impl ActiveGifRecorder {
         self.elapsed_ms.load(Ordering::Relaxed)
     }
 
-    pub fn stop(mut self) -> MediaResult<(PathBuf, u32, u32, u32)> {
+    pub fn stop(mut self) -> MediaResult<GifWorkerOutput> {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             match handle.join() {
