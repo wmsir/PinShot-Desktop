@@ -921,7 +921,13 @@ mod windows_impl {
             .map_err(|e| MediaError::Recording(format!("IMFMediaBuffer::Lock failed: {e}")))?;
 
         let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
-        for (src_px, dst_px) in frame.rgba.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in frame
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst_px[0] = src_px[2];
             dst_px[1] = src_px[1];
             dst_px[2] = src_px[0];
@@ -1089,7 +1095,12 @@ mod windows_impl {
             let dst_y = if bottom_up { h - 1 - y } else { y };
             let src_row = &src_slice[y * row_bytes..(y + 1) * row_bytes];
             let dst_row = &mut rgba[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (src_px, dst_px) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst_px[0] = src_px[2];
                 dst_px[1] = src_px[1];
                 dst_px[2] = src_px[0];

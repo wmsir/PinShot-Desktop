@@ -425,11 +425,8 @@ pub fn stitch_rgba_frames(
     let ch = layout.canvas_height as usize;
     let bg = parse_hex_rgb(&options.background_color, [248, 250, 252]);
     let mut canvas = vec![0u8; cw * ch * 4];
-    for px in canvas.chunks_exact_mut(4) {
-        px[0] = bg[0];
-        px[1] = bg[1];
-        px[2] = bg[2];
-        px[3] = 255;
+    for px in canvas.as_chunks_mut::<4>().0 {
+        *px = [bg[0], bg[1], bg[2], 255];
     }
 
     for placement in &layout.placements {

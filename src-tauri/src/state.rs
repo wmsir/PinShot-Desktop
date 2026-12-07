@@ -535,10 +535,10 @@ impl AppState {
                     let p = entry.path();
                     if p.is_file() {
                         let s = p.to_string_lossy().into_owned();
-                        if sub == "transcode_tmp" || !live_paths.contains(&s) {
-                            if fs::remove_file(&p).is_ok() {
-                                removed = removed.saturating_add(1);
-                            }
+                        if (sub == "transcode_tmp" || !live_paths.contains(&s))
+                            && fs::remove_file(&p).is_ok()
+                        {
+                            removed = removed.saturating_add(1);
                         }
                     }
                 }

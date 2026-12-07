@@ -250,8 +250,10 @@ pub fn crop_rgba(source: &RgbaFrame, rect: RectArea) -> PlatformResult<RgbaFrame
     if source.width == 0 || source.height == 0 {
         return Err(PlatformError::Image("source frame is empty".to_string()));
     }
-    let start_x = rect.x.max(0).min(source.width.saturating_sub(1) as i32) as u32;
-    let start_y = rect.y.max(0).min(source.height.saturating_sub(1) as i32) as u32;
+    let max_x = source.width.saturating_sub(1) as i32;
+    let max_y = source.height.saturating_sub(1) as i32;
+    let start_x = rect.x.clamp(0, max_x) as u32;
+    let start_y = rect.y.clamp(0, max_y) as u32;
     let max_w = source.width.saturating_sub(start_x);
     let max_h = source.height.saturating_sub(start_y);
     let crop_w = rect.width.clamp(1, max_w.max(1));

@@ -117,7 +117,7 @@ pub fn is_valid_luhn_card(digits: &str) -> bool {
         sum += d;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 fn scan_id_cards(chars: &[char], out: &mut Vec<(usize, usize, PiiCategory, f32)>) {

@@ -30,7 +30,13 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
 
     // Convert RGBA8 -> BGRA8 expected by WinRT SoftwareBitmap::Bgra8
     let mut bgra = vec![0u8; frame.rgba.len()];
-    for (src, dst) in frame.rgba.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (src, dst) in frame
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];

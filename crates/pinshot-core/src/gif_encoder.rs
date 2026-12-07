@@ -48,11 +48,12 @@ impl ColorBox {
             sb += b * w;
             sw += w;
         }
-        if sw == 0 {
-            [0, 0, 0]
-        } else {
-            [(sr / sw) as u8, (sg / sw) as u8, (sb / sw) as u8]
-        }
+        let Some(r) = sr.checked_div(sw) else {
+            return [0, 0, 0];
+        };
+        let g = sg.checked_div(sw).unwrap_or(0);
+        let b = sb.checked_div(sw).unwrap_or(0);
+        [r as u8, g as u8, b as u8]
     }
 
     fn split(mut self) -> (Self, Self) {
@@ -353,8 +354,8 @@ mod tests {
 
         // Single solid-color frame (edge case for median cut)
         let mut solid = vec![0u8; n * 4];
-        for px in solid.chunks_exact_mut(4) {
-            px.copy_from_slice(&[10, 89, 247, 255]);
+        for px in solid.as_chunks_mut::<4>().0 {
+            *px = [10, 89, 247, 255];
         }
         let gif_solid = encode_gif89a(&[&solid], w, h, 10).expect("solid gif");
         assert_eq!(&gif_solid[..6], b"GIF89a");

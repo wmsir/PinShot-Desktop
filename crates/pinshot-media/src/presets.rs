@@ -234,8 +234,8 @@ mod tests {
         );
         assert_eq!(h264.width, 1920);
         assert_eq!(h264.height, 1080);
-        assert_eq!(h264.width % 2, 0);
-        assert_eq!(h264.height % 2, 0);
+        assert!(h264.width.is_multiple_of(2));
+        assert!(h264.height.is_multiple_of(2));
         assert!(h265.use_hevc);
         assert!(h265.bitrate < h264.bitrate);
         assert_eq!(h265.bitrate, 5_200_000);

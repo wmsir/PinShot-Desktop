@@ -84,18 +84,18 @@ pub fn detect_smart_snap_regions(
     let mut row_counts = vec![0usize; dh];
     let mut col_counts = vec![0usize; dw];
 
-    for y in 1..(dh - 1) {
+    for (y, row_count) in row_counts.iter_mut().enumerate().take(dh - 1).skip(1) {
         let row_off = y * dw;
-        for x in 1..(dw - 1) {
+        for (x, col_count) in col_counts.iter_mut().enumerate().take(dw - 1).skip(1) {
             let gy = (luma[row_off + dw + x] as i32 - luma[row_off - dw + x] as i32).abs();
             let gx = (luma[row_off + x + 1] as i32 - luma[row_off + x - 1] as i32).abs();
             if gy >= edge_threshold {
                 horiz_edges[row_off + x] = 1;
-                row_counts[y] += 1;
+                *row_count += 1;
             }
             if gx >= edge_threshold {
                 vert_edges[row_off + x] = 1;
-                col_counts[x] += 1;
+                *col_count += 1;
             }
         }
     }
@@ -212,7 +212,7 @@ fn collect_peaks(counts: &[usize], min_val: usize, merge_dist: usize, limit: usi
         i += 1;
     }
 
-    peaks.sort_by(|a, b| b.1.cmp(&a.1));
+    peaks.sort_by_key(|a| std::cmp::Reverse(a.1));
     peaks.truncate(limit);
     let mut indices: Vec<usize> = peaks.into_iter().map(|(idx, _)| idx).collect();
     indices.sort_unstable();
