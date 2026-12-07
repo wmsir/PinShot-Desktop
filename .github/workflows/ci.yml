@@ -14,7 +14,7 @@ concurrency:
 jobs:
   frontend-and-static:
     name: Static Verify, Svelte Check, Vitest & Build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -51,11 +51,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             label: Linux x64
           - os: windows-latest
             label: Windows x64
-          - os: macos-15
+          - os: macos-latest
             label: macOS arm64
     env:
       CARGO_TERM_COLOR: always
@@ -106,7 +106,7 @@ jobs:
           shared-key: pinshot-desktop-ci-${{ runner.os }}
 
       - name: Run workspace unit tests
-        run: cargo test --workspace --locked || cargo test --workspace
+        run: cargo test --workspace
 
       - name: Run Clippy strict lint
         run: cargo clippy --workspace --all-targets -- -D warnings

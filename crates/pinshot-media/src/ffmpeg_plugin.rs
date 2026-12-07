@@ -2,6 +2,7 @@ use crate::native_engine::{MediaError, MediaResult};
 use pinshot_core::types::{FfmpegPluginStatus, VideoTranscodeProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -303,7 +304,7 @@ pub fn compute_file_sha256(path: &Path) -> MediaResult<String> {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
-        hex.push_str(&format!("{b:02x}"));
+        let _ = write!(hex, "{b:02x}");
     }
     Ok(hex)
 }
