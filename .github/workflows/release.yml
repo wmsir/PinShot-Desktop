@@ -152,6 +152,8 @@ jobs:
         run: |
           $extraArgs = @()
           $tmpCfg = Join-Path $PWD 'tauri.no-updater.json'
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) { Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue }
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) { Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue }
           if ($env:HAS_UPDATER_KEY -ne 'true') {
             '{"bundle":{"createUpdaterArtifacts":false}}' | Out-File -FilePath $tmpCfg -Encoding ascii
             $extraArgs += @('-c', $tmpCfg)
@@ -206,17 +208,9 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch_label }})
+    name: Build macOS (arm64 + x64 DMG)
     needs: verify
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            arch_label: arm64
-          - target: x86_64-apple-darwin
-            arch_label: x64
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
@@ -233,11 +227,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: pinshot-desktop-macos-${{ matrix.arch_label }}
+          shared-key: pinshot-desktop-macos-universal
 
       - name: Install & build Svelte 5 UI
         working-directory: ui
@@ -246,10 +240,10 @@ jobs:
           npm run build
 
       - name: Run macOS native Rust tests (Vision OCR & AVFoundation ObjC bridge)
-        if: matrix.arch_label == 'arm64'
         run: cargo test --workspace
 
-      - name: Build macOS .app & .dmg (${{ matrix.target }})
+      - name: Build macOS arm64 & x64 .app / .dmg bundles
+        shell: bash
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -262,6 +256,15 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          # Unset empty signing env vars so Tauri v2 does not treat "" as a configured certificate/key
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+                     APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                     APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
+
           EXTRA_ARGS=()
           TMP_CFG="$PWD/tauri.no-updater.json"
           trap 'rm -f "$TMP_CFG"' EXIT
@@ -269,39 +272,44 @@ jobs:
             printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$TMP_CFG"
             EXTRA_ARGS+=(-c "$TMP_CFG")
           fi
-          if [ -x ./ui/node_modules/.bin/tauri ]; then
-            ./ui/node_modules/.bin/tauri build --target "${{ matrix.target }}" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-          else
-            npx --yes @tauri-apps/cli@2 build --target "${{ matrix.target }}" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-          fi
 
-      - name: Collect macOS DMG & updater bundle
-        shell: bash
-        run: |
-          set -euo pipefail
           mkdir -p dist-release
           shopt -s nullglob
-          BUNDLE="target/${{ matrix.target }}/release/bundle"
 
-          DMGS=("$BUNDLE"/dmg/*.dmg)
-          if [ ${#DMGS[@]} -eq 0 ]; then
-            echo "::error::No DMG found for ${{ matrix.target }}"
-            exit 1
-          fi
-          cp "${DMGS[0]}" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.dmg"
-
-          TARS=("$BUNDLE"/macos/*.app.tar.gz)
-          if [ ${#TARS[@]} -gt 0 ]; then
-            cp "${TARS[0]}" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz"
-            if [ -f "${TARS[0]}.sig" ]; then
-              cp "${TARS[0]}.sig" "dist-release/PinShot-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz.sig"
+          build_arch() {
+            local target="$1"
+            local arch_label="$2"
+            echo "=== Building macOS ${arch_label} (${target}) ==="
+            if [ -x ./ui/node_modules/.bin/tauri ]; then
+              ./ui/node_modules/.bin/tauri build --target "$target" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+            else
+              npx --yes @tauri-apps/cli@2 build --target "$target" --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
             fi
-          fi
+
+            local bundle="target/${target}/release/bundle"
+            local dmgs=("$bundle"/dmg/*.dmg)
+            if [ ${#dmgs[@]} -eq 0 ]; then
+              echo "::error::No DMG found for ${target}"
+              exit 1
+            fi
+            cp "${dmgs[0]}" "dist-release/PinShot-${VERSION}-macos-${arch_label}.dmg"
+
+            local tars=("$bundle"/macos/*.app.tar.gz)
+            if [ ${#tars[@]} -gt 0 ]; then
+              cp "${tars[0]}" "dist-release/PinShot-${VERSION}-macos-${arch_label}.app.tar.gz"
+              if [ -f "${tars[0]}.sig" ]; then
+                cp "${tars[0]}.sig" "dist-release/PinShot-${VERSION}-macos-${arch_label}.app.tar.gz.sig"
+              fi
+            fi
+          }
+
+          build_arch aarch64-apple-darwin arm64
+          build_arch x86_64-apple-darwin x64
           ls -lh dist-release
 
       - uses: actions/upload-artifact@v4
         with:
-          name: pinshot-macos-${{ matrix.arch_label }}
+          name: pinshot-macos-all
           path: dist-release/*
           if-no-files-found: error
 
