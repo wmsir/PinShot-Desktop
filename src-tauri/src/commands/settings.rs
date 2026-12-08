@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/downloads/pinshot-desktop/latest.json";
 const DEFAULT_RELEASE_URL: &str = "https://fwpt.cn/pinshot.html";
@@ -294,7 +295,7 @@ pub async fn accept_privacy_consent(
             st.persist_privacy_consent(&guard);
         }
         let _ = st.get_or_init_device_id();
-        let ent = st.resolve_entitlement_status();
+        let ent = st.ensure_auto_trial_if_eligible();
         Ok::<_, String>((next, ent))
     })
     .await
@@ -494,6 +495,27 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         notes,
         checked_at,
     })
+}
+
+/// Downloads, cryptographically verifies (Minisign), installs the latest release via
+/// `tauri-plugin-updater`, and restarts the application into the new version.
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle) -> Result<String, String> {
+    let updater = app
+        .updater()
+        .map_err(|e| format!("初始化自动更新组件失败: {e}"))?;
+    let maybe_update = updater
+        .check()
+        .await
+        .map_err(|e| format!("检查远端更新失败，请确认网络畅通后重试 ({e})"))?;
+    if let Some(update) = maybe_update {
+        update
+            .download_and_install(|_, _| {}, || {})
+            .await
+            .map_err(|e| format!("下载并安装更新失败: {e}"))?;
+        app.restart();
+    }
+    Ok(format!("当前已是最新版本 v{APP_VERSION}"))
 }
 
 fn format_diagnostics_report(state: &AppState) -> String {

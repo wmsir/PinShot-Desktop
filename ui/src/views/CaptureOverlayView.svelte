@@ -1072,7 +1072,7 @@
     if (isPro) return true;
     // Non-destructive paywall: NEVER cancel capture or wipe annotations!
     await openPaywall(feature, true);
-    showNotice('当前截图标注已保留，开通 Pro 或 3 天试用后即可继续');
+    showNotice('当前截图标注已保留，开通专业版或 7 天免费体验后即可继续');
     return false;
   }
 

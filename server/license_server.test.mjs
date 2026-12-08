@@ -6,11 +6,14 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  BACKUP_RETENTION_DAYS,
   COMMERCIAL_PLANS,
   DEFAULT_MAX_DEVICES,
+  DEFAULT_OFFLINE_LEASE_DAYS,
   LEASE_DURATION_MS,
   LICENSE_PREFIX,
   MS_PER_DAY,
+  ORDER_EXPIRY_MS,
   PRODUCT_ID_ALL_LIFETIME,
   PRODUCT_ID_LIFETIME,
   PRODUCT_ID_YEARLY,
@@ -219,15 +222,16 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.1.1');
+    assert.equal(health.json.version, '1.2.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
 
-    // 4 Commercial Plans catalog
+    // 4 Commercial Plans catalog (plain language, no Linux/租约 jargon, explicit v2 policy on lifetime)
     const plansRes = await srv.requestJson('GET', '/api/v1/plans', undefined, { Origin: 'https://fwpt.cn' });
     assert.equal(plansRes.status, 200);
     assert.equal(plansRes.headers.get('access-control-allow-origin'), 'https://fwpt.cn');
+    assert.match(plansRes.headers.get('access-control-allow-headers') || '', /X-Order-Token/);
     assert.equal(plansRes.json.plans.length, 4);
     assert.deepEqual(
       plansRes.json.plans.map((p) => [p.planId, p.priceFen, p.maxDevices, p.planScope]),
@@ -239,6 +243,13 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
       ]
     );
     assert.equal(COMMERCIAL_PLANS.length, 4);
+    for (const p of plansRes.json.plans) {
+      assert.equal(p.description.includes('租约'), false);
+      assert.equal(p.description.includes('Linux'), false);
+      if (p.tier === 'pro_lifetime') {
+        assert.match(p.v2UpgradePolicy, /5 折/);
+      }
+    }
 
     // CORS preflight allowed for tauri://localhost, omitted for evil origin
     const preflightOk = await srv.requestJson('OPTIONS', '/api/v1/account/entitlements', undefined, {
@@ -306,7 +317,8 @@ test('Backward-compatible /license/* lifecycle: issue -> activate 3 devices -> 4
     assert.equal(issued.json.maxDevices, DEFAULT_MAX_DEVICES);
     assert.equal(issued.json.expiresAt, 0);
     assert.match(issued.json.licenseCode, /^PS-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
-    assert.ok(issued.json.offlineToken.startsWith('PINSHOT1.'));
+    assert.equal(issued.json.offlineToken, null, 'unbound issue must not emit an unguarded offlineToken');
+    assert.equal(issued.json.activeDeviceCount, 0);
 
     const { licenseCode, licenseId } = issued.json;
 
@@ -877,6 +889,245 @@ test('ProYearly expiry enforcement, sliding-window rate limiter, and atomic ledg
     });
     assert.equal(expiredActivate.status, 403);
     assert.equal(expiredActivate.json.errorCode, 'LICENSE_EXPIRED');
+  } finally {
+    await srv2.close();
+  }
+});
+
+test('v1.2.0 anti-sharing /license/issue device-bound offlineToken, guest order checkout + polling auto-unlock, and rolling daily backups', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinshot-lic-v120-'));
+  const storePath = path.join(tmpDir, 'licenses.json');
+  const startMs = Date.UTC(2026, 4, 1, 8, 0, 0); // 2026-05-01T08:00:00Z
+  let clockMs = startMs;
+  const authHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+
+  const srv1 = await startTestServer({
+    tmpDir,
+    storePath,
+    keepTmpDir: true,
+    now: () => clockMs,
+  });
+
+  let guestOrderId = '';
+  let guestToken = '';
+  let confirmedCode = '';
+
+  try {
+    // 1. Anti-sharing #20: /license/issue WITHOUT deviceId -> offlineToken === null
+    const unbound = await srv1.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { planId: 'desktop_lifetime' },
+      authHeaders
+    );
+    assert.equal(unbound.status, 201);
+    assert.equal(unbound.json.offlineToken, null);
+    assert.equal(unbound.json.leaseExpiresAt, 0);
+    assert.equal(unbound.json.activeDeviceCount, 0);
+
+    // 2. Anti-sharing #20: /license/issue WITH deviceId -> device-bound + 90d leased offlineToken & bound seat
+    const boundDeviceId = 'hw2-airgapped-workstation-001';
+    const bound = await srv1.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      {
+        planId: 'desktop_lifetime',
+        deviceId: boundDeviceId,
+        deviceLabel: 'Airgapped Lab PC',
+        platform: 'windows',
+      },
+      authHeaders
+    );
+    assert.equal(bound.status, 201);
+    assert.ok(bound.json.offlineToken.startsWith('PINSHOT1.'));
+    assert.equal(bound.json.activeDeviceCount, 1);
+    assert.equal(bound.json.leaseExpiresAt, startMs + DEFAULT_OFFLINE_LEASE_DAYS * MS_PER_DAY);
+
+    const checkGoodDev = verifyLicenseToken(bound.json.offlineToken, srv1.app.publicKeyRaw, {
+      deviceId: boundDeviceId,
+      nowMs: startMs + 30 * MS_PER_DAY,
+    });
+    assert.equal(checkGoodDev.valid, true);
+    assert.equal(checkGoodDev.payload.deviceId, boundDeviceId);
+
+    const checkOtherDev = verifyLicenseToken(bound.json.offlineToken, srv1.app.publicKeyRaw, {
+      deviceId: 'hw2-stolen-other-pc',
+      nowMs: startMs + 1 * MS_PER_DAY,
+    });
+    assert.equal(checkOtherDev.valid, false);
+    assert.equal(checkOtherDev.errorCode, 'DEVICE_MISMATCH');
+
+    const checkPastLease = verifyLicenseToken(bound.json.offlineToken, srv1.app.publicKeyRaw, {
+      deviceId: boundDeviceId,
+      nowMs: startMs + (DEFAULT_OFFLINE_LEASE_DAYS + 1) * MS_PER_DAY,
+    });
+    assert.equal(checkPastLease.valid, false);
+    assert.equal(checkPastLease.errorCode, 'LEASE_EXPIRED');
+    assert.equal(checkPastLease.reason.includes('租约'), false);
+
+    // Explicit allowUnboundedOffline: true with deviceId produces device-bound token with leaseExpiresAt === 0
+    const unbounded = await srv1.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      {
+        planId: 'desktop_lifetime',
+        deviceId: 'hw2-offline-forever-002',
+        allowUnboundedOffline: true,
+      },
+      authHeaders
+    );
+    assert.equal(unbounded.status, 201);
+    assert.ok(unbounded.json.offlineToken.startsWith('PINSHOT1.'));
+    assert.equal(unbounded.json.leaseExpiresAt, 0);
+
+    // 3. Guest checkout (#2 / #3): POST /api/v1/orders/create without Authorization
+    const guestCreate = await srv1.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'desktop_lifetime',
+      payChannel: 'wechat',
+      contactEmail: 'buyer.guest@example.com',
+    });
+    assert.equal(guestCreate.status, 201);
+    assert.equal(guestCreate.json.ok, true);
+    assert.match(guestCreate.json.guestAccessToken, /^[a-f0-9]{48}$/);
+    assert.equal(guestCreate.json.order.guestAccessToken, guestCreate.json.guestAccessToken);
+    assert.equal(guestCreate.json.order.isGuest, true);
+    assert.equal(guestCreate.json.order.status, 'pending');
+    assert.equal(guestCreate.json.order.amountYuan, 48);
+    assert.equal(guestCreate.json.order.contactEmailMasked, 'b***@example.com');
+    assert.equal(guestCreate.json.order.expiresAt, startMs + ORDER_EXPIRY_MS);
+    assert.equal('guestTokenHash' in guestCreate.json.order, false);
+    assert.equal('issuedLicenseCodeEnc' in guestCreate.json.order, false);
+
+    guestOrderId = guestCreate.json.order.orderId;
+    guestToken = guestCreate.json.guestAccessToken;
+
+    // Malformed percent-encoding in orderId -> 400 INVALID_ORDER_ID (never 500)
+    const pollMalformed = await srv1.requestJson('GET', '/api/v1/orders/%ZZ', undefined, {
+      'X-Order-Token': guestToken,
+    });
+    assert.equal(pollMalformed.status, 400);
+    assert.equal(pollMalformed.json.errorCode, 'INVALID_ORDER_ID');
+
+    // Missing token -> 401; wrong token -> 401
+    const pollNoAuth = await srv1.requestJson('GET', `/api/v1/orders/${guestOrderId}`);
+    assert.equal(pollNoAuth.status, 401);
+
+    const pollWrongTok = await srv1.requestJson('GET', `/api/v1/orders/${guestOrderId}`, undefined, {
+      'X-Order-Token': '0'.repeat(48),
+    });
+    assert.equal(pollWrongTok.status, 401);
+    assert.equal(pollWrongTok.json.errorCode, 'INVALID_ORDER_TOKEN');
+
+    // Valid token while pending -> 200, no licenseCode, no guestAccessToken echoed back
+    const pollPending = await srv1.requestJson('GET', `/api/v1/orders/${guestOrderId}`, undefined, {
+      'X-Order-Token': guestToken,
+    });
+    assert.equal(pollPending.status, 200);
+    assert.equal(pollPending.json.order.status, 'pending');
+    assert.equal(pollPending.json.order.licenseCode, undefined);
+    assert.equal(pollPending.json.order.guestAccessToken, undefined);
+    assert.equal('guestTokenHash' in pollPending.json.order, false);
+
+    // Admin confirms guest order -> mints code
+    const confirmGuest = await srv1.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId: guestOrderId, externalTxnId: 'WX-GUEST-888888' },
+      authHeaders
+    );
+    assert.equal(confirmGuest.status, 200);
+    assert.equal(confirmGuest.json.order.status, 'paid');
+    assert.match(confirmGuest.json.licenseCode, /^PS-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    confirmedCode = confirmGuest.json.licenseCode;
+
+    // Guest polls via X-Order-Token (and via ?token= query param) -> receives licenseCode and activates!
+    const pollPaidHeader = await srv1.requestJson('GET', `/api/v1/orders/${guestOrderId}`, undefined, {
+      'X-Order-Token': guestToken,
+    });
+    assert.equal(pollPaidHeader.status, 200);
+    assert.equal(pollPaidHeader.json.order.status, 'paid');
+    assert.equal(pollPaidHeader.json.order.licenseCode, confirmedCode);
+    assert.equal(pollPaidHeader.json.licenseCode, confirmedCode);
+
+    const pollPaidQuery = await srv1.requestJson(
+      'GET',
+      `/api/v1/orders/${guestOrderId}?token=${encodeURIComponent(guestToken)}`
+    );
+    assert.equal(pollPaidQuery.status, 200);
+    assert.equal(pollPaidQuery.json.order.licenseCode, confirmedCode);
+
+    const guestActivate = await srv1.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: confirmedCode,
+      deviceId: 'hw2-guest-laptop-009',
+      deviceLabel: 'Guest Laptop',
+      platform: 'macos',
+    });
+    assert.equal(guestActivate.status, 200);
+    assert.equal(guestActivate.json.activated, true);
+    assert.ok(guestActivate.json.licenseToken.startsWith('PINSHOT1.'));
+
+    // Disk privacy & zero-plaintext-secret check + daily backup verification (#21)
+    const rawDisk = fs.readFileSync(storePath, 'utf8');
+    assert.equal(rawDisk.includes(guestToken), false, 'raw guestAccessToken must NEVER hit disk');
+    assert.equal(rawDisk.includes(confirmedCode), false, 'raw licenseCode must NEVER hit disk');
+    assert.equal(rawDisk.includes('buyer.guest@example.com'), false, 'raw email must NEVER hit disk');
+
+    const backupDir = path.join(tmpDir, 'backups');
+    const day1Backup = path.join(backupDir, 'licenses-2026-05-01.json');
+    assert.equal(fs.existsSync(day1Backup), true, 'daily rolling backup must be written');
+    const backupContent = fs.readFileSync(day1Backup, 'utf8');
+    assert.equal(backupContent.includes(guestToken), false);
+    assert.equal(backupContent.includes(confirmedCode), false);
+    assert.doesNotThrow(() => JSON.parse(backupContent));
+
+    // Advance clock across 32 UTC days -> verify rolling backup prunes to BACKUP_RETENTION_DAYS (30)
+    for (let d = 1; d <= 32; d++) {
+      clockMs = startMs + d * MS_PER_DAY;
+      await srv1.requestJson(
+        'POST',
+        '/api/v1/orders/create',
+        { planId: 'desktop_yearly', payChannel: 'alipay' }
+      );
+    }
+    const backupFiles = fs
+      .readdirSync(backupDir)
+      .filter((name) => /^licenses-\d{4}-\d{2}-\d{2}\.json$/.test(name))
+      .sort();
+    assert.equal(backupFiles.length, BACKUP_RETENTION_DAYS);
+    assert.equal(backupFiles.includes('licenses-2026-05-01.json'), false, 'oldest backup must be pruned');
+    assert.equal(backupFiles[backupFiles.length - 1], 'licenses-2026-06-02.json');
+  } finally {
+    await srv1.close();
+  }
+
+  // Restart server from disk with same seed -> guest order still decrypts licenseCode, and refund clears it
+  const srv2 = await startTestServer({
+    tmpDir,
+    storePath,
+    now: () => clockMs,
+  });
+  try {
+    const pollAfterRestart = await srv2.requestJson('GET', `/api/v1/orders/${guestOrderId}`, undefined, {
+      'X-Order-Token': guestToken,
+    });
+    assert.equal(pollAfterRestart.status, 200);
+    assert.equal(pollAfterRestart.json.order.status, 'paid');
+    assert.equal(pollAfterRestart.json.order.licenseCode, confirmedCode);
+
+    const refundPayload = JSON.stringify({ event: 'refund', orderId: guestOrderId, reason: 'guest_refund' });
+    const refundSig = crypto.createHmac('sha256', WEBHOOK_SECRET).update(refundPayload).digest('hex');
+    const refunded = await srv2.requestJson('POST', '/api/v1/webhooks/payment', refundPayload, {
+      'X-PinShot-Signature': `sha256=${refundSig}`,
+    });
+    assert.equal(refunded.status, 200);
+    assert.equal(refunded.json.order.status, 'refunded');
+
+    const pollAfterRefund = await srv2.requestJson('GET', `/api/v1/orders/${guestOrderId}`, undefined, {
+      'X-Order-Token': guestToken,
+    });
+    assert.equal(pollAfterRefund.status, 200);
+    assert.equal(pollAfterRefund.json.order.status, 'refunded');
+    assert.equal(pollAfterRefund.json.order.licenseCode, undefined);
   } finally {
     await srv2.close();
   }

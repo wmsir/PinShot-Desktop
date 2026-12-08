@@ -861,7 +861,7 @@ async fn execute_capture_action(
                     *preserved = true;
                 }
                 let _ = windows::open_paywall_window(&app);
-                return Err("免费版同时支持 1 张置顶贴图，升级 Pro 可解锁无限张贴图".to_string());
+                return Err("免费版同时支持 5 张置顶贴图，升级专业版可解锁不限张数贴图".to_string());
             }
 
             let target_rect = resolve_pin_placement_rect(

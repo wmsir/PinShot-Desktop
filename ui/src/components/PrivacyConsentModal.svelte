@@ -8,6 +8,7 @@
   let { onAccept, onDecline, onOpenUrl }: Props = $props();
 
   const PRIVACY_URL = 'https://fwpt.cn/pinshot-privacy.html';
+  const TERMS_URL = 'https://fwpt.cn/pinshot-terms.html';
 </script>
 
 <div class="scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 隐私与使用协议确认">
@@ -44,7 +45,15 @@
           aria-label="在浏览器中查看完整隐私政策与双清单"
           onclick={() => onOpenUrl(PRIVACY_URL)}
         >
-          《瞬贴 PinShot 隐私政策、已收集信息清单与第三方共享清单》 ↗
+          《瞬贴 PinShot 隐私政策与信息清单》 ↗
+        </button>
+        <button
+          type="button"
+          class="link-btn"
+          aria-label="在浏览器中查看瞬贴 PinShot 用户服务协议"
+          onclick={() => onOpenUrl(TERMS_URL)}
+        >
+          《用户服务协议》 ↗
         </button>
       </div>
     </div>
@@ -152,6 +161,9 @@
 
   .legal-links {
     padding-top: 4px;
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
   }
 
   .link-btn {

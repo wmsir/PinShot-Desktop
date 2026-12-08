@@ -122,7 +122,7 @@
       type="button"
       class="hud-btn stop"
       disabled={busy || gifState.status === 'encoding'}
-      aria-label="停止录制并编码导出 GIF89a 动图"
+      aria-label="停止录制并导出 GIF 动图"
       onclick={handleStop}
     >
       {gifState.status === 'encoding' ? '编码中…' : '⏹ 保存 GIF'}

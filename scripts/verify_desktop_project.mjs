@@ -573,7 +573,7 @@ runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & sec
     addError(ROOT, 1, 'landing-url-missing', 'Landing page URL "https://fwpt.cn/pinshot.html" not found');
   }
 
-  // Verify manual Mosaic & Blur is FREE in pinshot-core canonical matrix
+  // Verify manual Mosaic & Blur is FREE and v1.2.0 tier defaults (5 pins, 7d trial) in pinshot-core
   const coreTypesPath = path.join(ROOT, 'crates/pinshot-core/src/types.rs');
   if (!fs.existsSync(coreTypesPath)) {
     addError(coreTypesPath, 1, 'core-types-missing', 'crates/pinshot-core/src/types.rs is missing');
@@ -583,6 +583,12 @@ runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & sec
       addError(coreTypesPath, 1, 'tier-matrix-missing', 'crates/pinshot-core/src/types.rs must export canonical_feature_tier_matrix()');
     } else if (!/manual_mosaic_blur[\s\S]{0,260}is_free\s*:\s*true/.test(coreTypes)) {
       addError(coreTypesPath, 1, 'mosaic-blur-must-be-free', 'canonical_feature_tier_matrix() must mark manual_mosaic_blur as is_free: true');
+    }
+    if (!/pub\s+const\s+DEFAULT_FREE_PIN_LIMIT\s*:\s*u32\s*=\s*5\s*;/.test(coreTypes)) {
+      addError(coreTypesPath, 1, 'free-pin-limit-mismatch', 'crates/pinshot-core/src/types.rs must set DEFAULT_FREE_PIN_LIMIT = 5');
+    }
+    if (!/pub\s+const\s+TRIAL_DURATION_DAYS\s*:\s*u32\s*=\s*7\s*;/.test(coreTypes)) {
+      addError(coreTypesPath, 1, 'trial-duration-mismatch', 'crates/pinshot-core/src/types.rs must set TRIAL_DURATION_DAYS = 7');
     }
   }
 });
@@ -731,17 +737,45 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
 
   if (workspaceVersion) {
     const semParts = workspaceVersion.split('.').map((n) => Number.parseInt(n, 10));
-    const isAtLeast110 =
+    const isAtLeast120 =
       semParts.length >= 2 &&
       Number.isFinite(semParts[0]) &&
       Number.isFinite(semParts[1]) &&
-      (semParts[0] > 1 || (semParts[0] === 1 && semParts[1] >= 1));
-    if (!isAtLeast110) {
+      (semParts[0] > 1 || (semParts[0] === 1 && semParts[1] >= 2));
+    if (!isAtLeast120) {
       addError(
         path.join(ROOT, 'Cargo.toml'),
         1,
         'workspace-version-outdated',
-        `Cargo.toml workspace version must be >= 1.1.0 (got '${workspaceVersion}')`
+        `Cargo.toml workspace version must be >= 1.2.0 (got '${workspaceVersion}')`
+      );
+    }
+  }
+
+  // v1.2.0 Real Tauri Minisign auto-updater guard
+  if (tauriConfig) {
+    const tauriConfPath = path.join(ROOT, 'src-tauri/tauri.conf.json');
+    if (tauriConfig.bundle?.createUpdaterArtifacts !== true) {
+      addError(
+        tauriConfPath,
+        1,
+        'updater-artifacts-disabled',
+        'tauri.conf.json bundle.createUpdaterArtifacts must be true for v1.2.0+ signed auto-updates'
+      );
+    }
+    const updaterPubkeyB64 = String(tauriConfig.plugins?.updater?.pubkey || '').trim();
+    let decodedPubkey = '';
+    try {
+      decodedPubkey = Buffer.from(updaterPubkeyB64, 'base64').toString('utf8');
+    } catch {
+      decodedPubkey = '';
+    }
+    if (!decodedPubkey.includes('629CC0F0254C48E0')) {
+      addError(
+        tauriConfPath,
+        1,
+        'updater-pubkey-mismatch',
+        'tauri.conf.json plugins.updater.pubkey must contain production Minisign public key 629CC0F0254C48E0'
       );
     }
   }

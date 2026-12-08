@@ -929,7 +929,7 @@ impl AppState {
             return Err("您已拥有 瞬贴 PinShot Pro 正式版授权，无需开启试用".to_string());
         }
         if current.trial.used {
-            return Err("当前设备已使用过 3 天免费试用机会".to_string());
+            return Err("当前设备已使用过 7 天免费试用机会".to_string());
         }
         let dev_id = self.get_or_init_device_id();
         let now = now_epoch_ms();
@@ -941,6 +941,24 @@ impl AppState {
             m.trial_starts = m.trial_starts.saturating_add(1);
         });
         Ok(self.resolve_entitlement_status())
+    }
+
+    /// Automatically activates the one-time 7-day Pro trial once privacy consent is accepted
+    /// for fresh Free devices that have never trialed and show no clock tampering.
+    pub fn ensure_auto_trial_if_eligible(&self) -> EntitlementStatus {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        let current = self.resolve_entitlement_status();
+        if !consented || current.is_pro || current.trial.used || current.trial.clock_tampered {
+            return current;
+        }
+        match self.start_trial() {
+            Ok(updated) => updated,
+            Err(_) => self.resolve_entitlement_status(),
+        }
     }
 
     pub fn activate_license(&self, raw_token: &str) -> Result<EntitlementStatus, String> {

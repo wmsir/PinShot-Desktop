@@ -16,9 +16,9 @@ pub const DEFAULT_FWPT_CLIENT_ID: &str = "pinshot-desktop";
 
 pub const DEFAULT_LIFETIME_PRICE_LABEL: &str = "¥48";
 pub const DEFAULT_YEARLY_PRICE_LABEL: &str = "¥18 / 年";
-pub const TRIAL_DURATION_DAYS: u32 = 3;
-pub const TRIAL_DURATION_MS: u64 = 3 * 24 * 60 * 60 * 1000;
-pub const DEFAULT_FREE_PIN_LIMIT: u32 = 1;
+pub const TRIAL_DURATION_DAYS: u32 = 7;
+pub const TRIAL_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_FREE_PIN_LIMIT: u32 = 5;
 pub const DEFAULT_MAX_SCROLL_HEIGHT_PX: u32 = 16000;
 pub const DEFAULT_PIN_GROUP_ID: &str = "default";
 pub const FILENAME_TEMPLATE_DEFAULT: &str = "PinShot_{type}_{yyyyMMdd}_{HHmmss}";
@@ -956,6 +956,33 @@ pub struct LeaseHeartbeatResult {
     pub entitlement: EntitlementStatus,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InAppOrderSnapshot {
+    pub order_id: String,
+    pub plan_id: String,
+    pub plan_name: String,
+    pub amount_yuan: String,
+    pub pay_channel: String,
+    pub status: String,
+    pub guest_access_token: String,
+    pub payment_tip: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InAppOrderStatusResult {
+    pub order_id: String,
+    pub status: String,
+    pub paid: bool,
+    pub auto_activated: bool,
+    pub license_code: String,
+    pub message: String,
+    pub entitlement: EntitlementStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureTierSpec {
@@ -1024,8 +1051,8 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
         FeatureTierSpec {
             feature_id: "pin_windows".to_string(),
             label: "桌面置顶贴图与鼠标穿透 / 分组 / 变换".to_string(),
-            free_text: "同时 1 张".to_string(),
-            pro_text: "无限张 + 分组 / 穿透 / 变换".to_string(),
+            free_text: "同时 5 张".to_string(),
+            pro_text: "不限张数 + 分组 / 穿透 / 变换".to_string(),
             is_free: false,
             pro_feature_key: Some(ProFeatureKey::UnlimitedPin),
         },
@@ -1047,7 +1074,7 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
         },
         FeatureTierSpec {
             feature_id: "offline_ocr".to_string(),
-            label: "0 MB 原生离线 OCR 识字与智能敏感信息脱敏".to_string(),
+            label: "系统原生离线识字与智能敏感信息打码".to_string(),
             free_text: "—".to_string(),
             pro_text: "完整支持".to_string(),
             is_free: false,
@@ -1055,7 +1082,7 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
         },
         FeatureTierSpec {
             feature_id: "screen_record".to_string(),
-            label: "高清录屏（H.264 / H.265）、硬件压缩转码、区域 GIF 与多图拼图".to_string(),
+            label: "高清录屏、快速压缩、区域 GIF 与多图拼图".to_string(),
             free_text: "—".to_string(),
             pro_text: "完整支持".to_string(),
             is_free: false,
@@ -1443,7 +1470,10 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.1.1");
+        assert_eq!(APP_VERSION, "1.2.0");
+        assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
+        assert_eq!(TRIAL_DURATION_DAYS, 7);
+        assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
         assert_eq!(DEVELOPER_LEGAL_ENTITY, "FWPT.CN");
         assert_eq!(DEFAULT_LICENSE_SERVER_URL, "https://fwpt.cn/pinshot-api");
         assert_eq!(DEFAULT_FWPT_AUTH_ISSUER, "https://fwpt.cn/auth");
@@ -1791,7 +1821,7 @@ mod tests {
             refreshed: true,
             revoked: false,
             lease_expires_at: 1_767_592_000_000,
-            message: "租约已续期".to_string(),
+            message: "授权状态已同步刷新".to_string(),
             entitlement: EntitlementStatus::default(),
         };
         let hb_json = serde_json::to_string(&hb).expect("serialize LeaseHeartbeatResult");
@@ -1799,5 +1829,41 @@ mod tests {
         let hb_dec: LeaseHeartbeatResult =
             serde_json::from_str(&hb_json).expect("deserialize LeaseHeartbeatResult");
         assert_eq!(hb_dec, hb);
+
+        let order = InAppOrderSnapshot {
+            order_id: "ORD-20261208-AB12CD".to_string(),
+            plan_id: "desktop_lifetime".to_string(),
+            plan_name: "桌面版 · v1.x 永久买断".to_string(),
+            amount_yuan: "48".to_string(),
+            pay_channel: "wechat".to_string(),
+            status: "pending".to_string(),
+            guest_access_token: "tok_guest_123".to_string(),
+            payment_tip: "请备注订单号".to_string(),
+            created_at: 1_765_000_000_000,
+            expires_at: 1_765_001_800_000,
+        };
+        let order_json = serde_json::to_string(&order).expect("serialize InAppOrderSnapshot");
+        assert!(order_json.contains("\"guestAccessToken\":\"tok_guest_123\""));
+        assert!(order_json.contains("\"amountYuan\":\"48\""));
+        let order_dec: InAppOrderSnapshot =
+            serde_json::from_str(&order_json).expect("deserialize InAppOrderSnapshot");
+        assert_eq!(order_dec, order);
+
+        let order_status = InAppOrderStatusResult {
+            order_id: "ORD-20261208-AB12CD".to_string(),
+            status: "paid".to_string(),
+            paid: true,
+            auto_activated: true,
+            license_code: "PS-ABCD-EFGH-JKLM-NPQR".to_string(),
+            message: "支付已确认，本机已自动解锁专业版".to_string(),
+            entitlement: EntitlementStatus::default(),
+        };
+        let status_json =
+            serde_json::to_string(&order_status).expect("serialize InAppOrderStatusResult");
+        assert!(status_json.contains("\"autoActivated\":true"));
+        assert!(status_json.contains("\"licenseCode\":\"PS-ABCD-EFGH-JKLM-NPQR\""));
+        let status_dec: InAppOrderStatusResult =
+            serde_json::from_str(&status_json).expect("deserialize InAppOrderStatusResult");
+        assert_eq!(status_dec, order_status);
     }
 }

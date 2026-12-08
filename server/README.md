@@ -1,6 +1,6 @@
-# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.1.1`)
+# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.2.0`)
 
-> **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS）的生产级桌面端授权签发、FWPT OneID 2.0 账号绑定、在线订单核验、30 天滚动离线租约与防滥用换机限频后端。  
+> **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS + AES-256-GCM）的生产级桌面端授权签发、FWPT 账号绑定、访客/账号在线订单核验、30 天滚动离线授权、每日自动备份与防滥用换机限频后端。  
 > **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议。  
 > **线上地址**：`https://fwpt.cn/pinshot-api` ｜ **维护方**：FWPT.CN（`admin@fwpt.cn`）
 
@@ -17,12 +17,14 @@
 
 ---
 
-## 2. 防滥用与离线体验设计
+## 2. 防滥用、防共享与数据韧性设计
 
-- **30 天滚动签名离线租约（`leaseExpiresAt`）**：每次在线激活或静默心跳续期（`POST /api/v1/license/heartbeat`）签发带 30 天租约截止时间戳的 Ed25519 令牌（按年订阅自动截断至 `expiresAt`）。离线 30 天内丝滑可用；启动联网时自动续期 30 天，若该设备已被远程解绑或订单已退款，心跳立即返回 `action: "revoke"`。
+- **30 天滚动签名离线有效期（`leaseExpiresAt`）**：每次在线激活或静默心跳续期（`POST /api/v1/license/heartbeat`）签发带 30 天离线有效期的 Ed25519 令牌（按年订阅自动截断至 `expiresAt`）。离线 30 天内丝滑可用；启动联网时自动续期 30 天，若该设备已被远程解绑或订单已退款，心跳立即返回 `action: "revoke"`。
+- **防离线令牌共享（`POST /api/v1/license/issue`）**：未提供 `deviceId` 时一律返回 `offlineToken: null`，杜绝未绑定设备且永不过期的万能离线令牌泄露；仅当管理员显式传入目标设备 `deviceId` 时，才签发绑定该设备且默认带 90 天离线有效期（`offlineLeaseDays` `7..=365`，显式 `allowUnboundedOffline: true` 除外）的 `offlineToken`，并同步计入 `activeDevices` 席位。
+- **免登录访客下单与轮询自动解锁**：`POST /api/v1/orders/create` 支持可选 OneID Bearer 或免登录访客下单（仅在创建响应中一次性返回 24 字节 `guestAccessToken`，落盘仅存 SHA-256 哈希 `guestTokenHash`）；确认支付后，访客凭 `X-Order-Token` / `?token=` 轮询 `GET /api/v1/orders/:orderId` 即可获取授权码并在应用内自动激活。
 - **滑动窗口换机解绑限额**：每个授权在最近 **30 天内最多解绑 2 次**、**365 天内最多解绑 6 次**（超限返回 `429 UNBIND_RATE_LIMITED` 与下次可用时间戳）；同设备重装/重登幂等刷新（不占新席位、不消耗解绑次数）。
-- **并发写队列 + 按 IP 滑动窗口限流**：所有账本写操作通过串行队列原子落盘，一般接口 `60 req/min`、敏感激活/归集/下单接口 `12 req/min`。
-- **零明文密钥落盘**：账本文件 `licenses.json` 仅存 `codeHash` / `deviceIdHash` / `huaweiPurchaseHash`（SHA-256）及 `maskSensitiveId()` 脱敏尾号。
+- **并发写队列 + 按 IP 滑动窗口限流 + 每日滚动备份**：所有账本写操作通过串行队列原子落盘，每个 UTC 自然日自动在 `<storeDir>/backups/licenses-YYYY-MM-DD.json` 写入快照并保留最近 30 天；一般接口 `60 req/min`、敏感激活/归集/下单接口 `12 req/min`。
+- **零明文密钥落盘**：账本文件 `licenses.json` 及每日备份仅存 `codeHash` / `deviceIdHash` / `guestTokenHash` / `huaweiPurchaseHash`（SHA-256）、AES-256-GCM 密文及 `maskSensitiveId()` 脱敏尾号。
 
 ---
 
@@ -43,7 +45,7 @@
 ### 构建轻量 Alpine 容器
 
 ```bash
-docker build -t pinshot-license-server:1.1.0 -f server/Dockerfile server/
+docker build -t pinshot-license-server:1.2.0 -f server/Dockerfile server/
 ```
 
 ---
@@ -51,18 +53,18 @@ docker build -t pinshot-license-server:1.1.0 -f server/Dockerfile server/
 ## 4. API 契约总览
 
 - `GET /healthz` — 健康检查、版本号、公钥指纹、记录数与订单数
-- `GET /api/v1/plans` — 4 档商业方案与防滥用策略元数据
-- `POST /api/v1/orders/create`（OneID Bearer）— 创建微信/支付宝待支付订单（`ORD-YYYYMMDD-XXXXXX`）
-- `GET /api/v1/orders/:orderId`（OneID 本人或 Admin Bearer）— 查询订单与自动入账授权状态
-- `POST /api/v1/orders/confirm`（Admin Bearer）— 幂等确认付款并自动签发绑定至下单账号
-- `POST /api/v1/webhooks/payment`（HMAC 或 Admin Bearer）— `event: "paid"` 自动发卡 / `event: "refund"` 立即撤销关联授权
+- `GET /api/v1/plans` — 4 档商业方案（含买断方案 `v2UpgradePolicy`）与防滥用策略元数据
+- `POST /api/v1/orders/create`（可选 OneID Bearer 或免登录访客）— 创建微信/支付宝待支付订单（`ORD-YYYYMMDD-XXXXXX`，访客模式一次性返回 `guestAccessToken`）
+- `GET /api/v1/orders/:orderId`（OneID 本人、访客 `X-Order-Token` / `?token=` 或 Admin Bearer）— 查询订单状态；确认付款后向合法调用方返回 `licenseCode` 供客户端自动激活
+- `POST /api/v1/orders/confirm`（Admin Bearer）— 幂等确认付款并自动签发授权（绑定账号或支持访客轮询激活）
+- `POST /api/v1/webhooks/payment`（HMAC 或 Admin Bearer）— `event: "paid"` 自动发卡 / `event: "refund"` 立即撤销关联授权并清除订单授权码
 - `POST /api/v1/iap/huawei/sync`（OneID Bearer）— 登记华为应用市场鸿蒙端内购桥接（全平台 SKU 同步跨端权益，单端 SKU 透明标注）
 - `GET /api/v1/account/entitlements`（OneID Bearer）— 查询账号下授权、绑定设备列表、剩余解绑次数及近期订单
 - `POST /api/v1/account/claim-code`（OneID Bearer）— 将未归属的独立 `PS-XXXX` 授权码归集到当前账号（拒绝跨账号抢绑）
-- `POST /api/v1/account/activate-device`（OneID Bearer）— 自动选取最优有效授权激活/刷新本机并下发 30 天租约令牌
+- `POST /api/v1/account/activate-device`（OneID Bearer）— 自动选取最优有效授权激活/刷新本机并下发 30 天离线凭证
 - `POST /api/v1/account/unbind-device`（OneID Bearer）— 远程解绑指定设备（校验 2/30 天 & 6/365 天限额）
-- `POST /api/v1/license/heartbeat` — 刷新 30 天滚动离线租约或下发远程解绑/退款撤销指令
-- `POST /api/v1/license/{issue,activate,deactivate,revoke,verify}` — 完整向后兼容的独立授权码管理接口
+- `POST /api/v1/license/heartbeat` — 刷新 30 天滚动离线有效期或下发远程解绑/退款撤销指令
+- `POST /api/v1/license/{issue,activate,deactivate,revoke,verify}` — 独立授权码管理接口（`/issue` 未提供 `deviceId` 时不返回 `offlineToken`）
 
 运行完整自动化测试：
 

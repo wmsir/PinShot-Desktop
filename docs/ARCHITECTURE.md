@@ -1,9 +1,9 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.1.1）  
-> **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)，Linux 桌面就绪  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.2.0）  
+> **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
-> **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html
+> **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
 
 ---
 
@@ -27,7 +27,7 @@ pinshot-desktop/
 │   │       ├── filename.rs     # 自定义命名模板展开与非法文件名字符清理
 │   │       ├── http_range.rs   # 纯 Rust HTTP Byte-Range 解析器（支撑 HTTP 206 MP4 拖拽播放）
 │   │       ├── pdf_export.rs   # 纯 Rust 多页 PDF 1.4 导出器（1..=50 页 /DCTDecode + 精确字节偏移 xref，支持自适应与 A4）
-│   │       └── license.rs      # Ed25519 离线授权验签 + 3 天防回拨试用评估 + 日志脱敏 mask_sensitive_id
+│   │       └── license.rs      # Ed25519 离线授权验签 + 7 天自动防回拨试用评估 + 日志脱敏 mask_sensitive_id
 │   ├── pinshot-platform/       # OS 原生能力适配层（按 target_os 条件编译）
 │   │   └── src/
 │   │       ├── common.rs       # xcap 多屏/窗口树采集、arboard 剪贴板、keyring 凭据库、dirs 下载目录、enigo 自动滚轮
@@ -94,11 +94,11 @@ pinshot-desktop/
 
 ## 4. 商业分层、Ed25519 离线授权与隐私设计
 
-- **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 1 张置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、高清录屏与转码/GIF/多图拼图。
-- **3 天全功能试用**：首次点击按需激活，通过 `keyring` 持久化至 Windows 凭据管理器 / macOS 钥匙串防止卸载重置，配合 5 分钟单调时钟水印防回拨检测。
-- **Ed25519 离线授权、FWPT OneID 2.0 账号绑定与在线服务（`server/license_server.mjs`，`https://fwpt.cn/pinshot-api`）**：
-  - **FWPT OneID 2.0 PKCE 账号体系**：客户端通过本机回环回调完成 `S256` PKCE 登录，将访问令牌与刷新令牌安全存入 OS Keyring，并自动调用 `/api/v1/account/activate-device` 与 `/api/v1/account/entitlements` 同步云端授权、归集独立授权码及远程解绑旧设备。
-  - **硬件指纹 + 30 天滚动离线租约 + 防滥用限额**：基于操作系统硬件标识（Windows `MachineGuid` / macOS `IOPlatformUUID` / Linux `machine-id`）计算单向加盐 SHA-256（`hw2-<32hex>`，原始 ID 永不落盘或传输）；在线签发的 `PINSHOT1` 令牌附带 30 天 `leaseExpiresAt` 与单调时钟防回拨保护，启动联网 6 秒后静默心跳续期（离线绝不误撤销），远程解绑执行每授权 30 天 2 次 / 365 天 6 次滑动窗口防滥用限额。
-  - **4 档商业方案与离线兜底**：支持桌面按年（¥18/年 · 3 台）、桌面永久（¥48 · 3 台）、全平台按年（¥28/年 · 5 台）、全平台永久（¥68 · 5 台）在线下单与 Webhook 自动发卡/退款即刻撤销，并 100% 兼容纯离线 `PINSHOT1.<payload>.<sig>` 签名凭证；账本仅存 SHA-256 哈希与 `mask_sensitive_id()` 脱敏尾号，零明文密钥落盘。
-- **应用内更新检查（`check_for_updates`）**：设置页支持主动检测 `https://fwpt.cn/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），离线时优雅提示而不打扰正常使用。
+- **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 **5 张**置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、高清录屏与转码/GIF/多图拼图。
+- **7 天自动全功能试用**：首次同意隐私协议或已同意用户首次升级启动时自动激活（`ensure_auto_trial_if_eligible`），通过 `keyring` 持久化至 Windows 凭据管理器 / macOS 钥匙串防止卸载重置，配合 5 分钟单调时钟水印防回拨检测。
+- **Ed25519 离线授权、免登录访客下单与 FWPT 账号绑定（`server/license_server.mjs`，`https://fwpt.cn/pinshot-api`）**：
+  - **免登录应用内下单与自动轮询激活**：支持 `create_in_app_order` + `poll_in_app_order_status` 在应用内零登录创建微信/支付宝订单，凭一次性 `guestAccessToken`（`X-Order-Token`）轮询确认并在支付完成后自动激活本机；也支持本机回环回调完成 FWPT 账号登录、归集独立授权码与远程解绑旧设备。
+  - **硬件指纹 + 30 天滚动离线有效期 + 防共享隔离 + 每日滚动备份**：基于操作系统硬件标识计算单向加盐 SHA-256（`hw2-<32hex>`），在线激活签发 30 天滚动离线凭证（启动联网 6 秒后静默心跳续期）；`/api/v1/license/issue` 仅在显式提供 `deviceId` 时签发设备绑定 `offlineToken`，账本写入自动维护 30 天每日滚动备份（`<storeDir>/backups/licenses-YYYY-MM-DD.json`）。
+  - **4 档商业方案与 v2 升级承诺**：支持桌面按年（¥18/年 · 3 台）、桌面 v1.x 永久（¥48 · 3 台，v2 大版本 5 折升级）、全平台按年（¥28/年 · 5 台）、全平台 v1.x 永久（¥68 · 5 台，v2 大版本 5 折升级），Webhook 自动发卡与退款即刻撤销，零明文密钥落盘。
+- **真实 Minisign 签名应用内自动更新（`check_for_updates` + `install_app_update`）**：设置页支持主动检测 `https://fwpt.cn/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），并集成 `tauri-plugin-updater`（公钥 `629CC0F0254C48E0`，`createUpdaterArtifacts: true`）实现一键下载验签、安装并重启。
 - **零遥测与本地诊断**：所有截图、标注、历史、OCR 与转化漏斗计数仅存本地；CrashGuard 仅在本地记录经路径/邮箱/密钥脱敏的异常摘要，供用户主动复制反馈至 `admin@fwpt.cn`。

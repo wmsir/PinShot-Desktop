@@ -51,16 +51,16 @@ Pop-Location
 
 未配置签名 Secrets 时，流水线自动降级为社区未签名构建（跳过 `createUpdaterArtifacts` 报错，保证 CI 始终可产出安装包）；正式面向公众分发前，请按需在 GitHub Repository Secrets 中配置以下密钥：
 
-### 3.1 Tauri v2 自动更新签名密钥（推荐优先配置）
-使用 Tauri CLI 离线生成一对 Ed25519 更新密钥：
+### 3.1 Tauri v2 自动更新签名密钥（v1.2.0 已启用生产 Minisign 密钥 `629CC0F0254C48E0`）
+使用 Tauri CLI 离线生成一对 Ed25519/Minisign 更新密钥：
 ```bash
 npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 ```
-1. 将生成的**公钥**写入 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
+1. `src-tauri/tauri.conf.json` 已开启 `bundle.createUpdaterArtifacts: true` 并内置生产 Minisign 公钥 `629CC0F0254C48E0`（`plugins.updater.pubkey`）。
 2. 在 GitHub Secrets 中配置：
    - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件完整文本。
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥口令（如未设口令可留空）。
-3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/downloads/pinshot-desktop/`，应用内设置页「检查更新」（`check_for_updates`）与 Tauri v2 增量更新即可直接生效。
+3. 发布完成后，将 Release 中的 `latest.json` 与对应平台签名更新包（`.nsis.zip` / `.app.tar.gz` + `.sig`）同步至 `https://fwpt.cn/downloads/pinshot-desktop/`，应用内设置页「检查更新」（`check_for_updates`）与「立即安装更新」（`install_app_update`）即可直接完成下载验签、安装与重启。
 
 ### 3.2 Windows EV / OV 代码签名（消除 SmartScreen 拦截）
 支持以下两种主流方式：
@@ -94,14 +94,14 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 3. **授权载荷与安全规范**：
    - 永久买断（`pro_lifetime`，默认展示 `¥48`，含 v1.x 全版本更新）：签发 `tier = "pro_lifetime"`、`expiresAt = 0`。
    - 按年订阅（`pro_yearly`，默认展示 `¥18 / 年`）：必须签发有效毫秒时间戳 `expiresAt > issuedAt`（服务端与客户端均严格拒绝缺失 `expiresAt` 的年度授权）。
-   - 磁盘账本仅存 SHA-256 哈希与脱敏尾号，采用临时文件 + `rename` 原子写入。
-4. **售后与退款**：用户通过 `admin@fwpt.cn` 提交订单号与设备脱敏 ID 后，工作日在 2 个工作日内核实并通过 `POST /api/v1/license/revoke` 办理退款撤销；官网介绍与隐私条款见 https://fwpt.cn/pinshot.html 与 https://fwpt.cn/pinshot-privacy.html。
+   - 磁盘账本仅存 SHA-256 哈希、AES-256-GCM 密文与脱敏尾号，采用临时文件 + `rename` 原子写入，并自动保留最近 30 天每日滚动备份（`<storeDir>/backups/licenses-YYYY-MM-DD.json`）。
+4. **售后与退款**：用户通过 `admin@fwpt.cn` 提交订单号与设备脱敏 ID 后，工作日在 2 个工作日内核实并通过 `POST /api/v1/license/revoke` 办理退款撤销；官网介绍、隐私条款与用户协议见 https://fwpt.cn/pinshot.html 、https://fwpt.cn/pinshot-privacy.html 与 https://fwpt.cn/pinshot-terms.html 。
 
 ---
 
 ## 5. 发版前 Checklist
 
-- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.1.1`）完全一致，且 `DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`。
+- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.2.0`）完全一致，`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。

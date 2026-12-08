@@ -5,7 +5,10 @@
     activateLicenseOnline,
     claimLicenseCodeToAccount,
     closePaywall,
+    copyTextToClipboard,
+    createInAppOrder,
     deactivateDeviceLicense,
+    getDeviceRequestCode,
     getEntitlementStatus,
     getFwptAccountProfile,
     getLocalFunnelMetrics,
@@ -14,12 +17,14 @@
     loginFwptAccount,
     logoutFwptAccount,
     openExternalUrl,
+    pollInAppOrderStatus,
     startFreeTrial,
     subscribeEvent,
     syncFwptAccountLicense,
     unbindAccountDevice,
   } from '../lib/api';
   import {
+    TRIAL_DURATION_DAYS,
     createDefaultEntitlementStatus,
     createDefaultFwptAccountProfile,
     type AccountEntitlementsSnapshot,
@@ -49,19 +54,34 @@
   let notice = $state('');
   let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function scheduleAutoClose(): void {
+  function scheduleAutoClose(delayMs: number = 450): void {
     if (autoCloseTimer) clearTimeout(autoCloseTimer);
     autoCloseTimer = setTimeout(() => {
       void closePaywall();
-    }, 450);
+    }, delayMs);
   }
 
-  const TRIGGER_LABELS: Record<ProFeatureKey, string> = {
-    unlimited_pin: '无限桌面置顶贴图',
-    long_screenshot: '滚动长截图拼接',
-    advanced_annotation: '高级标注 / 截图美化',
-    offline_ocr: '0 MB 系统离线 OCR 与智能脱敏',
-    screen_record: '原生硬件录屏、转码与区域 GIF',
+  const TRIGGER_DETAILS: Record<ProFeatureKey, { title: string; value: string }> = {
+    unlimited_pin: {
+      title: '不限张数置顶贴图与分组管理',
+      value: '免费版已支持同时 5 张贴图；升级专业版即可开启无限张悬浮对照、贴图分组与鼠标穿透。',
+    },
+    long_screenshot: {
+      title: '滚动长截图自动拼接',
+      value: '自动滚动并无缝拼接整页聊天记录、代码文档与网页长图，自动去除固定顶栏。',
+    },
+    advanced_annotation: {
+      title: '高级标注与一键截图美化',
+      value: '使用聚光灯高亮、步骤序号、圆角阴影渐变背景与自定义水印，让演示配图更出众。',
+    },
+    offline_ocr: {
+      title: '系统原生离线识字与智能敏感信息打码',
+      value: '完全在本机离线提取图片中的中英文文字，并一键精准打码手机号、身份证与银行卡号。',
+    },
+    screen_record: {
+      title: '高清录屏、快速压缩与区域 GIF',
+      value: '零插件直出高清 MP4 与区域 GIF 动图，支持多屏选择、实时音量条与多图拼图。',
+    },
   };
 
   onMount(() => {
@@ -124,10 +144,15 @@
 <div class="paywall-page">
   <header class="top-bar">
     <div>
-      <h1>升级 瞬贴 PinShot 专业版 Pro</h1>
-      {#if trigger}
+      <h1>升级 瞬贴 PinShot 专业版</h1>
+      {#if trigger && TRIGGER_DETAILS[trigger]}
+        <div class="value-banner">
+          <strong>✦ {TRIGGER_DETAILS[trigger].title}</strong>
+          <span>{TRIGGER_DETAILS[trigger].value}（解锁或关闭后，您刚才的截图选区与标注将完整保留）</span>
+        </div>
+      {:else}
         <p class="preserve-note">
-          当前触发功能：<strong>{TRIGGER_LABELS[trigger]}</strong> · 激活或关闭此页后，您的截图选区与标注将完整保留！
+          解锁无限置顶贴图、高清录屏、滚动长截图与离线识字打码 · 激活后您的当前操作将完整保留
         </p>
       {/if}
     </div>
@@ -143,7 +168,7 @@
   </header>
 
   {#if notice}
-    <div class="notice card">{notice}</div>
+    <div class="notice card" role="status">{notice}</div>
   {/if}
 
   <div class="body">
@@ -160,8 +185,8 @@
         try {
           entitlement = await startFreeTrial();
           metrics = await getLocalFunnelMetrics();
-          notice = '已成功开启 3 天免费全功能试用！正在自动返回继续刚才的操作…';
-          scheduleAutoClose();
+          notice = `已成功开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验！正在自动返回继续刚才的操作…`;
+          scheduleAutoClose(450);
         } catch (err) {
           notice = String(err);
         } finally {
@@ -173,10 +198,10 @@
         try {
           entitlement = await activateLicenseKey(key);
           metrics = await getLocalFunnelMetrics();
-          notice = '离线 Ed25519 授权码激活成功！正在自动返回继续刚才的操作…';
-          if (entitlement.isPro) scheduleAutoClose();
+          notice = '离线授权凭证激活成功！正在自动返回继续刚才的操作…';
+          if (entitlement.isPro) scheduleAutoClose(450);
         } catch (err) {
-          notice = `验签失败：${String(err)}`;
+          notice = `激活失败：${String(err)}`;
         } finally {
           activating = false;
         }
@@ -187,7 +212,7 @@
           entitlement = await activateLicenseOnline(code);
           metrics = await getLocalFunnelMetrics();
           notice = '专业版授权激活成功！正在自动返回继续刚才的操作…';
-          if (entitlement.isPro) scheduleAutoClose();
+          if (entitlement.isPro) scheduleAutoClose(450);
         } catch (err) {
           notice = `激活失败：${String(err)}`;
         } finally {
@@ -201,7 +226,7 @@
           if (accountProfile.loggedIn) {
             accountSnapshot = null;
           }
-          notice = '已解绑当前设备授权（可用于换机转移）。';
+          notice = '已解绑当前电脑授权（可用于换机转移）。';
         } catch (err) {
           notice = `解绑失败：${String(err)}`;
         } finally {
@@ -217,12 +242,12 @@
           entitlement = snap.entitlement;
           metrics = await getLocalFunnelMetrics();
           if (snap.entitlement.isPro) {
-            notice = 'FWPT 账号专业版授权已自动同步并解锁！正在自动返回继续刚才的操作…';
-            scheduleAutoClose();
+            notice = '官方账号专业版授权已自动同步并解锁！正在自动返回继续刚才的操作…';
+            scheduleAutoClose(450);
           } else {
             notice =
               snap.message ||
-              `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权，可直接在线购买或认领激活码。`;
+              `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权，可直接免登录快速购买或归集授权码。`;
           }
         } catch (err) {
           notice = `登录失败：${String(err)}`;
@@ -236,7 +261,7 @@
           entitlement = await logoutFwptAccount();
           accountProfile = createDefaultFwptAccountProfile();
           accountSnapshot = null;
-          notice = '已退出 FWPT 账号。';
+          notice = '已退出官方账号。';
         } catch (err) {
           notice = `退出账号失败：${String(err)}`;
         } finally {
@@ -252,8 +277,8 @@
           entitlement = snap.entitlement;
           metrics = await getLocalFunnelMetrics();
           if (snap.entitlement.isPro) {
-            notice = '已同步 FWPT 账号专业版授权！正在自动返回继续刚才的操作…';
-            scheduleAutoClose();
+            notice = '已同步官方账号专业版授权！正在自动返回继续刚才的操作…';
+            scheduleAutoClose(450);
           } else {
             notice = snap.message || '账号授权已刷新（当前暂无生效中的专业版授权）。';
           }
@@ -272,13 +297,13 @@
           entitlement = snap.entitlement;
           metrics = await getLocalFunnelMetrics();
           if (snap.entitlement.isPro) {
-            notice = '激活码已成功认领并解锁专业版！正在自动返回继续刚才的操作…';
-            scheduleAutoClose();
+            notice = '授权码已成功归集并解锁专业版！正在自动返回继续刚才的操作…';
+            scheduleAutoClose(450);
           } else {
-            notice = snap.message || '激活码已认领至您的 FWPT 账号。';
+            notice = snap.message || '授权码已归集至您的官方账号。';
           }
         } catch (err) {
-          notice = `认领激活码失败：${String(err)}`;
+          notice = `归集授权码失败：${String(err)}`;
         } finally {
           syncingAccount = false;
         }
@@ -290,7 +315,7 @@
           accountSnapshot = snap;
           accountProfile = snap.profile;
           entitlement = snap.entitlement;
-          notice = snap.message || '已远程解绑该设备授权。';
+          notice = snap.message || '已远程解绑该电脑授权。';
         } catch (err) {
           notice = `远程解绑失败：${String(err)}`;
         } finally {
@@ -302,11 +327,32 @@
         try {
           const res = await heartbeatRefreshLease();
           entitlement = res.entitlement;
-          notice = res.message || '已静默刷新 30 天离线授权租约。';
+          notice = res.message || '已刷新当前电脑离线保护有效期。';
         } catch (err) {
-          notice = `刷新离线租约失败：${String(err)}`;
+          notice = `刷新离线保护状态失败：${String(err)}`;
         } finally {
           refreshingLease = false;
+        }
+      }}
+      onCreateInAppOrder={createInAppOrder}
+      onPollInAppOrderStatus={pollInAppOrderStatus}
+      onGetDeviceRequestCode={getDeviceRequestCode}
+      onCopyText={copyTextToClipboard}
+      onOrderPaidUnlocked={async (res) => {
+        entitlement = res.entitlement;
+        metrics = await getLocalFunnelMetrics();
+        if (res.autoActivated && !res.licenseCode) {
+          notice = '🎉 支付已确认，专业版已自动解锁！正在自动返回继续刚才的操作…';
+          scheduleAutoClose(2600);
+        } else if (res.autoActivated && res.licenseCode) {
+          notice = '🎉 支付已确认并已自动解锁！请复制保存专属授权码后点击「完成并继续使用」。';
+        } else {
+          notice = res.message || '支付已确认，请复制专属授权码完成本机激活。';
+        }
+      }}
+      onPaidDone={() => {
+        if (entitlement.isPro) {
+          void closePaywall();
         }
       }}
       onOpenUrl={openExternalUrl}
@@ -338,6 +384,27 @@
     margin: 0;
     font-size: 18px;
     font-weight: 800;
+  }
+
+  .value-banner {
+    margin-top: 6px;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    background: var(--brand-soft);
+    border: 1px solid var(--brand-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.5px;
+  }
+
+  .value-banner strong {
+    color: var(--brand-text);
+  }
+
+  .value-banner span {
+    color: var(--text-secondary);
+    font-size: 12px;
   }
 
   .preserve-note {

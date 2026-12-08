@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { frameUrl, mediaUrl, packBinaryCommandPayload } from '../api';
@@ -6,8 +6,10 @@ import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
   COMMERCIAL_PLANS,
+  DEFAULT_FREE_PIN_LIMIT,
   DEFAULT_HOTKEYS,
   DEFAULT_LICENSE_SERVER_URL,
+  TRIAL_DURATION_DAYS,
   buildPlanCheckoutUrl,
   createDefaultAppSettings,
   formatDurationMmSs,
@@ -38,7 +40,7 @@ describe('api.ts contract & UI compliance', () => {
     const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
 
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
-    expect(invoked.length).toBeGreaterThanOrEqual(84);
+    expect(invoked.length).toBeGreaterThanOrEqual(88);
 
     const handlerStart = libRs.indexOf('tauri::generate_handler![');
     expect(handlerStart).toBeGreaterThan(0);
@@ -80,7 +82,7 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('beautify_binary_preview');
     // v1.0.5 Eyedropper Swatch Management
     expect(invoked).toContain('delete_color_swatch');
-    // v1.1.0 FWPT OneID Account Binding, Device Unbind & 30-Day Offline Lease
+    // v1.1.0 FWPT Account Binding, Device Unbind & 30-Day Offline Lease
     expect(invoked).toContain('login_fwpt_account');
     expect(invoked).toContain('logout_fwpt_account');
     expect(invoked).toContain('get_fwpt_account_profile');
@@ -88,6 +90,11 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('claim_license_code_to_account');
     expect(invoked).toContain('unbind_account_device');
     expect(invoked).toContain('heartbeat_refresh_lease');
+    // v1.2.0 In-App Guest Checkout, Device Request Code & Auto-Updater
+    expect(invoked).toContain('create_in_app_order');
+    expect(invoked).toContain('poll_in_app_order_status');
+    expect(invoked).toContain('get_device_request_code');
+    expect(invoked).toContain('install_app_update');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -145,7 +152,9 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.1.1');
+    expect(APP_VERSION).toBe('1.2.0');
+    expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
+    expect(TRIAL_DURATION_DAYS).toBe(7);
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy ¥15 pricing across ui/src', () => {
@@ -243,5 +252,27 @@ describe('api.ts contract & UI compliance', () => {
     expect(recordFull?.label).toBe('全屏录屏（开始/停止）');
     expect(recordRegion?.shortcut).toBe('Alt+Shift+R');
     expect(recordRegion?.label).toBe('区域录屏');
+  });
+
+  it('keeps consumer purchase & paywall surfaces free of cryptographic/protocol jargon', () => {
+    const jargonRe = /Ed25519|PKCE|OneID|验签|租约/i;
+    const paywallSrc = readFileSync(resolve(__dirname, '../../views/PaywallView.svelte'), 'utf8');
+    const proTabSrc = readFileSync(resolve(__dirname, '../../components/ProMembershipTab.svelte'), 'utf8');
+    expect(paywallSrc, 'Jargon leaked in PaywallView.svelte').not.toMatch(jargonRe);
+    expect(proTabSrc, 'Jargon leaked in ProMembershipTab.svelte').not.toMatch(jargonRe);
+
+    for (const plan of COMMERCIAL_PLANS) {
+      expect(plan.desc).not.toMatch(/Linux|Ed25519|租约|OneID/i);
+      if (plan.tier === 'pro_lifetime') {
+        expect(plan.v2UpgradePolicy).toContain('5 折');
+      }
+    }
+
+    const portalPath = resolve(__dirname, '../../../../../index/pinshot.html');
+    if (existsSync(portalPath)) {
+      const portalSrc = readFileSync(portalPath, 'utf8');
+      expect(portalSrc, 'Jargon leaked in index/pinshot.html').not.toMatch(jargonRe);
+      expect(portalSrc, 'Linux leaked in index/pinshot.html').not.toMatch(/\bLinux\b/i);
+    }
   });
 });

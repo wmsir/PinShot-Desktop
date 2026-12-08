@@ -724,6 +724,7 @@ pub fn run() {
 
             if consented {
                 let managed = app.state::<AppState>();
+                let _ = managed.ensure_auto_trial_if_eligible();
                 let _ = apply_registered_hotkeys(app.handle(), &managed);
                 if std::env::args().any(|arg| arg == "--minimized") {
                     windows::hide_main_window(app.handle());
@@ -908,6 +909,9 @@ pub fn run() {
             commands::license::claim_license_code_to_account,
             commands::license::unbind_account_device,
             commands::license::heartbeat_refresh_lease,
+            commands::license::create_in_app_order,
+            commands::license::poll_in_app_order_status,
+            commands::license::get_device_request_code,
             commands::license::open_paywall,
             commands::license::close_paywall,
             commands::license::get_paywall_trigger,
@@ -933,6 +937,7 @@ pub fn run() {
             commands::settings::show_main_window,
             commands::settings::exit_application,
             commands::settings::check_for_updates,
+            commands::settings::install_app_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running 瞬贴 PinShot Desktop");

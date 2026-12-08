@@ -38,6 +38,8 @@ import {
   type HotkeyAction,
   type HotkeyBinding,
   type HotkeyRegistrationReport,
+  type InAppOrderSnapshot,
+  type InAppOrderStatusResult,
   type LeaseHeartbeatResult,
   type LocalFunnelMetrics,
   type MultiStitchOptions,
@@ -1012,11 +1014,66 @@ export async function heartbeatRefreshLease(): Promise<LeaseHeartbeatResult> {
       refreshed: false,
       revoked: false,
       leaseExpiresAt: 0,
-      message: '预览模式无需刷新租约',
+      message: '预览模式无需刷新离线授权',
       entitlement: createDefaultEntitlementStatus(),
     };
   }
   return invoke<LeaseHeartbeatResult>('heartbeat_refresh_lease');
+}
+
+export async function createInAppOrder(
+  planId: string,
+  payChannel: 'wechat' | 'alipay',
+  contactEmail?: string
+): Promise<InAppOrderSnapshot> {
+  if (!isTauriRuntime()) {
+    const now = Date.now();
+    return {
+      orderId: `ORD-PREVIEW-${String(now).slice(-6)}`,
+      planId,
+      planName: '永久买断版',
+      amountYuan: '48.00',
+      payChannel,
+      status: 'pending',
+      guestAccessToken: 'preview-token',
+      paymentTip: '扫码支付并备注订单号，确认后自动激活本机专业版',
+      createdAt: now,
+      expiresAt: now + 30 * 60 * 1000,
+    };
+  }
+  return invoke<InAppOrderSnapshot>('create_in_app_order', {
+    planId,
+    payChannel,
+    contactEmail: contactEmail?.trim() ? contactEmail.trim() : null,
+  });
+}
+
+export async function pollInAppOrderStatus(
+  orderId: string,
+  guestToken?: string
+): Promise<InAppOrderStatusResult> {
+  if (!isTauriRuntime()) {
+    return {
+      orderId,
+      status: 'pending',
+      paid: false,
+      autoActivated: false,
+      licenseCode: '',
+      message: '等待支付确认中…',
+      entitlement: createDefaultEntitlementStatus(),
+    };
+  }
+  return invoke<InAppOrderStatusResult>('poll_in_app_order_status', {
+    orderId,
+    guestToken: guestToken?.trim() ? guestToken.trim() : null,
+  });
+}
+
+export async function getDeviceRequestCode(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return 'hw2-preview000000000000000000000000';
+  }
+  return invoke<string>('get_device_request_code');
 }
 
 export async function openPaywall(
@@ -1166,6 +1223,13 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');
+}
+
+export async function installAppUpdate(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return '预览模式不支持自动安装更新';
+  }
+  return invoke<string>('install_app_update');
 }
 
 export async function showMainWindow(): Promise<void> {

@@ -4,8 +4,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use pinshot_core::{
     canonical_feature_tier_matrix, is_safe_http_url, verify_license_token,
     AccountEntitlementsSnapshot, AccountLicenseSummary, EntitlementStatus, FeatureTierSpec,
-    FwptAccountProfile, LeaseHeartbeatResult, LocalFunnelMetrics, ProFeatureKey, APP_VERSION,
-    DEFAULT_FWPT_AUTH_ISSUER, DEFAULT_FWPT_CLIENT_ID, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
+    FwptAccountProfile, InAppOrderSnapshot, InAppOrderStatusResult, LeaseHeartbeatResult,
+    LocalFunnelMetrics, ProFeatureKey, APP_VERSION, DEFAULT_FWPT_AUTH_ISSUER,
+    DEFAULT_FWPT_CLIENT_ID, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
 };
 use pinshot_platform::{describe_local_device_label, now_epoch_ms};
 use serde::{Deserialize, Serialize};
@@ -175,6 +176,66 @@ struct LeaseHeartbeatApiResponse {
     max_devices: Option<u32>,
     reason: Option<String>,
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateOrderApiRequest<'a> {
+    plan_id: &'a str,
+    pay_channel: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact_email: Option<&'a str>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ServerOrderPayload {
+    order_id: String,
+    plan_id: String,
+    plan_name: String,
+    amount_yuan: Option<serde_json::Value>,
+    pay_channel: String,
+    status: String,
+    guest_access_token: Option<String>,
+    payment_tip: Option<String>,
+    payment_instruction: Option<String>,
+    license_code: Option<String>,
+    created_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct CreateOrderApiResponse {
+    ok: bool,
+    guest_access_token: Option<String>,
+    order: Option<ServerOrderPayload>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GetOrderApiResponse {
+    ok: bool,
+    order: Option<ServerOrderPayload>,
+    license_code: Option<String>,
+    error: Option<String>,
+}
+
+fn format_amount_yuan(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                format!("{i}.00")
+            } else if let Some(f) = n.as_f64() {
+                format!("{f:.2}")
+            } else {
+                n.to_string()
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 fn sha256_hex(raw: &str) -> String {
@@ -381,11 +442,11 @@ async fn wait_for_loopback_auth_code(
         if got_state != expected_state {
             let html = callback_result_html(
                 "安全校验失败",
-                "登录回调状态码（state）不匹配，请回到瞬贴 PinShot 重新发起登录。",
+                "登录安全校验未通过，请回到瞬贴 PinShot 重新发起登录。",
                 false,
             );
             write_callback_http_response(&mut socket, "400 Bad Request", &html).await;
-            return Err("登录回调状态校验失败（state 不匹配），请重试".to_string());
+            return Err("登录安全校验未通过，请重新发起登录".to_string());
         }
 
         let code = params
@@ -490,14 +551,14 @@ async fn ensure_fresh_access_token(app: &AppHandle) -> Result<StoredFwptAccountS
             .error_description
             .or(parsed.error)
             .unwrap_or_else(|| format!("HTTP {status}"));
-        return Err(format!("刷新 FWPT 账号令牌失败: {detail}"));
+        return Err(format!("刷新 FWPT 账号登录状态失败: {detail}"));
     }
 
     let access_token = parsed
         .access_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "认证中心未返回有效的 access_token".to_string())?;
+        .ok_or_else(|| "登录服务未返回有效凭据，请重新登录".to_string())?;
     let refresh_token = parsed
         .refresh_token
         .map(|s| s.trim().to_string())
@@ -602,7 +663,7 @@ async fn sync_account_and_auto_activate(
                     Ok(())
                 })
                 .await
-                .map_err(|e| format!("写入本地授权令牌线程异常: {e}"))??;
+                .map_err(|e| format!("保存本地授权信息异常: {e}"))??;
             }
         } else if !act_body.has_active_license {
             // If current local token belongs to this same account (revoked/expired), clear it cleanly
@@ -755,46 +816,40 @@ pub async fn deactivate_license_key(app: AppHandle) -> Result<EntitlementStatus,
     Ok(status)
 }
 
-/// Activates a license code online against the configured `licenseServerUrl` (receiving a
-/// device-bound Ed25519 `PINSHOT1.*` token and verifying it locally), or falls back seamlessly
-/// to 100% offline Ed25519 verification when a signed `PINSHOT1.*` token is supplied directly.
-#[tauri::command]
-pub async fn activate_license_online(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    license_code: String,
+async fn activate_license_online_internal(
+    app: &AppHandle,
+    license_code: &str,
 ) -> Result<EntitlementStatus, String> {
     let trimmed = license_code.trim().to_string();
     if trimmed.is_empty() {
-        return Err("请输入有效的授权码或离线签名激活令牌".to_string());
+        return Err("请输入有效的授权码或离线激活文件".to_string());
     }
 
-    // Direct offline Ed25519 token path (works 100% offline with zero network calls)
+    // Direct offline signed token path (works 100% offline with zero network calls)
     let token_prefix = format!("{LICENSE_PREFIX}.");
     if trimmed.starts_with(&token_prefix) {
         let app_bg = app.clone();
-        let tok = trimmed.clone();
         let status =
             tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
-                app_bg.state::<AppState>().activate_license(&tok)
+                app_bg.state::<AppState>().activate_license(&trimmed)
             })
             .await
-            .map_err(|e| format!("离线验签线程异常: {e}"))??;
+            .map_err(|e| format!("离线激活校验异常: {e}"))??;
         let _ = app.emit("entitlement-updated", &status);
         return Ok(status);
     }
 
-    let server_url = state.effective_license_server_url();
-    if !is_safe_http_url(&server_url) {
-        return Err("在线授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
-    }
-
-    let app_dev = app.clone();
-    let device_id = tauri::async_runtime::spawn_blocking(move || {
-        app_dev.state::<AppState>().get_or_init_device_id()
+    let app_ctx = app.clone();
+    let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        (st.effective_license_server_url(), st.get_or_init_device_id())
     })
     .await
-    .map_err(|e| format!("获取设备标识线程异常: {e}"))?;
+    .map_err(|e| format!("获取本机识别信息异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
 
     let endpoint = format!("{}/api/v1/license/activate", server_url.trim_end_matches('/'));
     let device_label = describe_local_device_label();
@@ -811,13 +866,13 @@ pub async fn activate_license_online(
         .json(&req_body)
         .send()
         .await
-        .map_err(|e| format!("无法连接在线授权服务器，请检查网络或改用离线 PINSHOT1 令牌 ({e})"))?;
+        .map_err(|e| format!("无法连接授权服务，请检查网络连接后重试 ({e})"))?;
 
     let http_status = resp.status();
     let body: OnlineActivateResponse = resp
         .json()
         .await
-        .map_err(|e| format!("解析在线授权服务器响应失败 (HTTP {http_status}): {e}"))?;
+        .map_err(|e| format!("解析授权服务响应失败 (HTTP {http_status}): {e}"))?;
 
     if !http_status.is_success() || !body.ok {
         return Err(body
@@ -832,9 +887,9 @@ pub async fn activate_license_online(
         .or(body.offline_token)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "授权服务器未返回有效签名令牌".to_string())?;
+        .ok_or_else(|| "授权服务未返回有效的激活信息，请稍后重试".to_string())?;
 
-    // Always verify Ed25519 signature & device binding locally against DEFAULT_LICENSE_PUBLIC_KEY
+    // Always verify cryptographic signature & device binding locally against DEFAULT_LICENSE_PUBLIC_KEY
     let app_bg = app.clone();
     let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
         let st = app_bg.state::<AppState>();
@@ -843,9 +898,302 @@ pub async fn activate_license_online(
         Ok(status)
     })
     .await
-    .map_err(|e| format!("保存授权信息线程异常: {e}"))??;
+    .map_err(|e| format!("保存授权信息异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
+}
+
+/// Activates a license code online against the configured `licenseServerUrl` (receiving a
+/// device-bound signed token and verifying it locally), or falls back seamlessly
+/// to 100% offline verification when a signed offline credential is supplied directly.
+#[tauri::command]
+pub async fn activate_license_online(
+    app: AppHandle,
+    license_code: String,
+) -> Result<EntitlementStatus, String> {
+    activate_license_online_internal(&app, &license_code).await
+}
+
+/// Creates a WeChat/Alipay checkout order in-app. Uses the logged-in FWPT account when
+/// signed in, or creates a zero-login guest order with a single-session access token.
+#[tauri::command]
+pub async fn create_in_app_order(
+    app: AppHandle,
+    plan_id: String,
+    pay_channel: String,
+    contact_email: Option<String>,
+) -> Result<InAppOrderSnapshot, String> {
+    let clean_plan = plan_id.trim().to_string();
+    let clean_channel = pay_channel.trim().to_ascii_lowercase();
+    if clean_plan.is_empty() {
+        return Err("请选择需要购买的方案".to_string());
+    }
+    if clean_channel != "wechat" && clean_channel != "alipay" {
+        return Err("请选择微信或支付宝支付方式".to_string());
+    }
+
+    let app_url = app.clone();
+    let server_url = tauri::async_runtime::spawn_blocking(move || {
+        app_url.state::<AppState>().effective_license_server_url()
+    })
+    .await
+    .map_err(|e| format!("读取授权服务地址异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+
+    let maybe_session = ensure_fresh_access_token(&app).await.ok();
+    let clean_email = contact_email
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let endpoint = format!("{}/api/v1/orders/create", server_url.trim_end_matches('/'));
+    let client = build_http_client(12)?;
+    let req_body = CreateOrderApiRequest {
+        plan_id: &clean_plan,
+        pay_channel: &clean_channel,
+        contact_email: clean_email.as_deref(),
+    };
+    let mut req = client.post(endpoint).json(&req_body);
+    if let Some(ref session) = maybe_session {
+        req = req.bearer_auth(&session.access_token);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("无法连接订单服务，请检查网络连接后重试 ({e})"))?;
+
+    let status = resp.status();
+    let body: CreateOrderApiResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析订单响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() || !body.ok {
+        return Err(body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("创建订单失败 (HTTP {status})")));
+    }
+
+    let order = body
+        .order
+        .ok_or_else(|| "服务器未返回订单信息，请稍后重试".to_string())?;
+    let guest_access_token = body
+        .guest_access_token
+        .or(order.guest_access_token)
+        .unwrap_or_default();
+    let payment_tip = order
+        .payment_tip
+        .or(order.payment_instruction)
+        .unwrap_or_default();
+
+    Ok(InAppOrderSnapshot {
+        order_id: order.order_id,
+        plan_id: order.plan_id,
+        plan_name: order.plan_name,
+        amount_yuan: format_amount_yuan(order.amount_yuan.as_ref()),
+        pay_channel: order.pay_channel,
+        status: order.status,
+        guest_access_token,
+        payment_tip,
+        created_at: order.created_at,
+        expires_at: order.expires_at,
+    })
+}
+
+/// Polls an in-app checkout order status (supporting both logged-in FWPT accounts and
+/// guest `X-Order-Token` orders) and automatically activates Pro once confirmed paid.
+#[tauri::command]
+pub async fn poll_in_app_order_status(
+    app: AppHandle,
+    order_id: String,
+    guest_token: Option<String>,
+) -> Result<InAppOrderStatusResult, String> {
+    let clean_order_id = order_id.trim().to_string();
+    if clean_order_id.is_empty() {
+        return Err("缺少有效的订单号".to_string());
+    }
+    let clean_guest_token = guest_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let app_url = app.clone();
+    let server_url = tauri::async_runtime::spawn_blocking(move || {
+        app_url.state::<AppState>().effective_license_server_url()
+    })
+    .await
+    .map_err(|e| format!("读取授权服务地址异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+
+    let maybe_session = ensure_fresh_access_token(&app).await.ok();
+    if maybe_session.is_none() && clean_guest_token.is_none() {
+        return Err("请先登录 FWPT 账号或重新发起订单后再查询状态".to_string());
+    }
+
+    let endpoint = format!(
+        "{}/api/v1/orders/{}",
+        server_url.trim_end_matches('/'),
+        percent_encode_query_component(&clean_order_id)
+    );
+    let client = build_http_client(10)?;
+    let mut req = client.get(endpoint);
+    if let Some(ref session) = maybe_session {
+        req = req.bearer_auth(&session.access_token);
+    }
+    if let Some(ref token) = clean_guest_token {
+        req = req.header("X-Order-Token", token.as_str());
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("查询订单状态失败，请检查网络连接 ({e})"))?;
+
+    let http_status = resp.status();
+    let body: GetOrderApiResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析订单状态响应失败 (HTTP {http_status}): {e}"))?;
+    if !http_status.is_success() || !body.ok {
+        return Err(body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("查询订单状态失败 (HTTP {http_status})")));
+    }
+
+    let order = body
+        .order
+        .ok_or_else(|| "未查询到对应的订单记录".to_string())?;
+    let resolved_order_id = if order.order_id.is_empty() {
+        clean_order_id
+    } else {
+        order.order_id
+    };
+    let order_status = order.status;
+    let paid = order_status == "paid";
+    let license_code = body
+        .license_code
+        .or(order.license_code)
+        .unwrap_or_default();
+
+    if paid {
+        if maybe_session.is_some() {
+            match sync_account_and_auto_activate(&app).await {
+                Ok(snap) if snap.entitlement.is_pro => {
+                    return Ok(InAppOrderStatusResult {
+                        order_id: resolved_order_id,
+                        status: order_status,
+                        paid: true,
+                        auto_activated: true,
+                        license_code,
+                        message: "支付已确认，已自动为您解锁专业版！".to_string(),
+                        entitlement: snap.entitlement,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if !license_code.trim().is_empty() {
+            match activate_license_online_internal(&app, &license_code).await {
+                Ok(ent) if ent.is_pro => {
+                    return Ok(InAppOrderStatusResult {
+                        order_id: resolved_order_id,
+                        status: order_status,
+                        paid: true,
+                        auto_activated: true,
+                        license_code,
+                        message: "支付已确认，本机已自动解锁专业版！请妥善保存授权码。".to_string(),
+                        entitlement: ent,
+                    });
+                }
+                Ok(ent) => {
+                    return Ok(InAppOrderStatusResult {
+                        order_id: resolved_order_id,
+                        status: order_status,
+                        paid: true,
+                        auto_activated: false,
+                        license_code,
+                        message: "支付已确认，请使用授权码完成激活".to_string(),
+                        entitlement: ent,
+                    });
+                }
+                Err(err) => {
+                    let app_ent = app.clone();
+                    let ent = tauri::async_runtime::spawn_blocking(move || {
+                        app_ent.state::<AppState>().resolve_entitlement_status()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    return Ok(InAppOrderStatusResult {
+                        order_id: resolved_order_id,
+                        status: order_status,
+                        paid: true,
+                        auto_activated: false,
+                        license_code,
+                        message: format!("支付已确认，自动激活暂未完成（{err}），您可复制授权码手动激活"),
+                        entitlement: ent,
+                    });
+                }
+            }
+        }
+
+        let app_ent = app.clone();
+        let ent = tauri::async_runtime::spawn_blocking(move || {
+            app_ent.state::<AppState>().resolve_entitlement_status()
+        })
+        .await
+        .unwrap_or_default();
+        return Ok(InAppOrderStatusResult {
+            order_id: resolved_order_id,
+            status: order_status,
+            paid: true,
+            auto_activated: ent.is_pro,
+            license_code,
+            message: "支付已确认，请点击「同步账号授权」完成本机激活".to_string(),
+            entitlement: ent,
+        });
+    }
+
+    let app_ent = app.clone();
+    let entitlement = tauri::async_runtime::spawn_blocking(move || {
+        app_ent.state::<AppState>().resolve_entitlement_status()
+    })
+    .await
+    .unwrap_or_default();
+
+    let message = match order_status.as_str() {
+        "refunded" => "该订单已办理退款".to_string(),
+        "cancelled" => "该订单已取消".to_string(),
+        _ => "等待支付核验中，确认后将自动为您解锁专业版…".to_string(),
+    };
+
+    Ok(InAppOrderStatusResult {
+        order_id: resolved_order_id,
+        status: order_status,
+        paid: false,
+        auto_activated: false,
+        license_code: String::new(),
+        message,
+        entitlement,
+    })
+}
+
+/// Returns the local hardware-derived device request code used for offline/enterprise
+/// device-bound license issuance.
+#[tauri::command]
+pub async fn get_device_request_code(app: AppHandle) -> Result<String, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().get_or_init_device_id()
+    })
+    .await
+    .map_err(|e| format!("获取本机识别码异常: {e}"))
 }
 
 /// Unbinds the current device from the online license server (best-effort) and clears
@@ -974,26 +1322,26 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
         .json(&token_req)
         .send()
         .await
-        .map_err(|e| format!("向 FWPT 认证中心交换令牌失败 ({e})"))?;
+        .map_err(|e| format!("连接 FWPT 登录服务失败，请检查网络 ({e})"))?;
 
     let status = resp.status();
     let body: OneIdTokenResponse = resp
         .json()
         .await
-        .map_err(|e| format!("解析 FWPT 认证响应失败 (HTTP {status}): {e}"))?;
+        .map_err(|e| format!("解析 FWPT 登录响应失败 (HTTP {status}): {e}"))?;
     if !status.is_success() {
         let msg = body
             .error_description
             .or(body.error)
             .unwrap_or_else(|| format!("HTTP {status}"));
-        return Err(format!("FWPT 账号令牌交换失败: {msg}"));
+        return Err(format!("FWPT 账号登录失败: {msg}"));
     }
 
     let access_token = body
         .access_token
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "FWPT 认证中心未返回有效的 access_token".to_string())?;
+        .ok_or_else(|| "FWPT 登录服务未返回有效凭据，请重试".to_string())?;
     let refresh_token = body
         .refresh_token
         .map(|s| s.trim().to_string())
@@ -1237,14 +1585,14 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
             (consented, tok, dev, url, ent)
         })
         .await
-        .map_err(|e| format!("读取本地租约信息线程异常: {e}"))?;
+        .map_err(|e| format!("读取本地授权信息异常: {e}"))?;
 
     let Some(license_token) = stored_token else {
         return Ok(LeaseHeartbeatResult {
             refreshed: false,
             revoked: false,
             lease_expires_at: current_ent.lease_expires_at,
-            message: "当前设备尚无待续期的签名授权令牌".to_string(),
+            message: "当前设备暂无待刷新的专业版授权".to_string(),
             entitlement: current_ent,
         });
     };
@@ -1254,7 +1602,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
             refreshed: false,
             revoked: false,
             lease_expires_at: current_ent.lease_expires_at,
-            message: "保持本地签名授权状态".to_string(),
+            message: "已保持本地离线授权状态".to_string(),
             entitlement: current_ent,
         });
     }
@@ -1270,7 +1618,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 refreshed: false,
                 revoked: false,
                 lease_expires_at: current_ent.lease_expires_at,
-                message: "离线模式：继续使用本地 30 天签名租约".to_string(),
+                message: "当前处于离线状态，继续使用本地 30 天离线授权".to_string(),
                 entitlement: current_ent,
             });
         }
@@ -1290,7 +1638,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 refreshed: false,
                 revoked: false,
                 lease_expires_at: current_ent.lease_expires_at,
-                message: "当前处于离线或弱网状态，继续使用本地 30 天签名租约".to_string(),
+                message: "当前处于离线或弱网状态，继续使用本地 30 天离线授权".to_string(),
                 entitlement: current_ent,
             });
         }
@@ -1302,7 +1650,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
             revoked: false,
             lease_expires_at: current_ent.lease_expires_at,
             message: format!(
-                "授权服务暂不可用（HTTP {}），保留本地有效租约",
+                "授权服务暂不可用（HTTP {}），保留当前离线授权",
                 resp.status()
             ),
             entitlement: current_ent,
@@ -1316,7 +1664,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 refreshed: false,
                 revoked: false,
                 lease_expires_at: current_ent.lease_expires_at,
-                message: "租约响应解析异常，保留本地有效租约".to_string(),
+                message: "授权同步响应异常，保留当前离线授权".to_string(),
                 entitlement: current_ent,
             });
         }
@@ -1329,7 +1677,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
             lease_expires_at: current_ent.lease_expires_at,
             message: body
                 .error
-                .unwrap_or_else(|| "租约校验未完成，保留本地有效租约".to_string()),
+                .unwrap_or_else(|| "授权同步未完成，保留当前离线授权".to_string()),
             entitlement: current_ent,
         });
     }
@@ -1345,7 +1693,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 app_rev.state::<AppState>().revoke_local_license_from_server()
             })
             .await
-            .map_err(|e| format!("更新本地撤销状态线程异常: {e}"))?;
+            .map_err(|e| format!("更新本地撤销状态异常: {e}"))?;
             let _ = app.emit("entitlement-updated", &entitlement);
             Ok(LeaseHeartbeatResult {
                 refreshed: false,
@@ -1378,13 +1726,13 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                     },
                 )
                 .await
-                .map_err(|e| format!("保存续期租约线程异常: {e}"))??;
+                .map_err(|e| format!("保存刷新后的授权信息异常: {e}"))??;
                 let _ = app.emit("entitlement-updated", &entitlement);
                 return Ok(LeaseHeartbeatResult {
                     refreshed: true,
                     revoked: false,
                     lease_expires_at: entitlement.lease_expires_at.max(body.lease_expires_at),
-                    message: "离线租约已联网刷新，有效期延长 30 天".to_string(),
+                    message: "已联网同步授权，离线可用期已顺延 30 天".to_string(),
                     entitlement,
                 });
             }
@@ -1392,7 +1740,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 refreshed: false,
                 revoked: false,
                 lease_expires_at: current_ent.lease_expires_at,
-                message: "租约刷新响应缺少令牌，保留本地有效租约".to_string(),
+                message: "授权同步响应不完整，保留当前离线授权".to_string(),
                 entitlement: current_ent,
             })
         }
@@ -1402,7 +1750,7 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
             lease_expires_at: current_ent.lease_expires_at,
             message: body
                 .reason
-                .unwrap_or_else(|| "离线签名授权当前有效".to_string()),
+                .unwrap_or_else(|| "本地专业版授权当前有效".to_string()),
             entitlement: current_ent,
         }),
     }
@@ -1504,5 +1852,13 @@ mod tests {
         assert!(!html.contains("<img src=x"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("&amp; &quot;quoted&quot; &#39;single&#39;"));
+    }
+
+    #[test]
+    fn format_amount_yuan_handles_numbers_and_strings() {
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(48))), "48.00");
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(18.5))), "18.50");
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(" 68.00 "))), "68.00");
+        assert_eq!(format_amount_yuan(None), "");
     }
 }

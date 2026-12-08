@@ -17,6 +17,7 @@
     copyHistoryItem,
     copySupportDiagnostics,
     copyTextToClipboard,
+    createInAppOrder,
     createPinGroup,
     deactivateDeviceLicense,
     deleteColorSwatch,
@@ -30,6 +31,7 @@
     getActiveQrResult,
     getAppSettings,
     getColorSwatches,
+    getDeviceRequestCode,
     getEntitlementStatus,
     getFfmpegPluginStatus,
     getFwptAccountProfile,
@@ -38,6 +40,7 @@
     getPlatformPermissions,
     getPrivacyConsent,
     heartbeatRefreshLease,
+    installAppUpdate,
     installFfmpegPlugin,
     isTauriRuntime,
     listAudioInputDevices,
@@ -54,6 +57,7 @@
     pickLocalImagePath,
     pinFromClipboard,
     pinHistoryItem,
+    pollInAppOrderStatus,
     reAnnotatePin,
     reEditHistoryItem,
     rebindHotkeys,
@@ -99,6 +103,7 @@
     APP_VERSION,
     DEFAULT_PIN_GROUP_ID,
     LANDING_PAGE_URL,
+    TRIAL_DURATION_DAYS,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
     createDefaultFwptAccountProfile,
@@ -188,6 +193,7 @@
   let audioInputDevices = $state<AudioInputDeviceInfo[]>([]);
   let refreshingAudioDevices = $state(false);
   let checkingUpdate = $state(false);
+  let installingUpdate = $state(false);
   let updateResult = $state<UpdateCheckResult | null>(null);
   let activatingLicense = $state(false);
   let accountProfile = $state<FwptAccountProfile>(createDefaultFwptAccountProfile());
@@ -323,7 +329,7 @@
             entitlement = snap.entitlement;
           })
           .catch(() => {
-            // Offline startup falls back cleanly to local 30-day Ed25519 lease
+            // Offline startup falls back cleanly to local 30-day signed protection
           });
       }
 
@@ -650,6 +656,19 @@
     }
   }
 
+  async function handleInstallUpdate(): Promise<void> {
+    installingUpdate = true;
+    notify('正在下载并校验官方更新包，请稍候…');
+    try {
+      const msg = await installAppUpdate();
+      notify(msg || '更新已完成');
+    } catch (err) {
+      notify(`自动更新失败（便携版可点击「去官网手动下载」）：${errText(err)}`);
+    } finally {
+      installingUpdate = false;
+    }
+  }
+
   async function handleCloseGroupPins(groupId: string): Promise<void> {
     const targets = pins.filter((p) => p.groupId === groupId);
     for (const p of targets) {
@@ -714,7 +733,7 @@
     try {
       entitlement = await startFreeTrial();
       funnelMetrics = await getLocalFunnelMetrics();
-      notify('已激活 3 天专业版免费试用！');
+      notify(`已开启 ${TRIAL_DURATION_DAYS} 天专业版免费体验！`);
     } catch (err) {
       notify(errText(err));
     } finally {
@@ -727,9 +746,9 @@
     try {
       entitlement = await activateLicenseKey(key);
       funnelMetrics = await getLocalFunnelMetrics();
-      notify('离线 Ed25519 授权码验签成功，专业版已激活！');
+      notify('离线授权凭证激活成功，专业版已生效！');
     } catch (err) {
-      notify(`授权码验证失败：${errText(err)}`);
+      notify(`授权激活失败：${errText(err)}`);
     } finally {
       activatingLicense = false;
     }
@@ -809,7 +828,7 @@
       notify(
         snap.message ||
           (snap.entitlement.isPro
-            ? 'FWPT 账号授权与 30 天离线租约已同步更新'
+            ? '官方账号专业版授权已同步更新'
             : '账号状态已刷新（尚未检测到有效专业版授权）')
       );
     } catch (err) {
@@ -855,9 +874,9 @@
     try {
       const res = await heartbeatRefreshLease();
       entitlement = res.entitlement;
-      notify(res.message || '已静默刷新 30 天离线 Ed25519 授权租约');
+      notify(res.message || '已刷新当前电脑离线保护有效期');
     } catch (err) {
-      notify(`刷新离线租约失败：${errText(err)}`);
+      notify(`刷新离线保护状态失败：${errText(err)}`);
     } finally {
       refreshingLease = false;
     }
@@ -907,7 +926,7 @@
       id: 'eyedropper',
       icon: '🎨',
       title: '屏幕像素取色',
-      desc: '120fps 放大镜取色 · 连续取色 · WCAG 对比度',
+      desc: '丝滑放大镜取色 · 连续取色 · WCAG 对比度',
       kbd: getShortcutBadge('color_picker', 'Ctrl+Shift+C'),
       pro: false,
     },
@@ -947,15 +966,15 @@
       id: 'gif',
       icon: '🎞',
       title: '区域 GIF 动图',
-      desc: '自适应 256 色 GIF89a 动图直接生成',
+      desc: '高画质自适应 256 色 GIF 动图直接生成',
       kbd: getShortcutBadge('gif_capture', 'Ctrl+Shift+G'),
       pro: true,
     },
     {
       id: 'ocr',
       icon: '文',
-      title: '0 MB 离线 OCR',
-      desc: '系统原生离线识字 + 智能敏感信息脱敏',
+      title: '系统离线识字',
+      desc: '系统原生离线识字 + 智能敏感信息打码',
       kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
       pro: true,
     },
@@ -1050,25 +1069,25 @@
       {#if !entitlement.isPro}
         <div class="upgrade-box">
           <div class="upgrade-title">解锁全部专业能力</div>
-          <p>无限贴图 · 硬件录屏 · 滚动长截图 · 0 MB 离线 OCR</p>
+          <p>无限贴图 · 高清录屏 · 滚动长截图 · 离线识字打码</p>
           {#if trialEligible}
             <button
               type="button"
               class="btn btn-primary full"
               disabled={activatingLicense}
-              aria-label="一键开启 3 天全功能免费试用"
+              aria-label={`一键开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验`}
               onclick={handleStartTrial}
             >
-              {activatingLicense ? '开启中…' : '🎁 立即免费试用 3 天'}
+              {activatingLicense ? '开启中…' : `🎁 免费体验 ${TRIAL_DURATION_DAYS} 天`}
             </button>
           {/if}
           <button
             type="button"
             class="btn {trialEligible ? 'btn-secondary' : 'btn-primary'} full"
-            aria-label="前往专业版权益与免费试用页面"
+            aria-label="前往专业版权益与免费体验页面"
             onclick={() => (activeTab = 'pro')}
           >
-            {trialEligible ? '查看全部 Pro 权益' : '查看 Pro / 授权码'}
+            {trialEligible ? '查看全部专业版权益' : '升级专业版 / 授权码'}
           </button>
         </div>
       {:else if entitlement.tier === 'pro_trial'}
@@ -1113,21 +1132,21 @@
           </button>
         </div>
 
-        <!-- 1-Click 3-Day Full-Feature Free Trial Banner -->
+        <!-- 1-Click 7-Day Full-Feature Free Experience Banner -->
         {#if trialEligible}
           <div class="card trial-banner">
             <div class="trial-banner-text">
-              <strong>🎁 开启 3 天全功能免费试用（解锁录屏 / 长截图 / 离线 OCR / 无限贴图 / 美化 / 拼图）</strong>
-              <span>零门槛一键激活全部 Pro 功能，到期自动恢复免费版，绝不自动扣费。</span>
+              <strong>🎁 开启 {TRIAL_DURATION_DAYS} 天全功能免费体验（解锁录屏 / 长截图 / 离线识字 / 无限贴图 / 美化 / 拼图）</strong>
+              <span>免注册免绑卡一键激活全部专业功能，到期自动恢复免费版，绝不自动扣费。</span>
             </div>
             <button
               type="button"
               class="btn btn-primary"
               disabled={activatingLicense}
-              aria-label="一键开启 3 天全功能免费试用"
+              aria-label={`一键开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验`}
               onclick={handleStartTrial}
             >
-              {activatingLicense ? '激活中…' : '立即免费试用 3 天'}
+              {activatingLicense ? '激活中…' : `立即免费体验 ${TRIAL_DURATION_DAYS} 天`}
             </button>
           </div>
         {/if}
@@ -1523,7 +1542,7 @@
             </div>
             <div class="health-chip">
               <span class="dot" class:ok={permissions.nativeOcrAvailable}></span>
-              <span>0 MB 原生离线 OCR：{permissions.nativeOcrAvailable ? '可用' : '当前平台待扩展'}</span>
+              <span>系统原生离线识字：{permissions.nativeOcrAvailable ? '可用' : '当前平台待扩展'}</span>
             </div>
           </div>
         </section>
@@ -1650,6 +1669,7 @@
         {installingFfmpeg}
         {detectingFfmpeg}
         {checkingUpdate}
+        {installingUpdate}
         {updateResult}
         onUpdateSettings={handleUpdateSettings}
         onUpdateHotkey={handleUpdateHotkey}
@@ -1662,6 +1682,7 @@
         onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
         onCheckUpdate={handleCheckUpdate}
+        onInstallUpdate={handleInstallUpdate}
         onReplayOnboarding={() => (showOnboarding = true)}
         onCopyDiagnostics={async () => {
           try {
@@ -1696,6 +1717,15 @@
         onClaimLicenseCode={handleClaimLicenseCode}
         onUnbindDevice={handleUnbindDevice}
         onRefreshLease={handleRefreshLease}
+        onCreateInAppOrder={createInAppOrder}
+        onPollInAppOrderStatus={pollInAppOrderStatus}
+        onGetDeviceRequestCode={getDeviceRequestCode}
+        onCopyText={copyTextToClipboard}
+        onOrderPaidUnlocked={async (res) => {
+          entitlement = res.entitlement;
+          funnelMetrics = await getLocalFunnelMetrics();
+          notify('🎉 支付已确认，专业版已自动解锁！');
+        }}
         onOpenUrl={openExternalUrl}
       />
     {/if}
@@ -1716,10 +1746,10 @@
       showOnboarding = false;
       try {
         settings = await completeOnboarding(Boolean(startTrialNow));
-        if (startTrialNow) {
-          entitlement = await getEntitlementStatus();
-          funnelMetrics = await getLocalFunnelMetrics();
-          notify('已开启 3 天全功能免费试用，全部 Pro 能力已解锁！');
+        entitlement = await getEntitlementStatus();
+        funnelMetrics = await getLocalFunnelMetrics();
+        if (entitlement.tier === 'pro_trial') {
+          notify(`已为您开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验，全部专业功能已就绪！`);
         }
       } catch {
         // Non-fatal
@@ -1732,6 +1762,8 @@
   <PrivacyConsentModal
     onAccept={async () => {
       consent = await acceptPrivacyConsent();
+      entitlement = await getEntitlementStatus();
+      funnelMetrics = await getLocalFunnelMetrics();
       showOnboarding = !settings.onboardingCompleted;
     }}
     onDecline={exitApplication}

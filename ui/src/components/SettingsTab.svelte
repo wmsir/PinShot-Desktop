@@ -9,6 +9,7 @@
     LANDING_PAGE_URL,
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
+    TERMS_OF_SERVICE_URL,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
@@ -35,6 +36,7 @@
     installingFfmpeg?: boolean;
     detectingFfmpeg?: boolean;
     checkingUpdate?: boolean;
+    installingUpdate?: boolean;
     updateResult?: UpdateCheckResult | null;
     onUpdateSettings: (next: AppSettings) => void;
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
@@ -47,6 +49,7 @@
     onPickFfmpegBinary?: () => Promise<string | null>;
     onUninstallFfmpeg: () => void;
     onCheckUpdate: () => void;
+    onInstallUpdate?: () => void;
     onReplayOnboarding: () => void;
     onCopyDiagnostics: () => void;
     onWithdrawConsent: () => void;
@@ -62,6 +65,7 @@
     installingFfmpeg = false,
     detectingFfmpeg = false,
     checkingUpdate = false,
+    installingUpdate = false,
     updateResult = null,
     onUpdateSettings,
     onUpdateHotkey,
@@ -74,6 +78,7 @@
     onPickFfmpegBinary,
     onUninstallFfmpeg,
     onCheckUpdate,
+    onInstallUpdate,
     onReplayOnboarding,
     onCopyDiagnostics,
     onWithdrawConsent,
@@ -802,7 +807,7 @@
     <div class="setting-row">
       <div>
         <strong>在线授权服务器地址</strong>
-        <p>默认连接官方授权网关 <code>https://fwpt.cn/pinshot-api</code>（用于 FWPT 账号同步、30 天租约续期与换机解绑；企业私有部署可自定义）</p>
+        <p>默认连接官方授权网关 <code>https://fwpt.cn/pinshot-api</code>（用于账号同步、离线状态刷新与换机解绑；企业私有部署可自定义）</p>
       </div>
       <input
         type="url"
@@ -831,6 +836,14 @@
         onclick={() => onOpenUrl(LANDING_PAGE_URL)}
       >
         官网与反馈 ↗
+      </button>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        aria-label="查看瞬贴 PinShot 用户服务协议"
+        onclick={() => onOpenUrl(TERMS_OF_SERVICE_URL)}
+      >
+        用户服务协议 ↗
       </button>
       <button
         type="button"
@@ -874,15 +887,30 @@
             <span>{updateResult.notes}</span>
           {/if}
         </div>
-        {#if updateResult.hasUpdate && updateResult.releaseUrl}
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            aria-label="打开新版本发布页面下载更新"
-            onclick={() => onOpenUrl(updateResult.releaseUrl)}
-          >
-            前往下载新版本 ↗
-          </button>
+        {#if updateResult.hasUpdate}
+          <div class="update-btns">
+            {#if onInstallUpdate}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={installingUpdate}
+                aria-label="一键自动下载并安装瞬贴 PinShot 最新版本"
+                onclick={onInstallUpdate}
+              >
+                {installingUpdate ? '正在下载并安装更新…' : '⬇ 一键自动下载并更新'}
+              </button>
+            {/if}
+            {#if updateResult.releaseUrl}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="前往官网手动下载新版本安装包（绿色便携版适用）"
+                onclick={() => onOpenUrl(updateResult.releaseUrl)}
+              >
+                去官网手动下载 ↗
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
     {/if}
@@ -1054,6 +1082,13 @@
 
   .update-info span {
     color: var(--text-secondary);
+  }
+
+  .update-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .plugin-card {

@@ -5,13 +5,14 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.1.1';
+export const APP_VERSION = '1.2.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
 export const LANDING_PAGE_URL = 'https://fwpt.cn/pinshot.html';
 export const PRICING_PAGE_URL = 'https://fwpt.cn/pinshot.html#pricing';
 export const PRIVACY_POLICY_URL = 'https://fwpt.cn/pinshot-privacy.html';
+export const TERMS_OF_SERVICE_URL = 'https://fwpt.cn/pinshot-terms.html';
 export const PRIVACY_POLICY_VERSION = '2.0.0';
 export const DEFAULT_LICENSE_SERVER_URL = 'https://fwpt.cn/pinshot-api';
 export const DEFAULT_FWPT_AUTH_ISSUER = 'https://fwpt.cn/auth';
@@ -19,8 +20,8 @@ export const DEFAULT_FWPT_CLIENT_ID = 'pinshot-desktop';
 
 export const DEFAULT_LIFETIME_PRICE_LABEL = '¥48';
 export const DEFAULT_YEARLY_PRICE_LABEL = '¥18 / 年';
-export const TRIAL_DURATION_DAYS = 3;
-export const DEFAULT_FREE_PIN_LIMIT = 1;
+export const TRIAL_DURATION_DAYS = 7;
+export const DEFAULT_FREE_PIN_LIMIT = 5;
 export const DEFAULT_MAX_SCROLL_HEIGHT_PX = 16000;
 export const DEFAULT_PIN_GROUP_ID = 'default';
 export const FILENAME_TEMPLATE_DEFAULT = 'PinShot_{type}_{yyyyMMdd}_{HHmmss}';
@@ -507,6 +508,29 @@ export interface LeaseHeartbeatResult {
   entitlement: EntitlementStatus;
 }
 
+export interface InAppOrderSnapshot {
+  orderId: string;
+  planId: string;
+  planName: string;
+  amountYuan: string;
+  payChannel: string;
+  status: string;
+  guestAccessToken: string;
+  paymentTip: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface InAppOrderStatusResult {
+  orderId: string;
+  status: string;
+  paid: boolean;
+  autoActivated: boolean;
+  licenseCode: string;
+  message: string;
+  entitlement: EntitlementStatus;
+}
+
 export interface CommercialPlanSpec {
   id: 'desktop_yearly' | 'desktop_lifetime' | 'all_yearly' | 'all_lifetime';
   name: string;
@@ -517,6 +541,7 @@ export interface CommercialPlanSpec {
   maxDevices: number;
   badge?: string;
   featured?: boolean;
+  v2UpgradePolicy?: string;
   desc: string;
 }
 
@@ -529,11 +554,11 @@ export const COMMERCIAL_PLANS: readonly CommercialPlanSpec[] = [
     tier: 'pro_yearly',
     planScope: 'desktop',
     maxDevices: 3,
-    desc: '覆盖 Windows / macOS 桌面端，最多绑定 3 台个人设备，解锁全部 Pro 生产力功能。',
+    desc: '支持最多 3 台 Windows / macOS 电脑，解锁全部专业功能，到期自动回退免费版。',
   },
   {
     id: 'desktop_lifetime',
-    name: '桌面版 · v1.x 永久买断',
+    name: '永久买断版',
     priceLabel: '¥48',
     priceFen: 4800,
     tier: 'pro_lifetime',
@@ -541,7 +566,8 @@ export const COMMERCIAL_PLANS: readonly CommercialPlanSpec[] = [
     maxDevices: 3,
     badge: '最受欢迎',
     featured: true,
-    desc: '一次买断覆盖桌面端 v1.x 全系列更新，最多绑定 3 台 Windows / macOS 设备，支持 30 天离线租约。',
+    v2UpgradePolicy: 'v1.x 永久使用 · 未来 v2 大版本老用户享 5 折升级',
+    desc: '一次买断，覆盖 v1.x 全系列更新，支持最多 3 台 Windows / macOS 电脑，断网可用 30 天。',
   },
   {
     id: 'all_yearly',
@@ -551,18 +577,19 @@ export const COMMERCIAL_PLANS: readonly CommercialPlanSpec[] = [
     tier: 'pro_yearly',
     planScope: 'all_platforms',
     maxDevices: 5,
-    desc: 'FWPT 账号统一管理最多 5 台跨端设备，畅享桌面端全功能与多设备自助换机解绑。',
+    desc: '覆盖 Windows / macOS + 鸿蒙 PC，最多绑定 5 台个人设备，支持自助远程换机。',
   },
   {
     id: 'all_lifetime',
-    name: '全平台 · v1.x 永久买断',
+    name: '全平台 · 永久买断版',
     priceLabel: '¥68',
     priceFen: 6800,
     tier: 'pro_lifetime',
     planScope: 'all_platforms',
     maxDevices: 5,
     badge: '跨端 5 台',
-    desc: '一次买断最多绑定 5 台设备，覆盖 Windows / macOS 桌面端 v1.x 全部更新与跨端账号权益互通。',
+    v2UpgradePolicy: 'v1.x 永久使用 · 未来 v2 大版本老用户享 5 折升级',
+    desc: '一次买断覆盖 Windows / macOS + 鸿蒙 PC 最多 5 台设备，含 v1.x 全部更新与自助换机。',
   },
 ];
 
@@ -621,8 +648,8 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   {
     featureId: 'pin_windows',
     label: '桌面置顶贴图与鼠标穿透 / 分组 / 变换',
-    freeText: '同时 1 张',
-    proText: '无限张 + 分组 / 穿透 / 变换',
+    freeText: '同时 5 张',
+    proText: '不限张数 + 分组 / 穿透 / 变换',
     isFree: false,
     proFeatureKey: 'unlimited_pin',
   },
@@ -644,7 +671,7 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   },
   {
     featureId: 'offline_ocr',
-    label: '0 MB 原生离线 OCR 识字与智能敏感信息脱敏',
+    label: '系统原生离线识字与智能敏感信息打码',
     freeText: '—',
     proText: '完整支持',
     isFree: false,
@@ -652,7 +679,7 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   },
   {
     featureId: 'screen_record',
-    label: '高清录屏（H.264 / H.265）、硬件压缩转码、区域 GIF 与多图拼图',
+    label: '高清录屏、快速压缩、区域 GIF 与多图拼图',
     freeText: '—',
     proText: '完整支持',
     isFree: false,

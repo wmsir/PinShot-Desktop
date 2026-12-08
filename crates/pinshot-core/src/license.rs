@@ -85,7 +85,7 @@ pub fn verify_license_token(
     let trimmed = token.trim();
     let parts: Vec<&str> = trimmed.split('.').collect();
     if parts.len() != 3 || parts[0] != LICENSE_PREFIX {
-        return Err("授权码格式无效（需以 PINSHOT1. 开头）".to_string());
+        return Err("授权凭证格式不正确，请核对后重新输入".to_string());
     }
 
     let payload_b64 = parts[1];
@@ -93,52 +93,52 @@ pub fn verify_license_token(
 
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64)
-        .map_err(|_| "授权签名 Base64 解码失败".to_string())?;
+        .map_err(|_| "授权凭证格式不正确，请核对后重新输入".to_string())?;
     let sig_array: [u8; 64] = sig_bytes
         .try_into()
-        .map_err(|_| "Ed25519 签名长度无效（需为 64 字节）".to_string())?;
+        .map_err(|_| "授权凭证格式不正确，请核对后重新输入".to_string())?;
     let signature = Signature::from_bytes(&sig_array);
 
     let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
-        .map_err(|_| "内置 Ed25519 验签公钥无效".to_string())?;
+        .map_err(|_| "授权校验服务初始化异常，请更新到最新版本".to_string())?;
 
     let signing_input = format!("{LICENSE_PREFIX}.{payload_b64}");
     verifying_key
         .verify(signing_input.as_bytes(), &signature)
-        .map_err(|_| "授权码数字签名核验失败".to_string())?;
+        .map_err(|_| "授权校验未通过，请确认使用官方正版授权码".to_string())?;
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(payload_b64)
-        .map_err(|_| "授权载荷 Base64 解码失败".to_string())?;
+        .map_err(|_| "授权凭证内容损坏，请重新复制或同步授权".to_string())?;
     let payload: LicensePayload = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| "授权载荷 JSON 解析失败".to_string())?;
+        .map_err(|_| "授权凭证内容损坏，请重新复制或同步授权".to_string())?;
 
     if payload.license_id.trim().is_empty() || payload.product_id.trim().is_empty() {
-        return Err("授权载荷缺少必要标识字段".to_string());
+        return Err("授权凭证信息不完整，请联系客服核实".to_string());
     }
 
     match payload.tier {
         EntitlementTier::ProLifetime => {}
         EntitlementTier::ProYearly => {
             if payload.expires_at == 0 {
-                return Err("按年订阅授权缺少有效到期时间".to_string());
+                return Err("按年会员授权信息不完整，请联系客服核实".to_string());
             }
             if now_ms > payload.expires_at {
-                return Err("按年订阅授权已过期".to_string());
+                return Err("按年会员已到期，请续费或升级永久版".to_string());
             }
         }
         EntitlementTier::Free | EntitlementTier::ProTrial => {
-            return Err("授权等级不支持作为付费凭证".to_string());
+            return Err("该凭证不支持作为专业版授权使用".to_string());
         }
     }
 
     if payload.lease_expires_at > 0 && now_ms > payload.lease_expires_at {
-        return Err("离线租约已超过 30 天续期窗口，请联网同步刷新授权".to_string());
+        return Err("离线有效保护已超过 30 天，请联网同步刷新授权".to_string());
     }
 
     if let Some(bound_device) = &payload.device_id {
         if !bound_device.trim().is_empty() && bound_device.trim() != current_device_id.trim() {
-            return Err("该授权码已绑定至其他设备".to_string());
+            return Err("该授权码已绑定到其他电脑，请先解绑旧设备或联系客服".to_string());
         }
     }
 
@@ -413,9 +413,16 @@ mod tests {
         let t0 = 1_765_000_000_000u64;
 
         let rec = start_new_trial("dev-1", t0);
+        assert_eq!(rec.expires_at - rec.started_at, 7 * 86_400_000);
         let (active_trial, rec1) = evaluate_trial_record(&rec, t0 + 3_600_000);
         assert!(active_trial.active);
         assert!(!active_trial.expired);
+
+        // Free tier allows up to 5 concurrent pins, blocks 6th
+        let free_ent = EntitlementStatus::default();
+        assert_eq!(free_ent.free_pin_limit, 5);
+        assert!(is_feature_unlocked(&free_ent, ProFeatureKey::UnlimitedPin, 4));
+        assert!(!is_feature_unlocked(&free_ent, ProFeatureKey::UnlimitedPin, 5));
 
         // Rollback > 5 minutes revokes trial permanently
         let (tampered_trial, _) = evaluate_trial_record(&rec1, t0 + 3_600_000 - 400_000);
@@ -531,7 +538,7 @@ mod tests {
         assert!(!rolled_back.is_pro);
         assert!(rolled_back.clock_tampered);
 
-        // Past 30-day lease deadline -> rejected with lease message
+        // Past 30-day lease deadline -> rejected with plain-language offline protection message
         let expired_err = verify_license_token(
             &tok,
             &pubkey,
@@ -540,5 +547,6 @@ mod tests {
         )
         .expect_err("expired lease must fail");
         assert!(expired_err.contains("30 天"));
+        assert!(!expired_err.contains("租约"));
     }
 }
