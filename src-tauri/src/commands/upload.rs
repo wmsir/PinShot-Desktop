@@ -84,9 +84,10 @@ async fn ensure_cloud_upload_pro(app: &AppHandle, preserve_capture: bool) -> Res
             *trig = Some(ProFeatureKey::CloudUpload);
         }
         if preserve_capture {
-            if let Ok(mut preserved) = st.active_capture_preserved.lock() {
-                *preserved = true;
-            }
+            let _ = st
+                .active_capture_preserved
+                .lock()
+                .map(|mut preserved| *preserved = true);
         }
     })
     .await;
@@ -477,12 +478,11 @@ async fn finish_overlay_upload(
     frame: RgbaFrame,
     history_title: &str,
 ) -> Result<ImageUploadResult, String> {
-    {
-        let st = app.state::<AppState>();
-        if let Ok(mut active) = st.active_capture.lock() {
-            *active = None;
-        }
-    }
+    let _ = app
+        .state::<AppState>()
+        .active_capture
+        .lock()
+        .map(|mut active| *active = None);
     windows::hide_overlay_window(&app);
 
     let frame_arc = Arc::new(frame);
