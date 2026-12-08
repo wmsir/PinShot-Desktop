@@ -6,10 +6,10 @@ use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
 use pinshot_core::{
     format_export_file_name, AudioInputDeviceInfo, AudioLevelPayload, CaptureHistoryItem,
-    CaptureHistoryKind, FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig,
-    GifRecordingState, GifRecordingStatus, ProFeatureKey, RecordingConfig, RecordingState,
-    RecordingStatus, RectArea, ScrollStitchProgress, VideoExportSession, VideoSegmentRequest,
-    VideoTranscodeProfile, VideoTrimSpeedRequest,
+    CaptureHistoryKind, DisplayTargetInfo, FfmpegDetectedCandidate, FfmpegPluginStatus,
+    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ProFeatureKey, RecordingConfig,
+    RecordingState, RecordingStatus, RectArea, ScrollStitchProgress, VideoExportSession,
+    VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
     copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_png_fast,
@@ -52,17 +52,30 @@ async fn ensure_pro_or_paywall_async(
     Err(format!("{label}为 Pro 专业版功能，请开启免费试用或升级"))
 }
 
-fn resolve_display_origin_and_scale(display_id: Option<u32>) -> (i32, i32, f64) {
+fn resolve_display_and_all(display_id: Option<u32>) -> (DisplayTargetInfo, Vec<DisplayTargetInfo>) {
     let normalized_id = display_id.filter(|&id| id != 0);
     let displays = list_displays().unwrap_or_default();
     let matched = normalized_id
         .and_then(|id| displays.iter().find(|d| d.display_id == id))
         .or_else(|| displays.iter().find(|d| d.is_default))
-        .or_else(|| displays.first());
-    match matched {
-        Some(d) => (d.x, d.y, d.scale_factor),
-        None => (0, 0, 1.0),
-    }
+        .or_else(|| displays.first())
+        .cloned()
+        .unwrap_or(DisplayTargetInfo {
+            display_id: normalized_id.unwrap_or(0),
+            name: "Primary".to_string(),
+            x: 0,
+            y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale_factor: 1.0,
+            is_default: true,
+        });
+    (matched, displays)
+}
+
+fn resolve_display_origin_and_scale(display_id: Option<u32>) -> (i32, i32, f64) {
+    let (matched, _) = resolve_display_and_all(display_id);
+    (matched.x, matched.y, matched.scale_factor)
 }
 
 fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
@@ -155,6 +168,7 @@ pub async fn start_scroll_capture(
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::LongScreenshot, "滚动长截图").await?;
 
     windows::hide_overlay_window(&app);
+    tokio::time::sleep(Duration::from_millis(120)).await;
     let max_h = state
         .settings
         .lock()
@@ -162,19 +176,24 @@ pub async fn start_scroll_capture(
         .unwrap_or(16000);
     let frames_store = Arc::clone(&state.frames);
 
-    let (session, progress) = tauri::async_runtime::spawn_blocking(move || {
-        let session = ActiveScrollSession::start(
-            display_id,
-            region,
-            max_h,
-            auto_scroll.unwrap_or(true),
-            frames_store,
-        )?;
-        let progress = session.progress_snapshot();
-        Ok::<_, String>((session, progress))
-    })
-    .await
-    .map_err(|e| format!("启动长截图线程异常: {e}"))??;
+    let (session, progress, target_display, all_displays) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let (target_display, all_displays) = resolve_display_and_all(display_id);
+            let session = ActiveScrollSession::start(
+                display_id,
+                target_display.x,
+                target_display.y,
+                target_display.scale_factor,
+                region,
+                max_h,
+                auto_scroll.unwrap_or(true),
+                frames_store,
+            )?;
+            let progress = session.progress_snapshot();
+            Ok::<_, String>((session, progress, target_display, all_displays))
+        })
+        .await
+        .map_err(|e| format!("启动长截图线程异常: {e}"))??;
 
     let prev_session = state
         .scroll_session
@@ -184,7 +203,28 @@ pub async fn start_scroll_capture(
     if let Some(prev) = prev_session {
         tauri::async_runtime::spawn_blocking(move || prev.cancel());
     }
-    windows::open_scroll_hud(&app)?;
+    let _ = windows::show_recording_border(
+        &app,
+        target_display.x,
+        target_display.y,
+        region,
+        target_display.scale_factor,
+        "scroll",
+    );
+    if let Err(err) =
+        windows::open_scroll_hud_for_region(&app, region, &target_display, &all_displays)
+    {
+        let taken = state
+            .scroll_session
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(sess) = taken {
+            let _ = tauri::async_runtime::spawn_blocking(move || sess.cancel()).await;
+        }
+        windows::hide_recording_border(&app);
+        return Err(err);
+    }
     Ok(progress)
 }
 
@@ -229,7 +269,8 @@ pub async fn finish_scroll_capture(
         .take()
         .ok_or_else(|| "当前没有可完成的长截图会话".to_string())?;
 
-    windows::close_window_if_open(&app, windows::WINDOW_SCROLL_HUD);
+    windows::hide_scroll_hud(&app);
+    windows::hide_recording_border(&app);
     let (frame, _prog) = tauri::async_runtime::spawn_blocking(move || session.finish_and_compose())
         .await
         .map_err(|e| format!("拼接长截图线程异常: {e}"))??;
@@ -343,7 +384,8 @@ pub async fn cancel_scroll_capture(
     if let Some(session) = taken {
         let _ = tauri::async_runtime::spawn_blocking(move || session.cancel()).await;
     }
-    windows::close_window_if_open(&app, windows::WINDOW_SCROLL_HUD);
+    windows::hide_scroll_hud(&app);
+    windows::hide_recording_border(&app);
     Ok(())
 }
 
@@ -586,27 +628,37 @@ pub async fn start_screen_recording(
     let cfg_bg = cfg.clone();
 
     let app_bg = app.clone();
-    let (recorder, border_geom) = tauri::async_runtime::spawn_blocking(move || {
+    let (recorder, border_geom, target_display) = tauri::async_runtime::spawn_blocking(move || {
         let recorder = app_bg
             .state::<AppState>()
             .media_manager
             .start_video_recording(cfg_bg.clone(), output_path)
             .map_err(|e| e.to_string())?;
+        let display_opt = if cfg_bg.display_id == 0 {
+            None
+        } else {
+            Some(cfg_bg.display_id)
+        };
+        let (matched_display, displays) = resolve_display_and_all(display_opt);
+        let target_display = if displays.is_empty() {
+            None
+        } else {
+            Some(matched_display.clone())
+        };
         let border_geom = if cfg_bg.is_region
             && cfg_bg.show_recording_border
             && cfg_bg.region.width >= 32
             && cfg_bg.region.height >= 32
         {
-            let display_opt = if cfg_bg.display_id == 0 {
-                None
-            } else {
-                Some(cfg_bg.display_id)
-            };
-            Some(resolve_display_origin_and_scale(display_opt))
+            Some((
+                matched_display.x,
+                matched_display.y,
+                matched_display.scale_factor,
+            ))
         } else {
             None
         };
-        Ok::<_, String>((recorder, border_geom))
+        Ok::<_, String>((recorder, border_geom, target_display))
     })
     .await
     .map_err(|e| format!("启动高清录屏线程异常: {e}"))??;
@@ -636,7 +688,7 @@ pub async fn start_screen_recording(
         let _ = windows::show_recording_border(&app, dx, dy, cfg.region, scale, "mp4");
     }
     spawn_recording_vu_emitter(&app, &state);
-    if let Err(err) = windows::open_recorder_bar(&app) {
+    if let Err(err) = windows::open_recorder_bar_on_display(&app, target_display.as_ref()) {
         state.stop_recording_vu_emitter();
         let taken = state
             .video_recorder

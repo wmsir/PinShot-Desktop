@@ -4,7 +4,7 @@ pub mod windows;
 
 use pinshot_core::{
     parse_byte_range_capped, CaptureMode, HotkeyAction, HotkeyBinding, HotkeyRegistrationReport,
-    RangeParseError, RecordingMode, TrayLeftClickAction,
+    RangeParseError, TrayLeftClickAction,
 };
 use state::{install_crash_guard_hook, AppState};
 use std::fs::File;
@@ -153,26 +153,39 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 .await;
             }
             HotkeyAction::RecordScreen => {
-                let rec_mode = state
-                    .settings
+                let is_recording = state
+                    .video_recorder
                     .lock()
-                    .map(|s| s.recording_mode)
-                    .unwrap_or_default();
-                match rec_mode {
-                    RecordingMode::Region => {
-                        let _ = commands::capture::start_capture(
-                            app_owned.clone(),
-                            state,
-                            Some(CaptureMode::RecordRegion),
-                            None,
-                        )
-                        .await;
-                    }
-                    RecordingMode::Fullscreen => {
-                        let _ =
-                            commands::media::start_screen_recording(app_owned.clone(), state, None)
-                                .await;
-                    }
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if is_recording {
+                    let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
+                } else {
+                    let _ = commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::RecordFullscreen),
+                        None,
+                    )
+                    .await;
+                }
+            }
+            HotkeyAction::RecordRegion => {
+                let is_recording = state
+                    .video_recorder
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if is_recording {
+                    let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
+                } else {
+                    let _ = commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::RecordRegion),
+                        None,
+                    )
+                    .await;
                 }
             }
             HotkeyAction::GifCapture => {
@@ -227,17 +240,21 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
             windows::show_main_window(&app_owned);
             return;
         }
-        if region {
-            let _ = commands::capture::start_capture(
-                app_owned.clone(),
-                state,
-                Some(CaptureMode::RecordRegion),
-                None,
-            )
-            .await;
-        } else {
-            let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+        let is_recording = state
+            .video_recorder
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if is_recording {
+            let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
+            return;
         }
+        let mode = if region {
+            CaptureMode::RecordRegion
+        } else {
+            CaptureMode::RecordFullscreen
+        };
+        let _ = commands::capture::start_capture(app_owned.clone(), state, Some(mode), None).await;
     });
 }
 
@@ -248,21 +265,42 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let item_pin = MenuItem::with_id(app, "tray_pin", "剪贴板置顶贴图 (F3)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_scroll = MenuItem::with_id(app, "tray_scroll", "滚动长截图", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_ocr = MenuItem::with_id(app, "tray_ocr", "离线 OCR 识字", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_record_full = MenuItem::with_id(app, "tray_record_full", "全屏录屏", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_record_region =
-        MenuItem::with_id(app, "tray_record_region", "区域录屏", true, None::<&str>)
+    let item_scroll =
+        MenuItem::with_id(app, "tray_scroll", "滚动长截图 (Ctrl+Shift+L)", true, None::<&str>)
             .map_err(|e| e.to_string())?;
-    let item_gif = MenuItem::with_id(app, "tray_gif", "区域 GIF 动图", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_color = MenuItem::with_id(app, "tray_color", "屏幕取色器", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_qr = MenuItem::with_id(app, "tray_qr", "离线屏幕扫码", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_ocr =
+        MenuItem::with_id(app, "tray_ocr", "离线 OCR 识字 (Ctrl+Shift+O)", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let item_record_full = MenuItem::with_id(
+        app,
+        "tray_record_full",
+        "全屏录屏 (Ctrl+Shift+R)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_record_region = MenuItem::with_id(
+        app,
+        "tray_record_region",
+        "区域录屏 (Alt+Shift+R)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_gif =
+        MenuItem::with_id(app, "tray_gif", "区域 GIF 动图 (Ctrl+Shift+G)", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let item_color = MenuItem::with_id(
+        app,
+        "tray_color",
+        "屏幕像素取色 (Ctrl+Shift+C)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_qr =
+        MenuItem::with_id(app, "tray_qr", "离线屏幕扫码 (Ctrl+Shift+Q)", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let item_rescue =
         MenuItem::with_id(app, "tray_clear_ct", "解除全部鼠标穿透", true, None::<&str>)
             .map_err(|e| e.to_string())?;
@@ -682,6 +720,7 @@ pub fn run() {
             let _ = setup_system_tray(app.handle());
             let _ = windows::prewarm_overlay_window(app.handle());
             let _ = windows::prewarm_toast_window(app.handle());
+            let _ = windows::prewarm_scroll_hud_window(app.handle());
 
             if consented {
                 let managed = app.state::<AppState>();

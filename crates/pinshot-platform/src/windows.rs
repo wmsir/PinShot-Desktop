@@ -24,7 +24,7 @@ use windows::{
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
         },
-        UI::WindowsAndMessaging::GetCursorPos,
+        UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos},
     },
 };
 
@@ -123,6 +123,12 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
     unsafe { GetCursorPos(&mut pt).ok()? };
     Some((pt.x, pt.y))
+}
+
+/// Moves the OS mouse pointer to physical desktop coordinates `(x, y)` via Win32 `SetCursorPos`.
+pub fn move_cursor_physical(x: i32, y: i32) -> PlatformResult<()> {
+    unsafe { SetCursorPos(x, y) }
+        .map_err(|e| PlatformError::Input(format!("SetCursorPos({x}, {y}) failed: {e}")))
 }
 
 /// Writes both standard Win32 `CF_DIB` (universal compatibility with WeChat/QQ/Office/Paint/Chrome)

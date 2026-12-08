@@ -1,36 +1,39 @@
 <script lang="ts">
+  import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
+  import { DEFAULT_HOTKEYS, type HotkeyBinding } from '../lib/types';
+
   interface Props {
+    hotkeys?: HotkeyBinding[];
     onClose: () => void;
   }
 
-  let { onClose }: Props = $props();
+  let { hotkeys = [], onClose }: Props = $props();
 
-  const sections = [
+  const globalShortcutItems = $derived.by(() => {
+    const source = hotkeys.length > 0 ? hotkeys : DEFAULT_HOTKEYS;
+    return source.map((hk): [string, string] => [
+      hk.enabled ? formatShortcutForDisplay(hk.shortcut) : '已停用',
+      hk.label,
+    ]);
+  });
+
+  const sections = $derived([
     {
       title: '全局快捷键',
-      items: [
-        ['F1', '区域截图（毫秒级预热呼出）'],
-        ['Ctrl+Alt+R', '重复上次选区快速截图'],
-        ['F3', '剪贴板图片或文字一键贴图'],
-        ['Ctrl+Shift+L', '滚动长截图（自动滚动 + 手动兜底）'],
-        ['Ctrl+Shift+R', '原生硬件录屏（H.264 / H.265 MP4）'],
-        ['Ctrl+Shift+G', '区域 GIF89a 动图录制'],
-        ['Ctrl+Shift+O', '系统原生离线 OCR 识字'],
-        ['Ctrl+Shift+C', '120fps 屏幕像素取色'],
-        ['Ctrl+Shift+Q', '离线屏幕二维码解码'],
-        ['Ctrl+Shift+T', '紧急解除全部贴图鼠标穿透'],
-      ],
+      items: globalShortcutItems,
     },
     {
       title: '截图与标注画布',
       items: [
+        ['Enter', '确定截取全屏 / 开始全屏录屏 / 确认当前选区'],
+        ['Tab', '多显示器实时切屏（自动显示全屏确认栏）'],
         ['方向键 ↑↓←→', '1px 微调选区位置（Shift + 方向键 10px）'],
         ['Shift + 拖拽', '正方形 / 正圆锁定 · 箭头/直线/标尺 45° 吸附'],
-        ['Ctrl+A / Tab', '选中当前全屏 / 多显示器实时切屏'],
+        ['Ctrl+A', '选中当前显示器全屏 / 切换全屏录屏'],
         ['双击选区内部', '瞬间复制截图到剪贴板（选择模式）'],
         ['右键任意处 / Esc', '立即退出截图（可在设置中改为先清选区）'],
         ['V / 1-9 / M / B', '选择、矩形/椭圆/箭头/序号/文字/标尺、免费马赛克与模糊'],
-        ['C / P / Ctrl+S / Ctrl+C / Enter', '复制色值 / 置顶贴图 / 保存文件 / 复制截图'],
+        ['C / P / Ctrl+S / Ctrl+C', '复制色值 / 置顶贴图 / 保存文件 / 复制截图'],
         ['Ctrl+Z / Ctrl+Y / Del', '撤销 / 重做 / 删除选中标注'],
       ],
     },
@@ -45,7 +48,7 @@
         ['Ctrl+C / Ctrl+S', '复制贴图或文字 / 保存文件'],
       ],
     },
-  ];
+  ]);
 
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {

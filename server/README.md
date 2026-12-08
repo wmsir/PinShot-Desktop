@@ -1,4 +1,4 @@
-# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.1.0`)
+# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.1.1`)
 
 > **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS）的生产级桌面端授权签发、FWPT OneID 2.0 账号绑定、在线订单核验、30 天滚动离线租约与防滥用换机限频后端。  
 > **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议。  

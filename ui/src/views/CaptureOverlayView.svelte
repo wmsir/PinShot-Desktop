@@ -25,6 +25,7 @@
     getActiveCaptureSession,
     getAppSettings,
     getEntitlementStatus,
+    listDisplays,
     openExternalUrl,
     openPaywall,
     resolveSaveTargetPath,
@@ -53,6 +54,7 @@
     type BeautifyConfig,
     type CaptureSessionData,
     type ColorCopyFormat,
+    type DisplayTargetInfo,
     type EntitlementStatus,
     type QrScanResultData,
     type RectArea,
@@ -127,9 +129,11 @@
   let scanningQr = $state(false);
   let actionBusy = $state(false);
   let switchingDisplay = $state(false);
+  let fallbackDisplays = $state<DisplayTargetInfo[]>([]);
   let qrOverlay = $state<QrScanResultData | null>(null);
   let hudNotice = $state('');
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let overlayDisposed = false;
 
   // Non-reactive CPU pixel cache & rAF coalescing handles (zero GPU stalls on 4K mousemove)
   let basePixels: Uint8ClampedArray | null = null;
@@ -141,8 +145,34 @@
 
   const isPro = $derived(entitlement.isPro);
   const isEyedropper = $derived(session?.mode === 'eyedropper');
+  const isRecordFullscreen = $derived(session?.mode === 'record_fullscreen');
   const isRecordRegion = $derived(session?.mode === 'record_region');
-  const availableDisplays = $derived(session?.availableDisplays ?? []);
+  const isRecordMode = $derived(isRecordFullscreen || isRecordRegion);
+  const isScrollMode = $derived(session?.mode === 'scroll');
+  const supportsFullscreenConfirm = $derived(
+    session?.mode === 'standard' || isRecordMode || isScrollMode
+  );
+  const availableDisplays = $derived(
+    session?.availableDisplays && session.availableDisplays.length > 0
+      ? session.availableDisplays
+      : fallbackDisplays
+  );
+  const recordBarPos = $derived.by(() => {
+    if (!selection) return { left: 16, top: 16 };
+    const barW = 360;
+    const barH = 40;
+    const centerX = selection.x + selection.width / 2 - barW / 2;
+    const left = Math.max(12, Math.min(viewportW - barW - 12, Math.round(centerX)));
+    const belowY = selection.y + selection.height + 10;
+    const aboveY = selection.y - barH - 10;
+    const top =
+      belowY + barH <= viewportH - 12
+        ? Math.round(belowY)
+        : aboveY >= 12
+          ? Math.round(aboveY)
+          : Math.max(12, Math.round(viewportH - barH - 14));
+    return { left, top };
+  });
 
   let eyedropperFormat = $state<ColorCopyFormat>('hex');
   let continuousPick = $state(false);
@@ -284,6 +314,18 @@
     eyedropperFormat = settings.eyedropperDefaultFormat ?? 'hex';
     activeTool = 'select';
 
+    if (!next.availableDisplays || next.availableDisplays.length === 0) {
+      void listDisplays()
+        .then((dispList) => {
+          if (!overlayDisposed && dispList.length > 0) {
+            fallbackDisplays = dispList;
+          }
+        })
+        .catch(() => {
+          // Non-fatal fallback
+        });
+    }
+
     if (typeof window !== 'undefined') {
       viewportW = window.innerWidth;
       viewportH = window.innerHeight;
@@ -391,20 +433,37 @@
     ctx.scale(dpr, dpr);
 
     if (!isEyedropper) {
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
       if (selection && selection.width > 1 && selection.height > 1) {
         const s = selection;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
         ctx.fillRect(0, 0, viewportW, s.y);
         ctx.fillRect(0, s.y + s.height, viewportW, Math.max(0, viewportH - (s.y + s.height)));
         ctx.fillRect(0, s.y, s.x, s.height);
         ctx.fillRect(s.x + s.width, s.y, Math.max(0, viewportW - (s.x + s.width)), s.height);
 
-        // Crisp 1px selection frame
-        ctx.strokeStyle = '#38BDF8';
+        // Crisp 1.5px selection frame
+        ctx.strokeStyle = isRecordMode ? '#F87171' : '#38BDF8';
         ctx.lineWidth = 1.5;
         ctx.strokeRect(s.x + 0.5, s.y + 0.5, s.width - 1, s.height - 1);
       } else {
+        const showFullscreenReady = !selecting && supportsFullscreenConfirm;
+        ctx.fillStyle = showFullscreenReady ? 'rgba(0, 0, 0, 0.22)' : 'rgba(0, 0, 0, 0.44)';
         ctx.fillRect(0, 0, viewportW, viewportH);
+
+        // Subtle dashed perimeter indicating full active monitor is ready for 1-click / Enter confirm
+        if (showFullscreenReady) {
+          ctx.save();
+          ctx.strokeStyle = isRecordMode ? 'rgba(248, 113, 113, 0.92)' : 'rgba(56, 189, 248, 0.88)';
+          ctx.lineWidth = 2.5;
+          ctx.setLineDash([10, 6]);
+          ctx.strokeRect(
+            imageStageRect.x + 2,
+            imageStageRect.y + 2,
+            Math.max(1, imageStageRect.width - 4),
+            Math.max(1, imageStageRect.height - 4)
+          );
+          ctx.restore();
+        }
 
         // OS window-tree / SmartSnap highlight
         if (hoveredSnapRect) {
@@ -425,6 +484,8 @@
     void annotations;
     void draftItem;
     void selection;
+    void selecting;
+    void session;
     void imageStageRect;
     void hoveredSnapRect;
     void selectedAnnId;
@@ -434,6 +495,7 @@
   });
 
   onMount(() => {
+    overlayDisposed = false;
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const onResize = (): void => {
@@ -450,16 +512,20 @@
 
     void (async () => {
       try {
-        const [st, ent, active] = await Promise.all([
+        const [st, ent, active, dispList] = await Promise.all([
           getAppSettings(),
           getEntitlementStatus(),
           getActiveCaptureSession(),
+          listDisplays().catch(() => [] as DisplayTargetInfo[]),
         ]);
         if (disposed) return;
         settings = st;
         eyedropperFormat = st.eyedropperDefaultFormat ?? 'hex';
         beautifyConfig = { ...st.beautifyConfig };
         entitlement = ent;
+        if (dispList.length > 0) {
+          fallbackDisplays = dispList;
+        }
         const initPreset = resolveToolStyle(activeTool, st.toolStyles);
         activeColor = initPreset.color;
         strokeWidth = initPreset.strokeWidth;
@@ -514,6 +580,7 @@
     })();
 
     return () => {
+      overlayDisposed = true;
       disposed = true;
       cancelPendingRafs();
       window.removeEventListener('resize', onResize);
@@ -723,6 +790,14 @@
 
     // Inside existing selection: interact with annotations or move selection
     if (isInsideSelection(x, y)) {
+      if (isRecordMode) {
+        selectedAnnId = null;
+        resizingEdge = 'move';
+        resizeStartPtr = { x, y };
+        resizeStartRect = { ...selection };
+        return;
+      }
+
       if (activeTool === 'select') {
         const hit = hitTestAnnotation(annotations, x, y, selectedAnnId);
         if (hit) {
@@ -907,6 +982,7 @@
         }
       }
       // Auto-trigger special capture modes right after dragging region
+      // (Recording mode keeps the selection with resize handles + confirm bar so users can adjust before recording)
       if (selection && session) {
         if (session.mode === 'ocr') {
           void finalizeAction('ocr');
@@ -916,8 +992,6 @@
           void handleStartScroll();
         } else if (session.mode === 'gif_region') {
           void handleStartGif();
-        } else if (session.mode === 'record_region') {
-          void handleStartRecord();
         }
       }
       return;
@@ -1305,10 +1379,69 @@
     }
   }
 
+  function getFullDisplayPhysicalRect(): RectArea {
+    const w =
+      baseCanvas && frameLoaded
+        ? baseCanvas.width
+        : session?.screenWidthPx || Math.max(1, Math.round(viewportW * dpr));
+    const h =
+      baseCanvas && frameLoaded
+        ? baseCanvas.height
+        : session?.screenHeightPx || Math.max(1, Math.round(viewportH * dpr));
+    return { x: 0, y: 0, width: Math.max(1, w), height: Math.max(1, h) };
+  }
+
+  async function handleFullscreenCaptureAction(action: 'copy' | 'pin'): Promise<void> {
+    if (!session || actionBusy) return;
+    actionBusy = true;
+    try {
+      const fullRect = getFullDisplayPhysicalRect();
+      const res = await completeCaptureRegionAction({
+        frameId: session.frameId,
+        cropRect: fullRect,
+        action,
+        rect: fullRect,
+      });
+      if (res.success && action === 'copy') {
+        playShutterClick(settings.playShutterSound);
+      } else if (!res.success && res.message) {
+        showNotice(res.message);
+      }
+    } catch (err) {
+      showNotice(String(err));
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  function handleFullscreenAnnotate(): void {
+    selecting = false;
+    hoveredSnapRect = null;
+    selection = { ...imageStageRect };
+  }
+
+  async function handleFullscreenScroll(): Promise<void> {
+    if (!session || actionBusy) return;
+    const ok = await requireProPreservingCapture('long_screenshot');
+    if (!ok) return;
+    actionBusy = true;
+    try {
+      const region = getFullDisplayPhysicalRect();
+      const dispId = session.displayId;
+      await cancelCapture();
+      await startScrollCapture(region, dispId, true);
+    } catch (err) {
+      showNotice(`启动全屏滚动长截图失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
+    }
+  }
+
   async function handleStartRecord(): Promise<void> {
-    if (!selection || !session) return;
+    if (!selection || !session || actionBusy) return;
     const ok = await requireProPreservingCapture('screen_record');
     if (!ok) return;
+    actionBusy = true;
     try {
       const region = computePhysicalRegionForSelection();
       const dispId = session.displayId;
@@ -1331,6 +1464,8 @@
       });
     } catch (err) {
       showNotice(`启动区域录屏失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -1368,8 +1503,14 @@
   }
 
   function handleCanvasDoubleClick(e: MouseEvent): void {
-    if (!selection || isEyedropper || textDraft || activeTool !== 'select') return;
+    if (!selection || isEyedropper || textDraft) return;
     if (!isInsideSelection(e.clientX, e.clientY)) return;
+    if (isRecordMode) {
+      e.preventDefault();
+      void handleStartRecord();
+      return;
+    }
+    if (activeTool !== 'select') return;
     if (hitTestAnnotation(annotations, e.clientX, e.clientY, selectedAnnId)) {
       return;
     }
@@ -1417,7 +1558,7 @@
 
     if ((e.ctrlKey || e.metaKey) && k === 'a' && !isEyedropper) {
       e.preventDefault();
-      if (isRecordRegion) {
+      if (isRecordMode) {
         void handleSwitchToFullscreenRecord();
         return;
       }
@@ -1427,23 +1568,23 @@
       return;
     }
 
-    if ((e.ctrlKey || e.metaKey) && k === 'c' && selection) {
+    if ((e.ctrlKey || e.metaKey) && k === 'c' && selection && !isRecordMode) {
       e.preventDefault();
       void finalizeAction('copy');
       return;
     }
 
-    if ((e.ctrlKey || e.metaKey) && k === 'z') {
+    if ((e.ctrlKey || e.metaKey) && k === 'z' && !isRecordMode) {
       e.preventDefault();
       undoAnnotations();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && k === 'y') {
+    if ((e.ctrlKey || e.metaKey) && k === 'y' && !isRecordMode) {
       e.preventDefault();
       redoAnnotations();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && k === 's') {
+    if ((e.ctrlKey || e.metaKey) && k === 's' && !isRecordMode) {
       e.preventDefault();
       void finalizeAction('save');
       return;
@@ -1456,9 +1597,23 @@
         pickCurrentEyedropperColor(continuousPick || e.shiftKey);
         return;
       }
-      if (isRecordRegion && selection) {
+      if (isRecordMode) {
         e.preventDefault();
-        void handleStartRecord();
+        if (selection) {
+          void handleStartRecord();
+        } else {
+          void handleSwitchToFullscreenRecord();
+        }
+        return;
+      }
+      if (isScrollMode && !selection) {
+        e.preventDefault();
+        void handleFullscreenScroll();
+        return;
+      }
+      if (!selection && session?.mode === 'standard') {
+        e.preventDefault();
+        void handleFullscreenCaptureAction('copy');
         return;
       }
       if (selection) {
@@ -1536,7 +1691,7 @@
       sampleColorAt(cursorX, cursorY);
       const val = formatColorValue(cursorSample, eyedropperFormat);
       void copyTextToClipboard(val).then(() => showNotice(`已复制色值 ${val}`));
-    } else if (isEyedropper) {
+    } else if (isEyedropper || isRecordMode) {
       return;
     } else if (k === 'p' && selection) {
       void finalizeAction('pin');
@@ -1594,53 +1749,140 @@
     ondblclick={handleCanvasDoubleClick}
   ></canvas>
 
-  <!-- Top-Center Stacked HUD Controls (Multi-Monitor Switcher + Record Region / Eyedropper Bar) -->
-  {#if !selecting && !qrOverlay && ((availableDisplays.length > 1 && session?.mode !== 're_annotate') || isRecordRegion || isEyedropper)}
+  <!-- Always-Visible Top-Center Stacked HUD Controls (Monitor Switcher + Mode / Direct Fullscreen Confirm Bar) -->
+  {#if !selecting && !qrOverlay && session && session.mode !== 're_annotate'}
     <div class="top-hud-stack">
-      {#if availableDisplays.length > 1 && session?.mode !== 're_annotate'}
-        <div
-          class="monitor-switcher hud-glass"
-          role="toolbar"
-          tabindex="-1"
-          aria-label="多显示器截图切换栏"
-          onmousedown={(e) => e.stopPropagation()}
-        >
+      <!-- Row 1: Monitor Switcher (ALWAYS visible!) -->
+      <div
+        class="monitor-switcher hud-glass"
+        role="toolbar"
+        tabindex="-1"
+        aria-label="多显示器截图切换栏"
+        onmousedown={(e) => e.stopPropagation()}
+      >
+        {#if availableDisplays.length > 1}
           {#each availableDisplays as disp, idx (disp.displayId)}
             <button
               type="button"
               class="mon-btn"
-              class:active={session?.displayId === disp.displayId}
+              class:active={session.displayId === disp.displayId}
               disabled={switchingDisplay}
-              aria-label={`切换到显示器 ${idx + 1} (${disp.widthPx}×${disp.heightPx})`}
+              aria-label={`切换到显示器 ${idx + 1}${disp.isDefault ? '（主屏）' : ''} (${disp.widthPx}×${disp.heightPx})`}
               onclick={() => switchToDisplay(disp.displayId)}
             >
-              <span>显示器 {idx + 1}</span>
-              <span class="mon-res mono">{disp.widthPx}×{disp.heightPx}</span>
+              <span>🖥 显示器 {idx + 1}{disp.isDefault ? ' (主)' : ''}</span>
+              <span class="mon-res mono">· {disp.widthPx}×{disp.heightPx}</span>
             </button>
           {/each}
           <span class="mon-hint mono">Tab 切屏</span>
-        </div>
-      {/if}
+        {:else}
+          <span class="mon-single mono">
+            🖥 当前显示器 · {session.screenWidthPx}×{session.screenHeightPx}
+          </span>
+        {/if}
+      </div>
 
-      {#if isRecordRegion}
-        <div
-          class="mode-pill hud-glass"
-          role="toolbar"
-          tabindex="-1"
-          aria-label="区域录屏模式引导栏"
-          onmousedown={(e) => e.stopPropagation()}
-        >
-          <span class="mode-title">⏺ 拖拽框选录屏区域</span>
-          <button
-            type="button"
-            class="mon-btn active"
-            disabled={actionBusy}
-            aria-label="取消框选并立即改用全屏录屏"
-            onclick={handleSwitchToFullscreenRecord}
+      <!-- Row 2: Direct Fullscreen Confirm Bar (before dragging a custom selection) -->
+      {#if !selection && !isEyedropper}
+        {#if session.mode === 'standard'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="全屏截图一键确认栏"
+            onmousedown={(e) => e.stopPropagation()}
           >
-            🖥 改用全屏录屏
-          </button>
-        </div>
+            <button
+              type="button"
+              class="mon-btn active"
+              disabled={actionBusy}
+              aria-label="确定截取并复制当前显示器全屏"
+              onclick={() => handleFullscreenCaptureAction('copy')}
+            >
+              ✓ 确定截取全屏 (Enter)
+            </button>
+            <button
+              type="button"
+              class="mon-btn"
+              disabled={actionBusy}
+              aria-label="选中当前显示器全屏并进入标注"
+              onclick={handleFullscreenAnnotate}
+            >
+              ✏ 全屏标注
+            </button>
+            <button
+              type="button"
+              class="mon-btn"
+              disabled={actionBusy}
+              aria-label="将当前显示器全屏一键置顶贴图"
+              onclick={() => handleFullscreenCaptureAction('pin')}
+            >
+              📌 全屏贴图
+            </button>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出截图"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if isRecordMode}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="录屏模式确认与选区引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              class="mon-btn record-primary"
+              disabled={actionBusy}
+              aria-label="确定立即开始录制当前显示器全屏"
+              onclick={handleSwitchToFullscreenRecord}
+            >
+              ⏺ 确定开始全屏录屏 (Enter)
+            </button>
+            <span class="mode-sub">或左键拖拽框选录屏区域</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出录屏准备"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if isScrollMode}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="滚动长截图一键确认栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              class="mon-btn active"
+              disabled={actionBusy}
+              aria-label="确定对当前显示器全屏开始滚动长截图"
+              onclick={handleFullscreenScroll}
+            >
+              ↕ 确定长截当前全屏 (Enter)
+            </button>
+            <span class="mode-sub">或左键拖拽框选滚动区域</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出滚动长截图"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {/if}
       {/if}
 
       {#if isEyedropper}
@@ -1692,7 +1934,9 @@
   <!-- Subtle Bottom Shortcut Hint Strip before selection -->
   {#if frameLoaded && !selecting && !selection && !isEyedropper}
     <div class="bottom-hint hud-glass" role="status">
-      {isRecordRegion ? '左键拖拽框选录屏区域 · Ctrl+A 全屏 · 右键 / Esc 退出' : '左键拖拽框选 · Ctrl+A 全屏 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+      {supportsFullscreenConfirm
+        ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽可自选区域 · 右键 / Esc 退出'
+        : '左键拖拽框选目标区域 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
     </div>
   {/if}
 
@@ -1730,8 +1974,45 @@
       <div class="handle w" style:left="{selection.x - 4}px" style:top="{selection.y + selection.height / 2 - 4}px" role="presentation" onmousedown={(e) => startResize('w', e)}></div>
     {/if}
 
-    <!-- Floating Annotation & Action Toolbar -->
-    {#if !selecting}
+    <!-- Recording Selection Confirm Bar OR Floating Annotation Toolbar -->
+    {#if !selecting && isRecordMode}
+      <div
+        class="record-confirm-bar hud-glass"
+        role="toolbar"
+        tabindex="-1"
+        aria-label="区域录屏选区确认栏"
+        style:left="{recordBarPos.left}px"
+        style:top="{recordBarPos.top}px"
+        onmousedown={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          class="mon-btn record-primary"
+          disabled={actionBusy}
+          aria-label="确定开始录制当前框选区域"
+          onclick={handleStartRecord}
+        >
+          ⏺ 确定录制选区 (Enter)
+        </button>
+        <button
+          type="button"
+          class="mon-btn"
+          disabled={actionBusy}
+          aria-label="改为录制当前显示器全屏"
+          onclick={handleSwitchToFullscreenRecord}
+        >
+          🖥 改为全屏录屏
+        </button>
+        <button
+          type="button"
+          class="mon-btn cancel-btn"
+          aria-label="取消录屏"
+          onclick={() => cancelCapture()}
+        >
+          ✕ 取消
+        </button>
+      </div>
+    {:else if !selecting}
       <FloatingToolbar
         {selection}
         viewportWidth={viewportW}
@@ -2049,14 +2330,6 @@
     overflow-x: auto;
   }
 
-  .mode-title {
-    font-size: 12px;
-    font-weight: 700;
-    color: #f8fafc;
-    padding: 0 4px;
-    white-space: nowrap;
-  }
-
   .eye-swatch {
     width: 18px;
     height: 18px;
@@ -2106,6 +2379,46 @@
   .mon-btn.active {
     background: #1d5ce0;
     color: #ffffff;
+  }
+
+  .mon-btn.record-primary {
+    background: #dc2626;
+    color: #ffffff;
+  }
+
+  .mon-btn.record-primary:hover:not(:disabled) {
+    background: #b91c1c;
+    color: #ffffff;
+  }
+
+  .mon-btn.cancel-btn {
+    color: #fca5a5;
+  }
+
+  .mon-single {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+
+  .mode-sub {
+    font-size: 11.5px;
+    color: #cbd5e1;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+
+  .record-confirm-bar {
+    position: fixed;
+    z-index: 58;
+    padding: 5px 8px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
   }
 
   .mon-res {

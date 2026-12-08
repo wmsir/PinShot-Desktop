@@ -2,17 +2,27 @@
   import { onMount } from 'svelte';
   import { getRecordingState, subscribeEvent } from '../lib/api';
 
+  type RecordingBorderMode = 'mp4' | 'gif' | 'scroll';
+
   interface RecordingBorderPayload {
     active?: boolean;
     paused?: boolean;
-    mode?: 'mp4' | 'gif' | '';
+    mode?: RecordingBorderMode | '';
     width?: number;
     height?: number;
     borderPx?: number;
   }
 
   let paused = $state(false);
-  let mode = $state<'mp4' | 'gif'>('mp4');
+  let mode = $state<RecordingBorderMode>('mp4');
+
+  const borderAriaLabel = $derived(
+    mode === 'scroll'
+      ? '滚动长截图选区外部高亮边框'
+      : mode === 'gif'
+        ? '区域 GIF 录制外部高亮边框'
+        : '录屏区域外部高亮边框'
+  );
 
   onMount(() => {
     let disposed = false;
@@ -20,20 +30,22 @@
 
     if (typeof window !== 'undefined') {
       const qs = new URLSearchParams(window.location.search);
-      if (qs.get('mode') === 'gif') mode = 'gif';
+      const qMode = qs.get('mode');
+      if (qMode === 'gif' || qMode === 'scroll' || qMode === 'mp4') {
+        mode = qMode;
+      }
       if (qs.get('paused') === 'true') paused = true;
     }
 
     const syncRecState = async (): Promise<void> => {
-      if (disposed) return;
+      if (disposed || mode !== 'mp4') return;
       try {
         const st = await getRecordingState();
-        if (!disposed && st.status !== 'idle') {
+        if (!disposed && mode === 'mp4' && st.status !== 'idle') {
           paused = st.status === 'paused';
-          mode = 'mp4';
         }
       } catch {
-        // Non-fatal in GIF or standalone preview mode
+        // Non-fatal in GIF / scroll / standalone preview mode
       }
     };
 
@@ -45,11 +57,13 @@
       const subs = await Promise.all([
         subscribeEvent<RecordingBorderPayload>('recording-border-updated', (payload) => {
           if (disposed || !payload || typeof payload !== 'object') return;
+          if (payload.mode === 'gif' || payload.mode === 'mp4' || payload.mode === 'scroll') {
+            mode = payload.mode;
+          }
           if (typeof payload.paused === 'boolean') paused = payload.paused;
-          if (payload.mode === 'gif' || payload.mode === 'mp4') mode = payload.mode;
         }),
         subscribeEvent('recorder-bar-updated', () => {
-          if (!disposed) void syncRecState();
+          if (!disposed && mode === 'mp4') void syncRecState();
         }),
         subscribeEvent('gif-bar-updated', () => {
           if (!disposed) {
@@ -81,8 +95,9 @@
   class="border-shell"
   class:paused
   class:gif={mode === 'gif'}
+  class:scroll={mode === 'scroll'}
   role="presentation"
-  aria-label="录屏区域外部高亮边框"
+  aria-label={borderAriaLabel}
 >
   <div class="perimeter"></div>
   <span class="corner nw"></span>
@@ -113,6 +128,10 @@
     border-color: rgba(14, 165, 233, 0.94);
   }
 
+  .border-shell.scroll .perimeter {
+    border-color: rgba(56, 189, 248, 0.94);
+  }
+
   .border-shell.paused .perimeter {
     border-color: rgba(245, 158, 11, 0.94);
     animation: none;
@@ -130,6 +149,10 @@
 
   .border-shell.gif .corner {
     border-color: #0ea5e9;
+  }
+
+  .border-shell.scroll .corner {
+    border-color: #38bdf8;
   }
 
   .border-shell.paused .corner {

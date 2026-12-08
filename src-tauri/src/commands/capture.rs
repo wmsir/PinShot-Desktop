@@ -148,6 +148,10 @@ pub async fn start_capture(
             ProFeatureKey::ScreenRecord,
             "区域 GIF 录制为 Pro 专业版功能，请先开启免费试用或升级",
         )),
+        CaptureMode::RecordFullscreen => Some((
+            ProFeatureKey::ScreenRecord,
+            "全屏录屏为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
         CaptureMode::RecordRegion => Some((
             ProFeatureKey::ScreenRecord,
             "区域录屏为 Pro 专业版功能，请先开启免费试用或升级",

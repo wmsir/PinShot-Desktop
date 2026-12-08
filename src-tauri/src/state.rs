@@ -12,9 +12,11 @@ use pinshot_core::{
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
-    capture_display_region, decode_image_file, encode_rgba_png_fast, get_or_create_device_id,
-    keyring_delete_secret, keyring_get_secret, keyring_set_secret, now_epoch_ms,
-    scroll_wheel_down, RgbaFrame,
+    capture_display_region, compute_global_region_bounds, compute_global_region_center,
+    decode_image_file, encode_rgba_png_fast, get_cursor_position_physical,
+    get_or_create_device_id, is_cursor_inside_global_rect, keyring_delete_secret,
+    keyring_get_secret, keyring_set_secret, move_cursor_physical, now_epoch_ms, scroll_wheel_down,
+    RgbaFrame,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -187,12 +189,19 @@ pub struct ActiveScrollSession {
     progress: Arc<Mutex<ScrollStitchProgress>>,
     captured_frames: ScrollCapturedFrames,
     frames_store: Arc<Mutex<PixelFrameStore>>,
+    target_bounds: (i32, i32, i32, i32),
+    target_center: (i32, i32),
+    scale_factor: f64,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ActiveScrollSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         display_id: Option<u32>,
+        display_origin_x: i32,
+        display_origin_y: i32,
+        scale_factor: f64,
         region: RectArea,
         max_height_px: u32,
         enable_auto_scroll: bool,
@@ -201,6 +210,11 @@ impl ActiveScrollSession {
         if region.width < 32 || region.height < 48 {
             return Err("长截图选区过小（至少 32×48 像素）".to_string());
         }
+        let target_bounds =
+            compute_global_region_bounds(display_origin_x, display_origin_y, region);
+        let target_center =
+            compute_global_region_center(display_origin_x, display_origin_y, region);
+
         let first_frame = capture_display_region(display_id, region)
             .map_err(|e| format!("初始化长截图首帧失败: {e}"))?;
         let cap_h = if max_height_px == 0 {
@@ -208,6 +222,10 @@ impl ActiveScrollSession {
         } else {
             max_height_px
         };
+
+        if enable_auto_scroll {
+            let _ = move_cursor_physical(target_center.0, target_center.1, scale_factor);
+        }
 
         let initial_preview_id = frames_store
             .lock()
@@ -226,7 +244,7 @@ impl ActiveScrollSession {
             preview_frame_id: initial_preview_id.clone(),
             result_frame_id: String::new(),
             status_message: if enable_auto_scroll {
-                "正在自动滚动并实时拼接（也可随时手动滚动）".to_string()
+                "正在自动滚动并实时拼接（移出选区自动暂停，方便保存）".to_string()
             } else {
                 "请缓慢向下滚动目标窗口，系统将自动去重拼接".to_string()
             },
@@ -255,12 +273,24 @@ impl ActiveScrollSession {
             let mut last_preview_id = initial_preview_id;
 
             while !stop_c.load(Ordering::SeqCst) {
-                if auto_c.load(Ordering::SeqCst) && scroll_wheel_down(3).is_err() {
-                    auto_c.store(false, Ordering::SeqCst);
-                    if let Ok(mut p) = prog_c.lock() {
-                        p.auto_scroll_active = false;
-                        p.status_message =
-                            "未检测到辅助功能权限，已自动切换为手动滚动引导模式".to_string();
+                if auto_c.load(Ordering::SeqCst) {
+                    let cursor_outside = get_cursor_position_physical()
+                        .is_some_and(|xy| !is_cursor_inside_global_rect(xy, target_bounds));
+                    if cursor_outside {
+                        auto_c.store(false, Ordering::SeqCst);
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.auto_scroll_active = false;
+                            p.status_message =
+                                "鼠标已移出选区，自动滚轮已暂停（可点击「自动滚轮」恢复或点击保存）"
+                                    .to_string();
+                        }
+                    } else if scroll_wheel_down(3).is_err() {
+                        auto_c.store(false, Ordering::SeqCst);
+                        if let Ok(mut p) = prog_c.lock() {
+                            p.auto_scroll_active = false;
+                            p.status_message =
+                                "未检测到辅助功能权限，已自动切换为手动滚动引导模式".to_string();
+                        }
                     }
                 }
 
@@ -388,8 +418,15 @@ impl ActiveScrollSession {
             progress,
             captured_frames,
             frames_store,
+            target_bounds,
+            target_center,
+            scale_factor,
             handle: Some(handle),
         })
+    }
+
+    pub fn target_bounds(&self) -> (i32, i32, i32, i32) {
+        self.target_bounds
     }
 
     pub fn progress_snapshot(&self) -> ScrollStitchProgress {
@@ -400,11 +437,14 @@ impl ActiveScrollSession {
     }
 
     pub fn set_auto_scroll(&self, enabled: bool) -> ScrollStitchProgress {
+        if enabled {
+            let _ = move_cursor_physical(self.target_center.0, self.target_center.1, self.scale_factor);
+        }
         self.auto_scroll_flag.store(enabled, Ordering::SeqCst);
         if let Ok(mut p) = self.progress.lock() {
             p.auto_scroll_active = enabled;
             p.status_message = if enabled {
-                "已开启自动滚动拼接".to_string()
+                "已开启自动滚动拼接（移出选区自动暂停）".to_string()
             } else {
                 "已切换为手动缓慢滚动模式".to_string()
             };
@@ -1378,12 +1418,19 @@ mod tests {
         ));
         fs::create_dir_all(&base).expect("mkdir");
 
-        // Legacy v1.0.2 settings.json containing only the original 9 hotkeys (no RepeatLastCapture)
+        // Legacy v1.0.2 settings.json containing only the original 9 hotkeys (missing RepeatLastCapture & RecordRegion)
         let mut legacy_hotkeys: Vec<HotkeyBinding> = default_hotkeys()
             .into_iter()
-            .filter(|h| h.action != pinshot_core::HotkeyAction::RepeatLastCapture)
+            .filter(|h| {
+                !matches!(
+                    h.action,
+                    pinshot_core::HotkeyAction::RepeatLastCapture
+                        | pinshot_core::HotkeyAction::RecordRegion
+                )
+            })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
+        assert_eq!(default_hotkeys().len(), 11);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()
@@ -1404,6 +1451,12 @@ mod tests {
             .expect("RepeatLastCapture must be backfilled");
         assert!(repeat.enabled);
         assert_eq!(repeat.shortcut, "CommandOrControl+Alt+R");
+        let rec_region = migrated
+            .iter()
+            .find(|h| h.action == pinshot_core::HotkeyAction::RecordRegion)
+            .expect("RecordRegion must be backfilled");
+        assert!(rec_region.enabled);
+        assert_eq!(rec_region.shortcut, "Alt+Shift+R");
 
         // Conflict case: if user already bound Capture to CommandOrControl+Alt+R, backfill disabled
         legacy_hotkeys[0].shortcut = "CommandOrControl+Alt+R".to_string();

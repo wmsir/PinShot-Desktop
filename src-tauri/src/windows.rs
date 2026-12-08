@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use tauri::webview::Color;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -23,6 +24,14 @@ pub const WINDOW_OCR_RESULT: &str = "ocr-result";
 pub const WINDOW_PAYWALL: &str = "paywall";
 pub const WINDOW_TOAST: &str = "toast";
 pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
+
+/// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
+/// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
+const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
+pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
+pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
+pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 540.0;
+pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 72.0;
 
 /// Default logical exterior border outset in CSS px so a 3px CSS border stays strictly
 /// outside the recorded interior pixels across 100%/125%/150%/200% DPI displays.
@@ -70,6 +79,176 @@ pub fn compute_exterior_border_window_rect(
     let width = region.width.max(32).saturating_add(border_px.saturating_mul(2));
     let height = region.height.max(32).saturating_add(border_px.saturating_mul(2));
     (x, y, width, height)
+}
+
+/// Computes a physical screen `(x, y)` position for the scroll HUD strictly OUTSIDE `region`.
+/// Priority: (1) right of region on target display, (2) left of region, (3) below or above region,
+/// (4) top-right of another monitor in multi-monitor setups (zero capture overlap), (5) fallback
+/// bottom-right of target display.
+pub fn compute_scroll_hud_position(
+    region: RectArea,
+    target_display: &DisplayTargetInfo,
+    all_displays: &[DisplayTargetInfo],
+    hud_w_px: u32,
+    hud_h_px: u32,
+) -> (i32, i32) {
+    let margin = 16i32;
+    let hw = i32::try_from(hud_w_px.max(120)).unwrap_or(360);
+    let hh = i32::try_from(hud_h_px.max(120)).unwrap_or(340);
+
+    let disp_left = target_display.x;
+    let disp_top = target_display.y;
+    let disp_right = disp_left.saturating_add(target_display.width_px as i32);
+    let disp_bottom = disp_top.saturating_add(target_display.height_px as i32);
+
+    let reg_left = disp_left.saturating_add(region.x);
+    let reg_top = disp_top.saturating_add(region.y);
+    let reg_right = reg_left.saturating_add(region.width as i32);
+    let reg_bottom = reg_top.saturating_add(region.height as i32);
+
+    let max_x = disp_right
+        .saturating_sub(hw.saturating_add(margin))
+        .max(disp_left.saturating_add(margin));
+    let max_y = disp_bottom
+        .saturating_sub(hh.saturating_add(margin))
+        .max(disp_top.saturating_add(margin));
+    let clamp_x = |x: i32| x.clamp(disp_left.saturating_add(margin), max_x);
+    let clamp_y = |y: i32| y.clamp(disp_top.saturating_add(margin), max_y);
+
+    // (1) Right of region (+16px margin) on target_display
+    let right_x = reg_right.saturating_add(margin);
+    if right_x.saturating_add(hw).saturating_add(margin) <= disp_right
+        && hh.saturating_add(margin * 2) <= (target_display.height_px as i32)
+    {
+        return (right_x, clamp_y(reg_top));
+    }
+
+    // (2) Left of region (-16px margin) on target_display
+    let left_x = reg_left.saturating_sub(margin).saturating_sub(hw);
+    if left_x >= disp_left.saturating_add(margin)
+        && hh.saturating_add(margin * 2) <= (target_display.height_px as i32)
+    {
+        return (left_x, clamp_y(reg_top));
+    }
+
+    // (3a) Below region (+16px margin) on target_display
+    let below_y = reg_bottom.saturating_add(margin);
+    if below_y.saturating_add(hh).saturating_add(margin) <= disp_bottom
+        && hw.saturating_add(margin * 2) <= (target_display.width_px as i32)
+    {
+        return (clamp_x(reg_left), below_y);
+    }
+
+    // (3b) Above region (-16px margin) on target_display
+    let above_y = reg_top.saturating_sub(margin).saturating_sub(hh);
+    if above_y >= disp_top.saturating_add(margin)
+        && hw.saturating_add(margin * 2) <= (target_display.width_px as i32)
+    {
+        return (clamp_x(reg_left), above_y);
+    }
+
+    // (4) Dual/multi-monitor: place cleanly at top-right of another display (ZERO overlap!)
+    if let Some(other) = all_displays
+        .iter()
+        .find(|d| d.display_id != target_display.display_id)
+    {
+        let other_right = other.x.saturating_add(other.width_px as i32);
+        let ox = other_right
+            .saturating_sub(hw)
+            .saturating_sub(margin * 2)
+            .max(other.x.saturating_add(margin));
+        let oy = other.y.saturating_add(margin * 2);
+        return (ox, oy);
+    }
+
+    // (5) Fallback bottom-right corner of target_display
+    (max_x, max_y)
+}
+
+/// Computes the top-center physical `(x, y)` position for the recording control bar on `display`
+/// so it never sits dead-center blocking the recorded video subject.
+pub fn compute_recorder_bar_top_center(display: &DisplayTargetInfo, bar_w_px: u32) -> (i32, i32) {
+    let scale = if display.scale_factor.is_finite() {
+        display.scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let bw = i32::try_from(bar_w_px.max(200)).unwrap_or(540);
+    let disp_w = i32::try_from(display.width_px).unwrap_or(1920);
+    let x = display.x.saturating_add((disp_w.saturating_sub(bw)) / 2);
+    let top_margin = (20.0 * scale).round() as i32;
+    let y = display.y.saturating_add(top_margin);
+    (x, y)
+}
+
+/// Pre-warms a hidden opaque dark scroll HUD window at startup so Windows WebView2 never
+/// cold-boots as a solid white rectangle when scroll capture starts.
+pub fn prewarm_scroll_hud_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_SCROLL_HUD).is_some() {
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(
+        app,
+        WINDOW_SCROLL_HUD,
+        WebviewUrl::App("index.html?view=scroll".into()),
+    )
+    .title("瞬贴 PinShot 滚动长截图")
+    .inner_size(SCROLL_HUD_LOGICAL_WIDTH, SCROLL_HUD_LOGICAL_HEIGHT)
+    .decorations(false)
+    .transparent(false)
+    .background_color(HUD_DARK_BG)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to pre-warm scroll HUD window: {e}"))?;
+    Ok(())
+}
+
+/// Positions and reveals the pre-warmed dark scroll HUD strictly outside `region`.
+pub fn open_scroll_hud_for_region(
+    app: &AppHandle,
+    region: RectArea,
+    target_display: &DisplayTargetInfo,
+    all_displays: &[DisplayTargetInfo],
+) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_SCROLL_HUD).is_none() {
+        prewarm_scroll_hud_window(app)?;
+    }
+    let win = app
+        .get_webview_window(WINDOW_SCROLL_HUD)
+        .ok_or_else(|| "scroll HUD window unavailable".to_string())?;
+    let scale = if target_display.scale_factor.is_finite() {
+        target_display.scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let hud_w_px = (SCROLL_HUD_LOGICAL_WIDTH * scale).round().max(120.0) as u32;
+    let hud_h_px = (SCROLL_HUD_LOGICAL_HEIGHT * scale).round().max(120.0) as u32;
+    let (hx, hy) =
+        compute_scroll_hud_position(region, target_display, all_displays, hud_w_px, hud_h_px);
+    let target_pos = PhysicalPosition::new(hx, hy);
+    let _ = win.set_position(target_pos);
+    let _ = win.set_size(LogicalSize::new(
+        SCROLL_HUD_LOGICAL_WIDTH,
+        SCROLL_HUD_LOGICAL_HEIGHT,
+    ));
+    // Double-apply position to neutralize Windows mixed-DPI WM_DPICHANGED drift.
+    let _ = win.set_position(target_pos);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    let _ = app.emit("scroll-hud-updated", true);
+    Ok(())
+}
+
+/// Hides the scroll HUD without destroying it so it stays pre-warmed and never flashes white.
+pub fn hide_scroll_hud(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_SCROLL_HUD) {
+        let _ = win.hide();
+    }
 }
 
 /// Pre-warms a hidden transparent always-on-top fullscreen capture overlay window at startup
@@ -228,7 +407,7 @@ pub fn open_or_focus_tool_window(
     }
 
     let url = format!("index.html?view={view_param}");
-    WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
+    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
         .decorations(decorations)
@@ -236,26 +415,77 @@ pub fn open_or_focus_tool_window(
         .always_on_top(always_on_top)
         .skip_taskbar(!decorations)
         .resizable(decorations)
-        .center()
+        .visible(false)
+        .center();
+    if !decorations {
+        builder = builder
+            .shadow(false)
+            .background_color(HUD_DARK_BG)
+            .focused(false);
+    }
+    let win = builder
         .build()
         .map_err(|e| format!("failed to open tool window '{label}': {e}"))?;
+    let _ = win.show();
 
     let _ = app.emit(&format!("{label}-updated"), true);
     Ok(())
 }
 
+/// Opens or repositions the opaque dark recording control bar cleanly at top-center of `display`.
+pub fn open_recorder_bar_on_display(
+    app: &AppHandle,
+    display: Option<&DisplayTargetInfo>,
+) -> Result<(), String> {
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDER_BAR) {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            app,
+            WINDOW_RECORDER_BAR,
+            WebviewUrl::App("index.html?view=recorder".into()),
+        )
+        .title("瞬贴 PinShot 录屏控制栏")
+        .inner_size(RECORDER_BAR_LOGICAL_WIDTH, RECORDER_BAR_LOGICAL_HEIGHT)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to open recorder bar window: {e}"))?
+    };
+
+    if let Some(disp) = display {
+        let scale = if disp.scale_factor.is_finite() {
+            disp.scale_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let bar_w_px = (RECORDER_BAR_LOGICAL_WIDTH * scale).round().max(200.0) as u32;
+        let (rx, ry) = compute_recorder_bar_top_center(disp, bar_w_px);
+        let pos = PhysicalPosition::new(rx, ry);
+        let _ = win.set_position(pos);
+        let _ = win.set_size(LogicalSize::new(
+            RECORDER_BAR_LOGICAL_WIDTH,
+            RECORDER_BAR_LOGICAL_HEIGHT,
+        ));
+        let _ = win.set_position(pos);
+    } else {
+        let _ = win.center();
+    }
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    let _ = app.emit(&format!("{WINDOW_RECORDER_BAR}-updated"), true);
+    Ok(())
+}
+
 pub fn open_recorder_bar(app: &AppHandle) -> Result<(), String> {
-    open_or_focus_tool_window(
-        app,
-        WINDOW_RECORDER_BAR,
-        "recorder",
-        "瞬贴 PinShot 录屏控制栏",
-        540.0,
-        72.0,
-        false,
-        true,
-        true,
-    )
+    open_recorder_bar_on_display(app, None)
 }
 
 pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
@@ -268,21 +498,31 @@ pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
         72.0,
         false,
         true,
-        true,
+        false,
     )
 }
 
 pub fn open_scroll_hud(app: &AppHandle) -> Result<(), String> {
-    open_or_focus_tool_window(
+    let fallback = DisplayTargetInfo {
+        display_id: 0,
+        name: "Primary".to_string(),
+        x: 0,
+        y: 0,
+        width_px: 1920,
+        height_px: 1080,
+        scale_factor: 1.0,
+        is_default: true,
+    };
+    open_scroll_hud_for_region(
         app,
-        WINDOW_SCROLL_HUD,
-        "scroll",
-        "瞬贴 PinShot 滚动长截图",
-        460.0,
-        380.0,
-        false,
-        true,
-        true,
+        RectArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        &fallback,
+        &[fallback.clone()],
     )
 }
 
@@ -609,5 +849,84 @@ mod tests {
         assert_eq!(nh, 376);
         assert_eq!(nx + (outset_2x as i32), -1920 + region.x);
         assert_eq!(ny + (outset_2x as i32), -1080 + region.y);
+    }
+
+    #[test]
+    fn scroll_hud_position_stays_strictly_outside_region_and_uses_other_monitor_when_full() {
+        let primary = DisplayTargetInfo {
+            display_id: 1,
+            name: "Primary".to_string(),
+            x: 0,
+            y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale_factor: 1.0,
+            is_default: true,
+        };
+        let secondary = DisplayTargetInfo {
+            display_id: 2,
+            name: "Secondary".to_string(),
+            x: 1920,
+            y: 0,
+            width_px: 2560,
+            height_px: 1440,
+            scale_factor: 1.25,
+            is_default: false,
+        };
+        let displays = vec![primary.clone(), secondary.clone()];
+
+        // (1) Left-half region -> HUD placed strictly to the right (+16px)
+        let left_reg = RectArea {
+            x: 100,
+            y: 120,
+            width: 800,
+            height: 700,
+        };
+        let (rx, ry) = compute_scroll_hud_position(left_reg, &primary, &displays, 360, 340);
+        assert_eq!(rx, 100 + 800 + 16);
+        assert_eq!(ry, 120);
+
+        // (2) Right-half region -> HUD placed strictly to the left (-16px)
+        let right_reg = RectArea {
+            x: 900,
+            y: 150,
+            width: 980,
+            height: 700,
+        };
+        let (lx, ly) = compute_scroll_hud_position(right_reg, &primary, &displays, 360, 340);
+        assert_eq!(lx, 900 - 16 - 360);
+        assert_eq!(ly, 150);
+
+        // (3) Wide strip at top -> HUD placed strictly below (+16px)
+        let top_strip = RectArea {
+            x: 40,
+            y: 40,
+            width: 1840,
+            height: 400,
+        };
+        let (bx, by) = compute_scroll_hud_position(top_strip, &primary, &displays, 360, 340);
+        assert_eq!(bx, 40);
+        assert_eq!(by, 40 + 400 + 16);
+
+        // (4) Fullscreen region on Primary in 2-monitor setup -> placed on Secondary (ZERO overlap!)
+        let full_reg = RectArea {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let (ox, oy) = compute_scroll_hud_position(full_reg, &primary, &displays, 360, 340);
+        assert!(ox >= secondary.x && ox < secondary.x + secondary.width_px as i32);
+        assert_eq!(oy, secondary.y + 32);
+
+        // (5) Single-monitor fullscreen fallback -> bottom-right inside primary
+        let (fx, fy) = compute_scroll_hud_position(full_reg, &primary, &[primary.clone()], 360, 340);
+        assert_eq!(fx, 1920 - 360 - 16);
+        assert_eq!(fy, 1080 - 340 - 16);
+
+        // Recorder bar top-center placement on secondary monitor
+        let (rcx, rcy) = compute_recorder_bar_top_center(&secondary, 675);
+        assert_eq!(rcx, 1920 + (2560 - 675) / 2);
+        assert_eq!(rcy, 25);
     }
 }

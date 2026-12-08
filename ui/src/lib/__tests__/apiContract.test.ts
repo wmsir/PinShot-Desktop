@@ -6,6 +6,7 @@ import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
   COMMERCIAL_PLANS,
+  DEFAULT_HOTKEYS,
   DEFAULT_LICENSE_SERVER_URL,
   buildPlanCheckoutUrl,
   createDefaultAppSettings,
@@ -109,20 +110,26 @@ describe('api.ts contract & UI compliance', () => {
     expect(emptyPacked.byteLength).toBe(4 + emptyLen);
   });
 
-  it('enforces GPU-accelerated CaptureOverlayView, Ctrl+C copy, and window-level contextmenu exit', () => {
+  it('enforces GPU-accelerated CaptureOverlayView, Ctrl+C copy, multi-monitor fullscreen confirm, and window-level contextmenu exit', () => {
     const overlaySrc = readFileSync(resolve(__dirname, '../../views/CaptureOverlayView.svelte'), 'utf8');
     expect(overlaySrc).not.toContain("overlayCanvas.getContext('2d', { willReadFrequently: true })");
     expect(overlaySrc).toContain('completeCaptureRegionAction');
     expect(overlaySrc).toContain('completeCaptureActionBinary');
     expect(overlaySrc).toContain('switchCaptureDisplay');
     expect(overlaySrc).toContain('oncontextmenu={handleContextMenu}');
+    expect(overlaySrc).toContain('record_fullscreen');
+    expect(overlaySrc).toContain('listDisplays');
+    expect(overlaySrc).toContain('确定截取全屏');
+    expect(overlaySrc).toContain('确定开始全屏录屏');
   });
 
-  it('keeps RecordingBorderView click-through and strictly exterior (<=3px border-box)', () => {
+  it('keeps RecordingBorderView click-through and strictly exterior (<=3px border-box) with mp4/gif/scroll modes', () => {
     const borderView = readFileSync(resolve(__dirname, '../../views/RecordingBorderView.svelte'), 'utf8');
     expect(borderView).toContain('pointer-events: none');
     expect(borderView).toContain('box-sizing: border-box');
     expect(borderView).toContain('recording-border-updated');
+    expect(borderView).toContain("mode === 'scroll'");
+    expect(borderView).toContain('.border-shell.scroll');
   });
 
   it('prevents macOS WKWebView blob download hacks and unfiltered window-drag handlers', () => {
@@ -138,7 +145,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.1.0');
+    expect(APP_VERSION).toBe('1.1.1');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy ¥15 pricing across ui/src', () => {
@@ -223,5 +230,18 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(0)).toBe('—');
     expect(formatEpochDate(-10)).toBe('—');
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
+  });
+
+  it('defines all 11 v1.1.1 default hotkeys including separate fullscreen & region recording shortcuts', () => {
+    const defaults = createDefaultAppSettings().hotkeys;
+    expect(DEFAULT_HOTKEYS).toHaveLength(11);
+    expect(defaults).toHaveLength(11);
+
+    const recordFull = defaults.find((h) => h.action === 'record_screen');
+    const recordRegion = defaults.find((h) => h.action === 'record_region');
+    expect(recordFull?.shortcut).toBe('CommandOrControl+Shift+R');
+    expect(recordFull?.label).toBe('全屏录屏（开始/停止）');
+    expect(recordRegion?.shortcut).toBe('Alt+Shift+R');
+    expect(recordRegion?.label).toBe('区域录屏');
   });
 });

@@ -28,7 +28,7 @@
     maxHeightPx: DEFAULT_MAX_SCROLL_HEIGHT_PX,
     previewFrameId: '',
     resultFrameId: '',
-    statusMessage: '请缓慢向下滚动目标窗口，系统将自动去重无缝拼接',
+    statusMessage: '鼠标保持在选区内自动滚轮；移出选区自动暂停，方便点击保存',
     stickyHeaderPx: 0,
     stickyFooterPx: 0,
     autoScrollActive: false,
@@ -133,7 +133,7 @@
 
 <svelte:window oncontextmenu={(e) => e.preventDefault()} />
 
-<div class="scroll-root hud-glass" role="region" aria-label="滚动长截图实时拼接悬浮面板">
+<div class="scroll-root" role="region" aria-label="滚动长截图实时拼接悬浮面板">
   <div class="head" role="presentation" onmousedown={startWindowDragFromEvent}>
     <div class="title-row">
       <span class="dot"></span>
@@ -150,7 +150,7 @@
   </div>
 
   <p class="hint">
-    {progress.statusMessage || '请缓慢向下滚动目标窗口，系统将自动去重并过滤固定栏'}
+    {progress.statusMessage || '鼠标保持在选区内自动滚轮；移出选区自动暂停，方便点击保存'}
   </p>
 
   <div class="stats mono">
@@ -224,15 +224,26 @@
 </div>
 
 <style>
+  :global(html),
+  :global(body) {
+    background: #0f172a;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
   .scroll-root {
     width: 100%;
     height: 100%;
     padding: 12px 14px;
-    border-radius: 12px;
+    border-radius: 10px;
+    background: #0f172a;
+    border: 1px solid rgba(56, 189, 248, 0.35);
     display: flex;
     flex-direction: column;
     gap: 8px;
     color: #f8fafc;
+    box-sizing: border-box;
   }
 
   .head {

@@ -3,6 +3,7 @@
   import {
     cancelScreenRecording,
     getRecordingState,
+    listDisplays,
     pauseOrResumeRecording,
     setRecordingMicMuted,
     startWindowDragFromEvent,
@@ -13,6 +14,7 @@
   import {
     formatDurationMmSs,
     type AudioLevelPayload,
+    type DisplayTargetInfo,
     type RecordingState,
   } from '../lib/types';
 
@@ -43,6 +45,7 @@
 
   let busy = $state(false);
   let errorTip = $state('');
+  let displays = $state<DisplayTargetInfo[]>([]);
   let audioLevel = $state<AudioLevelPayload>({
     micLevel: 0,
     systemLevel: 0,
@@ -51,6 +54,12 @@
 
   const isPaused = $derived(stateData.status === 'paused');
   const codecLabel = $derived(stateData.config.codecPreset === 'h265_mp4' ? 'H.265' : 'H.264');
+  const activeMonitorBadge = $derived.by(() => {
+    const idx = displays.findIndex((d) => d.displayId === stateData.config.displayId);
+    const monitorLabel = idx >= 0 ? `显示器 ${idx + 1}` : '显示器 1';
+    const scopeLabel = stateData.config.isRegion ? '区域' : '全屏';
+    return `${monitorLabel} · ${scopeLabel}`;
+  });
   const vuSignal = $derived(
     resolveRecorderVuSignal({
       micLevel: audioLevel.micLevel,
@@ -83,8 +92,12 @@
     };
 
     void (async () => {
-      await refresh();
+      const [, dispList] = await Promise.all([
+        refresh(),
+        listDisplays().catch(() => [] as DisplayTargetInfo[]),
+      ]);
       if (disposed) return;
+      displays = dispList;
       const subs = await Promise.all([
         subscribeEvent('recorder-bar-updated', () => {
           if (!disposed) void refresh();
@@ -172,7 +185,7 @@
 <svelte:window oncontextmenu={(e) => e.preventDefault()} />
 
 <div class="hud-root" role="region" aria-label="录屏控制悬浮条">
-  <div class="pill hud-glass">
+  <div class="pill" title="按 Ctrl+Shift+R / Alt+Shift+R 可随时停止录屏">
     <div
       class="drag-handle"
       role="presentation"
@@ -186,8 +199,8 @@
       {/if}
     </div>
 
-    <span class="meta-badge mono">
-      {codecLabel} · {stateData.config.isRegion ? '区域' : stateData.config.qualityPreset.toUpperCase()}
+    <span class="meta-badge mono" title={`${activeMonitorBadge} · ${codecLabel} · 按 Ctrl+Shift+R / Alt+Shift+R 可随时停止录屏`}>
+      {activeMonitorBadge} · {codecLabel}
     </span>
 
     <span class="audio-group" title={isAudioMuted ? '音频已静音' : '实时音频电平指示'}>
@@ -234,6 +247,7 @@
       type="button"
       class="hud-btn stop"
       disabled={busy}
+      title="按 Ctrl+Shift+R / Alt+Shift+R 可随时停止录屏"
       aria-label="停止录屏并打开视频导出工作台"
       onclick={handleStop}
     >
@@ -256,15 +270,25 @@
 </div>
 
 <style>
+  :global(html),
+  :global(body) {
+    background: #0f172a;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
   .hud-root {
     width: 100%;
     height: 100%;
+    background: #0f172a;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 4px;
     padding: 4px;
+    box-sizing: border-box;
   }
 
   .err-tip {
@@ -286,6 +310,8 @@
     height: 44px;
     padding: 0 10px 0 12px;
     border-radius: var(--radius-pill);
+    background: #0f172a;
+    border: 1px solid rgba(148, 163, 184, 0.28);
     white-space: nowrap;
   }
 

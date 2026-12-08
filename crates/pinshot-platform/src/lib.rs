@@ -14,15 +14,16 @@ use serde::{Deserialize, Serialize};
 
 pub use common::{
     build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
-    capture_window_by_id, compute_ocr_downscale_dims, copy_file_to_download_dir,
-    copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch, crop_rgba,
-    decode_image_bytes, decode_image_file, describe_local_device_label, encode_rgba_image,
-    encode_rgba_png_fast, get_or_create_device_id, hash_hardware_fingerprint,
-    keyring_delete_secret, keyring_get_secret, keyring_set_secret, list_displays,
-    list_visible_window_rects, now_epoch_ms, pinshot_download_dir,
-    project_window_rect_to_display, read_clipboard_payload, render_text_card_rgba,
-    rescale_ocr_bounds, resize_rgba_bilinear_platform, resolve_unique_file_path, rgb_to_hsl_string,
-    sample_rgba_color, save_bytes_to_download_dir, save_rgba_to_download_dir,
+    capture_window_by_id, compute_global_region_bounds, compute_global_region_center,
+    compute_ocr_downscale_dims, copy_file_to_download_dir, copy_rgba_to_clipboard,
+    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
+    describe_local_device_label, encode_rgba_image, encode_rgba_png_fast, get_or_create_device_id,
+    hash_hardware_fingerprint, is_cursor_inside_global_rect, keyring_delete_secret,
+    keyring_get_secret, keyring_set_secret, list_displays, list_visible_window_rects,
+    move_cursor_physical, now_epoch_ms, pinshot_download_dir, project_window_rect_to_display,
+    read_clipboard_payload, render_text_card_rgba, rescale_ocr_bounds,
+    resize_rgba_bilinear_platform, resolve_unique_file_path, rgb_to_hsl_string, sample_rgba_color,
+    save_bytes_to_download_dir, save_rgba_to_download_dir,
     scale_monitor_origin_and_size_to_physical, scroll_wheel_down, select_display_for_cursor,
     ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
 };
@@ -452,5 +453,68 @@ mod tests {
             Some("12345678-9ABC-DEF0-1234-56789ABCDEF0")
         );
         assert_eq!(common::parse_macos_ioreg_platform_uuid("no uuid here"), None);
+    }
+
+    #[test]
+    fn global_region_bounds_center_and_cursor_hit_handle_primary_and_negative_monitors() {
+        // Primary monitor at (0, 0)
+        let primary_region = RectArea {
+            x: 120,
+            y: 80,
+            width: 600,
+            height: 400,
+        };
+        let p_bounds = compute_global_region_bounds(0, 0, primary_region);
+        assert_eq!(p_bounds, (120, 80, 720, 480));
+        let p_center = compute_global_region_center(0, 0, primary_region);
+        assert_eq!(p_center, (420, 280));
+        assert!(is_cursor_inside_global_rect(p_center, p_bounds));
+        // Inclusive top-left, exclusive right/bottom
+        assert!(is_cursor_inside_global_rect((120, 80), p_bounds));
+        assert!(is_cursor_inside_global_rect((719, 479), p_bounds));
+        assert!(!is_cursor_inside_global_rect((720, 280), p_bounds));
+        assert!(!is_cursor_inside_global_rect((420, 480), p_bounds));
+        assert!(!is_cursor_inside_global_rect((119, 80), p_bounds));
+
+        // Negative left/above secondary monitor at (-1920, -240)
+        let neg_region = RectArea {
+            x: 200,
+            y: 100,
+            width: 500,
+            height: 300,
+        };
+        let n_bounds = compute_global_region_bounds(-1920, -240, neg_region);
+        assert_eq!(n_bounds, (-1720, -140, -1220, 160));
+        let n_center = compute_global_region_center(-1920, -240, neg_region);
+        assert_eq!(n_center, (-1470, 10));
+        assert!(is_cursor_inside_global_rect(n_center, n_bounds));
+        assert!(is_cursor_inside_global_rect((-1720, -140), n_bounds));
+        assert!(is_cursor_inside_global_rect((-1221, 159), n_bounds));
+        assert!(!is_cursor_inside_global_rect((-1220, 10), n_bounds));
+        // Cursor sitting on primary monitor must be strictly outside secondary region
+        assert!(!is_cursor_inside_global_rect((500, 300), n_bounds));
+
+        // Right secondary monitor + 1x1 and 0x0 edge cases
+        let one_px = RectArea {
+            x: 10,
+            y: 20,
+            width: 1,
+            height: 1,
+        };
+        let one_bounds = compute_global_region_bounds(1920, 0, one_px);
+        assert_eq!(one_bounds, (1930, 20, 1931, 21));
+        let one_center = compute_global_region_center(1920, 0, one_px);
+        assert_eq!(one_center, (1930, 20));
+        assert!(is_cursor_inside_global_rect(one_center, one_bounds));
+
+        let empty_px = RectArea {
+            x: 50,
+            y: 50,
+            width: 0,
+            height: 0,
+        };
+        let empty_bounds = compute_global_region_bounds(0, 0, empty_px);
+        assert_eq!(empty_bounds, (50, 50, 50, 50));
+        assert!(!is_cursor_inside_global_rect((50, 50), empty_bounds));
     }
 }

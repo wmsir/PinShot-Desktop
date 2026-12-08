@@ -100,6 +100,7 @@ pub enum CaptureMode {
     Ocr,
     Scroll,
     GifRegion,
+    RecordFullscreen,
     RecordRegion,
     QrScan,
     Eyedropper,
@@ -1089,6 +1090,7 @@ pub enum HotkeyAction {
     ScrollCapture,
     OcrCapture,
     RecordScreen,
+    RecordRegion,
     GifCapture,
     ToggleClickThrough,
     ColorPicker,
@@ -1145,8 +1147,15 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
         },
         HotkeyBinding {
             action: HotkeyAction::RecordScreen,
-            label: "高清录屏".to_string(),
+            label: "全屏录屏（开始/停止）".to_string(),
             shortcut: "CommandOrControl+Shift+R".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::RecordRegion,
+            label: "区域录屏".to_string(),
+            shortcut: "Alt+Shift+R".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1434,7 +1443,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.1.0");
+        assert_eq!(APP_VERSION, "1.1.1");
         assert_eq!(DEVELOPER_LEGAL_ENTITY, "FWPT.CN");
         assert_eq!(DEFAULT_LICENSE_SERVER_URL, "https://fwpt.cn/pinshot-api");
         assert_eq!(DEFAULT_FWPT_AUTH_ISSUER, "https://fwpt.cn/auth");
@@ -1501,9 +1510,18 @@ mod tests {
         assert_eq!(legacy_v105.recording_mode, RecordingMode::Fullscreen);
         assert_eq!(legacy_v105.eyedropper_default_format, ColorCopyFormat::Hex);
         assert_eq!(
+            serde_json::to_string(&CaptureMode::RecordFullscreen).unwrap(),
+            "\"record_fullscreen\""
+        );
+        assert_eq!(
             serde_json::to_string(&CaptureMode::RecordRegion).unwrap(),
             "\"record_region\""
         );
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
+            "\"record_region\""
+        );
+        assert_eq!(default_hotkeys().len(), 11);
         assert_eq!(
             serde_json::to_string(&RecordingMode::Region).unwrap(),
             "\"region\""

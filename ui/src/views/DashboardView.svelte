@@ -67,7 +67,6 @@
     setPinClickThrough,
     startCapture,
     startFreeTrial,
-    startScreenRecording,
     stitchHistoryItems,
     subscribeEvent,
     syncFwptAccountLicense,
@@ -87,6 +86,7 @@
     generateTintShadeScale,
     parseHexRgb,
   } from '../lib/colorUtils';
+  import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
   import { playShutterClick } from '../lib/shutterSound';
   import {
     canRepeatLastCapture,
@@ -427,7 +427,7 @@
       } else if (actionId === 'scroll') {
         await startCapture('scroll', disp);
       } else if (actionId === 'record_full' || actionId === 'record') {
-        await startScreenRecording();
+        await startCapture('record_fullscreen', disp);
       } else if (actionId === 'record_region') {
         await startCapture('record_region', disp);
       } else if (actionId === 'gif') {
@@ -863,20 +863,76 @@
     }
   }
 
+  function getShortcutBadge(action: HotkeyAction, fallback: string): string {
+    const found = settings.hotkeys.find((hk) => hk.action === action);
+    if (!found) return fallback;
+    if (!found.enabled) return '已停用';
+    return formatShortcutForDisplay(found.shortcut || fallback);
+  }
+
   const LAUNCHPAD_CARDS = $derived([
-    { id: 'capture', icon: '✂', title: '区域截图', desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺', kbd: 'F1', pro: false },
-    { id: 'repeat_last', icon: '🔁', title: '重复上次选区', desc: '一键复用上次框选坐标立即截取并复制', kbd: 'Ctrl+Alt+R', pro: false },
-    { id: 'open_image', icon: '🖼', title: '打开本地图片', desc: '载入 PNG/JPEG/WebP 直接标注与打码', kbd: '支持拖放', pro: false },
-    { id: 'pin_clipboard', icon: '📌', title: '剪贴板贴图', desc: '图片或文字一键生成桌面置顶悬浮贴图', kbd: 'F3', pro: false },
-    { id: 'eyedropper', icon: '🎨', title: '屏幕像素取色', desc: '120fps 放大镜取色 · 连续取色 · WCAG 对比度', kbd: 'Ctrl+Shift+C', pro: false },
-    { id: 'qr', icon: '🔍', title: '离线屏幕扫码', desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi', kbd: 'Ctrl+Shift+Q', pro: false },
-    { id: 'scroll', icon: '↕', title: '滚动长截图', desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏', kbd: 'Ctrl+Shift+L', pro: true },
+    {
+      id: 'capture',
+      icon: '✂',
+      title: '区域截图',
+      desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺',
+      kbd: getShortcutBadge('capture', 'F1'),
+      pro: false,
+    },
+    {
+      id: 'repeat_last',
+      icon: '🔁',
+      title: '重复上次选区',
+      desc: '一键复用上次框选坐标立即截取并复制',
+      kbd: getShortcutBadge('repeat_last_capture', 'Ctrl+Alt+R'),
+      pro: false,
+    },
+    {
+      id: 'open_image',
+      icon: '🖼',
+      title: '打开本地图片',
+      desc: '载入 PNG/JPEG/WebP 直接标注与打码',
+      kbd: '支持拖放',
+      pro: false,
+    },
+    {
+      id: 'pin_clipboard',
+      icon: '📌',
+      title: '剪贴板贴图',
+      desc: '图片或文字一键生成桌面置顶悬浮贴图',
+      kbd: getShortcutBadge('pin_clipboard', 'F3'),
+      pro: false,
+    },
+    {
+      id: 'eyedropper',
+      icon: '🎨',
+      title: '屏幕像素取色',
+      desc: '120fps 放大镜取色 · 连续取色 · WCAG 对比度',
+      kbd: getShortcutBadge('color_picker', 'Ctrl+Shift+C'),
+      pro: false,
+    },
+    {
+      id: 'qr',
+      icon: '🔍',
+      title: '离线屏幕扫码',
+      desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi',
+      kbd: getShortcutBadge('qr_scan', 'Ctrl+Shift+Q'),
+      pro: false,
+    },
+    {
+      id: 'scroll',
+      icon: '↕',
+      title: '滚动长截图',
+      desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏',
+      kbd: getShortcutBadge('scroll_capture', 'Ctrl+Shift+L'),
+      pro: true,
+    },
     {
       id: 'record_full',
       icon: '⏺',
       title: '全屏录屏',
-      desc: '零 FFmpeg 原生硬件 H.264/H.265 录制当前显示器',
-      kbd: settings.recordingMode === 'fullscreen' ? 'Ctrl+Shift+R' : '全屏',
+      desc: '多屏切换 + 一键确认 · 零 FFmpeg 硬件 H.264/H.265 录制',
+      kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
       pro: true,
     },
     {
@@ -884,11 +940,25 @@
       icon: '⛶',
       title: '区域录屏',
       desc: '拖拽框选任意区域录制 · 外置穿透边框不入画面',
-      kbd: settings.recordingMode === 'region' ? 'Ctrl+Shift+R' : '框选',
+      kbd: getShortcutBadge('record_region', 'Alt+Shift+R'),
       pro: true,
     },
-    { id: 'gif', icon: '🎞', title: '区域 GIF 动图', desc: '自适应 256 色 GIF89a 动图直接生成', kbd: 'Ctrl+Shift+G', pro: true },
-    { id: 'ocr', icon: '文', title: '0 MB 离线 OCR', desc: '系统原生离线识字 + 智能敏感信息脱敏', kbd: 'Ctrl+Shift+O', pro: true },
+    {
+      id: 'gif',
+      icon: '🎞',
+      title: '区域 GIF 动图',
+      desc: '自适应 256 色 GIF89a 动图直接生成',
+      kbd: getShortcutBadge('gif_capture', 'Ctrl+Shift+G'),
+      pro: true,
+    },
+    {
+      id: 'ocr',
+      icon: '文',
+      title: '0 MB 离线 OCR',
+      desc: '系统原生离线识字 + 智能敏感信息脱敏',
+      kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
+      pro: true,
+    },
   ]);
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: string; label: string }> = [
@@ -1637,7 +1707,7 @@
 {/if}
 
 {#if showShortcutSheet}
-  <ShortcutSheetModal onClose={() => (showShortcutSheet = false)} />
+  <ShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
 {/if}
 
 {#if consent.accepted && showOnboarding}

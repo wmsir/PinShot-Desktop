@@ -107,7 +107,7 @@
 <svelte:window oncontextmenu={(e) => e.preventDefault()} />
 
 <div class="hud-root" role="region" aria-label="区域 GIF 录制控制条">
-  <div class="pill hud-glass">
+  <div class="pill">
     <div class="drag-handle" role="presentation" onmousedown={startWindowDragFromEvent}>
       <span class="gif-dot"></span>
       <span class="badge-gif">GIF</span>
@@ -144,15 +144,25 @@
 </div>
 
 <style>
+  :global(html),
+  :global(body) {
+    background: #0f172a;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
   .hud-root {
     width: 100%;
     height: 100%;
+    background: #0f172a;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 4px;
     padding: 4px;
+    box-sizing: border-box;
   }
 
   .err-tip {
@@ -174,6 +184,9 @@
     height: 44px;
     padding: 0 10px 0 12px;
     border-radius: var(--radius-pill);
+    background: #0f172a;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    white-space: nowrap;
   }
 
   .drag-handle {

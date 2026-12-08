@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.1.1';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -85,6 +85,7 @@ export type CaptureMode =
   | 'ocr'
   | 'scroll'
   | 'gif_region'
+  | 'record_fullscreen'
   | 'record_region'
   | 'qr_scan'
   | 'eyedropper'
@@ -669,6 +670,7 @@ export type HotkeyAction =
   | 'scroll_capture'
   | 'ocr_capture'
   | 'record_screen'
+  | 'record_region'
   | 'gif_capture'
   | 'toggle_click_through'
   | 'color_picker'
@@ -799,6 +801,20 @@ export function createDefaultBeautifyConfig(): BeautifyConfig {
   };
 }
 
+export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
+  { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
+  { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
+  { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
+  { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
+  { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
+  { action: 'record_screen', label: '全屏录屏（开始/停止）', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
+  { action: 'record_region', label: '区域录屏', shortcut: 'Alt+Shift+R', enabled: true, conflictMessage: '' },
+  { action: 'gif_capture', label: '区域 GIF 动图', shortcut: 'CommandOrControl+Shift+G', enabled: true, conflictMessage: '' },
+  { action: 'toggle_click_through', label: '解除贴图鼠标穿透', shortcut: 'CommandOrControl+Shift+T', enabled: true, conflictMessage: '' },
+  { action: 'color_picker', label: '屏幕取色器', shortcut: 'CommandOrControl+Shift+C', enabled: true, conflictMessage: '' },
+  { action: 'qr_scan', label: '离线屏幕扫码', shortcut: 'CommandOrControl+Shift+Q', enabled: true, conflictMessage: '' },
+];
+
 export function createDefaultAppSettings(): AppSettings {
   return {
     exportFormat: 'png',
@@ -840,18 +856,7 @@ export function createDefaultAppSettings(): AppSettings {
     onboardingCompleted: false,
     completedCaptureCount: 0,
     ratingPromptDismissed: false,
-    hotkeys: [
-      { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
-      { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
-      { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
-      { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
-      { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
-      { action: 'record_screen', label: '高清录屏', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
-      { action: 'gif_capture', label: '区域 GIF 动图', shortcut: 'CommandOrControl+Shift+G', enabled: true, conflictMessage: '' },
-      { action: 'toggle_click_through', label: '解除贴图鼠标穿透', shortcut: 'CommandOrControl+Shift+T', enabled: true, conflictMessage: '' },
-      { action: 'color_picker', label: '屏幕取色器', shortcut: 'CommandOrControl+Shift+C', enabled: true, conflictMessage: '' },
-      { action: 'qr_scan', label: '离线屏幕扫码', shortcut: 'CommandOrControl+Shift+Q', enabled: true, conflictMessage: '' },
-    ],
+    hotkeys: DEFAULT_HOTKEYS.map((h) => ({ ...h })),
     beautifyConfig: createDefaultBeautifyConfig(),
   };
 }

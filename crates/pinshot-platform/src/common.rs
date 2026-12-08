@@ -1135,6 +1135,80 @@ pub fn get_or_create_device_id(app_data_dir: Option<&Path>) -> String {
     generated
 }
 
+/// Projects a display-local `RectArea` into global physical desktop coordinates `(left, top, right, bottom)`.
+pub fn compute_global_region_bounds(
+    display_origin_x: i32,
+    display_origin_y: i32,
+    region: RectArea,
+) -> (i32, i32, i32, i32) {
+    let left = display_origin_x.saturating_add(region.x);
+    let top = display_origin_y.saturating_add(region.y);
+    let width_i32 = i32::try_from(region.width).unwrap_or(i32::MAX);
+    let height_i32 = i32::try_from(region.height).unwrap_or(i32::MAX);
+    let right = left.saturating_add(width_i32);
+    let bottom = top.saturating_add(height_i32);
+    (left, top, right, bottom)
+}
+
+/// Computes the interior center `(cx, cy)` of a display-local `RectArea` in global physical coordinates.
+pub fn compute_global_region_center(
+    display_origin_x: i32,
+    display_origin_y: i32,
+    region: RectArea,
+) -> (i32, i32) {
+    let (left, top, right, bottom) =
+        compute_global_region_bounds(display_origin_x, display_origin_y, region);
+    let half_w = i32::try_from(region.width / 2).unwrap_or(i32::MAX / 2);
+    let half_h = i32::try_from(region.height / 2).unwrap_or(i32::MAX / 2);
+    let cx = left.saturating_add(half_w).min(right.saturating_sub(1).max(left));
+    let cy = top.saturating_add(half_h).min(bottom.saturating_sub(1).max(top));
+    (cx, cy)
+}
+
+/// Returns `true` when global physical cursor coordinates `(cx, cy)` fall within the half-open
+/// global bounds `(left, top, right, bottom)`.
+pub fn is_cursor_inside_global_rect(
+    cursor_xy: (i32, i32),
+    bounds: (i32, i32, i32, i32),
+) -> bool {
+    let (cx, cy) = cursor_xy;
+    let (left, top, right, bottom) = bounds;
+    cx >= left && cx < right && cy >= top && cy < bottom
+}
+
+/// Moves the OS mouse pointer to global physical coordinates `(x, y)` (converting into logical
+/// points on macOS Retina displays using `scale_factor`).
+pub fn move_cursor_physical(x: i32, y: i32, scale_factor: f64) -> PlatformResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = scale_factor;
+        crate::windows::move_cursor_physical(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (target_x, target_y) = {
+            #[cfg(target_os = "macos")]
+            {
+                let scale = scale_factor.max(0.5);
+                (
+                    (f64::from(x) / scale).round() as i32,
+                    (f64::from(y) / scale).round() as i32,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = scale_factor;
+                (x, y)
+            }
+        };
+        let mut enigo = Enigo::new(&EnigoSettings::default())
+            .map_err(|e| PlatformError::Input(format!("failed to initialize Enigo: {e}")))?;
+        enigo
+            .move_mouse(target_x, target_y, enigo::Coordinate::Abs)
+            .map_err(|e| PlatformError::Input(format!("mouse move failed: {e}")))
+    }
+}
+
 /// Sends a vertical mouse-wheel scroll step downward for automatic long-screenshot mode.
 /// Returns `Err` cleanly if OS accessibility/input permission is not granted so callers
 /// fall back gracefully to manual guided scrolling.
