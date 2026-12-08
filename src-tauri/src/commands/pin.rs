@@ -1,4 +1,4 @@
-use crate::commands::capture::{open_frame_in_reannotate_overlay, save_frame_with_policy};
+use crate::commands::capture::{open_frame_in_reannotate_overlay_async, save_frame_with_policy};
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
@@ -9,6 +9,7 @@ use pinshot_platform::{
     copy_rgba_to_clipboard, now_epoch_ms, read_clipboard_payload, render_text_card_rgba,
     ClipboardPayload, RgbaFrame,
 };
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[allow(clippy::too_many_arguments)]
@@ -35,7 +36,12 @@ pub fn create_and_open_pin(
     } else {
         let count = state.pins.lock().map(|p| p.len() as i32).unwrap_or(0);
         let offset = (count % 6) * 28;
-        (120 + offset, 120 + offset, width.clamp(140, 960), height.clamp(80, 720))
+        (
+            120 + offset,
+            120 + offset,
+            width.clamp(140, 960),
+            height.clamp(80, 720),
+        )
     };
 
     let meta = PinWindowMeta {
@@ -97,11 +103,18 @@ pub fn replace_existing_pin_frame(
     new_frame: RgbaFrame,
 ) -> Result<PinWindowMeta, String> {
     let (new_w, new_h) = (new_frame.width.max(1), new_frame.height.max(1));
-    let new_frame_id = state
-        .frames
-        .lock()
-        .map_err(|_| "frame store lock poisoned".to_string())?
-        .insert_pinned(new_frame, "pin");
+    let (new_frame_id, entry) = {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?;
+        let (fid, ent) = store.insert_and_get_entry(new_frame, "pin");
+        store.mark_pinned(&fid);
+        (fid, ent)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
 
     let (old_frame_id, updated) = {
         let mut pins = state
@@ -155,12 +168,27 @@ pub fn get_pin_meta(
 }
 
 #[tauri::command]
-pub fn pin_from_clipboard(
+pub async fn pin_from_clipboard(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PinWindowMeta, String> {
-    if !state.is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin) {
-        state.track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+    })
+    .await
+    .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+
+    if !unlocked {
+        let app_pw = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            app_pw
+                .state::<AppState>()
+                .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+        })
+        .await;
         if let Ok(mut trig) = state.active_paywall_trigger.lock() {
             *trig = Some(ProFeatureKey::UnlimitedPin);
         }
@@ -168,56 +196,84 @@ pub fn pin_from_clipboard(
         return Err("免费版同时支持 1 张置顶贴图，升级 Pro 可解锁无限张贴图".to_string());
     }
 
-    match read_clipboard_payload().map_err(|e| format!("读取系统剪贴板失败: {e}"))? {
-        ClipboardPayload::Image(frame) => {
-            let (w, h) = (frame.width, frame.height);
-            let frame_id = state
-                .frames
-                .lock()
-                .map_err(|_| "frame store lock poisoned".to_string())?
-                .insert_pinned(frame, "pin");
-            let meta = create_and_open_pin(&app, &state, frame_id, w, h, None, false, None)?;
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "剪贴板图片已贴图",
-                "滚轮缩放 / Ctrl+滚轮调节透明度",
-                "success",
-            );
-            Ok(meta)
+    let payload = tauri::async_runtime::spawn_blocking(|| {
+        match read_clipboard_payload().map_err(|e| format!("读取系统剪贴板失败: {e}"))? {
+            ClipboardPayload::Image(frame) => Ok(Some((frame, false, None))),
+            ClipboardPayload::Text(text) => {
+                let frame = render_text_card_rgba(&text);
+                Ok(Some((frame, true, Some(text))))
+            }
+            ClipboardPayload::Empty => Ok(None),
         }
-        ClipboardPayload::Text(text) => {
-            let frame = render_text_card_rgba(&text);
-            let (w, h) = (frame.width, frame.height);
-            let frame_id = state
-                .frames
-                .lock()
-                .map_err(|_| "frame store lock poisoned".to_string())?
-                .insert_pinned(frame, "pin_text");
-            let meta = create_and_open_pin(&app, &state, frame_id, w, h, None, true, Some(text))?;
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "剪贴板文本已贴图",
-                "便签卡片已置顶，支持一键复制原文",
-                "success",
-            );
-            Ok(meta)
-        }
-        ClipboardPayload::Empty => Err("系统剪贴板中没有可贴图的图片或文本".to_string()),
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板线程异常: {e}"))??;
+
+    let Some((frame, is_text_card, card_text)) = payload else {
+        return Err("系统剪贴板中没有可贴图的图片或文本".to_string());
+    };
+
+    let (w, h) = (frame.width, frame.height);
+    let prefix = if is_text_card { "pin_text" } else { "pin" };
+    let (frame_id, entry) = {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?;
+        let (fid, ent) = store.insert_and_get_entry(frame, prefix);
+        store.mark_pinned(&fid);
+        (fid, ent)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+
+    let meta = create_and_open_pin(&app, &state, frame_id, w, h, None, is_text_card, card_text)?;
+    if is_text_card {
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "剪贴板文本已贴图",
+            "便签卡片已置顶，支持一键复制原文",
+            "success",
+        );
+    } else {
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "剪贴板图片已贴图",
+            "滚轮缩放 / Ctrl+滚轮调节透明度",
+            "success",
+        );
     }
+    Ok(meta)
 }
 
 #[tauri::command]
-pub fn pin_frame(
+pub async fn pin_frame(
     app: AppHandle,
     state: State<'_, AppState>,
     frame_id: String,
     rect: Option<RectArea>,
     is_text_card: Option<bool>,
 ) -> Result<PinWindowMeta, String> {
-    if !state.is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin) {
-        state.track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+    })
+    .await
+    .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+
+    if !unlocked {
+        let app_pw = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            app_pw
+                .state::<AppState>()
+                .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+        })
+        .await;
         if let Ok(mut trig) = state.active_paywall_trigger.lock() {
             *trig = Some(ProFeatureKey::UnlimitedPin);
         }
@@ -250,7 +306,7 @@ pub fn pin_frame(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn update_pin_transform(
+pub async fn update_pin_transform(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -261,53 +317,54 @@ pub fn update_pin_transform(
     grayscale: Option<bool>,
     collapsed: Option<bool>,
 ) -> Result<PinWindowMeta, String> {
-    let mut pins = state
-        .pins
-        .lock()
-        .map_err(|_| "pins lock poisoned".to_string())?;
-    let meta = pins
-        .iter_mut()
-        .find(|p| p.pin_id == pin_id)
-        .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
+    let updated = {
+        let mut pins = state
+            .pins
+            .lock()
+            .map_err(|_| "pins lock poisoned".to_string())?;
+        let meta = pins
+            .iter_mut()
+            .find(|p| p.pin_id == pin_id)
+            .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
 
-    if let Some(rot) = rotation_deg {
-        meta.rotation_deg = rot.rem_euclid(360);
-    }
-    if let Some(s) = scale {
-        meta.scale = s.clamp(0.2, 4.0);
-    }
-    if scale.is_some() || rotation_deg.is_some() {
-        let (tw, th) = compute_pin_dimensions(
-            meta.original_width,
-            meta.original_height,
-            meta.scale,
-            meta.rotation_deg,
-        );
-        meta.width = tw;
-        meta.height = th;
-    }
-    if let Some(op) = opacity {
-        meta.opacity = op.clamp(0.2, 1.0);
-    }
-    if let Some(flip) = flip_horizontal {
-        meta.flip_horizontal = flip;
-    }
-    if let Some(gray) = grayscale {
-        meta.grayscale = gray;
-    }
-    if let Some(col) = collapsed {
-        meta.collapsed = col;
-    }
+        if let Some(rot) = rotation_deg {
+            meta.rotation_deg = rot.rem_euclid(360);
+        }
+        if let Some(s) = scale {
+            meta.scale = s.clamp(0.2, 4.0);
+        }
+        if scale.is_some() || rotation_deg.is_some() {
+            let (tw, th) = compute_pin_dimensions(
+                meta.original_width,
+                meta.original_height,
+                meta.scale,
+                meta.rotation_deg,
+            );
+            meta.width = tw;
+            meta.height = th;
+        }
+        if let Some(op) = opacity {
+            meta.opacity = op.clamp(0.2, 1.0);
+        }
+        if let Some(flip) = flip_horizontal {
+            meta.flip_horizontal = flip;
+        }
+        if let Some(gray) = grayscale {
+            meta.grayscale = gray;
+        }
+        if let Some(col) = collapsed {
+            meta.collapsed = col;
+        }
+        meta.clone()
+    };
 
-    let updated = meta.clone();
-    drop(pins);
     windows::update_pin_window_geometry(&app, &updated);
     let _ = app.emit("pins-updated", true);
     Ok(updated)
 }
 
 #[tauri::command]
-pub fn set_pin_click_through(
+pub async fn set_pin_click_through(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -332,7 +389,7 @@ pub fn set_pin_click_through(
 }
 
 #[tauri::command]
-pub fn clear_all_pin_click_through(
+pub async fn clear_all_pin_click_through(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u32, String> {
@@ -361,7 +418,7 @@ pub fn clear_all_pin_click_through(
 }
 
 #[tauri::command]
-pub fn toggle_all_pins_visibility(
+pub async fn toggle_all_pins_visibility(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
@@ -394,7 +451,7 @@ pub fn toggle_all_pins_visibility(
 }
 
 #[tauri::command]
-pub fn close_pin_window(
+pub async fn close_pin_window(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -419,7 +476,7 @@ pub fn close_pin_window(
 }
 
 #[tauri::command]
-pub fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let drained: Vec<PinWindowMeta> = {
         let mut pins = state
             .pins
@@ -438,7 +495,7 @@ pub fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn re_annotate_pin(
+pub async fn re_annotate_pin(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -459,11 +516,13 @@ pub fn re_annotate_pin(
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
 
-    open_frame_in_reannotate_overlay(&app, &state, (*frame).clone(), "reannotate", Some(pin_id))
+    open_frame_in_reannotate_overlay_async(&app, &state, (*frame).clone(), "reannotate", Some(pin_id))
+        .await
 }
 
 #[tauri::command]
-pub fn save_pin_image(
+pub async fn save_pin_image(
+    app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
     target_path: Option<String>,
@@ -484,25 +543,34 @@ pub fn save_pin_image(
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
-    let mut frame = (*arc_frame).clone();
-
-    if let Some(cfg) = beautify {
-        if cfg.enabled && state.is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation) {
-            let (rgba, w, h) = render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
-            frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
-        }
-    }
-
     let settings = state
         .settings
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    save_frame_with_policy(&frame, "Pin", &settings, target_path.as_deref())
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut frame = (*arc_frame).clone();
+        if let Some(cfg) = beautify {
+            if cfg.enabled
+                && app_bg
+                    .state::<AppState>()
+                    .is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation)
+            {
+                let (rgba, w, h) =
+                    render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
+                frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
+            }
+        }
+        save_frame_with_policy(&frame, "Pin", &settings, target_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("保存贴图线程异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn copy_pin_image(state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
+pub async fn copy_pin_image(state: State<'_, AppState>, pin_id: String) -> Result<(), String> {
     let meta = state
         .pins
         .lock()
@@ -511,13 +579,17 @@ pub fn copy_pin_image(state: State<'_, AppState>, pin_id: String) -> Result<(), 
         .find(|p| p.pin_id == pin_id)
         .cloned()
         .ok_or_else(|| "未找到目标贴图".to_string())?;
-    let frame = state
+    let frame: Arc<RgbaFrame> = state
         .frames
         .lock()
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
-    copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制贴图失败: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制贴图失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("复制贴图线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -530,33 +602,36 @@ pub fn list_pin_groups(state: State<'_, AppState>) -> Result<Vec<PinGroupInfo>, 
 }
 
 #[tauri::command]
-pub fn create_pin_group(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    name: String,
-) -> Result<PinGroupInfo, String> {
-    let trimmed = name.trim();
+pub async fn create_pin_group(app: AppHandle, name: String) -> Result<PinGroupInfo, String> {
+    let trimmed = name.trim().to_string();
     if trimmed.is_empty() {
         return Err("分组名称不能为空".to_string());
     }
-    let mut groups = state
-        .pin_groups
-        .lock()
-        .map_err(|_| "pin_groups lock poisoned".to_string())?;
-    let info = PinGroupInfo {
-        id: format!("grp_{}", uuid::Uuid::new_v4().simple()),
-        name: trimmed.to_string(),
-        visible: true,
-        created_at: now_epoch_ms(),
-    };
-    groups.push(info.clone());
-    state.persist_pin_groups(&groups);
+    let app_bg = app.clone();
+    let info = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut groups = st
+            .pin_groups
+            .lock()
+            .map_err(|_| "pin_groups lock poisoned".to_string())?;
+        let info = PinGroupInfo {
+            id: format!("grp_{}", uuid::Uuid::new_v4().simple()),
+            name: trimmed,
+            visible: true,
+            created_at: now_epoch_ms(),
+        };
+        groups.push(info.clone());
+        st.persist_pin_groups(&groups);
+        Ok::<PinGroupInfo, String>(info)
+    })
+    .await
+    .map_err(|e| format!("创建分组线程异常: {e}"))??;
     let _ = app.emit("pin-groups-updated", true);
     Ok(info)
 }
 
 #[tauri::command]
-pub fn assign_pin_to_group(
+pub async fn assign_pin_to_group(
     app: AppHandle,
     state: State<'_, AppState>,
     pin_id: String,
@@ -606,25 +681,30 @@ pub fn assign_pin_to_group(
 }
 
 #[tauri::command]
-pub fn toggle_pin_group_visibility(
+pub async fn toggle_pin_group_visibility(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
 ) -> Result<bool, String> {
-    let next_visible = {
-        let mut groups = state
+    let app_bg = app.clone();
+    let gid = group_id.clone();
+    let next_visible = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut groups = st
             .pin_groups
             .lock()
             .map_err(|_| "pin_groups lock poisoned".to_string())?;
         let grp = groups
             .iter_mut()
-            .find(|g| g.id == group_id)
+            .find(|g| g.id == gid)
             .ok_or_else(|| "未找到目标分组".to_string())?;
         grp.visible = !grp.visible;
         let vis = grp.visible;
-        state.persist_pin_groups(&groups);
-        vis
-    };
+        st.persist_pin_groups(&groups);
+        Ok::<bool, String>(vis)
+    })
+    .await
+    .map_err(|e| format!("切换分组可见性线程异常: {e}"))??;
 
     if next_visible {
         if let Ok(mut h) = state.all_pins_hidden.lock() {

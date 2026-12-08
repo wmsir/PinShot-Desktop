@@ -13,15 +13,16 @@ use pinshot_core::types::OcrResultData;
 use serde::{Deserialize, Serialize};
 
 pub use common::{
-    build_pixel_color_sample, capture_display, capture_display_region, capture_window_by_id,
-    compute_ocr_downscale_dims, copy_file_to_download_dir, copy_rgba_to_clipboard,
-    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
-    encode_rgba_image, get_or_create_device_id, keyring_delete_secret, keyring_get_secret,
-    keyring_set_secret, list_displays, list_visible_window_rects, now_epoch_ms,
-    pinshot_download_dir, project_window_rect_to_display, read_clipboard_payload,
-    render_text_card_rgba, rescale_ocr_bounds, resize_rgba_bilinear_platform,
-    resolve_unique_file_path, rgb_to_hsl_string, sample_rgba_color, save_bytes_to_download_dir,
-    save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical, scroll_wheel_down,
+    build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
+    capture_window_by_id, compute_ocr_downscale_dims, copy_file_to_download_dir,
+    copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch, crop_rgba,
+    decode_image_bytes, decode_image_file, encode_rgba_image, encode_rgba_png_fast,
+    get_or_create_device_id, keyring_delete_secret, keyring_get_secret, keyring_set_secret,
+    list_displays, list_visible_window_rects, now_epoch_ms, pinshot_download_dir,
+    project_window_rect_to_display, read_clipboard_payload, render_text_card_rgba,
+    rescale_ocr_bounds, resize_rgba_bilinear_platform, resolve_unique_file_path, rgb_to_hsl_string,
+    sample_rgba_color, save_bytes_to_download_dir, save_rgba_to_download_dir,
+    scale_monitor_origin_and_size_to_physical, scroll_wheel_down, select_display_for_cursor,
     ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
 };
 
@@ -74,6 +75,18 @@ pub fn request_screen_capture_permission() -> bool {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         false
+    }
+}
+
+/// Returns the current cursor position in physical desktop coordinates when supported by the OS.
+pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::get_cursor_position_physical()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -238,5 +251,96 @@ mod tests {
         assert!((restored.y - 1080).abs() <= 2);
         assert!((restored.width as i32 - 384).abs() <= 3);
         assert!((restored.height as i32 - 108).abs() <= 3);
+    }
+
+    #[test]
+    fn win32_cf_dib_bytes_encodes_bottom_up_bgra_and_alpha_over_white() {
+        // 2x2 RGBA frame:
+        // Row 0 (top):    (0,0)=opaque red [255,0,0,255], (1,0)=half-alpha blue [0,0,255,128]
+        // Row 1 (bottom): (0,1)=opaque green [0,255,0,255], (1,1)=transparent [0,0,0,0]
+        let rgba = vec![
+            255, 0, 0, 255, 0, 0, 255, 128,
+            0, 255, 0, 255, 0, 0, 0, 0,
+        ];
+        let frame = RgbaFrame::new(2, 2, rgba).expect("2x2 frame");
+        let dib = build_win32_cf_dib_bytes(&frame).expect("build CF_DIB");
+
+        assert_eq!(dib.len(), 40 + 2 * 2 * 4);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40); // biSize
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2); // biWidth
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2); // biHeight (+bottom-up)
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1); // biPlanes
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32); // biBitCount
+        assert_eq!(u32::from_le_bytes(dib[16..20].try_into().unwrap()), 0); // BI_RGB
+        assert_eq!(u32::from_le_bytes(dib[20..24].try_into().unwrap()), 16); // biSizeImage
+
+        // Bottom-up row 0 in DIB = image row 1: opaque green (BGRA 0,255,0,255) + transparent->white
+        assert_eq!(&dib[40..44], &[0, 255, 0, 255]);
+        assert_eq!(&dib[44..48], &[255, 255, 255, 255]);
+        // Bottom-up row 1 in DIB = image row 0: opaque red (BGRA 0,0,255,255) + 50% blue over white
+        assert_eq!(&dib[48..52], &[0, 0, 255, 255]);
+        assert_eq!(&dib[52..56], &[255, 127, 127, 255]);
+    }
+
+    #[test]
+    fn encode_rgba_png_fast_produces_valid_png_roundtrip() {
+        let mut rgba = Vec::with_capacity(8 * 6 * 4);
+        for y in 0..6u8 {
+            for x in 0..8u8 {
+                rgba.extend_from_slice(&[x * 30, y * 40, 200, if x == 0 { 128 } else { 255 }]);
+            }
+        }
+        let frame = RgbaFrame::new(8, 6, rgba.clone()).expect("8x6 frame");
+        let png = encode_rgba_png_fast(&frame).expect("fast PNG encode");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoded = decode_image_bytes(&png).expect("decode fast PNG");
+        assert_eq!(decoded.width, 8);
+        assert_eq!(decoded.height, 6);
+        assert_eq!(decoded.rgba, rgba);
+    }
+
+    #[test]
+    fn select_display_for_cursor_matches_primary_right_negative_left_and_fallback() {
+        use pinshot_core::types::DisplayTargetInfo;
+        let displays = vec![
+            DisplayTargetInfo {
+                display_id: 1,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width_px: 1920,
+                height_px: 1080,
+                scale_factor: 1.0,
+                is_default: true,
+            },
+            DisplayTargetInfo {
+                display_id: 2,
+                name: "Right".to_string(),
+                x: 1920,
+                y: 0,
+                width_px: 2560,
+                height_px: 1440,
+                scale_factor: 1.25,
+                is_default: false,
+            },
+            DisplayTargetInfo {
+                display_id: 3,
+                name: "Left Negative".to_string(),
+                x: -1920,
+                y: 0,
+                width_px: 1920,
+                height_px: 1080,
+                scale_factor: 1.0,
+                is_default: false,
+            },
+        ];
+
+        assert_eq!(select_display_for_cursor(&displays, Some((960, 540))), Some(1));
+        assert_eq!(select_display_for_cursor(&displays, Some((2400, 700))), Some(2));
+        assert_eq!(select_display_for_cursor(&displays, Some((-500, 300))), Some(3));
+        assert_eq!(select_display_for_cursor(&displays, Some((99999, 99999))), Some(1));
+        assert_eq!(select_display_for_cursor(&displays, None), Some(1));
+        assert_eq!(select_display_for_cursor(&[], Some((0, 0))), None);
     }
 }

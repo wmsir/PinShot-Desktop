@@ -66,6 +66,8 @@
   });
 </script>
 
+<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+
 <div class="toast-stage" role="status" aria-live="polite" aria-label="瞬贴 PinShot 操作反馈提示">
   <div class="toast-card hud-glass" class:visible class:warn={toast.kind === 'warning'} class:info={toast.kind === 'info'}>
     <span class="icon-badge" aria-hidden="true">{badgeIcon}</span>

@@ -6,7 +6,7 @@ use pinshot_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,8 +38,13 @@ struct OnlineDeactivateRequest<'a> {
 }
 
 #[tauri::command]
-pub fn get_entitlement_status(state: State<'_, AppState>) -> Result<EntitlementStatus, String> {
-    Ok(state.resolve_entitlement_status())
+pub async fn get_entitlement_status(app: AppHandle) -> Result<EntitlementStatus, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().resolve_entitlement_status()
+    })
+    .await
+    .map_err(|e| format!("读取授权状态线程异常: {e}"))
 }
 
 #[tauri::command]
@@ -48,32 +53,40 @@ pub fn get_feature_tier_matrix() -> Result<Vec<FeatureTierSpec>, String> {
 }
 
 #[tauri::command]
-pub fn start_free_trial(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EntitlementStatus, String> {
-    let status = state.start_trial()?;
+pub async fn start_free_trial(app: AppHandle) -> Result<EntitlementStatus, String> {
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().start_trial()
+    })
+    .await
+    .map_err(|e| format!("开启试用线程异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn activate_license_key(
+pub async fn activate_license_key(
     app: AppHandle,
-    state: State<'_, AppState>,
     license_key: String,
 ) -> Result<EntitlementStatus, String> {
-    let status = state.activate_license(&license_key)?;
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().activate_license(&license_key)
+    })
+    .await
+    .map_err(|e| format!("激活授权线程异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn deactivate_license_key(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<EntitlementStatus, String> {
-    let status = state.deactivate_license();
+pub async fn deactivate_license_key(app: AppHandle) -> Result<EntitlementStatus, String> {
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().deactivate_license()
+    })
+    .await
+    .map_err(|e| format!("停用授权线程异常: {e}"))?;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
@@ -101,7 +114,13 @@ pub async fn activate_license_online(
     // Direct offline Ed25519 token path (works 100% offline with zero network calls)
     let token_prefix = format!("{LICENSE_PREFIX}.");
     if trimmed.starts_with(&token_prefix) {
-        let status = state.activate_license(&trimmed)?;
+        let app_bg = app.clone();
+        let tok = trimmed.clone();
+        let status = tauri::async_runtime::spawn_blocking(move || {
+            app_bg.state::<AppState>().activate_license(&tok)
+        })
+        .await
+        .map_err(|e| format!("离线验签线程异常: {e}"))??;
         let _ = app.emit("entitlement-updated", &status);
         return Ok(status);
     }
@@ -116,7 +135,13 @@ pub async fn activate_license_online(
         return Err("在线授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
     }
 
-    let device_id = state.get_or_init_device_id();
+    let app_dev = app.clone();
+    let device_id = tauri::async_runtime::spawn_blocking(move || {
+        app_dev.state::<AppState>().get_or_init_device_id()
+    })
+    .await
+    .map_err(|e| format!("获取设备标识线程异常: {e}"))?;
+
     let endpoint = format!("{}/api/v1/license/activate", server_url.trim_end_matches('/'));
     let device_label = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
 
@@ -160,8 +185,15 @@ pub async fn activate_license_online(
         .ok_or_else(|| "授权服务器未返回有效签名令牌".to_string())?;
 
     // Always verify Ed25519 signature & device binding locally against DEFAULT_LICENSE_PUBLIC_KEY
-    let status = state.activate_license(&signed_token)?;
-    state.save_online_license_code(&trimmed);
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let status = st.activate_license(&signed_token)?;
+        st.save_online_license_code(&trimmed);
+        Ok::<EntitlementStatus, String>(status)
+    })
+    .await
+    .map_err(|e| format!("保存授权信息线程异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
@@ -178,45 +210,70 @@ pub async fn deactivate_device_license(
         .lock()
         .map(|s| s.license_server_url.trim().to_string())
         .unwrap_or_default();
-    let stored_code = state.load_online_license_code();
-    let stored_token = state.load_stored_license_token();
+
+    let app_load = app.clone();
+    let (stored_code, stored_token, device_id) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_load.state::<AppState>();
+        let code = st.load_online_license_code();
+        let token = st.load_stored_license_token();
+        let dev = if code.is_some() || token.is_some() {
+            Some(st.get_or_init_device_id())
+        } else {
+            None
+        };
+        (code, token, dev)
+    })
+    .await
+    .map_err(|e| format!("读取本地授权凭据线程异常: {e}"))?;
 
     if !server_url.is_empty()
         && is_safe_http_url(&server_url)
         && (stored_code.is_some() || stored_token.is_some())
     {
-        let device_id = state.get_or_init_device_id();
-        let endpoint = format!(
-            "{}/api/v1/license/deactivate",
-            server_url.trim_end_matches('/')
-        );
-        if let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-            .build()
-        {
-            let payload = OnlineDeactivateRequest {
-                device_id: &device_id,
-                license_code: stored_code.as_deref(),
-                license_token: stored_token.as_deref(),
-            };
-            let _ = client.post(&endpoint).json(&payload).send().await;
+        if let Some(dev_id) = device_id {
+            let endpoint = format!(
+                "{}/api/v1/license/deactivate",
+                server_url.trim_end_matches('/')
+            );
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+                .build()
+            {
+                let payload = OnlineDeactivateRequest {
+                    device_id: &dev_id,
+                    license_code: stored_code.as_deref(),
+                    license_token: stored_token.as_deref(),
+                };
+                let _ = client.post(&endpoint).json(&payload).send().await;
+            }
         }
     }
 
-    let status = state.deactivate_license();
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        app_bg.state::<AppState>().deactivate_license()
+    })
+    .await
+    .map_err(|e| format!("解绑设备线程异常: {e}"))?;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
 
 #[tauri::command]
-pub fn open_paywall(
+pub async fn open_paywall(
     app: AppHandle,
     state: State<'_, AppState>,
     trigger_feature: Option<ProFeatureKey>,
     preserve_capture: Option<bool>,
 ) -> Result<(), String> {
-    state.track_paywall_view(trigger_feature);
+    let app_bg = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .track_paywall_view(trigger_feature);
+    })
+    .await;
     if let Ok(mut trig) = state.active_paywall_trigger.lock() {
         *trig = trigger_feature;
     }
@@ -229,7 +286,7 @@ pub fn open_paywall(
 }
 
 #[tauri::command]
-pub fn close_paywall(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn close_paywall(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(mut trig) = state.active_paywall_trigger.lock() {
         *trig = None;
     }

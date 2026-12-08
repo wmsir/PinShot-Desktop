@@ -4,7 +4,7 @@
     AnnotationHistory,
     computeExportCropMapping,
     constrainPointWithShift,
-    exportAnnotatedSelectionPng,
+    exportAnnotatedSelectionRgba,
     getAnnotationBounds,
     getNextStepNumber,
     hitTestAnnotation,
@@ -17,7 +17,8 @@
   } from '../lib/annotationEngine';
   import {
     cancelCapture,
-    completeCaptureAction,
+    completeCaptureActionBinary,
+    completeCaptureRegionAction,
     completeColorPick,
     copyTextToClipboard,
     frameUrl,
@@ -27,13 +28,16 @@
     openExternalUrl,
     openPaywall,
     resolveSaveTargetPath,
-    runSmartAutoRedact,
+    runSmartAutoRedactBinary,
+    runSmartAutoRedactRegion,
     saveAppSettings,
-    scanQrOnPng,
+    scanQrOnBinary,
+    scanQrOnRegion,
     startGifRecording,
     startScreenRecording,
     startScrollCapture,
     subscribeEvent,
+    switchCaptureDisplay,
   } from '../lib/api';
   import { formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
@@ -120,12 +124,23 @@
   let showBeautifyPanel = $state(false);
   let redacting = $state(false);
   let scanningQr = $state(false);
+  let actionBusy = $state(false);
+  let switchingDisplay = $state(false);
   let qrOverlay = $state<QrScanResultData | null>(null);
   let hudNotice = $state('');
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Non-reactive CPU pixel cache & rAF coalescing handles (zero GPU stalls on 4K mousemove)
+  let basePixels: Uint8ClampedArray | null = null;
+  let basePixelW = 0;
+  let basePixelH = 0;
+  let pendingMoveRaf: number | null = null;
+  let pendingMoveSample: { x: number; y: number; shiftKey: boolean } | null = null;
+  let pendingRedrawRaf: number | null = null;
+
   const isPro = $derived(entitlement.isPro);
   const isEyedropper = $derived(session?.mode === 'eyedropper');
+  const availableDisplays = $derived(session?.availableDisplays ?? []);
   const canUndo = $derived.by(() => {
     void historyVersion;
     return history.canUndo;
@@ -170,7 +185,31 @@
     }, 2400);
   }
 
+  function cancelPendingRafs(): void {
+    if (pendingMoveRaf !== null) {
+      cancelAnimationFrame(pendingMoveRaf);
+      pendingMoveRaf = null;
+    }
+    pendingMoveSample = null;
+    if (pendingRedrawRaf !== null) {
+      cancelAnimationFrame(pendingRedrawRaf);
+      pendingRedrawRaf = null;
+    }
+  }
+
+  function scheduleRedraw(): void {
+    if (pendingRedrawRaf !== null) return;
+    pendingRedrawRaf = requestAnimationFrame(() => {
+      pendingRedrawRaf = null;
+      redrawOverlay();
+    });
+  }
+
   function clearAllSessionState(): void {
+    cancelPendingRafs();
+    basePixels = null;
+    basePixelW = 0;
+    basePixelH = 0;
     session = null;
     frameLoaded = false;
     imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
@@ -184,6 +223,8 @@
     textDraft = null;
     showBeautifyPanel = false;
     qrOverlay = null;
+    actionBusy = false;
+    switchingDisplay = false;
     activeTool = 'select';
   }
 
@@ -201,6 +242,10 @@
   }
 
   function loadSessionFrame(next: CaptureSessionData): void {
+    cancelPendingRafs();
+    basePixels = null;
+    basePixelW = 0;
+    basePixelH = 0;
     session = next;
     frameLoaded = false;
     selection = null;
@@ -213,21 +258,40 @@
     textDraft = null;
     qrOverlay = null;
     showBeautifyPanel = false;
+    actionBusy = false;
+    switchingDisplay = false;
     activeTool = 'select';
 
+    if (typeof window !== 'undefined') {
+      viewportW = window.innerWidth;
+      viewportH = window.innerHeight;
+    }
     const scale = next.scaleFactor > 0 ? next.scaleFactor : window.devicePixelRatio || 1;
     dpr = scale;
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      if (!baseCanvas) return;
+      if (!baseCanvas || session?.sessionId !== next.sessionId) return;
+      if (typeof window !== 'undefined') {
+        viewportW = window.innerWidth;
+        viewportH = window.innerHeight;
+      }
       baseCanvas.width = img.naturalWidth;
       baseCanvas.height = img.naturalHeight;
       const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
         ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
         ctx.drawImage(img, 0, 0);
+        try {
+          basePixels = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight).data;
+          basePixelW = img.naturalWidth;
+          basePixelH = img.naturalHeight;
+        } catch {
+          basePixels = null;
+          basePixelW = 0;
+          basePixelH = 0;
+        }
       }
       frameLoaded = true;
 
@@ -242,25 +306,20 @@
       redrawOverlay();
     };
     img.onerror = () => {
+      if (session?.sessionId !== next.sessionId) return;
       showNotice('载入截图画面失败，请按 Esc 重试');
     };
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }
 
   function sampleColorAt(cssX: number, cssY: number): void {
-    if (!baseCanvas || !frameLoaded) return;
-    const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return;
+    if (!basePixels || basePixelW <= 0 || basePixelH <= 0 || !frameLoaded) return;
     const relX = imageStageRect.width > 0 ? (cssX - imageStageRect.x) / imageStageRect.width : 0;
     const relY = imageStageRect.height > 0 ? (cssY - imageStageRect.y) / imageStageRect.height : 0;
-    const px = Math.max(0, Math.min(baseCanvas.width - 1, Math.round(relX * baseCanvas.width)));
-    const py = Math.max(0, Math.min(baseCanvas.height - 1, Math.round(relY * baseCanvas.height)));
-    try {
-      const data = ctx.getImageData(px, py, 1, 1).data;
-      cursorSample = formatRgbSample(data[0], data[1], data[2]);
-    } catch {
-      // Ignore out-of-bounds read
-    }
+    const px = Math.max(0, Math.min(basePixelW - 1, Math.round(relX * basePixelW)));
+    const py = Math.max(0, Math.min(basePixelH - 1, Math.round(relY * basePixelH)));
+    const off = (py * basePixelW + px) * 4;
+    cursorSample = formatRgbSample(basePixels[off], basePixels[off + 1], basePixels[off + 2]);
   }
 
   function redrawOverlay(): void {
@@ -271,7 +330,7 @@
       overlayCanvas.width = targetW;
       overlayCanvas.height = targetH;
     }
-    const ctx = overlayCanvas.getContext('2d', { willReadFrequently: true });
+    const ctx = overlayCanvas.getContext('2d');
     if (!ctx) return;
 
     // Dark studio backdrop so centered local/window-pick images never stretch or show white edges
@@ -340,7 +399,7 @@
   }
 
   $effect(() => {
-    // Reactively repaint whenever annotations, selection, stage rect, or snap highlight changes
+    // Reactively repaint (coalesced via rAF) whenever annotations, selection, stage rect, or snap highlight changes
     void annotations;
     void draftItem;
     void selection;
@@ -349,7 +408,7 @@
     void selectedAnnId;
     void activeTool;
     void frameLoaded;
-    redrawOverlay();
+    scheduleRedraw();
   });
 
   onMount(() => {
@@ -363,7 +422,7 @@
       } else {
         imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
       }
-      redrawOverlay();
+      scheduleRedraw();
     };
     window.addEventListener('resize', onResize);
 
@@ -430,6 +489,7 @@
 
     return () => {
       disposed = true;
+      cancelPendingRafs();
       window.removeEventListener('resize', onResize);
       for (const fn of unlisteners) fn();
       if (noticeTimer) clearTimeout(noticeTimer);
@@ -537,8 +597,45 @@
     textDraft = null;
   }
 
+  async function switchToDisplay(targetDisplayId: number): Promise<void> {
+    if (switchingDisplay || actionBusy || !session || session.displayId === targetDisplayId) return;
+    switchingDisplay = true;
+    cancelPendingRafs();
+    selecting = false;
+    resizingEdge = null;
+    selection = null;
+    hoveredSnapRect = null;
+    textDraft = null;
+    showBeautifyPanel = false;
+    qrOverlay = null;
+    resetAnnotations([]);
+    try {
+      const nextSession = await switchCaptureDisplay(targetDisplayId);
+      if (nextSession && nextSession.sessionId !== session?.sessionId) {
+        loadSessionFrame(nextSession);
+      }
+    } catch (err) {
+      showNotice(`切换显示器失败：${String(err)}`);
+    } finally {
+      switchingDisplay = false;
+    }
+  }
+
+  function flushPendingMouseMove(): void {
+    if (pendingMoveRaf !== null) {
+      cancelAnimationFrame(pendingMoveRaf);
+      pendingMoveRaf = null;
+    }
+    if (pendingMoveSample) {
+      const s = pendingMoveSample;
+      pendingMoveSample = null;
+      processMouseMove(s.x, s.y, s.shiftKey);
+    }
+  }
+
   function handleCanvasMouseDown(e: MouseEvent): void {
-    if (e.button !== 0 || !session) return;
+    if (e.button !== 0 || !session || switchingDisplay) return;
+    flushPendingMouseMove();
     const x = e.clientX;
     const y = e.clientY;
     cursorX = x;
@@ -567,6 +664,18 @@
 
     // No selection yet -> start drawing selection (or click to snap window!)
     if (!selection) {
+      selecting = true;
+      selectOrigin = { x, y };
+      return;
+    }
+
+    // Left-click outside existing selection starts a fresh selection immediately
+    if (!isInsideSelection(x, y)) {
+      selectedAnnId = null;
+      showBeautifyPanel = false;
+      qrOverlay = null;
+      resetAnnotations([]);
+      selection = null;
       selecting = true;
       selectOrigin = { x, y };
       return;
@@ -635,12 +744,12 @@
     }
   }
 
-  function handleMouseMove(e: MouseEvent): void {
-    const x = e.clientX;
-    const y = e.clientY;
+  function processMouseMove(x: number, y: number, shiftKey: boolean): void {
     cursorX = x;
     cursorY = y;
-    sampleColorAt(x, y);
+    if (settings.showMagnifier && (!selection || selecting || isEyedropper)) {
+      sampleColorAt(x, y);
+    }
 
     if (selecting) {
       selection = applyAspectConstraint(selectOrigin.x, selectOrigin.y, x, y);
@@ -707,7 +816,7 @@
           draftItem.tool,
           { x: draftItem.startX, y: draftItem.startY },
           { x, y },
-          e.shiftKey
+          shiftKey
         );
         draftItem = { ...draftItem, endX: constrained.x, endY: constrained.y };
       }
@@ -732,7 +841,22 @@
     }
   }
 
+  function handleMouseMove(e: MouseEvent): void {
+    pendingMoveSample = { x: e.clientX, y: e.clientY, shiftKey: e.shiftKey };
+    if (pendingMoveRaf === null) {
+      pendingMoveRaf = requestAnimationFrame(() => {
+        pendingMoveRaf = null;
+        if (pendingMoveSample) {
+          const s = pendingMoveSample;
+          pendingMoveSample = null;
+          processMouseMove(s.x, s.y, s.shiftKey);
+        }
+      });
+    }
+  }
+
   function handleMouseUp(): void {
+    flushPendingMouseMove();
     if (selecting) {
       selecting = false;
       if (!selection || (selection.width < 8 && selection.height < 8)) {
@@ -782,10 +906,50 @@
 
   function startResize(edge: ResizeEdge, e: MouseEvent): void {
     if (!selection) return;
+    flushPendingMouseMove();
     e.stopPropagation();
     resizingEdge = edge;
     resizeStartPtr = { x: e.clientX, y: e.clientY };
     resizeStartRect = { ...selection };
+  }
+
+  function handleContextMenu(e: MouseEvent): void {
+    e.preventDefault();
+    flushPendingMouseMove();
+    if (qrOverlay) {
+      qrOverlay = null;
+      return;
+    }
+    if (showBeautifyPanel) {
+      showBeautifyPanel = false;
+      return;
+    }
+    if (textDraft) {
+      textDraft = null;
+      return;
+    }
+    if (selecting) {
+      selecting = false;
+      selection = null;
+      void cancelCapture();
+      return;
+    }
+    if (
+      !selection ||
+      !isInsideSelection(e.clientX, e.clientY) ||
+      settings.rightClickExitsCapture ||
+      session?.mode === 're_annotate' ||
+      isEyedropper
+    ) {
+      void cancelCapture();
+      return;
+    }
+    selection = null;
+    selectedAnnId = null;
+    showBeautifyPanel = false;
+    qrOverlay = null;
+    resetAnnotations([]);
+    showNotice('已取消选区 · 再次右键退出截图');
   }
 
   async function requireProPreservingCapture(feature: 'unlimited_pin' | 'long_screenshot' | 'advanced_annotation' | 'offline_ocr' | 'screen_record'): Promise<boolean> {
@@ -861,13 +1025,6 @@
     }
   }
 
-  async function buildCurrentPng(): Promise<Uint8Array> {
-    if (!baseCanvas || !selection) {
-      throw new Error('请先框选截图区域');
-    }
-    return exportAnnotatedSelectionPng(baseCanvas, selection, annotations, dpr, imageStageRect);
-  }
-
   function handleSelectAspectRatio(ratio: AspectRatioPreset): void {
     aspectRatio = ratio;
     if (selection && ratio !== 'free') {
@@ -908,12 +1065,13 @@
   }
 
   async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr'): Promise<void> {
-    if (!selection) return;
+    if (!selection || actionBusy) return;
     if (textDraft) commitTextDraft();
     if (action === 'ocr') {
       const ok = await requireProPreservingCapture('offline_ocr');
       if (!ok) return;
     }
+    actionBusy = true;
     try {
       let targetPath: string | undefined = undefined;
       if (action === 'save') {
@@ -932,20 +1090,50 @@
         targetPath = picked;
       }
 
-      const pngBytes = await buildCurrentPng();
+      const cropRect = computePhysicalRegionForSelection();
       const pixelRect: RectArea = {
         x: Math.round(selection.x * dpr),
         y: Math.round(selection.y * dpr),
         width: Math.round(selection.width * dpr),
         height: Math.round(selection.height * dpr),
       };
-      const res = await completeCaptureAction({
-        action,
-        pngBytes,
-        rect: pixelRect,
-        beautify: showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined,
-        targetPath,
-      });
+      const beautifyPayload = showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined;
+
+      let res;
+      if (annotations.length === 0 && session?.frameId) {
+        // Zero-IPC fast path: crop directly inside Rust RAM store (<1ms, zero pixel transfer!)
+        res = await completeCaptureRegionAction({
+          frameId: session.frameId,
+          cropRect,
+          action,
+          rect: pixelRect,
+          beautify: beautifyPayload,
+          targetPath,
+        });
+      } else {
+        if (!baseCanvas) {
+          throw new Error('截图画布未就绪，请重试');
+        }
+        // Raw RGBA binary IPC fast path (zero slow canvas.toBlob PNG encode, zero JSON Array.from!)
+        const exported = exportAnnotatedSelectionRgba(
+          baseCanvas,
+          selection,
+          annotations,
+          dpr,
+          imageStageRect
+        );
+        res = await completeCaptureActionBinary({
+          action,
+          bytes: exported.rgba,
+          pixelFormat: 'rgba',
+          width: exported.width,
+          height: exported.height,
+          rect: pixelRect,
+          beautify: beautifyPayload,
+          targetPath,
+        });
+      }
+
       if (res.success && (action === 'copy' || action === 'save')) {
         playShutterClick(settings.playShutterSound);
       } else if (!res.success && res.message) {
@@ -953,17 +1141,31 @@
       }
     } catch (err) {
       showNotice(String(err));
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function handleSmartRedact(): Promise<void> {
-    if (!selection) return;
+    if (!selection || redacting || actionBusy) return;
     const ok = await requireProPreservingCapture('offline_ocr');
     if (!ok) return;
     redacting = true;
     try {
-      const pngBytes = await buildCurrentPng();
-      const matches = await runSmartAutoRedact(pngBytes);
+      let matches;
+      if (annotations.length === 0 && session?.frameId) {
+        matches = await runSmartAutoRedactRegion(session.frameId, computePhysicalRegionForSelection());
+      } else {
+        if (!baseCanvas) throw new Error('截图画布未就绪');
+        const exported = exportAnnotatedSelectionRgba(
+          baseCanvas,
+          selection,
+          annotations,
+          dpr,
+          imageStageRect
+        );
+        matches = await runSmartAutoRedactBinary(exported.rgba, 'rgba', exported.width, exported.height);
+      }
       if (matches.length === 0) {
         showNotice('未检测到手机号、身份证、银行卡或密钥等敏感信息');
         return;
@@ -1004,11 +1206,23 @@
   }
 
   async function handleScanQr(): Promise<void> {
-    if (!selection) return;
+    if (!selection || scanningQr || actionBusy) return;
     scanningQr = true;
     try {
-      const pngBytes = await buildCurrentPng();
-      const res = await scanQrOnPng(pngBytes);
+      let res;
+      if (annotations.length === 0 && session?.frameId) {
+        res = await scanQrOnRegion(session.frameId, computePhysicalRegionForSelection());
+      } else {
+        if (!baseCanvas) throw new Error('截图画布未就绪');
+        const exported = exportAnnotatedSelectionRgba(
+          baseCanvas,
+          selection,
+          annotations,
+          dpr,
+          imageStageRect
+        );
+        res = await scanQrOnBinary(exported.rgba, 'rgba', exported.width, exported.height);
+      }
       if (res.items.length > 0) {
         qrOverlay = res;
       } else {
@@ -1108,17 +1322,49 @@
       return;
     }
 
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    const k = e.key.toLowerCase();
+
+    if (
+      e.key === 'Tab' &&
+      !actionBusy &&
+      availableDisplays.length > 1 &&
+      session &&
+      session.mode !== 're_annotate'
+    ) {
+      e.preventDefault();
+      const idx = availableDisplays.findIndex((d) => d.displayId === session?.displayId);
+      const nextDisplay = availableDisplays[(idx + 1 + availableDisplays.length) % availableDisplays.length];
+      if (nextDisplay) {
+        void switchToDisplay(nextDisplay.displayId);
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && k === 'a' && !isEyedropper) {
+      e.preventDefault();
+      selecting = false;
+      hoveredSnapRect = null;
+      selection = { ...imageStageRect };
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && k === 'c' && selection) {
+      e.preventDefault();
+      void finalizeAction('copy');
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && k === 'z') {
       e.preventDefault();
       undoAnnotations();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+    if ((e.ctrlKey || e.metaKey) && k === 'y') {
       e.preventDefault();
       redoAnnotations();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    if ((e.ctrlKey || e.metaKey) && k === 's') {
       e.preventDefault();
       void finalizeAction('save');
       return;
@@ -1151,8 +1397,9 @@
       return;
     }
 
-    const k = e.key.toLowerCase();
     if (k === 'c' && !e.ctrlKey && !e.metaKey) {
+      flushPendingMouseMove();
+      sampleColorAt(cursorX, cursorY);
       void copyTextToClipboard(cursorSample.hex).then(() => showNotice(`已复制色值 ${cursorSample.hex}`));
     } else if (k === 'p' && selection) {
       void finalizeAction('pin');
@@ -1186,24 +1433,17 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeyDown} onmousemove={handleMouseMove} onmouseup={handleMouseUp} />
+<svelte:window
+  onkeydown={handleKeyDown}
+  onmousemove={handleMouseMove}
+  onmouseup={handleMouseUp}
+  oncontextmenu={handleContextMenu}
+/>
 
 <div
   class="overlay-root"
   role="application"
   aria-label="瞬贴 PinShot 全屏截图标注遮罩"
-  oncontextmenu={(e) => {
-    e.preventDefault();
-    if (selection) {
-      selection = null;
-      selectedAnnId = null;
-      showBeautifyPanel = false;
-      qrOverlay = null;
-      resetAnnotations([]);
-    } else {
-      void cancelCapture();
-    }
-  }}
 >
   <!-- Hidden original-resolution offscreen bitmap for pixel sampling & crisp export -->
   <canvas bind:this={baseCanvas} class="hidden-canvas"></canvas>
@@ -1216,6 +1456,39 @@
     onmousedown={handleCanvasMouseDown}
     ondblclick={handleCanvasDoubleClick}
   ></canvas>
+
+  <!-- Multi-Monitor Switcher HUD Pill (shown automatically on dual/multi-monitor setups) -->
+  {#if availableDisplays.length > 1 && !selecting && !qrOverlay && session?.mode !== 're_annotate'}
+    <div
+      class="monitor-switcher hud-glass"
+      role="toolbar"
+      tabindex="-1"
+      aria-label="多显示器截图切换栏"
+      onmousedown={(e) => e.stopPropagation()}
+    >
+      {#each availableDisplays as disp, idx (disp.displayId)}
+        <button
+          type="button"
+          class="mon-btn"
+          class:active={session?.displayId === disp.displayId}
+          disabled={switchingDisplay}
+          aria-label={`切换到显示器 ${idx + 1} (${disp.widthPx}×${disp.heightPx})`}
+          onclick={() => switchToDisplay(disp.displayId)}
+        >
+          <span>显示器 {idx + 1}</span>
+          <span class="mon-res mono">{disp.widthPx}×{disp.heightPx}</span>
+        </button>
+      {/each}
+      <span class="mon-hint mono">Tab 切屏</span>
+    </div>
+  {/if}
+
+  <!-- Subtle Bottom Shortcut Hint Strip before selection -->
+  {#if frameLoaded && !selecting && !selection && !isEyedropper}
+    <div class="bottom-hint hud-glass" role="status">
+      左键拖拽框选 · Ctrl+A 全屏 · 右键 / Esc 退出{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+    </div>
+  {/if}
 
   <!-- Selection Dimension Pill + Aspect Ratio Bar + 8 Resize Handles -->
   {#if selection && !isEyedropper}
@@ -1266,6 +1539,7 @@
         beautifyActive={showBeautifyPanel}
         {redacting}
         {scanningQr}
+        busy={actionBusy}
         onSelectTool={handleSelectTool}
         onSelectColor={handleSelectColor}
         onSelectStroke={handleSelectStroke}
@@ -1489,7 +1763,7 @@
     top: 18px;
     left: 50%;
     transform: translateX(-50%);
-    z-index: 58;
+    z-index: 62;
     width: 420px;
     max-width: calc(100vw - 32px);
     padding: 12px 14px;
@@ -1541,5 +1815,71 @@
     border-radius: var(--radius-pill);
     font-size: 12px;
     font-weight: 600;
+  }
+
+  .monitor-switcher {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    padding: 4px 6px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: calc(100vw - 24px);
+    overflow-x: auto;
+  }
+
+  .mon-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    background: rgba(255, 255, 255, 0.08);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .mon-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
+  }
+
+  .mon-btn.active {
+    background: #1d5ce0;
+    color: #ffffff;
+  }
+
+  .mon-res {
+    font-size: 10.5px;
+    opacity: 0.85;
+  }
+
+  .mon-hint {
+    font-size: 10.5px;
+    color: #94a3b8;
+    padding: 0 6px 0 4px;
+    white-space: nowrap;
+  }
+
+  .bottom-hint {
+    position: fixed;
+    bottom: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 48;
+    padding: 6px 14px;
+    border-radius: var(--radius-pill);
+    font-size: 12px;
+    font-weight: 500;
+    color: #e2e8f0;
+    pointer-events: none;
+    white-space: nowrap;
   }
 </style>

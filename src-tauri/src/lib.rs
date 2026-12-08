@@ -105,50 +105,93 @@ pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<Hotkey
         .unwrap_or_default()
 }
 
+/// Dispatches global hotkey & tray callbacks asynchronously onto `tauri::async_runtime`
+/// so the OS UI message pump never blocks or deadlocks on Windows WebView2.
 fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
-    let state = app.state::<AppState>();
-    let consented = state
-        .privacy_consent
-        .lock()
-        .map(|c| c.accepted)
-        .unwrap_or(false);
-    if !consented {
-        windows::show_main_window(app);
-        return;
-    }
+    let app_owned = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_owned.state::<AppState>();
+        let consented = state
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            windows::show_main_window(&app_owned);
+            return;
+        }
 
-    match action {
-        HotkeyAction::Capture => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::Standard), None);
+        match action {
+            HotkeyAction::Capture => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::Standard),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::PinClipboard => {
+                let _ = commands::pin::pin_from_clipboard(app_owned.clone(), state).await;
+            }
+            HotkeyAction::ScrollCapture => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::Scroll),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::OcrCapture => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::Ocr),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::RecordScreen => {
+                let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+            }
+            HotkeyAction::GifCapture => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::GifRegion),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::ToggleClickThrough => {
+                let _ = commands::pin::clear_all_pin_click_through(app_owned.clone(), state).await;
+            }
+            HotkeyAction::ColorPicker => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::Eyedropper),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::QrScan => {
+                let _ = commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::QrScan),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::RepeatLastCapture => {
+                let _ =
+                    commands::capture::repeat_last_capture(app_owned.clone(), state, Some(true))
+                        .await;
+            }
         }
-        HotkeyAction::PinClipboard => {
-            let _ = commands::pin::pin_from_clipboard(app.clone(), state);
-        }
-        HotkeyAction::ScrollCapture => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::Scroll), None);
-        }
-        HotkeyAction::OcrCapture => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::Ocr), None);
-        }
-        HotkeyAction::RecordScreen => {
-            let _ = commands::media::start_screen_recording(app.clone(), state, None);
-        }
-        HotkeyAction::GifCapture => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::GifRegion), None);
-        }
-        HotkeyAction::ToggleClickThrough => {
-            let _ = commands::pin::clear_all_pin_click_through(app.clone(), state);
-        }
-        HotkeyAction::ColorPicker => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::Eyedropper), None);
-        }
-        HotkeyAction::QrScan => {
-            let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::QrScan), None);
-        }
-        HotkeyAction::RepeatLastCapture => {
-            let _ = commands::capture::repeat_last_capture(app.clone(), state, Some(true));
-        }
-    }
+    });
 }
 
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
@@ -447,6 +490,76 @@ fn serve_media_range_response(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+/// Resolves `/media/<id>` and `/frame/<id>` requests off the main UI thread (inside `spawn_blocking`).
+fn build_pinshot_protocol_response(
+    app: &AppHandle,
+    uri: &str,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> tauri::http::Response<Vec<u8>> {
+    if let Some(media_id) = extract_media_id_from_uri(uri) {
+        if let Some(st) = app.try_state::<AppState>() {
+            if let Some(media_path) = st.resolve_media_file_path(&media_id) {
+                return serve_media_range_response(&media_path, range_header, head_only);
+            }
+        }
+        return tauri::http::Response::builder()
+            .status(404)
+            .header("Content-Type", "text/plain")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(if head_only {
+                Vec::new()
+            } else {
+                b"media not found".to_vec()
+            })
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
+    if let Some(frame_id) = extract_frame_id_from_uri(uri) {
+        if let Some(st) = app.try_state::<AppState>() {
+            // Grab Arc<StoredFrame> and drop the MutexGuard immediately BEFORE fast-PNG encoding!
+            let entry = st.frames.lock().ok().and_then(|fs| fs.get_entry(&frame_id));
+            if let Some(stored) = entry {
+                if let Some(png_slice) = stored.encoded_png() {
+                    return tauri::http::Response::builder()
+                        .status(200)
+                        .header("Content-Type", "image/png")
+                        .header("Content-Length", png_slice.len().to_string())
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(if head_only {
+                            Vec::new()
+                        } else {
+                            png_slice.to_vec()
+                        })
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                }
+            }
+            if let Some((disk_bytes, mime)) = st.resolve_history_media_bytes(&frame_id) {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Content-Length", disk_bytes.len().to_string())
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only { Vec::new() } else { disk_bytes })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+        }
+    }
+
+    tauri::http::Response::builder()
+        .status(404)
+        .header("Content-Type", "text/plain")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(if head_only {
+            Vec::new()
+        } else {
+            b"frame not found".to_vec()
+        })
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -464,12 +577,12 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // Zero-Base64 binary frame + HTTP 206 media streaming protocol:
+        // Asynchronous zero-Base64 binary frame + HTTP 206 media streaming protocol:
         //   pinshot://localhost/frame/<id> | http://pinshot.localhost/frame/<id>
         //   pinshot://localhost/media/<id> | http://pinshot.localhost/media/<id>
-        .register_uri_scheme_protocol("pinshot", |ctx, request| {
+        .register_asynchronous_uri_scheme_protocol("pinshot", |ctx, request, responder| {
             if request.method() == tauri::http::Method::OPTIONS {
-                return tauri::http::Response::builder()
+                let resp = tauri::http::Response::builder()
                     .status(204)
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
@@ -480,59 +593,24 @@ pub fn run() {
                     )
                     .body(Vec::new())
                     .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                responder.respond(resp);
+                return;
             }
 
             let head_only = request.method() == tauri::http::Method::HEAD;
             let uri = request.uri().to_string();
-            let app = ctx.app_handle();
-            if let Some(media_id) = extract_media_id_from_uri(&uri) {
-                let range_hdr = request
-                    .headers()
-                    .get("range")
-                    .and_then(|v| v.to_str().ok());
-                if let Some(st) = app.try_state::<AppState>() {
-                    if let Some(media_path) = st.resolve_media_file_path(&media_id) {
-                        return serve_media_range_response(&media_path, range_hdr, head_only);
-                    }
-                }
-                return tauri::http::Response::builder()
-                    .status(404)
-                    .header("Content-Type", "text/plain")
-                    .header("Access-Control-Allow-Origin", "*")
-                    .body(b"media not found".to_vec())
-                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
-            }
+            let range_hdr = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let app = ctx.app_handle().clone();
 
-            if let Some(frame_id) = extract_frame_id_from_uri(&uri) {
-                if let Some(st) = app.try_state::<AppState>() {
-                    if let Some(png_bytes) =
-                        st.frames.lock().ok().and_then(|fs| fs.encode_png(&frame_id))
-                    {
-                        return tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", "image/png")
-                            .header("Cache-Control", "no-store")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .body(png_bytes)
-                            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
-                    }
-                    if let Some((disk_bytes, mime)) = st.resolve_history_media_bytes(&frame_id) {
-                        return tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", mime)
-                            .header("Cache-Control", "no-store")
-                            .header("Access-Control-Allow-Origin", "*")
-                            .body(disk_bytes)
-                            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
-                    }
-                }
-            }
-            tauri::http::Response::builder()
-                .status(404)
-                .header("Content-Type", "text/plain")
-                .header("Access-Control-Allow-Origin", "*")
-                .body(b"frame not found".to_vec())
-                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+            tauri::async_runtime::spawn_blocking(move || {
+                let resp =
+                    build_pinshot_protocol_response(&app, &uri, range_hdr.as_deref(), head_only);
+                responder.respond(resp);
+            });
         })
         .setup(|app| {
             let data_dir = app
@@ -613,6 +691,7 @@ pub fn run() {
             // Capture
             commands::capture::list_displays,
             commands::capture::start_capture,
+            commands::capture::switch_capture_display,
             commands::capture::start_window_pick_capture,
             commands::capture::open_local_image_for_annotation,
             commands::capture::get_active_capture_session,
@@ -620,6 +699,8 @@ pub fn run() {
             commands::capture::sample_frame_color,
             commands::capture::complete_color_pick,
             commands::capture::complete_capture_action,
+            commands::capture::complete_capture_region_action,
+            commands::capture::complete_capture_action_binary,
             commands::capture::repeat_last_capture,
             commands::capture::get_color_swatches,
             commands::capture::clear_color_swatches,
@@ -676,15 +757,21 @@ pub fn run() {
             // Tools (0-MB OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
             commands::tools::run_ocr_on_frame,
             commands::tools::run_ocr_on_png,
+            commands::tools::run_ocr_on_binary,
             commands::tools::get_active_ocr_result,
             commands::tools::close_ocr_result_window,
             commands::tools::run_smart_auto_redact,
+            commands::tools::run_smart_auto_redact_region,
+            commands::tools::run_smart_auto_redact_binary,
             commands::tools::scan_qr_on_frame,
             commands::tools::scan_qr_on_png,
+            commands::tools::scan_qr_on_region,
+            commands::tools::scan_qr_on_binary,
             commands::tools::get_active_qr_result,
             commands::tools::copy_text_to_clipboard,
             commands::tools::save_text_file,
             commands::tools::beautify_png_preview,
+            commands::tools::beautify_binary_preview,
             commands::tools::list_history,
             commands::tools::delete_history_item,
             commands::tools::clear_all_history,

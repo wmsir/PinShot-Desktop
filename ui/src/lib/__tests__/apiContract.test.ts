@@ -1,9 +1,15 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { frameUrl, mediaUrl } from '../api';
+import { frameUrl, mediaUrl, packBinaryCommandPayload } from '../api';
 import { formatRgbSample } from '../colorUtils';
-import { APP_VERSION, formatDurationMmSs, formatFileSize, previewFilenameTemplate } from '../types';
+import {
+  APP_VERSION,
+  formatDurationMmSs,
+  formatFileSize,
+  formatTrialRemainingText,
+  previewFilenameTemplate,
+} from '../types';
 
 function walkFiles(dir: string, exts: string[]): string[] {
   const out: string[] = [];
@@ -55,6 +61,46 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('check_for_updates');
     expect(invoked).toContain('activate_license_online');
     expect(invoked).toContain('deactivate_device_license');
+    // v1.0.4 Zero-JSON Binary & Region Fast-Path + Multi-Monitor commands
+    expect(apiSrc).not.toContain('Array.from(');
+    expect(invoked).toContain('switch_capture_display');
+    expect(invoked).toContain('complete_capture_region_action');
+    expect(invoked).toContain('complete_capture_action_binary');
+    expect(invoked).toContain('run_smart_auto_redact_region');
+    expect(invoked).toContain('run_smart_auto_redact_binary');
+    expect(invoked).toContain('scan_qr_on_region');
+    expect(invoked).toContain('scan_qr_on_binary');
+    expect(invoked).toContain('run_ocr_on_binary');
+    expect(invoked).toContain('beautify_binary_preview');
+  });
+
+  it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
+    const payload = new Uint8Array([0, 127, 128, 255, 42]);
+    const meta = { action: 'copy', pixelFormat: 'rgba', width: 2, height: 1, targetPath: 'C:/截图/测试.png' };
+    const packed = packBinaryCommandPayload(meta, payload);
+
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    const metaLen = view.getUint32(0, true);
+    const decodedMeta = JSON.parse(
+      new TextDecoder().decode(packed.subarray(4, 4 + metaLen))
+    ) as typeof meta;
+    expect(decodedMeta).toEqual(meta);
+    expect(Array.from(packed.subarray(4 + metaLen))).toEqual([0, 127, 128, 255, 42]);
+    expect(packed.byteLength).toBe(4 + metaLen + payload.byteLength);
+
+    // Empty payload still preserves valid framed header
+    const emptyPacked = packBinaryCommandPayload({ ok: true }, new Uint8Array(0));
+    const emptyLen = new DataView(emptyPacked.buffer).getUint32(0, true);
+    expect(emptyPacked.byteLength).toBe(4 + emptyLen);
+  });
+
+  it('enforces GPU-accelerated CaptureOverlayView, Ctrl+C copy, and window-level contextmenu exit', () => {
+    const overlaySrc = readFileSync(resolve(__dirname, '../../views/CaptureOverlayView.svelte'), 'utf8');
+    expect(overlaySrc).not.toContain("overlayCanvas.getContext('2d', { willReadFrequently: true })");
+    expect(overlaySrc).toContain('completeCaptureRegionAction');
+    expect(overlaySrc).toContain('completeCaptureActionBinary');
+    expect(overlaySrc).toContain('switchCaptureDisplay');
+    expect(overlaySrc).toContain('oncontextmenu={handleContextMenu}');
   });
 
   it('keeps RecordingBorderView click-through and strictly exterior (<=3px border-box)', () => {
@@ -77,7 +123,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.0.3');
+    expect(APP_VERSION).toBe('1.0.4');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {
@@ -118,6 +164,11 @@ describe('api.ts contract & UI compliance', () => {
 
     expect(formatDurationMmSs(0)).toBe('00:00');
     expect(formatDurationMmSs(125)).toBe('02:05');
+
+    expect(formatTrialRemainingText(0)).toBe('不足 1 小时');
+    expect(formatTrialRemainingText(5 * 3600 * 1000)).toBe('5 小时');
+    expect(formatTrialRemainingText((2 * 24 + 11) * 3600 * 1000)).toBe('2 天 11 小时');
+    expect(formatTrialRemainingText(3 * 24 * 3600 * 1000)).toBe('3 天');
 
     const preview = previewFilenameTemplate('PinShot_{type}_{seq}:bad*', 'clip');
     expect(preview).toBe('PinShot_clip_001_bad_');

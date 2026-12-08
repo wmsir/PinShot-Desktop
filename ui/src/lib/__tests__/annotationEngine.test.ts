@@ -308,4 +308,49 @@ describe('annotationEngine', () => {
       y: 11,
     });
   });
+
+  it('localized patch redaction produces bit-for-bit identical pixels to full-frame mosaic & blur', () => {
+    const fullW = 24;
+    const fullH = 16;
+    const fullMosaic = new Uint8ClampedArray(fullW * fullH * 4);
+    for (let y = 0; y < fullH; y++) {
+      for (let x = 0; x < fullW; x++) {
+        const off = (y * fullW + x) * 4;
+        fullMosaic[off] = (x * 17 + y * 9) & 255;
+        fullMosaic[off + 1] = (x * 5 + y * 23) & 255;
+        fullMosaic[off + 2] = (x * 11 + y * 13) & 255;
+        fullMosaic[off + 3] = 255;
+      }
+    }
+    const fullBlur = new Uint8ClampedArray(fullMosaic);
+    const rx = 6;
+    const ry = 4;
+    const rw = 10;
+    const rh = 8;
+
+    // Extract localized sub-patch (identical to ctx.getImageData(rx, ry, rw, rh))
+    const patchMosaic = new Uint8ClampedArray(rw * rh * 4);
+    for (let row = 0; row < rh; row++) {
+      const srcOff = ((ry + row) * fullW + rx) * 4;
+      patchMosaic.set(fullMosaic.subarray(srcOff, srcOff + rw * 4), row * rw * 4);
+    }
+    const patchBlur = new Uint8ClampedArray(patchMosaic);
+
+    applyMosaicToRgba(fullMosaic, fullW, fullH, { x: rx, y: ry, width: rw, height: rh }, 4);
+    applyMosaicToRgba(patchMosaic, rw, rh, { x: 0, y: 0, width: rw, height: rh }, 4);
+
+    applyBoxBlurToRgba(fullBlur, fullW, fullH, { x: rx, y: ry, width: rw, height: rh }, 2, 3);
+    applyBoxBlurToRgba(patchBlur, rw, rh, { x: 0, y: 0, width: rw, height: rh }, 2, 3);
+
+    for (let row = 0; row < rh; row++) {
+      const fullOff = ((ry + row) * fullW + rx) * 4;
+      const patchOff = row * rw * 4;
+      expect(Array.from(patchMosaic.subarray(patchOff, patchOff + rw * 4))).toEqual(
+        Array.from(fullMosaic.subarray(fullOff, fullOff + rw * 4))
+      );
+      expect(Array.from(patchBlur.subarray(patchOff, patchOff + rw * 4))).toEqual(
+        Array.from(fullBlur.subarray(fullOff, fullOff + rw * 4))
+      );
+    }
+  });
 });

@@ -6,6 +6,7 @@
     LANDING_PAGE_URL,
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
+    formatTrialRemainingText,
     type EntitlementStatus,
     type LocalFunnelMetrics,
   } from '../lib/types';
@@ -52,8 +53,8 @@
     }
   });
 
-  const remainingTrialHours = $derived(
-    Math.max(0, Math.ceil((entitlement.trial?.remainingMs ?? 0) / (60 * 60 * 1000)))
+  const remainingTrialLabel = $derived(
+    formatTrialRemainingText(entitlement.trial?.remainingMs ?? 0)
   );
 
   const trialEligible = $derived(
@@ -87,7 +88,7 @@
       <h2>{tierTitle}</h2>
       <p class="subtitle">
         {#if entitlement.tier === 'pro_trial'}
-          剩余约 {remainingTrialHours} 小时 · 试用期满自动恢复免费版，绝不自动扣费。
+          剩余 {remainingTrialLabel} · 全部 Pro 功能已解锁，到期自动恢复免费版，绝不自动扣费。
         {:else if entitlement.tier === 'pro_lifetime'}
           支持离线 Ed25519 密钥校验 · 覆盖 v1.x 全系列桌面端功能更新。
         {:else if entitlement.tier === 'pro_yearly'}
@@ -211,7 +212,7 @@
 
   <!-- Canonical Feature Tier Matrix -->
   <section class="card block">
-    <h3>免费版 vs 专业版权益明细</h3>
+    <h3>免费版 vs 专业版权益明细（所有 Pro 权益均支持 3 天免费试用）</h3>
     <div class="table-wrap">
       <table>
         <thead>

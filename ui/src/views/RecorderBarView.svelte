@@ -169,6 +169,8 @@
   }
 </script>
 
+<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+
 <div class="hud-root" role="region" aria-label="录屏控制悬浮条">
   <div class="pill hud-glass">
     <div

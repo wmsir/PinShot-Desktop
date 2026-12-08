@@ -73,6 +73,26 @@ export interface PlatformPermissions {
   platformName: string;
 }
 
+export type BinaryPixelFormat = 'rgba' | 'png';
+
+/**
+ * Packs a framed binary Tauri v2 raw-body IPC payload:
+ * `[u32_le meta_len][meta_json_utf8 (meta_len bytes)][raw_payload_bytes]`
+ * Avoids slow JSON byte-array serialization completely.
+ */
+export function packBinaryCommandPayload(
+  meta: Record<string, unknown>,
+  payload: Uint8Array
+): Uint8Array {
+  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const out = new Uint8Array(4 + metaBytes.byteLength + payload.byteLength);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, metaBytes.byteLength, true);
+  out.set(metaBytes, 4);
+  out.set(payload, 4 + metaBytes.byteLength);
+  return out;
+}
+
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -252,6 +272,10 @@ export async function startCapture(
   });
 }
 
+export async function switchCaptureDisplay(displayId: number): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('switch_capture_display', { displayId });
+}
+
 export async function startWindowPickCapture(windowId: number): Promise<CaptureSessionData> {
   return invoke<CaptureSessionData>('start_window_pick_capture', { windowId });
 }
@@ -285,6 +309,49 @@ export async function completeColorPick(
   return invoke<ColorSwatchItem>('complete_color_pick', { sample, format });
 }
 
+export async function completeCaptureRegionAction(params: {
+  frameId: string;
+  cropRect: RectArea;
+  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  rect?: RectArea;
+  beautify?: BeautifyConfig;
+  targetPath?: string;
+}): Promise<CaptureActionResponse> {
+  return invoke<CaptureActionResponse>('complete_capture_region_action', {
+    frameId: params.frameId,
+    cropRect: params.cropRect,
+    action: params.action,
+    rect: params.rect ?? null,
+    beautify: params.beautify ?? null,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+export async function completeCaptureActionBinary(params: {
+  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  bytes: Uint8Array;
+  pixelFormat: BinaryPixelFormat;
+  width?: number;
+  height?: number;
+  rect?: RectArea;
+  beautify?: BeautifyConfig;
+  targetPath?: string;
+}): Promise<CaptureActionResponse> {
+  const packed = packBinaryCommandPayload(
+    {
+      action: params.action,
+      pixelFormat: params.pixelFormat,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      rect: params.rect ?? null,
+      beautify: params.beautify ?? null,
+      targetPath: params.targetPath ?? null,
+    },
+    params.bytes
+  );
+  return invoke<CaptureActionResponse>('complete_capture_action_binary', packed);
+}
+
 export async function completeCaptureAction(params: {
   action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
   pngBytes: Uint8Array;
@@ -292,12 +359,13 @@ export async function completeCaptureAction(params: {
   beautify?: BeautifyConfig;
   targetPath?: string;
 }): Promise<CaptureActionResponse> {
-  return invoke<CaptureActionResponse>('complete_capture_action', {
+  return completeCaptureActionBinary({
     action: params.action,
-    pngBytes: Array.from(params.pngBytes),
-    rect: params.rect ?? null,
-    beautify: params.beautify ?? null,
-    targetPath: params.targetPath ?? null,
+    bytes: params.pngBytes,
+    pixelFormat: 'png',
+    rect: params.rect,
+    beautify: params.beautify,
+    targetPath: params.targetPath,
   });
 }
 
@@ -639,8 +707,21 @@ export async function runOcrOnFrame(frameId: string): Promise<OcrResultData> {
   return invoke<OcrResultData>('run_ocr_on_frame', { frameId });
 }
 
+export async function runOcrOnBinary(
+  bytes: Uint8Array,
+  pixelFormat: BinaryPixelFormat,
+  width?: number,
+  height?: number
+): Promise<OcrResultData> {
+  const packed = packBinaryCommandPayload(
+    { pixelFormat, width: width ?? null, height: height ?? null },
+    bytes
+  );
+  return invoke<OcrResultData>('run_ocr_on_binary', packed);
+}
+
 export async function runOcrOnPng(pngBytes: Uint8Array): Promise<OcrResultData> {
-  return invoke<OcrResultData>('run_ocr_on_png', { pngBytes: Array.from(pngBytes) });
+  return runOcrOnBinary(pngBytes, 'png');
 }
 
 export async function getActiveOcrResult(): Promise<OcrResultData | null> {
@@ -653,18 +734,62 @@ export async function closeOcrResultWindow(): Promise<void> {
   await invoke<void>('close_ocr_result_window');
 }
 
-export async function runSmartAutoRedact(pngBytes: Uint8Array): Promise<PiiMatchItem[]> {
-  return invoke<PiiMatchItem[]>('run_smart_auto_redact', {
-    pngBytes: Array.from(pngBytes),
+export async function runSmartAutoRedactRegion(
+  frameId: string,
+  cropRect: RectArea
+): Promise<PiiMatchItem[]> {
+  return invoke<PiiMatchItem[]>('run_smart_auto_redact_region', {
+    frameId,
+    cropRect,
   });
+}
+
+export async function runSmartAutoRedactBinary(
+  bytes: Uint8Array,
+  pixelFormat: BinaryPixelFormat,
+  width?: number,
+  height?: number
+): Promise<PiiMatchItem[]> {
+  const packed = packBinaryCommandPayload(
+    { pixelFormat, width: width ?? null, height: height ?? null },
+    bytes
+  );
+  return invoke<PiiMatchItem[]>('run_smart_auto_redact_binary', packed);
+}
+
+export async function runSmartAutoRedact(pngBytes: Uint8Array): Promise<PiiMatchItem[]> {
+  return runSmartAutoRedactBinary(pngBytes, 'png');
 }
 
 export async function scanQrOnFrame(frameId: string): Promise<QrScanResultData> {
   return invoke<QrScanResultData>('scan_qr_on_frame', { frameId });
 }
 
+export async function scanQrOnRegion(
+  frameId: string,
+  cropRect: RectArea
+): Promise<QrScanResultData> {
+  return invoke<QrScanResultData>('scan_qr_on_region', {
+    frameId,
+    cropRect,
+  });
+}
+
+export async function scanQrOnBinary(
+  bytes: Uint8Array,
+  pixelFormat: BinaryPixelFormat,
+  width?: number,
+  height?: number
+): Promise<QrScanResultData> {
+  const packed = packBinaryCommandPayload(
+    { pixelFormat, width: width ?? null, height: height ?? null },
+    bytes
+  );
+  return invoke<QrScanResultData>('scan_qr_on_binary', packed);
+}
+
 export async function scanQrOnPng(pngBytes: Uint8Array): Promise<QrScanResultData> {
-  return invoke<QrScanResultData>('scan_qr_on_png', { pngBytes: Array.from(pngBytes) });
+  return scanQrOnBinary(pngBytes, 'png');
 }
 
 export async function getActiveQrResult(): Promise<QrScanResultData | null> {
@@ -697,14 +822,25 @@ export async function saveTextFile(
   });
 }
 
+export async function beautifyBinaryPreview(
+  bytes: Uint8Array,
+  config: BeautifyConfig,
+  pixelFormat: BinaryPixelFormat = 'png',
+  width?: number,
+  height?: number
+): Promise<string> {
+  const packed = packBinaryCommandPayload(
+    { config, pixelFormat, width: width ?? null, height: height ?? null },
+    bytes
+  );
+  return invoke<string>('beautify_binary_preview', packed);
+}
+
 export async function beautifyPngPreview(
   pngBytes: Uint8Array,
   config: BeautifyConfig
 ): Promise<string> {
-  return invoke<string>('beautify_png_preview', {
-    pngBytes: Array.from(pngBytes),
-    config,
-  });
+  return beautifyBinaryPreview(pngBytes, config, 'png');
 }
 
 export async function listHistory(): Promise<CaptureHistoryItem[]> {

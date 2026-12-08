@@ -33,6 +33,7 @@
   let trigger = $state<ProFeatureKey | null>(null);
   let activating = $state(false);
   let notice = $state('');
+  let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
   const TRIGGER_LABELS: Record<ProFeatureKey, string> = {
     unlimited_pin: '无限桌面置顶贴图',
@@ -83,6 +84,7 @@
     return () => {
       disposed = true;
       for (const fn of unlisteners) fn();
+      if (autoCloseTimer) clearTimeout(autoCloseTimer);
     };
   });
 
@@ -131,7 +133,11 @@
         try {
           entitlement = await startFreeTrial();
           metrics = await getLocalFunnelMetrics();
-          notice = '已成功开启 3 天免费全功能试用！您可以直接关闭此窗口继续刚才的操作。';
+          notice = '已成功开启 3 天免费全功能试用！正在自动返回继续刚才的操作…';
+          if (autoCloseTimer) clearTimeout(autoCloseTimer);
+          autoCloseTimer = setTimeout(() => {
+            void closePaywall();
+          }, 450);
         } catch (err) {
           notice = String(err);
         } finally {

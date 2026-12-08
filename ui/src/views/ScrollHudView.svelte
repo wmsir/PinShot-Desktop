@@ -131,6 +131,8 @@
   }
 </script>
 
+<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+
 <div class="scroll-root hud-glass" role="region" aria-label="滚动长截图实时拼接悬浮面板">
   <div class="head" role="presentation" onmousedown={startWindowDragFromEvent}>
     <div class="title-row">

@@ -27,6 +27,7 @@
     beautifyActive?: boolean;
     redacting?: boolean;
     scanningQr?: boolean;
+    busy?: boolean;
     onSelectTool: (tool: AnnotationToolId) => void;
     onSelectColor: (color: string) => void;
     onSelectStroke: (width: number) => void;
@@ -58,6 +59,7 @@
     beautifyActive = false,
     redacting = false,
     scanningQr = false,
+    busy = false,
     onSelectTool,
     onSelectColor,
     onSelectStroke,
@@ -165,7 +167,7 @@
       <button
         type="button"
         class="pill-btn"
-        disabled={redacting}
+        disabled={redacting || busy}
         title="离线识别敏感信息并一键打码"
         aria-label="离线智能脱敏"
         onclick={onSmartRedact}
@@ -177,7 +179,7 @@
       <button
         type="button"
         class="pill-btn"
-        disabled={scanningQr}
+        disabled={scanningQr || busy}
         title="离线扫描选区内的二维码"
         aria-label="离线扫描二维码"
         onclick={onScanQr}
@@ -189,6 +191,7 @@
         type="button"
         class="pill-btn"
         class:active={beautifyActive}
+        disabled={busy}
         title="圆角阴影与渐变背景美化"
         aria-label="开关截图美化面板"
         onclick={onToggleBeautify}
@@ -200,6 +203,7 @@
       <button
         type="button"
         class="pill-btn"
+        disabled={busy}
         title="离线 OCR 提取选区文字"
         aria-label="系统原生离线 OCR 识字"
         onclick={onOcr}
@@ -211,6 +215,7 @@
       <button
         type="button"
         class="pill-btn"
+        disabled={busy}
         title="对当前选区启动滚动长截图"
         aria-label="开始滚动长截图"
         onclick={onStartScroll}
@@ -222,6 +227,7 @@
       <button
         type="button"
         class="pill-btn"
+        disabled={busy}
         title="对当前选区录制 GIF 动图"
         aria-label="开始选区 GIF 录制"
         onclick={onStartGif}
@@ -233,6 +239,7 @@
       <button
         type="button"
         class="pill-btn"
+        disabled={busy}
         title="对当前选区硬件录屏 MP4"
         aria-label="开始选区 MP4 录屏"
         onclick={onStartRecord}
@@ -289,6 +296,7 @@
       <button
         type="button"
         class="act-btn"
+        disabled={busy}
         title="保存文件 (Ctrl+S)"
         aria-label="保存截图到文件"
         onclick={onSave}
@@ -298,6 +306,7 @@
       <button
         type="button"
         class="act-btn pin"
+        disabled={busy}
         title="桌面置顶贴图 (P)"
         aria-label="将选区创建为置顶贴图"
         onclick={onPin}
@@ -307,11 +316,12 @@
       <button
         type="button"
         class="act-btn primary"
-        title="复制到剪贴板 (Enter)"
+        disabled={busy}
+        title="复制到剪贴板 (Ctrl+C / Enter)"
         aria-label="复制截图到系统剪贴板"
         onclick={onCopy}
       >
-        ✓ 复制
+        {busy ? '处理中…' : '✓ 复制'}
       </button>
     </div>
   </div>
@@ -474,8 +484,13 @@
     background: rgba(255, 255, 255, 0.12);
   }
 
-  .act-btn:hover {
+  .act-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.22);
+  }
+
+  .act-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
   }
 
   .act-btn.danger {

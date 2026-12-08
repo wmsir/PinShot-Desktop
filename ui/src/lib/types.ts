@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.3';
+export const APP_VERSION = '1.0.4';
 export const DEVELOPER_LEGAL_ENTITY = '包头市青山区精诚科创网络科技工作室';
 export const DEVELOPER_CREDIT_CODE = '92150204MA7N301753';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
@@ -102,6 +102,7 @@ export interface CaptureSessionData {
   smartSnapRects: SmartSnapCandidate[];
   createdAt: number;
   sourcePinId?: string;
+  availableDisplays?: DisplayTargetInfo[];
 }
 
 export interface PinGroupInfo {
@@ -603,6 +604,7 @@ export interface AppSettings {
   gifFps: number;
   gifMaxDurationSec: number;
   enableSmartSnap: boolean;
+  rightClickExitsCapture: boolean;
   themeMode: ThemeMode;
   selectedDisplayId: number;
   onboardingCompleted: boolean;
@@ -703,6 +705,7 @@ export function createDefaultAppSettings(): AppSettings {
     gifFps: 10,
     gifMaxDurationSec: 20,
     enableSmartSnap: true,
+    rightClickExitsCapture: true,
     themeMode: 'system',
     selectedDisplayId: -1,
     onboardingCompleted: false,
@@ -763,6 +766,22 @@ export function formatDurationMmSs(seconds: number): string {
   const mm = String(Math.floor(safe / 60)).padStart(2, '0');
   const ss = String(safe % 60).padStart(2, '0');
   return `${mm}:${ss}`;
+}
+
+export function formatTrialRemainingText(remainingMs: number): string {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return '不足 1 小时';
+  }
+  const totalHours = Math.ceil(remainingMs / (60 * 60 * 1000));
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  if (days > 0 && hours > 0) {
+    return `${days} 天 ${hours} 小时`;
+  }
+  if (days > 0) {
+    return `${days} 天`;
+  }
+  return `${Math.max(1, hours)} 小时`;
 }
 
 export function previewFilenameTemplate(template: string, typeTag: string = 'shot'): string {

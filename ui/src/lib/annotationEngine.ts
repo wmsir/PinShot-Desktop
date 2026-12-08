@@ -805,28 +805,33 @@ export function renderAnnotationsToContext(
   const pixelW = Math.max(1, Math.round(canvasCssWidth * scale));
   const pixelH = Math.max(1, Math.round(canvasCssHeight * scale));
 
-  // Pass 1: Pixel-level redaction tools (Mosaic & Blur) operate directly on ImageData
+  // Pass 1: Pixel-level redaction tools (Mosaic & Blur) operate strictly on each item's
+  // clamped local bounding box (avoids 33 MB full-screen 4K getImageData GPU stalls!)
   const redactionItems = items.filter((it) => it.tool === 'mosaic' || it.tool === 'blur');
   if (redactionItems.length > 0) {
     try {
-      const imgData = ctx.getImageData(0, 0, pixelW, pixelH);
       for (const item of redactionItems) {
         const b = getAnnotationBounds(item);
-        const scaledRegion: BoundsRect = {
-          x: b.x * scale,
-          y: b.y * scale,
-          width: b.width * scale,
-          height: b.height * scale,
-        };
+        const x0 = Math.max(0, Math.min(pixelW, Math.floor(b.x * scale)));
+        const y0 = Math.max(0, Math.min(pixelH, Math.floor(b.y * scale)));
+        const x1 = Math.max(x0, Math.min(pixelW, Math.ceil((b.x + b.width) * scale)));
+        const y1 = Math.max(y0, Math.min(pixelH, Math.ceil((b.y + b.height) * scale)));
+        const rw = x1 - x0;
+        const rh = y1 - y0;
+        if (rw <= 0 || rh <= 0) {
+          continue;
+        }
+        const patch = ctx.getImageData(x0, y0, rw, rh);
+        const localRegion: BoundsRect = { x: 0, y: 0, width: rw, height: rh };
         if (item.tool === 'mosaic') {
           const blockPx = Math.round((item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale);
-          applyMosaicToRgba(imgData.data, pixelW, pixelH, scaledRegion, blockPx);
+          applyMosaicToRgba(patch.data, rw, rh, localRegion, blockPx);
         } else {
           const radiusPx = Math.round((item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale);
-          applyBoxBlurToRgba(imgData.data, pixelW, pixelH, scaledRegion, radiusPx, 3);
+          applyBoxBlurToRgba(patch.data, rw, rh, localRegion, radiusPx, 3);
         }
+        ctx.putImageData(patch, x0, y0);
       }
-      ctx.putImageData(imgData, 0, 0);
     } catch {
       // Fallback if canvas is tainted in synthetic environments
     }
@@ -1114,17 +1119,20 @@ export function computeExportCropMapping(
   };
 }
 
-/**
- * Flattens a cropped sub-region of a source HTMLImageElement / HTMLCanvasElement
- * plus annotations translated to selection-local coordinates into a crisp PNG byte array.
- */
-export async function exportAnnotatedSelectionPng(
+export interface RgbaExportResult {
+  rgba: Uint8Array;
+  width: number;
+  height: number;
+}
+
+function renderAnnotatedSelectionCanvas(
   sourceImage: HTMLImageElement | HTMLCanvasElement,
   selection: BoundsRect,
   items: readonly AnnotationItem[],
   dpr: number = 1,
-  stageRect?: BoundsRect
-): Promise<Uint8Array> {
+  stageRect?: BoundsRect,
+  willReadFrequently: boolean = false
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; width: number; height: number } {
   const srcW = sourceImage instanceof HTMLImageElement ? sourceImage.naturalWidth : sourceImage.width;
   const srcH = sourceImage instanceof HTMLImageElement ? sourceImage.naturalHeight : sourceImage.height;
   const mapping = computeExportCropMapping(srcW, srcH, selection, dpr, stageRect);
@@ -1132,7 +1140,9 @@ export async function exportAnnotatedSelectionPng(
   const canvas = document.createElement('canvas');
   canvas.width = mapping.outW;
   canvas.height = mapping.outH;
-  const ctx = canvas.getContext('2d');
+  const ctx = willReadFrequently
+    ? canvas.getContext('2d', { willReadFrequently: true })
+    : canvas.getContext('2d');
   if (!ctx) {
     throw new Error('Failed to create 2D export canvas context');
   }
@@ -1161,6 +1171,48 @@ export async function exportAnnotatedSelectionPng(
   const localItems = items.map((it) => moveAnnotation(it, -cropOriginCssX, -cropOriginCssY));
   renderAnnotationsToContext(ctx, localItems, cropCssW, cropCssH, renderScale, null, false);
 
+  return { canvas, ctx, width: mapping.outW, height: mapping.outH };
+}
+
+/**
+ * Synchronously flattens a cropped sub-region + annotations into raw RGBA8 bytes (~8-15ms)
+ * for zero-PNG-encode binary IPC transfer to Rust (`pixelFormat: 'rgba'`).
+ */
+export function exportAnnotatedSelectionRgba(
+  sourceImage: HTMLImageElement | HTMLCanvasElement,
+  selection: BoundsRect,
+  items: readonly AnnotationItem[],
+  dpr: number = 1,
+  stageRect?: BoundsRect
+): RgbaExportResult {
+  const { ctx, width, height } = renderAnnotatedSelectionCanvas(
+    sourceImage,
+    selection,
+    items,
+    dpr,
+    stageRect,
+    true
+  );
+  const imgData = ctx.getImageData(0, 0, width, height);
+  return {
+    rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+    width,
+    height,
+  };
+}
+
+/**
+ * Flattens a cropped sub-region of a source HTMLImageElement / HTMLCanvasElement
+ * plus annotations translated to selection-local coordinates into a crisp PNG byte array.
+ */
+export async function exportAnnotatedSelectionPng(
+  sourceImage: HTMLImageElement | HTMLCanvasElement,
+  selection: BoundsRect,
+  items: readonly AnnotationItem[],
+  dpr: number = 1,
+  stageRect?: BoundsRect
+): Promise<Uint8Array> {
+  const { canvas } = renderAnnotatedSelectionCanvas(sourceImage, selection, items, dpr, stageRect, false);
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) {
     throw new Error('Failed to encode annotated selection to PNG');

@@ -11,7 +11,7 @@ use pinshot_core::{
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
-    capture_display_region, decode_image_file, encode_rgba_image, get_or_create_device_id,
+    capture_display_region, decode_image_file, encode_rgba_png_fast, get_or_create_device_id,
     keyring_delete_secret, keyring_get_secret, keyring_set_secret, now_epoch_ms,
     scroll_wheel_down, RgbaFrame,
 };
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -34,9 +34,32 @@ const KEYRING_ONLINE_LICENSE_CODE: &str = "pro_online_license_code_v1";
 const KEYRING_TRIAL_RECORD: &str = "pro_trial_record_v1";
 const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
 
-/// Bounded in-memory RGBA frame store served via `pinshot://frame/<id>` with zero Base64 IPC bloat.
+/// In-memory RGBA frame entry with lock-free lazy fast-PNG caching so `pinshot://` never
+/// holds `Mutex<PixelFrameStore>` during encoding and background pre-warming is deduplicated.
+pub struct StoredFrame {
+    pub frame: Arc<RgbaFrame>,
+    encoded_png: OnceLock<Option<Vec<u8>>>,
+}
+
+impl StoredFrame {
+    pub fn new(frame: RgbaFrame) -> Self {
+        Self {
+            frame: Arc::new(frame),
+            encoded_png: OnceLock::new(),
+        }
+    }
+
+    /// Returns cached fast-PNG bytes, encoding at most once via `encode_rgba_png_fast`.
+    pub fn encoded_png(&self) -> Option<&[u8]> {
+        self.encoded_png
+            .get_or_init(|| encode_rgba_png_fast(&self.frame).ok())
+            .as_deref()
+    }
+}
+
+/// Bounded in-memory RGBA frame store served via `pinshot://localhost/frame/<id>` with zero Base64 IPC bloat.
 pub struct PixelFrameStore {
-    frames: HashMap<String, Arc<RgbaFrame>>,
+    frames: HashMap<String, Arc<StoredFrame>>,
     order: VecDeque<String>,
     pinned_ids: HashSet<String>,
 }
@@ -51,11 +74,21 @@ impl PixelFrameStore {
     }
 
     pub fn insert(&mut self, frame: RgbaFrame, prefix: &str) -> String {
+        let (id, _) = self.insert_and_get_entry(frame, prefix);
+        id
+    }
+
+    pub fn insert_and_get_entry(
+        &mut self,
+        frame: RgbaFrame,
+        prefix: &str,
+    ) -> (String, Arc<StoredFrame>) {
         let id = format!("{}_{}", prefix, uuid::Uuid::new_v4().simple());
-        self.frames.insert(id.clone(), Arc::new(frame));
+        let entry = Arc::new(StoredFrame::new(frame));
+        self.frames.insert(id.clone(), Arc::clone(&entry));
         self.order.push_back(id.clone());
         self.evict_if_needed();
-        id
+        (id, entry)
     }
 
     pub fn insert_pinned(&mut self, frame: RgbaFrame, prefix: &str) -> String {
@@ -70,8 +103,12 @@ impl PixelFrameStore {
         }
     }
 
-    pub fn get(&self, frame_id: &str) -> Option<Arc<RgbaFrame>> {
+    pub fn get_entry(&self, frame_id: &str) -> Option<Arc<StoredFrame>> {
         self.frames.get(frame_id).cloned()
+    }
+
+    pub fn get(&self, frame_id: &str) -> Option<Arc<RgbaFrame>> {
+        self.frames.get(frame_id).map(|e| Arc::clone(&e.frame))
     }
 
     pub fn remove(&mut self, frame_id: &str) {
@@ -81,8 +118,10 @@ impl PixelFrameStore {
     }
 
     pub fn encode_png(&self, frame_id: &str) -> Option<Vec<u8>> {
-        let frame = self.frames.get(frame_id)?;
-        encode_rgba_image(frame, pinshot_core::ImageExportFormat::Png, 100).ok()
+        self.frames
+            .get(frame_id)?
+            .encoded_png()
+            .map(ToOwned::to_owned)
     }
 
     fn evict_if_needed(&mut self) {
@@ -584,7 +623,7 @@ impl AppState {
         }
         let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
         let path = self.app_data_dir.join("captures").join(format!("{id}.png"));
-        let png = encode_rgba_image(frame, pinshot_core::ImageExportFormat::Png, 100).ok()?;
+        let png = encode_rgba_png_fast(frame).ok()?;
         fs::write(&path, &png).ok()?;
         let item = CaptureHistoryItem {
             id: id.clone(),
@@ -1098,6 +1137,13 @@ mod tests {
         }
         assert!(store.get(&pinned_id).is_some());
         assert!(store.frames.len() <= MAX_IN_MEMORY_FRAMES);
+
+        // Lock-free OnceLock fast-PNG cache returns valid PNG and reuses the same cached buffer.
+        let entry = store.get_entry(&pinned_id).expect("stored entry");
+        let first_png = entry.encoded_png().expect("encoded fast png");
+        assert!(first_png.starts_with(b"\x89PNG"));
+        let second_png = entry.encoded_png().expect("cached fast png");
+        assert_eq!(first_png.as_ptr(), second_png.as_ptr());
     }
 
     #[test]

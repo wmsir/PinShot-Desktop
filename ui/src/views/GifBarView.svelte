@@ -104,6 +104,8 @@
   }
 </script>
 
+<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+
 <div class="hud-root" role="region" aria-label="区域 GIF 录制控制条">
   <div class="pill hud-glass">
     <div class="drag-handle" role="presentation" onmousedown={startWindowDragFromEvent}>

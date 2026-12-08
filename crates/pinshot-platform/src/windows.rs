@@ -1,16 +1,155 @@
 use crate::common::{
-    compute_ocr_downscale_dims, now_epoch_ms, rescale_ocr_bounds, resize_rgba_bilinear_platform,
-    PlatformError, PlatformResult, RgbaFrame,
+    build_win32_cf_dib_bytes, compute_ocr_downscale_dims, copy_rgba_to_clipboard_arboard,
+    copy_text_to_clipboard_arboard, encode_rgba_png_fast, now_epoch_ms, rescale_ocr_bounds,
+    resize_rgba_bilinear_platform, PlatformError, PlatformResult, RgbaFrame,
 };
 use crate::PlatformPermissions;
 use pinshot_core::types::{OcrResultData, OcrTextBlock, RectArea};
-use std::time::Instant;
+use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 use windows::{
+    core::w,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
-    Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+    Win32::{
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT},
+        System::{
+            Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
+            },
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+        },
+        UI::WindowsAndMessaging::GetCursorPos,
+    },
 };
+
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CLIPBOARD_OPEN_RETRIES: usize = 15;
+const CLIPBOARD_RETRY_DELAY_MS: u64 = 15;
+
+struct ClipboardOpenGuard;
+
+impl ClipboardOpenGuard {
+    fn open_with_retry() -> PlatformResult<Self> {
+        let mut last_err = String::new();
+        for attempt in 0..CLIPBOARD_OPEN_RETRIES {
+            match unsafe { OpenClipboard(HWND::default()) } {
+                Ok(()) => return Ok(Self),
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt + 1 < CLIPBOARD_OPEN_RETRIES {
+                        thread::sleep(Duration::from_millis(CLIPBOARD_RETRY_DELAY_MS));
+                    }
+                }
+            }
+        }
+        Err(PlatformError::Clipboard(format!(
+            "OpenClipboard failed after {CLIPBOARD_OPEN_RETRIES} retries: {last_err}"
+        )))
+    }
+}
+
+impl Drop for ClipboardOpenGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+unsafe fn alloc_hglobal_bytes(data: &[u8]) -> PlatformResult<HGLOBAL> {
+    let size = data.len().max(1);
+    let hglobal = GlobalAlloc(GMEM_MOVEABLE, size)
+        .map_err(|e| PlatformError::Clipboard(format!("GlobalAlloc({size}) failed: {e}")))?;
+    let dst = GlobalLock(hglobal);
+    if dst.is_null() {
+        let _ = GlobalFree(hglobal);
+        return Err(PlatformError::Clipboard("GlobalLock returned null".to_string()));
+    }
+    if !data.is_empty() {
+        ptr::copy_nonoverlapping(data.as_ptr(), dst.cast::<u8>(), data.len());
+    }
+    let _ = GlobalUnlock(hglobal);
+    Ok(hglobal)
+}
+
+unsafe fn set_clipboard_bytes(format_id: u32, data: &[u8]) -> PlatformResult<()> {
+    let hglobal = alloc_hglobal_bytes(data)?;
+    if let Err(e) = SetClipboardData(format_id, HANDLE(hglobal.0)) {
+        // Free ONLY on SetClipboardData failure; after success Windows owns the HGLOBAL.
+        let _ = GlobalFree(hglobal);
+        return Err(PlatformError::Clipboard(format!(
+            "SetClipboardData(format={format_id}) failed: {e}"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the current physical desktop cursor position via Win32 `GetCursorPos`.
+pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
+/// Writes both standard Win32 `CF_DIB` (universal compatibility with WeChat/QQ/Office/Paint/Chrome)
+/// and registered `"PNG"` (preserving full RGBA transparency) with 15× clipboard lock retry,
+/// falling back to `arboard` if native Win32 clipboard APIs fail.
+pub fn copy_rgba_to_clipboard(frame: &RgbaFrame) -> PlatformResult<()> {
+    let dib = build_win32_cf_dib_bytes(frame)?;
+    let png_opt = encode_rgba_png_fast(frame).ok();
+
+    let win32_res: PlatformResult<()> = (|| {
+        let _guard = ClipboardOpenGuard::open_with_retry()?;
+        unsafe {
+            EmptyClipboard()
+                .map_err(|e| PlatformError::Clipboard(format!("EmptyClipboard failed: {e}")))?;
+            set_clipboard_bytes(CF_DIB, &dib)?;
+            if let Some(png_bytes) = png_opt.as_deref() {
+                let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+                if png_fmt != 0 {
+                    let _ = set_clipboard_bytes(png_fmt, png_bytes);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if win32_res.is_ok() {
+        return Ok(());
+    }
+    copy_rgba_to_clipboard_arboard(frame).or(win32_res)
+}
+
+/// Writes UTF-16LE + NUL `CF_UNICODETEXT` to the Windows clipboard with 15× lock retry,
+/// falling back to `arboard` if native Win32 clipboard APIs fail.
+pub fn copy_text_to_clipboard(text: &str) -> PlatformResult<()> {
+    let mut utf16_bytes = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    utf16_bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    let win32_res: PlatformResult<()> = (|| {
+        let _guard = ClipboardOpenGuard::open_with_retry()?;
+        unsafe {
+            EmptyClipboard()
+                .map_err(|e| PlatformError::Clipboard(format!("EmptyClipboard failed: {e}")))?;
+            set_clipboard_bytes(CF_UNICODETEXT, &utf16_bytes)?;
+        }
+        Ok(())
+    })();
+
+    if win32_res.is_ok() {
+        return Ok(());
+    }
+    copy_text_to_clipboard_arboard(text).or(win32_res)
+}
 
 struct ComMtaGuard {
     initialized: bool,

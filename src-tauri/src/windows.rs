@@ -112,8 +112,10 @@ pub fn show_overlay_for_display(
     let target_size = PhysicalSize::new(display.width_px.max(320), display.height_px.max(240));
     let _ = win.set_position(target_pos);
     let _ = win.set_size(target_size);
-    // Re-apply position after size change to neutralize Windows mixed-DPI WM_DPICHANGED drift.
+    // Double-apply position & size to neutralize Windows mixed-DPI WM_DPICHANGED drift/shrinkage
+    // when moving across monitors with different DPI scales or negative coordinates.
     let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     let _ = win.set_focus();
@@ -121,10 +123,16 @@ pub fn show_overlay_for_display(
     Ok(())
 }
 
-pub fn hide_overlay_window(app: &AppHandle) {
+/// Hides the capture overlay window without emitting `capture-session-cleared`,
+/// preventing mid-switch/re-capture UI races while the next monitor frame is captured.
+pub fn hide_overlay_window_silent(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_OVERLAY) {
         let _ = win.hide();
     }
+}
+
+pub fn hide_overlay_window(app: &AppHandle) {
+    hide_overlay_window_silent(app);
     let _ = app.emit("capture-session-cleared", true);
 }
 
@@ -322,6 +330,12 @@ pub fn open_paywall_window(app: &AppHandle) -> Result<(), String> {
 
 pub fn is_main_window_visible(app: &AppHandle) -> bool {
     app.get_webview_window(WINDOW_MAIN)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+pub fn is_overlay_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window(WINDOW_OVERLAY)
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false)
 }

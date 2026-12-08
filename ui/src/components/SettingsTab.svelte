@@ -282,6 +282,16 @@
       <label class="toggle-item">
         <input
           type="checkbox"
+          checked={settings.rightClickExitsCapture}
+          aria-label="截图中右键直接退出"
+          onchange={(e) => patch('rightClickExitsCapture', e.currentTarget.checked)}
+        />
+        <span>截图中右键直接退出（取消勾选则首次右键清除选区，再次右键退出）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
           checked={settings.playShutterSound}
           aria-label="复制或保存截图成功时播放清脆快门音效"
           onchange={(e) => patch('playShutterSound', e.currentTarget.checked)}

@@ -800,6 +800,16 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         'ui/src/lib/api.ts mediaUrl() must use "http://pinshot.localhost/media/" for Windows WebView2'
       );
     }
+    const apiNoComments = stripRustComments(apiRaw);
+    const arrayFromMatch = /\bArray\.from\s*\(/.exec(apiNoComments);
+    if (arrayFromMatch) {
+      addError(
+        apiPath,
+        lineNumberAt(apiRaw, arrayFromMatch.index),
+        'ipc-json-array-from-banned',
+        'ui/src/lib/api.ts must NEVER call Array.from(...) for binary image IPC; use packBinaryCommandPayload() + raw Uint8Array'
+      );
+    }
   }
 
   const tauriLibPath = path.join(ROOT, 'src-tauri/src/lib.rs');
@@ -811,6 +821,14 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         1,
         'custom-uri-cors-missing',
         'src-tauri/src/lib.rs pinshot URI scheme handler must return Access-Control-Allow-Origin header to prevent tainted Canvas2D'
+      );
+    }
+    if (!libRaw.includes('register_asynchronous_uri_scheme_protocol')) {
+      addError(
+        tauriLibPath,
+        1,
+        'async-uri-protocol-missing',
+        'src-tauri/src/lib.rs must use register_asynchronous_uri_scheme_protocol("pinshot", ...) so frame/media I/O never blocks the UI thread'
       );
     }
     if (!libRaw.includes('/media/')) {
@@ -827,6 +845,71 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         1,
         'media-protocol-range-206-missing',
         'src-tauri/src/lib.rs /media/ handler must support HTTP 206 Partial Content with Content-Range header'
+      );
+    }
+  }
+
+  // 6. v1.0.4 async command guarantees (prevent Windows WebView2 sync-command deadlocks & UI pump stalls)
+  const requiredAsyncCommands = [
+    { file: 'src-tauri/src/commands/capture.rs', fn: 'start_capture' },
+    { file: 'src-tauri/src/commands/capture.rs', fn: 'switch_capture_display' },
+    { file: 'src-tauri/src/commands/capture.rs', fn: 'complete_capture_region_action' },
+    { file: 'src-tauri/src/commands/capture.rs', fn: 'complete_capture_action_binary' },
+    { file: 'src-tauri/src/commands/pin.rs', fn: 'pin_from_clipboard' },
+    { file: 'src-tauri/src/commands/pin.rs', fn: 'copy_pin_image' },
+    { file: 'src-tauri/src/commands/tools.rs', fn: 'copy_history_item' },
+  ];
+  for (const item of requiredAsyncCommands) {
+    const absCmdFile = path.join(ROOT, item.file);
+    if (!fs.existsSync(absCmdFile)) {
+      addError(absCmdFile, 1, 'async-command-file-missing', `Missing command file ${item.file}`);
+      continue;
+    }
+    const cmdSrc = stripRustComments(readUtf8(absCmdFile));
+    const asyncRe = new RegExp(`\\bpub\\s+async\\s+fn\\s+${item.fn}\\b`);
+    if (!asyncRe.test(cmdSrc)) {
+      addError(
+        absCmdFile,
+        1,
+        'command-must-be-async',
+        `${item.file} must declare \`pub async fn ${item.fn}\` to prevent Windows UI thread stalls / WebView2 deadlocks`
+      );
+    }
+  }
+
+  // 7. v1.0.4 CaptureOverlayView GPU acceleration, Ctrl+C copy, right-click exit & multi-monitor switcher guards
+  const overlayPath = path.join(ROOT, 'ui/src/views/CaptureOverlayView.svelte');
+  if (fs.existsSync(overlayPath)) {
+    const overlayRaw = readUtf8(overlayPath);
+    if (!overlayRaw.includes('oncontextmenu')) {
+      addError(overlayPath, 1, 'overlay-contextmenu-missing', 'CaptureOverlayView.svelte must bind oncontextmenu for right-click exit / context suppression');
+    }
+    if (!overlayRaw.includes('switchCaptureDisplay')) {
+      addError(overlayPath, 1, 'overlay-multimonitor-switch-missing', 'CaptureOverlayView.svelte must wire switchCaptureDisplay for live multi-monitor switching');
+    }
+    if (!(/ctrlKey/.test(overlayRaw) && /['"]c['"]/.test(overlayRaw))) {
+      addError(overlayPath, 1, 'overlay-ctrl-c-missing', 'CaptureOverlayView.svelte must bind Ctrl+C / Cmd+C instant copy');
+    }
+    if (/overlayCanvas\s*\.\s*getContext\s*\(\s*['"]2d['"]\s*,\s*\{[^}]*willReadFrequently\s*:\s*true/.test(overlayRaw)) {
+      addError(
+        overlayPath,
+        1,
+        'overlay-canvas-gpu-disabled',
+        'CaptureOverlayView.svelte must NOT pass { willReadFrequently: true } to overlayCanvas.getContext("2d") (disables GPU on 4K displays)'
+      );
+    }
+  }
+
+  // 8. v1.0.4 Windows native clipboard (CF_DIB + OpenClipboard retry) & multi-monitor GetCursorPos guards
+  const winPlatformPath = path.join(ROOT, 'crates/pinshot-platform/src/windows.rs');
+  if (fs.existsSync(winPlatformPath)) {
+    const winRaw = readUtf8(winPlatformPath);
+    if (!winRaw.includes('CF_DIB') || !winRaw.includes('OpenClipboard') || !winRaw.includes('GetCursorPos')) {
+      addError(
+        winPlatformPath,
+        1,
+        'win32-clipboard-or-cursor-missing',
+        'crates/pinshot-platform/src/windows.rs must implement native CF_DIB clipboard with OpenClipboard retry and GetCursorPos multi-monitor detection'
       );
     }
   }

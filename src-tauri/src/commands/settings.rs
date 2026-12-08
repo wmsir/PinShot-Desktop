@@ -12,7 +12,7 @@ use pinshot_platform::{
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/portal/downloads/pinshot-desktop/latest.json";
@@ -68,21 +68,27 @@ pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, Strin
 }
 
 #[tauri::command]
-pub fn save_app_settings(
+pub async fn save_app_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let hotkeys_changed = {
-        let mut guard = state
+    let app_bg = app.clone();
+    let settings_to_save = settings.clone();
+    let hotkeys_changed = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        let changed = guard.hotkeys != settings.hotkeys;
-        *guard = settings.clone();
-        state.persist_settings(&guard);
-        changed
-    };
+        let changed = guard.hotkeys != settings_to_save.hotkeys;
+        *guard = settings_to_save;
+        st.persist_settings(&guard);
+        Ok::<bool, String>(changed)
+    })
+    .await
+    .map_err(|e| format!("保存设置线程异常: {e}"))??;
+
     if hotkeys_changed {
         let updated_hotkeys = crate::apply_registered_hotkeys(&app, &state);
         settings.hotkeys = updated_hotkeys.clone();
@@ -93,15 +99,17 @@ pub fn save_app_settings(
 }
 
 #[tauri::command]
-pub fn update_hotkey_binding(
+pub async fn update_hotkey_binding(
     app: AppHandle,
     state: State<'_, AppState>,
     action: HotkeyAction,
     shortcut: String,
     enabled: bool,
 ) -> Result<Vec<HotkeyBinding>, String> {
-    {
-        let mut guard = state
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
@@ -110,27 +118,37 @@ pub fn update_hotkey_binding(
             binding.enabled = enabled;
             binding.conflict_message.clear();
         }
-        state.persist_settings(&guard);
-    }
+        st.persist_settings(&guard);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("更新快捷键线程异常: {e}"))??;
+
     let updated = crate::apply_registered_hotkeys(&app, &state);
     let _ = app.emit("hotkeys-updated", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-pub fn rebind_hotkeys(
+pub async fn rebind_hotkeys(
     app: AppHandle,
     state: State<'_, AppState>,
     bindings: Vec<HotkeyBinding>,
 ) -> Result<Vec<HotkeyRegistrationReport>, String> {
-    {
-        let mut guard = state
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         guard.hotkeys = bindings;
-        state.persist_settings(&guard);
-    }
+        st.persist_settings(&guard);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("绑定快捷键线程异常: {e}"))??;
+
     let reports = crate::rebind_global_shortcuts(&app, &state);
     if let Ok(settings) = state.settings.lock() {
         let _ = app.emit("hotkeys-updated", &settings.hotkeys);
@@ -140,18 +158,24 @@ pub fn rebind_hotkeys(
 }
 
 #[tauri::command]
-pub fn reset_default_hotkeys(
+pub async fn reset_default_hotkeys(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<HotkeyRegistrationReport>, String> {
-    {
-        let mut guard = state
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         guard.hotkeys = default_hotkeys();
-        state.persist_settings(&guard);
-    }
+        st.persist_settings(&guard);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("重置快捷键线程异常: {e}"))??;
+
     let reports = crate::rebind_global_shortcuts(&app, &state);
     if let Ok(settings) = state.settings.lock() {
         let _ = app.emit("hotkeys-updated", &settings.hotkeys);
@@ -197,7 +221,7 @@ pub fn get_hotkey_statuses(
 }
 
 #[tauri::command]
-pub fn show_corner_toast(
+pub async fn show_corner_toast(
     app: AppHandle,
     state: State<'_, AppState>,
     payload: CornerToastPayload,
@@ -214,27 +238,29 @@ pub fn show_corner_toast(
 }
 
 #[tauri::command]
-pub fn set_autostart_enabled(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<bool, String> {
-    let manager = app.autolaunch();
-    if enabled {
-        manager
-            .enable()
-            .map_err(|e| format!("启用开机自启失败: {e}"))?;
-    } else {
-        manager
-            .disable()
-            .map_err(|e| format!("关闭开机自启失败: {e}"))?;
-    }
-    let actual = manager.is_enabled().unwrap_or(enabled);
-    if let Ok(mut guard) = state.settings.lock() {
-        guard.launch_at_startup = actual;
-        state.persist_settings(&guard);
-    }
-    Ok(actual)
+pub async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app_bg.autolaunch();
+        if enabled {
+            manager
+                .enable()
+                .map_err(|e| format!("启用开机自启失败: {e}"))?;
+        } else {
+            manager
+                .disable()
+                .map_err(|e| format!("关闭开机自启失败: {e}"))?;
+        }
+        let actual = manager.is_enabled().unwrap_or(enabled);
+        let st = app_bg.state::<AppState>();
+        if let Ok(mut guard) = st.settings.lock() {
+            guard.launch_at_startup = actual;
+            st.persist_settings(&guard);
+        }
+        Ok::<bool, String>(actual)
+    })
+    .await
+    .map_err(|e| format!("设置开机自启线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -247,25 +273,33 @@ pub fn get_privacy_consent(state: State<'_, AppState>) -> Result<PrivacyConsentS
 }
 
 #[tauri::command]
-pub fn accept_privacy_consent(
+pub async fn accept_privacy_consent(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PrivacyConsentState, String> {
-    let next = PrivacyConsentState {
-        accepted: true,
-        version: PRIVACY_POLICY_VERSION.to_string(),
-        accepted_at: now_epoch_ms(),
-    };
-    {
-        let mut guard = state
-            .privacy_consent
-            .lock()
-            .map_err(|_| "privacy_consent lock poisoned".to_string())?;
-        *guard = next.clone();
-        state.persist_privacy_consent(&guard);
-    }
-    let _ = state.get_or_init_device_id();
-    let ent = state.resolve_entitlement_status();
+    let app_bg = app.clone();
+    let (next, ent) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let next = PrivacyConsentState {
+            accepted: true,
+            version: PRIVACY_POLICY_VERSION.to_string(),
+            accepted_at: now_epoch_ms(),
+        };
+        {
+            let mut guard = st
+                .privacy_consent
+                .lock()
+                .map_err(|_| "privacy_consent lock poisoned".to_string())?;
+            *guard = next.clone();
+            st.persist_privacy_consent(&guard);
+        }
+        let _ = st.get_or_init_device_id();
+        let ent = st.resolve_entitlement_status();
+        Ok::<_, String>((next, ent))
+    })
+    .await
+    .map_err(|e| format!("保存隐私授权线程异常: {e}"))??;
+
     let _ = crate::apply_registered_hotkeys(&app, &state);
     let _ = app.emit("privacy-consent-updated", &next);
     let _ = app.emit("entitlement-updated", &ent);
@@ -284,67 +318,92 @@ pub fn withdraw_privacy_consent(app: AppHandle, state: State<'_, AppState>) -> R
 }
 
 #[tauri::command]
-pub fn complete_onboarding(
+pub async fn complete_onboarding(
     app: AppHandle,
-    state: State<'_, AppState>,
     start_trial_now: bool,
 ) -> Result<AppSettings, String> {
-    let updated = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.onboarding_completed = true;
-        state.persist_settings(&guard);
-        guard.clone()
-    };
-    if start_trial_now {
-        if let Ok(ent) = state.start_trial() {
-            let _ = app.emit("entitlement-updated", &ent);
-        }
+    let app_bg = app.clone();
+    let (updated, trial_ent) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let updated = {
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            guard.onboarding_completed = true;
+            st.persist_settings(&guard);
+            guard.clone()
+        };
+        let trial_ent = if start_trial_now {
+            st.start_trial().ok()
+        } else {
+            None
+        };
+        Ok::<_, String>((updated, trial_ent))
+    })
+    .await
+    .map_err(|e| format!("完成引导线程异常: {e}"))??;
+
+    if let Some(ent) = trial_ent {
+        let _ = app.emit("entitlement-updated", &ent);
     }
     let _ = app.emit("settings-updated", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-pub fn dismiss_rating_prompt(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AppSettings, String> {
-    let updated = {
-        let mut guard = state
+pub async fn dismiss_rating_prompt(app: AppHandle) -> Result<AppSettings, String> {
+    let app_bg = app.clone();
+    let updated = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         guard.rating_prompt_dismissed = true;
-        state.persist_settings(&guard);
-        guard.clone()
-    };
+        st.persist_settings(&guard);
+        Ok::<AppSettings, String>(guard.clone())
+    })
+    .await
+    .map_err(|e| format!("更新引导状态线程异常: {e}"))??;
     let _ = app.emit("settings-updated", &updated);
     Ok(updated)
 }
 
 #[tauri::command]
-pub fn get_platform_permissions() -> Result<PlatformPermissions, String> {
-    Ok(check_permissions())
+pub async fn get_platform_permissions() -> Result<PlatformPermissions, String> {
+    tauri::async_runtime::spawn_blocking(check_permissions)
+        .await
+        .map_err(|e| format!("检查系统权限线程异常: {e}"))
 }
 
 #[tauri::command]
-pub fn request_screen_capture_permission() -> Result<bool, String> {
-    Ok(platform_req_screen_perm())
+pub async fn request_screen_capture_permission() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(platform_req_screen_perm)
+        .await
+        .map_err(|e| format!("请求录屏权限线程异常: {e}"))
 }
 
 #[tauri::command]
-pub fn build_support_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(format_diagnostics_report(&state))
+pub async fn build_support_diagnostics(app: AppHandle) -> Result<String, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        format_diagnostics_report(&app_bg.state::<AppState>())
+    })
+    .await
+    .map_err(|e| format!("生成诊断报告线程异常: {e}"))
 }
 
 #[tauri::command]
-pub fn copy_support_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
-    let report = format_diagnostics_report(&state);
-    copy_text_to_clipboard(&report).map_err(|e| format!("复制诊断信息失败: {e}"))?;
-    Ok(report)
+pub async fn copy_support_diagnostics(app: AppHandle) -> Result<String, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let report = format_diagnostics_report(&app_bg.state::<AppState>());
+        copy_text_to_clipboard(&report).map_err(|e| format!("复制诊断信息失败: {e}"))?;
+        Ok::<String, String>(report)
+    })
+    .await
+    .map_err(|e| format!("复制诊断信息线程异常: {e}"))?
 }
 
 #[tauri::command]

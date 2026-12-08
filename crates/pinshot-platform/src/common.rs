@@ -1,6 +1,12 @@
-use arboard::{Clipboard, ImageData};
+use arboard::{Clipboard, Error as ArboardError, ImageData};
 use enigo::{Axis, Enigo, Mouse, Settings as EnigoSettings};
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, RgbaImage};
+use image::{
+    codecs::{
+        jpeg::JpegEncoder,
+        png::{CompressionType, FilterType, PngEncoder},
+    },
+    DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage,
+};
 use pinshot_core::types::{
     ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, PixelColorSample, RectArea,
     WindowSnapRect, APP_IDENTIFIER,
@@ -9,7 +15,8 @@ use std::borrow::Cow;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use xcap::{Monitor, Window};
 
@@ -294,17 +301,71 @@ pub fn list_displays() -> PlatformResult<Vec<DisplayTargetInfo>> {
     Ok(out)
 }
 
-/// Captures a full display screenshot by optional `display_id` (defaults to primary monitor).
+/// Selects the display ID containing the physical cursor `(cx, cy)`, falling back to the
+/// primary display (`is_default`) or the first available display.
+pub fn select_display_for_cursor(
+    displays: &[DisplayTargetInfo],
+    cursor_xy: Option<(i32, i32)>,
+) -> Option<u32> {
+    if let Some(hit) = cursor_xy.and_then(|(cx, cy)| {
+        displays.iter().find(|d| {
+            let right = d.x.saturating_add(i32::try_from(d.width_px).unwrap_or(i32::MAX));
+            let bottom = d.y.saturating_add(i32::try_from(d.height_px).unwrap_or(i32::MAX));
+            cx >= d.x && cx < right && cy >= d.y && cy < bottom
+        })
+    }) {
+        return Some(hit.display_id);
+    }
+    displays
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| displays.first())
+        .map(|d| d.display_id)
+}
+
+/// Captures a full display screenshot by optional `display_id` (defaults to monitor under cursor, then primary).
 pub fn capture_display(display_id: Option<u32>) -> PlatformResult<(DisplayTargetInfo, RgbaFrame)> {
     let monitors = Monitor::all().map_err(|e| PlatformError::Capture(e.to_string()))?;
     if monitors.is_empty() {
         return Err(PlatformError::Capture("no active display detected".to_string()));
     }
 
-    let selected_idx = if let Some(target_id) = display_id {
+    let is_macos = cfg!(target_os = "macos");
+    let resolved_display_id = display_id.or_else(|| {
+        let cursor_xy = crate::get_cursor_position_physical();
+        let infos: Vec<DisplayTargetInfo> = monitors
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let scale_factor = f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5);
+                let (x, y, width_px, height_px) = scale_monitor_origin_and_size_to_physical(
+                    m.x().unwrap_or(0),
+                    m.y().unwrap_or(0),
+                    m.width().unwrap_or(1920),
+                    m.height().unwrap_or(1080),
+                    scale_factor,
+                    is_macos,
+                );
+                DisplayTargetInfo {
+                    display_id: m.id().unwrap_or(idx as u32),
+                    name: String::new(),
+                    x,
+                    y,
+                    width_px,
+                    height_px,
+                    scale_factor,
+                    is_default: m.is_primary().unwrap_or(idx == 0),
+                }
+            })
+            .collect();
+        select_display_for_cursor(&infos, cursor_xy)
+    });
+
+    let selected_idx = if let Some(target_id) = resolved_display_id {
         monitors
             .iter()
-            .position(|m| m.id().ok() == Some(target_id))
+            .enumerate()
+            .position(|(idx, m)| m.id().unwrap_or(idx as u32) == target_id)
             .unwrap_or(0)
     } else {
         monitors
@@ -459,24 +520,34 @@ pub fn crop_rgba(source: &RgbaFrame, rect: RectArea) -> PlatformResult<RgbaFrame
     RgbaFrame::new(crop_w, crop_h, out)
 }
 
-/// Encodes an `RgbaFrame` into PNG, JPEG (with configurable quality), or WebP bytes.
+/// Encodes an `RgbaFrame` into PNG (fast Sub-filtered), JPEG (configurable quality), or WebP bytes.
 pub fn encode_rgba_image(
     frame: &RgbaFrame,
     format: ImageExportFormat,
     jpeg_quality: u8,
 ) -> PlatformResult<Vec<u8>> {
-    let rgba_img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-        .ok_or_else(|| PlatformError::Image("invalid RGBA dimensions for encode".to_string()))?;
+    if frame.width == 0 || frame.height == 0 {
+        return Err(PlatformError::Image("invalid RGBA dimensions for encode".to_string()));
+    }
 
     match format {
         ImageExportFormat::Png => {
-            let mut out = Cursor::new(Vec::new());
-            DynamicImage::ImageRgba8(rgba_img)
-                .write_to(&mut out, ImageFormat::Png)
+            let mut out = Vec::with_capacity((frame.rgba.len() / 4).max(1024));
+            let encoder =
+                PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+            encoder
+                .write_image(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    ExtendedColorType::Rgba8,
+                )
                 .map_err(|e| PlatformError::Image(format!("PNG encode failed: {e}")))?;
-            Ok(out.into_inner())
+            Ok(out)
         }
         ImageExportFormat::Jpeg => {
+            let rgba_img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+                .ok_or_else(|| PlatformError::Image("invalid RGBA dimensions for encode".to_string()))?;
             let rgb = DynamicImage::ImageRgba8(rgba_img).to_rgb8();
             let mut out = Vec::new();
             let quality = jpeg_quality.clamp(50, 100);
@@ -487,6 +558,8 @@ pub fn encode_rgba_image(
             Ok(out)
         }
         ImageExportFormat::Webp => {
+            let rgba_img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+                .ok_or_else(|| PlatformError::Image("invalid RGBA dimensions for encode".to_string()))?;
             let mut out = Cursor::new(Vec::new());
             DynamicImage::ImageRgba8(rgba_img)
                 .write_to(&mut out, ImageFormat::WebP)
@@ -494,6 +567,86 @@ pub fn encode_rgba_image(
             Ok(out.into_inner())
         }
     }
+}
+
+/// Ultra-fast PNG encoder (`CompressionType::Fast` + `FilterType::NoFilter`) for internal
+/// `pinshot://` frame streaming, history thumbnails, and companion clipboard `"PNG"` format.
+pub fn encode_rgba_png_fast(frame: &RgbaFrame) -> PlatformResult<Vec<u8>> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(PlatformError::Image("invalid RGBA dimensions for fast PNG".to_string()));
+    }
+    let mut out = Vec::with_capacity((frame.rgba.len() / 3).max(1024));
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::NoFilter);
+    encoder
+        .write_image(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| PlatformError::Image(format!("fast PNG encode failed: {e}")))?;
+    Ok(out)
+}
+
+/// Builds a standards-compliant Win32 `CF_DIB` buffer (40-byte `BITMAPINFOHEADER` with positive
+/// bottom-up `biHeight`, 32-bit `BI_RGB`, BGRA rows composited onto white when `a < 255`) for
+/// universal paste compatibility across WeChat, QQ, Office, Paint, and Chromium on Windows.
+pub fn build_win32_cf_dib_bytes(frame: &RgbaFrame) -> PlatformResult<Vec<u8>> {
+    let width_i32 = i32::try_from(frame.width)
+        .map_err(|_| PlatformError::Image("CF_DIB width exceeds i32::MAX".to_string()))?;
+    let height_i32 = i32::try_from(frame.height)
+        .map_err(|_| PlatformError::Image("CF_DIB height exceeds i32::MAX".to_string()))?;
+    if width_i32 <= 0 || height_i32 <= 0 {
+        return Err(PlatformError::Image("CF_DIB frame dimensions must be positive".to_string()));
+    }
+    let pixel_bytes = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| PlatformError::Image("CF_DIB pixel buffer size overflow".to_string()))?;
+    if frame.rgba.len() < pixel_bytes {
+        return Err(PlatformError::Image("CF_DIB source RGBA buffer too short".to_string()));
+    }
+    let image_size_u32 = u32::try_from(pixel_bytes)
+        .map_err(|_| PlatformError::Image("CF_DIB biSizeImage exceeds u32::MAX".to_string()))?;
+
+    let mut out = Vec::with_capacity(40 + pixel_bytes);
+    // 40-byte BITMAPINFOHEADER
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&width_i32.to_le_bytes()); // biWidth
+    out.extend_from_slice(&height_i32.to_le_bytes()); // biHeight (>0: bottom-up)
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&image_size_u32.to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    let row_stride = (frame.width as usize) * 4;
+    for y in (0..(frame.height as usize)).rev() {
+        let row_start = y * row_stride;
+        let row = &frame.rgba[row_start..row_start + row_stride];
+        for px in row.as_chunks::<4>().0 {
+            let r = px[0];
+            let g = px[1];
+            let b = px[2];
+            let a = px[3];
+            if a == 255 {
+                out.extend_from_slice(&[b, g, r, 255]);
+            } else {
+                let alpha = u16::from(a);
+                let inv = 255 - alpha;
+                let comp_r = ((u16::from(r) * alpha + 255 * inv + 127) / 255) as u8;
+                let comp_g = ((u16::from(g) * alpha + 255 * inv + 127) / 255) as u8;
+                let comp_b = ((u16::from(b) * alpha + 255 * inv + 127) / 255) as u8;
+                out.extend_from_slice(&[comp_b, comp_g, comp_r, 255]);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Decodes a local PNG/JPEG/WebP image file into an `RgbaFrame`.
@@ -590,46 +743,129 @@ pub fn rgb_to_hsl_string(r: u8, g: u8, b: u8) -> String {
     format!("HSL({h_deg}°, {s_pct}%, {l_pct}%)")
 }
 
-/// Copies an `RgbaFrame` directly to the OS clipboard via `arboard`.
+/// Copies an `RgbaFrame` to the OS clipboard via `arboard` with a brief transient-lock retry loop.
+pub(crate) fn copy_rgba_to_clipboard_arboard(frame: &RgbaFrame) -> PlatformResult<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = Clipboard::new().and_then(|mut clipboard| {
+            let img_data = ImageData {
+                width: frame.width as usize,
+                height: frame.height as usize,
+                bytes: Cow::Borrowed(&frame.rgba),
+            };
+            clipboard.set_image(img_data)
+        });
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(PlatformError::Clipboard(last_err))
+}
+
+/// Copies UTF-8 text to the OS clipboard via `arboard` with a brief transient-lock retry loop.
+pub(crate) fn copy_text_to_clipboard_arboard(text: &str) -> PlatformResult<()> {
+    const MAX_ATTEMPTS: usize = 5;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.to_string()));
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    Err(PlatformError::Clipboard(last_err))
+}
+
+/// Copies an `RgbaFrame` directly to the OS clipboard (native Win32 `CF_DIB` + `"PNG"` with
+/// 15× retry on Windows; retried `arboard` on macOS/Linux).
 pub fn copy_rgba_to_clipboard(frame: &RgbaFrame) -> PlatformResult<()> {
-    let mut clipboard = Clipboard::new().map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-    let img_data = ImageData {
-        width: frame.width as usize,
-        height: frame.height as usize,
-        bytes: Cow::Borrowed(&frame.rgba),
-    };
-    clipboard
-        .set_image(img_data)
-        .map_err(|e| PlatformError::Clipboard(e.to_string()))
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::copy_rgba_to_clipboard(frame)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        copy_rgba_to_clipboard_arboard(frame)
+    }
 }
 
-/// Copies UTF-8 text to the OS clipboard via `arboard`.
+/// Copies UTF-8 text to the OS clipboard (native Win32 `CF_UNICODETEXT` with 15× retry on
+/// Windows; retried `arboard` on macOS/Linux).
 pub fn copy_text_to_clipboard(text: &str) -> PlatformResult<()> {
-    let mut clipboard = Clipboard::new().map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-    clipboard
-        .set_text(text.to_string())
-        .map_err(|e| PlatformError::Clipboard(e.to_string()))
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::copy_text_to_clipboard(text)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        copy_text_to_clipboard_arboard(text)
+    }
 }
 
-/// Reads an image (preferred) or plain text from the OS clipboard.
+/// Reads an image (preferred) or plain text from the OS clipboard, retrying transient lock contention.
 pub fn read_clipboard_payload() -> PlatformResult<ClipboardPayload> {
-    let mut clipboard = Clipboard::new().map_err(|e| PlatformError::Clipboard(e.to_string()))?;
-    if let Ok(img) = clipboard.get_image() {
-        if img.width > 0 && img.height > 0 {
-            let frame = RgbaFrame::new(
-                img.width as u32,
-                img.height as u32,
-                img.bytes.into_owned(),
-            )?;
-            return Ok(ClipboardPayload::Image(frame));
+    const MAX_ATTEMPTS: usize = 6;
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut clipboard = match Clipboard::new() {
+            Ok(cb) => cb,
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt + 1 < MAX_ATTEMPTS {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                continue;
+            }
+        };
+
+        let mut occupied = false;
+        match clipboard.get_image() {
+            Ok(img) if img.width > 0 && img.height > 0 => {
+                let frame = RgbaFrame::new(
+                    img.width as u32,
+                    img.height as u32,
+                    img.bytes.into_owned(),
+                )?;
+                return Ok(ClipboardPayload::Image(frame));
+            }
+            Err(ArboardError::ClipboardOccupied) => {
+                occupied = true;
+            }
+            _ => {}
         }
-    }
-    if let Ok(text) = clipboard.get_text() {
-        if !text.trim().is_empty() {
-            return Ok(ClipboardPayload::Text(text));
+
+        match clipboard.get_text() {
+            Ok(text) if !text.trim().is_empty() => {
+                return Ok(ClipboardPayload::Text(text));
+            }
+            Err(ArboardError::ClipboardOccupied) => {
+                occupied = true;
+            }
+            _ => {}
         }
+
+        if occupied {
+            last_err = "clipboard temporarily occupied by another application".to_string();
+            if attempt + 1 < MAX_ATTEMPTS {
+                thread::sleep(Duration::from_millis(15));
+            }
+            continue;
+        }
+        return Ok(ClipboardPayload::Empty);
     }
-    Ok(ClipboardPayload::Empty)
+    Err(PlatformError::Clipboard(last_err))
 }
 
 /// Returns `<UserDownloadDir>/PinShot` (creating the directory if needed).

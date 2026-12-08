@@ -85,6 +85,7 @@
     LANDING_PAGE_URL,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
+    formatTrialRemainingText,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
@@ -173,6 +174,12 @@
 
   const hasSavedRegion = $derived(canRepeatLastCapture(settings.lastCaptureRegion));
   const lastRegionBadge = $derived(formatLastCaptureBadge(settings.lastCaptureRegion));
+  const trialEligible = $derived(
+    !entitlement.isPro && !entitlement.trial.used && !entitlement.trial.clockTampered
+  );
+  const trialRemainingText = $derived(
+    formatTrialRemainingText(entitlement.trial?.remainingMs ?? 0)
+  );
 
   const showRatingBanner = $derived(
     settings.completedCaptureCount >= 5 && !settings.ratingPromptDismissed
@@ -395,9 +402,18 @@
     try {
       const next = { ...settings, selectedDisplayId: displayId };
       settings = await saveAppSettings(next);
-      notify(displayId < 0 ? '已切换为自动跟随主屏' : `已锁定目标屏幕 #${displayId}`);
+      notify(displayId < 0 ? '已切换为自动（跟随鼠标所在显示器）' : `已锁定目标屏幕 #${displayId}`);
     } catch (err) {
       notify(errText(err));
+    }
+  }
+
+  async function handleRefreshDisplays(): Promise<void> {
+    try {
+      displays = await listDisplays();
+      notify(`已检测到 ${displays.length} 台显示器`);
+    } catch (err) {
+      notify(`刷新显示器失败：${errText(err)}`);
     }
   }
 
@@ -696,7 +712,9 @@
       <div class="brand-mark">瞬</div>
       <div>
         <div class="brand-name">{APP_DISPLAY_NAME}</div>
-        <div class="brand-ver mono">v{APP_VERSION} · {entitlement.isPro ? 'PRO' : 'FREE'}</div>
+        <div class="brand-ver mono">
+          v{APP_VERSION} · {entitlement.tier === 'pro_trial' ? `试用中 · 剩余 ${trialRemainingText}` : entitlement.isPro ? 'PRO' : 'FREE'}
+        </div>
       </div>
     </div>
 
@@ -735,13 +753,37 @@
         <div class="upgrade-box">
           <div class="upgrade-title">解锁全部专业能力</div>
           <p>无限贴图 · 硬件录屏 · 滚动长截图 · 0 MB 离线 OCR</p>
+          {#if trialEligible}
+            <button
+              type="button"
+              class="btn btn-primary full"
+              disabled={activatingLicense}
+              aria-label="一键开启 3 天全功能免费试用"
+              onclick={handleStartTrial}
+            >
+              {activatingLicense ? '开启中…' : '🎁 立即免费试用 3 天'}
+            </button>
+          {/if}
           <button
             type="button"
-            class="btn btn-primary full"
+            class="btn {trialEligible ? 'btn-secondary' : 'btn-primary'} full"
             aria-label="前往专业版权益与免费试用页面"
             onclick={() => (activeTab = 'pro')}
           >
-            查看 Pro / 3 天试用
+            {trialEligible ? '查看全部 Pro 权益' : '查看 Pro / 授权码'}
+          </button>
+        </div>
+      {:else if entitlement.tier === 'pro_trial'}
+        <div class="upgrade-box trial-active-box">
+          <div class="upgrade-title">🎁 全功能试用中</div>
+          <p class="mono">剩余 {trialRemainingText}</p>
+          <button
+            type="button"
+            class="btn btn-soft full"
+            aria-label="查看试用状态与永久买断方案"
+            onclick={() => (activeTab = 'pro')}
+          >
+            升级永久买断
           </button>
         </div>
       {/if}
@@ -754,7 +796,12 @@
       <div class="launchpad">
         <div class="hero-header">
           <div>
-            <h1>瞬贴 PinShot 桌面工作台</h1>
+            <div class="hero-title-row">
+              <h1>瞬贴 PinShot 桌面工作台</h1>
+              {#if entitlement.tier === 'pro_trial'}
+                <span class="trial-pill mono">试用中 · 剩余 {trialRemainingText}</span>
+              {/if}
+            </div>
             <p class="subtitle">毫秒级预热截屏 · 独立无边框置顶贴图 · 零 FFmpeg 原生录屏 · 100% 本地离线</p>
           </div>
 
@@ -767,6 +814,25 @@
             ✂ 立即区域截图 (F1)
           </button>
         </div>
+
+        <!-- 1-Click 3-Day Full-Feature Free Trial Banner -->
+        {#if trialEligible}
+          <div class="card trial-banner">
+            <div class="trial-banner-text">
+              <strong>🎁 开启 3 天全功能免费试用（解锁录屏 / 长截图 / 离线 OCR / 无限贴图 / 美化 / 拼图）</strong>
+              <span>零门槛一键激活全部 Pro 功能，到期自动恢复免费版，绝不自动扣费。</span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={activatingLicense}
+              aria-label="一键开启 3 天全功能免费试用"
+              onclick={handleStartTrial}
+            >
+              {activatingLicense ? '激活中…' : '立即免费试用 3 天'}
+            </button>
+          </div>
+        {/if}
 
         <!-- Gentle 5-Capture Rating Banner -->
         {#if showRatingBanner}
@@ -840,10 +906,10 @@
                 type="button"
                 class="pill"
                 class:active={settings.selectedDisplayId < 0}
-                aria-label="自动跟随主显示器"
+                aria-label="自动跟随鼠标所在显示器"
                 onclick={() => handleSelectDisplay(-1)}
               >
-                自动主屏
+                自动（跟随鼠标所在显示器）
               </button>
               {#each displays as d (d.displayId)}
                 <button
@@ -857,6 +923,14 @@
                 </button>
               {/each}
             </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary refresh-disp-btn"
+              aria-label="刷新已连接的显示器列表"
+              onclick={handleRefreshDisplays}
+            >
+              🔄 刷新屏幕
+            </button>
           </div>
         {/if}
 
@@ -1216,10 +1290,15 @@
 
 {#if consent.accepted && showOnboarding}
   <OnboardingModal
-    onComplete={async () => {
+    onComplete={async (startTrialNow = false) => {
       showOnboarding = false;
       try {
-        settings = await completeOnboarding(false);
+        settings = await completeOnboarding(Boolean(startTrialNow));
+        if (startTrialNow) {
+          entitlement = await getEntitlementStatus();
+          funnelMetrics = await getLocalFunnelMetrics();
+          notify('已开启 3 天全功能免费试用，全部 Pro 能力已解锁！');
+        }
       } catch {
         // Non-fatal
       }
@@ -1414,6 +1493,58 @@
     gap: 12px;
     flex-wrap: wrap;
     border-color: var(--brand-primary);
+  }
+
+  .hero-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .trial-pill {
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .trial-banner {
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .trial-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .trial-banner-text strong {
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .trial-banner-text span {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .trial-active-box {
+    border-color: var(--brand-primary);
+  }
+
+  .refresh-disp-btn {
+    margin-left: auto;
+    flex-shrink: 0;
   }
 
   .rating-banner span {

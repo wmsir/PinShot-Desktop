@@ -154,6 +154,8 @@ pub struct CaptureSessionData {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_pin_id: Option<String>,
+    #[serde(default)]
+    pub available_displays: Vec<DisplayTargetInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1120,10 @@ impl Default for CornerToastPayload {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -1132,6 +1138,8 @@ pub struct AppSettings {
     pub show_magnifier: bool,
     pub play_shutter_sound: bool,
     pub show_corner_toast: bool,
+    #[serde(default = "default_true")]
+    pub right_click_exits_capture: bool,
     pub max_scroll_height_px: u32,
     pub recording_fps: u32,
     pub recording_width: u32,
@@ -1177,6 +1185,7 @@ impl Default for AppSettings {
             show_magnifier: true,
             play_shutter_sound: true,
             show_corner_toast: true,
+            right_click_exits_capture: true,
             max_scroll_height_px: DEFAULT_MAX_SCROLL_HEIGHT_PX,
             recording_fps: 30,
             recording_width: 1920,
@@ -1322,7 +1331,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.0.3");
+        assert_eq!(APP_VERSION, "1.0.4");
 
         let meta = PinWindowMeta {
             pin_id: "pin_1".to_string(),
@@ -1367,14 +1376,21 @@ mod tests {
             smart_snap_rects: Vec::new(),
             created_at: 1,
             source_pin_id: None,
+            available_displays: Vec::new(),
         };
         let sess_json = serde_json::to_string(&session).expect("serialize CaptureSessionData");
         assert!(sess_json.contains("\"displayOriginX\":-1920"));
         assert!(sess_json.contains("\"displayOriginY\":-120"));
+        assert!(sess_json.contains("\"availableDisplays\":[]"));
         let decoded_sess: CaptureSessionData =
             serde_json::from_str(&sess_json).expect("deserialize CaptureSessionData");
         assert_eq!(decoded_sess.display_origin_x, -1920);
         assert_eq!(decoded_sess.display_origin_y, -120);
+        assert!(decoded_sess.available_displays.is_empty());
+
+        // Legacy AppSettings JSON missing rightClickExitsCapture defaults to true
+        let legacy_v104: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.4 AppSettings");
+        assert!(legacy_v104.right_click_exits_capture);
     }
 
     #[test]

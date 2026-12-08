@@ -1,6 +1,6 @@
 <script lang="ts">
   interface Props {
-    onComplete: () => void;
+    onComplete: (startTrialNow?: boolean) => void;
   }
 
   let { onComplete }: Props = $props();
@@ -42,7 +42,7 @@
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
       e.stopPropagation();
-      onComplete();
+      onComplete(false);
     } else if (e.key === 'ArrowRight' && step < steps.length - 1) {
       step += 1;
     } else if (e.key === 'ArrowLeft' && step > 0) {
@@ -61,7 +61,7 @@
         type="button"
         class="btn btn-sm btn-secondary"
         aria-label="跳过新手引导"
-        onclick={onComplete}
+        onclick={() => onComplete(false)}
       >
         跳过
       </button>
@@ -110,11 +110,19 @@
         {:else}
           <button
             type="button"
-            class="btn btn-primary"
-            aria-label="完成引导并开始使用瞬贴 PinShot"
-            onclick={onComplete}
+            class="btn btn-secondary"
+            aria-label="完成引导并免费使用基础版"
+            onclick={() => onComplete(false)}
           >
-            开始使用瞬贴 PinShot
+            免费使用基础版
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            aria-label="开启 3 天全功能免费试用并进入工作台"
+            onclick={() => onComplete(true)}
+          >
+            🎁 开启 3 天全功能免费试用
           </button>
         {/if}
       </div>

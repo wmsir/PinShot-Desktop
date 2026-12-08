@@ -2,9 +2,9 @@ use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
     decode_qr_from_rgba, detect_smart_snap_regions, format_export_file_name,
-    render_beautified_rgba, BeautifyConfig, CaptureHistoryKind, CaptureMode, CaptureSessionData,
-    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, PinWindowMeta,
-    PixelColorSample, ProFeatureKey, RectArea,
+    render_beautified_rgba, AppSettings, BeautifyConfig, CaptureHistoryKind, CaptureMode,
+    CaptureSessionData, ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, LastCaptureRegion,
+    PinWindowMeta, PixelColorSample, ProFeatureKey, RectArea,
 };
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
@@ -15,9 +15,9 @@ use pinshot_platform::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,46 +31,147 @@ pub struct CaptureActionResponse {
     pub pin_meta: Option<PinWindowMeta>,
 }
 
-#[tauri::command]
-pub fn list_displays() -> Result<Vec<DisplayTargetInfo>, String> {
-    platform_list_displays().map_err(|e| e.to_string())
+/// Shared metadata header for binary-framed image commands (`[u32_le meta_len][json][payload]`).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BinaryImageMeta {
+    pub pixel_format: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BinaryCaptureActionMeta {
+    action: String,
+    #[serde(default)]
+    pixel_format: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    rect: Option<RectArea>,
+    #[serde(default)]
+    beautify: Option<BeautifyConfig>,
+    #[serde(default)]
+    target_path: Option<String>,
+}
+
+/// Extracts owned `Vec<u8>` bytes synchronously from a Tauri v2 raw binary IPC request
+/// BEFORE any `.await` point so `Request<'_>` never crosses an async suspension boundary.
+pub fn extract_raw_ipc_bytes(request: tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        _ => Err("二进制图像载荷格式无效（需要 Uint8Array）".to_string()),
+    }
+}
+
+/// Decodes a framed binary IPC payload: `[u32_le meta_len][meta_json_utf8][binary_payload]`.
+pub fn parse_framed_binary_payload(raw: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    if raw.len() < 4 {
+        return Err("二进制帧头不完整（少于 4 字节）".to_string());
+    }
+    let meta_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let payload_start = 4usize
+        .checked_add(meta_len)
+        .ok_or_else(|| "二进制帧元数据长度溢出".to_string())?;
+    if payload_start > raw.len() {
+        return Err(format!(
+            "二进制帧元数据长度越界（声明 {meta_len} 字节，实际总长 {} 字节）",
+            raw.len()
+        ));
+    }
+    Ok((&raw[4..payload_start], &raw[payload_start..]))
+}
+
+/// Decodes raw RGBA8 (`pixel_format == Some("rgba")`, zero PNG decode overhead!) or encoded PNG bytes.
+pub fn decode_binary_image_payload(
+    payload: &[u8],
+    pixel_format: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<RgbaFrame, String> {
+    let fmt = pixel_format
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    match fmt.as_str() {
+        "rgba" | "rgba8" => {
+            let w = width
+                .filter(|&v| v > 0)
+                .ok_or_else(|| "RGBA 二进制载荷缺少有效宽度".to_string())?;
+            let h = height
+                .filter(|&v| v > 0)
+                .ok_or_else(|| "RGBA 二进制载荷缺少有效高度".to_string())?;
+            let expected = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "RGBA 图像尺寸溢出".to_string())?;
+            if payload.len() != expected {
+                return Err(format!(
+                    "RGBA 字节数不匹配：期望 {expected} 字节 ({w}×{h}×4)，实际 {} 字节",
+                    payload.len()
+                ));
+            }
+            RgbaFrame::new(w, h, payload.to_vec()).map_err(|e| format!("构造 RGBA 帧失败: {e}"))
+        }
+        "png" | "" => decode_image_bytes(payload).map_err(|e| format!("解码图像载荷失败: {e}")),
+        other => Err(format!("不支持的图像像素格式: {other}")),
+    }
 }
 
 #[tauri::command]
-pub fn start_capture(
+pub async fn list_displays() -> Result<Vec<DisplayTargetInfo>, String> {
+    tauri::async_runtime::spawn_blocking(|| platform_list_displays().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("枚举显示器任务失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn start_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     mode: Option<CaptureMode>,
     display_id: Option<u32>,
 ) -> Result<CaptureSessionData, String> {
     let target_mode = mode.unwrap_or(CaptureMode::Standard);
-    if target_mode == CaptureMode::Ocr && !state.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr) {
-        state.track_paywall_view(Some(ProFeatureKey::OfflineOcr));
-        if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-            *trig = Some(ProFeatureKey::OfflineOcr);
+    let required_feature = match target_mode {
+        CaptureMode::Ocr => Some((
+            ProFeatureKey::OfflineOcr,
+            "离线 OCR 识字为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::Scroll => Some((
+            ProFeatureKey::LongScreenshot,
+            "滚动长截图为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        CaptureMode::GifRegion => Some((
+            ProFeatureKey::ScreenRecord,
+            "区域 GIF 录制为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
+        _ => None,
+    };
+
+    if let Some((feature, err_msg)) = required_feature {
+        let app_check = app.clone();
+        let unlocked = tauri::async_runtime::spawn_blocking(move || {
+            app_check
+                .state::<AppState>()
+                .is_pro_feature_unlocked(feature)
+        })
+        .await
+        .map_err(|e| format!("校验授权状态失败: {e}"))?;
+        if !unlocked {
+            let app_pw = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app_pw.state::<AppState>().track_paywall_view(Some(feature));
+            })
+            .await;
+            if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                *trig = Some(feature);
+            }
+            let _ = windows::open_paywall_window(&app);
+            return Err(err_msg.to_string());
         }
-        let _ = windows::open_paywall_window(&app);
-        return Err("离线 OCR 识字为 Pro 专业版功能，请先开启免费试用或升级".to_string());
-    }
-    if target_mode == CaptureMode::Scroll
-        && !state.is_pro_feature_unlocked(ProFeatureKey::LongScreenshot)
-    {
-        state.track_paywall_view(Some(ProFeatureKey::LongScreenshot));
-        if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-            *trig = Some(ProFeatureKey::LongScreenshot);
-        }
-        let _ = windows::open_paywall_window(&app);
-        return Err("滚动长截图为 Pro 专业版功能，请先开启免费试用或升级".to_string());
-    }
-    if target_mode == CaptureMode::GifRegion
-        && !state.is_pro_feature_unlocked(ProFeatureKey::ScreenRecord)
-    {
-        state.track_paywall_view(Some(ProFeatureKey::ScreenRecord));
-        if let Ok(mut trig) = state.active_paywall_trigger.lock() {
-            *trig = Some(ProFeatureKey::ScreenRecord);
-        }
-        let _ = windows::open_paywall_window(&app);
-        return Err("区域 GIF 录制为 Pro 专业版功能，请先开启免费试用或升级".to_string());
     }
 
     let settings = state
@@ -84,30 +185,53 @@ pub fn start_capture(
         None
     });
 
+    let was_visible =
+        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
     windows::hide_main_window(&app);
-    windows::hide_overlay_window(&app);
-    thread::sleep(Duration::from_millis(90));
+    windows::hide_overlay_window_silent(&app);
+    if was_visible {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
 
-    let (display_info, frame) =
-        capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
-    let window_rects = list_visible_window_rects(
-        display_info.x,
-        display_info.y,
-        display_info.width_px,
-        display_info.height_px,
-        display_info.scale_factor,
-    );
-    let smart_snap_rects = if settings.enable_smart_snap && target_mode != CaptureMode::Eyedropper {
-        detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
-    } else {
-        Vec::new()
-    };
+    let enable_smart_snap = settings.enable_smart_snap && target_mode != CaptureMode::Eyedropper;
+    let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let available_displays = platform_list_displays().unwrap_or_default();
+            let (display_info, frame) =
+                capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
+            let window_rects = list_visible_window_rects(
+                display_info.x,
+                display_info.y,
+                display_info.width_px,
+                display_info.height_px,
+                display_info.scale_factor,
+            );
+            let smart_snap_rects = if enable_smart_snap {
+                detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+            } else {
+                Vec::new()
+            };
+            Ok::<_, String>((
+                display_info,
+                frame,
+                window_rects,
+                smart_snap_rects,
+                available_displays,
+            ))
+        })
+        .await
+        .map_err(|e| format!("截屏后台线程异常: {e}"))??;
 
-    let frame_id = state
+    let (frame_id, entry) = state
         .frames
         .lock()
         .map_err(|_| "frame store lock poisoned".to_string())?
-        .insert(frame, "cap");
+        .insert_and_get_entry(frame, "cap");
+
+    // Pre-warm fast PNG encoding immediately in parallel while overlay reveals & WebView paints.
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
 
     let session = CaptureSessionData {
         session_id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
@@ -123,6 +247,97 @@ pub fn start_capture(
         smart_snap_rects,
         created_at: now_epoch_ms(),
         source_pin_id: None,
+        available_displays,
+    };
+
+    if let Ok(mut active) = state.active_capture.lock() {
+        *active = Some(session.clone());
+    }
+    if let Ok(mut preserved) = state.active_capture_preserved.lock() {
+        *preserved = false;
+    }
+
+    windows::show_overlay_for_display(&app, &display_info, &session)?;
+    Ok(session)
+}
+
+/// Switches the active capture overlay live to another monitor (`display_id`), preserving
+/// the current capture mode while recapturing and relocating across Windows mixed-DPI displays.
+#[tauri::command]
+pub async fn switch_capture_display(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    display_id: u32,
+) -> Result<CaptureSessionData, String> {
+    let target_mode = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.mode))
+        .unwrap_or(CaptureMode::Standard);
+    let enable_smart_snap = state
+        .settings
+        .lock()
+        .map(|s| s.enable_smart_snap)
+        .unwrap_or(true)
+        && target_mode != CaptureMode::Eyedropper;
+
+    windows::hide_overlay_window_silent(&app);
+    tokio::time::sleep(Duration::from_millis(45)).await;
+
+    let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let available_displays = platform_list_displays().unwrap_or_default();
+            let (display_info, frame) =
+                capture_display(Some(display_id)).map_err(|e| format!("切换显示器截屏失败: {e}"))?;
+            let window_rects = list_visible_window_rects(
+                display_info.x,
+                display_info.y,
+                display_info.width_px,
+                display_info.height_px,
+                display_info.scale_factor,
+            );
+            let smart_snap_rects = if enable_smart_snap {
+                detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+            } else {
+                Vec::new()
+            };
+            Ok::<_, String>((
+                display_info,
+                frame,
+                window_rects,
+                smart_snap_rects,
+                available_displays,
+            ))
+        })
+        .await
+        .map_err(|e| format!("切换显示器截屏线程异常: {e}"))??;
+
+    let (frame_id, entry) = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .insert_and_get_entry(frame, "cap");
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+
+    let session = CaptureSessionData {
+        session_id: format!("cap_{}", uuid::Uuid::new_v4().simple()),
+        frame_id,
+        display_id: display_info.display_id,
+        display_origin_x: display_info.x,
+        display_origin_y: display_info.y,
+        screen_width_px: display_info.width_px,
+        screen_height_px: display_info.height_px,
+        scale_factor: display_info.scale_factor,
+        mode: target_mode,
+        window_rects,
+        smart_snap_rects,
+        created_at: now_epoch_ms(),
+        source_pin_id: None,
+        available_displays,
     };
 
     if let Ok(mut active) = state.active_capture.lock() {
@@ -137,69 +352,89 @@ pub fn start_capture(
 }
 
 #[tauri::command]
-pub fn start_window_pick_capture(
+pub async fn start_window_pick_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     window_id: u32,
 ) -> Result<CaptureSessionData, String> {
+    let was_visible = windows::is_main_window_visible(&app);
     windows::hide_main_window(&app);
-    thread::sleep(Duration::from_millis(80));
-    let frame = capture_window_by_id(window_id).map_err(|e| format!("捕获指定窗口失败: {e}"))?;
-    open_frame_in_reannotate_overlay(&app, &state, frame, "winpick", None)
+    if was_visible {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        capture_window_by_id(window_id).map_err(|e| format!("捕获指定窗口失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("窗口捕获线程异常: {e}"))??;
+    open_frame_in_reannotate_overlay_async(&app, &state, frame, "winpick", None).await
 }
 
 #[tauri::command]
-pub fn open_local_image_for_annotation(
+pub async fn open_local_image_for_annotation(
     app: AppHandle,
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<CaptureSessionData, String> {
-    let mut normalized = file_path.trim().replace("%20", " ");
-    if let Some(stripped) = normalized.strip_prefix("file://") {
-        normalized = stripped.to_string();
-    }
-    // Windows file URIs like `file:///C:/path/img.png` leave a leading `/` before `C:`.
-    if let Some(rest) = normalized.strip_prefix('/') {
-        if rest.len() > 2 && rest.as_bytes()[1] == b':' {
-            normalized = rest.to_string();
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        let mut normalized = file_path.trim().replace("%20", " ");
+        if let Some(stripped) = normalized.strip_prefix("file://") {
+            normalized = stripped.to_string();
         }
-    }
-    let frame = decode_image_file(Path::new(&normalized))
-        .map_err(|e| format!("无法解码本地图片（请确认格式为 PNG/JPEG/WebP）: {e}"))?;
-    open_frame_in_reannotate_overlay(&app, &state, frame, "local", None)
+        // Windows file URIs like `file:///C:/path/img.png` leave a leading `/` before `C:`.
+        if let Some(rest) = normalized.strip_prefix('/') {
+            if rest.len() > 2 && rest.as_bytes()[1] == b':' {
+                normalized = rest.to_string();
+            }
+        }
+        decode_image_file(Path::new(&normalized))
+            .map_err(|e| format!("无法解码本地图片（请确认格式为 PNG/JPEG/WebP）: {e}"))
+    })
+    .await
+    .map_err(|e| format!("解码本地图片线程异常: {e}"))??;
+
+    open_frame_in_reannotate_overlay_async(&app, &state, frame, "local", None).await
 }
 
-pub fn open_frame_in_reannotate_overlay(
+pub async fn open_frame_in_reannotate_overlay_async(
     app: &AppHandle,
     state: &AppState,
     frame: RgbaFrame,
     prefix: &str,
     source_pin_id: Option<String>,
 ) -> Result<CaptureSessionData, String> {
-    let displays = platform_list_displays().unwrap_or_default();
-    let display = displays
-        .iter()
-        .find(|d| d.is_default)
-        .or_else(|| displays.first())
-        .cloned()
-        .unwrap_or(DisplayTargetInfo {
-            display_id: 0,
-            name: "Primary".to_string(),
-            x: 0,
-            y: 0,
-            width_px: frame.width.max(1280),
-            height_px: frame.height.max(720),
-            scale_factor: 1.0,
-            is_default: true,
-        });
-
     let w = frame.width;
     let h = frame.height;
-    let frame_id = state
+    let display = tauri::async_runtime::spawn_blocking(move || {
+        let displays = platform_list_displays().unwrap_or_default();
+        displays
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| displays.first())
+            .cloned()
+            .unwrap_or(DisplayTargetInfo {
+                display_id: 0,
+                name: "Primary".to_string(),
+                x: 0,
+                y: 0,
+                width_px: w.max(1280),
+                height_px: h.max(720),
+                scale_factor: 1.0,
+                is_default: true,
+            })
+    })
+    .await
+    .map_err(|e| format!("查询显示器线程异常: {e}"))?;
+
+    let (frame_id, entry) = state
         .frames
         .lock()
         .map_err(|_| "frame store lock poisoned".to_string())?
-        .insert(frame, prefix);
+        .insert_and_get_entry(frame, prefix);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
 
     let session = CaptureSessionData {
         session_id: format!("{prefix}_{}", uuid::Uuid::new_v4().simple()),
@@ -215,6 +450,7 @@ pub fn open_frame_in_reannotate_overlay(
         smart_snap_rects: Vec::new(),
         created_at: now_epoch_ms(),
         source_pin_id,
+        available_displays: Vec::new(),
     };
 
     if let Ok(mut active) = state.active_capture.lock() {
@@ -264,22 +500,32 @@ pub fn sample_frame_color(
 }
 
 #[tauri::command]
-pub fn complete_color_pick(
+pub async fn complete_color_pick(
     app: AppHandle,
-    state: State<'_, AppState>,
     sample: PixelColorSample,
     format: String,
 ) -> Result<ColorSwatchItem, String> {
     let swatch = create_color_swatch(&sample);
     let copy_val = match format.trim().to_ascii_lowercase().as_str() {
-        "rgb" => &swatch.rgb,
-        "hsl" => &swatch.hsl,
-        _ => &swatch.hex,
+        "rgb" => swatch.rgb.clone(),
+        "hsl" => swatch.hsl.clone(),
+        _ => swatch.hex.clone(),
     };
-    copy_text_to_clipboard(copy_val).map_err(|e| format!("复制色值失败: {e}"))?;
-    state.add_color_swatch(swatch.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_text_to_clipboard(&copy_val).map_err(|e| format!("复制色值失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("复制色值线程异常: {e}"))??;
+
     windows::hide_overlay_window(&app);
-    let _ = app.emit("swatches-updated", true);
+
+    let app_bg = app.clone();
+    let swatch_bg = swatch.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        st.add_color_swatch(swatch_bg);
+        let _ = app_bg.emit("swatches-updated", true);
+    });
     Ok(swatch)
 }
 
@@ -293,42 +539,99 @@ pub fn get_color_swatches(state: State<'_, AppState>) -> Result<Vec<ColorSwatchI
 }
 
 #[tauri::command]
-pub fn clear_color_swatches(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state
-        .color_swatches
-        .lock()
-        .map_err(|_| "color_swatches lock poisoned".to_string())?;
-    guard.clear();
-    state.persist_color_swatches(&guard);
+pub async fn clear_color_swatches(app: AppHandle) -> Result<(), String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
+            .color_swatches
+            .lock()
+            .map_err(|_| "color_swatches lock poisoned".to_string())?;
+        guard.clear();
+        st.persist_color_swatches(&guard);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("清空色板线程异常: {e}"))??;
     let _ = app.emit("swatches-updated", true);
     Ok(())
 }
 
-/// Completes a capture action (`copy`, `save`, `pin`, `ocr`, `qr`) from final annotated PNG bytes.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub fn complete_capture_action(
+/// Spawns non-blocking post-capture housekeeping (fast history PNG write, capture count,
+/// settings persistence, event emits, and corner toast) AFTER the overlay is already hidden.
+fn spawn_post_capture_housekeeping(
     app: AppHandle,
-    state: State<'_, AppState>,
+    frame: Arc<RgbaFrame>,
+    history_title: String,
+    history_kind: CaptureHistoryKind,
+    ocr_preview: String,
+    settings_to_emit: Option<AppSettings>,
+    toast: Option<(String, String, String)>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let app_bg = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let st = app_bg.state::<AppState>();
+            st.save_capture_to_history_if_enabled(
+                &frame,
+                &history_title,
+                history_kind,
+                &ocr_preview,
+            );
+            st.increment_completed_capture_count();
+            if let Some(updated_settings) = st.settings.lock().ok().map(|s| s.clone()) {
+                if settings_to_emit.is_some() {
+                    let _ = app_bg.emit("settings-updated", &updated_settings);
+                }
+            }
+            let _ = app_bg.emit("history-updated", true);
+            if let Some((title, subtitle, kind)) = toast {
+                windows::maybe_show_tray_toast(&app_bg, &st, &title, &subtitle, &kind);
+            }
+        })
+        .await;
+    });
+}
+
+/// Shared non-blocking executor for `complete_capture_region_action`,
+/// `complete_capture_action_binary`, and legacy `complete_capture_action`.
+async fn execute_capture_action(
+    app: AppHandle,
+    state: &AppState,
+    mut frame: RgbaFrame,
     action: String,
-    png_bytes: Vec<u8>,
     rect: Option<RectArea>,
     beautify: Option<BeautifyConfig>,
     target_path: Option<String>,
 ) -> Result<CaptureActionResponse, String> {
-    let mut frame = decode_image_bytes(&png_bytes)
-        .map_err(|e| format!("解码标注画布图像失败: {e}"))?;
-
     let mut beautify_applied = false;
     if let Some(cfg) = beautify {
         if cfg.enabled {
-            if state.is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation) {
-                let (rgba, w, h) =
-                    render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
-                frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
+            let app_check = app.clone();
+            let unlocked = tauri::async_runtime::spawn_blocking(move || {
+                app_check
+                    .state::<AppState>()
+                    .is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation)
+            })
+            .await
+            .map_err(|e| format!("校验美化授权失败: {e}"))?;
+            if unlocked {
+                frame = tauri::async_runtime::spawn_blocking(move || {
+                    let (rgba, w, h) =
+                        render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
+                    RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| format!("美化渲染线程异常: {e}"))??;
                 beautify_applied = true;
             } else {
-                state.track_paywall_view(Some(ProFeatureKey::AdvancedAnnotation));
+                let app_pw = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    app_pw
+                        .state::<AppState>()
+                        .track_paywall_view(Some(ProFeatureKey::AdvancedAnnotation));
+                })
+                .await;
             }
         }
     }
@@ -339,18 +642,16 @@ pub fn complete_capture_action(
         .ok()
         .and_then(|g| g.clone());
 
+    // Update `last_capture_region` in memory immediately (<1us) and persist in background task.
+    let mut updated_settings_for_emit: Option<AppSettings> = None;
     if let (Some(r), Some(sess)) = (rect, active_session.as_ref()) {
         if sess.mode != CaptureMode::ReAnnotate && r.width >= 8 && r.height >= 8 {
-            let updated_settings = state.settings.lock().ok().map(|mut guard| {
+            if let Ok(mut guard) = state.settings.lock() {
                 guard.last_capture_region = Some(LastCaptureRegion {
                     display_id: sess.display_id,
                     region: r,
                 });
-                state.persist_settings(&guard);
-                guard.clone()
-            });
-            if let Some(s) = updated_settings {
-                let _ = app.emit("settings-updated", &s);
+                updated_settings_for_emit = Some(guard.clone());
             }
         }
     }
@@ -361,26 +662,36 @@ pub fn complete_capture_action(
         .map(|s| s.clone())
         .unwrap_or_default();
 
+    let frame = Arc::new(frame);
     let act = action.trim().to_ascii_lowercase();
     match act.as_str() {
         "copy" => {
-            copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制到剪贴板失败: {e}"))?;
-            state.save_capture_to_history_if_enabled(
-                &frame,
-                "区域截图",
-                CaptureHistoryKind::Screenshot,
-                "",
-            );
-            state.increment_completed_capture_count();
+            let frame_clip = Arc::clone(&frame);
+            tauri::async_runtime::spawn_blocking(move || {
+                copy_rgba_to_clipboard(&frame_clip).map_err(|e| format!("复制到剪贴板失败: {e}"))
+            })
+            .await
+            .map_err(|e| format!("复制剪贴板线程异常: {e}"))??;
+
+            // Instant overlay dismiss before background history PNG encode & toast.
+            if let Ok(mut active) = state.active_capture.lock() {
+                *active = None;
+            }
             windows::hide_overlay_window(&app);
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "截图已复制",
-                "已写入系统剪贴板，可直接粘贴使用",
-                "success",
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "区域截图".to_string(),
+                CaptureHistoryKind::Screenshot,
+                String::new(),
+                updated_settings_for_emit,
+                Some((
+                    "截图已复制".to_string(),
+                    "已写入系统剪贴板，可直接粘贴使用".to_string(),
+                    "success".to_string(),
+                )),
             );
-            let _ = app.emit("history-updated", true);
+
             Ok(CaptureActionResponse {
                 action: "copy".to_string(),
                 success: true,
@@ -391,26 +702,43 @@ pub fn complete_capture_action(
             })
         }
         "save" => {
-            let saved_path = save_frame_with_policy(&frame, "Shot", &settings, target_path.as_deref())?;
-            if settings.auto_copy_after_capture {
-                let _ = copy_rgba_to_clipboard(&frame);
+            let frame_save = Arc::clone(&frame);
+            let settings_save = settings.clone();
+            let target_clone = target_path.clone();
+            let saved_path = tauri::async_runtime::spawn_blocking(move || {
+                let saved = save_frame_with_policy(
+                    &frame_save,
+                    "Shot",
+                    &settings_save,
+                    target_clone.as_deref(),
+                )?;
+                if settings_save.auto_copy_after_capture {
+                    let _ = copy_rgba_to_clipboard(&frame_save);
+                }
+                Ok::<String, String>(saved)
+            })
+            .await
+            .map_err(|e| format!("保存截图线程异常: {e}"))??;
+
+            // Instant overlay dismiss before background history PNG encode & toast.
+            if let Ok(mut active) = state.active_capture.lock() {
+                *active = None;
             }
-            state.save_capture_to_history_if_enabled(
-                &frame,
-                "区域截图",
-                CaptureHistoryKind::Screenshot,
-                "",
-            );
-            state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "截图已保存",
-                &saved_path,
-                "success",
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "区域截图".to_string(),
+                CaptureHistoryKind::Screenshot,
+                String::new(),
+                updated_settings_for_emit,
+                Some((
+                    "截图已保存".to_string(),
+                    saved_path.clone(),
+                    "success".to_string(),
+                )),
             );
-            let _ = app.emit("history-updated", true);
+
             Ok(CaptureActionResponse {
                 action: "save".to_string(),
                 success: true,
@@ -426,32 +754,30 @@ pub fn complete_capture_action(
                 .and_then(|s| s.source_pin_id.clone());
 
             if let Some(existing_pin_id) = source_pin_id {
-                state.save_capture_to_history_if_enabled(
-                    &frame,
-                    "贴图二次标注",
-                    CaptureHistoryKind::Screenshot,
-                    "",
-                );
                 let meta = crate::commands::pin::replace_existing_pin_frame(
                     &app,
-                    &state,
+                    state,
                     &existing_pin_id,
-                    frame,
+                    (*frame).clone(),
                 )?;
                 let updated_fid = meta.frame_id.clone();
                 if let Ok(mut active) = state.active_capture.lock() {
                     *active = None;
                 }
-                state.increment_completed_capture_count();
                 windows::hide_overlay_window(&app);
-                windows::maybe_show_tray_toast(
-                    &app,
-                    &state,
-                    "贴图已更新",
-                    "二次标注已同步更新原置顶贴图",
-                    "success",
+                spawn_post_capture_housekeeping(
+                    app,
+                    frame,
+                    "贴图二次标注".to_string(),
+                    CaptureHistoryKind::Screenshot,
+                    String::new(),
+                    updated_settings_for_emit,
+                    Some((
+                        "贴图已更新".to_string(),
+                        "二次标注已同步更新原置顶贴图".to_string(),
+                        "success".to_string(),
+                    )),
                 );
-                let _ = app.emit("history-updated", true);
                 return Ok(CaptureActionResponse {
                     action: "pin".to_string(),
                     success: true,
@@ -462,8 +788,23 @@ pub fn complete_capture_action(
                 });
             }
 
-            if !state.is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin) {
-                state.track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+            let app_check = app.clone();
+            let unlocked = tauri::async_runtime::spawn_blocking(move || {
+                app_check
+                    .state::<AppState>()
+                    .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+            })
+            .await
+            .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+
+            if !unlocked {
+                let app_pw = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    app_pw
+                        .state::<AppState>()
+                        .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+                })
+                .await;
                 if let Ok(mut trig) = state.active_paywall_trigger.lock() {
                     *trig = Some(ProFeatureKey::UnlimitedPin);
                 }
@@ -474,12 +815,6 @@ pub fn complete_capture_action(
                 return Err("免费版同时支持 1 张置顶贴图，升级 Pro 可解锁无限张贴图".to_string());
             }
 
-            state.save_capture_to_history_if_enabled(
-                &frame,
-                "贴图截图",
-                CaptureHistoryKind::Screenshot,
-                "",
-            );
             let target_rect = resolve_pin_placement_rect(
                 rect,
                 active_session.as_ref(),
@@ -487,14 +822,22 @@ pub fn complete_capture_action(
                 frame.height,
                 beautify_applied,
             );
-            let frame_id = state
-                .frames
-                .lock()
-                .map_err(|_| "frame store lock poisoned".to_string())?
-                .insert_pinned(frame.clone(), "pin");
+            let (frame_id, entry) = {
+                let mut store = state
+                    .frames
+                    .lock()
+                    .map_err(|_| "frame store lock poisoned".to_string())?;
+                let (fid, ent) = store.insert_and_get_entry((*frame).clone(), "pin");
+                store.mark_pinned(&fid);
+                (fid, ent)
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = entry.encoded_png();
+            });
+
             let meta = crate::commands::pin::create_and_open_pin(
                 &app,
-                &state,
+                state,
                 frame_id.clone(),
                 frame.width,
                 frame.height,
@@ -505,16 +848,20 @@ pub fn complete_capture_action(
             if let Ok(mut active) = state.active_capture.lock() {
                 *active = None;
             }
-            state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "已置顶贴图",
-                "贴图已悬浮置顶，滚轮缩放 / 右键操作",
-                "success",
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "贴图截图".to_string(),
+                CaptureHistoryKind::Screenshot,
+                String::new(),
+                updated_settings_for_emit,
+                Some((
+                    "已置顶贴图".to_string(),
+                    "贴图已悬浮置顶，滚轮缩放 / 右键操作".to_string(),
+                    "success".to_string(),
+                )),
             );
-            let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
                 success: true,
@@ -525,8 +872,23 @@ pub fn complete_capture_action(
             })
         }
         "ocr" => {
-            if !state.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr) {
-                state.track_paywall_view(Some(ProFeatureKey::OfflineOcr));
+            let app_check = app.clone();
+            let unlocked = tauri::async_runtime::spawn_blocking(move || {
+                app_check
+                    .state::<AppState>()
+                    .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+            })
+            .await
+            .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
+
+            if !unlocked {
+                let app_pw = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    app_pw
+                        .state::<AppState>()
+                        .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
+                })
+                .await;
                 if let Ok(mut trig) = state.active_paywall_trigger.lock() {
                     *trig = Some(ProFeatureKey::OfflineOcr);
                 }
@@ -536,33 +898,47 @@ pub fn complete_capture_action(
                 let _ = windows::open_paywall_window(&app);
                 return Err("0-MB 原生离线 OCR 为 Pro 专业版功能".to_string());
             }
-            let frame_id = state
+
+            let (frame_id, entry) = state
                 .frames
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
-                .insert(frame.clone(), "ocr");
-            let ocr = pinshot_platform::recognize_rgba_offline(&frame, &frame_id)
-                .map_err(|e| e.to_string())?;
-            state.save_capture_to_history_if_enabled(
-                &frame,
-                "离线 OCR 识别",
-                CaptureHistoryKind::Ocr,
-                &ocr.full_text,
-            );
+                .insert_and_get_entry((*frame).clone(), "ocr");
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = entry.encoded_png();
+            });
+
+            let frame_ocr = Arc::clone(&frame);
+            let fid_ocr = frame_id.clone();
+            let ocr = tauri::async_runtime::spawn_blocking(move || {
+                pinshot_platform::recognize_rgba_offline(&frame_ocr, &fid_ocr)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
+
+            let ocr_text = ocr.full_text.clone();
             if let Ok(mut active) = state.active_ocr.lock() {
                 *active = Some(ocr);
             }
-            state.increment_completed_capture_count();
+            if let Ok(mut active) = state.active_capture.lock() {
+                *active = None;
+            }
             windows::hide_overlay_window(&app);
             windows::open_ocr_result_window(&app)?;
-            windows::maybe_show_tray_toast(
-                &app,
-                &state,
-                "离线 OCR 识别完成",
-                "文字已提取并在独立窗口打开",
-                "info",
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "离线 OCR 识别".to_string(),
+                CaptureHistoryKind::Ocr,
+                ocr_text,
+                updated_settings_for_emit,
+                Some((
+                    "离线 OCR 识别完成".to_string(),
+                    "文字已提取并在独立窗口打开".to_string(),
+                    "info".to_string(),
+                )),
             );
-            let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "ocr".to_string(),
                 success: true,
@@ -573,10 +949,23 @@ pub fn complete_capture_action(
             })
         }
         "qr" => {
-            let qr = decode_qr_from_rgba(&frame.rgba, frame.width, frame.height);
+            let frame_qr = Arc::clone(&frame);
+            let qr = tauri::async_runtime::spawn_blocking(move || {
+                decode_qr_from_rgba(&frame_qr.rgba, frame_qr.width, frame_qr.height)
+            })
+            .await
+            .map_err(|e| format!("二维码识别线程异常: {e}"))?;
             let count = qr.items.len();
             if let Ok(mut active) = state.active_qr.lock() {
                 *active = Some(qr);
+            }
+            if let Some(updated_s) = updated_settings_for_emit {
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_bg.state::<AppState>();
+                    st.persist_settings(&updated_s);
+                    let _ = app_bg.emit("settings-updated", &updated_s);
+                });
             }
             let _ = app.emit("qr-result-updated", true);
             Ok(CaptureActionResponse {
@@ -596,11 +985,110 @@ pub fn complete_capture_action(
     }
 }
 
+/// Zero-IPC fast path for unannotated region captures: crops directly from the in-memory
+/// `PixelFrameStore` `Arc<RgbaFrame>` (<1ms, zero frontend canvas export or pixel transfer!).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_capture_region_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    frame_id: String,
+    crop_rect: RectArea,
+    action: String,
+    rect: Option<RectArea>,
+    beautify: Option<BeautifyConfig>,
+    target_path: Option<String>,
+) -> Result<CaptureActionResponse, String> {
+    let source = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .get(&frame_id)
+        .ok_or_else(|| "源截屏图像帧不存在或已释放".to_string())?;
+
+    let cropped = tauri::async_runtime::spawn_blocking(move || {
+        let safe_rect = clamp_rect_to_bounds(crop_rect, source.width, source.height)
+            .ok_or_else(|| "截图选区超出画面边界，请重新框选".to_string())?;
+        crop_rgba(&source, safe_rect).map_err(|e| format!("裁剪选区图像失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("选区裁剪线程异常: {e}"))??;
+
+    execute_capture_action(
+        app,
+        &state,
+        cropped,
+        action,
+        rect.or(Some(crop_rect)),
+        beautify,
+        target_path,
+    )
+    .await
+}
+
+/// Raw binary IPC fast path for annotated captures: receives framed `[u32_le meta_len][json][rgba|png]`
+/// directly as `InvokeBody::Raw` (zero JSON `number[]` serialization!).
+#[tauri::command]
+pub async fn complete_capture_action_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<CaptureActionResponse, String> {
+    let raw_bytes = extract_raw_ipc_bytes(request)?;
+
+    let (meta, frame) = tauri::async_runtime::spawn_blocking(move || {
+        let (meta_bytes, payload_bytes) = parse_framed_binary_payload(&raw_bytes)?;
+        let meta: BinaryCaptureActionMeta = serde_json::from_slice(meta_bytes)
+            .map_err(|e| format!("解析二进制截图元数据失败: {e}"))?;
+        let frame = decode_binary_image_payload(
+            payload_bytes,
+            meta.pixel_format.as_deref(),
+            meta.width,
+            meta.height,
+        )?;
+        Ok::<_, String>((meta, frame))
+    })
+    .await
+    .map_err(|e| format!("解码二进制截图线程异常: {e}"))??;
+
+    execute_capture_action(
+        app,
+        &state,
+        frame,
+        meta.action,
+        meta.rect,
+        meta.beautify,
+        meta.target_path,
+    )
+    .await
+}
+
+/// Legacy compatibility command accepting PNG bytes directly; delegates to the async executor.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_capture_action(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    png_bytes: Vec<u8>,
+    rect: Option<RectArea>,
+    beautify: Option<BeautifyConfig>,
+    target_path: Option<String>,
+) -> Result<CaptureActionResponse, String> {
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        decode_image_bytes(&png_bytes).map_err(|e| format!("解码标注画布图像失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("解码画布线程异常: {e}"))??;
+
+    execute_capture_action(app, &state, frame, action, rect, beautify, target_path).await
+}
+
 /// Re-captures the most recently selected screen region with one click / hotkey (`Ctrl+Alt+R`).
 /// When `auto_copy` is true (default), immediately copies the cropped region to clipboard and history;
 /// when false, opens the cropped image in the annotation overlay for quick adjustments.
 #[tauri::command]
-pub fn repeat_last_capture(
+pub async fn repeat_last_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     auto_copy: Option<bool>,
@@ -612,53 +1100,64 @@ pub fn repeat_last_capture(
         .unwrap_or(None)
         .ok_or_else(|| "尚未记录上次截图选区，请先完成一次区域截图".to_string())?;
 
+    let was_visible =
+        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
     windows::hide_main_window(&app);
-    windows::hide_overlay_window(&app);
-    thread::sleep(Duration::from_millis(90));
+    windows::hide_overlay_window_silent(&app);
+    if was_visible {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
 
-    let displays = platform_list_displays().unwrap_or_default();
-    let target_display = if displays.iter().any(|d| d.display_id == last.display_id) {
-        Some(last.display_id)
-    } else {
-        None
-    };
-
-    let (_display_info, full_frame) =
-        capture_display(target_display).map_err(|e| format!("重复选区截屏失败: {e}"))?;
-    let clamped = clamp_rect_to_bounds(last.region, full_frame.width, full_frame.height)
-        .ok_or_else(|| "上次截图选区超出当前屏幕范围，请重新框选".to_string())?;
-    let cropped = crop_rgba(&full_frame, clamped).map_err(|e| format!("裁剪重复选区失败: {e}"))?;
+    let cropped = tauri::async_runtime::spawn_blocking(move || {
+        let displays = platform_list_displays().unwrap_or_default();
+        let target_display = if displays.iter().any(|d| d.display_id == last.display_id) {
+            Some(last.display_id)
+        } else {
+            None
+        };
+        let (_display_info, full_frame) =
+            capture_display(target_display).map_err(|e| format!("重复选区截屏失败: {e}"))?;
+        let clamped = clamp_rect_to_bounds(last.region, full_frame.width, full_frame.height)
+            .ok_or_else(|| "上次截图选区超出当前屏幕范围，请重新框选".to_string())?;
+        crop_rgba(&full_frame, clamped).map_err(|e| format!("裁剪重复选区失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("重复选区截屏线程异常: {e}"))??;
 
     if auto_copy.unwrap_or(true) {
-        copy_rgba_to_clipboard(&cropped).map_err(|e| format!("复制到剪贴板失败: {e}"))?;
-        state.save_capture_to_history_if_enabled(
-            &cropped,
-            &format!("重复区域截图 ({}×{})", cropped.width, cropped.height),
+        let w = cropped.width;
+        let h = cropped.height;
+        let frame = Arc::new(cropped);
+        let frame_clip = Arc::clone(&frame);
+        tauri::async_runtime::spawn_blocking(move || {
+            copy_rgba_to_clipboard(&frame_clip).map_err(|e| format!("复制到剪贴板失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("复制重复选区线程异常: {e}"))??;
+
+        spawn_post_capture_housekeeping(
+            app,
+            frame,
+            format!("重复区域截图 ({w}×{h})"),
             CaptureHistoryKind::Screenshot,
-            "",
+            String::new(),
+            None,
+            Some((
+                "已重复截取上次选区".to_string(),
+                format!("{w}×{h} 已复制到剪贴板"),
+                "success".to_string(),
+            )),
         );
-        state.increment_completed_capture_count();
-        windows::maybe_show_tray_toast(
-            &app,
-            &state,
-            "已重复截取上次选区",
-            &format!("{}×{} 已复制到剪贴板", cropped.width, cropped.height),
-            "success",
-        );
-        let _ = app.emit("history-updated", true);
         Ok(CaptureActionResponse {
             action: "copy".to_string(),
             success: true,
             saved_path: String::new(),
             frame_id: String::new(),
-            message: format!(
-                "已重复截取上次选区 ({}×{}) 并复制到剪贴板",
-                cropped.width, cropped.height
-            ),
+            message: format!("已重复截取上次选区 ({w}×{h}) 并复制到剪贴板"),
             pin_meta: None,
         })
     } else {
-        let sess = open_frame_in_reannotate_overlay(&app, &state, cropped, "repeat", None)?;
+        let sess = open_frame_in_reannotate_overlay_async(&app, &state, cropped, "repeat", None).await?;
         Ok(CaptureActionResponse {
             action: "overlay".to_string(),
             success: true,
@@ -781,6 +1280,7 @@ mod tests {
             smart_snap_rects: Vec::new(),
             created_at: 0,
             source_pin_id: None,
+            available_displays: Vec::new(),
         };
         let placed = resolve_pin_placement_rect(
             Some(RectArea {
@@ -808,7 +1308,6 @@ mod tests {
 
     #[test]
     fn clamp_rect_to_bounds_handles_normal_overflow_and_out_of_range() {
-        // Strictly inside bounds
         let inside = clamp_rect_to_bounds(
             RectArea {
                 x: 100,
@@ -830,7 +1329,6 @@ mod tests {
             }
         );
 
-        // Overflows right & bottom when display resolution shrinks
         let clipped = clamp_rect_to_bounds(
             RectArea {
                 x: 1000,
@@ -852,7 +1350,6 @@ mod tests {
             }
         );
 
-        // Completely off-screen
         assert!(clamp_rect_to_bounds(
             RectArea {
                 x: 2000,
@@ -864,5 +1361,54 @@ mod tests {
             1080
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_framed_binary_payload_handles_utf8_meta_and_rejects_corrupt_frames() {
+        let meta = r#"{"action":"copy","targetPath":"C:\\截图\\测试.png"}"#;
+        let meta_bytes = meta.as_bytes();
+        let payload = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(meta_bytes);
+        framed.extend_from_slice(&payload);
+
+        let (parsed_meta, parsed_payload) =
+            parse_framed_binary_payload(&framed).expect("valid framed binary");
+        assert_eq!(parsed_meta, meta_bytes);
+        assert_eq!(parsed_payload, &payload);
+
+        // Truncated header (<4 bytes)
+        assert!(parse_framed_binary_payload(&[1, 2, 3]).is_err());
+        // Declared meta_len exceeds total length
+        let mut oob = Vec::new();
+        oob.extend_from_slice(&999u32.to_le_bytes());
+        oob.extend_from_slice(b"{}");
+        assert!(parse_framed_binary_payload(&oob).is_err());
+    }
+
+    #[test]
+    fn decode_binary_image_payload_supports_zero_decode_rgba_png_and_rejects_bad_inputs() {
+        // Direct RGBA8 zero-decode path
+        let rgba = vec![12u8, 34, 56, 255, 78, 90, 123, 255];
+        let direct = decode_binary_image_payload(&rgba, Some("rgba"), Some(2), Some(1))
+            .expect("direct rgba decode");
+        assert_eq!(direct.width, 2);
+        assert_eq!(direct.height, 1);
+        assert_eq!(direct.rgba, rgba);
+
+        // PNG encoded path
+        let png_bytes = pinshot_platform::encode_rgba_png_fast(&direct).expect("encode fast png");
+        let from_png = decode_binary_image_payload(&png_bytes, Some("png"), None, None)
+            .expect("png payload decode");
+        assert_eq!(from_png.width, 2);
+        assert_eq!(from_png.height, 1);
+        assert_eq!(from_png.rgba, rgba);
+
+        // Error cases: wrong length, missing dimensions, invalid format, corrupt PNG
+        assert!(decode_binary_image_payload(&rgba[..4], Some("rgba"), Some(2), Some(1)).is_err());
+        assert!(decode_binary_image_payload(&rgba, Some("rgba"), None, Some(1)).is_err());
+        assert!(decode_binary_image_payload(&rgba, Some("bmp"), Some(2), Some(1)).is_err());
+        assert!(decode_binary_image_payload(b"not-a-png", Some("png"), None, None).is_err());
     }
 }
