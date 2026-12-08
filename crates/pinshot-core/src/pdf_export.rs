@@ -200,7 +200,7 @@ stream\n",
     let _ = writeln!(out, "xref\n0 {}", total_objects + 1);
     out.extend_from_slice(b"0000000000 65535 f \n");
     for &offset in offsets.iter().skip(1) {
-        let _ = write!(out, "{offset:010} 00000 n \n");
+        let _ = writeln!(out, "{offset:010} 00000 n ");
     }
 
     let _ = write!(
