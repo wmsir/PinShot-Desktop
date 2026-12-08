@@ -1,6 +1,8 @@
 pub mod beautifier;
 pub mod filename;
 pub mod gif_encoder;
+pub mod guide_export;
+pub mod history_search;
 pub mod http_range;
 pub mod license;
 pub mod pdf_export;
@@ -9,6 +11,7 @@ pub mod qr_scan;
 pub mod smart_snap;
 pub mod stitch;
 pub mod types;
+pub mod upload;
 
 pub use beautifier::{
     compute_beautify_layout, compute_multi_stitch_layout, render_beautified_rgba,
@@ -17,6 +20,11 @@ pub use beautifier::{
 };
 pub use filename::{format_export_file_name, sanitize_filename_segment};
 pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};
+pub use guide_export::{
+    escape_html_text, render_operation_guide_html, render_operation_guide_markdown,
+    GuideStepRenderInput,
+};
+pub use history_search::{extract_search_snippet, match_history_item};
 pub use http_range::{parse_byte_range, parse_byte_range_capped, HttpByteRange, RangeParseError};
 pub use license::{
     evaluate_trial_record, is_feature_unlocked, mask_sensitive_id, resolve_entitlement,
@@ -39,3 +47,8 @@ pub use stitch::{
     SCROLL_STATUS_UNMATCHED,
 };
 pub use types::*;
+pub use upload::{
+    build_public_asset_url, build_webdav_put_url, extract_json_dot_path, format_uploaded_link,
+    hmac_sha256, normalize_object_key, sha256_hex, sign_s3_put_request, S3SigV4Input,
+    S3SignedRequest,
+};

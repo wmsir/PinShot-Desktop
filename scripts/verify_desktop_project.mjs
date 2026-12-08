@@ -737,18 +737,31 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
 
   if (workspaceVersion) {
     const semParts = workspaceVersion.split('.').map((n) => Number.parseInt(n, 10));
-    const isAtLeast120 =
+    const isAtLeast130 =
       semParts.length >= 2 &&
       Number.isFinite(semParts[0]) &&
       Number.isFinite(semParts[1]) &&
-      (semParts[0] > 1 || (semParts[0] === 1 && semParts[1] >= 2));
-    if (!isAtLeast120) {
+      (semParts[0] > 1 || (semParts[0] === 1 && semParts[1] >= 3));
+    if (!isAtLeast130) {
       addError(
         path.join(ROOT, 'Cargo.toml'),
         1,
         'workspace-version-outdated',
-        `Cargo.toml workspace version must be >= 1.2.0 (got '${workspaceVersion}')`
+        `Cargo.toml workspace version must be >= 1.3.0 (got '${workspaceVersion}')`
       );
+    }
+  }
+
+  // v1.3.0 Phase 2 flagship engines presence (OCR history search, BYO cloud upload, operation guide builder)
+  for (const modRel of [
+    'crates/pinshot-core/src/history_search.rs',
+    'crates/pinshot-core/src/upload.rs',
+    'crates/pinshot-core/src/guide_export.rs',
+    'src-tauri/src/commands/upload.rs',
+  ]) {
+    const absMod = path.join(ROOT, modRel);
+    if (!fs.existsSync(absMod)) {
+      addError(absMod, 1, 'v130-module-missing', `Required v1.3.0 module missing: ${modRel}`);
     }
   }
 

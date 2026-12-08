@@ -894,6 +894,15 @@ pub fn run() {
             commands::tools::copy_history_item,
             commands::tools::stitch_history_items,
             commands::tools::export_history_to_pdf,
+            commands::tools::search_history,
+            commands::tools::index_history_ocr_batch,
+            commands::tools::export_operation_guide,
+            // Cloud Image Upload (BYO WebDAV / S3-Compatible / Custom HTTP)
+            commands::upload::save_image_upload_config,
+            commands::upload::test_image_upload_config,
+            commands::upload::upload_history_item,
+            commands::upload::upload_capture_region,
+            commands::upload::upload_capture_binary,
             // License, Trial, FWPT Account, Lease Heartbeat, Paywall & Local Funnel
             commands::license::get_entitlement_status,
             commands::license::get_feature_tier_matrix,

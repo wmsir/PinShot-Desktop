@@ -11,7 +11,7 @@ import {
 } from '../types';
 
 describe('FEATURE_TIER_MATRIX parity with pinshot-core types.rs', () => {
-  it('keeps manual Mosaic and Blur permanently FREE and covers all 5 ProFeatureKey values', () => {
+  it('keeps manual Mosaic and Blur permanently FREE and covers all 7 ProFeatureKey values', () => {
     const mosaic = FEATURE_TIER_MATRIX.find((item) => item.featureId === 'manual_mosaic_blur');
     expect(mosaic).toBeDefined();
     expect(mosaic?.isFree).toBe(true);
@@ -23,6 +23,8 @@ describe('FEATURE_TIER_MATRIX parity with pinshot-core types.rs', () => {
       'advanced_annotation',
       'offline_ocr',
       'screen_record',
+      'cloud_upload',
+      'guide_export',
     ];
     for (const key of requiredProKeys) {
       expect(

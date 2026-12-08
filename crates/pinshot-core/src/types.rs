@@ -818,6 +818,8 @@ pub enum ProFeatureKey {
     AdvancedAnnotation,
     OfflineOcr,
     ScreenRecord,
+    CloudUpload,
+    GuideExport,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1088,6 +1090,30 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
             is_free: false,
             pro_feature_key: Some(ProFeatureKey::ScreenRecord),
         },
+        FeatureTierSpec {
+            feature_id: "history_ocr_search".to_string(),
+            label: "历史截图全文搜字（按画面里的文字查找）".to_string(),
+            free_text: "按标题查找".to_string(),
+            pro_text: "自动建立文字索引 · 搜图里的字".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::OfflineOcr),
+        },
+        FeatureTierSpec {
+            feature_id: "cloud_upload".to_string(),
+            label: "一键上传个人图床并自动复制 Markdown 链接".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "支持自有云存储与自定义图床".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::CloudUpload),
+        },
+        FeatureTierSpec {
+            feature_id: "operation_guide".to_string(),
+            label: "多张截图一键生成图文操作手册".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "支持网页 / Markdown / 分页 PDF".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::GuideExport),
+        },
     ]
 }
 
@@ -1259,6 +1285,67 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageUploadProvider {
+    #[default]
+    None,
+    Webdav,
+    S3Compatible,
+    CustomHttp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadLinkFormat {
+    #[default]
+    Markdown,
+    Html,
+    Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageUploadConfig {
+    pub enabled: bool,
+    pub provider: ImageUploadProvider,
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub path_prefix: String,
+    pub access_key_or_user: String,
+    pub public_base_url: String,
+    pub custom_form_field: String,
+    pub custom_response_path: String,
+    pub custom_header_name: String,
+    pub path_style: bool,
+    pub link_format: UploadLinkFormat,
+    pub auto_upload_on_capture: bool,
+    pub has_secret: bool,
+}
+
+impl Default for ImageUploadConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: ImageUploadProvider::None,
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "auto".to_string(),
+            path_prefix: "pinshot".to_string(),
+            access_key_or_user: String::new(),
+            public_base_url: String::new(),
+            custom_form_field: "file".to_string(),
+            custom_response_path: "data.url".to_string(),
+            custom_header_name: String::new(),
+            path_style: true,
+            link_format: UploadLinkFormat::Markdown,
+            auto_upload_on_capture: false,
+            has_secret: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -1306,6 +1393,10 @@ pub struct AppSettings {
     pub rating_prompt_dismissed: bool,
     pub hotkeys: Vec<HotkeyBinding>,
     pub beautify_config: BeautifyConfig,
+    #[serde(default = "default_true")]
+    pub auto_index_history_ocr: bool,
+    #[serde(default)]
+    pub image_upload: ImageUploadConfig,
 }
 
 impl Default for AppSettings {
@@ -1352,6 +1443,8 @@ impl Default for AppSettings {
             rating_prompt_dismissed: false,
             hotkeys: default_hotkeys(),
             beautify_config: BeautifyConfig::default(),
+            auto_index_history_ocr: true,
+            image_upload: ImageUploadConfig::default(),
         }
     }
 }
@@ -1382,8 +1475,79 @@ pub struct CaptureHistoryItem {
     pub file_size_bytes: u64,
     #[serde(default)]
     pub ocr_preview: String,
+    #[serde(default)]
+    pub ocr_full_text: String,
+    #[serde(default)]
+    pub ocr_indexed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySearchHit {
+    pub item: CaptureHistoryItem,
+    pub score: u32,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BatchOcrIndexResult {
+    pub indexed_count: u32,
+    pub skipped_count: u32,
+    pub failed_count: u32,
+    pub total_indexed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageUploadResult {
+    pub url: String,
+    pub formatted_link: String,
+    pub format: UploadLinkFormat,
+    pub copied_to_clipboard: bool,
+    pub provider: ImageUploadProvider,
+    pub file_name: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationGuideFormat {
+    #[default]
+    Html,
+    Markdown,
+    Pdf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OperationGuideStepInput {
+    pub history_id: String,
+    pub title: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OperationGuideRequest {
+    pub title: String,
+    pub subtitle: String,
+    pub format: OperationGuideFormat,
+    pub steps: Vec<OperationGuideStepInput>,
+    pub upload_images: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OperationGuideResult {
+    pub output_path: String,
+    pub format: OperationGuideFormat,
+    pub step_count: u32,
+    pub file_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1436,6 +1600,8 @@ mod tests {
             ProFeatureKey::AdvancedAnnotation,
             ProFeatureKey::OfflineOcr,
             ProFeatureKey::ScreenRecord,
+            ProFeatureKey::CloudUpload,
+            ProFeatureKey::GuideExport,
         ] {
             assert!(
                 matrix
@@ -1470,7 +1636,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.2.0");
+        assert_eq!(APP_VERSION, "1.3.0");
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
@@ -1865,5 +2031,146 @@ mod tests {
         let status_dec: InAppOrderStatusResult =
             serde_json::from_str(&status_json).expect("deserialize InAppOrderStatusResult");
         assert_eq!(status_dec, order_status);
+    }
+
+    #[test]
+    fn v130_phase2_search_upload_and_guide_dtos_roundtrip_camel_case() {
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy v1.2.0 settings");
+        assert!(legacy.auto_index_history_ocr);
+        assert_eq!(legacy.image_upload.provider, ImageUploadProvider::None);
+        assert_eq!(legacy.image_upload.region, "auto");
+        assert_eq!(legacy.image_upload.path_prefix, "pinshot");
+        assert_eq!(legacy.image_upload.custom_form_field, "file");
+        assert_eq!(legacy.image_upload.custom_response_path, "data.url");
+        assert!(legacy.image_upload.path_style);
+        assert_eq!(legacy.image_upload.link_format, UploadLinkFormat::Markdown);
+        assert!(!legacy.image_upload.has_secret);
+
+        let upload_cfg = ImageUploadConfig {
+            enabled: true,
+            provider: ImageUploadProvider::S3Compatible,
+            endpoint: "https://s3.example.com".to_string(),
+            bucket: "shots".to_string(),
+            region: "ap-shanghai".to_string(),
+            path_prefix: "docs/2026".to_string(),
+            access_key_or_user: "AKIAEXAMPLE".to_string(),
+            public_base_url: "https://cdn.example.com".to_string(),
+            custom_form_field: "file".to_string(),
+            custom_response_path: "data.url".to_string(),
+            custom_header_name: "Authorization".to_string(),
+            path_style: false,
+            link_format: UploadLinkFormat::Html,
+            auto_upload_on_capture: true,
+            has_secret: true,
+        };
+        let cfg_json = serde_json::to_string(&upload_cfg).expect("serialize ImageUploadConfig");
+        assert!(cfg_json.contains("\"provider\":\"s3_compatible\""));
+        assert!(cfg_json.contains("\"accessKeyOrUser\":\"AKIAEXAMPLE\""));
+        assert!(cfg_json.contains("\"publicBaseUrl\":\"https://cdn.example.com\""));
+        assert!(cfg_json.contains("\"autoUploadOnCapture\":true"));
+        assert!(cfg_json.contains("\"hasSecret\":true"));
+        let cfg_dec: ImageUploadConfig =
+            serde_json::from_str(&cfg_json).expect("deserialize ImageUploadConfig");
+        assert_eq!(cfg_dec, upload_cfg);
+
+        let hit = HistorySearchHit {
+            item: CaptureHistoryItem {
+                id: "hist_1".to_string(),
+                frame_id: "hist_1".to_string(),
+                file_path: "/tmp/a.png".to_string(),
+                title: "部署说明".to_string(),
+                kind: CaptureHistoryKind::Screenshot,
+                width: 800,
+                height: 600,
+                created_at: 1_765_000_000_000,
+                file_size_bytes: 1024,
+                ocr_preview: "启动服务端".to_string(),
+                ocr_full_text: "完整文本内容：启动服务端并检查状态".to_string(),
+                ocr_indexed: true,
+                thumbnail_path: None,
+            },
+            score: 50,
+            snippet: "…启动服务端并检查状态…".to_string(),
+        };
+        let hit_json = serde_json::to_string(&hit).expect("serialize HistorySearchHit");
+        assert!(hit_json.contains("\"ocrFullText\":\"完整文本内容：启动服务端并检查状态\""));
+        assert!(hit_json.contains("\"ocrIndexed\":true"));
+        let hit_dec: HistorySearchHit =
+            serde_json::from_str(&hit_json).expect("deserialize HistorySearchHit");
+        assert_eq!(hit_dec, hit);
+
+        let batch = BatchOcrIndexResult {
+            indexed_count: 12,
+            skipped_count: 5,
+            failed_count: 1,
+            total_indexed: 42,
+        };
+        let batch_json = serde_json::to_string(&batch).expect("serialize BatchOcrIndexResult");
+        assert!(batch_json.contains("\"indexedCount\":12"));
+        assert!(batch_json.contains("\"totalIndexed\":42"));
+        assert_eq!(
+            serde_json::from_str::<BatchOcrIndexResult>(&batch_json).unwrap(),
+            batch
+        );
+
+        let upload_res = ImageUploadResult {
+            url: "https://cdn.example.com/pinshot/a.png".to_string(),
+            formatted_link: "![a](https://cdn.example.com/pinshot/a.png)".to_string(),
+            format: UploadLinkFormat::Markdown,
+            copied_to_clipboard: true,
+            provider: ImageUploadProvider::Webdav,
+            file_name: "a.png".to_string(),
+            byte_size: 4096,
+        };
+        let up_json = serde_json::to_string(&upload_res).expect("serialize ImageUploadResult");
+        assert!(up_json.contains("\"formattedLink\":"));
+        assert!(up_json.contains("\"copiedToClipboard\":true"));
+        assert_eq!(
+            serde_json::from_str::<ImageUploadResult>(&up_json).unwrap(),
+            upload_res
+        );
+
+        let req = OperationGuideRequest {
+            title: "新人入职配置手册".to_string(),
+            subtitle: "研发团队".to_string(),
+            format: OperationGuideFormat::Markdown,
+            steps: vec![OperationGuideStepInput {
+                history_id: "hist_1".to_string(),
+                title: "第一步：安装环境".to_string(),
+                note: "点击下一步完成安装".to_string(),
+            }],
+            upload_images: true,
+            target_path: Some("/tmp/guide.md".to_string()),
+        };
+        let req_json = serde_json::to_string(&req).expect("serialize OperationGuideRequest");
+        assert!(req_json.contains("\"uploadImages\":true"));
+        assert!(req_json.contains("\"historyId\":\"hist_1\""));
+        assert_eq!(
+            serde_json::from_str::<OperationGuideRequest>(&req_json).unwrap(),
+            req
+        );
+
+        let res = OperationGuideResult {
+            output_path: "/tmp/guide.md".to_string(),
+            format: OperationGuideFormat::Markdown,
+            step_count: 1,
+            file_size_bytes: 2048,
+        };
+        let res_json = serde_json::to_string(&res).expect("serialize OperationGuideResult");
+        assert!(res_json.contains("\"outputPath\":\"/tmp/guide.md\""));
+        assert!(res_json.contains("\"stepCount\":1"));
+        assert_eq!(
+            serde_json::from_str::<OperationGuideResult>(&res_json).unwrap(),
+            res
+        );
+
+        assert_eq!(
+            serde_json::to_string(&ProFeatureKey::CloudUpload).unwrap(),
+            "\"cloud_upload\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProFeatureKey::GuideExport).unwrap(),
+            "\"guide_export\""
+        );
     }
 }

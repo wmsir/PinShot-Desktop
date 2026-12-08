@@ -607,8 +607,10 @@ pub async fn clear_color_swatches(app: AppHandle) -> Result<(), String> {
 }
 
 /// Spawns non-blocking post-capture housekeeping (fast history PNG write, capture count,
-/// settings persistence, event emits, and corner toast) AFTER the overlay is already hidden.
-fn spawn_post_capture_housekeeping(
+/// settings persistence, event emits, corner toast, background Pro OCR indexing, and optional
+/// silent cloud upload) AFTER the overlay is already hidden.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_post_capture_housekeeping(
     app: AppHandle,
     frame: Arc<RgbaFrame>,
     history_title: String,
@@ -616,29 +618,68 @@ fn spawn_post_capture_housekeeping(
     ocr_preview: String,
     settings_to_emit: Option<AppSettings>,
     toast: Option<(String, String, String)>,
+    allow_auto_upload: bool,
 ) {
     tauri::async_runtime::spawn(async move {
         let app_bg = app.clone();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        let frame_for_upload = Arc::clone(&frame);
+        let should_auto_upload = tauri::async_runtime::spawn_blocking(move || {
             let st = app_bg.state::<AppState>();
-            st.save_capture_to_history_if_enabled(
+            let saved = st.save_capture_to_history_if_enabled(
                 &frame,
                 &history_title,
                 history_kind,
                 &ocr_preview,
             );
             st.increment_completed_capture_count();
-            if let Some(updated_settings) = st.settings.lock().ok().map(|s| s.clone()) {
+            let current_settings = st.settings.lock().ok().map(|s| s.clone());
+            if let Some(ref updated_settings) = current_settings {
                 if settings_to_emit.is_some() {
-                    let _ = app_bg.emit("settings-updated", &updated_settings);
+                    let _ = app_bg.emit("settings-updated", updated_settings);
                 }
             }
             let _ = app_bg.emit("history-updated", true);
             if let Some((title, subtitle, kind)) = toast {
                 windows::maybe_show_tray_toast(&app_bg, &st, &title, &subtitle, &kind);
             }
+
+            // Background offline OCR full-text indexing for Pro history search (zero UI freeze)
+            if let Some(saved_item) = saved {
+                let auto_index = current_settings
+                    .as_ref()
+                    .map(|s| s.auto_index_history_ocr)
+                    .unwrap_or(true);
+                if ocr_preview.trim().is_empty()
+                    && matches!(
+                        history_kind,
+                        CaptureHistoryKind::Screenshot | CaptureHistoryKind::LongScreenshot
+                    )
+                    && auto_index
+                    && st.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+                {
+                    if let Ok(ocr) =
+                        pinshot_platform::recognize_rgba_offline(&frame, &saved_item.id)
+                    {
+                        if st.update_history_ocr_text(&saved_item.id, &ocr.full_text) {
+                            let _ = app_bg.emit("history-updated", true);
+                        }
+                    }
+                }
+            }
+
+            allow_auto_upload
+                && current_settings
+                    .as_ref()
+                    .map(|s| s.image_upload.enabled && s.image_upload.auto_upload_on_capture)
+                    .unwrap_or(false)
+                && st.is_pro_feature_unlocked(ProFeatureKey::CloudUpload)
         })
-        .await;
+        .await
+        .unwrap_or(false);
+
+        if should_auto_upload {
+            crate::commands::upload::upload_rgba_silently(&app, frame_for_upload).await;
+        }
     });
 }
 
@@ -739,6 +780,7 @@ async fn execute_capture_action(
                     "已写入系统剪贴板，可直接粘贴使用".to_string(),
                     "success".to_string(),
                 )),
+                true,
             );
 
             Ok(CaptureActionResponse {
@@ -786,6 +828,7 @@ async fn execute_capture_action(
                     saved_path.clone(),
                     "success".to_string(),
                 )),
+                true,
             );
 
             Ok(CaptureActionResponse {
@@ -826,6 +869,7 @@ async fn execute_capture_action(
                         "二次标注已同步更新原置顶贴图".to_string(),
                         "success".to_string(),
                     )),
+                    false,
                 );
                 return Ok(CaptureActionResponse {
                     action: "pin".to_string(),
@@ -910,6 +954,7 @@ async fn execute_capture_action(
                     "贴图已悬浮置顶，滚轮缩放 / 右键操作".to_string(),
                     "success".to_string(),
                 )),
+                false,
             );
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
@@ -987,6 +1032,7 @@ async fn execute_capture_action(
                     "文字已提取并在独立窗口打开".to_string(),
                     "info".to_string(),
                 )),
+                false,
             );
             Ok(CaptureActionResponse {
                 action: "ocr".to_string(),
@@ -1196,6 +1242,7 @@ pub async fn repeat_last_capture(
                 format!("{w}×{h} 已复制到剪贴板"),
                 "success".to_string(),
             )),
+            true,
         );
         Ok(CaptureActionResponse {
             action: "copy".to_string(),

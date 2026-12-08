@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.2.0';
+export const APP_VERSION = '1.3.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -419,7 +419,9 @@ export type ProFeatureKey =
   | 'long_screenshot'
   | 'advanced_annotation'
   | 'offline_ocr'
-  | 'screen_record';
+  | 'screen_record'
+  | 'cloud_upload'
+  | 'guide_export';
 
 export type EntitlementTier = 'free' | 'pro_trial' | 'pro_yearly' | 'pro_lifetime';
 
@@ -685,6 +687,30 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
     isFree: false,
     proFeatureKey: 'screen_record',
   },
+  {
+    featureId: 'history_ocr_search',
+    label: '历史截图文字全文搜索（1,000 条自动索引）',
+    freeText: '仅搜标题',
+    proText: '按图内文字秒搜',
+    isFree: false,
+    proFeatureKey: 'offline_ocr',
+  },
+  {
+    featureId: 'cloud_upload',
+    label: '自带图床自动上传（一键复制 Markdown / HTML 链接）',
+    freeText: '—',
+    proText: 'WebDAV / 对象存储 / 自定义接口',
+    isFree: false,
+    proFeatureKey: 'cloud_upload',
+  },
+  {
+    featureId: 'operation_guide',
+    label: '多图一键生成图文操作手册（HTML / Markdown / PDF）',
+    freeText: '—',
+    proText: '完整支持',
+    isFree: false,
+    proFeatureKey: 'guide_export',
+  },
 ];
 
 export type ThemeMode = 'system' | 'light' | 'dark';
@@ -724,6 +750,61 @@ export interface CornerToastPayload {
   title: string;
   subtitle: string;
   kind: string;
+}
+
+export type ImageUploadProvider = 'none' | 'webdav' | 's3_compatible' | 'custom_http';
+export type UploadLinkFormat = 'markdown' | 'html' | 'url';
+
+export interface ImageUploadConfig {
+  enabled: boolean;
+  provider: ImageUploadProvider;
+  endpoint: string;
+  bucket: string;
+  region: string;
+  pathPrefix: string;
+  accessKeyOrUser: string;
+  publicBaseUrl: string;
+  customFormField: string;
+  customResponsePath: string;
+  customHeaderName: string;
+  pathStyle: boolean;
+  linkFormat: UploadLinkFormat;
+  autoUploadOnCapture: boolean;
+  hasSecret: boolean;
+}
+
+export interface ImageUploadResult {
+  url: string;
+  formattedLink: string;
+  format: UploadLinkFormat;
+  copiedToClipboard: boolean;
+  provider: ImageUploadProvider;
+  fileName: string;
+  byteSize: number;
+}
+
+export type OperationGuideFormat = 'html' | 'markdown' | 'pdf';
+
+export interface OperationGuideStepInput {
+  historyId: string;
+  title: string;
+  note: string;
+}
+
+export interface OperationGuideRequest {
+  title: string;
+  subtitle: string;
+  format: OperationGuideFormat;
+  steps: OperationGuideStepInput[];
+  uploadImages: boolean;
+  targetPath?: string | null;
+}
+
+export interface OperationGuideResult {
+  outputPath: string;
+  format: OperationGuideFormat;
+  stepCount: number;
+  fileSizeBytes: number;
 }
 
 export interface AppSettings {
@@ -768,6 +849,8 @@ export interface AppSettings {
   ratingPromptDismissed: boolean;
   hotkeys: HotkeyBinding[];
   beautifyConfig: BeautifyConfig;
+  autoIndexHistoryOcr: boolean;
+  imageUpload: ImageUploadConfig;
 }
 
 export type CaptureHistoryKind =
@@ -788,7 +871,22 @@ export interface CaptureHistoryItem {
   createdAt: number;
   fileSizeBytes: number;
   ocrPreview: string;
+  ocrFullText?: string;
+  ocrIndexed?: boolean;
   thumbnailPath?: string;
+}
+
+export interface HistorySearchHit {
+  item: CaptureHistoryItem;
+  score: number;
+  snippet: string;
+}
+
+export interface BatchOcrIndexResult {
+  indexedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  totalIndexed: number;
 }
 
 export interface LocalFunnelMetrics {
@@ -805,6 +903,26 @@ export interface PrivacyConsentState {
   accepted: boolean;
   version: string;
   acceptedAt: number;
+}
+
+export function createDefaultImageUploadConfig(): ImageUploadConfig {
+  return {
+    enabled: false,
+    provider: 'none',
+    endpoint: '',
+    bucket: '',
+    region: 'auto',
+    pathPrefix: 'pinshot',
+    accessKeyOrUser: '',
+    publicBaseUrl: '',
+    customFormField: 'file',
+    customResponsePath: 'data.url',
+    customHeaderName: '',
+    pathStyle: true,
+    linkFormat: 'markdown',
+    autoUploadOnCapture: false,
+    hasSecret: false,
+  };
 }
 
 export function createDefaultBeautifyConfig(): BeautifyConfig {
@@ -885,6 +1003,8 @@ export function createDefaultAppSettings(): AppSettings {
     ratingPromptDismissed: false,
     hotkeys: DEFAULT_HOTKEYS.map((h) => ({ ...h })),
     beautifyConfig: createDefaultBeautifyConfig(),
+    autoIndexHistoryOcr: true,
+    imageUpload: createDefaultImageUploadConfig(),
   };
 }
 

@@ -27,6 +27,7 @@
     beautifyActive?: boolean;
     redacting?: boolean;
     scanningQr?: boolean;
+    uploading?: boolean;
     busy?: boolean;
     onSelectTool: (tool: AnnotationToolId) => void;
     onSelectColor: (color: string) => void;
@@ -40,6 +41,7 @@
     onStartScroll: () => void;
     onStartGif: () => void;
     onStartRecord: () => void;
+    onUpload?: () => void;
     onPin: () => void;
     onSave: () => void;
     onCopy: () => void;
@@ -59,6 +61,7 @@
     beautifyActive = false,
     redacting = false,
     scanningQr = false,
+    uploading = false,
     busy = false,
     onSelectTool,
     onSelectColor,
@@ -72,6 +75,7 @@
     onStartScroll,
     onStartGif,
     onStartRecord,
+    onUpload,
     onPin,
     onSave,
     onCopy,
@@ -94,7 +98,7 @@
     { id: 'spotlight', icon: '✦', label: '聚光灯高亮', shortcut: 'S', isPro: true },
   ];
 
-  const ESTIMATED_W = 860;
+  const ESTIMATED_W = 920;
   const ESTIMATED_H = 82;
 
   const placement = $derived(
@@ -303,6 +307,21 @@
       >
         💾 保存
       </button>
+      {#if onUpload}
+        <button
+          type="button"
+          class="act-btn upload"
+          disabled={busy || uploading}
+          title={`上传截图至自建图床并自动复制链接${!isPro ? ' · Pro' : ''}`}
+          aria-label="上传截图到云端图床并自动复制链接"
+          onclick={onUpload}
+        >
+          <span>{uploading ? '上传中…' : '☁ 上传'}</span>
+          {#if !isPro}
+            <span class="mini-pro">P</span>
+          {/if}
+        </button>
+      {/if}
       <button
         type="button"
         class="act-btn pin"
@@ -475,6 +494,7 @@
   }
 
   .act-btn {
+    position: relative;
     height: 28px;
     padding: 0 10px;
     border-radius: 6px;
@@ -482,6 +502,18 @@
     font-weight: 600;
     color: #f8fafc;
     background: rgba(255, 255, 255, 0.12);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .act-btn.upload {
+    background: rgba(16, 185, 129, 0.24);
+    color: #d1fae5;
+  }
+
+  .act-btn.upload:hover:not(:disabled) {
+    background: rgba(16, 185, 129, 0.38);
   }
 
   .act-btn:hover:not(:disabled) {

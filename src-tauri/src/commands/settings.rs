@@ -76,19 +76,23 @@ pub async fn save_app_settings(
 ) -> Result<AppSettings, String> {
     let app_bg = app.clone();
     let settings_to_save = settings.clone();
-    let hotkeys_changed = tauri::async_runtime::spawn_blocking(move || {
+    let (hotkeys_changed, has_secret) = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
+        let has_secret = st.has_upload_secret();
+        let mut next = settings_to_save;
+        next.image_upload.has_secret = has_secret;
         let mut guard = st
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        let changed = guard.hotkeys != settings_to_save.hotkeys;
-        *guard = settings_to_save;
+        let changed = guard.hotkeys != next.hotkeys;
+        *guard = next;
         st.persist_settings(&guard);
-        Ok::<bool, String>(changed)
+        Ok::<(bool, bool), String>((changed, has_secret))
     })
     .await
     .map_err(|e| format!("保存设置线程异常: {e}"))??;
+    settings.image_upload.has_secret = has_secret;
 
     if hotkeys_changed {
         let updated_hotkeys = crate::apply_registered_hotkeys(&app, &state);
@@ -295,6 +299,10 @@ pub async fn accept_privacy_consent(
             st.persist_privacy_consent(&guard);
         }
         let _ = st.get_or_init_device_id();
+        let has_secret = st.has_upload_secret();
+        if let Ok(mut cfg) = st.settings.lock() {
+            cfg.image_upload.has_secret = has_secret;
+        }
         let ent = st.ensure_auto_trial_if_eligible();
         Ok::<_, String>((next, ent))
     })

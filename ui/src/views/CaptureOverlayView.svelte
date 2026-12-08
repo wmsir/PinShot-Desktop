@@ -39,6 +39,8 @@
     startScrollCapture,
     subscribeEvent,
     switchCaptureDisplay,
+    uploadCaptureBinary,
+    uploadCaptureRegion,
   } from '../lib/api';
   import { formatColorValue, formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
@@ -56,6 +58,7 @@
     type ColorCopyFormat,
     type DisplayTargetInfo,
     type EntitlementStatus,
+    type ProFeatureKey,
     type QrScanResultData,
     type RectArea,
   } from '../lib/types';
@@ -127,6 +130,7 @@
   let showBeautifyPanel = $state(false);
   let redacting = $state(false);
   let scanningQr = $state(false);
+  let uploading = $state(false);
   let actionBusy = $state(false);
   let switchingDisplay = $state(false);
   let fallbackDisplays = $state<DisplayTargetInfo[]>([]);
@@ -272,6 +276,7 @@
     textDraft = null;
     showBeautifyPanel = false;
     qrOverlay = null;
+    uploading = false;
     actionBusy = false;
     switchingDisplay = false;
     continuousPick = false;
@@ -308,6 +313,7 @@
     textDraft = null;
     qrOverlay = null;
     showBeautifyPanel = false;
+    uploading = false;
     actionBusy = false;
     switchingDisplay = false;
     continuousPick = false;
@@ -1068,7 +1074,7 @@
     showNotice('已取消选区 · 再次右键退出截图');
   }
 
-  async function requireProPreservingCapture(feature: 'unlimited_pin' | 'long_screenshot' | 'advanced_annotation' | 'offline_ocr' | 'screen_record'): Promise<boolean> {
+  async function requireProPreservingCapture(feature: ProFeatureKey): Promise<boolean> {
     if (isPro) return true;
     // Non-destructive paywall: NEVER cancel capture or wipe annotations!
     await openPaywall(feature, true);
@@ -1258,6 +1264,49 @@
     } catch (err) {
       showNotice(String(err));
     } finally {
+      actionBusy = false;
+    }
+  }
+
+  async function handleUploadCapture(): Promise<void> {
+    if (!selection || actionBusy || uploading) return;
+    if (textDraft) commitTextDraft();
+    const ok = await requireProPreservingCapture('cloud_upload');
+    if (!ok) return;
+    if (!settings.imageUpload?.enabled || settings.imageUpload.provider === 'none') {
+      showNotice('请先在主窗口「设置中心 → 云端图床」启用并保存您的图床配置');
+      return;
+    }
+    uploading = true;
+    actionBusy = true;
+    try {
+      const beautifyPayload = showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined;
+      if (annotations.length === 0 && !beautifyPayload && session?.frameId) {
+        await uploadCaptureRegion(session.frameId, computePhysicalRegionForSelection());
+      } else {
+        if (!baseCanvas) {
+          throw new Error('截图画布未就绪，请重试');
+        }
+        const exported = exportAnnotatedSelectionRgba(
+          baseCanvas,
+          selection,
+          annotations,
+          dpr,
+          imageStageRect
+        );
+        await uploadCaptureBinary({
+          bytes: exported.rgba,
+          pixelFormat: 'rgba',
+          width: exported.width,
+          height: exported.height,
+          beautify: beautifyPayload,
+        });
+      }
+      playShutterClick(settings.playShutterSound);
+    } catch (err) {
+      showNotice(`上传图床失败：${String(err)}`);
+    } finally {
+      uploading = false;
       actionBusy = false;
     }
   }
@@ -2026,6 +2075,7 @@
         beautifyActive={showBeautifyPanel}
         {redacting}
         {scanningQr}
+        {uploading}
         busy={actionBusy}
         onSelectTool={handleSelectTool}
         onSelectColor={handleSelectColor}
@@ -2045,6 +2095,7 @@
         onStartScroll={handleStartScroll}
         onStartGif={handleStartGif}
         onStartRecord={handleStartRecord}
+        onUpload={handleUploadCapture}
         onPin={() => finalizeAction('pin')}
         onSave={() => finalizeAction('save')}
         onCopy={() => finalizeAction('copy')}

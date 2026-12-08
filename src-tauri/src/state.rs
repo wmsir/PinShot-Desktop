@@ -28,7 +28,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_IN_MEMORY_FRAMES: usize = 48;
-const MAX_HISTORY_ITEMS: usize = 100;
+const MAX_HISTORY_ITEMS: usize = 1000;
 const MAX_COLOR_SWATCHES: usize = 16;
 const MAX_CRASH_ENTRIES: usize = 10;
 
@@ -38,6 +38,7 @@ const KEYRING_TRIAL_RECORD: &str = "pro_trial_record_v1";
 const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
 const KEYRING_FWPT_ACCOUNT_SESSION: &str = "fwpt_account_session_v1";
 const KEYRING_ACCOUNT_SYNC_META: &str = "fwpt_account_sync_meta_v1";
+const KEYRING_UPLOAD_SECRET: &str = "image_upload_secret_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -567,6 +568,10 @@ impl AppState {
                     item.frame_id = item.id.clone();
                 }
             }
+            if !item.ocr_preview.trim().is_empty() && item.ocr_full_text.trim().is_empty() {
+                item.ocr_full_text = item.ocr_preview.clone();
+                item.ocr_indexed = true;
+            }
         }
         let mut pin_groups: Vec<PinGroupInfo> =
             load_json_or_default(&app_data_dir.join("pin_groups.json"));
@@ -584,8 +589,13 @@ impl AppState {
             let last_seen = keyring_get_secret(KEYRING_YEARLY_LAST_SEEN, Some(&app_data_dir))
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            settings.image_upload.has_secret =
+                keyring_get_secret(KEYRING_UPLOAD_SECRET, Some(&app_data_dir))
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
             (Some(dev_id), last_seen)
         } else {
+            settings.image_upload.has_secret = false;
             (None, 0)
         };
 
@@ -700,6 +710,10 @@ impl AppState {
         let path = self.app_data_dir.join("captures").join(format!("{id}.png"));
         let png = encode_rgba_png_fast(frame).ok()?;
         fs::write(&path, &png).ok()?;
+        let trimmed_ocr = ocr_preview.trim();
+        let ocr_indexed = !trimmed_ocr.is_empty();
+        let ocr_full_text: String = trimmed_ocr.chars().take(4000).collect();
+        let ocr_short: String = trimmed_ocr.chars().take(200).collect();
         let item = CaptureHistoryItem {
             id: id.clone(),
             frame_id: id,
@@ -710,11 +724,29 @@ impl AppState {
             height: frame.height,
             created_at: now_epoch_ms(),
             file_size_bytes: png.len() as u64,
-            ocr_preview: ocr_preview.chars().take(160).collect(),
+            ocr_preview: ocr_short,
+            ocr_full_text,
+            ocr_indexed,
             thumbnail_path: None,
         };
         self.record_history_item(item.clone());
         Some(item)
+    }
+
+    pub fn update_history_ocr_text(&self, history_id: &str, full_text: &str) -> bool {
+        let trimmed = full_text.trim();
+        let full: String = trimmed.chars().take(4000).collect();
+        let preview: String = trimmed.chars().take(200).collect();
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = guard.iter_mut().find(|h| h.id == history_id) else {
+            return false;
+        };
+        item.ocr_full_text = full;
+        item.ocr_preview = preview;
+        item.ocr_indexed = true;
+        let snapshot = guard.clone();
+        self.persist_history(&snapshot);
+        true
     }
 
     /// Registers an on-disk video file for zero-copy HTTP 206 streaming via `pinshot://localhost/media/<id>`.
@@ -1175,6 +1207,46 @@ impl AppState {
         keyring_get_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn save_upload_secret(&self, secret: &str) -> Result<(), String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return Err("请先同意隐私声明后再保存图床密钥".to_string());
+        }
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            self.clear_upload_secret();
+            return Ok(());
+        }
+        keyring_set_secret(KEYRING_UPLOAD_SECRET, trimmed, Some(&self.app_data_dir))
+            .map_err(|e| format!("无法将图床密钥安全写入系统凭据库: {e}"))
+    }
+
+    pub fn load_upload_secret(&self) -> Option<String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return None;
+        }
+        keyring_get_secret(KEYRING_UPLOAD_SECRET, Some(&self.app_data_dir))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_upload_secret(&self) -> bool {
+        self.load_upload_secret().is_some()
+    }
+
+    pub fn clear_upload_secret(&self) {
+        keyring_delete_secret(KEYRING_UPLOAD_SECRET, Some(&self.app_data_dir));
     }
 
     pub fn track_funnel<F: FnOnce(&mut LocalFunnelMetrics)>(&self, updater: F) {

@@ -21,8 +21,10 @@ import {
   type AccountEntitlementsSnapshot,
   type AppSettings,
   type AudioInputDeviceInfo,
+  type BatchOcrIndexResult,
   type BeautifyConfig,
   type CaptureHistoryItem,
+  type CaptureHistoryKind,
   type CaptureMode,
   type CaptureSessionData,
   type ColorSwatchItem,
@@ -35,15 +37,20 @@ import {
   type FwptAccountProfile,
   type GifRecordingConfig,
   type GifRecordingState,
+  type HistorySearchHit,
   type HotkeyAction,
   type HotkeyBinding,
   type HotkeyRegistrationReport,
+  type ImageUploadConfig,
+  type ImageUploadResult,
   type InAppOrderSnapshot,
   type InAppOrderStatusResult,
   type LeaseHeartbeatResult,
   type LocalFunnelMetrics,
   type MultiStitchOptions,
   type OcrResultData,
+  type OperationGuideRequest,
+  type OperationGuideResult,
   type PdfPageSizeMode,
   type PiiMatchItem,
   type PinGroupInfo,
@@ -908,6 +915,91 @@ export async function exportHistoryToPdf(params: {
     pageSizeMode: params.pageSizeMode,
     targetPath: params.targetPath ?? null,
   });
+}
+
+// ---------- v1.3.0 OCR History Search, Cloud Image Upload & Operation Guide ----------
+
+export async function searchHistory(
+  query: string,
+  kind?: CaptureHistoryKind | null
+): Promise<HistorySearchHit[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HistorySearchHit[]>('search_history', {
+    query,
+    kind: kind ?? null,
+  });
+}
+
+export async function indexHistoryOcrBatch(maxItems?: number): Promise<BatchOcrIndexResult> {
+  if (!isTauriRuntime()) {
+    return { indexedCount: 0, skippedCount: 0, failedCount: 0, totalIndexed: 0 };
+  }
+  return invoke<BatchOcrIndexResult>('index_history_ocr_batch', {
+    maxItems: maxItems ?? null,
+  });
+}
+
+export async function exportOperationGuide(
+  request: OperationGuideRequest
+): Promise<OperationGuideResult> {
+  return invoke<OperationGuideResult>('export_operation_guide', {
+    request: {
+      ...request,
+      targetPath: request.targetPath ?? null,
+    },
+  });
+}
+
+export async function saveImageUploadConfig(
+  config: ImageUploadConfig,
+  secret?: string | null,
+  clearSecret?: boolean
+): Promise<ImageUploadConfig> {
+  if (!isTauriRuntime()) {
+    return {
+      ...config,
+      hasSecret: clearSecret ? false : Boolean(secret?.trim()) || config.hasSecret,
+    };
+  }
+  return invoke<ImageUploadConfig>('save_image_upload_config', {
+    config,
+    secret: secret ?? null,
+    clearSecret: clearSecret ?? null,
+  });
+}
+
+export async function testImageUploadConfig(): Promise<ImageUploadResult> {
+  return invoke<ImageUploadResult>('test_image_upload_config');
+}
+
+export async function uploadHistoryItem(historyId: string): Promise<ImageUploadResult> {
+  return invoke<ImageUploadResult>('upload_history_item', { historyId });
+}
+
+export async function uploadCaptureRegion(
+  frameId: string,
+  cropRect: RectArea
+): Promise<ImageUploadResult> {
+  return invoke<ImageUploadResult>('upload_capture_region', { frameId, cropRect });
+}
+
+export async function uploadCaptureBinary(params: {
+  bytes: Uint8Array;
+  pixelFormat: BinaryPixelFormat;
+  width?: number;
+  height?: number;
+  beautify?: BeautifyConfig;
+}): Promise<ImageUploadResult> {
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat: params.pixelFormat,
+      width: params.width ?? null,
+      height: params.height ?? null,
+      beautify: params.beautify ?? null,
+    },
+    params.bytes
+  );
+  return invoke<ImageUploadResult>('upload_capture_binary', packed);
 }
 
 // ---------- License, Trial & Paywall ----------

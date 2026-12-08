@@ -6,21 +6,25 @@ use crate::commands::capture::{
 use crate::commands::pin::create_and_open_pin;
 use crate::state::AppState;
 use crate::windows;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::{
     decode_qr_from_rgba, detect_pii_in_ocr_blocks, encode_rgba_frames_to_pdf,
-    format_export_file_name, render_beautified_rgba, stitch_rgba_frames, BeautifyConfig,
-    CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, MultiStitchOptions, OcrResultData,
-    PdfExportOptions, PdfPageSizeMode, PiiMatchItem, PinWindowMeta, ProFeatureKey,
-    QrScanResultData, RectArea, MAX_PDF_PAGES,
+    format_export_file_name, match_history_item, render_beautified_rgba,
+    render_operation_guide_html, render_operation_guide_markdown, sanitize_filename_segment,
+    stitch_rgba_frames, BatchOcrIndexResult, BeautifyConfig, CaptureHistoryItem,
+    CaptureHistoryKind, CaptureSessionData, GuideStepRenderInput, HistorySearchHit,
+    ImageUploadProvider, MultiStitchOptions, OcrResultData, OperationGuideFormat,
+    OperationGuideRequest, OperationGuideResult, PdfExportOptions, PdfPageSizeMode, PiiMatchItem,
+    PinWindowMeta, ProFeatureKey, QrScanResultData, RectArea, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
     copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text, crop_rgba,
-    decode_image_bytes, decode_image_file, recognize_rgba_offline, save_bytes_to_download_dir,
-    RgbaFrame,
+    decode_image_bytes, decode_image_file, encode_rgba_png_fast, pinshot_download_dir,
+    recognize_rgba_offline, resolve_unique_file_path, save_bytes_to_download_dir, RgbaFrame,
 };
 use serde::Deserialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -892,4 +896,423 @@ pub async fn export_history_to_pdf(
         "success",
     );
     Ok(saved_path)
+}
+
+/// Searches local capture history by title, filename, and (when Pro is active) indexed full-text OCR content.
+#[tauri::command]
+pub async fn search_history(
+    app: AppHandle,
+    query: String,
+    kind: Option<CaptureHistoryKind>,
+) -> Result<Vec<HistorySearchHit>, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<HistorySearchHit>, String> {
+        let st = app_bg.state::<AppState>();
+        let include_ocr_text = st.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr);
+        let items = st
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?
+            .clone();
+
+        let mut hits: Vec<HistorySearchHit> = Vec::new();
+        for item in items {
+            if let Some(filter_kind) = kind {
+                if item.kind != filter_kind {
+                    continue;
+                }
+            }
+            if let Some((score, snippet)) = match_history_item(
+                &item.title,
+                &item.ocr_preview,
+                &item.ocr_full_text,
+                &item.file_path,
+                &query,
+                include_ocr_text,
+            ) {
+                hits.push(HistorySearchHit {
+                    item,
+                    score,
+                    snippet,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.item.created_at.cmp(&a.item.created_at))
+        });
+        Ok(hits)
+    })
+    .await
+    .map_err(|e| format!("搜索历史记录线程异常: {e}"))?
+}
+
+/// Batch-indexes unindexed image history items using local native offline OCR (Pro-gated on `OfflineOcr`).
+#[tauri::command]
+pub async fn index_history_ocr_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    max_items: Option<u32>,
+) -> Result<BatchOcrIndexResult, String> {
+    ensure_ocr_pro_or_paywall(
+        &app,
+        &state,
+        false,
+        "历史截图全文文字索引为专业版功能，请先升级专业版",
+    )
+    .await?;
+
+    let limit = max_items.unwrap_or(30).clamp(1, 100) as usize;
+    let app_bg = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<BatchOcrIndexResult, String> {
+        let st = app_bg.state::<AppState>();
+        let items = st
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?
+            .clone();
+
+        let mut indexed_count: u32 = 0;
+        let mut skipped_count: u32 = 0;
+        let mut failed_count: u32 = 0;
+        let mut processed: usize = 0;
+
+        for item in items {
+            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
+                || item.file_path.is_empty()
+            {
+                continue;
+            }
+            if item.ocr_indexed {
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            }
+            if processed >= limit {
+                break;
+            }
+            processed += 1;
+
+            match decode_image_file(Path::new(&item.file_path))
+                .and_then(|frame| recognize_rgba_offline(&frame, &item.id))
+            {
+                Ok(ocr) => {
+                    if st.update_history_ocr_text(&item.id, &ocr.full_text) {
+                        indexed_count = indexed_count.saturating_add(1);
+                    } else {
+                        failed_count = failed_count.saturating_add(1);
+                    }
+                }
+                Err(_) => {
+                    failed_count = failed_count.saturating_add(1);
+                }
+            }
+        }
+
+        let total_indexed = st
+            .history
+            .lock()
+            .map(|guard| guard.iter().filter(|h| h.ocr_indexed).count() as u32)
+            .unwrap_or(0);
+
+        Ok(BatchOcrIndexResult {
+            indexed_count,
+            skipped_count,
+            failed_count,
+            total_indexed,
+        })
+    })
+    .await
+    .map_err(|e| format!("批量建立文字索引线程异常: {e}"))??;
+
+    if result.indexed_count > 0 {
+        let _ = app.emit("history-updated", true);
+    }
+    Ok(result)
+}
+
+struct LoadedGuideStep {
+    step_number: u32,
+    title: String,
+    note: String,
+    frame: RgbaFrame,
+}
+
+/// Exports 1..=50 ordered screenshot steps into a polished HTML5 manual, Markdown SOP
+/// (with local relative assets or cloud image links), or paginated A4 PDF (Pro-gated on `GuideExport`).
+#[tauri::command]
+pub async fn export_operation_guide(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: OperationGuideRequest,
+) -> Result<OperationGuideResult, String> {
+    if !check_pro_feature_async(&app, ProFeatureKey::GuideExport).await? {
+        let app_pw = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            app_pw
+                .state::<AppState>()
+                .track_paywall_view(Some(ProFeatureKey::GuideExport));
+        })
+        .await;
+        if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+            *trig = Some(ProFeatureKey::GuideExport);
+        }
+        let _ = windows::open_paywall_window(&app);
+        return Err("一键生成图文操作手册为专业版功能，请先升级专业版".to_string());
+    }
+
+    if request.steps.is_empty() {
+        return Err("请至少选择 1 张截图生成操作手册".to_string());
+    }
+    if request.steps.len() > MAX_PDF_PAGES {
+        return Err(format!("单次最多支持导出 {MAX_PDF_PAGES} 个步骤"));
+    }
+
+    let items = state
+        .history
+        .lock()
+        .map_err(|_| "history lock poisoned".to_string())?
+        .clone();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let req_steps = request.steps.clone();
+    let req_format = request.format;
+    let req_target_path = request.target_path.clone();
+    let filename_template = settings.filename_template.clone();
+
+    let (loaded_steps, output_path) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(Vec<LoadedGuideStep>, PathBuf), String> {
+            let mut loaded: Vec<LoadedGuideStep> = Vec::with_capacity(req_steps.len());
+            for step_in in req_steps {
+                let Some(item) = items.iter().find(|h| h.id == step_in.history_id) else {
+                    continue;
+                };
+                if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
+                    || item.file_path.is_empty()
+                {
+                    continue;
+                }
+                let frame = decode_image_file(Path::new(&item.file_path))
+                    .map_err(|e| format!("读取步骤图片失败: {e}"))?;
+                let step_number = (loaded.len() + 1) as u32;
+                let title = if step_in.title.trim().is_empty() {
+                    if item.title.trim().is_empty() {
+                        format!("步骤 {step_number}")
+                    } else {
+                        item.title.trim().to_string()
+                    }
+                } else {
+                    step_in.title.trim().to_string()
+                };
+                loaded.push(LoadedGuideStep {
+                    step_number,
+                    title,
+                    note: step_in.note.trim().to_string(),
+                    frame,
+                });
+            }
+            if loaded.is_empty() {
+                return Err("所选步骤中不包含可用的图片素材".to_string());
+            }
+
+            let ext = match req_format {
+                OperationGuideFormat::Html => "html",
+                OperationGuideFormat::Markdown => "md",
+                OperationGuideFormat::Pdf => "pdf",
+            };
+            let output_path = if let Some(explicit) = req_target_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let pb = PathBuf::from(explicit);
+                if let Some(parent) = pb.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                }
+                pb
+            } else {
+                let dir = pinshot_download_dir().map_err(|e| format!("解析下载目录失败: {e}"))?;
+                let base = format_export_file_name(&filename_template, "Guide", None, None);
+                resolve_unique_file_path(&dir, &format!("{base}.{ext}"))
+            };
+            Ok((loaded, output_path))
+        },
+    )
+    .await
+    .map_err(|e| format!("准备操作手册素材线程异常: {e}"))??;
+
+    let step_count = loaded_steps.len() as u32;
+    let doc_title = request.title.clone();
+    let doc_subtitle = request.subtitle.clone();
+    let date_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+    let file_size_bytes = match request.format {
+        OperationGuideFormat::Html => {
+            let out_path = output_path.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+                let mut render_steps: Vec<GuideStepRenderInput> =
+                    Vec::with_capacity(loaded_steps.len());
+                for step in loaded_steps {
+                    let png = encode_rgba_png_fast(&step.frame)
+                        .map_err(|e| format!("编码步骤图片失败: {e}"))?;
+                    let b64 = BASE64_STANDARD.encode(&png);
+                    render_steps.push(GuideStepRenderInput {
+                        step_number: step.step_number,
+                        title: step.title,
+                        note: step.note,
+                        image_src: format!("data:image/png;base64,{b64}"),
+                        width: step.frame.width,
+                        height: step.frame.height,
+                    });
+                }
+                let html = render_operation_guide_html(
+                    &doc_title,
+                    &doc_subtitle,
+                    &date_str,
+                    &render_steps,
+                );
+                let bytes = html.as_bytes();
+                fs::write(&out_path, bytes).map_err(|e| format!("写入 HTML 操作手册失败: {e}"))?;
+                Ok(bytes.len() as u64)
+            })
+            .await
+            .map_err(|e| format!("导出 HTML 操作手册线程异常: {e}"))??
+        }
+        OperationGuideFormat::Markdown => {
+            let can_upload = request.upload_images
+                && settings.image_upload.enabled
+                && settings.image_upload.provider != ImageUploadProvider::None
+                && check_pro_feature_async(&app, ProFeatureKey::CloudUpload)
+                    .await
+                    .unwrap_or(false);
+
+            if can_upload {
+                let mut render_steps: Vec<GuideStepRenderInput> =
+                    Vec::with_capacity(loaded_steps.len());
+                for step in loaded_steps {
+                    let uploaded = crate::commands::upload::upload_rgba_for_guide(
+                        &app,
+                        &step.frame,
+                        &format!("GuideStep{:02}", step.step_number),
+                    )
+                    .await?;
+                    render_steps.push(GuideStepRenderInput {
+                        step_number: step.step_number,
+                        title: step.title,
+                        note: step.note,
+                        image_src: uploaded.url,
+                        width: step.frame.width,
+                        height: step.frame.height,
+                    });
+                }
+                let out_path = output_path.clone();
+                tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+                    let md = render_operation_guide_markdown(
+                        &doc_title,
+                        &doc_subtitle,
+                        &date_str,
+                        &render_steps,
+                    );
+                    let bytes = md.as_bytes();
+                    fs::write(&out_path, bytes)
+                        .map_err(|e| format!("写入 Markdown 操作手册失败: {e}"))?;
+                    Ok(bytes.len() as u64)
+                })
+                .await
+                .map_err(|e| format!("写入 Markdown 操作手册线程异常: {e}"))??
+            } else {
+                let out_path = output_path.clone();
+                tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+                    let raw_stem = out_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("guide");
+                    let clean_stem: String = sanitize_filename_segment(raw_stem)
+                        .chars()
+                        .map(|c| if c.is_whitespace() || c == '.' { '_' } else { c })
+                        .collect();
+                    let safe_stem = if clean_stem.is_empty() {
+                        "guide".to_string()
+                    } else {
+                        clean_stem
+                    };
+                    let assets_folder_name = format!("{safe_stem}_assets");
+                    let parent_dir = out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let assets_dir = parent_dir.join(&assets_folder_name);
+                    fs::create_dir_all(&assets_dir)
+                        .map_err(|e| format!("创建操作手册图片目录失败: {e}"))?;
+
+                    let mut render_steps: Vec<GuideStepRenderInput> =
+                        Vec::with_capacity(loaded_steps.len());
+                    for step in loaded_steps {
+                        let png = encode_rgba_png_fast(&step.frame)
+                            .map_err(|e| format!("编码步骤图片失败: {e}"))?;
+                        let img_file = format!("step_{:02}.png", step.step_number);
+                        fs::write(assets_dir.join(&img_file), &png)
+                            .map_err(|e| format!("保存步骤图片失败: {e}"))?;
+                        render_steps.push(GuideStepRenderInput {
+                            step_number: step.step_number,
+                            title: step.title,
+                            note: step.note,
+                            image_src: format!("./{assets_folder_name}/{img_file}"),
+                            width: step.frame.width,
+                            height: step.frame.height,
+                        });
+                    }
+                    let md = render_operation_guide_markdown(
+                        &doc_title,
+                        &doc_subtitle,
+                        &date_str,
+                        &render_steps,
+                    );
+                    let bytes = md.as_bytes();
+                    fs::write(&out_path, bytes)
+                        .map_err(|e| format!("写入 Markdown 操作手册失败: {e}"))?;
+                    Ok(bytes.len() as u64)
+                })
+                .await
+                .map_err(|e| format!("导出 Markdown 操作手册线程异常: {e}"))??
+            }
+        }
+        OperationGuideFormat::Pdf => {
+            let out_path = output_path.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+                let frames: Vec<(u32, u32, Vec<u8>)> = loaded_steps
+                    .into_iter()
+                    .map(|s| (s.frame.width, s.frame.height, s.frame.rgba))
+                    .collect();
+                let opts = PdfExportOptions {
+                    page_size_mode: PdfPageSizeMode::A4Portrait,
+                    ..PdfExportOptions::default()
+                };
+                let pdf_bytes = encode_rgba_frames_to_pdf(&frames, &opts)?;
+                fs::write(&out_path, &pdf_bytes)
+                    .map_err(|e| format!("写入 PDF 操作手册失败: {e}"))?;
+                Ok(pdf_bytes.len() as u64)
+            })
+            .await
+            .map_err(|e| format!("导出 PDF 操作手册线程异常: {e}"))??
+        }
+    };
+
+    let output_path_str = output_path.to_string_lossy().into_owned();
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        "操作手册已导出",
+        &format!("共 {step_count} 个步骤 · {output_path_str}"),
+        "success",
+    );
+
+    Ok(OperationGuideResult {
+        output_path: output_path_str,
+        format: request.format,
+        step_count,
+        file_size_bytes,
+    })
 }

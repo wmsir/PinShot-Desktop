@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.2.0）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.0）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
@@ -27,6 +27,9 @@ pinshot-desktop/
 │   │       ├── filename.rs     # 自定义命名模板展开与非法文件名字符清理
 │   │       ├── http_range.rs   # 纯 Rust HTTP Byte-Range 解析器（支撑 HTTP 206 MP4 拖拽播放）
 │   │       ├── pdf_export.rs   # 纯 Rust 多页 PDF 1.4 导出器（1..=50 页 /DCTDecode + 精确字节偏移 xref，支持自适应与 A4）
+│   │       ├── history_search.rs # 纯 Rust Unicode 安全全文搜字引擎与关键词上下文片段提取
+│   │       ├── upload.rs       # 纯 Rust RFC 2104 HMAC-SHA256 / AWS SigV4 (S3/OSS/COS/R2) / WebDAV / 自定义图床与链接格式化
+│   │       ├── guide_export.rs # 纯 Rust 图文操作手册生成器（响应式单文件 HTML5 + Markdown SOP + XSS/URL 安全过滤）
 │   │       └── license.rs      # Ed25519 离线授权验签 + 7 天自动防回拨试用评估 + 日志脱敏 mask_sensitive_id
 │   ├── pinshot-platform/       # OS 原生能力适配层（按 target_os 条件编译）
 │   │   └── src/
@@ -94,7 +97,7 @@ pinshot-desktop/
 
 ## 4. 商业分层、Ed25519 离线授权与隐私设计
 
-- **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 **5 张**置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、高清录屏与转码/GIF/多图拼图。
+- **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 **5 张**置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、1,000 条历史全文搜字、个人图床一键直传（WebDAV / S3 兼容 / 自定义 HTTP，密钥严格存 OS Keyring）、一键图文操作手册导出（HTML / Markdown / PDF）以及高清录屏与转码/GIF/多图拼图。
 - **7 天自动全功能试用**：首次同意隐私协议或已同意用户首次升级启动时自动激活（`ensure_auto_trial_if_eligible`），通过 `keyring` 持久化至 Windows 凭据管理器 / macOS 钥匙串防止卸载重置，配合 5 分钟单调时钟水印防回拨检测。
 - **Ed25519 离线授权、免登录访客下单与 FWPT 账号绑定（`server/license_server.mjs`，`https://fwpt.cn/pinshot-api`）**：
   - **免登录应用内下单与自动轮询激活**：支持 `create_in_app_order` + `poll_in_app_order_status` 在应用内零登录创建微信/支付宝订单，凭一次性 `guestAccessToken`（`X-Order-Token`）轮询确认并在支付完成后自动激活本机；也支持本机回环回调完成 FWPT 账号登录、归集独立授权码与远程解绑旧设备。

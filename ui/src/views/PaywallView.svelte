@@ -82,6 +82,14 @@
       title: '高清录屏、快速压缩与区域 GIF',
       value: '零插件直出高清 MP4 与区域 GIF 动图，支持多屏选择、实时音量条与多图拼图。',
     },
+    cloud_upload: {
+      title: '自带云端图床自动上传（Markdown / HTML 链接）',
+      value: '直连您的 WebDAV、对象存储或自定义图床，截图完成即自动上传并复制 Markdown / HTML 链接，密钥仅存于本机钥匙串。',
+    },
+    guide_export: {
+      title: '多图一键生成图文操作手册（HTML / Markdown / PDF）',
+      value: '将多张操作截图编排为带步骤编号、说明与目录的高清操作指南，一键导出单文件 HTML、Markdown 或分页 PDF。',
+    },
   };
 
   onMount(() => {

@@ -27,6 +27,7 @@
     enableSystemFfmpeg,
     exitApplication,
     exportHistoryToPdf,
+    exportOperationGuide,
     frameUrl,
     getActiveQrResult,
     getAppSettings,
@@ -40,6 +41,7 @@
     getPlatformPermissions,
     getPrivacyConsent,
     heartbeatRefreshLease,
+    indexHistoryOcrBatch,
     installAppUpdate,
     installFfmpegPlugin,
     isTauriRuntime,
@@ -67,6 +69,8 @@
     resolveSaveTargetPath,
     runOcrOnFrame,
     saveAppSettings,
+    saveImageUploadConfig,
+    searchHistory,
     setAutostartEnabled,
     setPinClickThrough,
     startCapture,
@@ -74,11 +78,13 @@
     stitchHistoryItems,
     subscribeEvent,
     syncFwptAccountLicense,
+    testImageUploadConfig,
     toggleAllPinsVisibility,
     togglePinGroupVisibility,
     unbindAccountDevice,
     uninstallFfmpegPlugin,
     updateHotkeyBinding,
+    uploadHistoryItem,
     withdrawPrivacyConsent,
     type PlatformPermissions,
   } from '../lib/api';
@@ -103,6 +109,7 @@
     APP_VERSION,
     DEFAULT_PIN_GROUP_ID,
     LANDING_PAGE_URL,
+    SUPPORT_EMAIL,
     TRIAL_DURATION_DAYS,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
@@ -113,17 +120,21 @@
     type AppSettings,
     type AudioInputDeviceInfo,
     type CaptureHistoryItem,
+    type CaptureHistoryKind,
     type ColorCopyFormat,
     type ColorSwatchItem,
     type DisplayTargetInfo,
     type EntitlementStatus,
     type FfmpegPluginStatus,
     type FwptAccountProfile,
+    type HistorySearchHit,
     type HotkeyAction,
     type HotkeyBinding,
     type HotkeyRegistrationReport,
+    type ImageUploadConfig,
     type LocalFunnelMetrics,
     type MultiStitchDirection,
+    type OperationGuideRequest,
     type PdfPageSizeMode,
     type PinGroupInfo,
     type PinWindowMeta,
@@ -187,6 +198,11 @@
   let showOnboarding = $state(false);
   let stitching = $state(false);
   let exportingPdf = $state(false);
+  let indexingOcr = $state(false);
+  let exportingGuide = $state(false);
+  let uploadingHistoryId = $state<string | null>(null);
+  let savingUploadConfig = $state(false);
+  let testingUploadConfig = $state(false);
   let installingFfmpeg = $state(false);
   let detectingFfmpeg = $state(false);
   let hotkeyReports = $state<HotkeyRegistrationReport[]>([]);
@@ -624,6 +640,133 @@
       notify(`导出 PDF 失败：${errText(err)}`);
     } finally {
       exportingPdf = false;
+    }
+  }
+
+  async function handleSearchHistory(
+    query: string,
+    kind: CaptureHistoryKind | null
+  ): Promise<HistorySearchHit[]> {
+    return searchHistory(query, kind);
+  }
+
+  async function handleBatchIndexOcr(): Promise<void> {
+    if (indexingOcr) return;
+    indexingOcr = true;
+    try {
+      const res = await indexHistoryOcrBatch(50);
+      history = await listHistory();
+      notify(
+        res.indexedCount > 0
+          ? `已为 ${res.indexedCount} 张截图建立文字索引（累计已索引 ${res.totalIndexed} 张）`
+          : `所有历史截图文字索引已就绪（共 ${res.totalIndexed} 张）`
+      );
+    } catch (err) {
+      notify(errText(err));
+    } finally {
+      indexingOcr = false;
+    }
+  }
+
+  async function handleUploadHistoryItem(item: CaptureHistoryItem): Promise<void> {
+    if (uploadingHistoryId) return;
+    uploadingHistoryId = item.id;
+    try {
+      const res = await uploadHistoryItem(item.id);
+      const fmtName = res.format === 'markdown' ? 'Markdown' : res.format === 'html' ? 'HTML' : '图片链接';
+      notify(`☁ 已上传至图床并复制 ${fmtName} 链接`);
+    } catch (err) {
+      notify(`上传图床失败：${errText(err)}`);
+    } finally {
+      uploadingHistoryId = null;
+    }
+  }
+
+  async function handleExportOperationGuide(request: OperationGuideRequest): Promise<boolean> {
+    if (exportingGuide) return false;
+    exportingGuide = true;
+    try {
+      if (!entitlement.isPro) {
+        await exportOperationGuide(request);
+        return false;
+      }
+      const ext = request.format === 'markdown' ? 'md' : request.format;
+      const filterName =
+        request.format === 'html'
+          ? 'HTML 操作手册'
+          : request.format === 'markdown'
+            ? 'Markdown 操作手册'
+            : 'PDF 操作手册';
+      const baseName = previewFilenameTemplate(settings.filenameTemplate, 'guide');
+      const targetPath = await resolveSaveTargetPath(
+        settings.autoSaveToDownloadDir,
+        baseName,
+        ext,
+        filterName
+      );
+      if (targetPath === null) {
+        return false;
+      }
+      const res = await exportOperationGuide({
+        ...request,
+        targetPath,
+      });
+      notify(`📘 已生成 ${res.stepCount} 步图文操作手册至 ${res.outputPath}`);
+      return true;
+    } catch (err) {
+      notify(`生成操作手册失败：${errText(err)}`);
+      return false;
+    } finally {
+      exportingGuide = false;
+    }
+  }
+
+  async function handleSaveUploadConfig(
+    config: ImageUploadConfig,
+    secret?: string | null,
+    clearSecret?: boolean
+  ): Promise<boolean> {
+    savingUploadConfig = true;
+    try {
+      const saved = await saveImageUploadConfig(config, secret, clearSecret);
+      settings = { ...settings, imageUpload: saved };
+      notify(clearSecret ? '已清除图床密钥并保存配置' : '云端图床配置已安全保存');
+      return true;
+    } catch (err) {
+      notify(`保存图床配置失败：${errText(err)}`);
+      return false;
+    } finally {
+      savingUploadConfig = false;
+    }
+  }
+
+  async function handleTestUploadConfig(): Promise<void> {
+    testingUploadConfig = true;
+    try {
+      const res = await testImageUploadConfig();
+      notify(
+        res.copiedToClipboard
+          ? `✓ 图床连接测试成功，已复制测试链接：${res.url}`
+          : `✓ 图床连接测试成功！返回地址：${res.url}`
+      );
+    } catch (err) {
+      notify(`图床测试失败：${errText(err)}`);
+    } finally {
+      testingUploadConfig = false;
+    }
+  }
+
+  async function handleDiagnosticEmailFeedback(): Promise<void> {
+    try {
+      await copySupportDiagnostics();
+      const subject = encodeURIComponent(`瞬贴 PinShot v${APP_VERSION} 使用反馈与问题诊断`);
+      const body = encodeURIComponent(
+        '问题描述：\n（请在此简要描述您遇到的问题或功能建议）\n\n---\n脱敏环境诊断报告已自动复制到您的剪贴板，请直接按 Ctrl+V / Cmd+V 粘贴到此处发送。'
+      );
+      await openExternalUrl(`mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`);
+      notify('已复制脱敏诊断报告并打开邮件反馈窗口（粘贴即可发送）');
+    } catch (err) {
+      notify(`启动邮件反馈失败：${errText(err)}`);
     }
   }
 
@@ -1600,8 +1743,12 @@
       <HistoryTab
         items={history}
         isPro={entitlement.isPro}
+        uploadEnabled={Boolean(settings.imageUpload?.enabled && settings.imageUpload.provider !== 'none')}
         {stitching}
         {exportingPdf}
+        {indexingOcr}
+        {exportingGuide}
+        uploadingId={uploadingHistoryId}
         {frameUrl}
         onOpenLocalImage={handlePickLocalImage}
         onCopyItem={async (item) => {
@@ -1632,6 +1779,7 @@
             notify(errText(err));
           }
         }}
+        onUploadItem={handleUploadHistoryItem}
         onOpenVideoStudio={async (item) => {
           try {
             await openVideoExportStudio(item.filePath);
@@ -1658,10 +1806,15 @@
         }}
         onMultiStitch={handleMultiStitch}
         onExportPdf={handleExportPdf}
+        onSearchHistory={handleSearchHistory}
+        onBatchIndexOcr={handleBatchIndexOcr}
+        onExportGuide={handleExportOperationGuide}
+        onOpenProTab={() => (activeTab = 'pro')}
       />
     {:else if activeTab === 'settings'}
       <SettingsTab
         {settings}
+        isPro={entitlement.isPro}
         {ffmpegStatus}
         {hotkeyReports}
         {audioInputDevices}
@@ -1670,6 +1823,8 @@
         {detectingFfmpeg}
         {checkingUpdate}
         {installingUpdate}
+        {savingUploadConfig}
+        {testingUploadConfig}
         {updateResult}
         onUpdateSettings={handleUpdateSettings}
         onUpdateHotkey={handleUpdateHotkey}
@@ -1681,6 +1836,8 @@
         onEnableSystemFfmpeg={handleEnableSystemFfmpeg}
         onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
+        onSaveUploadConfig={handleSaveUploadConfig}
+        onTestUploadConfig={handleTestUploadConfig}
         onCheckUpdate={handleCheckUpdate}
         onInstallUpdate={handleInstallUpdate}
         onReplayOnboarding={() => (showOnboarding = true)}
@@ -1692,6 +1849,7 @@
             notify(errText(err));
           }
         }}
+        onDiagnosticEmailFeedback={handleDiagnosticEmailFeedback}
         onWithdrawConsent={async () => {
           await withdrawPrivacyConsent();
           consent = await getPrivacyConsent();

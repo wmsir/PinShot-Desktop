@@ -529,6 +529,8 @@ pub async fn stop_gif_recording(
             created_at: now_epoch_ms(),
             file_size_bytes: size,
             ocr_preview: String::new(),
+            ocr_full_text: String::new(),
+            ocr_indexed: false,
             thumbnail_path: None,
         };
         st.record_history_item(item);
@@ -830,6 +832,8 @@ pub async fn stop_screen_recording(
             created_at: now_epoch_ms(),
             file_size_bytes: probe.file_size_bytes,
             ocr_preview: String::new(),
+            ocr_full_text: String::new(),
+            ocr_indexed: false,
             thumbnail_path: if cover_path_str.is_empty() {
                 None
             } else {
@@ -1204,6 +1208,8 @@ pub async fn convert_active_video_to_gif(
             created_at: now_epoch_ms(),
             file_size_bytes: size,
             ocr_preview: String::new(),
+            ocr_full_text: String::new(),
+            ocr_indexed: false,
             thumbnail_path: None,
         });
 
@@ -1270,6 +1276,8 @@ pub async fn convert_video_segment_to_gif(
             created_at: now_epoch_ms(),
             file_size_bytes: size,
             ocr_preview: String::new(),
+            ocr_full_text: String::new(),
+            ocr_indexed: false,
             thumbnail_path: None,
         });
 

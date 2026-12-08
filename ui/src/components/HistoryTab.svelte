@@ -1,49 +1,88 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     formatFileSize,
     type CaptureHistoryItem,
     type CaptureHistoryKind,
+    type HistorySearchHit,
     type MultiStitchDirection,
+    type OperationGuideFormat,
+    type OperationGuideRequest,
     type PdfPageSizeMode,
   } from '../lib/types';
 
   interface Props {
     items: CaptureHistoryItem[];
     isPro: boolean;
+    uploadEnabled?: boolean;
     stitching?: boolean;
     exportingPdf?: boolean;
+    indexingOcr?: boolean;
+    exportingGuide?: boolean;
+    uploadingId?: string | null;
     onOpenLocalImage: () => void;
     onCopyItem: (item: CaptureHistoryItem) => void;
     onPinItem: (item: CaptureHistoryItem) => void;
     onOcrItem: (item: CaptureHistoryItem) => void;
+    onUploadItem?: (item: CaptureHistoryItem) => void;
     onOpenVideoStudio: (item: CaptureHistoryItem) => void;
     onReAnnotateItem: (item: CaptureHistoryItem) => void;
     onDeleteItem: (item: CaptureHistoryItem) => void;
     onClearAll: () => void;
     onMultiStitch: (itemIds: string[], direction: MultiStitchDirection, gapPx: number) => void;
     onExportPdf?: (itemIds: string[], pageSizeMode: PdfPageSizeMode) => void;
+    onSearchHistory?: (
+      query: string,
+      kind: CaptureHistoryKind | null
+    ) => Promise<HistorySearchHit[]>;
+    onBatchIndexOcr?: () => void;
+    onExportGuide?: (request: OperationGuideRequest) => Promise<boolean> | void;
+    onOpenProTab?: () => void;
     frameUrl: (frameId: string) => string;
   }
 
   let {
     items,
     isPro,
+    uploadEnabled = false,
     stitching = false,
     exportingPdf = false,
+    indexingOcr = false,
+    exportingGuide = false,
+    uploadingId = null,
     onOpenLocalImage,
     onCopyItem,
     onPinItem,
     onOcrItem,
+    onUploadItem,
     onOpenVideoStudio,
     onReAnnotateItem,
     onDeleteItem,
     onClearAll,
     onMultiStitch,
     onExportPdf,
+    onSearchHistory,
+    onBatchIndexOcr,
+    onExportGuide,
+    onOpenProTab,
     frameUrl,
   }: Props = $props();
 
   type FilterKind = 'all' | CaptureHistoryKind;
+
+  interface GuideStepDraft {
+    historyId: string;
+    frameId: string;
+    width: number;
+    height: number;
+    title: string;
+    note: string;
+  }
+
+  interface HighlightSegment {
+    text: string;
+    match: boolean;
+  }
 
   const FILTERS: Array<{ id: FilterKind; label: string }> = [
     { id: 'all', label: '全部' },
@@ -54,25 +93,133 @@
     { id: 'recording', label: '高清录屏' },
   ];
 
+  const GUIDE_FORMATS: Array<{ id: OperationGuideFormat; label: string; hint: string }> = [
+    { id: 'html', label: '🌐 单文件高清 HTML', hint: '离线自包含高清图片与目录，微信 / 飞书直接发给同事打开' },
+    { id: 'markdown', label: '📝 Markdown 文档', hint: '标准步骤文档，适配飞书 / 语雀 / Notion / GitHub' },
+    { id: 'pdf', label: '📄 分页 PDF', hint: 'A4 纵向分页排版，适合正式汇报、打印与归档' },
+  ];
+
   let activeFilter = $state<FilterKind>('all');
   let keyword = $state('');
+  let searching = $state(false);
+  let remoteHits = $state<HistorySearchHit[] | null>(null);
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+
   let stitchMode = $state(false);
   let selectedIds = $state<string[]>([]);
   let stitchDirection = $state<MultiStitchDirection>('vertical');
   let stitchGapPx = $state(12);
   let pdfPageSizeMode = $state<PdfPageSizeMode>('a4_portrait');
 
-  const filteredItems = $derived.by(() => {
-    const kw = keyword.trim().toLowerCase();
-    return items.filter((item) => {
-      if (activeFilter !== 'all' && item.kind !== activeFilter) return false;
-      if (kw.length > 0) {
-        const hay = `${item.title} ${item.ocrPreview} ${item.filePath}`.toLowerCase();
-        if (!hay.includes(kw)) return false;
-      }
-      return true;
-    });
+  // Operation Guide Builder Modal State
+  let guideModalOpen = $state(false);
+  let guideTitle = $state('');
+  let guideSubtitle = $state('');
+  let guideFormat = $state<OperationGuideFormat>('html');
+  let guideUploadImages = $state(false);
+  let guideSteps = $state<GuideStepDraft[]>([]);
+
+  const totalImageCount = $derived(items.filter((it) => isImageKind(it.kind)).length);
+  const indexedImageCount = $derived(
+    items.filter((it) => isImageKind(it.kind) && Boolean(it.ocrIndexed || it.ocrPreview)).length
+  );
+  const unindexedImageCount = $derived(Math.max(0, totalImageCount - indexedImageCount));
+
+  $effect(() => {
+    const q = keyword.trim();
+    const filter = activeFilter;
+    const itemCount = items.length;
+    void itemCount;
+
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+
+    if (!q || !onSearchHistory) {
+      remoteHits = null;
+      searching = false;
+      return;
+    }
+
+    const seq = ++searchSeq;
+    searching = true;
+    searchTimer = setTimeout(() => {
+      const kindArg: CaptureHistoryKind | null = filter === 'all' ? null : filter;
+      void onSearchHistory(q, kindArg)
+        .then((hits) => {
+          if (seq === searchSeq) {
+            remoteHits = hits;
+          }
+        })
+        .catch(() => {
+          if (seq === searchSeq) {
+            remoteHits = null;
+          }
+        })
+        .finally(() => {
+          if (seq === searchSeq) {
+            searching = false;
+          }
+        });
+    }, 150);
   });
+
+  onDestroy(() => {
+    searchSeq += 1;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+  });
+
+  const displayEntries = $derived.by<Array<{ item: CaptureHistoryItem; snippet: string }>>(() => {
+    const q = keyword.trim();
+    if (q.length > 0 && remoteHits !== null) {
+      return remoteHits.map((hit) => ({
+        item: hit.item,
+        snippet: hit.snippet || hit.item.ocrPreview || '',
+      }));
+    }
+    const kw = q.toLowerCase();
+    return items
+      .filter((item) => {
+        if (activeFilter !== 'all' && item.kind !== activeFilter) return false;
+        if (kw.length > 0) {
+          const ocrPart = isPro ? `${item.ocrPreview} ${item.ocrFullText ?? ''}` : '';
+          const hay = `${item.title} ${item.filePath} ${ocrPart}`.toLowerCase();
+          if (!hay.includes(kw)) return false;
+        }
+        return true;
+      })
+      .map((item) => ({
+        item,
+        snippet: item.ocrPreview || '',
+      }));
+  });
+
+  function highlightSnippetTokens(text: string, query: string): HighlightSegment[] {
+    if (!text) return [];
+    const terms = query
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0);
+    if (terms.length === 0) {
+      return [{ text, match: false }];
+    }
+    const escaped = terms
+      .sort((a, b) => b.length - a.length)
+      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+    const parts = text.split(re).filter((p) => p.length > 0);
+    const lowerTerms = terms.map((t) => t.toLowerCase());
+    return parts.map((part) => ({
+      text: part,
+      match: lowerTerms.includes(part.toLowerCase()),
+    }));
+  }
 
   function kindLabel(kind: CaptureHistoryKind): string {
     switch (kind) {
@@ -124,6 +271,70 @@
     selectedIds = [];
   }
 
+  function openGuideBuilder(): void {
+    if (selectedIds.length < 1 || selectedIds.length > 50) return;
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    guideTitle = `操作指南 ${dateStr}`;
+    guideSubtitle = '';
+    guideFormat = 'html';
+    guideUploadImages = false;
+
+    const byId = new Map(items.map((it) => [it.id, it]));
+    const drafts: GuideStepDraft[] = [];
+    selectedIds.forEach((id, idx) => {
+      const it = byId.get(id);
+      if (!it || !isImageKind(it.kind)) return;
+      const defaultNote = (it.ocrPreview || '').trim().slice(0, 180);
+      drafts.push({
+        historyId: it.id,
+        frameId: it.frameId,
+        width: it.width,
+        height: it.height,
+        title: it.title?.trim() || `步骤 ${idx + 1}`,
+        note: defaultNote,
+      });
+    });
+    if (drafts.length === 0) return;
+    guideSteps = drafts;
+    guideModalOpen = true;
+  }
+
+  function moveGuideStep(index: number, delta: -1 | 1): void {
+    const nextIdx = index + delta;
+    if (nextIdx < 0 || nextIdx >= guideSteps.length) return;
+    const copy = [...guideSteps];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(nextIdx, 0, moved);
+    guideSteps = copy;
+  }
+
+  function removeGuideStep(index: number): void {
+    guideSteps = guideSteps.filter((_, i) => i !== index);
+  }
+
+  async function submitGuideExport(): Promise<void> {
+    if (!onExportGuide || guideSteps.length === 0 || exportingGuide) return;
+    const req: OperationGuideRequest = {
+      title: guideTitle.trim() || '操作指南',
+      subtitle: guideSubtitle.trim(),
+      format: guideFormat,
+      steps: guideSteps.map((s, idx) => ({
+        historyId: s.historyId,
+        title: s.title.trim() || `步骤 ${idx + 1}`,
+        note: s.note.trim(),
+      })),
+      uploadImages: guideFormat === 'markdown' && uploadEnabled && guideUploadImages,
+    };
+    const ok = await onExportGuide(req);
+    if (ok !== false) {
+      guideModalOpen = false;
+      stitchMode = false;
+      selectedIds = [];
+    }
+  }
+
   function formatTime(ms: number): string {
     if (!ms) return '';
     const d = new Date(ms);
@@ -135,8 +346,13 @@
 <div class="tab-wrap">
   <div class="top-bar">
     <div>
-      <h2>历史记录与多图拼图</h2>
-      <p class="subtitle">共 {items.length} 条本地记录 · 全部存储于您的设备本地沙盒</p>
+      <h2>历史记录与图文操作手册</h2>
+      <p class="subtitle">
+        共 {items.length} 条本地记录（支持最多 1,000 条） · 全部存储于您的本机目录
+        {#if totalImageCount > 0}
+          · 文字索引 <strong class="mono">{indexedImageCount}/{totalImageCount}</strong>
+        {/if}
+      </p>
     </div>
 
     <div class="top-actions">
@@ -149,15 +365,37 @@
         📂 打开本地图片
       </button>
 
+      {#if onBatchIndexOcr && totalImageCount > 0}
+        <button
+          type="button"
+          class="btn btn-soft"
+          disabled={indexingOcr || unindexedImageCount === 0}
+          title={unindexedImageCount === 0
+            ? '所有历史截图均已建立本地文字搜索索引'
+            : `为未索引的 ${unindexedImageCount} 张历史截图后台建立离线文字索引`}
+          aria-label="为历史截图批量建立离线文字搜索索引"
+          onclick={onBatchIndexOcr}
+        >
+          {#if indexingOcr}
+            ⏳ 正在建立索引…
+          {:else if unindexedImageCount === 0}
+            ✓ 文字索引已就绪
+          {:else}
+            ⚡ 批量建立文字索引 ({unindexedImageCount})
+          {/if}
+          {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+        </button>
+      {/if}
+
       <button
         type="button"
         class="btn"
         class:btn-primary={stitchMode}
         class:btn-soft={!stitchMode}
-        aria-label="切换多图拼图与导出 PDF 多选模式"
+        aria-label="切换多选模式：生成操作手册、多图拼图或导出 PDF"
         onclick={toggleStitchMode}
       >
-        🧩 {stitchMode ? '退出多选模式' : '多图拼图 / PDF'}
+        📘 {stitchMode ? '退出多选模式' : '多图手册 / 拼图 / PDF'}
         {#if !isPro}<span class="badge-pro">PRO</span>{/if}
       </button>
 
@@ -177,11 +415,25 @@
   {#if stitchMode}
     <div class="stitch-bar card">
       <div class="stitch-info">
-        <strong>多选批处理（拼图 / 导出 PDF）</strong>
-        <span>按点击顺序编号（已选 {selectedIds.length} 张 · 拼图 2–6 张 · PDF 1–50 张）</span>
+        <strong>多选批处理（生成操作手册 / 多图拼图 / 导出 PDF）</strong>
+        <span>按点击顺序自动编号（已选 {selectedIds.length} 张 · 操作手册/PDF 1–50 张 · 拼图 2–6 张）</span>
       </div>
 
       <div class="stitch-controls">
+        {#if onExportGuide}
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={selectedIds.length < 1 || selectedIds.length > 50 || exportingGuide}
+            aria-label="将选中截图编排并生成图文操作手册"
+            onclick={openGuideBuilder}
+          >
+            📘 生成操作手册 ({selectedIds.length})
+            {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+          </button>
+          <span class="bar-divider" aria-hidden="true"></span>
+        {/if}
+
         <div class="seg">
           <button
             type="button"
@@ -190,7 +442,7 @@
             aria-label="纵向拼图"
             onclick={() => (stitchDirection = 'vertical')}
           >
-            ↕ 纵向拼接
+            ↕ 纵向
           </button>
           <button
             type="button"
@@ -199,7 +451,7 @@
             aria-label="横向拼图"
             onclick={() => (stitchDirection = 'horizontal')}
           >
-            ↔ 横向拼接
+            ↔ 横向
           </button>
         </div>
 
@@ -218,12 +470,13 @@
 
         <button
           type="button"
-          class="btn btn-primary"
+          class="btn btn-secondary"
           disabled={selectedIds.length < 2 || selectedIds.length > 6 || stitching}
           aria-label="立即合成多图拼图"
           onclick={runStitch}
         >
-          {stitching ? '拼接中…' : `生成拼图 (${selectedIds.length})`}
+          {stitching ? '拼接中…' : `🧩 拼图 (${selectedIds.length})`}
+          {#if !isPro}<span class="badge-pro">PRO</span>{/if}
         </button>
 
         {#if onExportPdf}
@@ -236,7 +489,7 @@
               aria-label="PDF 采用 A4 纵向排版"
               onclick={() => (pdfPageSizeMode = 'a4_portrait')}
             >
-              A4 排版
+              A4
             </button>
             <button
               type="button"
@@ -245,7 +498,7 @@
               aria-label="PDF 页面按原图自适应尺寸"
               onclick={() => (pdfPageSizeMode = 'fit_image')}
             >
-              原图自适应
+              原图
             </button>
           </div>
           <button
@@ -255,7 +508,7 @@
             aria-label="将选中图片合并导出为多页 PDF 文件"
             onclick={runExportPdf}
           >
-            {exportingPdf ? '生成 PDF 中…' : `📄 导出 PDF (${selectedIds.length})`}
+            {exportingPdf ? '生成中…' : `📄 PDF (${selectedIds.length})`}
           </button>
         {/if}
       </div>
@@ -279,24 +532,54 @@
       {/each}
     </div>
 
-    <input
-      type="search"
-      class="search-input"
-      bind:value={keyword}
-      placeholder="搜索标题、路径或 OCR 文本…"
-      aria-label="搜索历史记录关键词"
-    />
+    <div class="search-wrap">
+      <input
+        type="search"
+        class="search-input"
+        bind:value={keyword}
+        placeholder="🔍 搜截图里的字、标题或内容…"
+        aria-label="搜索历史截图中的文字、标题或文件路径"
+      />
+      {#if keyword.trim().length > 0}
+        <span class="search-meta mono">
+          {searching ? '搜索中…' : `${displayEntries.length} 条命中`}
+        </span>
+      {/if}
+    </div>
   </div>
 
-  {#if filteredItems.length === 0}
+  {#if !isPro && keyword.trim().length > 0}
+    <div class="pro-search-hint card" role="note">
+      <span>当前免费版仅匹配标题与文件名；升级专业版即可秒搜全部截图画面里的中英文文字。</span>
+      {#if onOpenProTab}
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          aria-label="前往了解专业版全文文字搜索"
+          onclick={onOpenProTab}
+        >
+          了解专业版 →
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if displayEntries.length === 0}
     <div class="empty card">
-      <div class="empty-icon">🗂</div>
-      <h3>暂无匹配的捕获记录</h3>
-      <p>按下 <kbd class="mono">F1</kbd> 开始区域截图，或点击上方「打开本地图片」载入现有图片。</p>
+      <div class="empty-icon">{keyword.trim().length > 0 ? '🔍' : '🗂'}</div>
+      <h3>{keyword.trim().length > 0 ? '未找到匹配的历史截图' : '暂无捕获记录'}</h3>
+      <p>
+        {#if keyword.trim().length > 0}
+          试试更换关键词；若刚升级专业版，可点击右上角「⚡ 批量建立文字索引」为旧截图建立离线全文索引。
+        {:else}
+          按下 <kbd class="mono">F1</kbd> 开始区域截图，或点击上方「打开本地图片」载入现有图片。
+        {/if}
+      </p>
     </div>
   {:else}
     <div class="grid">
-      {#each filteredItems as item (item.id)}
+      {#each displayEntries as entry (entry.item.id)}
+        {@const item = entry.item}
         {@const selectIdx = selectedIds.indexOf(item.id)}
         <article
           class="hist-card card"
@@ -306,7 +589,7 @@
             <button
               type="button"
               class="thumb-wrap thumb-selectable"
-              aria-label={`选择或取消拼图图片 ${item.title}`}
+              aria-label={`选择或取消图片 ${item.title}`}
               onclick={() => toggleSelect(item)}
             >
               {#if item.frameId}
@@ -335,6 +618,9 @@
               {/if}
 
               <span class="kind-pill">{kindLabel(item.kind)}</span>
+              {#if isImageKind(item.kind) && item.ocrIndexed}
+                <span class="indexed-pill" title="已建立本地文字搜索索引">字</span>
+              {/if}
             </div>
           {/if}
 
@@ -346,8 +632,16 @@
               <span>{formatTime(item.createdAt)}</span>
             </div>
 
-            {#if item.ocrPreview}
-              <p class="ocr-snippet">{item.ocrPreview}</p>
+            {#if entry.snippet}
+              <p class="ocr-snippet" class:hit-snippet={keyword.trim().length > 0}>
+                {#each highlightSnippetTokens(entry.snippet, keyword) as seg}
+                  {#if seg.match}
+                    <mark class="ocr-mark">{seg.text}</mark>
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </p>
             {/if}
 
             <div class="card-actions">
@@ -392,8 +686,20 @@
                     aria-label={`对 ${item.title} 执行离线 OCR`}
                     onclick={() => onOcrItem(item)}
                   >
-                    OCR
+                    识字
                   </button>
+                  {#if onUploadItem}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-soft"
+                      disabled={uploadingId === item.id}
+                      title="上传至已配置的云端图床并自动复制 Markdown / HTML 链接"
+                      aria-label={`将 ${item.title} 上传到云端图床并复制链接`}
+                      onclick={() => onUploadItem(item)}
+                    >
+                      {uploadingId === item.id ? '上传中…' : '☁ 上传'}
+                    </button>
+                  {/if}
                 {/if}
               {/if}
 
@@ -413,6 +719,171 @@
   {/if}
 </div>
 
+<!-- Operation Guide Builder Modal -->
+{#if guideModalOpen}
+  <div class="modal-scrim" role="dialog" aria-modal="true" aria-label="生成图文操作手册编排窗口">
+    <div class="guide-modal card">
+      <div class="gm-head">
+        <div>
+          <h3>📘 生成图文操作手册</h3>
+          <p class="subtitle">调整步骤顺序、补充说明文字，一键导出高清图文操作文档</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="关闭操作手册编排窗口"
+          onclick={() => (guideModalOpen = false)}
+        >
+          ✕
+        </button>
+      </div>
+
+      <div class="gm-meta-grid">
+        <label class="gm-field">
+          <span>手册标题</span>
+          <input
+            type="text"
+            class="gm-input"
+            bind:value={guideTitle}
+            placeholder="例如：系统后台配置操作指南"
+            aria-label="操作手册标题"
+          />
+        </label>
+        <label class="gm-field">
+          <span>副标题 / 作者（选填）</span>
+          <input
+            type="text"
+            class="gm-input"
+            bind:value={guideSubtitle}
+            placeholder="例如：运维团队 · 内部 SOP 文档"
+            aria-label="操作手册副标题或作者"
+          />
+        </label>
+      </div>
+
+      <div class="gm-format-row">
+        <span class="gm-label">导出格式</span>
+        <div class="gm-format-cards" role="radiogroup" aria-label="选择操作手册导出格式">
+          {#each GUIDE_FORMATS as fmt (fmt.id)}
+            <button
+              type="button"
+              class="gm-fmt-btn"
+              class:active={guideFormat === fmt.id}
+              role="radio"
+              aria-checked={guideFormat === fmt.id}
+              aria-label={`选择导出格式：${fmt.label}`}
+              onclick={() => (guideFormat = fmt.id)}
+            >
+              <strong>{fmt.label}</strong>
+              <span>{fmt.hint}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      {#if guideFormat === 'markdown'}
+        {#if uploadEnabled}
+          <label class="gm-upload-toggle">
+            <input
+              type="checkbox"
+              bind:checked={guideUploadImages}
+              aria-label="导出 Markdown 时自动将步骤截图上传到已配置图床"
+            />
+            <span>自动上传步骤图片为云端外链（可直接整篇粘贴至公众号 / 飞书 / 语雀）</span>
+          </label>
+        {:else}
+          <div class="gm-hint-note">
+            提示：当前未启用云端图床，步骤截图将自动保存在文档同目录的 <code>_assets</code> 文件夹并以相对路径引用。
+          </div>
+        {/if}
+      {/if}
+
+      <div class="gm-steps-list">
+        {#each guideSteps as step, idx (step.historyId)}
+          <div class="gm-step-row">
+            <div class="gm-step-left">
+              <span class="gm-step-badge mono">步骤 {String(idx + 1).padStart(2, '0')}</span>
+              {#if step.frameId}
+                <img src={frameUrl(step.frameId)} alt={step.title} class="gm-step-thumb" />
+              {:else}
+                <div class="gm-step-thumb placeholder mono">{step.width}×{step.height}</div>
+              {/if}
+              <div class="gm-step-order">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={idx === 0}
+                  aria-label={`将步骤 ${idx + 1} 上移`}
+                  onclick={() => moveGuideStep(idx, -1)}
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={idx === guideSteps.length - 1}
+                  aria-label={`将步骤 ${idx + 1} 下移`}
+                  onclick={() => moveGuideStep(idx, 1)}
+                >
+                  ↓
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  aria-label={`从手册移除步骤 ${idx + 1}`}
+                  onclick={() => removeGuideStep(idx)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div class="gm-step-inputs">
+              <input
+                type="text"
+                class="gm-input"
+                bind:value={step.title}
+                placeholder={`步骤 ${idx + 1} 标题`}
+                aria-label={`步骤 ${idx + 1} 标题`}
+              />
+              <textarea
+                class="gm-textarea"
+                rows="2"
+                bind:value={step.note}
+                placeholder="补充操作说明（选填，已自动预填截图识别文字）"
+                aria-label={`步骤 ${idx + 1} 操作说明`}
+              ></textarea>
+            </div>
+          </div>
+        {/each}
+      </div>
+
+      <div class="gm-footer">
+        <span class="subtitle">共 {guideSteps.length} 个步骤</span>
+        <div class="gm-foot-btns">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-label="取消生成操作手册"
+            onclick={() => (guideModalOpen = false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={exportingGuide || guideSteps.length === 0}
+            aria-label="立即导出图文操作手册"
+            onclick={submitGuideExport}
+          >
+            {exportingGuide ? '正在生成操作手册…' : '📘 立即导出操作手册'}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .tab-wrap {
     display: flex;
@@ -428,8 +899,12 @@
     flex-wrap: wrap;
   }
 
-  h2 {
+  h2,
+  h3 {
     margin: 0;
+  }
+
+  h2 {
     font-size: 18px;
     font-weight: 700;
   }
@@ -444,6 +919,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .stitch-bar {
@@ -472,7 +948,7 @@
   .stitch-controls {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
 
@@ -486,7 +962,7 @@
 
   .seg-btn {
     height: 26px;
-    padding: 0 10px;
+    padding: 0 9px;
     border-radius: 5px;
     font-size: 12px;
     color: var(--text-secondary);
@@ -548,15 +1024,45 @@
     color: #ffffff;
   }
 
+  .search-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
   .search-input {
-    width: 240px;
-    height: 30px;
-    padding: 0 10px;
+    width: 270px;
+    height: 32px;
+    padding: 0 11px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
     color: var(--text-primary);
     font-size: 12.5px;
+  }
+
+  .search-input:focus {
+    outline: none;
+    border-color: var(--brand-primary);
+  }
+
+  .search-meta {
+    font-size: 11.5px;
+    color: var(--brand-text);
+    white-space: nowrap;
+  }
+
+  .pro-search-hint {
+    padding: 9px 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: var(--brand-soft);
+    border-color: var(--brand-primary);
   }
 
   .empty {
@@ -573,7 +1079,6 @@
   }
 
   .empty h3 {
-    margin: 0;
     font-size: 15px;
   }
 
@@ -585,7 +1090,7 @@
 
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
     gap: 12px;
   }
 
@@ -652,6 +1157,22 @@
     color: #f8fafc;
   }
 
+  .indexed-pill {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 20px;
+    height: 20px;
+    border-radius: 99px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(16, 185, 129, 0.9);
+    color: #ffffff;
+  }
+
   .select-badge {
     position: absolute;
     top: 8px;
@@ -700,12 +1221,29 @@
   .ocr-snippet {
     margin: 0;
     font-size: 11.5px;
+    line-height: 1.48;
     color: var(--text-secondary);
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+
+  .ocr-snippet.hit-snippet {
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    line-clamp: 3;
+    -webkit-line-clamp: 3;
+  }
+
+  .ocr-mark {
+    background: rgba(250, 204, 21, 0.36);
+    color: var(--text-primary);
+    padding: 0 2px;
+    border-radius: 3px;
+    font-weight: 700;
   }
 
   .card-actions {
@@ -718,5 +1256,208 @@
 
   .push-right {
     margin-left: auto;
+  }
+
+  /* Guide Builder Modal */
+  .modal-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(15, 23, 42, 0.58);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .guide-modal {
+    width: min(760px, 96vw);
+    max-height: 88vh;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+    overflow: hidden;
+  }
+
+  .gm-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .gm-head h3 {
+    font-size: 16px;
+    font-weight: 800;
+  }
+
+  .gm-meta-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .gm-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .gm-input,
+  .gm-textarea {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-family: inherit;
+  }
+
+  .gm-textarea {
+    resize: vertical;
+    min-height: 48px;
+  }
+
+  .gm-format-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .gm-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .gm-format-cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+
+  .gm-fmt-btn {
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--text-primary);
+  }
+
+  .gm-fmt-btn strong {
+    font-size: 12.5px;
+  }
+
+  .gm-fmt-btn span {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .gm-fmt-btn.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .gm-upload-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    cursor: pointer;
+  }
+
+  .gm-hint-note {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+  }
+
+  .gm-steps-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding-right: 4px;
+  }
+
+  .gm-step-row {
+    display: grid;
+    grid-template-columns: 118px 1fr;
+    gap: 10px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+  }
+
+  .gm-step-left {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .gm-step-badge {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--brand-text);
+  }
+
+  .gm-step-thumb {
+    width: 110px;
+    height: 66px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+  }
+
+  .gm-step-thumb.placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .gm-step-order {
+    display: flex;
+    gap: 4px;
+  }
+
+  .gm-step-inputs {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .gm-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .gm-foot-btns {
+    display: flex;
+    gap: 8px;
   }
 </style>

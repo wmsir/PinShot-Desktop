@@ -339,7 +339,9 @@ pub fn is_feature_unlocked(
         ProFeatureKey::LongScreenshot
         | ProFeatureKey::AdvancedAnnotation
         | ProFeatureKey::OfflineOcr
-        | ProFeatureKey::ScreenRecord => false,
+        | ProFeatureKey::ScreenRecord
+        | ProFeatureKey::CloudUpload
+        | ProFeatureKey::GuideExport => false,
     }
 }
 
@@ -418,11 +420,13 @@ mod tests {
         assert!(active_trial.active);
         assert!(!active_trial.expired);
 
-        // Free tier allows up to 5 concurrent pins, blocks 6th
+        // Free tier allows up to 5 concurrent pins, blocks 6th and Phase 2 Pro features
         let free_ent = EntitlementStatus::default();
         assert_eq!(free_ent.free_pin_limit, 5);
         assert!(is_feature_unlocked(&free_ent, ProFeatureKey::UnlimitedPin, 4));
         assert!(!is_feature_unlocked(&free_ent, ProFeatureKey::UnlimitedPin, 5));
+        assert!(!is_feature_unlocked(&free_ent, ProFeatureKey::CloudUpload, 0));
+        assert!(!is_feature_unlocked(&free_ent, ProFeatureKey::GuideExport, 0));
 
         // Rollback > 5 minutes revokes trial permanently
         let (tampered_trial, _) = evaluate_trial_record(&rec1, t0 + 3_600_000 - 400_000);
@@ -479,6 +483,8 @@ mod tests {
             resolve_entitlement(Some(&lt_verified), 0, active_trial, t0 + 3_600_000);
         assert_eq!(resolved.tier, EntitlementTier::ProLifetime);
         assert!(is_feature_unlocked(&resolved, ProFeatureKey::ScreenRecord, 5));
+        assert!(is_feature_unlocked(&resolved, ProFeatureKey::CloudUpload, 5));
+        assert!(is_feature_unlocked(&resolved, ProFeatureKey::GuideExport, 5));
 
         assert_eq!(mask_sensitive_id("LIC-2026-0001"), "***0001");
         assert_eq!(mask_sensitive_id("abc"), "****");

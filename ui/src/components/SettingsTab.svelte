@@ -10,6 +10,7 @@
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
     TERMS_OF_SERVICE_URL,
+    createDefaultImageUploadConfig,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
@@ -19,16 +20,20 @@
     type HotkeyBinding,
     type HotkeyRegistrationReport,
     type ImageExportFormat,
+    type ImageUploadConfig,
+    type ImageUploadProvider,
     type RecordingMode,
     type ThemeMode,
     type TrayLeftClickAction,
     type UpdateCheckResult,
+    type UploadLinkFormat,
     type VideoCodecPreset,
     type VideoQualityPreset,
   } from '../lib/types';
 
   interface Props {
     settings: AppSettings;
+    isPro?: boolean;
     ffmpegStatus: FfmpegPluginStatus;
     hotkeyReports?: HotkeyRegistrationReport[];
     audioInputDevices?: AudioInputDeviceInfo[];
@@ -37,6 +42,8 @@
     detectingFfmpeg?: boolean;
     checkingUpdate?: boolean;
     installingUpdate?: boolean;
+    savingUploadConfig?: boolean;
+    testingUploadConfig?: boolean;
     updateResult?: UpdateCheckResult | null;
     onUpdateSettings: (next: AppSettings) => void;
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
@@ -48,16 +55,24 @@
     onEnableSystemFfmpeg?: (path: string) => void;
     onPickFfmpegBinary?: () => Promise<string | null>;
     onUninstallFfmpeg: () => void;
+    onSaveUploadConfig?: (
+      config: ImageUploadConfig,
+      secret?: string | null,
+      clearSecret?: boolean
+    ) => Promise<boolean> | void;
+    onTestUploadConfig?: () => Promise<void> | void;
     onCheckUpdate: () => void;
     onInstallUpdate?: () => void;
     onReplayOnboarding: () => void;
     onCopyDiagnostics: () => void;
+    onDiagnosticEmailFeedback?: () => void;
     onWithdrawConsent: () => void;
     onOpenUrl: (url: string) => void;
   }
 
   let {
     settings,
+    isPro = false,
     ffmpegStatus,
     hotkeyReports = [],
     audioInputDevices = [],
@@ -66,6 +81,8 @@
     detectingFfmpeg = false,
     checkingUpdate = false,
     installingUpdate = false,
+    savingUploadConfig = false,
+    testingUploadConfig = false,
     updateResult = null,
     onUpdateSettings,
     onUpdateHotkey,
@@ -77,10 +94,13 @@
     onEnableSystemFfmpeg,
     onPickFfmpegBinary,
     onUninstallFfmpeg,
+    onSaveUploadConfig,
+    onTestUploadConfig,
     onCheckUpdate,
     onInstallUpdate,
     onReplayOnboarding,
     onCopyDiagnostics,
+    onDiagnosticEmailFeedback,
     onWithdrawConsent,
     onOpenUrl,
   }: Props = $props();
@@ -91,6 +111,55 @@
   let ffmpegSourceInput = $state('');
   let ffmpegSha256Input = $state('');
   let showWithdrawConfirm = $state(false);
+
+  // Cloud Image Upload local draft (secret kept out of settings.json, saved directly to OS keyring)
+  let uploadDraft = $state<ImageUploadConfig>(createDefaultImageUploadConfig());
+  let uploadSecretInput = $state('');
+  let lastSyncedUploadRef: ImageUploadConfig | null = null;
+
+  $effect(() => {
+    const incoming = settings.imageUpload ?? createDefaultImageUploadConfig();
+    if (incoming !== lastSyncedUploadRef) {
+      lastSyncedUploadRef = incoming;
+      uploadDraft = { ...incoming };
+    }
+  });
+
+  async function handleSaveUpload(clearSecret = false): Promise<boolean> {
+    if (!onSaveUploadConfig) return false;
+    const provider =
+      uploadDraft.enabled && uploadDraft.provider === 'none' ? 'webdav' : uploadDraft.provider;
+    const nextCfg: ImageUploadConfig = { ...uploadDraft, provider };
+    uploadDraft = nextCfg;
+    const trimmedSecret = clearSecret ? null : uploadSecretInput.trim() || null;
+    const ok = await onSaveUploadConfig(nextCfg, trimmedSecret, clearSecret);
+    if (ok !== false) {
+      uploadSecretInput = '';
+      return true;
+    }
+    return false;
+  }
+
+  async function handleTestUpload(): Promise<void> {
+    if (!onTestUploadConfig) return;
+    if (onSaveUploadConfig) {
+      const savedOk = await handleSaveUpload(false);
+      if (!savedOk) return;
+    }
+    await onTestUploadConfig();
+  }
+
+  const UPLOAD_PROVIDERS: Array<{ id: ImageUploadProvider; label: string }> = [
+    { id: 'webdav', label: 'WebDAV' },
+    { id: 's3_compatible', label: 'S3 · OSS · COS · R2' },
+    { id: 'custom_http', label: '自定义 HTTP 图床' },
+  ];
+
+  const UPLOAD_LINK_FORMATS: Array<{ id: UploadLinkFormat; label: string }> = [
+    { id: 'markdown', label: 'Markdown' },
+    { id: 'html', label: 'HTML' },
+    { id: 'url', label: '纯链接' },
+  ];
 
   const filenamePreview = $derived(previewFilenameTemplate(settings.filenameTemplate, 'shot'));
   const isValidSha256 = $derived(/^[a-fA-F0-9]{64}$/.test(ffmpegSha256Input.trim()));
@@ -424,7 +493,290 @@
         />
         <span>保存或贴图时同步复制到系统剪贴板</span>
       </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.autoIndexHistoryOcr}
+          aria-label="自动为历史截图建立本地文字搜索索引"
+          onchange={(e) => patch('autoIndexHistoryOcr', e.currentTarget.checked)}
+        />
+        <span>自动为历史截图建立本地文字搜索索引（完全离线，方便按字搜图）</span>
+      </label>
     </div>
+  </section>
+
+  <!-- BYO Cloud Image Upload (WebDAV / S3-OSS-COS-R2 / Custom HTTP -> Markdown/HTML/URL) -->
+  <section class="card block">
+    <div class="setting-row">
+      <div>
+        <div class="title-with-badge">
+          <h3>☁ 云端图床自动上传（Markdown / HTML 链接）</h3>
+          {#if !isPro}
+            <span class="badge-pro">PRO</span>
+          {/if}
+          {#if uploadDraft.hasSecret}
+            <span class="badge-free">密钥已安全保存在系统钥匙串</span>
+          {/if}
+        </div>
+        <p>直连您自己的云存储或图床服务，绝不经过第三方中转；上传后自动复制 Markdown / HTML / 纯链接，适合文档写作与团队分享。</p>
+      </div>
+
+      <label class="toggle-item compact-toggle">
+        <input
+          type="checkbox"
+          checked={uploadDraft.enabled}
+          aria-label="启用云端图床上传功能"
+          onchange={(e) => {
+            const checked = e.currentTarget.checked;
+            uploadDraft = {
+              ...uploadDraft,
+              enabled: checked,
+              provider: checked && uploadDraft.provider === 'none' ? 'webdav' : uploadDraft.provider,
+            };
+          }}
+        />
+        <span>启用云端图床</span>
+      </label>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>图床服务类型</strong>
+        <p>支持 WebDAV（坚果云 / Alist / Nextcloud）、主流对象存储（OSS / COS / R2 / MinIO / S3）及自定义 HTTP 接口</p>
+      </div>
+      <div class="seg" role="tablist" aria-label="选择云端图床服务类型">
+        {#each UPLOAD_PROVIDERS as p (p.id)}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={uploadDraft.provider === p.id}
+            role="tab"
+            aria-selected={uploadDraft.provider === p.id}
+            aria-label={`选择图床类型：${p.label}`}
+            onclick={() => (uploadDraft = { ...uploadDraft, provider: p.id })}
+          >
+            {p.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    {#if uploadDraft.provider !== 'none'}
+      <div class="upload-grid">
+        <label class="field-col">
+          <span>
+            {uploadDraft.provider === 'webdav'
+              ? 'WebDAV 服务器地址'
+              : uploadDraft.provider === 's3_compatible'
+                ? '对象存储 Endpoint 地址'
+                : '自定义上传接口 URL'}
+          </span>
+          <input
+            type="url"
+            class="text-input mono"
+            bind:value={uploadDraft.endpoint}
+            placeholder={uploadDraft.provider === 'webdav'
+              ? 'https://dav.example.com/dav'
+              : uploadDraft.provider === 's3_compatible'
+                ? 'https://oss-cn-hangzhou.aliyuncs.com'
+                : 'https://img.example.com/api/v1/upload'}
+            aria-label="图床服务端点地址"
+          />
+        </label>
+
+        {#if uploadDraft.provider === 's3_compatible'}
+          <label class="field-col">
+            <span>存储桶名称 (Bucket)</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.bucket}
+              placeholder="my-screenshots-bucket"
+              aria-label="对象存储 Bucket 名称"
+            />
+          </label>
+
+          <label class="field-col">
+            <span>地域 (Region)</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.region}
+              placeholder="auto / cn-hangzhou / ap-shanghai"
+              aria-label="对象存储 Region 地域"
+            />
+          </label>
+        {/if}
+
+        {#if uploadDraft.provider === 'webdav' || uploadDraft.provider === 's3_compatible'}
+          <label class="field-col">
+            <span>上传目录前缀</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.pathPrefix}
+              placeholder="pinshot"
+              aria-label="图床上传目录前缀"
+            />
+          </label>
+
+          <label class="field-col">
+            <span>{uploadDraft.provider === 'webdav' ? '用户名（选填）' : 'AccessKey ID'}</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.accessKeyOrUser}
+              placeholder={uploadDraft.provider === 'webdav' ? 'WebDAV 账号或邮箱' : '输入 AccessKey ID'}
+              aria-label="图床用户名或 AccessKey ID"
+            />
+          </label>
+
+          <label class="field-col">
+            <span>自定义公开访问域名 / CDN（选填）</span>
+            <input
+              type="url"
+              class="text-input mono"
+              bind:value={uploadDraft.publicBaseUrl}
+              placeholder="https://img.example.com"
+              aria-label="自定义公开访问或 CDN 域名"
+            />
+          </label>
+        {:else}
+          <label class="field-col">
+            <span>图片表单字段名</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.customFormField}
+              placeholder="file"
+              aria-label="自定义图床文件表单字段名"
+            />
+          </label>
+
+          <label class="field-col">
+            <span>返回链接 JSON 路径</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.customResponsePath}
+              placeholder="data.url"
+              aria-label="自定义图床返回链接的 JSON 路径"
+            />
+          </label>
+
+          <label class="field-col">
+            <span>认证请求头名称（选填）</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={uploadDraft.customHeaderName}
+              placeholder="Authorization 或 X-API-Key"
+              aria-label="自定义图床认证请求头名称"
+            />
+          </label>
+        {/if}
+
+        <label class="field-col span-2">
+          <span>
+            {uploadDraft.provider === 'webdav'
+              ? '密码 / 应用专用密码'
+              : uploadDraft.provider === 's3_compatible'
+                ? 'SecretAccessKey 密钥'
+                : '认证 Token / API Key（选填）'}
+          </span>
+          <div class="secret-row">
+            <input
+              type="password"
+              class="text-input mono"
+              bind:value={uploadSecretInput}
+              placeholder={uploadDraft.hasSecret
+                ? '已安全保存密钥（留空保持不变）'
+                : '仅加密存于本机系统钥匙串，绝不写入配置文件'}
+              aria-label="输入图床访问密码或密钥"
+            />
+            {#if uploadDraft.hasSecret && onSaveUploadConfig}
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={savingUploadConfig}
+                aria-label="清除已保存的图床密钥"
+                onclick={() => handleSaveUpload(true)}
+              >
+                清除密钥
+              </button>
+            {/if}
+          </div>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>上传后自动复制的链接格式</strong>
+          <p>上传成功后自动写入系统剪贴板，可直接粘贴到文档或编辑器</p>
+        </div>
+        <div class="seg" role="group" aria-label="选择上传后复制的链接格式">
+          {#each UPLOAD_LINK_FORMATS as lf (lf.id)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={uploadDraft.linkFormat === lf.id}
+              aria-label={`选择上传链接格式：${lf.label}`}
+              onclick={() => (uploadDraft = { ...uploadDraft, linkFormat: lf.id })}
+            >
+              {lf.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="toggles-grid">
+        <label class="toggle-item">
+          <input
+            type="checkbox"
+            bind:checked={uploadDraft.autoUploadOnCapture}
+            aria-label="截图复制或保存完成后自动上传图床并复制链接"
+          />
+          <span>截图完成后自动上传并复制链接</span>
+        </label>
+
+        {#if uploadDraft.provider === 's3_compatible'}
+          <label class="toggle-item">
+            <input
+              type="checkbox"
+              bind:checked={uploadDraft.pathStyle}
+              aria-label="对象存储启用 Path-Style 路径模式"
+            />
+            <span>启用 Path-Style 路径访问（MinIO / R2 推荐开启；OSS / COS 可取消）</span>
+          </label>
+        {/if}
+      </div>
+
+      <div class="upload-actions">
+        {#if onSaveUploadConfig}
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={savingUploadConfig || testingUploadConfig}
+            aria-label="保存云端图床配置与密钥"
+            onclick={() => handleSaveUpload(false)}
+          >
+            {savingUploadConfig ? '正在保存…' : '💾 保存图床配置'}
+          </button>
+        {/if}
+        {#if onTestUploadConfig}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={testingUploadConfig || savingUploadConfig || !uploadDraft.endpoint.trim()}
+            aria-label="上传微型测试图片验证图床连接是否通畅"
+            onclick={handleTestUpload}
+          >
+            {testingUploadConfig ? '测试连接中…' : '🧪 测试连接'}
+          </button>
+        {/if}
+      </div>
+    {/if}
   </section>
 
   <!-- Native Recording Defaults -->
@@ -869,6 +1221,16 @@
       >
         复制脱敏诊断报告
       </button>
+      {#if onDiagnosticEmailFeedback}
+        <button
+          type="button"
+          class="btn btn-primary"
+          aria-label="一键复制脱敏诊断报告并打开邮件反馈"
+          onclick={onDiagnosticEmailFeedback}
+        >
+          📧 一键复制诊断并邮件反馈
+        </button>
+      {/if}
       <button
         type="button"
         class="btn btn-danger"
@@ -1332,5 +1694,49 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  .compact-toggle {
+    flex-shrink: 0;
+  }
+
+  .upload-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+  }
+
+  .field-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .field-col.span-2 {
+    grid-column: 1 / -1;
+  }
+
+  .field-col .text-input {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .secret-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .secret-row .text-input {
+    flex: 1;
+  }
+
+  .upload-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 </style>

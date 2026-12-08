@@ -40,7 +40,7 @@ describe('api.ts contract & UI compliance', () => {
     const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
 
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
-    expect(invoked.length).toBeGreaterThanOrEqual(88);
+    expect(invoked.length).toBeGreaterThanOrEqual(96);
 
     const handlerStart = libRs.indexOf('tauri::generate_handler![');
     expect(handlerStart).toBeGreaterThan(0);
@@ -95,6 +95,15 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('poll_in_app_order_status');
     expect(invoked).toContain('get_device_request_code');
     expect(invoked).toContain('install_app_update');
+    // v1.3.0 Phase 2 OCR History Search, BYO Cloud Image Upload & Operation Guide Builder
+    expect(invoked).toContain('search_history');
+    expect(invoked).toContain('index_history_ocr_batch');
+    expect(invoked).toContain('export_operation_guide');
+    expect(invoked).toContain('save_image_upload_config');
+    expect(invoked).toContain('test_image_upload_config');
+    expect(invoked).toContain('upload_history_item');
+    expect(invoked).toContain('upload_capture_region');
+    expect(invoked).toContain('upload_capture_binary');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -152,7 +161,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.2.0');
+    expect(APP_VERSION).toBe('1.3.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
   });
