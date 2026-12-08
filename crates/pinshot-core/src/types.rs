@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const APP_DISPLAY_NAME: &str = "瞬贴 PinShot";
 pub const APP_IDENTIFIER: &str = "cn.fwpt.pinshot.desktop";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEVELOPER_LEGAL_ENTITY: &str = "包头市青山区精诚科创网络科技工作室";
-pub const DEVELOPER_CREDIT_CODE: &str = "92150204MA7N301753";
+pub const DEVELOPER_LEGAL_ENTITY: &str = "FWPT.CN";
 pub const DEVELOPER_ENTITY_ICP: &str = "陕ICP备2026025219号";
 pub const SUPPORT_EMAIL: &str = "admin@fwpt.cn";
 pub const LANDING_PAGE_URL: &str = "https://fwpt.cn/pinshot.html";
@@ -98,9 +97,28 @@ pub enum CaptureMode {
     Ocr,
     Scroll,
     GifRegion,
+    RecordRegion,
     QrScan,
     Eyedropper,
     ReAnnotate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingMode {
+    #[default]
+    Fullscreen,
+    Region,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorCopyFormat {
+    #[default]
+    Hex,
+    HexNoHash,
+    Rgb,
+    Hsl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1140,6 +1158,8 @@ pub struct AppSettings {
     pub show_corner_toast: bool,
     #[serde(default = "default_true")]
     pub right_click_exits_capture: bool,
+    pub recording_mode: RecordingMode,
+    pub eyedropper_default_format: ColorCopyFormat,
     pub max_scroll_height_px: u32,
     pub recording_fps: u32,
     pub recording_width: u32,
@@ -1186,6 +1206,8 @@ impl Default for AppSettings {
             play_shutter_sound: true,
             show_corner_toast: true,
             right_click_exits_capture: true,
+            recording_mode: RecordingMode::Fullscreen,
+            eyedropper_default_format: ColorCopyFormat::Hex,
             max_scroll_height_px: DEFAULT_MAX_SCROLL_HEIGHT_PX,
             recording_fps: 30,
             recording_width: 1920,
@@ -1331,7 +1353,8 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.0.4");
+        assert_eq!(APP_VERSION, "1.0.5");
+        assert_eq!(DEVELOPER_LEGAL_ENTITY, "FWPT.CN");
 
         let meta = PinWindowMeta {
             pin_id: "pin_1".to_string(),
@@ -1388,9 +1411,23 @@ mod tests {
         assert_eq!(decoded_sess.display_origin_y, -120);
         assert!(decoded_sess.available_displays.is_empty());
 
-        // Legacy AppSettings JSON missing rightClickExitsCapture defaults to true
-        let legacy_v104: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.4 AppSettings");
-        assert!(legacy_v104.right_click_exits_capture);
+        // Legacy AppSettings JSON missing rightClickExitsCapture, recordingMode & eyedropperDefaultFormat
+        let legacy_v105: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.5 AppSettings");
+        assert!(legacy_v105.right_click_exits_capture);
+        assert_eq!(legacy_v105.recording_mode, RecordingMode::Fullscreen);
+        assert_eq!(legacy_v105.eyedropper_default_format, ColorCopyFormat::Hex);
+        assert_eq!(
+            serde_json::to_string(&CaptureMode::RecordRegion).unwrap(),
+            "\"record_region\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RecordingMode::Region).unwrap(),
+            "\"region\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ColorCopyFormat::HexNoHash).unwrap(),
+            "\"hex_no_hash\""
+        );
     }
 
     #[test]

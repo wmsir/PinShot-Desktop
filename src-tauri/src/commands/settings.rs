@@ -15,7 +15,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
-const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/portal/downloads/pinshot-desktop/latest.json";
+const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/downloads/pinshot-desktop/latest.json";
 const DEFAULT_RELEASE_URL: &str = "https://fwpt.cn/pinshot.html";
 
 #[derive(Deserialize)]

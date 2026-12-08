@@ -148,6 +148,10 @@ pub async fn start_capture(
             ProFeatureKey::ScreenRecord,
             "区域 GIF 录制为 Pro 专业版功能，请先开启免费试用或升级",
         )),
+        CaptureMode::RecordRegion => Some((
+            ProFeatureKey::ScreenRecord,
+            "区域录屏为 Pro 专业版功能，请先开启免费试用或升级",
+        )),
         _ => None,
     };
 
@@ -499,25 +503,41 @@ pub fn sample_frame_color(
     Ok(sample_rgba_color(&frame, x, y))
 }
 
-#[tauri::command]
-pub async fn complete_color_pick(
-    app: AppHandle,
-    sample: PixelColorSample,
-    format: String,
-) -> Result<ColorSwatchItem, String> {
-    let swatch = create_color_swatch(&sample);
-    let copy_val = match format.trim().to_ascii_lowercase().as_str() {
+/// Formats a `ColorSwatchItem` into the requested clipboard representation
+/// (`hex`, `hex_no_hash` / `hexnohash`, `rgb`, `hsl`).
+pub fn format_swatch_copy_value(swatch: &ColorSwatchItem, format: &str) -> String {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "hex_no_hash" | "hexnohash" => swatch.hex.trim_start_matches('#').to_string(),
         "rgb" => swatch.rgb.clone(),
         "hsl" => swatch.hsl.clone(),
         _ => swatch.hex.clone(),
-    };
+    }
+}
+
+#[tauri::command]
+pub async fn complete_color_pick(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sample: PixelColorSample,
+    format: String,
+    keep_open: Option<bool>,
+) -> Result<ColorSwatchItem, String> {
+    let swatch = create_color_swatch(&sample);
+    let copy_val = format_swatch_copy_value(&swatch, &format);
+    let copy_val_clip = copy_val.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        copy_text_to_clipboard(&copy_val).map_err(|e| format!("复制色值失败: {e}"))
+        copy_text_to_clipboard(&copy_val_clip).map_err(|e| format!("复制色值失败: {e}"))
     })
     .await
     .map_err(|e| format!("复制色值线程异常: {e}"))??;
 
-    windows::hide_overlay_window(&app);
+    let stay_open = keep_open.unwrap_or(false);
+    if !stay_open {
+        if let Ok(mut active) = state.active_capture.lock() {
+            *active = None;
+        }
+        windows::hide_overlay_window(&app);
+    }
 
     let app_bg = app.clone();
     let swatch_bg = swatch.clone();
@@ -525,6 +545,9 @@ pub async fn complete_color_pick(
         let st = app_bg.state::<AppState>();
         st.add_color_swatch(swatch_bg);
         let _ = app_bg.emit("swatches-updated", true);
+        if !stay_open {
+            windows::maybe_show_tray_toast(&app_bg, &st, "色值已复制", &copy_val, "success");
+        }
     });
     Ok(swatch)
 }
@@ -536,6 +559,28 @@ pub fn get_color_swatches(state: State<'_, AppState>) -> Result<Vec<ColorSwatchI
         .lock()
         .map_err(|_| "color_swatches lock poisoned".to_string())?;
     Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn delete_color_swatch(
+    app: AppHandle,
+    swatch_id: String,
+) -> Result<Vec<ColorSwatchItem>, String> {
+    let app_bg = app.clone();
+    let remaining = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let mut guard = st
+            .color_swatches
+            .lock()
+            .map_err(|_| "color_swatches lock poisoned".to_string())?;
+        guard.retain(|s| s.id != swatch_id);
+        st.persist_color_swatches(&guard);
+        Ok::<Vec<ColorSwatchItem>, String>(guard.clone())
+    })
+    .await
+    .map_err(|e| format!("删除色板线程异常: {e}"))??;
+    let _ = app.emit("swatches-updated", true);
+    Ok(remaining)
 }
 
 #[tauri::command]
@@ -1410,5 +1455,22 @@ mod tests {
         assert!(decode_binary_image_payload(&rgba, Some("rgba"), None, Some(1)).is_err());
         assert!(decode_binary_image_payload(&rgba, Some("bmp"), Some(2), Some(1)).is_err());
         assert!(decode_binary_image_payload(b"not-a-png", Some("png"), None, None).is_err());
+    }
+
+    #[test]
+    fn format_swatch_copy_value_supports_hex_hex_no_hash_rgb_and_hsl() {
+        let swatch = ColorSwatchItem {
+            id: "sw_1".to_string(),
+            hex: "#2563EB".to_string(),
+            rgb: "rgb(37, 99, 235)".to_string(),
+            hsl: "hsl(221, 83%, 53%)".to_string(),
+            created_at: 1,
+        };
+        assert_eq!(format_swatch_copy_value(&swatch, "hex"), "#2563EB");
+        assert_eq!(format_swatch_copy_value(&swatch, "hex_no_hash"), "2563EB");
+        assert_eq!(format_swatch_copy_value(&swatch, "HexNoHash"), "2563EB");
+        assert_eq!(format_swatch_copy_value(&swatch, "rgb"), "rgb(37, 99, 235)");
+        assert_eq!(format_swatch_copy_value(&swatch, "hsl"), "hsl(221, 83%, 53%)");
+        assert_eq!(format_swatch_copy_value(&swatch, "unknown"), "#2563EB");
     }
 }

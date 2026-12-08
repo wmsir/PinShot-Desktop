@@ -341,9 +341,8 @@ jobs:
 
           version = os.environ["VERSION"]
           tag = os.environ["TAG"]
-          repo = os.environ["GITHUB_REPOSITORY"]
           assets_dir = "release-assets"
-          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          base_url = "https://fwpt.cn/downloads/pinshot-desktop"
 
           def read_sig(fname):
               p = os.path.join(assets_dir, fname)
@@ -377,6 +376,7 @@ jobs:
           manifest = {
               "version": version,
               "notes": f"瞬贴 PinShot Desktop {tag}（Windows x64 / macOS arm64 & x64）",
+              "releaseUrl": "https://fwpt.cn/pinshot.html#download",
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "platforms": platforms,
           }
@@ -404,7 +404,7 @@ jobs:
           cat <<EOF > release-body.md
           ## 瞬贴 PinShot Desktop \`${TAG}\` (Windows / macOS)
 
-          由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 独立打造的跨平台原生截屏、置顶贴图、离线 OCR、智能脱敏与原生录屏桌面工具（Rust + Tauri v2 + Svelte 5）。
+          由 **FWPT.CN** 独立打造的跨平台原生截屏、置顶贴图、离线 OCR、智能脱敏与原生录屏桌面工具（Rust + Tauri v2 + Svelte 5）。
 
           > 产品官网：https://fwpt.cn/pinshot.html ｜ 隐私政策：https://fwpt.cn/pinshot-privacy.html ｜ 支持与退款联系：\`admin@fwpt.cn\`
 

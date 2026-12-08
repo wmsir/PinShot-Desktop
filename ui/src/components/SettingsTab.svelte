@@ -5,20 +5,20 @@
     APP_DISPLAY_NAME,
     APP_IDENTIFIER,
     APP_VERSION,
-    DEVELOPER_CREDIT_CODE,
     DEVELOPER_ENTITY_ICP,
-    DEVELOPER_LEGAL_ENTITY,
     LANDING_PAGE_URL,
     PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
+    type ColorCopyFormat,
     type FfmpegPluginStatus,
     type HotkeyAction,
     type HotkeyBinding,
     type HotkeyRegistrationReport,
     type ImageExportFormat,
+    type RecordingMode,
     type ThemeMode,
     type TrayLeftClickAction,
     type UpdateCheckResult,
@@ -186,6 +186,18 @@
     { id: 'capture', label: '立即开始区域截图' },
     { id: 'show_main', label: '打开主控制中心' },
   ];
+
+  const RECORDING_MODES: Array<{ id: RecordingMode; label: string }> = [
+    { id: 'fullscreen', label: '全屏录屏' },
+    { id: 'region', label: '区域录屏（框选区域）' },
+  ];
+
+  const COLOR_FORMATS: Array<{ id: ColorCopyFormat; label: string }> = [
+    { id: 'hex', label: 'HEX (#RRGGBB)' },
+    { id: 'hex_no_hash', label: 'HEX 无# (RRGGBB)' },
+    { id: 'rgb', label: 'RGB' },
+    { id: 'hsl', label: 'HSL' },
+  ];
 </script>
 
 <div class="tab-wrap">
@@ -233,6 +245,26 @@
             onclick={() => patch('trayLeftClickAction', ta.id)}
           >
             {ta.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认取色复制格式</strong>
+        <p>屏幕取色器单击复制或按 C 复制时默认使用的颜色格式</p>
+      </div>
+      <div class="seg">
+        {#each COLOR_FORMATS as cf}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.eyedropperDefaultFormat === cf.id}
+            aria-label={`设置默认取色复制格式为 ${cf.label}`}
+            onclick={() => patch('eyedropperDefaultFormat', cf.id)}
+          >
+            {cf.label}
           </button>
         {/each}
       </div>
@@ -393,6 +425,26 @@
   <!-- Native Recording Defaults -->
   <section class="card block">
     <h3>原生硬件录屏与 GIF 预设</h3>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认录屏模式（快捷键 Ctrl+Shift+R）</strong>
+        <p>可随时选择立即全屏录屏，或先框选指定屏幕区域再开始录制</p>
+      </div>
+      <div class="seg">
+        {#each RECORDING_MODES as rm}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.recordingMode === rm.id}
+            aria-label={`设置默认录屏模式为 ${rm.label}`}
+            onclick={() => patch('recordingMode', rm.id)}
+          >
+            {rm.label}
+          </button>
+        {/each}
+      </div>
+    </div>
 
     <div class="setting-row">
       <div>
@@ -742,8 +794,7 @@
 
     <div class="about-grid">
       <div><span class="muted">应用版本</span><strong class="mono">v{APP_VERSION} ({APP_IDENTIFIER})</strong></div>
-      <div><span class="muted">开发主体</span><strong>{DEVELOPER_LEGAL_ENTITY}</strong></div>
-      <div><span class="muted">统一社会信用代码</span><strong class="mono">{DEVELOPER_CREDIT_CODE}</strong></div>
+      <div><span class="muted">官网主页</span><strong class="mono selectable">fwpt.cn</strong></div>
       <div><span class="muted">备案信息</span><strong class="mono">{DEVELOPER_ENTITY_ICP}</strong></div>
       <div><span class="muted">技术支持与退款邮箱</span><strong class="mono selectable">{SUPPORT_EMAIL}</strong></div>
     </div>

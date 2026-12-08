@@ -39,7 +39,7 @@
     subscribeEvent,
     switchCaptureDisplay,
   } from '../lib/api';
-  import { formatRgbSample } from '../lib/colorUtils';
+  import { formatColorValue, formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
   import { resolveToolStyle, updateToolStyleMap } from '../lib/studioHelpers';
   import { applyAspectRatioToRect } from '../lib/toolbarLayout';
@@ -52,6 +52,7 @@
     type AspectRatioPreset,
     type BeautifyConfig,
     type CaptureSessionData,
+    type ColorCopyFormat,
     type EntitlementStatus,
     type QrScanResultData,
     type RectArea,
@@ -140,7 +141,25 @@
 
   const isPro = $derived(entitlement.isPro);
   const isEyedropper = $derived(session?.mode === 'eyedropper');
+  const isRecordRegion = $derived(session?.mode === 'record_region');
   const availableDisplays = $derived(session?.availableDisplays ?? []);
+
+  let eyedropperFormat = $state<ColorCopyFormat>('hex');
+  let continuousPick = $state(false);
+  const formattedCursorColor = $derived(formatColorValue(cursorSample, eyedropperFormat));
+  const EYEDROPPER_FORMATS: Array<{ id: ColorCopyFormat; label: string }> = [
+    { id: 'hex', label: 'HEX' },
+    { id: 'hex_no_hash', label: '无#' },
+    { id: 'rgb', label: 'RGB' },
+    { id: 'hsl', label: 'HSL' },
+  ];
+
+  function cycleEyedropperFormat(): void {
+    const idx = EYEDROPPER_FORMATS.findIndex((f) => f.id === eyedropperFormat);
+    const next = EYEDROPPER_FORMATS[(idx + 1) % EYEDROPPER_FORMATS.length];
+    eyedropperFormat = next.id;
+    showNotice(`取色格式已切换为 ${next.label}`);
+  }
   const canUndo = $derived.by(() => {
     void historyVersion;
     return history.canUndo;
@@ -225,6 +244,7 @@
     qrOverlay = null;
     actionBusy = false;
     switchingDisplay = false;
+    continuousPick = false;
     activeTool = 'select';
   }
 
@@ -260,6 +280,8 @@
     showBeautifyPanel = false;
     actionBusy = false;
     switchingDisplay = false;
+    continuousPick = false;
+    eyedropperFormat = settings.eyedropperDefaultFormat ?? 'hex';
     activeTool = 'select';
 
     if (typeof window !== 'undefined') {
@@ -435,6 +457,7 @@
         ]);
         if (disposed) return;
         settings = st;
+        eyedropperFormat = st.eyedropperDefaultFormat ?? 'hex';
         beautifyConfig = { ...st.beautifyConfig };
         entitlement = ent;
         const initPreset = resolveToolStyle(activeTool, st.toolStyles);
@@ -473,6 +496,9 @@
               pendingToolStyleSaves > 0
                 ? { ...fresh, toolStyles: settings.toolStyles }
                 : fresh;
+            if (!isEyedropper) {
+              eyedropperFormat = fresh.eyedropperDefaultFormat ?? 'hex';
+            }
             if (!showBeautifyPanel) {
               beautifyConfig = { ...fresh.beautifyConfig };
             }
@@ -633,6 +659,32 @@
     }
   }
 
+  function pickCurrentEyedropperColor(keepOpen: boolean): void {
+    sampleColorAt(cursorX, cursorY);
+    const formatted = formatColorValue(cursorSample, eyedropperFormat);
+    void completeColorPick(
+      {
+        r: cursorSample.r,
+        g: cursorSample.g,
+        b: cursorSample.b,
+        a: 255,
+        hex: cursorSample.hex,
+        rgbText: cursorSample.rgb,
+        hslText: cursorSample.hsl,
+      },
+      eyedropperFormat,
+      keepOpen
+    )
+      .then(() => {
+        if (keepOpen) {
+          showNotice(`✓ 已复制并入库 ${formatted}`);
+        }
+      })
+      .catch((err) => {
+        showNotice(`取色失败：${String(err)}`);
+      });
+  }
+
   function handleCanvasMouseDown(e: MouseEvent): void {
     if (e.button !== 0 || !session || switchingDisplay) return;
     flushPendingMouseMove();
@@ -642,19 +694,7 @@
     cursorY = y;
 
     if (isEyedropper) {
-      sampleColorAt(x, y);
-      void completeColorPick(
-        {
-          r: cursorSample.r,
-          g: cursorSample.g,
-          b: cursorSample.b,
-          a: 255,
-          hex: cursorSample.hex,
-          rgbText: cursorSample.rgb,
-          hslText: cursorSample.hsl,
-        },
-        'hex'
-      );
+      pickCurrentEyedropperColor(continuousPick || e.shiftKey);
       return;
     }
 
@@ -876,6 +916,8 @@
           void handleStartScroll();
         } else if (session.mode === 'gif_region') {
           void handleStartGif();
+        } else if (session.mode === 'record_region') {
+          void handleStartRecord();
         }
       }
       return;
@@ -1292,6 +1334,39 @@
     }
   }
 
+  async function handleSwitchToFullscreenRecord(): Promise<void> {
+    if (!session || actionBusy) return;
+    const ok = await requireProPreservingCapture('screen_record');
+    if (!ok) return;
+    actionBusy = true;
+    try {
+      const dispId = session.displayId;
+      const w = session.screenWidthPx;
+      const h = session.screenHeightPx;
+      await cancelCapture();
+      await startScreenRecording({
+        isRegion: false,
+        region: { x: 0, y: 0, width: w, height: h },
+        videoWidth: settings.recordingWidth,
+        videoHeight: settings.recordingHeight,
+        frameRate: settings.recordingFps,
+        videoBitrate: 8_000_000,
+        recordSystemAudio: settings.recordingSystemAudio,
+        recordMicrophone: settings.recordingMicrophone,
+        microphoneDeviceId: settings.preferredMicDeviceId ?? null,
+        showRecordingBorder: settings.showRecordingBorder,
+        displayId: dispId,
+        codecPreset: settings.videoCodecPreset,
+        qualityPreset: settings.videoQualityPreset,
+        countdownSeconds: settings.recordCountdownSeconds,
+      });
+    } catch (err) {
+      showNotice(`启动全屏录屏失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
+    }
+  }
+
   function handleCanvasDoubleClick(e: MouseEvent): void {
     if (!selection || isEyedropper || textDraft || activeTool !== 'select') return;
     if (!isInsideSelection(e.clientX, e.clientY)) return;
@@ -1342,6 +1417,10 @@
 
     if ((e.ctrlKey || e.metaKey) && k === 'a' && !isEyedropper) {
       e.preventDefault();
+      if (isRecordRegion) {
+        void handleSwitchToFullscreenRecord();
+        return;
+      }
       selecting = false;
       hoveredSnapRect = null;
       selection = { ...imageStageRect };
@@ -1370,10 +1449,23 @@
       return;
     }
 
-    if (e.key === 'Enter' && selection) {
-      e.preventDefault();
-      void finalizeAction('copy');
-      return;
+    if (e.key === 'Enter') {
+      if (isEyedropper) {
+        e.preventDefault();
+        flushPendingMouseMove();
+        pickCurrentEyedropperColor(continuousPick || e.shiftKey);
+        return;
+      }
+      if (isRecordRegion && selection) {
+        e.preventDefault();
+        void handleStartRecord();
+        return;
+      }
+      if (selection) {
+        e.preventDefault();
+        void finalizeAction('copy');
+        return;
+      }
     }
 
     if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnId) {
@@ -1381,6 +1473,48 @@
       commitAnnotations(annotations.filter((it) => it.id !== selectedAnnId));
       selectedAnnId = null;
       return;
+    }
+
+    // 1px / 10px arrow-key nudge in Eyedropper mode for pixel-exact color picking
+    if (isEyedropper && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      flushPendingMouseMove();
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      cursorX = Math.max(0, Math.min(viewportW - 1, cursorX + dx));
+      cursorY = Math.max(0, Math.min(viewportH - 1, cursorY + dy));
+      sampleColorAt(cursorX, cursorY);
+      return;
+    }
+
+    // Eyedropper format switching shortcuts (F to cycle, 1-4 for HEX / 无# / RGB / HSL)
+    if (isEyedropper && !e.ctrlKey && !e.metaKey) {
+      if (k === 'f') {
+        e.preventDefault();
+        cycleEyedropperFormat();
+        return;
+      }
+      if (k === '1') {
+        e.preventDefault();
+        eyedropperFormat = 'hex';
+        return;
+      }
+      if (k === '2') {
+        e.preventDefault();
+        eyedropperFormat = 'hex_no_hash';
+        return;
+      }
+      if (k === '3') {
+        e.preventDefault();
+        eyedropperFormat = 'rgb';
+        return;
+      }
+      if (k === '4') {
+        e.preventDefault();
+        eyedropperFormat = 'hsl';
+        return;
+      }
     }
 
     // 1px / 10px arrow-key nudge on active selection
@@ -1400,7 +1534,10 @@
     if (k === 'c' && !e.ctrlKey && !e.metaKey) {
       flushPendingMouseMove();
       sampleColorAt(cursorX, cursorY);
-      void copyTextToClipboard(cursorSample.hex).then(() => showNotice(`已复制色值 ${cursorSample.hex}`));
+      const val = formatColorValue(cursorSample, eyedropperFormat);
+      void copyTextToClipboard(val).then(() => showNotice(`已复制色值 ${val}`));
+    } else if (isEyedropper) {
+      return;
     } else if (k === 'p' && selection) {
       void finalizeAction('pin');
     } else if (k === 'v') {
@@ -1457,36 +1594,105 @@
     ondblclick={handleCanvasDoubleClick}
   ></canvas>
 
-  <!-- Multi-Monitor Switcher HUD Pill (shown automatically on dual/multi-monitor setups) -->
-  {#if availableDisplays.length > 1 && !selecting && !qrOverlay && session?.mode !== 're_annotate'}
-    <div
-      class="monitor-switcher hud-glass"
-      role="toolbar"
-      tabindex="-1"
-      aria-label="多显示器截图切换栏"
-      onmousedown={(e) => e.stopPropagation()}
-    >
-      {#each availableDisplays as disp, idx (disp.displayId)}
-        <button
-          type="button"
-          class="mon-btn"
-          class:active={session?.displayId === disp.displayId}
-          disabled={switchingDisplay}
-          aria-label={`切换到显示器 ${idx + 1} (${disp.widthPx}×${disp.heightPx})`}
-          onclick={() => switchToDisplay(disp.displayId)}
+  <!-- Top-Center Stacked HUD Controls (Multi-Monitor Switcher + Record Region / Eyedropper Bar) -->
+  {#if !selecting && !qrOverlay && ((availableDisplays.length > 1 && session?.mode !== 're_annotate') || isRecordRegion || isEyedropper)}
+    <div class="top-hud-stack">
+      {#if availableDisplays.length > 1 && session?.mode !== 're_annotate'}
+        <div
+          class="monitor-switcher hud-glass"
+          role="toolbar"
+          tabindex="-1"
+          aria-label="多显示器截图切换栏"
+          onmousedown={(e) => e.stopPropagation()}
         >
-          <span>显示器 {idx + 1}</span>
-          <span class="mon-res mono">{disp.widthPx}×{disp.heightPx}</span>
-        </button>
-      {/each}
-      <span class="mon-hint mono">Tab 切屏</span>
+          {#each availableDisplays as disp, idx (disp.displayId)}
+            <button
+              type="button"
+              class="mon-btn"
+              class:active={session?.displayId === disp.displayId}
+              disabled={switchingDisplay}
+              aria-label={`切换到显示器 ${idx + 1} (${disp.widthPx}×${disp.heightPx})`}
+              onclick={() => switchToDisplay(disp.displayId)}
+            >
+              <span>显示器 {idx + 1}</span>
+              <span class="mon-res mono">{disp.widthPx}×{disp.heightPx}</span>
+            </button>
+          {/each}
+          <span class="mon-hint mono">Tab 切屏</span>
+        </div>
+      {/if}
+
+      {#if isRecordRegion}
+        <div
+          class="mode-pill hud-glass"
+          role="toolbar"
+          tabindex="-1"
+          aria-label="区域录屏模式引导栏"
+          onmousedown={(e) => e.stopPropagation()}
+        >
+          <span class="mode-title">⏺ 拖拽框选录屏区域</span>
+          <button
+            type="button"
+            class="mon-btn active"
+            disabled={actionBusy}
+            aria-label="取消框选并立即改用全屏录屏"
+            onclick={handleSwitchToFullscreenRecord}
+          >
+            🖥 改用全屏录屏
+          </button>
+        </div>
+      {/if}
+
+      {#if isEyedropper}
+        <div
+          class="mode-pill hud-glass"
+          role="toolbar"
+          tabindex="-1"
+          aria-label="屏幕取色器控制栏"
+          onmousedown={(e) => e.stopPropagation()}
+        >
+          <span class="eye-swatch" style:background={cursorSample.hex}></span>
+          <span class="mono eye-val">{formattedCursorColor}</span>
+          <div class="eye-fmt-group" role="group" aria-label="切换取色复制格式">
+            {#each EYEDROPPER_FORMATS as fmt (fmt.id)}
+              <button
+                type="button"
+                class="mon-btn"
+                class:active={eyedropperFormat === fmt.id}
+                aria-label={`切换取色格式为 ${fmt.label}`}
+                onclick={() => (eyedropperFormat = fmt.id)}
+              >
+                {fmt.label}
+              </button>
+            {/each}
+          </div>
+          <button
+            type="button"
+            class="mon-btn"
+            class:cont-on={continuousPick}
+            aria-pressed={continuousPick}
+            aria-label="开关连续取色模式"
+            onclick={() => (continuousPick = !continuousPick)}
+          >
+            {continuousPick ? '✓ 连续取色' : '连续取色'}
+          </button>
+          <button
+            type="button"
+            class="mon-btn"
+            aria-label="退出屏幕取色器"
+            onclick={() => cancelCapture()}
+          >
+            ✕
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 
   <!-- Subtle Bottom Shortcut Hint Strip before selection -->
   {#if frameLoaded && !selecting && !selection && !isEyedropper}
     <div class="bottom-hint hud-glass" role="status">
-      左键拖拽框选 · Ctrl+A 全屏 · 右键 / Esc 退出{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+      {isRecordRegion ? '左键拖拽框选录屏区域 · Ctrl+A 全屏 · 右键 / Esc 退出' : '左键拖拽框选 · Ctrl+A 全屏 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
     </div>
   {/if}
 
@@ -1582,6 +1788,8 @@
       rgb={cursorSample.rgb}
       hsl={cursorSample.hsl}
       eyedropperMode={isEyedropper}
+      activeFormat={eyedropperFormat}
+      continuousPick={continuousPick}
     />
   {/if}
 
@@ -1817,19 +2025,63 @@
     font-weight: 600;
   }
 
-  .monitor-switcher {
+  .top-hud-stack {
     position: fixed;
     top: 14px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 60;
-    padding: 4px 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100vw - 24px);
+  }
+
+  .monitor-switcher,
+  .mode-pill {
+    padding: 4px 8px;
     border-radius: var(--radius-pill);
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    max-width: calc(100vw - 24px);
+    gap: 6px;
+    max-width: 100%;
     overflow-x: auto;
+  }
+
+  .mode-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #f8fafc;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+
+  .eye-swatch {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1.5px solid rgba(255, 255, 255, 0.72);
+    flex-shrink: 0;
+  }
+
+  .eye-val {
+    font-size: 12px;
+    font-weight: 700;
+    color: #f8fafc;
+    min-width: 72px;
+    white-space: nowrap;
+  }
+
+  .eye-fmt-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .mon-btn.cont-on {
+    background: #059669;
+    color: #ffffff;
   }
 
   .mon-btn {

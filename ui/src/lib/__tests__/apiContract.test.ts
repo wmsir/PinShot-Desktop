@@ -72,6 +72,8 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('scan_qr_on_binary');
     expect(invoked).toContain('run_ocr_on_binary');
     expect(invoked).toContain('beautify_binary_preview');
+    // v1.0.5 Eyedropper Swatch Management
+    expect(invoked).toContain('delete_color_swatch');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -123,7 +125,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.0.4');
+    expect(APP_VERSION).toBe('1.0.5');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {
@@ -143,6 +145,9 @@ describe('api.ts contract & UI compliance', () => {
       'AI\\s*智能' + '脱敏',
       '¥' + '28',
       '¥' + '15',
+      '包头市青山区' + '精诚科创网络科技工作室',
+      'Baotou\\s+' + 'Qingshan',
+      '92150204' + 'MA7N301753',
     ];
     const forbidden = new RegExp(bannedTerms.join('|'), 'i');
 

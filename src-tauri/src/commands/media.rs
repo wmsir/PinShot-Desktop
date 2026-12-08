@@ -12,8 +12,8 @@ use pinshot_core::{
     VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
-    copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_png_fast, list_displays,
-    now_epoch_ms,
+    copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_png_fast,
+    get_cursor_position_physical, list_displays, now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
 use std::path::Path;
@@ -549,22 +549,35 @@ pub async fn start_screen_recording(
             }
             custom
         }
-        None => RecordingConfig {
-            is_region: false,
-            region: RectArea::default(),
-            video_width: settings.recording_width,
-            video_height: settings.recording_height,
-            frame_rate: settings.recording_fps,
-            video_bitrate: 8_000_000,
-            record_system_audio: settings.recording_system_audio,
-            record_microphone: settings.recording_microphone,
-            microphone_device_id: settings.preferred_mic_device_id.clone(),
-            show_recording_border: settings.show_recording_border,
-            display_id: settings.selected_display_id.max(0) as u32,
-            codec_preset: settings.video_codec_preset,
-            quality_preset: settings.video_quality_preset,
-            countdown_seconds: settings.record_countdown_seconds,
-        },
+        None => {
+            let resolved_display_id = if settings.selected_display_id >= 0 {
+                settings.selected_display_id as u32
+            } else {
+                tauri::async_runtime::spawn_blocking(|| {
+                    let displays = list_displays().unwrap_or_default();
+                    let cursor = get_cursor_position_physical();
+                    select_display_for_cursor(&displays, cursor).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0)
+            };
+            RecordingConfig {
+                is_region: false,
+                region: RectArea::default(),
+                video_width: settings.recording_width,
+                video_height: settings.recording_height,
+                frame_rate: settings.recording_fps,
+                video_bitrate: 8_000_000,
+                record_system_audio: settings.recording_system_audio,
+                record_microphone: settings.recording_microphone,
+                microphone_device_id: settings.preferred_mic_device_id.clone(),
+                show_recording_border: settings.show_recording_border,
+                display_id: resolved_display_id,
+                codec_preset: settings.video_codec_preset,
+                quality_preset: settings.video_quality_preset,
+                countdown_seconds: settings.record_countdown_seconds,
+            }
+        }
     };
 
     let file_name = format!("rec_{}.mp4", uuid::Uuid::new_v4().simple());

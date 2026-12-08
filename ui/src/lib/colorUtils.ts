@@ -1,6 +1,8 @@
 /**
- * Color formatting and WCAG 2.1 contrast calculation utilities.
+ * Color formatting, palette scale, export, and WCAG 2.1 contrast calculation utilities.
  */
+
+import type { ColorCopyFormat, ColorSwatchItem } from './types';
 
 export interface FormattedColor {
   r: number;
@@ -93,4 +95,94 @@ export function contrastRatio(hexA: string, hexB: string): number {
   const bright = Math.max(l1, l2);
   const dark = Math.min(l1, l2);
   return (bright + 0.05) / (dark + 0.05);
+}
+
+export function formatColorValue(
+  sample: { hex: string; rgb: string; hsl: string },
+  format: ColorCopyFormat
+): string {
+  switch (format) {
+    case 'hex_no_hash':
+      return sample.hex.replace(/^#/, '');
+    case 'rgb':
+      return sample.rgb;
+    case 'hsl':
+      return sample.hsl;
+    case 'hex':
+    default:
+      return sample.hex;
+  }
+}
+
+export type WcagLevel = 'AAA' | 'AA' | 'FAIL';
+
+export interface WcagContrastResult {
+  onWhite: number;
+  onBlack: number;
+  preferredText: '#FFFFFF' | '#0F172A';
+  whiteLevel: WcagLevel;
+  blackLevel: WcagLevel;
+}
+
+function classifyWcag(ratio: number): WcagLevel {
+  if (ratio >= 7.0) return 'AAA';
+  if (ratio >= 4.5) return 'AA';
+  return 'FAIL';
+}
+
+export function computeWcagContrast(r: number, g: number, b: number): WcagContrastResult {
+  const hex = rgbToHex(r, g, b);
+  const onWhite = Math.round(contrastRatio(hex, '#FFFFFF') * 100) / 100;
+  const onBlack = Math.round(contrastRatio(hex, '#000000') * 100) / 100;
+  return {
+    onWhite,
+    onBlack,
+    preferredText: onWhite >= onBlack ? '#FFFFFF' : '#0F172A',
+    whiteLevel: classifyWcag(onWhite),
+    blackLevel: classifyWcag(onBlack),
+  };
+}
+
+export interface TintShadeStep {
+  label: string;
+  hex: string;
+}
+
+export function generateTintShadeScale(r: number, g: number, b: number): TintShadeStep[] {
+  const cr = clampByte(r);
+  const cg = clampByte(g);
+  const cb = clampByte(b);
+  const mixWhite = (factor: number): string =>
+    rgbToHex(
+      cr + (255 - cr) * factor,
+      cg + (255 - cg) * factor,
+      cb + (255 - cb) * factor
+    );
+  const mixBlack = (factor: number): string =>
+    rgbToHex(cr * (1 - factor), cg * (1 - factor), cb * (1 - factor));
+
+  return [
+    { label: '+40%', hex: mixWhite(0.4) },
+    { label: '+20%', hex: mixWhite(0.2) },
+    { label: '原色', hex: rgbToHex(cr, cg, cb) },
+    { label: '-20%', hex: mixBlack(0.2) },
+    { label: '-40%', hex: mixBlack(0.4) },
+  ];
+}
+
+export function formatSwatchesAsCss(swatches: readonly ColorSwatchItem[]): string {
+  const lines = swatches.map(
+    (sw, idx) => `  --pinshot-color-${idx + 1}: ${sw.hex}; /* ${sw.rgb} | ${sw.hsl} */`
+  );
+  return `:root {\n${lines.join('\n')}\n}`;
+}
+
+export function formatSwatchesAsJson(swatches: readonly ColorSwatchItem[]): string {
+  const exported = swatches.map((sw) => ({
+    hex: sw.hex,
+    hexNoHash: sw.hex.replace(/^#/, ''),
+    rgb: sw.rgb,
+    hsl: sw.hsl,
+  }));
+  return JSON.stringify(exported, null, 2);
 }

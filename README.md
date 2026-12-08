@@ -1,6 +1,6 @@
-# 瞬贴 PinShot 桌面版 (`v1.0.3`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
+# 瞬贴 PinShot 桌面版 (`v1.0.5`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
 
-**瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具（同步支持 Linux 测试与开发），采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **包头市青山区精诚科创网络科技工作室** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，客服与退款协助：`admin@fwpt.cn`）。
+**瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具（同步支持 Linux 测试与开发），采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **FWPT.CN** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，客服与退款协助：`admin@fwpt.cn`）。
 
 ## 核心架构优势
 

@@ -18,6 +18,7 @@
     copyTextToClipboard,
     createPinGroup,
     deactivateDeviceLicense,
+    deleteColorSwatch,
     deleteHistoryItem,
     detectSystemFfmpeg,
     dismissRatingPrompt,
@@ -71,6 +72,14 @@
     withdrawPrivacyConsent,
     type PlatformPermissions,
   } from '../lib/api';
+  import {
+    computeWcagContrast,
+    formatColorValue,
+    formatSwatchesAsCss,
+    formatSwatchesAsJson,
+    generateTintShadeScale,
+    parseHexRgb,
+  } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
   import {
     canRepeatLastCapture,
@@ -90,6 +99,7 @@
     type AppSettings,
     type AudioInputDeviceInfo,
     type CaptureHistoryItem,
+    type ColorCopyFormat,
     type ColorSwatchItem,
     type DisplayTargetInfo,
     type EntitlementStatus,
@@ -155,7 +165,8 @@
     updatedAt: 0,
   });
 
-  let swatchFormat = $state<'hex' | 'rgb' | 'hsl'>('hex');
+  let swatchFormat = $state<ColorCopyFormat>('hex');
+  let selectedSwatchId = $state<string | null>(null);
   let dropActive = $state(false);
   let showShortcutSheet = $state(false);
   let showOnboarding = $state(false);
@@ -180,6 +191,23 @@
   const trialRemainingText = $derived(
     formatTrialRemainingText(entitlement.trial?.remainingMs ?? 0)
   );
+  const selectedSwatch = $derived(
+    swatches.find((s) => s.id === selectedSwatchId) ?? swatches[0] ?? null
+  );
+  const selectedSwatchInsights = $derived.by(() => {
+    if (!selectedSwatch) return null;
+    const [r, g, b] = parseHexRgb(selectedSwatch.hex);
+    return {
+      wcag: computeWcagContrast(r, g, b),
+      scale: generateTintShadeScale(r, g, b),
+    };
+  });
+  const SWATCH_FORMAT_OPTS: Array<{ id: ColorCopyFormat; label: string }> = [
+    { id: 'hex', label: 'HEX' },
+    { id: 'hex_no_hash', label: '无#' },
+    { id: 'rgb', label: 'RGB' },
+    { id: 'hsl', label: 'HSL' },
+  ];
 
   const showRatingBanner = $derived(
     settings.completedCaptureCount >= 5 && !settings.ratingPromptDismissed
@@ -231,6 +259,7 @@
     ]);
 
     settings = st;
+    swatchFormat = st.eyedropperDefaultFormat ?? 'hex';
     applyThemePreference(st.themeMode);
     entitlement = ent;
     consent = pc;
@@ -364,8 +393,10 @@
         notify('已将剪贴板内容置顶贴图');
       } else if (actionId === 'scroll') {
         await startCapture('scroll', disp);
-      } else if (actionId === 'record') {
+      } else if (actionId === 'record_full' || actionId === 'record') {
         await startScreenRecording();
+      } else if (actionId === 'record_region') {
+        await startCapture('record_region', disp);
       } else if (actionId === 'gif') {
         await startCapture('gif_region', disp);
       } else if (actionId === 'ocr') {
@@ -469,9 +500,22 @@
   }
 
   async function handleCopySwatch(sw: ColorSwatchItem): Promise<void> {
-    const text = swatchFormat === 'rgb' ? sw.rgb : swatchFormat === 'hsl' ? sw.hsl : sw.hex;
+    selectedSwatchId = sw.id;
+    const text = formatColorValue(sw, swatchFormat);
     await copyTextToClipboard(text);
     notify(`已复制色值 ${text}`);
+  }
+
+  async function handleDeleteSwatch(swatchId: string): Promise<void> {
+    try {
+      swatches = await deleteColorSwatch(swatchId);
+      if (selectedSwatchId === swatchId) {
+        selectedSwatchId = swatches[0]?.id ?? null;
+      }
+      notify('已删除色板记录');
+    } catch (err) {
+      notify(`删除色板失败：${errText(err)}`);
+    }
   }
 
   async function handleMultiStitch(
@@ -683,18 +727,33 @@
     }
   }
 
-  const LAUNCHPAD_CARDS = [
+  const LAUNCHPAD_CARDS = $derived([
     { id: 'capture', icon: '✂', title: '区域截图', desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺', kbd: 'F1', pro: false },
     { id: 'repeat_last', icon: '🔁', title: '重复上次选区', desc: '一键复用上次框选坐标立即截取并复制', kbd: 'Ctrl+Alt+R', pro: false },
     { id: 'open_image', icon: '🖼', title: '打开本地图片', desc: '载入 PNG/JPEG/WebP 直接标注与打码', kbd: '支持拖放', pro: false },
     { id: 'pin_clipboard', icon: '📌', title: '剪贴板贴图', desc: '图片或文字一键生成桌面置顶悬浮贴图', kbd: 'F3', pro: false },
-    { id: 'eyedropper', icon: '🎨', title: '屏幕像素取色', desc: '120fps 放大镜取色 · HEX/RGB/HSL 入库', kbd: 'Ctrl+Shift+C', pro: false },
+    { id: 'eyedropper', icon: '🎨', title: '屏幕像素取色', desc: '120fps 放大镜取色 · 连续取色 · WCAG 对比度', kbd: 'Ctrl+Shift+C', pro: false },
     { id: 'qr', icon: '🔍', title: '离线屏幕扫码', desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi', kbd: 'Ctrl+Shift+Q', pro: false },
     { id: 'scroll', icon: '↕', title: '滚动长截图', desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏', kbd: 'Ctrl+Shift+L', pro: true },
-    { id: 'record', icon: '⏺', title: '原生硬件录屏', desc: '零 FFmpeg H.264/H.265 录屏 · 支持暂停与压缩', kbd: 'Ctrl+Shift+R', pro: true },
+    {
+      id: 'record_full',
+      icon: '⏺',
+      title: '全屏录屏',
+      desc: '零 FFmpeg 原生硬件 H.264/H.265 录制当前显示器',
+      kbd: settings.recordingMode === 'fullscreen' ? 'Ctrl+Shift+R' : '全屏',
+      pro: true,
+    },
+    {
+      id: 'record_region',
+      icon: '⛶',
+      title: '区域录屏',
+      desc: '拖拽框选任意区域录制 · 外置穿透边框不入画面',
+      kbd: settings.recordingMode === 'region' ? 'Ctrl+Shift+R' : '框选',
+      pro: true,
+    },
     { id: 'gif', icon: '🎞', title: '区域 GIF 动图', desc: '自适应 256 色 GIF89a 动图直接生成', kbd: 'Ctrl+Shift+G', pro: true },
     { id: 'ocr', icon: '文', title: '0 MB 离线 OCR', desc: '系统原生离线识字 + 智能敏感信息脱敏', kbd: 'Ctrl+Shift+O', pro: true },
-  ];
+  ]);
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: string; label: string }> = [
     { id: 'launchpad', icon: '⚡', label: '快速开始' },
@@ -1027,21 +1086,29 @@
           </section>
         {/if}
 
-        <!-- 16-Color Swatch Library -->
+        <!-- 16-Color Swatch Studio -->
         <section class="card sub-panel">
           <div class="sub-head">
             <h3>屏幕色板库 ({swatches.length}/16)</h3>
             <div class="swatch-tools">
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                aria-label="立即启动屏幕像素取色器"
+                onclick={() => runQuickAction('eyedropper')}
+              >
+                🎨 立即屏幕取色
+              </button>
               <div class="seg-mini">
-                {#each ['hex', 'rgb', 'hsl'] as fmt}
+                {#each SWATCH_FORMAT_OPTS as fmt (fmt.id)}
                   <button
                     type="button"
                     class="seg-mini-btn mono"
-                    class:active={swatchFormat === fmt}
-                    aria-label={`切换色值复制格式为 ${fmt.toUpperCase()}`}
-                    onclick={() => (swatchFormat = fmt as 'hex' | 'rgb' | 'hsl')}
+                    class:active={swatchFormat === fmt.id}
+                    aria-label={`切换色值复制格式为 ${fmt.label}`}
+                    onclick={() => (swatchFormat = fmt.id)}
                   >
-                    {fmt.toUpperCase()}
+                    {fmt.label}
                   </button>
                 {/each}
               </div>
@@ -1049,10 +1116,33 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-secondary"
+                  aria-label="将全部色板复制为 CSS 自定义变量"
+                  onclick={async () => {
+                    await copyTextToClipboard(formatSwatchesAsCss(swatches));
+                    notify('已复制 CSS 色板变量到剪贴板');
+                  }}
+                >
+                  复制 CSS
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="将全部色板复制为 JSON 数组"
+                  onclick={async () => {
+                    await copyTextToClipboard(formatSwatchesAsJson(swatches));
+                    notify('已复制 JSON 色板到剪贴板');
+                  }}
+                >
+                  复制 JSON
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
                   aria-label="清空全部色板记录"
                   onclick={async () => {
                     await clearColorSwatches();
                     swatches = [];
+                    selectedSwatchId = null;
                     notify('色板已清空');
                   }}
                 >
@@ -1063,21 +1153,104 @@
           </div>
 
           {#if swatches.length === 0}
-            <p class="muted-note">按 <kbd class="mono">Ctrl+Shift+C</kbd> 拾取屏幕任意像素颜色后，将自动保存在此处供一键复制。</p>
+            <p class="muted-note">按 <kbd class="mono">Ctrl+Shift+C</kbd> 或点击右上角「立即屏幕取色」，支持连续取色、1px 方向键微调与 WCAG 对比度分析。</p>
           {:else}
             <div class="swatches-grid">
               {#each swatches as sw (sw.id)}
-                <button
-                  type="button"
-                  class="swatch-tile"
-                  aria-label={`复制色值 ${sw.hex}`}
-                  onclick={() => handleCopySwatch(sw)}
-                >
-                  <span class="tile-color" style:background={sw.hex}></span>
-                  <span class="mono tile-code">{swatchFormat === 'rgb' ? sw.rgb : swatchFormat === 'hsl' ? sw.hsl : sw.hex}</span>
-                </button>
+                <div class="swatch-pill" class:selected={selectedSwatch?.id === sw.id}>
+                  <button
+                    type="button"
+                    class="swatch-tile"
+                    aria-label={`复制并查看色值 ${sw.hex}`}
+                    onclick={() => handleCopySwatch(sw)}
+                  >
+                    <span class="tile-color" style:background={sw.hex}></span>
+                    <span class="mono tile-code">{formatColorValue(sw, swatchFormat)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="swatch-del"
+                    aria-label={`删除色板 ${sw.hex}`}
+                    onclick={() => handleDeleteSwatch(sw.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
               {/each}
             </div>
+
+            {#if selectedSwatch && selectedSwatchInsights}
+              {@const sw = selectedSwatch}
+              {@const wcag = selectedSwatchInsights.wcag}
+              <div class="swatch-detail">
+                <div class="detail-top">
+                  <div
+                    class="detail-preview mono"
+                    style:background={sw.hex}
+                    style:color={wcag.preferredText}
+                  >
+                    {sw.hex}
+                  </div>
+                  <div class="detail-meta">
+                    <div class="wcag-row mono">
+                      <span class="wcag-chip" class:pass={wcag.whiteLevel !== 'FAIL'}>
+                        白字 {wcag.onWhite}:1 ({wcag.whiteLevel})
+                      </span>
+                      <span class="wcag-chip" class:pass={wcag.blackLevel !== 'FAIL'}>
+                        黑字 {wcag.onBlack}:1 ({wcag.blackLevel})
+                      </span>
+                    </div>
+                    <div class="format-chips">
+                      {#each [
+                        ['HEX', sw.hex],
+                        ['无#', sw.hex.replace(/^#/, '')],
+                        ['RGB', sw.rgb],
+                        ['HSL', sw.hsl],
+                        ['CSS 变量', `--color-accent: ${sw.hex};`],
+                      ] as [label, val]}
+                        <button
+                          type="button"
+                          class="btn btn-sm btn-secondary mono"
+                          aria-label={`复制 ${label} 格式：${val}`}
+                          onclick={async () => {
+                            await copyTextToClipboard(val);
+                            notify(`已复制 ${label}：${val}`);
+                          }}
+                        >
+                          {label}: {val}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-danger"
+                    aria-label={`删除当前选中的色值 ${sw.hex}`}
+                    onclick={() => handleDeleteSwatch(sw.id)}
+                  >
+                    ✕ 删除
+                  </button>
+                </div>
+
+                <div class="scale-row">
+                  <span class="scale-label">5 阶明暗配色：</span>
+                  {#each selectedSwatchInsights.scale as step (step.label)}
+                    <button
+                      type="button"
+                      class="scale-chip"
+                      aria-label={`复制配色阶 ${step.label} (${step.hex})`}
+                      onclick={async () => {
+                        await copyTextToClipboard(step.hex);
+                        notify(`已复制 ${step.label} 色值 ${step.hex}`);
+                      }}
+                    >
+                      <span class="scale-dot" style:background={step.hex}></span>
+                      <span class="mono">{step.label} · {step.hex}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
           {/if}
         </section>
 
@@ -1719,6 +1892,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .seg-mini {
@@ -1754,18 +1928,143 @@
     gap: 7px;
   }
 
+  .swatch-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .swatch-pill.selected,
+  .swatch-pill:hover {
+    border-color: var(--brand-primary);
+  }
+
   .swatch-tile {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 5px 8px;
-    border-radius: 7px;
+    background: transparent;
+  }
+
+  .swatch-del {
+    padding: 5px 6px;
+    font-size: 10px;
+    color: var(--text-muted);
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .swatch-del:hover {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+  }
+
+  .swatch-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: var(--radius-md);
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
   }
 
-  .swatch-tile:hover {
+  .detail-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .detail-preview {
+    width: 78px;
+    height: 52px;
+    border-radius: 8px;
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .detail-meta {
+    flex: 1;
+    min-width: 240px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .wcag-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11px;
+  }
+
+  .wcag-chip {
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .wcag-chip.pass {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    border-color: transparent;
+    font-weight: 700;
+  }
+
+  .format-chips {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .scale-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .scale-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .scale-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .scale-chip:hover {
     border-color: var(--brand-primary);
+  }
+
+  .scale-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 3px;
+    border: 1px solid rgba(0, 0, 0, 0.16);
   }
 
   .tile-color {

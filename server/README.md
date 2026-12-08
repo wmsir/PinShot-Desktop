@@ -2,7 +2,7 @@
 
 > **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519）的生产级桌面端授权签发、设备数管理与退款撤销后端。  
 > **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议，客户端激活后即可长期离线验签使用。  
-> **运营主体**：包头市青山区精诚科创网络科技工作室（`admin@fwpt.cn`）
+> **维护方**：FWPT.CN（`admin@fwpt.cn`）
 
 ---
 

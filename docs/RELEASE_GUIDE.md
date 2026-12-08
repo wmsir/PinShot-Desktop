@@ -1,7 +1,7 @@
 # 瞬贴 PinShot Desktop 云端构建、签名公证与发布指南
 
 > **适用仓库**：`wmsir/PinShot-Desktop`（独立私有仓库，与鸿蒙版 `wmsir/PinShot` 完全隔离）  
-> **研发与运营主体**：包头市青山区精诚科创网络科技工作室（`admin@fwpt.cn`）  
+> **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **工程规范**：所有正式 Release 编译与打包均在 **GitHub Actions 云端**（`ubuntu-24.04` / `windows-latest` / `macos-latest`）执行，**严禁在本地执行 `cargo build` / `cargo tauri build` 产生重型编译缓存**。
 
 ---
@@ -60,7 +60,7 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 2. 在 GitHub Secrets 中配置：
    - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件完整文本。
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥口令（如未设口令可留空）。
-3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/portal/downloads/pinshot-desktop/`，应用内设置页「检查更新」（`check_for_updates`）与 Tauri v2 增量更新即可直接生效。
+3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/downloads/pinshot-desktop/`，应用内设置页「检查更新」（`check_for_updates`）与 Tauri v2 增量更新即可直接生效。
 
 ### 3.2 Windows EV / OV 代码签名（消除 SmartScreen 拦截）
 支持以下两种主流方式：
@@ -71,7 +71,7 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 在 GitHub Secrets 中配置以下 6 项官方 Tauri v2 环境变量（`release.yml` 已原生透传）：
 - `APPLE_CERTIFICATE`：Base64 编码的 `Developer ID Application` `.p12` 证书
 - `APPLE_CERTIFICATE_PASSWORD`：`.p12` 导出密码
-- `APPLE_SIGNING_IDENTITY`：如 `Developer ID Application: BaoTou ... (TEAMID)`
+- `APPLE_SIGNING_IDENTITY`：如 `Developer ID Application: FWPT.CN (TEAMID)`
 - `APPLE_ID`：Apple Developer 账号邮箱
 - `APPLE_PASSWORD`：App 专用密码（App-Specific Password）
 - `APPLE_TEAM_ID`：10 位 Apple Team ID

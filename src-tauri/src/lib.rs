@@ -4,7 +4,7 @@ pub mod windows;
 
 use pinshot_core::{
     parse_byte_range_capped, CaptureMode, HotkeyAction, HotkeyBinding, HotkeyRegistrationReport,
-    RangeParseError, TrayLeftClickAction,
+    RangeParseError, RecordingMode, TrayLeftClickAction,
 };
 use state::{install_crash_guard_hook, AppState};
 use std::fs::File;
@@ -153,7 +153,27 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 .await;
             }
             HotkeyAction::RecordScreen => {
-                let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+                let rec_mode = state
+                    .settings
+                    .lock()
+                    .map(|s| s.recording_mode)
+                    .unwrap_or_default();
+                match rec_mode {
+                    RecordingMode::Region => {
+                        let _ = commands::capture::start_capture(
+                            app_owned.clone(),
+                            state,
+                            Some(CaptureMode::RecordRegion),
+                            None,
+                        )
+                        .await;
+                    }
+                    RecordingMode::Fullscreen => {
+                        let _ =
+                            commands::media::start_screen_recording(app_owned.clone(), state, None)
+                                .await;
+                    }
+                }
             }
             HotkeyAction::GifCapture => {
                 let _ = commands::capture::start_capture(
@@ -194,6 +214,33 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
     });
 }
 
+fn dispatch_record_direct(app: &AppHandle, region: bool) {
+    let app_owned = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_owned.state::<AppState>();
+        let consented = state
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            windows::show_main_window(&app_owned);
+            return;
+        }
+        if region {
+            let _ = commands::capture::start_capture(
+                app_owned.clone(),
+                state,
+                Some(CaptureMode::RecordRegion),
+                None,
+            )
+            .await;
+        } else {
+            let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+        }
+    });
+}
+
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let item_capture = MenuItem::with_id(app, "tray_capture", "区域截图 (F1)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -205,8 +252,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let item_ocr = MenuItem::with_id(app, "tray_ocr", "离线 OCR 识字", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_record = MenuItem::with_id(app, "tray_record", "高清录屏", true, None::<&str>)
+    let item_record_full = MenuItem::with_id(app, "tray_record_full", "全屏录屏", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let item_record_region =
+        MenuItem::with_id(app, "tray_record_region", "区域录屏", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let item_gif = MenuItem::with_id(app, "tray_gif", "区域 GIF 动图", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_color = MenuItem::with_id(app, "tray_color", "屏幕取色器", true, None::<&str>)
@@ -228,7 +278,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_scroll)
         .item(&item_ocr)
         .separator()
-        .item(&item_record)
+        .item(&item_record_full)
+        .item(&item_record_region)
         .item(&item_gif)
         .item(&item_color)
         .item(&item_qr)
@@ -263,7 +314,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
-            "tray_record" => dispatch_hotkey_action(handle, HotkeyAction::RecordScreen),
+            "tray_record_full" => dispatch_record_direct(handle, false),
+            "tray_record_region" => dispatch_record_direct(handle, true),
             "tray_gif" => dispatch_hotkey_action(handle, HotkeyAction::GifCapture),
             "tray_color" => dispatch_hotkey_action(handle, HotkeyAction::ColorPicker),
             "tray_qr" => dispatch_hotkey_action(handle, HotkeyAction::QrScan),
@@ -703,6 +755,7 @@ pub fn run() {
             commands::capture::complete_capture_action_binary,
             commands::capture::repeat_last_capture,
             commands::capture::get_color_swatches,
+            commands::capture::delete_color_swatch,
             commands::capture::clear_color_swatches,
             // Pins & Groups
             commands::pin::list_pins,

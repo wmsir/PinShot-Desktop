@@ -5,9 +5,8 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.4';
-export const DEVELOPER_LEGAL_ENTITY = '包头市青山区精诚科创网络科技工作室';
-export const DEVELOPER_CREDIT_CODE = '92150204MA7N301753';
+export const APP_VERSION = '1.0.5';
+export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
 export const LANDING_PAGE_URL = 'https://fwpt.cn/pinshot.html';
@@ -82,9 +81,13 @@ export type CaptureMode =
   | 'ocr'
   | 'scroll'
   | 'gif_region'
+  | 'record_region'
   | 'qr_scan'
   | 'eyedropper'
   | 're_annotate';
+
+export type RecordingMode = 'fullscreen' | 'region';
+export type ColorCopyFormat = 'hex' | 'hex_no_hash' | 'rgb' | 'hsl';
 
 export type AspectRatioPreset = 'free' | '16:9' | '4:3' | '1:1';
 
@@ -590,6 +593,8 @@ export interface AppSettings {
   recordingHeight: number;
   recordingSystemAudio: boolean;
   recordingMicrophone: boolean;
+  recordingMode: RecordingMode;
+  eyedropperDefaultFormat: ColorCopyFormat;
   preferredMicDeviceId?: string | null;
   showRecordingBorder: boolean;
   lastCaptureRegion?: LastCaptureRegion | null;
@@ -691,6 +696,8 @@ export function createDefaultAppSettings(): AppSettings {
     recordingHeight: 1080,
     recordingSystemAudio: true,
     recordingMicrophone: false,
+    recordingMode: 'fullscreen',
+    eyedropperDefaultFormat: 'hex',
     preferredMicDeviceId: null,
     showRecordingBorder: true,
     lastCaptureRegion: null,

@@ -304,9 +304,14 @@ export async function sampleFrameColor(
 
 export async function completeColorPick(
   sample: PixelColorSample,
-  format: string
+  format: string,
+  keepOpen?: boolean
 ): Promise<ColorSwatchItem> {
-  return invoke<ColorSwatchItem>('complete_color_pick', { sample, format });
+  return invoke<ColorSwatchItem>('complete_color_pick', {
+    sample,
+    format,
+    keepOpen: keepOpen ?? false,
+  });
 }
 
 export async function completeCaptureRegionAction(params: {
@@ -377,6 +382,11 @@ export async function getColorSwatches(): Promise<ColorSwatchItem[]> {
 export async function clearColorSwatches(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('clear_color_swatches');
+}
+
+export async function deleteColorSwatch(swatchId: string): Promise<ColorSwatchItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ColorSwatchItem[]>('delete_color_swatch', { swatchId });
 }
 
 export async function repeatLastCapture(autoCopy?: boolean): Promise<CaptureActionResponse> {

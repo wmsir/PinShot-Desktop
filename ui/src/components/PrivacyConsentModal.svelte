@@ -16,7 +16,7 @@
       <div class="logo-dot">瞬</div>
       <div>
         <h2>欢迎使用 瞬贴 PinShot 桌面版</h2>
-        <p class="subtitle">包头市青山区精诚科创网络科技工作室 · 本地离线优先</p>
+        <p class="subtitle">本地离线优先 · 零第三方统计</p>
       </div>
     </div>
 

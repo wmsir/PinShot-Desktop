@@ -42,7 +42,7 @@ describe('FEATURE_TIER_MATRIX parity with pinshot-core types.rs', () => {
   });
 
   it('maintains compliant brand entity, pricing defaults, and zero AI-redaction hype', () => {
-    expect(DEVELOPER_LEGAL_ENTITY).toBe('包头市青山区精诚科创网络科技工作室');
+    expect(DEVELOPER_LEGAL_ENTITY).toBe('FWPT.CN');
     expect(SUPPORT_EMAIL).toBe('admin@fwpt.cn');
     expect(DEFAULT_LIFETIME_PRICE_LABEL).toBe('¥48');
     expect(DEFAULT_YEARLY_PRICE_LABEL).toBe('¥18 / 年');

@@ -8,9 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
-authors = ["包头市青山区精诚科创网络科技工作室 <admin@fwpt.cn>"]
+authors = ["FWPT.CN <admin@fwpt.cn>"]
 license = "Proprietary"
 
 [profile.release]

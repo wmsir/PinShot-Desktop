@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { formatColorValue } from '../lib/colorUtils';
   import { computeLoupeBlitRects, computeLoupePosition } from '../lib/toolbarLayout';
+  import type { ColorCopyFormat } from '../lib/types';
 
   interface Props {
     sourceCanvas: HTMLCanvasElement | null;
@@ -15,6 +17,8 @@
     rgb: string;
     hsl: string;
     eyedropperMode?: boolean;
+    activeFormat?: ColorCopyFormat;
+    continuousPick?: boolean;
   }
 
   let {
@@ -31,7 +35,11 @@
     rgb,
     hsl,
     eyedropperMode = false,
+    activeFormat = 'hex',
+    continuousPick = false,
   }: Props = $props();
+
+  const primaryColorText = $derived(formatColorValue({ hex, rgb, hsl }, activeFormat));
 
   const LOUPE_W = 196;
   const LOUPE_H = 224;
@@ -127,11 +135,18 @@
 
     <div class="row color-row">
       <span class="swatch" style:background={hex}></span>
-      <span class="mono hex">{hex}</span>
-      <span class="hint">{eyedropperMode ? '单击入库 · C 复制' : 'C 复制色值'}</span>
+      <span class="mono hex">{primaryColorText}</span>
+      {#if eyedropperMode && continuousPick}
+        <span class="cont-badge">连续</span>
+      {:else if !eyedropperMode}
+        <span class="hint">C 复制色值</span>
+      {/if}
     </div>
 
     <div class="sub mono">{rgb} · {hsl}</div>
+    {#if eyedropperMode}
+      <div class="eye-hint">单击复制 · Shift+单击连续取色 · F 切格式 · 方向键微调</div>
+    {/if}
   </div>
 </div>
 
@@ -213,5 +228,21 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .cont-badge {
+    margin-left: auto;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(16, 185, 129, 0.28);
+    color: #6ee7b7;
+  }
+
+  .eye-hint {
+    font-size: 9px;
+    color: #cbd5e1;
+    line-height: 1.3;
   }
 </style>
