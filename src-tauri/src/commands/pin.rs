@@ -196,7 +196,7 @@ pub async fn pin_from_clipboard(
         return Err("免费版同时支持 1 张置顶贴图，升级 Pro 可解锁无限张贴图".to_string());
     }
 
-    let payload = tauri::async_runtime::spawn_blocking(|| {
+    let payload = tauri::async_runtime::spawn_blocking(|| -> Result<_, String> {
         match read_clipboard_payload().map_err(|e| format!("读取系统剪贴板失败: {e}"))? {
             ClipboardPayload::Image(frame) => Ok(Some((frame, false, None))),
             ClipboardPayload::Text(text) => {
