@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 export const DEVELOPER_LEGAL_ENTITY = '包头市青山区精诚科创网络科技工作室';
 export const DEVELOPER_CREDIT_CODE = '92150204MA7N301753';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
@@ -154,11 +154,46 @@ export interface RecordingConfig {
   videoBitrate: number;
   recordSystemAudio: boolean;
   recordMicrophone: boolean;
+  microphoneDeviceId?: string | null;
+  showRecordingBorder: boolean;
   displayId: number;
   codecPreset: VideoCodecPreset;
   qualityPreset: VideoQualityPreset;
   countdownSeconds: number;
 }
+
+export interface AudioInputDeviceInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface AudioLevelPayload {
+  micLevel: number;
+  systemLevel: number;
+  muted: boolean;
+}
+
+export interface LastCaptureRegion {
+  displayId: number;
+  region: RectArea;
+}
+
+export interface ToolStylePreset {
+  color: string;
+  strokeWidth: number;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  notes: string;
+  checkedAt: number;
+}
+
+export type PdfPageSizeMode = 'fit_image' | 'a4_portrait';
 
 export type RecordingStatus =
   | 'idle'
@@ -503,6 +538,7 @@ export type TrayLeftClickAction = 'capture' | 'show_main';
 
 export type HotkeyAction =
   | 'capture'
+  | 'repeat_last_capture'
   | 'pin_clipboard'
   | 'scroll_capture'
   | 'ocr_capture'
@@ -553,6 +589,11 @@ export interface AppSettings {
   recordingHeight: number;
   recordingSystemAudio: boolean;
   recordingMicrophone: boolean;
+  preferredMicDeviceId?: string | null;
+  showRecordingBorder: boolean;
+  lastCaptureRegion?: LastCaptureRegion | null;
+  toolStyles: Record<string, ToolStylePreset>;
+  licenseServerUrl: string;
   videoCodecPreset: VideoCodecPreset;
   videoQualityPreset: VideoQualityPreset;
   recordCountdownSeconds: number;
@@ -648,6 +689,11 @@ export function createDefaultAppSettings(): AppSettings {
     recordingHeight: 1080,
     recordingSystemAudio: true,
     recordingMicrophone: false,
+    preferredMicDeviceId: null,
+    showRecordingBorder: true,
+    lastCaptureRegion: null,
+    toolStyles: {},
+    licenseServerUrl: '',
     videoCodecPreset: 'h264_mp4',
     videoQualityPreset: '1080p',
     recordCountdownSeconds: 3,
@@ -664,6 +710,7 @@ export function createDefaultAppSettings(): AppSettings {
     ratingPromptDismissed: false,
     hotkeys: [
       { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
+      { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
       { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
       { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
       { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },

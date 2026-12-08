@@ -11,10 +11,13 @@
 在提交代码或触发云端 CI 之前，本地仅允许执行轻量级 Node/前端静态校验（<5 秒，不产生 `target/`）：
 
 ```powershell
-# 1. 全项目静态一致性与合规校验（Workspace、Tauri 配置、图标头、invoke<->command 1:1、无违禁词、无障碍）
+# 1. 全项目静态一致性与合规校验（Workspace、Tauri 配置、图标头、invoke<->command 1:1、无违禁词、无障碍、v1.0.3 资产）
 node scripts/verify_desktop_project.mjs
 
-# 2. 前端 Svelte 5 类型检查与 Vitest 单元测试
+# 2. Ed25519 商业授权服务端全生命周期单元测试（签发/3设备上限/换机解绑/Ed25519验签/退款撤销/防明文落盘）
+node --test server/license_server.test.mjs
+
+# 3. 前端 Svelte 5 类型检查与 Vitest 单元测试
 Push-Location ui
 npm ci
 npm run check
@@ -30,11 +33,11 @@ Pop-Location
 
 ### 2.1 持续集成（`.github/workflows/ci.yml`）
 - 触发：`push` (`main`)、`pull_request` (`main`)、`workflow_dispatch`。
-- **Job 1 `frontend-and-static`**（`ubuntu-24.04`）：运行 `verify_desktop_project.mjs`、`npm ci`、`npm run check`、`npm test`、`npm run build`，并上传 `ui/dist` 供后端编译嵌入。
-- **Job 2 `rust-check-matrix`**（`ubuntu-24.04` × `windows-latest` × `macos-latest`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
+- **Job 1 `frontend-and-static`**（`ubuntu-24.04`）：运行 `verify_desktop_project.mjs`、`node --test server/license_server.test.mjs`、`npm ci`、`npm run check`、`npm test`、`npm run build`，并上传 `ui/dist` 供后端编译嵌入。
+- **Job 2 `rust-check-matrix`**（`ubuntu-24.04` × `windows-latest` × `macos-latest`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation/WASAPI、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
 
 ### 2.2 正式版本发布（`.github/workflows/release.yml`）
-- 触发：推送 `v*` 标签（如 `v1.0.2`）或手动 `workflow_dispatch`。
+- 触发：推送 `v*` 标签（如 `v1.0.3`）或手动 `workflow_dispatch`。
 - **并行打包产物**：
   - **Windows x64**：`PinShot-<ver>-windows-x64-setup.exe`（NSIS 安装包）、`PinShot-<ver>-windows-x64.msi`（企业 MSI）、`PinShot-<ver>-windows-x64-portable.exe`（免安装绿色便携版）。
   - **macOS Apple Silicon (arm64)**：`PinShot-<ver>-macos-arm64.dmg`（以及签名模式下 `.app.tar.gz` + `.sig`）。
@@ -57,7 +60,7 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 2. 在 GitHub Secrets 中配置：
    - `TAURI_SIGNING_PRIVATE_KEY`：私钥文件完整文本。
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥口令（如未设口令可留空）。
-3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/downloads/pinshot-desktop/`，即可实现国内高速镜像增量热更新。
+3. 发布完成后，将 Release 中的 `latest.json` 与对应平台安装包同步至 `https://fwpt.cn/portal/downloads/pinshot-desktop/`，应用内设置页「检查更新」（`check_for_updates`）与 Tauri v2 增量更新即可直接生效。
 
 ### 3.2 Windows EV / OV 代码签名（消除 SmartScreen 拦截）
 支持以下两种主流方式：
@@ -77,20 +80,30 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ---
 
-## 4. Ed25519 桌面端 Pro 授权签发与退款流程
+## 4. Ed25519 商业授权服务端部署（`server/license_server.mjs`）与退款流程
 
-1. **密钥保管**：使用离线安全环境生成 Ed25519 密钥对；仅将 32 字节公钥（Base64 / Hex）写入 `crates/pinshot-core/src/license.rs`，私钥严禁进入任何仓库或 CI 日志。
-2. **授权载荷规范**：
+1. **生成生产密钥对**：
+   ```bash
+   node server/license_server.mjs --keygen
+   ```
+   仅将输出的 `DEFAULT_LICENSE_PUBLIC_KEY: [u8; 32]` 写入 `crates/pinshot-core/src/license.rs`；PKCS#8 私钥仅存于生产服务器密钥目录（权限 `0600`），严禁进入任何仓库或 CI 日志。
+2. **启动零依赖授权服务端**（详细部署与接口说明见 [`server/README.md`](../server/README.md)）：
+   - 配置 `NODE_ENV=production`、`PINSHOT_ADMIN_TOKEN`（32 字节以上随机串）、`PINSHOT_ED25519_PRIVATE_KEY_PATH` 与 `PINSHOT_LICENSE_STORE_PATH`，仅监听 `127.0.0.1:8788` 并前置 HTTPS 反向代理（Nginx / Caddy）。
+   - 支持 `/api/v1/license/issue`（管理员签发 `pro_lifetime` ¥48 / `pro_yearly` ¥18/年，默认 3 台设备上限）、`/activate`（绑定设备并签发离线可验签的 `PINSHOT1.<payload>.<sig>` 令牌）、`/deactivate`（换机解绑释放席位）、`/verify`（在线验签与撤销/过期检查）及 `/revoke`（管理员退款撤销）。
+   - 客户端在「设置 → 授权服务地址」留空时自动保持纯离线 `PINSHOT1.` 激活模式；填入服务端 HTTPS 地址后即可一键在线激活与解绑换机。
+3. **授权载荷与安全规范**：
    - 永久买断（`pro_lifetime`，默认展示 `¥48`，含 v1.x 全版本更新）：签发 `tier = "pro_lifetime"`、`expiresAt = 0`。
-   - 按年订阅（`pro_yearly`，默认展示 `¥18 / 年`）：必须签发有效毫秒时间戳 `expiresAt > issuedAt`（客户端对缺失 `expiresAt` 的年度授权直接拒绝）。
-3. **售后与退款**：用户通过 `admin@fwpt.cn` 提交订单号与设备脱敏 ID 后，工作日在 2 个工作日内核实办理；官网介绍与隐私条款见 https://fwpt.cn/pinshot.html 与 https://fwpt.cn/pinshot-privacy.html。
+   - 按年订阅（`pro_yearly`，默认展示 `¥18 / 年`）：必须签发有效毫秒时间戳 `expiresAt > issuedAt`（服务端与客户端均严格拒绝缺失 `expiresAt` 的年度授权）。
+   - 磁盘账本仅存 SHA-256 哈希与脱敏尾号，采用临时文件 + `rename` 原子写入。
+4. **售后与退款**：用户通过 `admin@fwpt.cn` 提交订单号与设备脱敏 ID 后，工作日在 2 个工作日内核实并通过 `POST /api/v1/license/revoke` 办理退款撤销；官网介绍与隐私条款见 https://fwpt.cn/pinshot.html 与 https://fwpt.cn/pinshot-privacy.html。
 
 ---
 
 ## 5. 发版前 Checklist
 
-- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号完全一致。
+- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.0.3`）完全一致。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
-- [ ] `ci.yml` 全部 4 个任务（前端 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。
+- [ ] `node --test server/license_server.test.mjs` 100% PASS。
+- [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。
 - [ ] `release.yml` 产出的 Windows（NSIS/MSI/Portable）与 macOS（arm64/x64 DMG）及 `latest.json`、`SHA256SUMS.txt` 下载校验无误。
 - [ ] `wmsir/PinShot-Desktop` 已恢复 `private=True`，且未触碰 `c:\project\fwpt\pinshot\`（鸿蒙仓库）。

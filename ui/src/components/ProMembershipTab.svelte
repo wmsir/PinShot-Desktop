@@ -18,6 +18,7 @@
     activating?: boolean;
     onStartTrial: () => void;
     onActivateLicense: (licenseKey: string) => void;
+    onActivateLicenseOnline?: (licenseKey: string) => void;
     onDeactivateLicense: () => void;
     onOpenUrl: (url: string) => void;
   }
@@ -30,6 +31,7 @@
     activating = false,
     onStartTrial,
     onActivateLicense,
+    onActivateLicenseOnline,
     onDeactivateLicense,
     onOpenUrl,
   }: Props = $props();
@@ -59,6 +61,16 @@
   );
 
   function submitLicense(): void {
+    const trimmed = licenseInput.trim();
+    if (!trimmed) return;
+    if (onActivateLicenseOnline) {
+      onActivateLicenseOnline(trimmed);
+    } else {
+      onActivateLicense(trimmed);
+    }
+  }
+
+  function submitOfflineLicense(): void {
     const trimmed = licenseInput.trim();
     if (!trimmed) return;
     onActivateLicense(trimmed);
@@ -105,10 +117,11 @@
         <button
           type="button"
           class="btn btn-secondary"
-          aria-label="解绑当前设备的离线授权码"
+          disabled={activating}
+          aria-label="解绑当前设备授权以换机转移"
           onclick={onDeactivateLicense}
         >
-          解绑此设备授权
+          解绑当前设备（换机转移）
         </button>
       {/if}
     </div>
@@ -160,28 +173,39 @@
     </div>
   {/if}
 
-  <!-- Offline Ed25519 License Key Activation -->
+  <!-- Online + Offline Ed25519 License Key Activation -->
   <section class="card block">
-    <h3>离线 Ed25519 授权码激活</h3>
-    <p class="subtitle">购买后您将收到 <code>PINSHOT1.&lt;payload&gt;.&lt;signature&gt;</code> 签章授权码，粘贴下方即可在完全离线环境下完成签名校验与本机系统凭据库加密保存。</p>
+    <h3>专业版授权码激活（支持在线绑定与离线 Ed25519 验签）</h3>
+    <p class="subtitle">购买后粘贴您的 <code>PINSHOT1.&lt;payload&gt;.&lt;signature&gt;</code> 授权码即可激活；无网络环境可直接使用纯离线 Ed25519 本地验签，换机时点击上方「解绑当前设备（换机转移）」释放名额。</p>
     <div class="license-row">
       <input
         type="text"
         class="license-input mono"
         bind:value={licenseInput}
-        placeholder="粘贴您的 PINSHOT1.<payload>.<signature> 离线授权码"
-        aria-label="输入离线 Ed25519 专业版授权码"
+        placeholder="粘贴您的 PINSHOT1.<payload>.<signature> 专业版授权码"
+        aria-label="输入专业版授权码"
         onkeydown={(e) => e.key === 'Enter' && submitLicense()}
       />
       <button
         type="button"
         class="btn btn-primary"
         disabled={activating || !licenseInput.trim()}
-        aria-label="验证并激活离线专业版授权码"
+        aria-label="在线校验并激活专业版授权码"
         onclick={submitLicense}
       >
-        {activating ? '验签中…' : '立即验签激活'}
+        {activating ? '激活中…' : onActivateLicenseOnline ? '在线激活 / 自动回退' : '立即验签激活'}
       </button>
+      {#if onActivateLicenseOnline}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={activating || !licenseInput.trim()}
+          aria-label="纯离线 Ed25519 验签激活专业版授权码"
+          onclick={submitOfflineLicense}
+        >
+          纯离线验签
+        </button>
+      {/if}
     </div>
   </section>
 

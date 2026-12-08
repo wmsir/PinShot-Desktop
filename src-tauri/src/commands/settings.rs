@@ -1,17 +1,62 @@
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    default_hotkeys, AppSettings, CornerToastPayload, HotkeyAction, HotkeyBinding,
-    HotkeyRegistrationReport, PrivacyConsentState, APP_DISPLAY_NAME, APP_IDENTIFIER, APP_VERSION,
-    PRIVACY_POLICY_VERSION,
+    default_hotkeys, is_safe_http_url, AppSettings, CornerToastPayload, HotkeyAction,
+    HotkeyBinding, HotkeyRegistrationReport, PrivacyConsentState, UpdateCheckResult,
+    APP_DISPLAY_NAME, APP_IDENTIFIER, APP_VERSION, PRIVACY_POLICY_VERSION,
 };
 use pinshot_platform::{
     check_permissions, copy_text_to_clipboard, list_displays, now_epoch_ms,
     request_screen_capture_permission as platform_req_screen_perm, PlatformPermissions,
 };
+use serde::Deserialize;
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
+
+const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/portal/downloads/pinshot-desktop/latest.json";
+const DEFAULT_RELEASE_URL: &str = "https://fwpt.cn/pinshot.html";
+
+#[derive(Deserialize)]
+struct RemoteLatestManifest {
+    version: Option<String>,
+    notes: Option<String>,
+    #[serde(
+        alias = "releaseUrl",
+        alias = "release_url",
+        alias = "url",
+        alias = "downloadUrl",
+        alias = "download_url"
+    )]
+    release_url: Option<String>,
+}
+
+/// Parses a semantic version string (`v1.0.3`, `1.2.0-beta.1`, `1.2`) into `(major, minor, patch)`.
+pub fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = without_v.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns `true` strictly when `latest` represents a higher `(major, minor, patch)` than `current`.
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    match (parse_semver_triplet(current), parse_semver_triplet(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
 
 #[tauri::command]
 pub fn get_app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
@@ -314,6 +359,84 @@ pub fn exit_application(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the official portal manifest (`latest.json`) for newer desktop releases without
+/// tracking or sending any user/device identifier.
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let checked_at = now_epoch_ms();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化更新检查客户端失败: {e}"))?;
+
+    let resp = client
+        .get(UPDATE_MANIFEST_URL)
+        .send()
+        .await
+        .map_err(|e| format!("检查更新失败，请确认网络连接正常 ({e})"))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateCheckResult {
+            current_version: APP_VERSION.to_string(),
+            latest_version: APP_VERSION.to_string(),
+            has_update: false,
+            release_url: DEFAULT_RELEASE_URL.to_string(),
+            notes: format!("当前已是最新版本 v{APP_VERSION}"),
+            checked_at,
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("更新服务器响应异常 (HTTP {})", resp.status()));
+    }
+
+    let manifest: RemoteLatestManifest = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析远端更新清单失败: {e}"))?;
+
+    let latest_version = manifest
+        .version
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed
+                .strip_prefix('v')
+                .or_else(|| trimmed.strip_prefix('V'))
+                .unwrap_or(trimmed)
+                .to_string()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| APP_VERSION.to_string());
+
+    let has_update = is_newer_semver(APP_VERSION, &latest_version);
+    let release_url = manifest
+        .release_url
+        .map(|u| u.trim().to_string())
+        .filter(|u| is_safe_http_url(u))
+        .unwrap_or_else(|| DEFAULT_RELEASE_URL.to_string());
+    let notes = manifest
+        .notes
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| {
+            if has_update {
+                format!("发现新版本 v{latest_version}，可前往官网下载最新安装包")
+            } else {
+                format!("当前已是最新版本 v{APP_VERSION}")
+            }
+        });
+
+    Ok(UpdateCheckResult {
+        current_version: APP_VERSION.to_string(),
+        latest_version,
+        has_update,
+        release_url,
+        notes,
+        checked_at,
+    })
+}
+
 fn format_diagnostics_report(state: &AppState) -> String {
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let perms = check_permissions();
@@ -378,4 +501,21 @@ fn format_diagnostics_report(state: &AppState) -> String {
         format!("Recent Crashes: {}", state.read_recent_crash_summary()),
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_prerelease_and_ordering() {
+        assert!(is_newer_semver("1.0.3", "1.0.4"));
+        assert!(is_newer_semver("1.0.3", "v1.1.0"));
+        assert!(is_newer_semver("1.0.3", "V2.0.0-rc.1"));
+        assert!(is_newer_semver("1.0.9", "1.0.10"));
+        assert!(!is_newer_semver("1.0.3", "1.0.3"));
+        assert!(!is_newer_semver("1.0.3", "v1.0.2"));
+        assert!(!is_newer_semver("1.2.0", "1.1.9"));
+        assert!(!is_newer_semver("1.0.3", "invalid"));
+    }
 }

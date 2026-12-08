@@ -2,8 +2,9 @@
   import { onMount } from 'svelte';
   import {
     activateLicenseKey,
+    activateLicenseOnline,
     closePaywall,
-    deactivateLicenseKey,
+    deactivateDeviceLicense,
     getEntitlementStatus,
     getLocalFunnelMetrics,
     getPaywallTrigger,
@@ -149,9 +150,28 @@
           activating = false;
         }
       }}
+      onActivateLicenseOnline={async (code) => {
+        activating = true;
+        try {
+          entitlement = await activateLicenseOnline(code);
+          metrics = await getLocalFunnelMetrics();
+          notice = '专业版授权激活成功！您可以直接返回继续操作。';
+        } catch (err) {
+          notice = `激活失败：${String(err)}`;
+        } finally {
+          activating = false;
+        }
+      }}
       onDeactivateLicense={async () => {
-        entitlement = await deactivateLicenseKey();
-        notice = '已解绑当前设备授权。';
+        activating = true;
+        try {
+          entitlement = await deactivateDeviceLicense();
+          notice = '已解绑当前设备授权（可用于换机转移）。';
+        } catch (err) {
+          notice = `解绑失败：${String(err)}`;
+        } finally {
+          activating = false;
+        }
       }}
       onOpenUrl={openExternalUrl}
     />

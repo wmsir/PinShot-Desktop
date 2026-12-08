@@ -20,6 +20,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 pinshot-core = { path = "../crates/pinshot-core" }
 pinshot-media = { path = "../crates/pinshot-media" }
 pinshot-platform = { path = "../crates/pinshot-platform" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }

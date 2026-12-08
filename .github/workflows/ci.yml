@@ -27,6 +27,9 @@ jobs:
       - name: Run static desktop project verifier
         run: node scripts/verify_desktop_project.mjs
 
+      - name: Run Ed25519 license server tests
+        run: node --test server/license_server.test.mjs
+
       - name: Install UI dependencies, type-check, test & build
         working-directory: ui
         run: |

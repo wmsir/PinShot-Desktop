@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.0.3）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)，Linux 桌面就绪  
 > **研发与运营主体**：包头市青山区精诚科创网络科技工作室（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html
@@ -26,6 +26,7 @@ pinshot-desktop/
 │   │       ├── qr_scan.rs      # 纯 Rust 离线二维码解码（rqrr）+ URL 白名单 + Wi-Fi 转义解析
 │   │       ├── filename.rs     # 自定义命名模板展开与非法文件名字符清理
 │   │       ├── http_range.rs   # 纯 Rust HTTP Byte-Range 解析器（支撑 HTTP 206 MP4 拖拽播放）
+│   │       ├── pdf_export.rs   # 纯 Rust 多页 PDF 1.4 导出器（1..=50 页 /DCTDecode + 精确字节偏移 xref，支持自适应与 A4）
 │   │       └── license.rs      # Ed25519 离线授权验签 + 3 天防回拨试用评估 + 日志脱敏 mask_sensitive_id
 │   ├── pinshot-platform/       # OS 原生能力适配层（按 target_os 条件编译）
 │   │   └── src/
@@ -37,15 +38,16 @@ pinshot-desktop/
 │   └── pinshot-media/          # 零 FFmpeg 原生硬件音视频引擎 + 可选独立 FFmpeg 扩展管理
 │       └── src/
 │           ├── presets.rs      # 720p/1080p/2K × H.264/H.265 偶对齐码率策略与片段 GIF 采样点计算
-│           ├── native_engine.rs# Windows Media Foundation + WASAPI AAC 音视频混流 / macOS VideoToolbox + 跨平台区域 GIF
-│           ├── media_macos.m   # AVFoundation / AVCaptureSession AAC 录屏、720p/HEVC 转码与任意时刻抽帧
+│           ├── native_engine.rs# Windows Media Foundation + WASAPI 麦克风枚举/无锁 RMS 电平/AAC 混流 / macOS VideoToolbox + 区域 GIF
+│           ├── media_macos.m   # AVFoundation 麦克风枚举/实时 RMS 回调/AAC 录屏、720p/HEVC 转码与任意时刻抽帧
 │           └── ffmpeg_plugin.rs# 本机 FFmpeg 一键探测 + SHA-256 独立插件校验 + 裁剪倍速（严格 LGPL 进程隔离）
 ├── src-tauri/                  # Tauri v2 轻量多窗口桌面宿主
 │   └── src/
-│       ├── lib.rs              # 单实例锁、托盘菜单、动态全局热键、开机自启、pinshot:// 二进制帧与 HTTP 206 媒体协议、CrashGuard
-│       ├── state.rs            # 线程安全有界 PixelFrameStore、媒体流注册表、设置/历史/贴图分组与本地转化漏斗统计
-│       ├── windows.rs          # 预热隐身 overlay、无边框置顶 pin-*、不抢焦点角标 toast、录屏/GIF/长图 HUD
-│       └── commands/           # 按领域拆分的 typed #[tauri::command] 命令模块
+│       ├── lib.rs              # 单实例锁、托盘菜单、动态全局热键（含 Ctrl+Alt+R 重复上次选区）、开机自启、pinshot:// 协议、CrashGuard
+│       ├── state.rs            # 线程安全有界 PixelFrameStore、媒体流注册表、设置/历史/贴图分组、最近选区与分工具样式记忆
+│       ├── windows.rs          # 预热隐身 overlay、无边框置顶 pin-*、外置穿透 recording-border、角标 toast、录屏/GIF/长图 HUD
+│       └── commands/           # 按领域拆分的 typed #[tauri::command] 命令模块（含 PDF 导出、在线更新检查、在线授权激活）
+├── server/                     # 零依赖 Node.js (>=20) 生产级 Ed25519 商业授权服务端（3 设备上限/换机解绑/退款撤销）
 └── ui/                         # Svelte 5 (Runes) + TypeScript + Vite 6 + 120fps High-DPI Canvas2D
 ```
 
@@ -59,8 +61,9 @@ pinshot-desktop/
 2. **自定义二进制协议（帧 + HTTP 206 媒体流）**：
    - 截图帧：`pinshot://localhost/frame/<id>`（macOS/Linux）与 `http://pinshot.localhost/frame/<id>`（Windows），以 `<img crossOrigin="anonymous">` + `Access-Control-Allow-Origin: *` 零 Base64 直传。
    - 录屏视频：`pinshot://localhost/media/<id>` 与 `http://pinshot.localhost/media/<id>`，由 `pinshot-core::http_range` 解析 `Range` 请求头返回标准 **`206 Partial Content`**（`Content-Range` / `Accept-Ranges: bytes`），让录后工作台内的 HTML5 `<video controls>` 支持毫秒级进度拖拽与当前帧截取。
-3. **120fps 高 DPI Canvas2D 标注与桌面顺手交互**：`ui/src/lib/annotationEngine.ts` 支持全部 13 种工具（选择/矩形/椭圆/箭头/直线/画笔/荧光笔/步骤序号/文字/手动马赛克/手动模糊/聚光灯/像素标尺），内置选区双击秒复制、右键智能重置/退出、选区内部整体拖拽、`Shift` 几何约束（正方/正圆/45° 吸附）、0 KB Web Audio 合成快门音效与非抢焦点右下角 `toast` 反馈窗；放大镜取色器在前端像素缓冲中 O(1) 同步采样，零跨进程 IPC。
-4. **动态全局热键与冲突报告**：设置页支持实时按键录制、`rebind_hotkeys` 逐键独立重绑定（单键冲突不影响其余快捷键，并展示每键「已生效 / 冲突」状态）及一键恢复默认热键。
+3. **120fps 高 DPI Canvas2D 标注、分工具样式记忆与桌面顺手交互**：`ui/src/lib/annotationEngine.ts` 支持全部 13 种工具（选择/矩形/椭圆/箭头/直线/画笔/荧光笔/步骤序号/文字/手动马赛克/手动模糊/聚光灯/像素标尺），每种工具独立记忆颜色与线宽（`toolStyles` 持久化），内置选区双击秒复制、右键智能重置/退出、选区内部整体拖拽、`Shift` 几何约束（正方/正圆/45° 吸附）、0 KB Web Audio 合成快门音效与非抢焦点右下角 `toast` 反馈窗；放大镜取色器在前端像素缓冲中 O(1) 同步采样，零跨进程 IPC。
+4. **重复上次选区与动态全局热键**：每次完成选区截图自动记录 `lastCaptureRegion`（显示器 ID + 坐标），通过 `RepeatLastCapture`（默认 `Ctrl+Alt+R` / `Cmd+Opt+R`，与录屏 `Ctrl+Shift+R` 零冲突）一键复现上次区域或直接静默复制到剪贴板；设置页支持实时按键录制、`rebind_hotkeys` 逐键独立重绑定（单键冲突不影响其余快捷键，并展示每键「已生效 / 冲突」状态）及一键恢复默认热键。
+5. **纯 Rust 零外部库多页 PDF 1.4 导出**：`crates/pinshot-core/src/pdf_export.rs` 直接生成标准 PDF 1.4 文档（`/DCTDecode` `/DeviceRGB` 内嵌 JPEG、精确 20 字节 `xref` 交叉引用表、支持 1–50 页多选历史记录合并与「自适应图片尺寸 / A4 纵向排版」两种模式），不引入任何重型 PDF 渲染或排版依赖。
 
 ### 2.2 真原生无边框置顶贴图与鼠标穿透
 
@@ -79,7 +82,7 @@ pinshot-desktop/
 
 | 能力 | 默认内置引擎（`NativeMediaEngine`，零 FFmpeg） | 可选按需 FFmpeg 插件（`FfmpegPluginEngine`） |
 | :--- | :--- | :--- |
-| 全屏 / 任意区域带声音录屏（含暂停/恢复） | **内置**：Windows Media Foundation（`IMFSinkWriter` + WASAPI Loopback/Mic AAC 混流）/ macOS `AVAssetWriter` + `AVCaptureSession` AAC（VideoToolbox 硬编 H.264/H.265，无音频设备时自动安全降级为纯画面） | — |
+| 全屏 / 任意区域带声音录屏（含暂停/恢复、麦克风切换、实时 5 格 VU 电平表与外置穿透红框） | **内置**：Windows Media Foundation（`IMFSinkWriter` + WASAPI 麦克风枚举/无锁 `AtomicU32` 12Hz RMS 电平/AAC 混流）/ macOS `AVAssetWriter` + `AVCaptureDeviceDiscoverySession` + `AVCaptureAudioDataOutput` 实时电平与 AAC（VideoToolbox 硬编 H.264/H.265）；区域录屏/GIF 自动显示位于录制区外侧的 `recording-border` 穿透边框窗（绝不污染画面像素） | — |
 | 录后 720p 压缩 / H.265 省空间转码 | **内置**：Windows Media Foundation / macOS `AVAssetExportSession` | 支持更多码率/容器参数 |
 | 任意播放帧封面 PNG 提取 & 选定片段 MP4→GIF | **内置**：原生精准抽帧 + `[startSec, endSec]` 切片 `pinshot_core::gif_encoder` | 支持 2-pass `palettegen` 调色板增强 |
 | 区域直接录制 GIF89a | **内置**：`xcap` 区域采帧 + 纯 Rust `gif_encoder` | — |
@@ -93,5 +96,8 @@ pinshot-desktop/
 
 - **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 1 张置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、高清录屏与转码/GIF/多图拼图。
 - **3 天全功能试用**：首次点击按需激活，通过 `keyring` 持久化至 Windows 凭据管理器 / macOS 钥匙串防止卸载重置，配合 5 分钟单调时钟水印防回拨检测。
-- **Ed25519 离线授权**：授权码由离线私钥签发，客户端仅内置公钥并通过 `ed25519-dalek` 本地验签；年度订阅强制校验 `expiresAt` 且拒绝缺失到期时间的异常令牌；日志仅输出 `mask_sensitive_id()` 脱敏尾号。
+- **Ed25519 离线授权与可选在线授权后端（`server/license_server.mjs`）**：
+  - 支持两种无感交付形态：**离线模式**直接粘贴签发好的 `PINSHOT1.<payload>.<sig>` 凭证并通过 `ed25519-dalek` 本地验签；**在线授权模式**配置 `licenseServerUrl` 后，客户端调用 `activate_license_online` / `deactivate_device_license` 对接零依赖 Node.js 授权服务 `server/license_server.mjs`，实现单授权码最多 3 台设备激活、自助解绑换机与管理员退款撤销，并在激活成功后下发绑定设备 ID 的 Ed25519 离线令牌，离线时照常可用。
+  - 年度订阅强制校验 `expiresAt` 且拒绝缺失到期时间的异常令牌；账本仅存 SHA-256 哈希与 `mask_sensitive_id()` 脱敏尾号，零明文密钥落盘。
+- **应用内更新检查（`check_for_updates`）**：设置页支持主动检测 `https://fwpt.cn/portal/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），离线时优雅提示而不打扰正常使用。
 - **零遥测与本地诊断**：所有截图、标注、历史、OCR 与转化漏斗计数仅存本地；CrashGuard 仅在本地记录经路径/邮箱/密钥脱敏的异常摘要，供用户主动复制反馈至 `admin@fwpt.cn`。

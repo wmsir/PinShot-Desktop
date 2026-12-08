@@ -28,6 +28,7 @@
     openPaywall,
     resolveSaveTargetPath,
     runSmartAutoRedact,
+    saveAppSettings,
     scanQrOnPng,
     startGifRecording,
     startScreenRecording,
@@ -36,6 +37,7 @@
   } from '../lib/api';
   import { formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
+  import { resolveToolStyle, updateToolStyleMap } from '../lib/studioHelpers';
   import { applyAspectRatioToRect } from '../lib/toolbarLayout';
   import {
     createDefaultAppSettings,
@@ -376,6 +378,9 @@
         settings = st;
         beautifyConfig = { ...st.beautifyConfig };
         entitlement = ent;
+        const initPreset = resolveToolStyle(activeTool, st.toolStyles);
+        activeColor = initPreset.color;
+        strokeWidth = initPreset.strokeWidth;
         if (active) {
           loadSessionFrame(active);
         }
@@ -399,6 +404,22 @@
         }),
         subscribeEvent('entitlement-updated', async () => {
           if (!disposed) entitlement = await getEntitlementStatus();
+        }),
+        subscribeEvent('settings-updated', async () => {
+          if (disposed) return;
+          try {
+            const fresh = await getAppSettings();
+            if (disposed) return;
+            settings =
+              pendingToolStyleSaves > 0
+                ? { ...fresh, toolStyles: settings.toolStyles }
+                : fresh;
+            if (!showBeautifyPanel) {
+              beautifyConfig = { ...fresh.beautifyConfig };
+            }
+          } catch {
+            // Non-fatal refresh error
+          }
         }),
       ]);
       for (const fn of subs) {
@@ -775,6 +796,39 @@
     return false;
   }
 
+  let toolStyleSaveSeq = 0;
+  let pendingToolStyleSaves = 0;
+
+  function persistToolStyle(tool: AnnotationToolId, patch: { color?: string; strokeWidth?: number }): void {
+    if (tool === 'select') return;
+    const nextLocalStyles = updateToolStyleMap(settings.toolStyles, tool, patch);
+    settings = { ...settings, toolStyles: nextLocalStyles };
+    const seq = ++toolStyleSaveSeq;
+    pendingToolStyleSaves += 1;
+    void (async () => {
+      try {
+        const latest = await getAppSettings();
+        if (seq !== toolStyleSaveSeq) return;
+        const mergedStyles = updateToolStyleMap(
+          { ...latest.toolStyles, ...nextLocalStyles },
+          tool,
+          patch
+        );
+        const saved = await saveAppSettings({
+          ...latest,
+          toolStyles: mergedStyles,
+        });
+        if (seq === toolStyleSaveSeq) {
+          settings = saved;
+        }
+      } catch {
+        // Non-fatal persistence failure during overlay capture
+      } finally {
+        pendingToolStyleSaves = Math.max(0, pendingToolStyleSaves - 1);
+      }
+    })();
+  }
+
   async function handleSelectTool(tool: AnnotationToolId): Promise<void> {
     // Manual MOSAIC and BLUR are permanently FREE!
     if (tool === 'spotlight') {
@@ -782,10 +836,14 @@
       if (!ok) return;
     }
     activeTool = tool;
+    const preset = resolveToolStyle(tool, settings.toolStyles);
+    activeColor = preset.color;
+    strokeWidth = preset.strokeWidth;
   }
 
   function handleSelectColor(color: string): void {
     activeColor = color;
+    persistToolStyle(activeTool, { color });
     if (selectedAnnId && activeTool === 'select') {
       commitAnnotations(
         annotations.map((it) => (it.id === selectedAnnId ? { ...it, color } : it))
@@ -795,6 +853,7 @@
 
   function handleSelectStroke(w: number): void {
     strokeWidth = w;
+    persistToolStyle(activeTool, { strokeWidth: w });
     if (selectedAnnId && activeTool === 'select') {
       commitAnnotations(
         annotations.map((it) => (it.id === selectedAnnId ? { ...it, strokeWidth: w } : it))
@@ -1007,6 +1066,8 @@
         videoBitrate: 8_000_000,
         recordSystemAudio: settings.recordingSystemAudio,
         recordMicrophone: settings.recordingMicrophone,
+        microphoneDeviceId: settings.preferredMicDeviceId ?? null,
+        showRecordingBorder: settings.showRecordingBorder,
         displayId: dispId,
         codecPreset: settings.videoCodecPreset,
         qualityPreset: settings.videoQualityPreset,

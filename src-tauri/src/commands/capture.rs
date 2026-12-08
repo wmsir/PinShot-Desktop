@@ -3,12 +3,12 @@ use crate::windows;
 use pinshot_core::{
     decode_qr_from_rgba, detect_smart_snap_regions, format_export_file_name,
     render_beautified_rgba, BeautifyConfig, CaptureHistoryKind, CaptureMode, CaptureSessionData,
-    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, PinWindowMeta, PixelColorSample,
-    ProFeatureKey, RectArea,
+    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, PinWindowMeta,
+    PixelColorSample, ProFeatureKey, RectArea,
 };
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
-    create_color_swatch, decode_image_bytes, decode_image_file, encode_rgba_image,
+    create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
     list_displays as platform_list_displays, list_visible_window_rects, now_epoch_ms,
     sample_rgba_color, save_rgba_to_download_dir, RgbaFrame,
 };
@@ -333,6 +333,28 @@ pub fn complete_capture_action(
         }
     }
 
+    let active_session = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    if let (Some(r), Some(sess)) = (rect, active_session.as_ref()) {
+        if sess.mode != CaptureMode::ReAnnotate && r.width >= 8 && r.height >= 8 {
+            let updated_settings = state.settings.lock().ok().map(|mut guard| {
+                guard.last_capture_region = Some(LastCaptureRegion {
+                    display_id: sess.display_id,
+                    region: r,
+                });
+                state.persist_settings(&guard);
+                guard.clone()
+            });
+            if let Some(s) = updated_settings {
+                let _ = app.emit("settings-updated", &s);
+            }
+        }
+    }
+
     let settings = state
         .settings
         .lock()
@@ -399,11 +421,6 @@ pub fn complete_capture_action(
             })
         }
         "pin" => {
-            let active_session = state
-                .active_capture
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
             let source_pin_id = active_session
                 .as_ref()
                 .and_then(|s| s.source_pin_id.clone());
@@ -579,6 +596,111 @@ pub fn complete_capture_action(
     }
 }
 
+/// Re-captures the most recently selected screen region with one click / hotkey (`Ctrl+Alt+R`).
+/// When `auto_copy` is true (default), immediately copies the cropped region to clipboard and history;
+/// when false, opens the cropped image in the annotation overlay for quick adjustments.
+#[tauri::command]
+pub fn repeat_last_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auto_copy: Option<bool>,
+) -> Result<CaptureActionResponse, String> {
+    let last = state
+        .settings
+        .lock()
+        .map(|s| s.last_capture_region.clone())
+        .unwrap_or(None)
+        .ok_or_else(|| "尚未记录上次截图选区，请先完成一次区域截图".to_string())?;
+
+    windows::hide_main_window(&app);
+    windows::hide_overlay_window(&app);
+    thread::sleep(Duration::from_millis(90));
+
+    let displays = platform_list_displays().unwrap_or_default();
+    let target_display = if displays.iter().any(|d| d.display_id == last.display_id) {
+        Some(last.display_id)
+    } else {
+        None
+    };
+
+    let (_display_info, full_frame) =
+        capture_display(target_display).map_err(|e| format!("重复选区截屏失败: {e}"))?;
+    let clamped = clamp_rect_to_bounds(last.region, full_frame.width, full_frame.height)
+        .ok_or_else(|| "上次截图选区超出当前屏幕范围，请重新框选".to_string())?;
+    let cropped = crop_rgba(&full_frame, clamped).map_err(|e| format!("裁剪重复选区失败: {e}"))?;
+
+    if auto_copy.unwrap_or(true) {
+        copy_rgba_to_clipboard(&cropped).map_err(|e| format!("复制到剪贴板失败: {e}"))?;
+        state.save_capture_to_history_if_enabled(
+            &cropped,
+            &format!("重复区域截图 ({}×{})", cropped.width, cropped.height),
+            CaptureHistoryKind::Screenshot,
+            "",
+        );
+        state.increment_completed_capture_count();
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "已重复截取上次选区",
+            &format!("{}×{} 已复制到剪贴板", cropped.width, cropped.height),
+            "success",
+        );
+        let _ = app.emit("history-updated", true);
+        Ok(CaptureActionResponse {
+            action: "copy".to_string(),
+            success: true,
+            saved_path: String::new(),
+            frame_id: String::new(),
+            message: format!(
+                "已重复截取上次选区 ({}×{}) 并复制到剪贴板",
+                cropped.width, cropped.height
+            ),
+            pin_meta: None,
+        })
+    } else {
+        let sess = open_frame_in_reannotate_overlay(&app, &state, cropped, "repeat", None)?;
+        Ok(CaptureActionResponse {
+            action: "overlay".to_string(),
+            success: true,
+            saved_path: String::new(),
+            frame_id: sess.frame_id,
+            message: "已在标注画布中打开上次选区截图".to_string(),
+            pin_meta: None,
+        })
+    }
+}
+
+/// Safely clamps a saved capture rectangle inside the active display pixel bounds.
+pub fn clamp_rect_to_bounds(rect: RectArea, width_px: u32, height_px: u32) -> Option<RectArea> {
+    if width_px == 0 || height_px == 0 || rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let max_w_i32 = i32::try_from(width_px).unwrap_or(i32::MAX);
+    let max_h_i32 = i32::try_from(height_px).unwrap_or(i32::MAX);
+    if rect.x >= max_w_i32 || rect.y >= max_h_i32 {
+        return None;
+    }
+    let x = rect.x.max(0);
+    let y = rect.y.max(0);
+    let neg_dx = if rect.x < 0 { rect.x.unsigned_abs() } else { 0 };
+    let neg_dy = if rect.y < 0 { rect.y.unsigned_abs() } else { 0 };
+    let rem_w = rect.width.saturating_sub(neg_dx);
+    let rem_h = rect.height.saturating_sub(neg_dy);
+    let avail_w = width_px.saturating_sub(x as u32);
+    let avail_h = height_px.saturating_sub(y as u32);
+    let width = rem_w.min(avail_w);
+    let height = rem_h.min(avail_h);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(RectArea {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 pub fn save_frame_with_policy(
     frame: &RgbaFrame,
     type_tag: &str,
@@ -682,5 +804,65 @@ mod tests {
                 height: 420
             }
         );
+    }
+
+    #[test]
+    fn clamp_rect_to_bounds_handles_normal_overflow_and_out_of_range() {
+        // Strictly inside bounds
+        let inside = clamp_rect_to_bounds(
+            RectArea {
+                x: 100,
+                y: 80,
+                width: 400,
+                height: 300,
+            },
+            1920,
+            1080,
+        )
+        .expect("inside rect");
+        assert_eq!(
+            inside,
+            RectArea {
+                x: 100,
+                y: 80,
+                width: 400,
+                height: 300
+            }
+        );
+
+        // Overflows right & bottom when display resolution shrinks
+        let clipped = clamp_rect_to_bounds(
+            RectArea {
+                x: 1000,
+                y: 600,
+                width: 500,
+                height: 400,
+            },
+            1280,
+            720,
+        )
+        .expect("clipped rect");
+        assert_eq!(
+            clipped,
+            RectArea {
+                x: 1000,
+                y: 600,
+                width: 280,
+                height: 120
+            }
+        );
+
+        // Completely off-screen
+        assert!(clamp_rect_to_bounds(
+            RectArea {
+                x: 2000,
+                y: 100,
+                width: 200,
+                height: 200
+            },
+            1920,
+            1080
+        )
+        .is_none());
     }
 }

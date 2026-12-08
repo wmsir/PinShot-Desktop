@@ -5,10 +5,11 @@ use crate::commands::pin::create_and_open_pin;
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    decode_qr_from_rgba, detect_pii_in_ocr_blocks, format_export_file_name,
-    render_beautified_rgba, stitch_rgba_frames, BeautifyConfig, CaptureHistoryItem,
-    CaptureHistoryKind, CaptureSessionData, MultiStitchOptions, OcrResultData, PiiMatchItem,
-    PinWindowMeta, ProFeatureKey, QrScanResultData,
+    decode_qr_from_rgba, detect_pii_in_ocr_blocks, encode_rgba_frames_to_pdf,
+    format_export_file_name, render_beautified_rgba, stitch_rgba_frames, BeautifyConfig,
+    CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, MultiStitchOptions, OcrResultData,
+    PdfExportOptions, PdfPageSizeMode, PiiMatchItem, PinWindowMeta, ProFeatureKey,
+    QrScanResultData, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
     copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text, decode_image_bytes,
@@ -439,4 +440,76 @@ pub fn stitch_history_items(
             })
         }
     }
+}
+
+/// Exports 1..=50 selected image history items into a pure-Rust multi-page PDF 1.4 document.
+#[tauri::command]
+pub fn export_history_to_pdf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    history_ids: Vec<String>,
+    page_size_mode: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    if history_ids.is_empty() {
+        return Err("请至少选择 1 张历史图片导出 PDF".to_string());
+    }
+    if history_ids.len() > MAX_PDF_PAGES {
+        return Err(format!("单次最多支持导出 {MAX_PDF_PAGES} 页 PDF"));
+    }
+
+    let items = state
+        .history
+        .lock()
+        .map_err(|_| "history lock poisoned".to_string())?
+        .clone();
+
+    let mut frames: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(history_ids.len());
+    for id in &history_ids {
+        if let Some(item) = items.iter().find(|h| h.id == *id) {
+            if item.kind != CaptureHistoryKind::Recording && !item.file_path.is_empty() {
+                let decoded = decode_image_file(Path::new(&item.file_path))
+                    .map_err(|e| format!("读取历史图片失败: {e}"))?;
+                frames.push((decoded.width, decoded.height, decoded.rgba));
+            }
+        }
+    }
+    if frames.is_empty() {
+        return Err("所选历史记录中不包含可导出的图片素材".to_string());
+    }
+
+    let mode = match page_size_mode.trim().to_ascii_lowercase().as_str() {
+        "a4_portrait" | "a4" | "a4portrait" => PdfPageSizeMode::A4Portrait,
+        _ => PdfPageSizeMode::FitImage,
+    };
+    let opts = PdfExportOptions {
+        page_size_mode: mode,
+        ..PdfExportOptions::default()
+    };
+    let pdf_bytes = encode_rgba_frames_to_pdf(&frames, &opts)?;
+
+    let saved_path = if let Some(path_str) = target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fs::write(path_str, &pdf_bytes).map_err(|e| format!("写入 PDF 文件失败: {e}"))?;
+        path_str.to_string()
+    } else {
+        let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let base = format_export_file_name(&settings.filename_template, "Export", None, None);
+        let file_name = format!("{base}.pdf");
+        let saved = save_bytes_to_download_dir(&pdf_bytes, &file_name)
+            .map_err(|e| format!("保存 PDF 到下载目录失败: {e}"))?;
+        saved.to_string_lossy().into_owned()
+    };
+
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        "PDF 导出成功",
+        &format!("已合并 {} 页并保存至 {}", frames.len(), saved_path),
+        "success",
+    );
+    Ok(saved_path)
 }

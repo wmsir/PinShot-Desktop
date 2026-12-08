@@ -12,7 +12,8 @@
     "video-preview",
     "ocr-result",
     "paywall",
-    "toast"
+    "toast",
+    "recording-border"
   ],
   "permissions": [
     "core:default",

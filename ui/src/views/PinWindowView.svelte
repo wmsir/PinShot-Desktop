@@ -216,8 +216,16 @@
     }
   }
 
+  async function adjustZoomBy(delta: number): Promise<void> {
+    if (!meta || meta.collapsed) return;
+    const nextScale = Math.max(0.3, Math.min(3.0, Number((meta.scale + delta).toFixed(2))));
+    meta = await updatePinTransform({ pinId: meta.pinId, scale: nextScale });
+    flashHud(`${Math.round(nextScale * 100)}%`);
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (!meta) return;
+    const lower = e.key.toLowerCase();
     if (e.key === 'Escape') {
       if (menuOpen) {
         menuOpen = false;
@@ -226,22 +234,45 @@
       } else {
         void closePinWindow(meta.pinId);
       }
+    } else if ((e.ctrlKey || e.metaKey) && lower === 'c') {
+      void handleCopy();
+    } else if ((e.ctrlKey || e.metaKey) && lower === 's') {
+      e.preventDefault();
+      void handleSave(false);
     } else if (e.key === ' ') {
       e.preventDefault();
       void handleToggleCollapse();
     } else if (e.key === '0') {
       void handleResetScale();
-    } else if (e.key.toLowerCase() === 'r') {
-      void handleRotate90();
-    } else if (e.key.toLowerCase() === 'h') {
-      void handleFlipH();
-    } else if (e.key.toLowerCase() === 'g') {
-      void handleGrayscale();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
-      void handleCopy();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    } else if (e.key === '+' || e.key === '=' || e.key === 'Add') {
       e.preventDefault();
-      void handleSave(false);
+      void adjustZoomBy(0.1);
+    } else if (e.key === '-' || e.key === '_' || e.key === 'Subtract') {
+      e.preventDefault();
+      void adjustZoomBy(-0.1);
+    } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (lower === 'r') {
+        void handleRotate90();
+      } else if (lower === 'h') {
+        void handleFlipH();
+      } else if (lower === 'g') {
+        void handleGrayscale();
+      } else if (lower === 'o') {
+        void handleOcr();
+      } else if (lower === 'q') {
+        void handleQrScan();
+      } else if (lower === 'e') {
+        void reAnnotatePin(meta.pinId);
+      } else if (lower === 't') {
+        if (meta.clickThrough) {
+          void setPinClickThrough(meta.pinId, false).then((next) => {
+            meta = next;
+            flashHud('已取消鼠标穿透');
+          });
+        } else {
+          void handleEnableClickThrough();
+        }
+      }
     }
   }
 </script>

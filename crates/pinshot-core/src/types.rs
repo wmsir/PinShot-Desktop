@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const APP_DISPLAY_NAME: &str = "瞬贴 PinShot";
 pub const APP_IDENTIFIER: &str = "cn.fwpt.pinshot.desktop";
@@ -269,6 +269,9 @@ pub struct RecordingConfig {
     pub video_bitrate: u32,
     pub record_system_audio: bool,
     pub record_microphone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone_device_id: Option<String>,
+    pub show_recording_border: bool,
     pub display_id: u32,
     pub codec_preset: VideoCodecPreset,
     pub quality_preset: VideoQualityPreset,
@@ -286,12 +289,64 @@ impl Default for RecordingConfig {
             video_bitrate: 8_000_000,
             record_system_audio: true,
             record_microphone: false,
+            microphone_device_id: None,
+            show_recording_border: true,
             display_id: 0,
             codec_preset: VideoCodecPreset::H264Mp4,
             quality_preset: VideoQualityPreset::Hd1080p,
             countdown_seconds: 3,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioInputDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioLevelPayload {
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LastCaptureRegion {
+    pub display_id: u32,
+    pub region: RectArea,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolStylePreset {
+    pub color: String,
+    pub stroke_width: f32,
+}
+
+impl Default for ToolStylePreset {
+    fn default() -> Self {
+        Self {
+            color: "#EF4444".to_string(),
+            stroke_width: 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub checked_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -928,6 +983,7 @@ pub enum TrayLeftClickAction {
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyAction {
     Capture,
+    RepeatLastCapture,
     PinClipboard,
     ScrollCapture,
     OcrCapture,
@@ -955,6 +1011,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::Capture,
             label: "区域截图".to_string(),
             shortcut: "F1".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::RepeatLastCapture,
+            label: "重复上次选区".to_string(),
+            shortcut: "CommandOrControl+Alt+R".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1075,6 +1138,13 @@ pub struct AppSettings {
     pub recording_height: u32,
     pub recording_system_audio: bool,
     pub recording_microphone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_mic_device_id: Option<String>,
+    pub show_recording_border: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_capture_region: Option<LastCaptureRegion>,
+    pub tool_styles: HashMap<String, ToolStylePreset>,
+    pub license_server_url: String,
     pub video_codec_preset: VideoCodecPreset,
     pub video_quality_preset: VideoQualityPreset,
     pub record_countdown_seconds: u32,
@@ -1113,6 +1183,11 @@ impl Default for AppSettings {
             recording_height: 1080,
             recording_system_audio: true,
             recording_microphone: false,
+            preferred_mic_device_id: None,
+            show_recording_border: true,
+            last_capture_region: None,
+            tool_styles: HashMap::new(),
+            license_server_url: String::new(),
             video_codec_preset: VideoCodecPreset::H264Mp4,
             video_quality_preset: VideoQualityPreset::Hd1080p,
             record_countdown_seconds: 3,
@@ -1247,7 +1322,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.0.2");
+        assert_eq!(APP_VERSION, "1.0.3");
 
         let meta = PinWindowMeta {
             pin_id: "pin_1".to_string(),
@@ -1391,5 +1466,104 @@ mod tests {
         let toast_json = serde_json::to_string(&toast).expect("serialize CornerToastPayload");
         assert!(toast_json.contains("\"kind\":\"success\""));
         assert_eq!(ToastPosition::default(), ToastPosition::BottomRight);
+    }
+
+    #[test]
+    fn v103_audio_devices_last_region_tool_styles_and_repeat_hotkey_roundtrip() {
+        // Every default hotkey shortcut must be strictly unique (no self-conflict!)
+        let hotkeys = default_hotkeys();
+        assert!(hotkeys
+            .iter()
+            .any(|hk| hk.action == HotkeyAction::RepeatLastCapture && !hk.shortcut.is_empty()));
+        let mut seen = std::collections::HashSet::new();
+        for hk in &hotkeys {
+            assert!(
+                seen.insert(hk.shortcut.to_ascii_lowercase()),
+                "duplicate default shortcut detected: {}",
+                hk.shortcut
+            );
+        }
+
+        // Legacy AppSettings JSON missing v1.0.3 fields populates safe defaults cleanly
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.3 AppSettings");
+        assert!(legacy.show_recording_border);
+        assert!(legacy.preferred_mic_device_id.is_none());
+        assert!(legacy.last_capture_region.is_none());
+        assert!(legacy.tool_styles.is_empty());
+        assert!(legacy.license_server_url.is_empty());
+
+        // RecordingConfig v1.0.3 defaults & roundtrip
+        let legacy_rec: RecordingConfig =
+            serde_json::from_str("{}").expect("legacy RecordingConfig");
+        assert!(legacy_rec.show_recording_border);
+        assert!(legacy_rec.microphone_device_id.is_none());
+
+        // Full v1.0.3 AppSettings roundtrip with toolStyles + lastCaptureRegion + preferredMicDeviceId
+        let mut styles = HashMap::new();
+        styles.insert(
+            "highlight".to_string(),
+            ToolStylePreset {
+                color: "#FACC15".to_string(),
+                stroke_width: 16.0,
+            },
+        );
+        let settings = AppSettings {
+            preferred_mic_device_id: Some("mic-usb-01".to_string()),
+            show_recording_border: true,
+            last_capture_region: Some(LastCaptureRegion {
+                display_id: 2,
+                region: RectArea {
+                    x: 120,
+                    y: 80,
+                    width: 640,
+                    height: 360,
+                },
+            }),
+            tool_styles: styles,
+            license_server_url: "https://license.fwpt.cn".to_string(),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize v1.0.3 AppSettings");
+        assert!(json.contains("\"preferredMicDeviceId\":\"mic-usb-01\""));
+        assert!(json.contains("\"showRecordingBorder\":true"));
+        assert!(json.contains("\"lastCaptureRegion\""));
+        assert!(json.contains("\"toolStyles\""));
+        assert!(json.contains("\"licenseServerUrl\":\"https://license.fwpt.cn\""));
+        let decoded: AppSettings =
+            serde_json::from_str(&json).expect("deserialize v1.0.3 AppSettings");
+        assert_eq!(decoded, settings);
+
+        // AudioInputDeviceInfo, AudioLevelPayload, UpdateCheckResult & RepeatLastCapture serde
+        let dev = AudioInputDeviceInfo {
+            id: "dev_1".to_string(),
+            name: "MacBook Pro 麦克风".to_string(),
+            is_default: true,
+        };
+        let dev_json = serde_json::to_string(&dev).expect("serialize AudioInputDeviceInfo");
+        assert!(dev_json.contains("\"isDefault\":true"));
+
+        let lvl = AudioLevelPayload {
+            mic_level: 0.65,
+            system_level: 0.25,
+            muted: false,
+        };
+        let lvl_json = serde_json::to_string(&lvl).expect("serialize AudioLevelPayload");
+        assert!(lvl_json.contains("\"micLevel\":"));
+        assert!(lvl_json.contains("\"systemLevel\":"));
+
+        let upd = UpdateCheckResult {
+            current_version: APP_VERSION.to_string(),
+            latest_version: "1.0.4".to_string(),
+            has_update: true,
+            release_url: "https://fwpt.cn/pinshot.html".to_string(),
+            notes: "新版本发布".to_string(),
+            checked_at: 1_700_000_000_000,
+        };
+        let upd_json = serde_json::to_string(&upd).expect("serialize UpdateCheckResult");
+        assert!(upd_json.contains("\"hasUpdate\":true"));
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::RepeatLastCapture).unwrap(),
+            "\"repeat_last_capture\""
+        );
     }
 }

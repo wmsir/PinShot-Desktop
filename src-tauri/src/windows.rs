@@ -1,5 +1,8 @@
 use crate::state::AppState;
-use pinshot_core::{CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta};
+use pinshot_core::{
+    CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, RectArea,
+};
+use serde::Serialize;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,6 +22,55 @@ pub const WINDOW_VIDEO_PREVIEW: &str = "video-preview";
 pub const WINDOW_OCR_RESULT: &str = "ocr-result";
 pub const WINDOW_PAYWALL: &str = "paywall";
 pub const WINDOW_TOAST: &str = "toast";
+pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
+
+/// Default logical exterior border outset in CSS px so a 3px CSS border stays strictly
+/// outside the recorded interior pixels across 100%/125%/150%/200% DPI displays.
+pub const RECORDING_BORDER_LOGICAL_OUTSET_PX: u32 = 4;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingBorderPayload {
+    pub active: bool,
+    pub paused: bool,
+    pub mode: String,
+    pub width: u32,
+    pub height: u32,
+    pub border_px: u32,
+}
+
+/// Converts a logical exterior border width into physical pixels (rounded up) so HiDPI
+/// displays never let the red border bleed into the captured region.
+pub fn compute_exterior_border_outset_px(logical_border_px: u32, scale_factor: f64) -> u32 {
+    let scale = if scale_factor.is_finite() {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    (f64::from(logical_border_px.max(1)) * scale)
+        .ceil()
+        .max(1.0) as u32
+}
+
+/// Computes the physical window `(x, y, width, height)` wrapping `[display_origin + region]`
+/// strictly on the outside by `border_px` physical pixels on all 4 edges.
+pub fn compute_exterior_border_window_rect(
+    region: RectArea,
+    display_origin_x: i32,
+    display_origin_y: i32,
+    border_px: u32,
+) -> (i32, i32, u32, u32) {
+    let outset_i32 = i32::try_from(border_px).unwrap_or(i32::MAX / 4);
+    let x = display_origin_x
+        .saturating_add(region.x)
+        .saturating_sub(outset_i32);
+    let y = display_origin_y
+        .saturating_add(region.y)
+        .saturating_sub(outset_i32);
+    let width = region.width.max(32).saturating_add(border_px.saturating_mul(2));
+    let height = region.height.max(32).saturating_add(border_px.saturating_mul(2));
+    (x, y, width, height)
+}
 
 /// Pre-warms a hidden transparent always-on-top fullscreen capture overlay window at startup
 /// so pressing the screenshot hotkey activates in <40ms without WebView cold-boot lag.
@@ -190,7 +242,7 @@ pub fn open_recorder_bar(app: &AppHandle) -> Result<(), String> {
         WINDOW_RECORDER_BAR,
         "recorder",
         "瞬贴 PinShot 录屏控制栏",
-        480.0,
+        540.0,
         72.0,
         false,
         true,
@@ -406,4 +458,142 @@ pub fn maybe_show_tray_toast(
         kind: kind.to_string(),
     };
     let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
+}
+
+/// Shows a non-focusable, click-through exterior recording frame strictly outside the
+/// captured region so recorded MP4/GIF pixels are never contaminated by the border stroke.
+pub fn show_recording_border(
+    app: &AppHandle,
+    display_origin_x: i32,
+    display_origin_y: i32,
+    region: RectArea,
+    scale_factor: f64,
+    mode: &str,
+) -> Result<(), String> {
+    let outset_px = compute_exterior_border_outset_px(
+        RECORDING_BORDER_LOGICAL_OUTSET_PX,
+        scale_factor,
+    );
+    let (wx, wy, ww, wh) = compute_exterior_border_window_rect(
+        region,
+        display_origin_x,
+        display_origin_y,
+        outset_px,
+    );
+
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
+        existing
+    } else {
+        let url = format!(
+            "index.html?view=recording-border&mode={}&paused=false",
+            encode_query_component(mode)
+        );
+        WebviewWindowBuilder::new(app, WINDOW_RECORDING_BORDER, WebviewUrl::App(url.into()))
+            .title("瞬贴 PinShot 录制区域边框")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .focusable(false)
+            .visible(false)
+            .build()
+            .map_err(|e| format!("failed to create recording border window: {e}"))?
+    };
+
+    let target_pos = PhysicalPosition::new(wx, wy);
+    let target_size = PhysicalSize::new(ww, wh);
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
+    // Re-apply position after size change to neutralize Windows mixed-DPI drift.
+    let _ = win.set_position(target_pos);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+
+    let payload = RecordingBorderPayload {
+        active: true,
+        paused: false,
+        mode: mode.to_string(),
+        width: region.width.max(32),
+        height: region.height.max(32),
+        border_px: RECORDING_BORDER_LOGICAL_OUTSET_PX.saturating_sub(1).max(2),
+    };
+    let _ = app.emit("recording-border-updated", &payload);
+    Ok(())
+}
+
+pub fn set_recording_border_paused(app: &AppHandle, paused: bool, mode: &str) {
+    if app.get_webview_window(WINDOW_RECORDING_BORDER).is_none() {
+        return;
+    }
+    let payload = RecordingBorderPayload {
+        active: true,
+        paused,
+        mode: mode.to_string(),
+        width: 0,
+        height: 0,
+        border_px: RECORDING_BORDER_LOGICAL_OUTSET_PX.saturating_sub(1).max(2),
+    };
+    let _ = app.emit("recording-border-updated", &payload);
+}
+
+pub fn hide_recording_border(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
+        let _ = win.hide();
+    }
+    let payload = RecordingBorderPayload {
+        active: false,
+        paused: false,
+        mode: String::new(),
+        width: 0,
+        height: 0,
+        border_px: RECORDING_BORDER_LOGICAL_OUTSET_PX.saturating_sub(1).max(2),
+    };
+    let _ = app.emit("recording-border-updated", &payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exterior_border_window_rect_never_overlaps_recorded_interior_pixels() {
+        // Primary display @ 1.0x
+        let region = RectArea {
+            x: 100,
+            y: 200,
+            width: 640,
+            height: 360,
+        };
+        let outset_1x = compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, 1.0);
+        assert_eq!(outset_1x, 4);
+        let (wx, wy, ww, wh) = compute_exterior_border_window_rect(region, 0, 0, outset_1x);
+        assert_eq!((wx, wy, ww, wh), (96, 196, 648, 368));
+        // Interior starts strictly inside exterior by outset_1x on all 4 sides
+        assert_eq!(wx + (outset_1x as i32), region.x);
+        assert_eq!(wy + (outset_1x as i32), region.y);
+        assert_eq!(
+            wx + (ww as i32) - (outset_1x as i32),
+            region.x + (region.width as i32)
+        );
+        assert_eq!(
+            wy + (wh as i32) - (outset_1x as i32),
+            region.y + (region.height as i32)
+        );
+
+        // Negative secondary Retina display (-1920, -1080) @ 2.0x
+        let outset_2x = compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, 2.0);
+        assert_eq!(outset_2x, 8);
+        let (nx, ny, nw, nh) =
+            compute_exterior_border_window_rect(region, -1920, -1080, outset_2x);
+        assert_eq!(nx, -1828);
+        assert_eq!(ny, -888);
+        assert_eq!(nw, 656);
+        assert_eq!(nh, 376);
+        assert_eq!(nx + (outset_2x as i32), -1920 + region.x);
+        assert_eq!(ny + (outset_2x as i32), -1080 + region.y);
+    }
 }

@@ -10,12 +10,15 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
+  APP_VERSION,
   DEFAULT_PIN_GROUP_ID,
   FEATURE_TIER_MATRIX,
+  LANDING_PAGE_URL,
   PRIVACY_POLICY_VERSION,
   createDefaultAppSettings,
   createDefaultEntitlementStatus,
   type AppSettings,
+  type AudioInputDeviceInfo,
   type BeautifyConfig,
   type CaptureHistoryItem,
   type CaptureMode,
@@ -35,6 +38,7 @@ import {
   type LocalFunnelMetrics,
   type MultiStitchOptions,
   type OcrResultData,
+  type PdfPageSizeMode,
   type PiiMatchItem,
   type PinGroupInfo,
   type PinWindowMeta,
@@ -46,6 +50,7 @@ import {
   type RecordingState,
   type RectArea,
   type ScrollStitchProgress,
+  type UpdateCheckResult,
   type VideoExportSession,
   type VideoSegmentRequest,
   type VideoTranscodeProfile,
@@ -306,6 +311,12 @@ export async function clearColorSwatches(): Promise<void> {
   await invoke<void>('clear_color_swatches');
 }
 
+export async function repeatLastCapture(autoCopy?: boolean): Promise<CaptureActionResponse> {
+  return invoke<CaptureActionResponse>('repeat_last_capture', {
+    autoCopy: autoCopy ?? null,
+  });
+}
+
 // ---------- Pin & Group Commands ----------
 
 export async function listPins(): Promise<PinWindowMeta[]> {
@@ -421,6 +432,16 @@ export async function togglePinGroupVisibility(groupId: string): Promise<boolean
 }
 
 // ---------- Media (Scroll, GIF, Native Video Studio, Optional FFmpeg Plugin) ----------
+
+export async function listAudioInputDevices(): Promise<AudioInputDeviceInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AudioInputDeviceInfo[]>('list_audio_input_devices');
+}
+
+export async function setRecordingMicMuted(muted: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return muted;
+  return invoke<boolean>('set_recording_mic_muted', { muted });
+}
 
 export async function startScrollCapture(
   region: RectArea,
@@ -725,6 +746,18 @@ export async function stitchHistoryItems(params: {
   });
 }
 
+export async function exportHistoryToPdf(params: {
+  historyIds: string[];
+  pageSizeMode: PdfPageSizeMode;
+  targetPath?: string;
+}): Promise<string> {
+  return invoke<string>('export_history_to_pdf', {
+    historyIds: params.historyIds,
+    pageSizeMode: params.pageSizeMode,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
 // ---------- License, Trial & Paywall ----------
 
 export async function getEntitlementStatus(): Promise<EntitlementStatus> {
@@ -747,6 +780,14 @@ export async function activateLicenseKey(licenseKey: string): Promise<Entitlemen
 
 export async function deactivateLicenseKey(): Promise<EntitlementStatus> {
   return invoke<EntitlementStatus>('deactivate_license_key');
+}
+
+export async function activateLicenseOnline(licenseCode: string): Promise<EntitlementStatus> {
+  return invoke<EntitlementStatus>('activate_license_online', { licenseCode });
+}
+
+export async function deactivateDeviceLicense(): Promise<EntitlementStatus> {
+  return invoke<EntitlementStatus>('deactivate_device_license');
 }
 
 export async function openPaywall(
@@ -882,6 +923,20 @@ export async function buildSupportDiagnostics(): Promise<string> {
 
 export async function copySupportDiagnostics(): Promise<string> {
   return invoke<string>('copy_support_diagnostics');
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: APP_VERSION,
+      latestVersion: APP_VERSION,
+      hasUpdate: false,
+      releaseUrl: LANDING_PAGE_URL,
+      notes: `当前已是最新版本 v${APP_VERSION}`,
+      checkedAt: Date.now(),
+    };
+  }
+  return invoke<UpdateCheckResult>('check_for_updates');
 }
 
 export async function showMainWindow(): Promise<void> {

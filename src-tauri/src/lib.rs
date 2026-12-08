@@ -145,11 +145,16 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
         HotkeyAction::QrScan => {
             let _ = commands::capture::start_capture(app.clone(), state, Some(CaptureMode::QrScan), None);
         }
+        HotkeyAction::RepeatLastCapture => {
+            let _ = commands::capture::repeat_last_capture(app.clone(), state, Some(true));
+        }
     }
 }
 
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let item_capture = MenuItem::with_id(app, "tray_capture", "区域截图 (F1)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_repeat = MenuItem::with_id(app, "tray_repeat", "重复上次选区", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_pin = MenuItem::with_id(app, "tray_pin", "剪贴板置顶贴图 (F3)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -175,6 +180,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let menu = MenuBuilder::new(app)
         .item(&item_capture)
+        .item(&item_repeat)
         .item(&item_pin)
         .item(&item_scroll)
         .item(&item_ocr)
@@ -210,6 +216,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id().as_ref() {
             "tray_capture" => dispatch_hotkey_action(handle, HotkeyAction::Capture),
+            "tray_repeat" => dispatch_hotkey_action(handle, HotkeyAction::RepeatLastCapture),
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
@@ -613,6 +620,7 @@ pub fn run() {
             commands::capture::sample_frame_color,
             commands::capture::complete_color_pick,
             commands::capture::complete_capture_action,
+            commands::capture::repeat_last_capture,
             commands::capture::get_color_swatches,
             commands::capture::clear_color_swatches,
             // Pins & Groups
@@ -644,6 +652,8 @@ pub fn run() {
             commands::media::stop_gif_recording,
             commands::media::cancel_gif_recording,
             commands::media::start_screen_recording,
+            commands::media::list_audio_input_devices,
+            commands::media::set_recording_mic_muted,
             commands::media::pause_or_resume_recording,
             commands::media::get_recording_state,
             commands::media::stop_screen_recording,
@@ -682,12 +692,15 @@ pub fn run() {
             commands::tools::pin_history_item,
             commands::tools::copy_history_item,
             commands::tools::stitch_history_items,
+            commands::tools::export_history_to_pdf,
             // License, Trial, Paywall & Local Funnel
             commands::license::get_entitlement_status,
             commands::license::get_feature_tier_matrix,
             commands::license::start_free_trial,
             commands::license::activate_license_key,
             commands::license::deactivate_license_key,
+            commands::license::activate_license_online,
+            commands::license::deactivate_device_license,
             commands::license::open_paywall,
             commands::license::close_paywall,
             commands::license::get_paywall_trigger,
@@ -712,6 +725,7 @@ pub fn run() {
             commands::settings::copy_support_diagnostics,
             commands::settings::show_main_window,
             commands::settings::exit_application,
+            commands::settings::check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running 瞬贴 PinShot Desktop");

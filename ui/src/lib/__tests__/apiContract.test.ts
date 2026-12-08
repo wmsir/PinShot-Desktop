@@ -26,7 +26,7 @@ describe('api.ts contract & UI compliance', () => {
     const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
 
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
-    expect(invoked.length).toBeGreaterThanOrEqual(70);
+    expect(invoked.length).toBeGreaterThanOrEqual(77);
 
     const handlerStart = libRs.indexOf('tauri::generate_handler![');
     expect(handlerStart).toBeGreaterThan(0);
@@ -47,6 +47,21 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('reset_default_hotkeys');
     expect(invoked).toContain('get_hotkey_statuses');
     expect(invoked).toContain('show_corner_toast');
+    // v1.0.3 Commercial Studio commands
+    expect(invoked).toContain('list_audio_input_devices');
+    expect(invoked).toContain('set_recording_mic_muted');
+    expect(invoked).toContain('repeat_last_capture');
+    expect(invoked).toContain('export_history_to_pdf');
+    expect(invoked).toContain('check_for_updates');
+    expect(invoked).toContain('activate_license_online');
+    expect(invoked).toContain('deactivate_device_license');
+  });
+
+  it('keeps RecordingBorderView click-through and strictly exterior (<=3px border-box)', () => {
+    const borderView = readFileSync(resolve(__dirname, '../../views/RecordingBorderView.svelte'), 'utf8');
+    expect(borderView).toContain('pointer-events: none');
+    expect(borderView).toContain('box-sizing: border-box');
+    expect(borderView).toContain('recording-border-updated');
   });
 
   it('prevents macOS WKWebView blob download hacks and unfiltered window-drag handlers', () => {
@@ -62,7 +77,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.0.2');
+    expect(APP_VERSION).toBe('1.0.3');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {

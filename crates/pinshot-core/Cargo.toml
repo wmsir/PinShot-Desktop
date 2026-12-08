@@ -10,6 +10,7 @@ description = "Pure Rust cross-platform visual algorithms, QR/PII/Stitch/GIF/Bea
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rqrr = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

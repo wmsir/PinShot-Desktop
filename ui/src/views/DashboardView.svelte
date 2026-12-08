@@ -4,7 +4,9 @@
   import {
     acceptPrivacyConsent,
     activateLicenseKey,
+    activateLicenseOnline,
     assignPinToGroup,
+    checkForUpdates,
     clearAllHistory,
     clearAllPinClickThrough,
     clearColorSwatches,
@@ -15,12 +17,13 @@
     copySupportDiagnostics,
     copyTextToClipboard,
     createPinGroup,
-    deactivateLicenseKey,
+    deactivateDeviceLicense,
     deleteHistoryItem,
     detectSystemFfmpeg,
     dismissRatingPrompt,
     enableSystemFfmpeg,
     exitApplication,
+    exportHistoryToPdf,
     frameUrl,
     getActiveQrResult,
     getAppSettings,
@@ -33,6 +36,7 @@
     getPrivacyConsent,
     installFfmpegPlugin,
     isTauriRuntime,
+    listAudioInputDevices,
     listDisplays,
     listHistory,
     listPinGroups,
@@ -47,6 +51,7 @@
     reAnnotatePin,
     reEditHistoryItem,
     rebindHotkeys,
+    repeatLastCapture,
     requestScreenCapturePermission,
     resetDefaultHotkeys,
     resolveSaveTargetPath,
@@ -66,6 +71,12 @@
     withdrawPrivacyConsent,
     type PlatformPermissions,
   } from '../lib/api';
+  import { playShutterClick } from '../lib/shutterSound';
+  import {
+    canRepeatLastCapture,
+    formatLastCaptureBadge,
+    formatUpdateSummary,
+  } from '../lib/studioHelpers';
   import { applyThemePreference } from '../lib/theme';
   import {
     APP_DISPLAY_NAME,
@@ -76,6 +87,7 @@
     createDefaultEntitlementStatus,
     previewFilenameTemplate,
     type AppSettings,
+    type AudioInputDeviceInfo,
     type CaptureHistoryItem,
     type ColorSwatchItem,
     type DisplayTargetInfo,
@@ -86,10 +98,12 @@
     type HotkeyRegistrationReport,
     type LocalFunnelMetrics,
     type MultiStitchDirection,
+    type PdfPageSizeMode,
     type PinGroupInfo,
     type PinWindowMeta,
     type PrivacyConsentState,
     type QrScanResultData,
+    type UpdateCheckResult,
   } from '../lib/types';
 
   import HistoryTab from '../components/HistoryTab.svelte';
@@ -145,12 +159,20 @@
   let showShortcutSheet = $state(false);
   let showOnboarding = $state(false);
   let stitching = $state(false);
+  let exportingPdf = $state(false);
   let installingFfmpeg = $state(false);
   let detectingFfmpeg = $state(false);
   let hotkeyReports = $state<HotkeyRegistrationReport[]>([]);
+  let audioInputDevices = $state<AudioInputDeviceInfo[]>([]);
+  let refreshingAudioDevices = $state(false);
+  let checkingUpdate = $state(false);
+  let updateResult = $state<UpdateCheckResult | null>(null);
   let activatingLicense = $state(false);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const hasSavedRegion = $derived(canRepeatLastCapture(settings.lastCaptureRegion));
+  const lastRegionBadge = $derived(formatLastCaptureBadge(settings.lastCaptureRegion));
 
   const showRatingBanner = $derived(
     settings.completedCaptureCount >= 5 && !settings.ratingPromptDismissed
@@ -183,6 +205,7 @@
       perms,
       metrics,
       hkReports,
+      audioDevs,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -197,6 +220,7 @@
       getPlatformPermissions(),
       getLocalFunnelMetrics(),
       getHotkeyStatuses(),
+      listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
     ]);
 
     settings = st;
@@ -214,6 +238,7 @@
     permissions = perms;
     funnelMetrics = metrics;
     hotkeyReports = hkReports;
+    audioInputDevices = audioDevs;
   }
 
   onMount(() => {
@@ -313,6 +338,17 @@
       const disp = selectedDisplayArg();
       if (actionId === 'capture') {
         await startCapture('standard', disp);
+      } else if (actionId === 'repeat_last') {
+        if (!hasSavedRegion) {
+          notify('尚未记录上次截图选区，请先完成一次区域截图');
+          return;
+        }
+        const res = await repeatLastCapture(true);
+        if (res.success) {
+          playShutterClick(settings.playShutterSound);
+        }
+        notify(res.message || '已完成重复选区截图并复制到剪贴板');
+        history = await listHistory();
       } else if (actionId === 'open_image') {
         await handlePickLocalImage();
       } else if (actionId === 'pin_clipboard') {
@@ -462,6 +498,65 @@
     }
   }
 
+  async function handleExportPdf(
+    itemIds: string[],
+    pageSizeMode: PdfPageSizeMode
+  ): Promise<void> {
+    exportingPdf = true;
+    try {
+      const baseName = previewFilenameTemplate(settings.filenameTemplate, 'export');
+      const targetPath = await resolveSaveTargetPath(
+        settings.autoSaveToDownloadDir,
+        baseName,
+        'pdf',
+        'PDF 文档'
+      );
+      if (targetPath === null) {
+        exportingPdf = false;
+        return;
+      }
+      const savedPath = await exportHistoryToPdf({
+        historyIds: itemIds,
+        pageSizeMode,
+        targetPath,
+      });
+      notify(`已合并导出 ${itemIds.length} 页 PDF 至 ${savedPath}`);
+    } catch (err) {
+      notify(`导出 PDF 失败：${errText(err)}`);
+    } finally {
+      exportingPdf = false;
+    }
+  }
+
+  async function handleRefreshAudioDevices(): Promise<void> {
+    refreshingAudioDevices = true;
+    try {
+      audioInputDevices = await listAudioInputDevices();
+      notify(
+        audioInputDevices.length > 0
+          ? `已扫描到 ${audioInputDevices.length} 个麦克风输入设备`
+          : '当前未检测到可用麦克风输入设备'
+      );
+    } catch (err) {
+      notify(`扫描音频设备失败：${errText(err)}`);
+    } finally {
+      refreshingAudioDevices = false;
+    }
+  }
+
+  async function handleCheckUpdate(): Promise<void> {
+    checkingUpdate = true;
+    try {
+      const res = await checkForUpdates();
+      updateResult = res;
+      notify(formatUpdateSummary(res));
+    } catch (err) {
+      notify(errText(err));
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
   async function handleCloseGroupPins(groupId: string): Promise<void> {
     const targets = pins.filter((p) => p.groupId === groupId);
     for (const p of targets) {
@@ -547,17 +642,34 @@
     }
   }
 
-  async function handleDeactivateLicense(): Promise<void> {
+  async function handleActivateLicenseOnline(code: string): Promise<void> {
+    activatingLicense = true;
     try {
-      entitlement = await deactivateLicenseKey();
-      notify('已解绑当前设备授权');
+      entitlement = await activateLicenseOnline(code);
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify('专业版授权验证并绑定成功！');
+    } catch (err) {
+      notify(`授权激活失败：${errText(err)}`);
+    } finally {
+      activatingLicense = false;
+    }
+  }
+
+  async function handleDeactivateLicense(): Promise<void> {
+    activatingLicense = true;
+    try {
+      entitlement = await deactivateDeviceLicense();
+      notify('已解绑当前设备授权（可用于换机转移）');
     } catch (err) {
       notify(errText(err));
+    } finally {
+      activatingLicense = false;
     }
   }
 
   const LAUNCHPAD_CARDS = [
     { id: 'capture', icon: '✂', title: '区域截图', desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺', kbd: 'F1', pro: false },
+    { id: 'repeat_last', icon: '🔁', title: '重复上次选区', desc: '一键复用上次框选坐标立即截取并复制', kbd: 'Ctrl+Alt+R', pro: false },
     { id: 'open_image', icon: '🖼', title: '打开本地图片', desc: '载入 PNG/JPEG/WebP 直接标注与打码', kbd: '支持拖放', pro: false },
     { id: 'pin_clipboard', icon: '📌', title: '剪贴板贴图', desc: '图片或文字一键生成桌面置顶悬浮贴图', kbd: 'F3', pro: false },
     { id: 'eyedropper', icon: '🎨', title: '屏幕像素取色', desc: '120fps 放大镜取色 · HEX/RGB/HSL 入库', kbd: 'Ctrl+Shift+C', pro: false },
@@ -748,18 +860,25 @@
           </div>
         {/if}
 
-        <!-- Launchpad 9 Action Cards -->
+        <!-- Launchpad Action Cards -->
         <div class="cards-grid">
           {#each LAUNCHPAD_CARDS as card (card.id)}
+            {@const isRepeatDisabled = card.id === 'repeat_last' && !hasSavedRegion}
             <button
               type="button"
               class="launch-card card"
+              class:is-disabled={isRepeatDisabled}
+              disabled={isRepeatDisabled}
+              title={isRepeatDisabled ? '请先完成一次区域截图后再使用重复上次选区' : card.desc}
               aria-label={`${card.title}：${card.desc}`}
               onclick={() => runQuickAction(card.id)}
             >
               <div class="lc-top">
                 <span class="lc-icon">{card.icon}</span>
                 <div class="lc-badges">
+                  {#if card.id === 'repeat_last' && lastRegionBadge}
+                    <span class="badge-region mono">{lastRegionBadge}</span>
+                  {/if}
                   {#if card.pro && !entitlement.isPro}
                     <span class="badge-pro">PRO</span>
                   {/if}
@@ -767,7 +886,9 @@
                 </div>
               </div>
               <div class="lc-title">{card.title}</div>
-              <div class="lc-desc">{card.desc}</div>
+              <div class="lc-desc">
+                {isRepeatDisabled ? '完成首次区域截图后自动激活，一键复刻相同区域' : card.desc}
+              </div>
             </button>
           {/each}
         </div>
@@ -975,6 +1096,7 @@
         items={history}
         isPro={entitlement.isPro}
         {stitching}
+        {exportingPdf}
         {frameUrl}
         onOpenLocalImage={handlePickLocalImage}
         onCopyItem={async (item) => {
@@ -1030,27 +1152,30 @@
           notify(`已清理 ${n} 条历史记录`);
         }}
         onMultiStitch={handleMultiStitch}
+        onExportPdf={handleExportPdf}
       />
     {:else if activeTab === 'settings'}
       <SettingsTab
         {settings}
         {ffmpegStatus}
         {hotkeyReports}
+        {audioInputDevices}
+        {refreshingAudioDevices}
         {installingFfmpeg}
         {detectingFfmpeg}
+        {checkingUpdate}
+        {updateResult}
         onUpdateSettings={handleUpdateSettings}
         onUpdateHotkey={handleUpdateHotkey}
         onRebindHotkeys={handleRebindHotkeys}
         onResetHotkeys={handleResetHotkeys}
+        onRefreshAudioDevices={handleRefreshAudioDevices}
         onInstallFfmpeg={handleInstallFfmpeg}
         onDetectSystemFfmpeg={handleDetectSystemFfmpeg}
         onEnableSystemFfmpeg={handleEnableSystemFfmpeg}
         onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
-        onCheckUpdate={() => {
-          void openExternalUrl(LANDING_PAGE_URL);
-          notify('已打开官网版本发布页');
-        }}
+        onCheckUpdate={handleCheckUpdate}
         onReplayOnboarding={() => (showOnboarding = true)}
         onCopyDiagnostics={async () => {
           try {
@@ -1073,6 +1198,7 @@
         activating={activatingLicense}
         onStartTrial={handleStartTrial}
         onActivateLicense={handleActivateLicense}
+        onActivateLicenseOnline={handleActivateLicenseOnline}
         onDeactivateLicense={handleDeactivateLicense}
         onOpenUrl={openExternalUrl}
       />
@@ -1387,10 +1513,24 @@
     gap: 6px;
   }
 
-  .launch-card:hover {
+  .launch-card:hover:not(:disabled) {
     border-color: var(--brand-primary);
     background: var(--bg-card-hover);
     transform: translateY(-1px);
+  }
+
+  .launch-card.is-disabled {
+    opacity: 0.58;
+    cursor: not-allowed;
+  }
+
+  .badge-region {
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .lc-top {

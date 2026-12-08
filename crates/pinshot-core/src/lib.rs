@@ -3,6 +3,7 @@ pub mod filename;
 pub mod gif_encoder;
 pub mod http_range;
 pub mod license;
+pub mod pdf_export;
 pub mod pii_redact;
 pub mod qr_scan;
 pub mod smart_snap;
@@ -21,6 +22,10 @@ pub use license::{
     evaluate_trial_record, is_feature_unlocked, mask_sensitive_id, resolve_entitlement,
     start_new_trial, verify_license_token, LicensePayload, StoredTrialRecord, VerifiedLicense,
     CLOCK_ROLLBACK_TOLERANCE_MS, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
+};
+pub use pdf_export::{
+    build_pdf_from_jpegs, compute_pdf_page_geometry, encode_rgba_frames_to_pdf, PdfExportOptions,
+    PdfPageGeometry, PdfPageInput, PdfPageSizeMode, A4_HEIGHT_PT, A4_WIDTH_PT, MAX_PDF_PAGES,
 };
 pub use pii_redact::{detect_pii_in_ocr_blocks, is_valid_cn_id_card, is_valid_luhn_card};
 pub use qr_scan::{

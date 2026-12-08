@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.2)'
+        description: 'Release tag name (e.g. v1.0.3)'
         required: false
         default: ''
       prerelease:
@@ -60,6 +60,9 @@ jobs:
 
       - name: Run static desktop verifier
         run: node scripts/verify_desktop_project.mjs
+
+      - name: Run Ed25519 license server tests
+        run: node --test server/license_server.test.mjs
 
       - name: Install UI dependencies, type-check, test & build
         working-directory: ui

@@ -40,11 +40,67 @@ static void pinshot_media_write_err(char *err_buf, size_t err_len, NSString *mes
 @property (atomic, assign) BOOL hasAudio;
 @property (atomic, assign) BOOL audioSampleAppended;
 @property (atomic, assign) int64_t latestVideoPtsMs;
+@property (atomic, assign) float micLevel;
 @property (nonatomic, assign) CMTime lastAudioEndPts;
 @end
 
 @implementation PinShotMacRecorder
 @end
+
+static float pinshot_compute_cmsample_rms(CMSampleBufferRef sampleBuffer) {
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    if (block == NULL) {
+        return 0.0f;
+    }
+    size_t lengthAtOffset = 0;
+    size_t totalLength = 0;
+    char *dataPtr = NULL;
+    if (CMBlockBufferGetDataPointer(block, 0, &lengthAtOffset, &totalLength, &dataPtr) != kCMBlockBufferNoErr
+        || dataPtr == NULL
+        || lengthAtOffset == 0) {
+        return 0.0f;
+    }
+
+    CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
+    const AudioStreamBasicDescription *asbd = fmtDesc != NULL
+        ? CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc)
+        : NULL;
+
+    double sumSq = 0.0;
+    size_t sampleCount = 0;
+
+    if (asbd != NULL && (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0 && asbd->mBitsPerChannel == 32) {
+        size_t count = lengthAtOffset / sizeof(float);
+        size_t step = count > 2048 ? (count / 2048) : 1;
+        const float *floats = (const float *)dataPtr;
+        for (size_t i = 0; i < count; i += step) {
+            double v = (double)floats[i];
+            if (isfinite(v)) {
+                if (v > 1.0) v = 1.0;
+                if (v < -1.0) v = -1.0;
+                sumSq += v * v;
+                sampleCount++;
+            }
+        }
+    } else if (asbd != NULL && asbd->mBitsPerChannel == 16) {
+        size_t count = lengthAtOffset / sizeof(int16_t);
+        size_t step = count > 2048 ? (count / 2048) : 1;
+        const int16_t *pcm = (const int16_t *)dataPtr;
+        for (size_t i = 0; i < count; i += step) {
+            double v = (double)pcm[i] / 32767.0;
+            sumSq += v * v;
+            sampleCount++;
+        }
+    }
+
+    if (sampleCount == 0) {
+        return 0.0f;
+    }
+    double rms = sqrt(sumSq / (double)sampleCount);
+    if (!isfinite(rms) || rms < 0.0) return 0.0f;
+    if (rms > 1.0) return 1.0f;
+    return (float)rms;
+}
 
 @interface PinShotMacAudioDelegate : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
 @property (nonatomic, weak) PinShotMacRecorder *recorder;
@@ -62,10 +118,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         return;
     }
 
+    float rawLevel = pinshot_compute_cmsample_rms(sampleBuffer);
+
     @synchronized(rec) {
         if (rec.finishing || !rec.started || rec.paused || rec.audioInput == nil) {
+            rec.micLevel = 0.0f;
             return;
         }
+        rec.micLevel = rec.micLevel * 0.35f + rawLevel * 0.65f;
         if (rec.writer.status != AVAssetWriterStatusWriting || !rec.audioInput.isReadyForMoreMediaData) {
             return;
         }
@@ -129,6 +189,59 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 @end
 
+char *pinshot_macos_list_audio_inputs_json(void) {
+    @autoreleasepool {
+        NSArray<AVCaptureDeviceType> *deviceTypes = nil;
+        if (@available(macOS 14.0, *)) {
+            deviceTypes = @[ AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal ];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            deviceTypes = @[ AVCaptureDeviceTypeBuiltInMicrophone, AVCaptureDeviceTypeExternalUnknown ];
+#pragma clang diagnostic pop
+        }
+
+        AVCaptureDeviceDiscoverySession *session =
+            [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:deviceTypes
+                                                                   mediaType:AVMediaTypeAudio
+                                                                    position:AVCaptureDevicePositionUnspecified];
+        AVCaptureDevice *defaultDev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        NSString *defaultUid = defaultDev != nil ? defaultDev.uniqueID : @"";
+
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        for (AVCaptureDevice *dev in session.devices) {
+            NSString *uid = dev.uniqueID ?: @"";
+            NSString *name = dev.localizedName ?: @"Microphone";
+            if (uid.length == 0) {
+                continue;
+            }
+            BOOL isDef = [uid isEqualToString:defaultUid];
+            [items addObject:@{
+                @"id": uid,
+                @"name": name,
+                @"isDefault": @(isDef)
+            }];
+        }
+
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
+        if (jsonData == nil) {
+            return strdup("[]");
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+        if (jsonStr == nil) {
+            return strdup("[]");
+        }
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 != NULL ? strdup(utf8) : strdup("[]");
+    }
+}
+
+void pinshot_macos_free_cstr(char *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
+}
+
 void *pinshot_macos_recorder_create(
     const char *output_path,
     uint32_t width,
@@ -137,6 +250,7 @@ void *pinshot_macos_recorder_create(
     uint32_t bitrate,
     bool use_hevc,
     bool record_microphone,
+    const char *microphone_device_id,
     bool *out_has_audio,
     char *err_buf,
     size_t err_len
@@ -213,6 +327,7 @@ void *pinshot_macos_recorder_create(
         rec.hasAudio = NO;
         rec.audioSampleAppended = NO;
         rec.latestVideoPtsMs = 0;
+        rec.micLevel = 0.0f;
         rec.lastAudioEndPts = kCMTimeInvalid;
 
         // Optional hardware AAC microphone capture (gracefully degrades to video-only on headless/denied mic)
@@ -222,7 +337,16 @@ void *pinshot_macos_recorder_create(
                 micAllowed = ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized);
             }
             if (micAllowed) {
-                AVCaptureDevice *micDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+                AVCaptureDevice *micDevice = nil;
+                if (microphone_device_id != NULL && strlen(microphone_device_id) > 0) {
+                    NSString *requestedId = [NSString stringWithUTF8String:microphone_device_id];
+                    if (requestedId != nil && requestedId.length > 0) {
+                        micDevice = [AVCaptureDevice deviceWithUniqueID:requestedId];
+                    }
+                }
+                if (micDevice == nil) {
+                    micDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+                }
                 NSError *micErr = nil;
                 AVCaptureDeviceInput *micInput = micDevice != nil
                     ? [AVCaptureDeviceInput deviceInputWithDevice:micDevice error:&micErr]
@@ -282,7 +406,18 @@ void pinshot_macos_recorder_set_paused(void *handle, bool paused) {
     PinShotMacRecorder *rec = (__bridge PinShotMacRecorder *)handle;
     @synchronized(rec) {
         rec.paused = paused ? YES : NO;
+        if (paused) {
+            rec.micLevel = 0.0f;
+        }
     }
+}
+
+float pinshot_macos_recorder_get_mic_level(void *handle) {
+    if (handle == NULL) {
+        return 0.0f;
+    }
+    PinShotMacRecorder *rec = (__bridge PinShotMacRecorder *)handle;
+    return rec.micLevel;
 }
 
 int pinshot_macos_recorder_append_rgba(

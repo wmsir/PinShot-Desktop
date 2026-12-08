@@ -1,11 +1,11 @@
 use pinshot_core::{
-    analyze_scroll_frame, compose_scroll_rgba, evaluate_trial_record, is_feature_unlocked,
-    mask_sensitive_id, resolve_entitlement, start_new_trial, verify_license_token,
-    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ColorSwatchItem,
-    EntitlementStatus, EntitlementTier, GifRecordingState, HotkeyRegistrationReport,
-    LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState,
-    ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
-    ScrollStitchStatus, StoredTrialRecord, TrialStatus, VideoExportSession,
+    analyze_scroll_frame, compose_scroll_rgba, default_hotkeys, evaluate_trial_record,
+    is_feature_unlocked, mask_sensitive_id, resolve_entitlement, start_new_trial,
+    verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
+    ColorSwatchItem, EntitlementStatus, EntitlementTier, GifRecordingState, HotkeyBinding,
+    HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta,
+    PrivacyConsentState, ProFeatureKey, QrScanResultData, RecordingState, RectArea,
+    ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord, TrialStatus, VideoExportSession,
     DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
     SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
@@ -30,6 +30,7 @@ const MAX_COLOR_SWATCHES: usize = 16;
 const MAX_CRASH_ENTRIES: usize = 10;
 
 const KEYRING_LICENSE_TOKEN: &str = "pro_license_token_v1";
+const KEYRING_ONLINE_LICENSE_CODE: &str = "pro_online_license_code_v1";
 const KEYRING_TRIAL_RECORD: &str = "pro_trial_record_v1";
 const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
 
@@ -415,6 +416,7 @@ pub struct AppState {
     pub active_paywall_trigger: Mutex<Option<ProFeatureKey>>,
     pub recording_state: Mutex<RecordingState>,
     pub video_recorder: Mutex<Option<ActiveVideoRecorder>>,
+    pub recording_vu_stop: Mutex<Option<Arc<AtomicBool>>>,
     pub gif_state: Mutex<GifRecordingState>,
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
@@ -431,7 +433,11 @@ impl AppState {
         let crash_log_path = app_data_dir.join("crash_log.txt");
         let media_manager = MediaEngineManager::new(&app_data_dir);
 
-        let settings: AppSettings = load_json_or_default(&app_data_dir.join("settings.json"));
+        let settings_path = app_data_dir.join("settings.json");
+        let mut settings: AppSettings = load_json_or_default(&settings_path);
+        if backfill_missing_hotkeys(&mut settings.hotkeys) && settings_path.is_file() {
+            save_json_atomic(&settings_path, &settings);
+        }
         let privacy_consent: PrivacyConsentState =
             load_json_or_default(&app_data_dir.join("privacy.json"));
         let mut history: Vec<CaptureHistoryItem> =
@@ -494,6 +500,7 @@ impl AppState {
             active_paywall_trigger: Mutex::new(None),
             recording_state: Mutex::new(RecordingState::default()),
             video_recorder: Mutex::new(None),
+            recording_vu_stop: Mutex::new(None),
             gif_state: Mutex::new(GifRecordingState::default()),
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
@@ -848,7 +855,61 @@ impl AppState {
 
     pub fn deactivate_license(&self) -> EntitlementStatus {
         keyring_delete_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir));
+        keyring_delete_secret(KEYRING_ONLINE_LICENSE_CODE, Some(&self.app_data_dir));
         self.resolve_entitlement_status()
+    }
+
+    pub fn stop_recording_vu_emitter(&self) {
+        if let Ok(mut guard) = self.recording_vu_stop.lock() {
+            if let Some(flag) = guard.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn save_online_license_code(&self, raw_code: &str) {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        let trimmed = raw_code.trim();
+        if !consented || trimmed.is_empty() {
+            return;
+        }
+        let _ = keyring_set_secret(
+            KEYRING_ONLINE_LICENSE_CODE,
+            trimmed,
+            Some(&self.app_data_dir),
+        );
+    }
+
+    pub fn load_online_license_code(&self) -> Option<String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return None;
+        }
+        keyring_get_secret(KEYRING_ONLINE_LICENSE_CODE, Some(&self.app_data_dir))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn load_stored_license_token(&self) -> Option<String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return None;
+        }
+        keyring_get_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     pub fn track_funnel<F: FnOnce(&mut LocalFunnelMetrics)>(&self, updater: F) {
@@ -974,6 +1035,30 @@ pub fn install_crash_guard_hook(crash_log_path: PathBuf) {
     }));
 }
 
+/// Backfills any newly introduced `HotkeyAction` defaults into upgraded `settings.json`
+/// without overwriting existing user customizations or hijacking already-assigned shortcuts.
+pub fn backfill_missing_hotkeys(existing: &mut Vec<HotkeyBinding>) -> bool {
+    let mut changed = false;
+    for mut def in default_hotkeys() {
+        if existing.iter().any(|b| b.action == def.action) {
+            continue;
+        }
+        let default_sc = def.shortcut.trim();
+        let collides = !default_sc.is_empty()
+            && existing
+                .iter()
+                .any(|b| b.enabled && b.shortcut.trim().eq_ignore_ascii_case(default_sc));
+        if collides {
+            def.enabled = false;
+            def.conflict_message =
+                "默认快捷键与已有自定义快捷键冲突，已自动禁用，请按需手动绑定".to_string();
+        }
+        existing.push(def);
+        changed = true;
+    }
+    changed
+}
+
 fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     fs::read_to_string(path)
         .ok()
@@ -1066,6 +1151,55 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(state.resolve_media_file_path(&id1), Some(mp4_path));
         assert_eq!(state.resolve_media_file_path("nonexistent"), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn initialize_backfills_missing_repeat_hotkey_from_legacy_v102_settings() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_hk_mig_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // Legacy v1.0.2 settings.json containing only the original 9 hotkeys (no RepeatLastCapture)
+        let mut legacy_hotkeys: Vec<HotkeyBinding> = default_hotkeys()
+            .into_iter()
+            .filter(|h| h.action != pinshot_core::HotkeyAction::RepeatLastCapture)
+            .collect();
+        assert_eq!(legacy_hotkeys.len(), 9);
+        let legacy_settings = AppSettings {
+            hotkeys: legacy_hotkeys.clone(),
+            ..AppSettings::default()
+        };
+        let settings_path = base.join("settings.json");
+        fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&legacy_settings).expect("serialize legacy"),
+        )
+        .expect("write legacy settings.json");
+
+        let state = AppState::initialize(base.clone());
+        let migrated = state.settings.lock().expect("settings lock").hotkeys.clone();
+        assert_eq!(migrated.len(), default_hotkeys().len());
+        let repeat = migrated
+            .iter()
+            .find(|h| h.action == pinshot_core::HotkeyAction::RepeatLastCapture)
+            .expect("RepeatLastCapture must be backfilled");
+        assert!(repeat.enabled);
+        assert_eq!(repeat.shortcut, "CommandOrControl+Alt+R");
+
+        // Conflict case: if user already bound Capture to CommandOrControl+Alt+R, backfill disabled
+        legacy_hotkeys[0].shortcut = "CommandOrControl+Alt+R".to_string();
+        let changed = backfill_missing_hotkeys(&mut legacy_hotkeys);
+        assert!(changed);
+        let conflicted = legacy_hotkeys
+            .iter()
+            .find(|h| h.action == pinshot_core::HotkeyAction::RepeatLastCapture)
+            .expect("RepeatLastCapture appended");
+        assert!(!conflicted.enabled);
+        assert_eq!(legacy_hotkeys[0].shortcut, "CommandOrControl+Alt+R");
 
         let _ = fs::remove_dir_all(&base);
     }

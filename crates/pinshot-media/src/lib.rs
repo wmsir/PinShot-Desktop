@@ -3,8 +3,8 @@ pub mod native_engine;
 pub mod presets;
 
 use pinshot_core::types::{
-    FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig, RecordingConfig, RectArea,
-    VideoTranscodeProfile,
+    AudioInputDeviceInfo, FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig,
+    RecordingConfig, RectArea, VideoTranscodeProfile,
 };
 use pinshot_platform::RgbaFrame;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,8 @@ pub use ffmpeg_plugin::{
     detect_system_ffmpeg_candidates, parse_ffmpeg_version_output, FfmpegPluginManager,
 };
 pub use native_engine::{
-    convert_video_segment_to_gif_native, convert_video_to_gif_native, extract_cover_rgba_native,
+    compute_pcm16_bytes_rms_level, compute_pcm16_rms_level, convert_video_segment_to_gif_native,
+    convert_video_to_gif_native, extract_cover_rgba_native, list_audio_input_devices_native,
     mix_pcm16_stereo_buffers, probe_video_native, start_native_video_recording,
     start_region_gif_recording, transcode_mp4_native, ActiveGifRecorder, ActiveVideoRecorder,
     MediaError, MediaResult, VideoProbeInfo,
@@ -49,6 +50,10 @@ impl MediaEngineManager {
 
     pub fn enable_system_ffmpeg(&self, binary_path: &Path) -> MediaResult<FfmpegPluginStatus> {
         self.ffmpeg.enable_system_binary(binary_path)
+    }
+
+    pub fn list_audio_input_devices(&self) -> Vec<AudioInputDeviceInfo> {
+        list_audio_input_devices_native()
     }
 
     pub fn install_ffmpeg_plugin(

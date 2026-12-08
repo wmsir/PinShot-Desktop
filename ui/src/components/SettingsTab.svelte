@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
+  import { formatUpdateSummary } from '../lib/studioHelpers';
   import {
     APP_DISPLAY_NAME,
     APP_IDENTIFIER,
@@ -12,6 +13,7 @@
     SUPPORT_EMAIL,
     previewFilenameTemplate,
     type AppSettings,
+    type AudioInputDeviceInfo,
     type FfmpegPluginStatus,
     type HotkeyAction,
     type HotkeyBinding,
@@ -19,6 +21,7 @@
     type ImageExportFormat,
     type ThemeMode,
     type TrayLeftClickAction,
+    type UpdateCheckResult,
     type VideoCodecPreset,
     type VideoQualityPreset,
   } from '../lib/types';
@@ -27,12 +30,17 @@
     settings: AppSettings;
     ffmpegStatus: FfmpegPluginStatus;
     hotkeyReports?: HotkeyRegistrationReport[];
+    audioInputDevices?: AudioInputDeviceInfo[];
+    refreshingAudioDevices?: boolean;
     installingFfmpeg?: boolean;
     detectingFfmpeg?: boolean;
+    checkingUpdate?: boolean;
+    updateResult?: UpdateCheckResult | null;
     onUpdateSettings: (next: AppSettings) => void;
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
     onRebindHotkeys?: (bindings: HotkeyBinding[]) => void;
     onResetHotkeys: () => void;
+    onRefreshAudioDevices?: () => void;
     onInstallFfmpeg: (source: string, expectedSha256: string) => void;
     onDetectSystemFfmpeg?: () => void;
     onEnableSystemFfmpeg?: (path: string) => void;
@@ -49,12 +57,17 @@
     settings,
     ffmpegStatus,
     hotkeyReports = [],
+    audioInputDevices = [],
+    refreshingAudioDevices = false,
     installingFfmpeg = false,
     detectingFfmpeg = false,
+    checkingUpdate = false,
+    updateResult = null,
     onUpdateSettings,
     onUpdateHotkey,
     onRebindHotkeys,
     onResetHotkeys,
+    onRefreshAudioDevices,
     onInstallFfmpeg,
     onDetectSystemFfmpeg,
     onEnableSystemFfmpeg,
@@ -427,6 +440,42 @@
       </div>
     </div>
 
+    <div class="setting-row">
+      <div>
+        <strong>麦克风输入设备</strong>
+        <p>选择用于讲解录屏的指定麦克风，默认自动跟随系统首选音频输入</p>
+      </div>
+      <div class="inline-controls">
+        <select
+          class="select-input"
+          value={settings.preferredMicDeviceId ?? ''}
+          aria-label="选择录屏麦克风输入设备"
+          onchange={(e) => {
+            const val = e.currentTarget.value.trim();
+            patch('preferredMicDeviceId', val.length > 0 ? val : null);
+          }}
+        >
+          <option value="">系统默认麦克风</option>
+          {#each audioInputDevices as dev (dev.id)}
+            <option value={dev.id}>
+              {dev.name}{dev.isDefault ? '（系统默认）' : ''}
+            </option>
+          {/each}
+        </select>
+        {#if onRefreshAudioDevices}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={refreshingAudioDevices}
+            aria-label="刷新麦克风输入设备列表"
+            onclick={onRefreshAudioDevices}
+          >
+            {refreshingAudioDevices ? '扫描中…' : '🔄 刷新设备'}
+          </button>
+        {/if}
+      </div>
+    </div>
+
     <div class="toggles-grid">
       <label class="toggle-item">
         <input
@@ -446,6 +495,16 @@
           onchange={(e) => patch('recordingMicrophone', e.currentTarget.checked)}
         />
         <span>录屏默认开启麦克风收音</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.showRecordingBorder}
+          aria-label="区域录屏或 GIF 录制时显示外置高亮边框"
+          onchange={(e) => patch('showRecordingBorder', e.currentTarget.checked)}
+        />
+        <span>录制区域显示高亮边框（外置防遮挡，不录进画面）</span>
       </label>
     </div>
   </section>
@@ -679,14 +738,30 @@
       <div><span class="muted">技术支持与退款邮箱</span><strong class="mono selectable">{SUPPORT_EMAIL}</strong></div>
     </div>
 
+    <div class="setting-row">
+      <div>
+        <strong>在线授权服务器地址（选填）</strong>
+        <p>使用纯离线 Ed25519 授权码时保持留空即可；团队/换机在线解绑时可填入自有服务端地址</p>
+      </div>
+      <input
+        type="url"
+        class="text-input mono"
+        value={settings.licenseServerUrl}
+        placeholder="https://license.fwpt.cn（选填）"
+        aria-label="配置可选的在线授权服务器地址"
+        oninput={(e) => patch('licenseServerUrl', e.currentTarget.value)}
+      />
+    </div>
+
     <div class="about-actions">
       <button
         type="button"
         class="btn btn-secondary"
+        disabled={checkingUpdate}
         aria-label="检查瞬贴 PinShot 新版本更新"
         onclick={onCheckUpdate}
       >
-        检查更新
+        {checkingUpdate ? '检查新版本中…' : '检查新版本'}
       </button>
       <button
         type="button"
@@ -729,6 +804,27 @@
         撤回隐私同意
       </button>
     </div>
+
+    {#if updateResult}
+      <div class="update-banner" class:has-update={updateResult.hasUpdate} role="status">
+        <div class="update-info">
+          <strong>{formatUpdateSummary(updateResult)}</strong>
+          {#if updateResult.notes}
+            <span>{updateResult.notes}</span>
+          {/if}
+        </div>
+        {#if updateResult.hasUpdate && updateResult.releaseUrl}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            aria-label="打开新版本发布页面下载更新"
+            onclick={() => onOpenUrl(updateResult.releaseUrl)}
+          >
+            前往下载新版本 ↗
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     {#if showWithdrawConfirm}
       <div class="withdraw-box">
@@ -854,7 +950,8 @@
     cursor: pointer;
   }
 
-  .text-input {
+  .text-input,
+  .select-input {
     min-width: 260px;
     height: 32px;
     padding: 0 10px;
@@ -863,6 +960,39 @@
     background: var(--bg-input);
     color: var(--text-primary);
     font-size: 12px;
+  }
+
+  .select-input {
+    min-width: 220px;
+    max-width: 320px;
+  }
+
+  .update-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+
+  .update-banner.has-update {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .update-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .update-info span {
+    color: var(--text-secondary);
   }
 
   .plugin-card {

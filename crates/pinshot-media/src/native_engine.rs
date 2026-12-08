@@ -4,7 +4,7 @@ use crate::presets::{
 };
 use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
-    GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
+    AudioInputDeviceInfo, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
 };
 use pinshot_platform::{capture_display, capture_display_region, RgbaFrame};
 use std::fs;
@@ -41,6 +41,50 @@ pub struct VideoProbeInfo {
     pub has_audio: bool,
 }
 
+/// Computes normalized RMS amplitude (`0.0..=1.0`) for 16-bit signed PCM audio samples.
+pub fn compute_pcm16_rms_level(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for &sample in samples {
+        let normalized = f64::from(sample) / 32_767.0;
+        sum_sq += normalized * normalized;
+    }
+    ((sum_sq / (samples.len() as f64)).sqrt() as f32).clamp(0.0, 1.0)
+}
+
+/// Computes normalized RMS amplitude (`0.0..=1.0`) directly from little-endian 16-bit PCM bytes.
+pub fn compute_pcm16_bytes_rms_level(pcm_bytes: &[u8]) -> f32 {
+    let chunks = pcm_bytes.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for pair in chunks {
+        let sample = i16::from_le_bytes(*pair);
+        let normalized = f64::from(sample) / 32_767.0;
+        sum_sq += normalized * normalized;
+    }
+    ((sum_sq / (chunks.len() as f64)).sqrt() as f32).clamp(0.0, 1.0)
+}
+
+/// Enumerates real OS audio input devices (Windows WASAPI / macOS AVFoundation / Linux empty fallback).
+pub fn list_audio_input_devices_native() -> Vec<AudioInputDeviceInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::list_audio_input_devices()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::list_audio_input_devices()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Mixes two 16-bit signed little-endian stereo PCM buffers with saturating addition.
 pub fn mix_pcm16_stereo_buffers(primary: &[u8], secondary: &[u8]) -> Vec<u8> {
     if primary.is_empty() {
@@ -71,7 +115,10 @@ pub fn mix_pcm16_stereo_buffers(primary: &[u8], secondary: &[u8]) -> Vec<u8> {
 pub struct ActiveVideoRecorder {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    mic_muted: Arc<AtomicBool>,
     elapsed_ms: Arc<AtomicU64>,
+    mic_level_bits: Arc<AtomicU32>,
+    system_level_bits: Arc<AtomicU32>,
     output_path: PathBuf,
     width: u32,
     height: u32,
@@ -85,6 +132,24 @@ impl ActiveVideoRecorder {
 
     pub fn is_paused(&self) -> bool {
         self.paused_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::SeqCst);
+        if muted {
+            self.mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::SeqCst)
+    }
+
+    /// Returns lock-free `(mic_level, system_level)` each in `0.0..=1.0`.
+    pub fn get_audio_levels(&self) -> (f32, f32) {
+        let mic = f32::from_bits(self.mic_level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let sys = f32::from_bits(self.system_level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        (mic, sys)
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -213,11 +278,17 @@ pub fn start_native_video_recording(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
+    let mic_muted = Arc::new(AtomicBool::new(!config.record_microphone));
     let elapsed_ms = Arc::new(AtomicU64::new(0));
+    let mic_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+    let system_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
 
     let stop_c = Arc::clone(&stop_flag);
     let paused_c = Arc::clone(&paused_flag);
+    let muted_c = Arc::clone(&mic_muted);
     let elapsed_c = Arc::clone(&elapsed_ms);
+    let mic_lvl_c = Arc::clone(&mic_level_bits);
+    let sys_lvl_c = Arc::clone(&system_level_bits);
     let out_c = output_path.clone();
 
     let handle = thread::spawn(move || {
@@ -231,14 +302,20 @@ pub fn start_native_video_recording(
             out_c,
             stop_c,
             paused_c,
+            muted_c,
             elapsed_c,
+            mic_lvl_c,
+            sys_lvl_c,
         )
     });
 
     Ok(ActiveVideoRecorder {
         stop_flag,
         paused_flag,
+        mic_muted,
         elapsed_ms,
+        mic_level_bits,
+        system_level_bits,
         output_path,
         width: spec.width,
         height: spec.height,
@@ -344,7 +421,10 @@ fn run_native_recording_loop(
     output_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    mic_muted: Arc<AtomicBool>,
     elapsed_ms: Arc<AtomicU64>,
+    mic_level_bits: Arc<AtomicU32>,
+    system_level_bits: Arc<AtomicU32>,
 ) -> MediaResult<VideoProbeInfo> {
     #[cfg(target_os = "macos")]
     {
@@ -358,7 +438,10 @@ fn run_native_recording_loop(
             output_path,
             stop_flag,
             paused_flag,
+            mic_muted,
             elapsed_ms,
+            mic_level_bits,
+            system_level_bits,
         )
     }
     #[cfg(target_os = "windows")]
@@ -373,7 +456,10 @@ fn run_native_recording_loop(
             output_path,
             stop_flag,
             paused_flag,
+            mic_muted,
             elapsed_ms,
+            mic_level_bits,
+            system_level_bits,
         )
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -388,7 +474,10 @@ fn run_native_recording_loop(
             output_path,
             stop_flag,
             paused_flag,
+            mic_muted,
             elapsed_ms,
+            mic_level_bits,
+            system_level_bits,
         );
         Err(MediaError::Recording(
             "Linux 原生录屏需安装可选 FFmpeg 插件，当前 Windows (Media Foundation) 与 macOS (AVFoundation) 已原生开箱支持".to_string(),
@@ -573,6 +662,8 @@ mod macos_impl {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
     extern "C" {
+        fn pinshot_macos_list_audio_inputs_json() -> *mut c_char;
+        fn pinshot_macos_free_cstr(ptr: *mut c_char);
         fn pinshot_macos_recorder_create(
             output_path: *const c_char,
             width: u32,
@@ -581,11 +672,13 @@ mod macos_impl {
             bitrate: u32,
             use_hevc: bool,
             record_microphone: bool,
+            microphone_device_id: *const c_char,
             out_has_audio: *mut bool,
             err_buf: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
         fn pinshot_macos_recorder_set_paused(handle: *mut c_void, paused: bool);
+        fn pinshot_macos_recorder_get_mic_level(handle: *mut c_void) -> f32;
         fn pinshot_macos_recorder_append_rgba(
             handle: *mut c_void,
             rgba_bytes: *const u8,
@@ -641,6 +734,19 @@ mod macos_impl {
         }
     }
 
+    pub fn list_audio_input_devices() -> Vec<AudioInputDeviceInfo> {
+        let raw_ptr = unsafe { pinshot_macos_list_audio_inputs_json() };
+        if raw_ptr.is_null() {
+            return Vec::new();
+        }
+        let json_str = unsafe {
+            let s = CStr::from_ptr(raw_ptr).to_string_lossy().into_owned();
+            pinshot_macos_free_cstr(raw_ptr);
+            s
+        };
+        serde_json::from_str::<Vec<AudioInputDeviceInfo>>(&json_str).unwrap_or_default()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         config: RecordingConfig,
@@ -652,10 +758,21 @@ mod macos_impl {
         output_path: PathBuf,
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
+        mic_muted: Arc<AtomicBool>,
         elapsed_ms: Arc<AtomicU64>,
+        mic_level_bits: Arc<AtomicU32>,
+        system_level_bits: Arc<AtomicU32>,
     ) -> MediaResult<VideoProbeInfo> {
         let c_out = CString::new(output_path.to_string_lossy().as_ref())
             .map_err(|_| MediaError::Recording("invalid output path".to_string()))?;
+        let c_mic_id = config
+            .microphone_device_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| CString::new(s.trim()).ok());
+        let mic_id_ptr = c_mic_id
+            .as_ref()
+            .map_or(std::ptr::null(), |cs| cs.as_ptr());
         let mut err_buf = vec![0 as c_char; 512];
         let mut has_audio_init = false;
         let handle = unsafe {
@@ -667,6 +784,7 @@ mod macos_impl {
                 bitrate,
                 use_hevc,
                 config.record_microphone,
+                mic_id_ptr,
                 &mut has_audio_init,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -684,19 +802,30 @@ mod macos_impl {
         let mut last_tick = Instant::now();
         let mut last_paused = false;
         let display_opt = normalize_recording_display_id(config.display_id);
+        system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let frame_start = Instant::now();
             let now_paused = paused_flag.load(Ordering::SeqCst);
-            if now_paused != last_paused {
-                unsafe { pinshot_macos_recorder_set_paused(handle, now_paused) };
-                last_paused = now_paused;
+            let now_muted = mic_muted.load(Ordering::SeqCst);
+            let audio_paused = now_paused || now_muted;
+            if audio_paused != last_paused {
+                unsafe { pinshot_macos_recorder_set_paused(handle, audio_paused) };
+                last_paused = audio_paused;
             }
             if now_paused {
+                mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 last_tick = Instant::now();
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
+
+            let level = if now_muted {
+                0.0_f32
+            } else {
+                unsafe { pinshot_macos_recorder_get_mic_level(handle) }.clamp(0.0, 1.0)
+            };
+            mic_level_bits.store(level.to_bits(), Ordering::Relaxed);
 
             let delta_ms = last_tick.elapsed().as_millis() as i64;
             last_tick = Instant::now();
@@ -863,12 +992,13 @@ mod windows_impl {
     use windows::{
         core::PCWSTR,
         Win32::{
+            Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
             Media::{
                 Audio::{
-                    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient,
+                    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
                     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
                 },
                 MediaFoundation::{
                     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
@@ -886,8 +1016,9 @@ mod windows_impl {
                 },
             },
             System::Com::{
-                CoCreateInstance, CoInitializeEx, CoUninitialize,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 StructuredStorage::PropVariantToUInt64, CLSCTX_ALL, COINIT_MULTITHREADED,
+                STGM_READ,
             },
         },
     };
@@ -906,6 +1037,62 @@ mod windows_impl {
     const WAVE_FORMAT_PCM_TAG: u16 = 1;
     const AUDCLNT_BUFFERFLAGS_SILENT_MASK: u32 = 0x2;
 
+    fn read_endpoint_id(device: &IMMDevice) -> Option<String> {
+        unsafe {
+            let pwstr = device.GetId().ok()?;
+            let id = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            id.filter(|s| !s.is_empty())
+        }
+    }
+
+    pub fn list_audio_input_devices() -> Vec<AudioInputDeviceInfo> {
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let result = (|| -> Option<Vec<AudioInputDeviceInfo>> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let default_id = enumerator
+                    .GetDefaultAudioEndpoint(eCapture, eConsole)
+                    .ok()
+                    .and_then(|dev| read_endpoint_id(&dev))
+                    .unwrap_or_default();
+
+                let collection = enumerator
+                    .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+                    .ok()?;
+                let count = collection.GetCount().ok()?;
+                let mut list = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    let Ok(device) = collection.Item(idx) else {
+                        continue;
+                    };
+                    let Some(id) = read_endpoint_id(&device) else {
+                        continue;
+                    };
+                    let name = device
+                        .OpenPropertyStore(STGM_READ)
+                        .ok()
+                        .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                        .map(|pv| pv.to_string())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Microphone #{}", idx + 1));
+                    let is_default = !default_id.is_empty() && id == default_id;
+                    list.push(AudioInputDeviceInfo {
+                        id,
+                        name,
+                        is_default,
+                    });
+                }
+                Some(list)
+            })();
+            if com_ok {
+                CoUninitialize();
+            }
+            result.unwrap_or_default()
+        }
+    }
+
     /// Lightweight WASAPI shared-mode PCM capture client (supports both loopback and microphone).
     struct WasapiPcmCapture {
         client: IAudioClient,
@@ -913,11 +1100,24 @@ mod windows_impl {
     }
 
     impl WasapiPcmCapture {
-        unsafe fn try_open(loopback: bool) -> Option<Self> {
+        unsafe fn try_open(loopback: bool, preferred_device_id: Option<&str>) -> Option<Self> {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-            let flow = if loopback { eRender } else { eCapture };
-            let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+            let device = if !loopback {
+                let custom = preferred_device_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| {
+                        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                        enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()
+                    });
+                match custom {
+                    Some(dev) => dev,
+                    None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?,
+                }
+            } else {
+                enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?
+            };
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
 
             let wfx = WAVEFORMATEX {
@@ -1341,16 +1541,19 @@ mod windows_impl {
         output_path: PathBuf,
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
+        mic_muted: Arc<AtomicBool>,
         elapsed_ms: Arc<AtomicU64>,
+        mic_level_bits: Arc<AtomicU32>,
+        system_level_bits: Arc<AtomicU32>,
     ) -> MediaResult<VideoProbeInfo> {
         let _mf = MfSessionGuard::start()?;
         let loopback_cap = if config.record_system_audio {
-            unsafe { WasapiPcmCapture::try_open(true) }
+            unsafe { WasapiPcmCapture::try_open(true, None) }
         } else {
             None
         };
         let mic_cap = if config.record_microphone {
-            unsafe { WasapiPcmCapture::try_open(false) }
+            unsafe { WasapiPcmCapture::try_open(false, config.microphone_device_id.as_deref()) }
         } else {
             None
         };
@@ -1374,6 +1577,8 @@ mod windows_impl {
         let mut frames_written: u64 = 0;
         let mut audio_samples_written: u64 = 0;
         let mut audio_pts_hns: i64 = 0;
+        let mut smooth_mic: f32 = 0.0;
+        let mut smooth_sys: f32 = 0.0;
         let mut last_tick = Instant::now();
         let display_opt = normalize_recording_display_id(config.display_id);
 
@@ -1387,6 +1592,10 @@ mod windows_impl {
                 if let Some(cap) = mic_cap.as_ref() {
                     let _ = unsafe { cap.drain_pcm_bytes() };
                 }
+                smooth_mic = 0.0;
+                smooth_sys = 0.0;
+                mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 last_tick = Instant::now();
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -1417,10 +1626,28 @@ mod windows_impl {
                     .as_ref()
                     .map(|c| unsafe { c.drain_pcm_bytes() })
                     .unwrap_or_default();
-                let mic_pcm = mic_cap
+                let raw_mic_pcm = mic_cap
                     .as_ref()
                     .map(|c| unsafe { c.drain_pcm_bytes() })
                     .unwrap_or_default();
+                let is_muted = mic_muted.load(Ordering::Relaxed);
+                let mic_pcm = if is_muted { Vec::new() } else { raw_mic_pcm };
+
+                let sys_rms = compute_pcm16_bytes_rms_level(&sys_pcm);
+                let mic_rms = if is_muted {
+                    0.0
+                } else {
+                    compute_pcm16_bytes_rms_level(&mic_pcm)
+                };
+                smooth_sys = smooth_sys * 0.35 + sys_rms * 0.65;
+                smooth_mic = if is_muted {
+                    0.0
+                } else {
+                    smooth_mic * 0.35 + mic_rms * 0.65
+                };
+                system_level_bits.store(smooth_sys.to_bits(), Ordering::Relaxed);
+                mic_level_bits.store(smooth_mic.to_bits(), Ordering::Relaxed);
+
                 let mixed = mix_pcm16_stereo_buffers(&sys_pcm, &mic_pcm);
                 if !mixed.is_empty() {
                     let target_pts = audio_pts_hns.max((active_ms.saturating_sub(40)) * 10_000);
@@ -1796,5 +2023,19 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(i16::from_le_bytes(chunks[0]), i16::MAX);
         assert_eq!(i16::from_le_bytes(chunks[1]), i16::MIN);
+    }
+
+    #[test]
+    fn pcm16_rms_level_handles_silence_midscale_and_fullscale() {
+        assert_eq!(compute_pcm16_rms_level(&[]), 0.0);
+        assert_eq!(compute_pcm16_rms_level(&[0i16; 32]), 0.0);
+        let full = compute_pcm16_rms_level(&[i16::MAX; 16]);
+        assert!((full - 1.0).abs() < 1e-4, "expected 1.0, got {full}");
+        let mid = compute_pcm16_rms_level(&[16_384, -16_384, 16_384, -16_384]);
+        assert!(mid > 0.45 && mid < 0.55, "expected ~0.5, got {mid}");
+
+        let bytes = [16_384i16.to_le_bytes(), (-16_384i16).to_le_bytes()].concat();
+        let byte_rms = compute_pcm16_bytes_rms_level(&bytes);
+        assert!((byte_rms - mid).abs() < 1e-4);
     }
 }

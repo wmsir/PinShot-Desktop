@@ -5,18 +5,23 @@ use crate::commands::pin::create_and_open_pin;
 use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
 use pinshot_core::{
-    format_export_file_name, CaptureHistoryItem, CaptureHistoryKind, FfmpegDetectedCandidate,
-    FfmpegPluginStatus, GifRecordingConfig, GifRecordingState, GifRecordingStatus, ProFeatureKey,
-    RecordingConfig, RecordingState, RecordingStatus, RectArea, ScrollStitchProgress,
-    VideoExportSession, VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
+    format_export_file_name, AudioInputDeviceInfo, AudioLevelPayload, CaptureHistoryItem,
+    CaptureHistoryKind, FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig,
+    GifRecordingState, GifRecordingStatus, ProFeatureKey, RecordingConfig, RecordingState,
+    RecordingStatus, RectArea, ScrollStitchProgress, VideoExportSession, VideoSegmentRequest,
+    VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
-    copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_image, now_epoch_ms,
+    copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_image, list_displays,
+    now_epoch_ms,
 };
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use std::thread;
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 fn ensure_pro_or_paywall(app: &AppHandle, state: &AppState, feature: ProFeatureKey, label: &str) -> Result<(), String> {
     if state.is_pro_feature_unlocked(feature) {
@@ -28,6 +33,88 @@ fn ensure_pro_or_paywall(app: &AppHandle, state: &AppState, feature: ProFeatureK
     }
     let _ = windows::open_paywall_window(app);
     Err(format!("{label}为 Pro 专业版功能，请开启免费试用或升级"))
+}
+
+fn resolve_display_origin_and_scale(display_id: Option<u32>) -> (i32, i32, f64) {
+    let normalized_id = display_id.filter(|&id| id != 0);
+    let displays = list_displays().unwrap_or_default();
+    let matched = normalized_id
+        .and_then(|id| displays.iter().find(|d| d.display_id == id))
+        .or_else(|| displays.iter().find(|d| d.is_default))
+        .or_else(|| displays.first());
+    match matched {
+        Some(d) => (d.x, d.y, d.scale_factor),
+        None => (0, 0, 1.0),
+    }
+}
+
+fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
+    state.stop_recording_vu_emitter();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.recording_vu_stop.lock() {
+        *guard = Some(Arc::clone(&stop_flag));
+    }
+    let app_clone = app.clone();
+    thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(83));
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let sample = app_clone.try_state::<AppState>().and_then(|st| {
+                let guard = st.video_recorder.lock().ok()?;
+                let rec = guard.as_ref()?;
+                let (mic_level, system_level) = rec.get_audio_levels();
+                let muted = rec.is_mic_muted();
+                Some(AudioLevelPayload {
+                    mic_level,
+                    system_level,
+                    muted,
+                })
+            });
+            match sample {
+                Some(payload) => {
+                    let _ = app_clone.emit("recording-audio-level", &payload);
+                }
+                None => break,
+            }
+        }
+    });
+}
+
+// --- Audio Input Enumeration & Live Mic Mute ---
+
+#[tauri::command]
+pub fn list_audio_input_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<AudioInputDeviceInfo>, String> {
+    Ok(state.media_manager.list_audio_input_devices())
+}
+
+#[tauri::command]
+pub fn set_recording_mic_muted(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    muted: bool,
+) -> Result<bool, String> {
+    let guard = state
+        .video_recorder
+        .lock()
+        .map_err(|_| "video_recorder lock poisoned".to_string())?;
+    let rec = guard
+        .as_ref()
+        .ok_or_else(|| "当前没有正在进行的录屏会话".to_string())?;
+    rec.set_mic_muted(muted);
+    let (mic_level, system_level) = rec.get_audio_levels();
+    let _ = app.emit(
+        "recording-audio-level",
+        &AudioLevelPayload {
+            mic_level,
+            system_level,
+            muted,
+        },
+    );
+    Ok(muted)
 }
 
 // --- Scroll Stitch (Auto-Scroll + Guided Fallback) ---
@@ -235,7 +322,22 @@ pub fn start_gif_recording(
     if let Ok(mut st) = state.gif_state.lock() {
         *st = initial_state.clone();
     }
-    windows::open_gif_bar(&app)?;
+    if settings.show_recording_border {
+        let (dx, dy, scale) = resolve_display_origin_and_scale(display_id);
+        let _ = windows::show_recording_border(&app, dx, dy, region, scale, "gif");
+    }
+    if let Err(err) = windows::open_gif_bar(&app) {
+        if let Ok(mut guard) = state.gif_recorder.lock() {
+            if let Some(rec) = guard.take() {
+                rec.cancel();
+            }
+        }
+        if let Ok(mut st) = state.gif_state.lock() {
+            *st = GifRecordingState::default();
+        }
+        windows::hide_recording_border(&app);
+        return Err(err);
+    }
     Ok(initial_state)
 }
 
@@ -274,6 +376,7 @@ pub fn stop_gif_recording(
         .ok_or_else(|| "当前没有正在进行的 GIF 录制".to_string())?;
 
     windows::close_window_if_open(&app, windows::WINDOW_GIF_BAR);
+    windows::hide_recording_border(&app);
     let (gif_path, w, h, frame_count) = recorder.stop().map_err(|e| e.to_string())?;
     let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
@@ -318,6 +421,7 @@ pub fn cancel_gif_recording(app: AppHandle, state: State<'_, AppState>) -> Resul
         *st = GifRecordingState::default();
     }
     windows::close_window_if_open(&app, windows::WINDOW_GIF_BAR);
+    windows::hide_recording_border(&app);
     Ok(())
 }
 
@@ -334,20 +438,30 @@ pub fn start_screen_recording(
     windows::hide_overlay_window(&app);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    let cfg = config.unwrap_or(RecordingConfig {
-        is_region: false,
-        region: RectArea::default(),
-        video_width: settings.recording_width,
-        video_height: settings.recording_height,
-        frame_rate: settings.recording_fps,
-        video_bitrate: 8_000_000,
-        record_system_audio: settings.recording_system_audio,
-        record_microphone: settings.recording_microphone,
-        display_id: settings.selected_display_id.max(0) as u32,
-        codec_preset: settings.video_codec_preset,
-        quality_preset: settings.video_quality_preset,
-        countdown_seconds: settings.record_countdown_seconds,
-    });
+    let cfg = match config {
+        Some(mut custom) => {
+            if custom.microphone_device_id.is_none() {
+                custom.microphone_device_id = settings.preferred_mic_device_id.clone();
+            }
+            custom
+        }
+        None => RecordingConfig {
+            is_region: false,
+            region: RectArea::default(),
+            video_width: settings.recording_width,
+            video_height: settings.recording_height,
+            frame_rate: settings.recording_fps,
+            video_bitrate: 8_000_000,
+            record_system_audio: settings.recording_system_audio,
+            record_microphone: settings.recording_microphone,
+            microphone_device_id: settings.preferred_mic_device_id.clone(),
+            show_recording_border: settings.show_recording_border,
+            display_id: settings.selected_display_id.max(0) as u32,
+            codec_preset: settings.video_codec_preset,
+            quality_preset: settings.video_quality_preset,
+            countdown_seconds: settings.record_countdown_seconds,
+        },
+    };
 
     let file_name = format!("rec_{}.mp4", uuid::Uuid::new_v4().simple());
     let output_path = state.app_data_dir.join("recordings").join(file_name);
@@ -361,7 +475,7 @@ pub fn start_screen_recording(
         status: RecordingStatus::Recording,
         elapsed_sec: 0,
         countdown_sec: 0,
-        config: cfg,
+        config: cfg.clone(),
         output_file_path: output_path.to_string_lossy().into_owned(),
         error_message: String::new(),
         started_at: now_epoch_ms(),
@@ -376,12 +490,35 @@ pub fn start_screen_recording(
     if let Ok(mut rs) = state.recording_state.lock() {
         *rs = st.clone();
     }
-    windows::open_recorder_bar(&app)?;
+    if cfg.is_region && cfg.show_recording_border && cfg.region.width >= 32 && cfg.region.height >= 32 {
+        let display_opt = if cfg.display_id == 0 {
+            None
+        } else {
+            Some(cfg.display_id)
+        };
+        let (dx, dy, scale) = resolve_display_origin_and_scale(display_opt);
+        let _ = windows::show_recording_border(&app, dx, dy, cfg.region, scale, "mp4");
+    }
+    spawn_recording_vu_emitter(&app, &state);
+    if let Err(err) = windows::open_recorder_bar(&app) {
+        state.stop_recording_vu_emitter();
+        if let Ok(mut guard) = state.video_recorder.lock() {
+            if let Some(rec) = guard.take() {
+                rec.cancel();
+            }
+        }
+        if let Ok(mut rs) = state.recording_state.lock() {
+            *rs = RecordingState::default();
+        }
+        windows::hide_recording_border(&app);
+        return Err(err);
+    }
     Ok(st)
 }
 
 #[tauri::command]
 pub fn pause_or_resume_recording(
+    app: AppHandle,
     state: State<'_, AppState>,
     paused: bool,
 ) -> Result<RecordingState, String> {
@@ -392,6 +529,7 @@ pub fn pause_or_resume_recording(
             return Err("当前没有正在进行的录屏会话".to_string());
         }
     }
+    windows::set_recording_border_paused(&app, paused, "mp4");
     let mut rs = state
         .recording_state
         .lock()
@@ -442,7 +580,17 @@ pub fn stop_screen_recording(
         .map(|rs| rs.config.codec_preset)
         .unwrap_or_default();
 
+    state.stop_recording_vu_emitter();
     windows::close_window_if_open(&app, windows::WINDOW_RECORDER_BAR);
+    windows::hide_recording_border(&app);
+    let _ = app.emit(
+        "recording-audio-level",
+        &AudioLevelPayload {
+            mic_level: 0.0,
+            system_level: 0.0,
+            muted: false,
+        },
+    );
     let probe = recorder.stop().map_err(|e| e.to_string())?;
 
     if let Ok(mut rs) = state.recording_state.lock() {
@@ -520,6 +668,7 @@ pub fn stop_screen_recording(
 
 #[tauri::command]
 pub fn cancel_screen_recording(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.stop_recording_vu_emitter();
     if let Ok(mut guard) = state.video_recorder.lock() {
         if let Some(rec) = guard.take() {
             rec.cancel();
@@ -529,6 +678,15 @@ pub fn cancel_screen_recording(app: AppHandle, state: State<'_, AppState>) -> Re
         *rs = RecordingState::default();
     }
     windows::close_window_if_open(&app, windows::WINDOW_RECORDER_BAR);
+    windows::hide_recording_border(&app);
+    let _ = app.emit(
+        "recording-audio-level",
+        &AudioLevelPayload {
+            mic_level: 0.0,
+            system_level: 0.0,
+            muted: false,
+        },
+    );
     Ok(())
 }
 

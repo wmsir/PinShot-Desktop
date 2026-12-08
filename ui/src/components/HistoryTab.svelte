@@ -4,12 +4,14 @@
     type CaptureHistoryItem,
     type CaptureHistoryKind,
     type MultiStitchDirection,
+    type PdfPageSizeMode,
   } from '../lib/types';
 
   interface Props {
     items: CaptureHistoryItem[];
     isPro: boolean;
     stitching?: boolean;
+    exportingPdf?: boolean;
     onOpenLocalImage: () => void;
     onCopyItem: (item: CaptureHistoryItem) => void;
     onPinItem: (item: CaptureHistoryItem) => void;
@@ -19,6 +21,7 @@
     onDeleteItem: (item: CaptureHistoryItem) => void;
     onClearAll: () => void;
     onMultiStitch: (itemIds: string[], direction: MultiStitchDirection, gapPx: number) => void;
+    onExportPdf?: (itemIds: string[], pageSizeMode: PdfPageSizeMode) => void;
     frameUrl: (frameId: string) => string;
   }
 
@@ -26,6 +29,7 @@
     items,
     isPro,
     stitching = false,
+    exportingPdf = false,
     onOpenLocalImage,
     onCopyItem,
     onPinItem,
@@ -35,6 +39,7 @@
     onDeleteItem,
     onClearAll,
     onMultiStitch,
+    onExportPdf,
     frameUrl,
   }: Props = $props();
 
@@ -55,6 +60,7 @@
   let selectedIds = $state<string[]>([]);
   let stitchDirection = $state<MultiStitchDirection>('vertical');
   let stitchGapPx = $state(12);
+  let pdfPageSizeMode = $state<PdfPageSizeMode>('a4_portrait');
 
   const filteredItems = $derived.by(() => {
     const kw = keyword.trim().toLowerCase();
@@ -92,7 +98,7 @@
     const idx = selectedIds.indexOf(item.id);
     if (idx >= 0) {
       selectedIds = selectedIds.filter((id) => id !== item.id);
-    } else if (selectedIds.length < 6) {
+    } else if (selectedIds.length < 50) {
       selectedIds = [...selectedIds, item.id];
     }
   }
@@ -105,8 +111,15 @@
   }
 
   function runStitch(): void {
-    if (selectedIds.length < 2) return;
+    if (selectedIds.length < 2 || selectedIds.length > 6) return;
     onMultiStitch([...selectedIds], stitchDirection, stitchGapPx);
+    stitchMode = false;
+    selectedIds = [];
+  }
+
+  function runExportPdf(): void {
+    if (!onExportPdf || selectedIds.length < 1 || selectedIds.length > 50) return;
+    onExportPdf([...selectedIds], pdfPageSizeMode);
     stitchMode = false;
     selectedIds = [];
   }
@@ -141,10 +154,10 @@
         class="btn"
         class:btn-primary={stitchMode}
         class:btn-soft={!stitchMode}
-        aria-label="切换多图拼图选择模式"
+        aria-label="切换多图拼图与导出 PDF 多选模式"
         onclick={toggleStitchMode}
       >
-        🧩 {stitchMode ? '退出拼图模式' : '多图拼图'}
+        🧩 {stitchMode ? '退出多选模式' : '多图拼图 / PDF'}
         {#if !isPro}<span class="badge-pro">PRO</span>{/if}
       </button>
 
@@ -164,8 +177,8 @@
   {#if stitchMode}
     <div class="stitch-bar card">
       <div class="stitch-info">
-        <strong>多图拼图模式</strong>
-        <span>请点击 2–6 张图片按顺序编号（已选 {selectedIds.length}/6）</span>
+        <strong>多选批处理（拼图 / 导出 PDF）</strong>
+        <span>按点击顺序编号（已选 {selectedIds.length} 张 · 拼图 2–6 张 · PDF 1–50 张）</span>
       </div>
 
       <div class="stitch-controls">
@@ -206,12 +219,45 @@
         <button
           type="button"
           class="btn btn-primary"
-          disabled={selectedIds.length < 2 || stitching}
+          disabled={selectedIds.length < 2 || selectedIds.length > 6 || stitching}
           aria-label="立即合成多图拼图"
           onclick={runStitch}
         >
           {stitching ? '拼接中…' : `生成拼图 (${selectedIds.length})`}
         </button>
+
+        {#if onExportPdf}
+          <span class="bar-divider" aria-hidden="true"></span>
+          <div class="seg" role="group" aria-label="PDF 页面尺寸模式">
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={pdfPageSizeMode === 'a4_portrait'}
+              aria-label="PDF 采用 A4 纵向排版"
+              onclick={() => (pdfPageSizeMode = 'a4_portrait')}
+            >
+              A4 排版
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={pdfPageSizeMode === 'fit_image'}
+              aria-label="PDF 页面按原图自适应尺寸"
+              onclick={() => (pdfPageSizeMode = 'fit_image')}
+            >
+              原图自适应
+            </button>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={selectedIds.length < 1 || selectedIds.length > 50 || exportingPdf}
+            aria-label="将选中图片合并导出为多页 PDF 文件"
+            onclick={runExportPdf}
+          >
+            {exportingPdf ? '生成 PDF 中…' : `📄 导出 PDF (${selectedIds.length})`}
+          </button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -458,6 +504,12 @@
     gap: 6px;
     font-size: 12px;
     color: var(--text-secondary);
+  }
+
+  .bar-divider {
+    width: 1px;
+    height: 22px;
+    background: var(--border-subtle);
   }
 
   .filter-bar {

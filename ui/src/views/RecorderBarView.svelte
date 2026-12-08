@@ -4,11 +4,17 @@
     cancelScreenRecording,
     getRecordingState,
     pauseOrResumeRecording,
+    setRecordingMicMuted,
     startWindowDragFromEvent,
     stopScreenRecording,
     subscribeEvent,
   } from '../lib/api';
-  import { formatDurationMmSs, type RecordingState } from '../lib/types';
+  import { computeVuMeterBars, resolveRecorderVuSignal } from '../lib/studioHelpers';
+  import {
+    formatDurationMmSs,
+    type AudioLevelPayload,
+    type RecordingState,
+  } from '../lib/types';
 
   let stateData = $state<RecordingState>({
     status: 'recording',
@@ -23,6 +29,8 @@
       videoBitrate: 8_000_000,
       recordSystemAudio: true,
       recordMicrophone: false,
+      microphoneDeviceId: null,
+      showRecordingBorder: true,
       displayId: 0,
       codecPreset: 'h264_mp4',
       qualityPreset: '1080p',
@@ -35,14 +43,31 @@
 
   let busy = $state(false);
   let errorTip = $state('');
+  let audioLevel = $state<AudioLevelPayload>({
+    micLevel: 0,
+    systemLevel: 0,
+    muted: false,
+  });
 
   const isPaused = $derived(stateData.status === 'paused');
   const codecLabel = $derived(stateData.config.codecPreset === 'h265_mp4' ? 'H.265' : 'H.264');
+  const vuSignal = $derived(
+    resolveRecorderVuSignal({
+      micLevel: audioLevel.micLevel,
+      systemLevel: audioLevel.systemLevel,
+      micMuted: audioLevel.muted,
+      recordMicrophone: stateData.config.recordMicrophone,
+      recordSystemAudio: stateData.config.recordSystemAudio,
+      active: !isPaused && stateData.status === 'recording',
+    })
+  );
+  const isAudioMuted = $derived(vuSignal.allMuted);
+  const vuBars = $derived(computeVuMeterBars(vuSignal.level, vuSignal.allMuted, 5));
 
   onMount(() => {
     let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
 
     const refresh = async (): Promise<void> => {
       if (disposed) return;
@@ -60,23 +85,49 @@
     void (async () => {
       await refresh();
       if (disposed) return;
-      const fn = await subscribeEvent('recorder-bar-updated', () => {
-        if (!disposed) void refresh();
-      });
-      if (disposed) {
-        fn();
-        return;
+      const subs = await Promise.all([
+        subscribeEvent('recorder-bar-updated', () => {
+          if (!disposed) void refresh();
+        }),
+        subscribeEvent<AudioLevelPayload>('recording-audio-level', (payload) => {
+          if (!disposed && payload && typeof payload === 'object') {
+            audioLevel = {
+              micLevel: Number.isFinite(payload.micLevel) ? payload.micLevel : 0,
+              systemLevel: Number.isFinite(payload.systemLevel) ? payload.systemLevel : 0,
+              muted: Boolean(payload.muted),
+            };
+          }
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
       }
-      unlisten = fn;
-      timer = setInterval(refresh, 500);
+      if (!disposed) {
+        timer = setInterval(refresh, 500);
+      }
     })();
 
     return () => {
       disposed = true;
       if (timer) clearInterval(timer);
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   });
+
+  async function toggleMicMute(): Promise<void> {
+    if (busy || !stateData.config.recordMicrophone) return;
+    try {
+      const nextMuted = await setRecordingMicMuted(!audioLevel.muted);
+      audioLevel = {
+        ...audioLevel,
+        micLevel: nextMuted ? 0 : audioLevel.micLevel,
+        muted: nextMuted,
+      };
+    } catch (err) {
+      errorTip = String(err);
+    }
+  }
 
   async function togglePause(): Promise<void> {
     if (busy) return;
@@ -137,9 +188,34 @@
       {codecLabel} · {stateData.config.isRegion ? '区域' : stateData.config.qualityPreset.toUpperCase()}
     </span>
 
-    <span class="audio-flags" title="音频轨道状态">
-      {stateData.config.recordSystemAudio ? '🔊' : '🔇'}
-      {stateData.config.recordMicrophone ? '🎙' : ''}
+    <span class="audio-group" title={isAudioMuted ? '音频已静音' : '实时音频电平指示'}>
+      <span class="audio-flags">
+        {stateData.config.recordSystemAudio ? '🔊' : '🔇'}
+      </span>
+      {#if stateData.config.recordMicrophone}
+        <button
+          type="button"
+          class="mic-toggle"
+          class:muted={audioLevel.muted}
+          aria-label={audioLevel.muted ? '取消麦克风静音' : '静音录屏麦克风'}
+          title={audioLevel.muted ? '点击恢复麦克风收音' : '点击静音麦克风'}
+          onclick={toggleMicMute}
+        >
+          {audioLevel.muted ? '🎙✕' : '🎙'}
+        </button>
+      {/if}
+      <span class="vu-meter" class:muted={isAudioMuted} aria-label="实时麦克风与音频音量表">
+        {#each vuBars as bar (bar.index)}
+          <span
+            class="vu-bar"
+            class:active={bar.active}
+            class:low={bar.zone === 'low'}
+            class:mid={bar.zone === 'mid'}
+            class:peak={bar.zone === 'peak'}
+            style:height="{bar.heightPct}%"
+          ></span>
+        {/each}
+      </span>
     </span>
 
     <button
@@ -208,6 +284,7 @@
     height: 44px;
     padding: 0 10px 0 12px;
     border-radius: var(--radius-pill);
+    white-space: nowrap;
   }
 
   .drag-handle {
@@ -215,6 +292,7 @@
     align-items: center;
     gap: 7px;
     cursor: grab;
+    flex-shrink: 0;
   }
 
   .rec-dot {
@@ -247,6 +325,7 @@
     font-weight: 700;
     color: #ffffff;
     min-width: 46px;
+    white-space: nowrap;
   }
 
   .meta-badge {
@@ -255,10 +334,72 @@
     border-radius: 99px;
     background: rgba(255, 255, 255, 0.12);
     color: #e2e8f0;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .audio-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 4px;
+    flex-shrink: 0;
   }
 
   .audio-flags {
     font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .mic-toggle {
+    height: 22px;
+    padding: 0 5px;
+    border-radius: 99px;
+    font-size: 11px;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.14);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mic-toggle:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .mic-toggle.muted {
+    background: rgba(239, 68, 68, 0.35);
+    color: #fecaca;
+  }
+
+  .vu-meter {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 16px;
+    width: 24px;
+  }
+
+  .vu-meter.muted {
+    opacity: 0.4;
+  }
+
+  .vu-bar {
+    width: 3px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.24);
+    transition: height 75ms ease-out, background-color 75ms ease-out;
+  }
+
+  .vu-bar.active.low {
+    background: #22c55e;
+  }
+
+  .vu-bar.active.mid {
+    background: #f59e0b;
+  }
+
+  .vu-bar.active.peak {
+    background: #ef4444;
   }
 
   .hud-btn {
@@ -269,6 +410,8 @@
     font-weight: 600;
     color: #f8fafc;
     background: rgba(255, 255, 255, 0.14);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .hud-btn:hover:not(:disabled) {

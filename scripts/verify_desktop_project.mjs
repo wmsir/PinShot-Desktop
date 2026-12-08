@@ -173,6 +173,7 @@ function validateBinaryImageHeader(absPath) {
 const rustFiles = walkFiles(ROOT, (_full, name) => name.endsWith('.rs'));
 const uiFiles = walkFiles(path.join(ROOT, 'ui/src'), (_full, name) => name.endsWith('.ts') || name.endsWith('.svelte'));
 const docFiles = walkFiles(path.join(ROOT, 'docs'), (_full, name) => name.endsWith('.md'));
+const serverFiles = walkFiles(path.join(ROOT, 'server'), (_full, name) => name.endsWith('.mjs') || name.endsWith('.md'));
 
 let workspaceVersion = null;
 let tauriConfig = null;
@@ -357,6 +358,7 @@ runSection('b', 'tauri.conf.json, capabilities/default.json, version parity & ic
         'overlay',
         'pin-*',
         'recorder-bar',
+        'recording-border',
         'gif-bar',
         'scroll-hud',
         'video-preview',
@@ -492,7 +494,7 @@ runSection('c', '1:1 frontend invoke() <-> Rust #[tauri::command] & generate_han
 // (d) Brand, Privacy, Tier Matrix & Anti-Hype Compliance
 // ============================================================================
 runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & secret log hygiene', () => {
-  const scanFiles = [...rustFiles, ...uiFiles, ...docFiles];
+  const scanFiles = [...rustFiles, ...uiFiles, ...docFiles, ...serverFiles];
   const readmePath = path.join(ROOT, 'README.md');
   if (fs.existsSync(readmePath)) scanFiles.push(readmePath);
 
@@ -532,10 +534,10 @@ runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & sec
           addError(f, lineNumberAt(cleaned, m.index), 'unmasked-secret-log', 'Potential unmasked license/token/password logging in Rust');
         }
       }
-    } else if (f.endsWith('.ts') || f.endsWith('.svelte')) {
+    } else if (f.endsWith('.ts') || f.endsWith('.svelte') || (f.endsWith('.mjs') && !f.endsWith('.test.mjs'))) {
       secretLogJsRe.lastIndex = 0;
       while ((m = secretLogJsRe.exec(raw)) !== null) {
-        addError(f, lineNumberAt(raw, m.index), 'unmasked-secret-log', 'Potential unmasked license/token/password logging in frontend');
+        addError(f, lineNumberAt(raw, m.index), 'unmasked-secret-log', 'Potential unmasked license/token/password logging in frontend/server');
       }
     }
   }
@@ -641,9 +643,43 @@ runSection('f', 'Strict isolation from sibling HarmonyOS pinshot/ repo', () => {
 });
 
 // ============================================================================
-// (g) Real-Runtime Regression Guards (v1.0.1+: Version, CORS/URI, Capabilities, WKWebView, HUD Drag)
+// (g) Real-Runtime Regression Guards (v1.0.3+: Version, Studio Assets, Capabilities, CORS/URI, WKWebView, HUD Drag)
 // ============================================================================
-runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS/URI, WKWebView, HUD drag)', () => {
+runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/server, capabilities, CORS/URI, WKWebView)', () => {
+  // 0. v1.0.3 Commercial Studio required backend & pure-Rust PDF exporter presence
+  const pdfExportPath = path.join(ROOT, 'crates/pinshot-core/src/pdf_export.rs');
+  if (!fs.existsSync(pdfExportPath)) {
+    addError(pdfExportPath, 1, 'pdf-export-missing', 'crates/pinshot-core/src/pdf_export.rs is missing');
+  } else if (!readUtf8(pdfExportPath).includes('pub fn build_pdf_from_jpegs')) {
+    addError(pdfExportPath, 1, 'pdf-export-fn-missing', 'crates/pinshot-core/src/pdf_export.rs must export pub fn build_pdf_from_jpegs');
+  }
+
+  const licenseServerPath = path.join(ROOT, 'server/license_server.mjs');
+  if (!fs.existsSync(licenseServerPath)) {
+    addError(licenseServerPath, 1, 'license-server-missing', 'server/license_server.mjs is missing');
+  } else {
+    const srvRaw = readUtf8(licenseServerPath);
+    for (const sym of ['createLicenseServer', 'signLicenseToken', 'verifyLicenseToken']) {
+      if (!srvRaw.includes(sym)) {
+        addError(licenseServerPath, 1, 'license-server-export-missing', `server/license_server.mjs must export ${sym}`);
+      }
+    }
+    const verMatch = srvRaw.match(/\bexport\s+const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    if (workspaceVersion && verMatch && verMatch[1] !== workspaceVersion) {
+      addError(
+        licenseServerPath,
+        lineNumberAt(srvRaw, verMatch.index),
+        'app-version-mismatch',
+        `server/license_server.mjs SERVER_VERSION='${verMatch[1]}' does not match Cargo workspace version '${workspaceVersion}'`
+      );
+    }
+  }
+
+  const licenseServerTestPath = path.join(ROOT, 'server/license_server.test.mjs');
+  if (!fs.existsSync(licenseServerTestPath)) {
+    addError(licenseServerTestPath, 1, 'license-server-test-missing', 'server/license_server.test.mjs is missing');
+  }
+
   // 1. APP_VERSION parity across ui/src/lib/types.ts & crates/pinshot-core/src/types.rs
   const uiTypesPath = path.join(ROOT, 'ui/src/lib/types.ts');
   if (fs.existsSync(uiTypesPath) && workspaceVersion) {
@@ -835,7 +871,7 @@ runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS
 // ============================================================================
 const elapsedMs = Date.now() - startTime;
 console.log(`PinShot Desktop Static Verifier — root: ${ROOT}`);
-console.log(`Scanned ${rustFiles.length} Rust files, ${uiFiles.length} UI files, ${docFiles.length} docs in ${elapsedMs}ms\n`);
+console.log(`Scanned ${rustFiles.length} Rust files, ${uiFiles.length} UI files, ${serverFiles.length} server files, ${docFiles.length} docs in ${elapsedMs}ms\n`);
 
 for (const s of sectionResults) {
   const status = s.errCount === 0 ? '[PASS]' : '[FAIL]';
