@@ -2,12 +2,13 @@ use pinshot_core::{
     analyze_scroll_frame, compose_scroll_rgba, default_hotkeys, evaluate_trial_record,
     is_feature_unlocked, mask_sensitive_id, resolve_entitlement, start_new_trial,
     verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
-    ColorSwatchItem, EntitlementStatus, EntitlementTier, GifRecordingState, HotkeyBinding,
-    HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta,
-    PrivacyConsentState, ProFeatureKey, QrScanResultData, RecordingState, RectArea,
+    ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile, GifRecordingState,
+    HotkeyBinding, HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData, PinGroupInfo,
+    PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData, RecordingState, RectArea,
     ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord, TrialStatus, VideoExportSession,
-    DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
-    SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
+    DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    DEFAULT_PIN_GROUP_ID, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK,
+    SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
@@ -33,6 +34,40 @@ const KEYRING_LICENSE_TOKEN: &str = "pro_license_token_v1";
 const KEYRING_ONLINE_LICENSE_CODE: &str = "pro_online_license_code_v1";
 const KEYRING_TRIAL_RECORD: &str = "pro_trial_record_v1";
 const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
+const KEYRING_FWPT_ACCOUNT_SESSION: &str = "fwpt_account_session_v1";
+const KEYRING_ACCOUNT_SYNC_META: &str = "fwpt_account_sync_meta_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StoredFwptAccountSession {
+    pub sub: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: u64,
+}
+
+impl StoredFwptAccountSession {
+    pub fn to_public_profile(&self) -> FwptAccountProfile {
+        FwptAccountProfile {
+            logged_in: !self.sub.trim().is_empty(),
+            sub: self.sub.clone(),
+            name: self.name.clone(),
+            email: self.email.clone(),
+            role: self.role.clone(),
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StoredAccountSyncMeta {
+    pub bound_devices_count: u32,
+    pub max_devices: u32,
+}
 
 /// In-memory RGBA frame entry with lock-free lazy fast-PNG caching so `pinshot://` never
 /// holds `Mutex<PixelFrameStore>` during encoding and background pre-warming is deduplicated.
@@ -810,9 +845,12 @@ impl AppState {
             }
             *g
         };
-        let status = resolve_entitlement(verified_license.as_ref(), prev_yearly_seen, trial, now);
+        let mut status = resolve_entitlement(verified_license.as_ref(), prev_yearly_seen, trial, now);
 
-        if status.tier == EntitlementTier::ProYearly && !status.clock_tampered && now > prev_yearly_seen {
+        if (status.tier == EntitlementTier::ProYearly || status.lease_expires_at > 0)
+            && !status.clock_tampered
+            && now > prev_yearly_seen
+        {
             if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
                 *g = now;
             }
@@ -821,6 +859,20 @@ impl AppState {
                 &now.to_string(),
                 Some(&self.app_data_dir),
             );
+        }
+
+        if let Some(session) = self.load_fwpt_account_session() {
+            status.account_logged_in = true;
+            status.account_id = session.sub;
+            status.account_name = session.name;
+            status.account_email = session.email;
+        }
+        let sync_meta = self.load_account_sync_meta();
+        if sync_meta.bound_devices_count > 0 {
+            status.bound_devices_count = sync_meta.bound_devices_count;
+        }
+        if sync_meta.max_devices > 0 && status.max_devices == 0 {
+            status.max_devices = sync_meta.max_devices;
         }
         status
     }
@@ -872,7 +924,9 @@ impl AppState {
         )
         .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))?;
 
-        if verified.payload.tier == EntitlementTier::ProYearly {
+        if verified.payload.tier == EntitlementTier::ProYearly
+            || verified.payload.lease_expires_at > 0
+        {
             if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
                 *g = now;
             }
@@ -890,6 +944,120 @@ impl AppState {
             }
         });
         Ok(self.resolve_entitlement_status())
+    }
+
+    pub fn apply_refreshed_lease_token(&self, raw_token: &str) -> Result<EntitlementStatus, String> {
+        let dev_id = self.get_or_init_device_id();
+        let now = now_epoch_ms();
+        let verified = verify_license_token(
+            raw_token,
+            &DEFAULT_LICENSE_PUBLIC_KEY,
+            &dev_id,
+            now,
+        )?;
+        keyring_set_secret(
+            KEYRING_LICENSE_TOKEN,
+            raw_token.trim(),
+            Some(&self.app_data_dir),
+        )
+        .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))?;
+
+        if verified.payload.tier == EntitlementTier::ProYearly
+            || verified.payload.lease_expires_at > 0
+        {
+            if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
+                *g = now;
+            }
+            let _ = keyring_set_secret(
+                KEYRING_YEARLY_LAST_SEEN,
+                &now.to_string(),
+                Some(&self.app_data_dir),
+            );
+        }
+        Ok(self.resolve_entitlement_status())
+    }
+
+    pub fn revoke_local_license_from_server(&self) -> EntitlementStatus {
+        keyring_delete_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir));
+        keyring_delete_secret(KEYRING_ONLINE_LICENSE_CODE, Some(&self.app_data_dir));
+        self.resolve_entitlement_status()
+    }
+
+    pub fn effective_license_server_url(&self) -> String {
+        let raw = self
+            .settings
+            .lock()
+            .map(|s| s.license_server_url.trim().to_string())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            DEFAULT_LICENSE_SERVER_URL.to_string()
+        } else {
+            raw
+        }
+    }
+
+    pub fn load_fwpt_account_session(&self) -> Option<StoredFwptAccountSession> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return None;
+        }
+        keyring_get_secret(KEYRING_FWPT_ACCOUNT_SESSION, Some(&self.app_data_dir))
+            .and_then(|raw| serde_json::from_str::<StoredFwptAccountSession>(&raw).ok())
+            .filter(|s| !s.sub.trim().is_empty())
+    }
+
+    pub fn save_fwpt_account_session(
+        &self,
+        session: &StoredFwptAccountSession,
+    ) -> Result<(), String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return Err("请先同意隐私声明后再保存 FWPT 账号凭据".to_string());
+        }
+        let json = serde_json::to_string(session).map_err(|e| format!("序列化账号会话失败: {e}"))?;
+        keyring_set_secret(KEYRING_FWPT_ACCOUNT_SESSION, &json, Some(&self.app_data_dir))
+            .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))
+    }
+
+    pub fn clear_fwpt_account_session(&self) {
+        keyring_delete_secret(KEYRING_FWPT_ACCOUNT_SESSION, Some(&self.app_data_dir));
+        keyring_delete_secret(KEYRING_ACCOUNT_SYNC_META, Some(&self.app_data_dir));
+    }
+
+    pub fn load_account_sync_meta(&self) -> StoredAccountSyncMeta {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return StoredAccountSyncMeta::default();
+        }
+        keyring_get_secret(KEYRING_ACCOUNT_SYNC_META, Some(&self.app_data_dir))
+            .and_then(|raw| serde_json::from_str::<StoredAccountSyncMeta>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_account_sync_meta(&self, meta: &StoredAccountSyncMeta) {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(meta) {
+            let _ = keyring_set_secret(KEYRING_ACCOUNT_SYNC_META, &json, Some(&self.app_data_dir));
+        }
     }
 
     pub fn deactivate_license(&self) -> EntitlementStatus {
@@ -1025,7 +1193,7 @@ impl AppState {
 /// Sanitizes panic/error text before persisting locally so no file paths, emails, or tokens leak.
 pub fn sanitize_crash_text(raw: &str) -> String {
     let mut cleaned = raw.replace(['\r', '\n'], " | ");
-    for prefix in ["PINSHOT1.", "Bearer ", "ghp_", "sk-", "eyJ"] {
+    for prefix in ["PINSHOT1.", "PS-", "Bearer ", "ghp_", "sk-", "eyJ"] {
         while let Some(pos) = cleaned.find(prefix) {
             let end = cleaned[pos..]
                 .find(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '"' || c == '\'')
@@ -1120,11 +1288,12 @@ mod tests {
 
     #[test]
     fn crash_sanitizer_strips_paths_emails_and_tokens() {
-        let raw = "panic at C:\\Users\\alice\\secret.png for alice@example.com PINSHOT1.abc.def";
+        let raw = "panic at C:\\Users\\alice\\secret.png for alice@example.com PINSHOT1.abc.def PS-ABCD-1234-EFGH-5678";
         let clean = sanitize_crash_text(raw);
         assert!(!clean.contains("secret.png"));
         assert!(!clean.contains("alice@example.com"));
         assert!(!clean.contains("PINSHOT1."));
+        assert!(!clean.contains("PS-ABCD"));
     }
 
     #[test]

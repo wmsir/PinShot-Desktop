@@ -22,6 +22,7 @@ use windows::{
                 SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
         },
         UI::WindowsAndMessaging::GetCursorPos,
     },
@@ -88,6 +89,33 @@ unsafe fn set_clipboard_bytes(format_id: u32, data: &[u8]) -> PlatformResult<()>
         )));
     }
     Ok(())
+}
+
+/// Reads the Windows OS installation `MachineGuid` from `HKLM\SOFTWARE\Microsoft\Cryptography`.
+/// Raw machine IDs are never stored or transmitted; callers hash them via `hash_hardware_fingerprint`.
+pub fn raw_os_machine_id() -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut cb_data = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(ptr::from_mut(&mut cb_data)),
+        )
+    };
+    if status.is_ok() && cb_data > 0 {
+        let unit_len = ((cb_data as usize) / 2).min(buf.len());
+        let raw = String::from_utf16_lossy(&buf[..unit_len]);
+        let trimmed = raw.trim_end_matches('\0').trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
 }
 
 /// Returns the current physical desktop cursor position via Win32 `GetCursorPos`.

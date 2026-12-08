@@ -5,7 +5,12 @@ import { frameUrl, mediaUrl, packBinaryCommandPayload } from '../api';
 import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
+  COMMERCIAL_PLANS,
+  DEFAULT_LICENSE_SERVER_URL,
+  buildPlanCheckoutUrl,
+  createDefaultAppSettings,
   formatDurationMmSs,
+  formatEpochDate,
   formatFileSize,
   formatTrialRemainingText,
   previewFilenameTemplate,
@@ -32,7 +37,7 @@ describe('api.ts contract & UI compliance', () => {
     const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
 
     const invoked = [...apiSrc.matchAll(/invoke(?:<[^>]+>)?\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]);
-    expect(invoked.length).toBeGreaterThanOrEqual(77);
+    expect(invoked.length).toBeGreaterThanOrEqual(84);
 
     const handlerStart = libRs.indexOf('tauri::generate_handler![');
     expect(handlerStart).toBeGreaterThan(0);
@@ -74,6 +79,14 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('beautify_binary_preview');
     // v1.0.5 Eyedropper Swatch Management
     expect(invoked).toContain('delete_color_swatch');
+    // v1.1.0 FWPT OneID Account Binding, Device Unbind & 30-Day Offline Lease
+    expect(invoked).toContain('login_fwpt_account');
+    expect(invoked).toContain('logout_fwpt_account');
+    expect(invoked).toContain('get_fwpt_account_profile');
+    expect(invoked).toContain('sync_fwpt_account_license');
+    expect(invoked).toContain('claim_license_code_to_account');
+    expect(invoked).toContain('unbind_account_device');
+    expect(invoked).toContain('heartbeat_refresh_lease');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -125,10 +138,10 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.0.5');
+    expect(APP_VERSION).toBe('1.1.0');
   });
 
-  it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {
+  it('contains zero third-party brand names, zero hype redaction labels, and zero legacy ¥15 pricing across ui/src', () => {
     const srcRoot = resolve(__dirname, '../..');
     const files = walkFiles(srcRoot, ['.ts', '.svelte', '.css']);
     const bannedTerms = [
@@ -143,7 +156,6 @@ describe('api.ts contract & UI compliance', () => {
       '微信' + '截图',
       'AI\\s*' + '脱敏',
       'AI\\s*智能' + '脱敏',
-      '¥' + '28',
       '¥' + '15',
       '包头市青山区' + '精诚科创网络科技工作室',
       'Baotou\\s+' + 'Qingshan',
@@ -188,5 +200,28 @@ describe('api.ts contract & UI compliance', () => {
     expect(mediaUrl('m_42', true)).toBe('http://pinshot.localhost/media/m_42');
     expect(mediaUrl('clip 1/a', false)).toBe('pinshot://localhost/media/clip%201%2Fa');
     expect(mediaUrl('', true)).toBe('');
+  });
+
+  it('exposes v1.1.0 commercial plans, default live license API URL, and lease date formatting', () => {
+    expect(DEFAULT_LICENSE_SERVER_URL).toBe('https://fwpt.cn/pinshot-api');
+    expect(createDefaultAppSettings().licenseServerUrl).toBe('https://fwpt.cn/pinshot-api');
+
+    expect(COMMERCIAL_PLANS).toHaveLength(4);
+    expect(COMMERCIAL_PLANS.map((p) => [p.id, p.priceLabel, p.maxDevices])).toEqual([
+      ['desktop_yearly', '¥18 / 年', 3],
+      ['desktop_lifetime', '¥48', 3],
+      ['all_yearly', '¥28 / 年', 5],
+      ['all_lifetime', '¥68', 5],
+    ]);
+    expect(buildPlanCheckoutUrl('desktop_lifetime')).toBe(
+      'https://fwpt.cn/pinshot.html?plan=desktop_lifetime#pricing'
+    );
+    expect(buildPlanCheckoutUrl('all_yearly')).toBe(
+      'https://fwpt.cn/pinshot.html?plan=all_yearly#pricing'
+    );
+
+    expect(formatEpochDate(0)).toBe('—');
+    expect(formatEpochDate(-10)).toBe('—');
+    expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 });

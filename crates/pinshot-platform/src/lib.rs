@@ -16,9 +16,10 @@ pub use common::{
     build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
     capture_window_by_id, compute_ocr_downscale_dims, copy_file_to_download_dir,
     copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch, crop_rgba,
-    decode_image_bytes, decode_image_file, encode_rgba_image, encode_rgba_png_fast,
-    get_or_create_device_id, keyring_delete_secret, keyring_get_secret, keyring_set_secret,
-    list_displays, list_visible_window_rects, now_epoch_ms, pinshot_download_dir,
+    decode_image_bytes, decode_image_file, describe_local_device_label, encode_rgba_image,
+    encode_rgba_png_fast, get_or_create_device_id, hash_hardware_fingerprint,
+    keyring_delete_secret, keyring_get_secret, keyring_set_secret, list_displays,
+    list_visible_window_rects, now_epoch_ms, pinshot_download_dir,
     project_window_rect_to_display, read_clipboard_payload, render_text_card_rgba,
     rescale_ocr_bounds, resize_rgba_bilinear_platform, resolve_unique_file_path, rgb_to_hsl_string,
     sample_rgba_color, save_bytes_to_download_dir, save_rgba_to_download_dir,
@@ -88,6 +89,33 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
     {
         None
     }
+}
+
+/// Reads the OS-native machine identifier (never stored or transmitted raw).
+pub fn raw_os_machine_id() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::raw_os_machine_id()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::raw_os_machine_id()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::raw_os_machine_id()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Computes a deterministic, irreversible hardware-bound device fingerprint (`hw2-<32hex>`)
+/// derived from the current OS machine identifier via salted SHA-256.
+pub fn compute_hardware_device_id() -> Option<String> {
+    let raw = raw_os_machine_id()?;
+    hash_hardware_fingerprint(std::env::consts::OS, &raw)
 }
 
 pub fn recognize_rgba_offline(
@@ -342,5 +370,87 @@ mod tests {
         assert_eq!(select_display_for_cursor(&displays, Some((99999, 99999))), Some(1));
         assert_eq!(select_display_for_cursor(&displays, None), Some(1));
         assert_eq!(select_display_for_cursor(&[], Some((0, 0))), None);
+    }
+
+    #[test]
+    fn hash_hardware_fingerprint_is_deterministic_irreversible_salted_and_rejects_dummies() {
+        let raw_upper = "  A1B2C3D4-E5F6-7890-ABCD-EF1234567890  ";
+        let raw_lower = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+
+        let win_a = hash_hardware_fingerprint("windows", raw_upper).expect("windows hash");
+        let win_b = hash_hardware_fingerprint("windows", raw_lower).expect("windows normalized");
+        assert_eq!(win_a, win_b);
+        assert!(win_a.starts_with("hw2-"));
+        assert_eq!(win_a.len(), 36);
+        assert!(win_a[4..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+        // Irreversibility: raw machine ID segments must never leak into the fingerprint.
+        assert!(!win_a.contains("a1b2c3d4"));
+        assert!(!win_a.contains("ef123456"));
+
+        // OS salting: identical raw machine IDs across different OS tags must diverge.
+        let mac_h = hash_hardware_fingerprint("macos", raw_lower).expect("macos hash");
+        let lin_h = hash_hardware_fingerprint("linux", raw_lower).expect("linux hash");
+        assert_ne!(win_a, mac_h);
+        assert_ne!(win_a, lin_h);
+        assert_ne!(mac_h, lin_h);
+
+        // Empty, short, and dummy all-zero strings must be rejected.
+        for bad in [
+            "",
+            "   ",
+            "12345",
+            "000000",
+            "00000000-0000-0000-0000-000000000000",
+            "00000000000000000000000000000000",
+            "---000000---",
+        ] {
+            assert_eq!(
+                hash_hardware_fingerprint("windows", bad),
+                None,
+                "expected invalid machine id {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn describe_local_device_label_and_macos_ioreg_parser_work_cleanly() {
+        let label = describe_local_device_label();
+        assert!(!label.trim().is_empty());
+
+        assert_eq!(
+            common::format_device_label("windows", "x86_64", Some("DEV-PC01")),
+            "Windows x64 (DEV-PC01)"
+        );
+        assert_eq!(
+            common::format_device_label("macos", "aarch64", Some("studio-mac")),
+            "macOS arm64 (studio-mac)"
+        );
+        assert_eq!(
+            common::format_device_label("linux", "x86_64", None),
+            "linux-x86_64"
+        );
+        let long_host = "主机".repeat(30);
+        let truncated = common::format_device_label("windows", "x86_64", Some(&long_host));
+        assert!(truncated.starts_with("Windows x64 ("));
+        assert!(truncated.ends_with(')'));
+        let inner = &truncated["Windows x64 (".len()..truncated.len() - 1];
+        assert_eq!(inner.chars().count(), 36);
+
+        let sample_ioreg = r#"
++-o J414sAP  <class IOPlatformExpertDevice, id 0x100000249, registered, matched, active>
+    {
+      "IOPlatformSerialNumber" = "C02TEST12345"
+      "IOPlatformUUID" = "12345678-9ABC-DEF0-1234-56789ABCDEF0"
+      "model" = <"Mac14,9">
+    }
+"#;
+        assert_eq!(
+            common::parse_macos_ioreg_platform_uuid(sample_ioreg).as_deref(),
+            Some("12345678-9ABC-DEF0-1234-56789ABCDEF0")
+        );
+        assert_eq!(common::parse_macos_ioreg_platform_uuid("no uuid here"), None);
     }
 }

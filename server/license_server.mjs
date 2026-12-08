@@ -1,32 +1,32 @@
 #!/usr/bin/env node
 /**
- * 瞬贴 PinShot Desktop — Production Ed25519 License Server (Zero Dependencies, Node.js >= 20)
+ * 瞬贴 PinShot Desktop — Production Unified License, Account & Order Server (Zero Dependencies, Node.js >= 20)
  *
  * Cryptographically matches `crates/pinshot-core/src/license.rs` byte-for-byte:
  *   Token format:  PINSHOT1.<base64url(payload_json)>.<base64url(64_byte_ed25519_sig)>
  *   Signing input: UTF-8 bytes of "PINSHOT1." + base64url(payload_json)
  *
  * Endpoints:
- *   GET  /healthz                    - Service liveness, public key & ledger count
- *   POST /api/v1/license/issue       - (Admin Bearer) Mint ProLifetime / ProYearly license code (default maxDevices=3)
- *   POST /api/v1/license/activate    - Bind deviceId (max 3 devices), return signed offline PINSHOT1 token
- *   POST /api/v1/license/deactivate  - Unbind a device cleanly for machine transfer
- *   POST /api/v1/license/revoke      - (Admin Bearer) Refund / chargeback revocation
- *   POST /api/v1/license/verify      - Online Ed25519 signature + revocation / expiry / device-binding check
+ *   GET  /healthz                       - Service liveness, public key, ledger & order counts
+ *   GET  /api/v1/plans                  - Commercial pricing catalog (4 desktop & all-platforms plans)
+ *   POST /api/v1/orders/create          - (OneID Bearer) Create WeChat/Alipay checkout order
+ *   GET  /api/v1/orders/:orderId        - (OneID owner or Admin Bearer) Query order & issued license status
+ *   POST /api/v1/orders/confirm         - (Admin Bearer) Idempotently confirm order & auto-mint to account
+ *   POST /api/v1/webhooks/payment       - (HMAC X-PinShot-Signature or Admin) Paid auto-mint / Refund auto-revoke
+ *   POST /api/v1/iap/huawei/sync        - (OneID Bearer) Record HarmonyOS AppGallery IAP purchase bridge
+ *   GET  /api/v1/account/entitlements   - (OneID Bearer) Account licenses, devices, unbind quota & recent orders
+ *   POST /api/v1/account/claim-code     - (OneID Bearer) Bind standalone PS-XXXX code permanently to account
+ *   POST /api/v1/account/activate-device- (OneID Bearer) Activate/refresh current device & return 30d leased token
+ *   POST /api/v1/account/unbind-device  - (OneID Bearer) Remote unbind device (2/30d & 6/365d anti-abuse cap)
+ *   POST /api/v1/license/heartbeat      - Rolling 30-day lease refresh / immediate remote-unbind & refund revoke
+ *   POST /api/v1/license/issue          - (Admin Bearer) Mint standalone ProLifetime / ProYearly license code
+ *   POST /api/v1/license/activate       - Activate by licenseCode + deviceId (returns 30d leased PINSHOT1 token)
+ *   POST /api/v1/license/deactivate     - Unbind device (enforces 2/30d & 6/365d anti-abuse cap)
+ *   POST /api/v1/license/revoke         - (Admin Bearer) Refund / chargeback revocation
+ *   POST /api/v1/license/verify         - Online Ed25519 signature + lease / revocation / expiry / device check
  *
  * CLI utility:
  *   node server/license_server.mjs --keygen
- *
- * Environment variables:
- *   HOST                            - Bind address (default: 127.0.0.1)
- *   PORT                            - Listening port (default: 8788)
- *   PINSHOT_ADMIN_TOKEN             - Required admin Bearer token for /issue and /revoke
- *   PINSHOT_ED25519_PRIVATE_KEY_PEM - Ed25519 PKCS#8 PEM private key (supports escaped \n)
- *   PINSHOT_ED25519_PRIVATE_KEY_PATH- Path to Ed25519 PKCS#8 PEM private key file
- *   PINSHOT_ED25519_SEED_HEX        - Alternative 64-char hex raw 32-byte Ed25519 seed
- *   PINSHOT_ED25519_SEED_B64        - Alternative Base64/Base64URL raw 32-byte Ed25519 seed
- *   PINSHOT_LICENSE_STORE_PATH      - Atomic JSON ledger file path (default: ./data/licenses.json)
- *   PINSHOT_TRUST_PROXY             - Set to "1" when behind HTTPS reverse proxy (Nginx/Caddy)
  */
 
 import crypto from 'node:crypto';
@@ -38,14 +38,79 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.0.5';
+export const SERVER_VERSION = '1.1.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
+export const PRODUCT_ID_ALL_LIFETIME = 'cn.fwpt.pinshot.pro.all.lifetime';
+export const PRODUCT_ID_ALL_YEARLY = 'cn.fwpt.pinshot.pro.all.yearly';
 export const DEFAULT_MAX_DEVICES = 3;
 export const MAX_DEVICES_CAP = 50;
 export const MAX_BODY_BYTES = 128 * 1024;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const LEASE_DURATION_DAYS = 30;
+export const LEASE_DURATION_MS = LEASE_DURATION_DAYS * MS_PER_DAY;
+export const UNBIND_LIMIT_30D = 2;
+export const UNBIND_LIMIT_365D = 6;
+export const DEFAULT_AUTH_ISSUER = 'https://fwpt.cn/auth';
+export const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const COMMERCIAL_PLANS = Object.freeze([
+  Object.freeze({
+    planId: 'desktop_yearly',
+    name: '桌面版 · 按年订阅',
+    priceFen: 1800,
+    priceYuan: 18,
+    priceLabel: '¥18 / 年',
+    tier: 'pro_yearly',
+    planScope: 'desktop',
+    maxDevices: 3,
+    durationDays: 365,
+    productId: PRODUCT_ID_YEARLY,
+    description: 'Windows & macOS 桌面全功能，最多绑定 3 台设备，联网自动续期 30 天离线租约',
+  }),
+  Object.freeze({
+    planId: 'desktop_lifetime',
+    name: '桌面版 · v1.x 永久买断',
+    priceFen: 4800,
+    priceYuan: 48,
+    priceLabel: '¥48',
+    tier: 'pro_lifetime',
+    planScope: 'desktop',
+    maxDevices: 3,
+    durationDays: 0,
+    productId: PRODUCT_ID_LIFETIME,
+    description: 'Windows & macOS v1.x 一次买断，最多绑定 3 台设备，含全部 v1.x 更新',
+  }),
+  Object.freeze({
+    planId: 'all_yearly',
+    name: '全平台通享 · 按年订阅',
+    priceFen: 2800,
+    priceYuan: 28,
+    priceLabel: '¥28 / 年',
+    tier: 'pro_yearly',
+    planScope: 'all_platforms',
+    maxDevices: 5,
+    durationDays: 365,
+    productId: PRODUCT_ID_ALL_YEARLY,
+    description: 'Windows / macOS / 鸿蒙多端通享，最多绑定 5 台设备',
+  }),
+  Object.freeze({
+    planId: 'all_lifetime',
+    name: '全平台通享 · v1.x 永久买断',
+    priceFen: 6800,
+    priceYuan: 68,
+    priceLabel: '¥68',
+    tier: 'pro_lifetime',
+    planScope: 'all_platforms',
+    maxDevices: 5,
+    durationDays: 0,
+    productId: PRODUCT_ID_ALL_LIFETIME,
+    description: 'Windows / macOS / 鸿蒙全平台 v1.x 永久通享，最多绑定 5 台设备',
+  }),
+]);
+
+export const COMMERCIAL_PLANS_BY_ID = new Map(COMMERCIAL_PLANS.map((p) => [p.planId, p]));
 
 // RFC 8410 DER wrappers for raw 32-byte Ed25519 keys
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -86,10 +151,23 @@ export function normalizeTier(raw) {
   return null;
 }
 
-export function productIdForTier(tier) {
+export function normalizePlanScope(raw) {
+  const lower = String(raw || '').trim().toLowerCase();
+  if (lower === 'all_platforms' || lower === 'all' || lower === 'cross_platform') {
+    return 'all_platforms';
+  }
+  return 'desktop';
+}
+
+export function productIdForTier(tier, planScope = 'desktop') {
   const norm = normalizeTier(tier);
-  if (norm === 'pro_lifetime') return PRODUCT_ID_LIFETIME;
-  if (norm === 'pro_yearly') return PRODUCT_ID_YEARLY;
+  const scope = normalizePlanScope(planScope);
+  if (norm === 'pro_lifetime') {
+    return scope === 'all_platforms' ? PRODUCT_ID_ALL_LIFETIME : PRODUCT_ID_LIFETIME;
+  }
+  if (norm === 'pro_yearly') {
+    return scope === 'all_platforms' ? PRODUCT_ID_ALL_YEARLY : PRODUCT_ID_YEARLY;
+  }
   throw new Error(`Unsupported license tier: ${tier}`);
 }
 
@@ -110,6 +188,15 @@ export function generateLicenseId(nowMs = Date.now()) {
   const year = new Date(nowMs).getUTCFullYear();
   const suffix = crypto.randomBytes(4).toString('hex').toUpperCase();
   return `LIC-${year}-${suffix}`;
+}
+
+export function generateOrderId(nowMs = Date.now()) {
+  const d = new Date(nowMs);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `ORD-${yyyy}${mm}${dd}-${suffix}`;
 }
 
 export function extractRawEd25519PublicKey(publicKey) {
@@ -213,6 +300,14 @@ export function loadKeypairFromOptions(options = {}) {
   return null;
 }
 
+export function computeLeaseExpiresAt(record, nowMs = Date.now()) {
+  let lease = nowMs + LEASE_DURATION_MS;
+  if (record?.tier === 'pro_yearly' && Number(record.expiresAt) > 0) {
+    lease = Math.min(lease, Math.trunc(Number(record.expiresAt)));
+  }
+  return lease;
+}
+
 /**
  * Signs a canonical LicensePayload into `PINSHOT1.<base64url(json)>.<base64url(ed25519_sig)>`.
  * Matches `crates/pinshot-core/src/license.rs::verify_license_token` byte-for-byte.
@@ -223,7 +318,7 @@ export function signLicenseToken(payload, privateKey) {
     throw new Error('授权等级必须是 pro_lifetime 或 pro_yearly');
   }
   const licenseId = String(payload?.licenseId || '').trim();
-  const productId = String(payload?.productId || productIdForTier(tier)).trim();
+  const productId = String(payload?.productId || productIdForTier(tier, payload?.planScope)).trim();
   const issuedAt = Math.trunc(Number(payload?.issuedAt ?? Date.now()));
   const expiresAt = tier === 'pro_lifetime' ? 0 : Math.trunc(Number(payload?.expiresAt || 0));
 
@@ -246,6 +341,19 @@ export function signLicenseToken(payload, privateKey) {
     issuedAt,
     expiresAt,
   };
+  const leaseExpiresAt = Math.trunc(Number(payload?.leaseExpiresAt || 0));
+  if (Number.isSafeInteger(leaseExpiresAt) && leaseExpiresAt > 0) {
+    canonical.leaseExpiresAt = leaseExpiresAt;
+  }
+  if (payload?.planScope && String(payload.planScope).trim()) {
+    canonical.planScope = normalizePlanScope(payload.planScope);
+  }
+  if (payload?.accountId && String(payload.accountId).trim()) {
+    canonical.accountId = String(payload.accountId).trim();
+  }
+  if (Number.isInteger(payload?.maxDevices) && payload.maxDevices > 0) {
+    canonical.maxDevices = payload.maxDevices;
+  }
   if (payload?.deviceId && String(payload.deviceId).trim()) {
     canonical.deviceId = String(payload.deviceId).trim();
   }
@@ -267,7 +375,11 @@ export function signLicenseToken(payload, privateKey) {
  * Cryptographically verifies a `PINSHOT1.<payload_b64>.<sig_b64>` offline token.
  * Mirrors `crates/pinshot-core/src/license.rs::verify_license_token`.
  */
-export function verifyLicenseToken(token, publicKey, { deviceId = '', nowMs = Date.now() } = {}) {
+export function verifyLicenseToken(
+  token,
+  publicKey,
+  { deviceId = '', nowMs = Date.now(), ignoreLeaseExpiry = false } = {}
+) {
   const trimmed = String(token || '').trim();
   const parts = trimmed.split('.');
   if (parts.length !== 3 || parts[0] !== LICENSE_PREFIX) {
@@ -340,6 +452,16 @@ export function verifyLicenseToken(token, publicKey, { deviceId = '', nowMs = Da
     return { valid: false, errorCode: 'UNSUPPORTED_TIER', reason: '授权等级不支持作为付费凭证' };
   }
 
+  const leaseExp = Number(payload.leaseExpiresAt || 0);
+  if (!ignoreLeaseExpiry && Number.isFinite(leaseExp) && leaseExp > 0 && nowMs > leaseExp) {
+    return {
+      valid: false,
+      errorCode: 'LEASE_EXPIRED',
+      reason: '离线租约已超过 30 天续期窗口，请联网同步刷新授权',
+      payload,
+    };
+  }
+
   return {
     valid: true,
     verifiedBySignature: true,
@@ -354,11 +476,17 @@ function timingSafeTokenMatch(provided, expected) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function extractAdminToken(req) {
+function extractBearerToken(req) {
   const auth = String(req.headers.authorization || '').trim();
   if (auth.toLowerCase().startsWith('bearer ')) {
     return auth.slice(7).trim();
   }
+  return '';
+}
+
+function extractAdminToken(req) {
+  const bearer = extractBearerToken(req);
+  if (bearer) return bearer;
   const headerToken = req.headers['x-admin-token'];
   if (typeof headerToken === 'string' && headerToken.trim()) {
     return headerToken.trim();
@@ -366,36 +494,376 @@ function extractAdminToken(req) {
   return '';
 }
 
+export function verifyWebhookHmacSignature(rawBodyBuffer, signatureHeader, secret) {
+  if (!secret || !signatureHeader) return false;
+  const trimmed = String(signatureHeader).trim();
+  const providedHex = trimmed.toLowerCase().startsWith('sha256=') ? trimmed.slice(7).trim() : trimmed;
+  if (!/^[a-fA-F0-9]{64}$/.test(providedHex)) return false;
+  const expectedHex = crypto.createHmac('sha256', String(secret)).update(rawBodyBuffer).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(providedHex, 'hex'), Buffer.from(expectedHex, 'hex'));
+}
+
+export function isAllowedCorsOrigin(origin, extraOrigins = []) {
+  const trimmed = String(origin || '').trim();
+  if (!trimmed || /[\r\n\0\\]/.test(trimmed)) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (
+    !parsed.protocol ||
+    !parsed.host ||
+    parsed.username ||
+    parsed.password ||
+    (parsed.pathname !== '' && parsed.pathname !== '/') ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'https://fwpt.cn' ||
+    lower === 'tauri://localhost' ||
+    lower === 'http://tauri.localhost' ||
+    lower === 'https://localhost'
+  ) {
+    return true;
+  }
+  if (parsed.protocol === 'http:') {
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return true;
+    }
+  }
+  for (const extra of extraOrigins) {
+    const cand = String(extra || '').trim().replace(/\/+$/, '').toLowerCase();
+    if (cand && cand === lower) return true;
+  }
+  return false;
+}
+
 /**
- * Atomic JSON file ledger for desktop licenses.
- * Never writes raw plaintext license codes, raw device IDs, or admin secrets to disk.
+ * Evaluates sliding-window unbind quota: max 2 unbinds / 30 days and max 6 unbinds / 365 days.
+ */
+export function evaluateUnbindQuota(unbindHistory, nowMs = Date.now()) {
+  const history = Array.isArray(unbindHistory)
+    ? unbindHistory
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n > 0 && nowMs - n < 365 * MS_PER_DAY)
+        .sort((a, b) => a - b)
+    : [];
+  const recent30d = history.filter((t) => nowMs - t < 30 * MS_PER_DAY);
+  const remaining30d = Math.max(0, UNBIND_LIMIT_30D - recent30d.length);
+  const remaining365d = Math.max(0, UNBIND_LIMIT_365D - history.length);
+
+  if (recent30d.length >= UNBIND_LIMIT_30D) {
+    const nextAvailableAt = recent30d[0] + 30 * MS_PER_DAY;
+    return {
+      allowed: false,
+      remaining30d: 0,
+      remaining365d,
+      max30d: UNBIND_LIMIT_30D,
+      max365d: UNBIND_LIMIT_365D,
+      nextAvailableAt,
+      prunedHistory: history,
+      reason: `近 30 天内换机解绑次数已达上限（${UNBIND_LIMIT_30D} 次），下次可解绑时间：${new Date(nextAvailableAt).toISOString().slice(0, 10)}`,
+    };
+  }
+  if (history.length >= UNBIND_LIMIT_365D) {
+    const nextAvailableAt = history[0] + 365 * MS_PER_DAY;
+    return {
+      allowed: false,
+      remaining30d,
+      remaining365d: 0,
+      max30d: UNBIND_LIMIT_30D,
+      max365d: UNBIND_LIMIT_365D,
+      nextAvailableAt,
+      prunedHistory: history,
+      reason: `近 365 天内换机解绑次数已达上限（${UNBIND_LIMIT_365D} 次），请联系客服 admin@fwpt.cn 协助处理`,
+    };
+  }
+  return {
+    allowed: true,
+    remaining30d,
+    remaining365d,
+    max30d: UNBIND_LIMIT_30D,
+    max365d: UNBIND_LIMIT_365D,
+    nextAvailableAt: 0,
+    prunedHistory: history,
+    reason: '',
+  };
+}
+
+/**
+ * RS256 JWKS verifier for FWPT OneID 2.0 access tokens.
+ */
+export class OneIdJwtVerifier {
+  constructor(options = {}) {
+    this.issuer = String(options.authIssuer || DEFAULT_AUTH_ISSUER).replace(/\/+$/, '');
+    this.jwksUrl = String(options.authJwksUrl || `${this.issuer}/.well-known/jwks.json`).trim();
+    this.allowedAudiences = new Set(
+      Array.isArray(options.authAllowedAudiences) && options.authAllowedAudiences.length > 0
+        ? options.authAllowedAudiences
+        : ['pinshot-desktop', 'fwpt-all']
+    );
+    this.jwksProvider = typeof options.jwksProvider === 'function' ? options.jwksProvider : null;
+    this.staticKeys = new Map();
+    if (options.authPublicKeys) {
+      const entries =
+        options.authPublicKeys instanceof Map
+          ? Array.from(options.authPublicKeys.entries())
+          : Object.entries(options.authPublicKeys);
+      for (const [kid, val] of entries) {
+        const keyObj = this._toPublicKeyObject(val);
+        if (keyObj) this.staticKeys.set(String(kid), keyObj);
+      }
+    }
+    this.cachedKeys = new Map();
+    this.cachedAt = 0;
+    this.lastForceRefreshAt = 0;
+    this.nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+  }
+
+  _toPublicKeyObject(val) {
+    if (!val) return null;
+    if (val instanceof crypto.KeyObject) return val;
+    if (typeof val === 'string' || Buffer.isBuffer(val)) {
+      return crypto.createPublicKey(val);
+    }
+    if (typeof val === 'object' && val.kty === 'RSA') {
+      return crypto.createPublicKey({ key: val, format: 'jwk' });
+    }
+    return null;
+  }
+
+  async _loadJwks(forceRefresh = false) {
+    const now = this.nowFn();
+    if (this.staticKeys.size > 0 && !this.jwksProvider) {
+      return this.staticKeys;
+    }
+    if (!forceRefresh && this.cachedKeys.size > 0 && now - this.cachedAt < JWKS_CACHE_TTL_MS) {
+      return this.cachedKeys;
+    }
+    if (forceRefresh && !this.jwksProvider && now - this.lastForceRefreshAt < 10_000 && this.cachedKeys.size > 0) {
+      return this.cachedKeys;
+    }
+    if (forceRefresh) {
+      this.lastForceRefreshAt = now;
+    }
+
+    let jwksDoc;
+    if (this.jwksProvider) {
+      jwksDoc = await this.jwksProvider();
+    } else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      try {
+        const resp = await fetch(this.jwksUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`JWKS HTTP ${resp.status}`);
+        }
+        jwksDoc = await resp.json();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const keys = Array.isArray(jwksDoc?.keys) ? jwksDoc.keys : [];
+    const nextMap = new Map(this.staticKeys);
+    for (const jwk of keys) {
+      if (!jwk || jwk.kty !== 'RSA') continue;
+      try {
+        const keyObj = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+        const kid = String(jwk.kid || 'default');
+        nextMap.set(kid, keyObj);
+      } catch {
+        // skip malformed JWK entry
+      }
+    }
+    if (nextMap.size === 0) {
+      throw new Error('JWKS 中未包含有效的 RSA 公钥');
+    }
+    this.cachedKeys = nextMap;
+    this.cachedAt = now;
+    return this.cachedKeys;
+  }
+
+  async verifyAccessToken(rawToken) {
+    const token = String(rawToken || '').trim();
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts.every((p) => p && BASE64URL_RE.test(p))) {
+      throw new Error('FWPT 账号令牌格式无效');
+    }
+    const [headerB64, payloadB64, sigB64] = parts;
+
+    let header;
+    let payload;
+    try {
+      header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+      payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    } catch {
+      throw new Error('FWPT 账号令牌解码失败');
+    }
+
+    if (!header || header.alg !== 'RS256') {
+      throw new Error('不支持的 JWT 签名算法（仅接受 RS256）');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('FWPT 账号令牌载荷无效');
+    }
+
+    const iss = String(payload.iss || '').replace(/\/+$/, '');
+    if (iss !== this.issuer) {
+      throw new Error('FWPT 账号令牌签发方不匹配');
+    }
+
+    const sub = String(payload.sub || '').trim();
+    if (!sub) {
+      throw new Error('FWPT 账号令牌缺少用户标识 sub');
+    }
+
+    const nowSec = Math.floor(this.nowFn() / 1000);
+    const exp = Number(payload.exp);
+    if (!Number.isFinite(exp) || nowSec > exp + 10) {
+      throw new Error('FWPT 账号登录态已过期，请重新登录或刷新');
+    }
+    if (payload.nbf !== undefined) {
+      const nbf = Number(payload.nbf);
+      if (!Number.isFinite(nbf) || nowSec + 10 < nbf) {
+        throw new Error('FWPT 账号令牌尚未生效');
+      }
+    }
+
+    const audList = Array.isArray(payload.aud)
+      ? payload.aud.map((a) => String(a))
+      : typeof payload.aud === 'string'
+        ? [payload.aud]
+        : [];
+    const audOk = audList.some((a) => this.allowedAudiences.has(a));
+    if (!audOk) {
+      throw new Error('FWPT 账号令牌受众（aud）未授权访问瞬贴服务');
+    }
+
+    const kid = String(header.kid || '').trim();
+    let keys = await this._loadJwks(false);
+    let pubKey = kid ? keys.get(kid) : keys.size === 1 ? Array.from(keys.values())[0] : null;
+    if (!pubKey && kid) {
+      keys = await this._loadJwks(true);
+      pubKey = keys.get(kid);
+    }
+    if (!pubKey) {
+      throw new Error('无法匹配 FWPT JWKS 验签公钥');
+    }
+
+    const sigBytes = Buffer.from(sigB64, 'base64url');
+    const verified = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+      pubKey,
+      sigBytes
+    );
+    if (!verified) {
+      throw new Error('FWPT 账号令牌 RS256 签名验证失败');
+    }
+
+    return {
+      sub,
+      name: String(payload.name || '').trim(),
+      email: String(payload.email || '').trim(),
+      role: String(payload.role || 'user').trim(),
+      clientId: String(payload.client_id || '').trim(),
+      exp,
+    };
+  }
+}
+
+class SlidingWindowRateLimiter {
+  constructor(nowFn) {
+    this.nowFn = nowFn;
+    this.buckets = new Map();
+    this.opsSinceSweep = 0;
+  }
+
+  check(key, limit, windowMs = 60_000) {
+    if (!limit || limit <= 0) {
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    const now = this.nowFn();
+    const cutoff = now - windowMs;
+    const arr = (this.buckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (arr.length >= limit) {
+      this.buckets.set(key, arr);
+      const retryAfterSec = Math.max(1, Math.ceil((arr[0] + windowMs - now) / 1000));
+      return { allowed: false, retryAfterSec };
+    }
+    arr.push(now);
+    this.buckets.set(key, arr);
+
+    this.opsSinceSweep++;
+    if (this.opsSinceSweep >= 256) {
+      this.opsSinceSweep = 0;
+      for (const [k, list] of this.buckets.entries()) {
+        const fresh = list.filter((ts) => ts > cutoff);
+        if (fresh.length === 0) {
+          this.buckets.delete(k);
+        } else {
+          this.buckets.set(k, fresh);
+        }
+      }
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+}
+
+/**
+ * Atomic JSON file ledger for desktop licenses & checkout orders.
+ * Never writes raw plaintext license codes, raw device IDs, raw purchase tokens, or admin secrets to disk.
  */
 export class LicenseLedgerStore {
   constructor(storePath) {
     this.storePath = path.resolve(storePath);
     this.records = new Map(); // licenseId -> record
     this.codeHashIndex = new Map(); // codeHash -> licenseId
+    this.orders = new Map(); // orderId -> order
+    this.huaweiPurchaseIndex = new Map(); // purchaseTokenHash -> licenseId
     this.load();
   }
 
   load() {
     this.records.clear();
     this.codeHashIndex.clear();
+    this.orders.clear();
+    this.huaweiPurchaseIndex.clear();
     if (!fs.existsSync(this.storePath)) {
       return;
     }
     const raw = fs.readFileSync(this.storePath, 'utf8').trim();
     if (!raw) return;
     const parsed = JSON.parse(raw);
+
     const list = Array.isArray(parsed?.records) ? parsed.records : [];
     for (const rec of list) {
       if (!rec || typeof rec !== 'object' || !rec.licenseId) continue;
+      const tier = normalizeTier(rec.tier) || 'pro_lifetime';
+      const planScope = normalizePlanScope(
+        rec.planScope || (String(rec.productId || '').includes('.all.') ? 'all_platforms' : 'desktop')
+      );
       const normalized = {
         licenseId: String(rec.licenseId),
         codeHash: String(rec.codeHash || ''),
         codeMasked: String(rec.codeMasked || '****'),
-        productId: String(rec.productId || PRODUCT_ID_LIFETIME),
-        tier: normalizeTier(rec.tier) || 'pro_lifetime',
+        productId: String(rec.productId || productIdForTier(tier, planScope)),
+        tier,
+        planScope,
+        accountId: String(rec.accountId || '').trim(),
+        source: ['manual', 'order', 'huawei_iap'].includes(rec.source) ? rec.source : 'manual',
         issuedAt: Number(rec.issuedAt || 0),
         expiresAt: Number(rec.expiresAt || 0),
         maxDevices: Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(rec.maxDevices || DEFAULT_MAX_DEVICES)))),
@@ -406,21 +874,60 @@ export class LicenseLedgerStore {
                 deviceIdHash: d.deviceIdHash,
                 deviceIdMasked: String(d.deviceIdMasked || '****'),
                 deviceLabel: String(d.deviceLabel || '').slice(0, 64),
+                platform: String(d.platform || '').slice(0, 32),
                 activatedAt: Number(d.activatedAt || 0),
                 lastSeenAt: Number(d.lastSeenAt || d.activatedAt || 0),
               }))
+          : [],
+        unbindHistory: Array.isArray(rec.unbindHistory)
+          ? rec.unbindHistory.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
           : [],
         status: rec.status === 'revoked' ? 'revoked' : 'active',
         revokedAt: Number(rec.revokedAt || 0),
         revokedReason: String(rec.revokedReason || ''),
         licenseeHint: String(rec.licenseeHint || ''),
         orderRefMasked: String(rec.orderRefMasked || ''),
+        orderId: String(rec.orderId || ''),
+        huaweiPurchaseHash: String(rec.huaweiPurchaseHash || ''),
         updatedAt: Number(rec.updatedAt || rec.issuedAt || 0),
       };
       this.records.set(normalized.licenseId, normalized);
       if (normalized.codeHash) {
         this.codeHashIndex.set(normalized.codeHash, normalized.licenseId);
       }
+      if (normalized.huaweiPurchaseHash) {
+        this.huaweiPurchaseIndex.set(normalized.huaweiPurchaseHash, normalized.licenseId);
+      }
+    }
+
+    const orderList = Array.isArray(parsed?.orders) ? parsed.orders : [];
+    for (const ord of orderList) {
+      if (!ord || typeof ord !== 'object' || !ord.orderId) continue;
+      const normalizedOrder = {
+        orderId: String(ord.orderId),
+        accountId: String(ord.accountId || ''),
+        accountNameMasked: String(ord.accountNameMasked || ''),
+        planId: String(ord.planId || ''),
+        planName: String(ord.planName || ''),
+        productId: String(ord.productId || ''),
+        tier: normalizeTier(ord.tier) || 'pro_lifetime',
+        planScope: normalizePlanScope(ord.planScope),
+        maxDevices: Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(ord.maxDevices || DEFAULT_MAX_DEVICES)))),
+        durationDays: Math.max(0, Math.trunc(Number(ord.durationDays || 0))),
+        amountFen: Math.max(0, Math.trunc(Number(ord.amountFen || 0))),
+        amountYuan: Number(ord.amountYuan || 0),
+        currency: String(ord.currency || 'CNY'),
+        payChannel: ord.payChannel === 'alipay' ? 'alipay' : 'wechat',
+        status: ['pending', 'paid', 'refunded', 'cancelled'].includes(ord.status) ? ord.status : 'pending',
+        createdAt: Number(ord.createdAt || 0),
+        paidAt: Number(ord.paidAt || 0),
+        refundedAt: Number(ord.refundedAt || 0),
+        externalTxnIdMasked: String(ord.externalTxnIdMasked || ''),
+        licenseId: String(ord.licenseId || ''),
+        codeMasked: String(ord.codeMasked || ''),
+        updatedAt: Number(ord.updatedAt || ord.createdAt || 0),
+      };
+      this.orders.set(normalizedOrder.orderId, normalizedOrder);
     }
   }
 
@@ -428,10 +935,11 @@ export class LicenseLedgerStore {
     const dir = path.dirname(this.storePath);
     fs.mkdirSync(dir, { recursive: true });
     const payload = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       serverVersion: SERVER_VERSION,
       updatedAt: Date.now(),
       records: Array.from(this.records.values()),
+      orders: Array.from(this.orders.values()),
     };
     const serialized = `${JSON.stringify(payload, null, 2)}\n`;
     const tmpPath = `${this.storePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -439,7 +947,6 @@ export class LicenseLedgerStore {
     try {
       fs.renameSync(tmpPath, this.storePath);
     } catch (err) {
-      // Windows antivirus / lock fallback
       try {
         fs.copyFileSync(tmpPath, this.storePath);
       } finally {
@@ -459,6 +966,10 @@ export class LicenseLedgerStore {
     return this.records.size;
   }
 
+  orderCount() {
+    return this.orders.size;
+  }
+
   getById(licenseId) {
     return this.records.get(String(licenseId || '').trim()) || null;
   }
@@ -471,28 +982,106 @@ export class LicenseLedgerStore {
     return id ? this.records.get(id) || null : null;
   }
 
+  getByHuaweiPurchaseHash(purchaseHash) {
+    const id = this.huaweiPurchaseIndex.get(String(purchaseHash || ''));
+    return id ? this.records.get(id) || null : null;
+  }
+
+  listByAccountId(accountId) {
+    const sub = String(accountId || '').trim();
+    if (!sub) return [];
+    const list = [];
+    for (const rec of this.records.values()) {
+      if (rec.accountId === sub) {
+        list.push(rec);
+      }
+    }
+    return list;
+  }
+
   upsert(record) {
     this.records.set(record.licenseId, record);
     if (record.codeHash) {
       this.codeHashIndex.set(record.codeHash, record.licenseId);
     }
+    if (record.huaweiPurchaseHash) {
+      this.huaweiPurchaseIndex.set(record.huaweiPurchaseHash, record.licenseId);
+    }
     this.saveAtomic();
     return record;
   }
+
+  getOrderById(orderId) {
+    return this.orders.get(String(orderId || '').trim()) || null;
+  }
+
+  listOrdersByAccountId(accountId, limit = 20) {
+    const sub = String(accountId || '').trim();
+    if (!sub) return [];
+    return Array.from(this.orders.values())
+      .filter((o) => o.accountId === sub)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+  }
+
+  upsertOrder(order) {
+    this.orders.set(order.orderId, order);
+    this.saveAtomic();
+    return order;
+  }
 }
 
-function sendJson(res, statusCode, body) {
-  const payload = JSON.stringify(body);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(payload, 'utf8'),
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
+function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
+  const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+  const expired = record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt);
+  const status = record.status === 'revoked' ? 'revoked' : expired ? 'expired' : 'active';
+  return {
+    licenseId: record.licenseId,
+    codeMasked: record.codeMasked,
+    productId: record.productId,
+    tier: record.tier,
+    planScope: record.planScope || 'desktop',
+    status,
+    issuedAt: record.issuedAt,
+    expiresAt: record.expiresAt,
+    maxDevices: record.maxDevices,
+    activeDevicesCount: record.activeDevices.length,
+    remainingUnbinds30d: quota.remaining30d,
+    maxUnbinds30d: UNBIND_LIMIT_30D,
+    devices: record.activeDevices.map((d) => ({
+      deviceIdHash: d.deviceIdHash,
+      deviceIdMasked: d.deviceIdMasked,
+      deviceLabel: d.deviceLabel,
+      platform: d.platform || '',
+      activatedAt: d.activatedAt,
+      lastSeenAt: d.lastSeenAt,
+      isCurrentDevice: Boolean(currentDeviceHash && d.deviceIdHash === currentDeviceHash),
+    })),
+  };
+}
+
+function rankLicenseForAutoActivate(record) {
+  const tierScore = record.tier === 'pro_lifetime' ? 200 : 100;
+  const scopeScore = record.planScope === 'all_platforms' ? 20 : 10;
+  return tierScore + scopeScore;
+}
+
+function selectBestActiveLicense(records, nowMs) {
+  const eligible = records.filter((rec) => {
+    if (rec.status !== 'active') return false;
+    if (rec.tier === 'pro_yearly' && (rec.expiresAt <= 0 || nowMs > rec.expiresAt)) return false;
+    return true;
   });
-  res.end(payload);
+  eligible.sort((a, b) => {
+    const rankDiff = rankLicenseForAutoActivate(b) - rankLicenseForAutoActivate(a);
+    if (rankDiff !== 0) return rankDiff;
+    if (b.expiresAt !== a.expiresAt) return b.expiresAt - a.expiresAt;
+    return b.issuedAt - a.issuedAt;
+  });
+  return eligible[0] || null;
 }
 
-function readJsonBody(req) {
+function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -516,27 +1105,7 @@ function readJsonBody(req) {
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolve({});
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          const err = new Error('JSON body must be an object');
-          err.statusCode = 400;
-          err.errorCode = 'INVALID_JSON';
-          reject(err);
-          return;
-        }
-        resolve(parsed);
-      } catch {
-        const err = new Error('Invalid JSON request body');
-        err.statusCode = 400;
-        err.errorCode = 'INVALID_JSON';
-        reject(err);
-      }
+      resolve(Buffer.concat(chunks));
     });
 
     req.on('error', (err) => {
@@ -547,8 +1116,29 @@ function readJsonBody(req) {
   });
 }
 
+function parseJsonObjectBuffer(rawBuf) {
+  const raw = rawBuf.toString('utf8').trim();
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const err = new Error('Invalid JSON request body');
+    err.statusCode = 400;
+    err.errorCode = 'INVALID_JSON';
+    throw err;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('JSON body must be an object');
+    err.statusCode = 400;
+    err.errorCode = 'INVALID_JSON';
+    throw err;
+  }
+  return parsed;
+}
+
 /**
- * Creates a configured PinShot Desktop Ed25519 license HTTP server instance.
+ * Creates a configured PinShot Desktop unified license & order HTTP server instance.
  * Exported for both production launch and isolated unit/integration tests.
  */
 export function createLicenseServer(options = {}) {
@@ -565,21 +1155,90 @@ export function createLicenseServer(options = {}) {
   }
 
   const adminToken = String(options.adminToken || '').trim();
+  const paymentWebhookSecret = String(options.paymentWebhookSecret || '').trim();
+  const trustProxy = Boolean(options.trustProxy ?? process.env.PINSHOT_TRUST_PROXY === '1');
+  const extraCorsOrigins = Array.isArray(options.corsOrigins)
+    ? options.corsOrigins
+    : String(process.env.PINSHOT_CORS_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
   const storePath = options.storePath || path.join(__dirname, 'data', 'licenses.json');
   const store = new LicenseLedgerStore(storePath);
 
+  const jwtVerifier = new OneIdJwtVerifier({
+    authIssuer: options.authIssuer || process.env.PINSHOT_AUTH_ISSUER || DEFAULT_AUTH_ISSUER,
+    authJwksUrl: options.authJwksUrl || process.env.PINSHOT_AUTH_JWKS_URL || undefined,
+    authAllowedAudiences: options.authAllowedAudiences,
+    jwksProvider: options.jwksProvider,
+    authPublicKeys: options.authPublicKeys,
+    now: nowFn,
+  });
+
+  const rateLimiter = new SlidingWindowRateLimiter(nowFn);
+  const rateLimits = {
+    generalPerMin: options.disableRateLimit ? 0 : (options.rateLimits?.generalPerMin ?? 60),
+    sensitivePerMin: options.disableRateLimit ? 0 : (options.rateLimits?.sensitivePerMin ?? 12),
+  };
+
+  let mutationQueue = Promise.resolve();
+  function serializeMutation(fn) {
+    const run = mutationQueue.then(fn, fn);
+    mutationQueue = run.catch(() => {});
+    return run;
+  }
+
+  function applyCorsHeaders(req, headers) {
+    const origin = String(req.headers.origin || '').trim();
+    if (origin && isAllowedCorsOrigin(origin, extraCorsOrigins)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Vary'] = 'Origin';
+      headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+      headers['Access-Control-Allow-Headers'] =
+        'Authorization, Content-Type, X-Admin-Token, X-PinShot-Signature, X-PinShot-Device-Id';
+      headers['Access-Control-Max-Age'] = '600';
+    }
+  }
+
+  function sendJson(req, res, statusCode, body, extraHeaders = {}) {
+    const payload = JSON.stringify(body);
+    const headers = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(payload, 'utf8'),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extraHeaders,
+    };
+    applyCorsHeaders(req, headers);
+    res.writeHead(statusCode, headers);
+    res.end(payload);
+  }
+
+  function resolveClientIp(req) {
+    if (trustProxy) {
+      const realIp = String(req.headers['x-real-ip'] || '').trim();
+      if (realIp) return realIp;
+      const xff = String(req.headers['x-forwarded-for'] || '').trim();
+      if (xff) return xff.split(',')[0].trim();
+    }
+    return String(req.socket?.remoteAddress || '127.0.0.1');
+  }
+
+  function isAdminRequest(req) {
+    return Boolean(adminToken && timingSafeTokenMatch(extractAdminToken(req), adminToken));
+  }
+
   function requireAdmin(req, res) {
     if (!adminToken) {
-      sendJson(res, 503, {
+      sendJson(req, res, 503, {
         ok: false,
         errorCode: 'ADMIN_NOT_CONFIGURED',
         error: '服务端未配置 PINSHOT_ADMIN_TOKEN，管理接口已安全关闭',
       });
       return false;
     }
-    const provided = extractAdminToken(req);
-    if (!timingSafeTokenMatch(provided, adminToken)) {
-      sendJson(res, 401, {
+    if (!isAdminRequest(req)) {
+      sendJson(req, res, 401, {
         ok: false,
         errorCode: 'UNAUTHORIZED',
         error: '管理员凭据无效或缺失',
@@ -589,29 +1248,307 @@ export function createLicenseServer(options = {}) {
     return true;
   }
 
+  async function requireOneIdUser(req, res) {
+    const bearer = extractBearerToken(req);
+    if (!bearer) {
+      sendJson(req, res, 401, {
+        ok: false,
+        errorCode: 'AUTH_REQUIRED',
+        error: '请先登录 FWPT 账号后再继续操作',
+      });
+      return null;
+    }
+    try {
+      return await jwtVerifier.verifyAccessToken(bearer);
+    } catch (err) {
+      sendJson(req, res, 401, {
+        ok: false,
+        errorCode: 'INVALID_ACCESS_TOKEN',
+        error: err.message || 'FWPT 账号令牌无效或已过期',
+      });
+      return null;
+    }
+  }
+
+  function confirmOrderAndMintLicense(order, externalTxnId, nowMs) {
+    if (order.status === 'refunded') {
+      return {
+        statusCode: 409,
+        body: {
+          ok: false,
+          errorCode: 'ORDER_REFUNDED',
+          error: '该订单已办理退款，不可重复确认',
+          order,
+        },
+      };
+    }
+
+    if (order.status === 'paid' && order.licenseId) {
+      const existing = store.getById(order.licenseId);
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          idempotent: true,
+          order,
+          license: existing ? summarizeLicenseForAccount(existing, '', nowMs) : null,
+        },
+      };
+    }
+
+    const licenseId = generateLicenseId(nowMs);
+    const normCode = generateLicenseCode();
+    const expiresAt =
+      order.tier === 'pro_yearly' && order.durationDays > 0
+        ? nowMs + order.durationDays * MS_PER_DAY
+        : 0;
+
+    const record = {
+      licenseId,
+      codeHash: sha256Hex(normCode),
+      codeMasked: maskSensitiveId(normCode),
+      productId: order.productId,
+      tier: order.tier,
+      planScope: order.planScope || 'desktop',
+      accountId: order.accountId,
+      source: 'order',
+      issuedAt: nowMs,
+      expiresAt,
+      maxDevices: order.maxDevices,
+      activeDevices: [],
+      unbindHistory: [],
+      status: 'active',
+      revokedAt: 0,
+      revokedReason: '',
+      licenseeHint: order.accountNameMasked || '',
+      orderRefMasked: maskSensitiveId(order.orderId),
+      orderId: order.orderId,
+      huaweiPurchaseHash: '',
+      updatedAt: nowMs,
+    };
+
+    order.status = 'paid';
+    order.paidAt = nowMs;
+    order.externalTxnIdMasked = externalTxnId ? maskSensitiveId(externalTxnId) : order.externalTxnIdMasked;
+    order.licenseId = record.licenseId;
+    order.codeMasked = record.codeMasked;
+    order.updatedAt = nowMs;
+
+    store.records.set(record.licenseId, record);
+    store.codeHashIndex.set(record.codeHash, record.licenseId);
+    store.orders.set(order.orderId, order);
+    store.saveAtomic();
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        idempotent: false,
+        order,
+        license: summarizeLicenseForAccount(record, '', nowMs),
+        licenseCode: normCode,
+      },
+    };
+  }
+
+  function refundOrderAndRevokeLicense(order, reason, nowMs) {
+    order.status = 'refunded';
+    order.refundedAt = nowMs;
+    order.updatedAt = nowMs;
+
+    let revokedLicenseId = '';
+    if (order.licenseId) {
+      const record = store.getById(order.licenseId);
+      if (record) {
+        record.status = 'revoked';
+        record.revokedAt = nowMs;
+        record.revokedReason = reason || 'payment_refund';
+        record.activeDevices = [];
+        record.updatedAt = nowMs;
+        store.records.set(record.licenseId, record);
+        revokedLicenseId = record.licenseId;
+      }
+    }
+    store.orders.set(order.orderId, order);
+    store.saveAtomic();
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        refunded: true,
+        order,
+        revokedLicenseId,
+      },
+    };
+  }
+
+  const sensitiveRoutes = new Set([
+    '/api/v1/license/activate',
+    '/api/v1/license/deactivate',
+    '/api/v1/account/claim-code',
+    '/api/v1/account/activate-device',
+    '/api/v1/account/unbind-device',
+    '/api/v1/orders/create',
+  ]);
+
   async function handleRequest(req, res) {
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const pathname = parsedUrl.pathname;
+    const pathname = parsedUrl.pathname.replace(/\/+$/, '') || '/';
     const method = (req.method || 'GET').toUpperCase();
 
-    if (pathname === '/healthz') {
-      if (method !== 'GET') {
-        sendJson(res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+    if (method === 'OPTIONS') {
+      const headers = { 'Cache-Control': 'no-store' };
+      applyCorsHeaders(req, headers);
+      res.writeHead(204, headers);
+      res.end();
+      return;
+    }
+
+    // Per-IP sliding-window rate limit (bypassed for /healthz and admin requests)
+    if (pathname !== '/healthz' && !isAdminRequest(req)) {
+      const ip = resolveClientIp(req);
+      const gen = rateLimiter.check(`gen:${ip}`, rateLimits.generalPerMin);
+      if (!gen.allowed) {
+        sendJson(
+          req,
+          res,
+          429,
+          { ok: false, errorCode: 'RATE_LIMITED', error: '请求过于频繁，请稍后再试' },
+          { 'Retry-After': String(gen.retryAfterSec) }
+        );
         return;
       }
-      sendJson(res, 200, {
+      if (sensitiveRoutes.has(pathname)) {
+        const sens = rateLimiter.check(`sens:${ip}`, rateLimits.sensitivePerMin);
+        if (!sens.allowed) {
+          sendJson(
+            req,
+            res,
+            429,
+            { ok: false, errorCode: 'RATE_LIMITED', error: '操作过于频繁，请 1 分钟后再试' },
+            { 'Retry-After': String(sens.retryAfterSec) }
+          );
+          return;
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /healthz
+    // ------------------------------------------------------------------------
+    if (pathname === '/healthz') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      sendJson(req, res, 200, {
         ok: true,
         service: 'pinshot-desktop-license-server',
         version: SERVER_VERSION,
         publicKeyHex: keypair.publicKeyHex,
         publicKeyBase64: keypair.publicKeyBase64,
         recordCount: store.size(),
+        orderCount: store.orderCount(),
         uptimeSec: Math.max(0, Math.floor((nowFn() - startedAt) / 1000)),
       });
       return;
     }
 
+    // ------------------------------------------------------------------------
+    // GET /api/v1/plans
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/plans') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      sendJson(req, res, 200, {
+        ok: true,
+        currency: 'CNY',
+        leaseDays: LEASE_DURATION_DAYS,
+        unbindLimit30d: UNBIND_LIMIT_30D,
+        unbindLimit365d: UNBIND_LIMIT_365D,
+        plans: COMMERCIAL_PLANS,
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /api/v1/account/entitlements (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/account/entitlements') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const nowMs = nowFn();
+      const rawDeviceId = String(
+        parsedUrl.searchParams.get('deviceId') || req.headers['x-pinshot-device-id'] || ''
+      ).trim();
+      const currentDeviceHash = rawDeviceId ? sha256Hex(rawDeviceId) : '';
+      const licenses = store
+        .listByAccountId(user.sub)
+        .map((rec) => summarizeLicenseForAccount(rec, currentDeviceHash, nowMs));
+      const orders = store.listOrdersByAccountId(user.sub, 20);
+      sendJson(req, res, 200, {
+        ok: true,
+        profile: {
+          loggedIn: true,
+          sub: user.sub,
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          expiresAt: user.exp * 1000,
+        },
+        licenses,
+        orders,
+        unbindLimit30d: UNBIND_LIMIT_30D,
+        unbindLimit365d: UNBIND_LIMIT_365D,
+        syncedAt: nowMs,
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /api/v1/orders/:orderId (OneID owner or Admin Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname.startsWith('/api/v1/orders/') && pathname !== '/api/v1/orders/create' && pathname !== '/api/v1/orders/confirm') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      const orderId = decodeURIComponent(pathname.slice('/api/v1/orders/'.length)).trim();
+      const adminOk = isAdminRequest(req);
+      let user = null;
+      if (!adminOk) {
+        user = await requireOneIdUser(req, res);
+        if (!user) return;
+      }
+      const order = store.getOrderById(orderId);
+      if (!order) {
+        sendJson(req, res, 404, { ok: false, errorCode: 'ORDER_NOT_FOUND', error: '订单不存在' });
+        return;
+      }
+      if (!adminOk && order.accountId !== user.sub) {
+        sendJson(req, res, 403, { ok: false, errorCode: 'FORBIDDEN', error: '无权查看他人订单' });
+        return;
+      }
+      sendJson(req, res, 200, { ok: true, order });
+      return;
+    }
+
     const postRoutes = new Set([
+      '/api/v1/orders/create',
+      '/api/v1/orders/confirm',
+      '/api/v1/webhooks/payment',
+      '/api/v1/iap/huawei/sync',
+      '/api/v1/account/claim-code',
+      '/api/v1/account/activate-device',
+      '/api/v1/account/unbind-device',
+      '/api/v1/license/heartbeat',
       '/api/v1/license/issue',
       '/api/v1/license/activate',
       '/api/v1/license/deactivate',
@@ -619,19 +1556,21 @@ export function createLicenseServer(options = {}) {
       '/api/v1/license/verify',
     ]);
     if (!postRoutes.has(pathname)) {
-      sendJson(res, 404, { ok: false, errorCode: 'NOT_FOUND', error: '接口不存在' });
+      sendJson(req, res, 404, { ok: false, errorCode: 'NOT_FOUND', error: '接口不存在' });
       return;
     }
     if (method !== 'POST') {
-      sendJson(res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+      sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
       return;
     }
 
+    let rawBodyBuf;
     let body;
     try {
-      body = await readJsonBody(req);
+      rawBodyBuf = await readRawBody(req);
+      body = parseJsonObjectBuffer(rawBodyBuf);
     } catch (err) {
-      sendJson(res, err.statusCode || 400, {
+      sendJson(req, res, err.statusCode || 400, {
         ok: false,
         errorCode: err.errorCode || 'INVALID_JSON',
         error: err.message || '请求体解析失败',
@@ -639,7 +1578,685 @@ export function createLicenseServer(options = {}) {
       return;
     }
 
-    const nowMs = nowFn();
+    // ------------------------------------------------------------------------
+    // POST /api/v1/orders/create (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/orders/create') {
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const planId = String(body.planId || '').trim();
+      const payChannel = String(body.payChannel || '').trim().toLowerCase();
+      const plan = COMMERCIAL_PLANS_BY_ID.get(planId);
+      if (!plan) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_PLAN', error: '请选择有效的订阅或买断方案' });
+        return;
+      }
+      if (payChannel !== 'wechat' && payChannel !== 'alipay') {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_PAY_CHANNEL', error: '支付渠道必须为 wechat 或 alipay' });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const orderId = generateOrderId(nowMs);
+        const order = {
+          orderId,
+          accountId: user.sub,
+          accountNameMasked: maskSensitiveId(user.email || user.name || user.sub),
+          planId: plan.planId,
+          planName: plan.name,
+          productId: plan.productId,
+          tier: plan.tier,
+          planScope: plan.planScope,
+          maxDevices: plan.maxDevices,
+          durationDays: plan.durationDays,
+          amountFen: plan.priceFen,
+          amountYuan: plan.priceYuan,
+          currency: 'CNY',
+          payChannel,
+          status: 'pending',
+          createdAt: nowMs,
+          paidAt: 0,
+          refundedAt: 0,
+          externalTxnIdMasked: '',
+          licenseId: '',
+          codeMasked: '',
+          updatedAt: nowMs,
+        };
+        store.upsertOrder(order);
+        return {
+          statusCode: 201,
+          body: {
+            ok: true,
+            order: {
+              ...order,
+              paymentInstruction: `请扫码支付 ¥${plan.priceYuan} 并在转账备注中填写订单号 ${orderId}，核验完成后授权将自动写入您的 FWPT 账号`,
+            },
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/orders/confirm (Admin Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/orders/confirm') {
+      if (!requireAdmin(req, res)) return;
+      const orderId = String(body.orderId || '').trim();
+      const externalTxnId = String(body.externalTxnId || '').trim();
+      if (!orderId) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'orderId 为必填项' });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const order = store.getOrderById(orderId);
+        if (!order) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'ORDER_NOT_FOUND', error: '订单不存在' } };
+        }
+        return confirmOrderAndMintLicense(order, externalTxnId, nowFn());
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/webhooks/payment (HMAC X-PinShot-Signature or Admin Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/webhooks/payment') {
+      const sigHeader = req.headers['x-pinshot-signature'];
+      const hmacOk = paymentWebhookSecret && verifyWebhookHmacSignature(rawBodyBuf, sigHeader, paymentWebhookSecret);
+      const adminOk = isAdminRequest(req);
+      if (!hmacOk && !adminOk) {
+        sendJson(req, res, 401, {
+          ok: false,
+          errorCode: 'INVALID_WEBHOOK_SIGNATURE',
+          error: '支付回调签名校验失败',
+        });
+        return;
+      }
+      const event = String(body.event || '').trim().toLowerCase();
+      const orderId = String(body.orderId || '').trim();
+      const externalTxnId = String(body.externalTxnId || '').trim();
+      const reason = String(body.reason || 'payment_refund').trim().slice(0, 128);
+      if (!orderId || (event !== 'paid' && event !== 'refund')) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_WEBHOOK_PAYLOAD',
+          error: '回调必须提供 orderId 且 event 为 paid 或 refund',
+        });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const order = store.getOrderById(orderId);
+        if (!order) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'ORDER_NOT_FOUND', error: '订单不存在' } };
+        }
+        const nowMs = nowFn();
+        if (event === 'paid') {
+          return confirmOrderAndMintLicense(order, externalTxnId, nowMs);
+        }
+        return refundOrderAndRevokeLicense(order, reason, nowMs);
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/iap/huawei/sync (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/iap/huawei/sync') {
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const purchaseToken = String(body.purchaseToken || '').trim();
+      const productId = String(body.productId || '').trim();
+      const orderId = String(body.orderId || '').trim();
+      if (!purchaseToken || !productId) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'purchaseToken 与 productId 均为必填项',
+        });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const tokenHash = sha256Hex(purchaseToken);
+        const isAllPlatformsSku =
+          productId === PRODUCT_ID_ALL_LIFETIME ||
+          productId === PRODUCT_ID_ALL_YEARLY ||
+          productId.includes('.all.');
+
+        if (!isAllPlatformsSku) {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              synced: true,
+              crossPlatformGranted: false,
+              scope: 'harmony_iap_only',
+              purchaseRefMasked: maskSensitiveId(orderId || purchaseToken),
+              message:
+                '已登记华为应用市场鸿蒙端内购记录；鸿蒙单端内购遵循华为应用市场原生 IAP 规则，如需 Windows/macOS 桌面端授权请选择桌面版或全平台通享方案',
+            },
+          };
+        }
+
+        const existing = store.getByHuaweiPurchaseHash(tokenHash);
+        if (existing) {
+          if (existing.accountId && existing.accountId !== user.sub) {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                errorCode: 'IAP_ALREADY_CLAIMED',
+                error: '该华为应用市场购买凭证已关联至其他 FWPT 账号',
+              },
+            };
+          }
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              synced: true,
+              idempotent: true,
+              crossPlatformGranted: true,
+              scope: 'all_platforms',
+              license: summarizeLicenseForAccount(existing, '', nowMs),
+            },
+          };
+        }
+
+        const tier =
+          normalizeTier(body.tier) ||
+          (productId.includes('yearly') ? 'pro_yearly' : 'pro_lifetime');
+        const expiresAt =
+          tier === 'pro_yearly'
+            ? Math.max(nowMs + 365 * MS_PER_DAY, Math.trunc(Number(body.expiresAt || 0)))
+            : 0;
+        const licenseId = generateLicenseId(nowMs);
+        const normCode = generateLicenseCode();
+        const record = {
+          licenseId,
+          codeHash: sha256Hex(normCode),
+          codeMasked: maskSensitiveId(normCode),
+          productId: productIdForTier(tier, 'all_platforms'),
+          tier,
+          planScope: 'all_platforms',
+          accountId: user.sub,
+          source: 'huawei_iap',
+          issuedAt: nowMs,
+          expiresAt,
+          maxDevices: 5,
+          activeDevices: [],
+          unbindHistory: [],
+          status: 'active',
+          revokedAt: 0,
+          revokedReason: '',
+          licenseeHint: maskSensitiveId(user.email || user.name || user.sub),
+          orderRefMasked: maskSensitiveId(orderId || purchaseToken),
+          orderId: '',
+          huaweiPurchaseHash: tokenHash,
+          updatedAt: nowMs,
+        };
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            synced: true,
+            idempotent: false,
+            crossPlatformGranted: true,
+            scope: 'all_platforms',
+            license: summarizeLicenseForAccount(record, '', nowMs),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/account/claim-code (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/account/claim-code') {
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const rawCode = String(body.licenseCode ?? body.code ?? '').trim();
+      if (!rawCode) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: '请输入有效的授权码' });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getByLicenseCode(rawCode);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权码不存在或输入有误' },
+          };
+        }
+        if (record.status === 'revoked') {
+          return {
+            statusCode: 403,
+            body: { ok: false, errorCode: 'LICENSE_REVOKED', error: '该授权码已退款撤销，无法归集' },
+          };
+        }
+        if (record.accountId && record.accountId !== user.sub) {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              errorCode: 'LICENSE_ALREADY_CLAIMED',
+              error: '该授权码已绑定至其他 FWPT 账号，不可重复归集',
+            },
+          };
+        }
+        record.accountId = user.sub;
+        record.updatedAt = nowMs;
+        store.upsert(record);
+        const licenses = store
+          .listByAccountId(user.sub)
+          .map((r) => summarizeLicenseForAccount(r, '', nowMs));
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            claimed: true,
+            license: summarizeLicenseForAccount(record, '', nowMs),
+            licenses,
+            syncedAt: nowMs,
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/account/activate-device (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/account/activate-device') {
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const deviceId = String(body.deviceId || '').trim();
+      const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
+      const platform = String(body.platform || '').trim().slice(0, 32);
+      const requestedLicenseId = String(body.licenseId || '').trim();
+      if (!deviceId) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'deviceId 为必填项' });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const devHash = sha256Hex(deviceId);
+        const userRecords = store.listByAccountId(user.sub);
+
+        let target = null;
+        if (requestedLicenseId) {
+          target = userRecords.find((r) => r.licenseId === requestedLicenseId) || null;
+          if (!target) {
+            return {
+              statusCode: 404,
+              body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未在当前账号下找到指定授权' },
+            };
+          }
+          if (target.status === 'revoked') {
+            return {
+              statusCode: 403,
+              body: { ok: false, errorCode: 'LICENSE_REVOKED', error: '该授权已撤销' },
+            };
+          }
+          if (target.tier === 'pro_yearly' && (target.expiresAt <= 0 || nowMs > target.expiresAt)) {
+            return {
+              statusCode: 403,
+              body: { ok: false, errorCode: 'LICENSE_EXPIRED', error: '该按年订阅授权已过期' },
+            };
+          }
+        } else {
+          target = selectBestActiveLicense(userRecords, nowMs);
+        }
+
+        if (!target) {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              activated: false,
+              hasActiveLicense: false,
+              licenseToken: null,
+              licenses: userRecords.map((r) => summarizeLicenseForAccount(r, devHash, nowMs)),
+              syncedAt: nowMs,
+            },
+          };
+        }
+
+        const existingDev = target.activeDevices.find((d) => d.deviceIdHash === devHash);
+        if (existingDev) {
+          existingDev.lastSeenAt = nowMs;
+          if (deviceLabel) existingDev.deviceLabel = deviceLabel;
+          if (platform) existingDev.platform = platform;
+        } else {
+          if (target.activeDevices.length >= target.maxDevices) {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                errorCode: 'DEVICE_LIMIT_REACHED',
+                error: `当前授权已达到最大绑定设备数上限（${target.maxDevices} 台），请先远程解绑旧设备后再激活`,
+                licenseId: target.licenseId,
+                activeDeviceCount: target.activeDevices.length,
+                maxDevices: target.maxDevices,
+                licenses: userRecords.map((r) => summarizeLicenseForAccount(r, devHash, nowMs)),
+              },
+            };
+          }
+          target.activeDevices.push({
+            deviceIdHash: devHash,
+            deviceIdMasked: maskSensitiveId(deviceId),
+            deviceLabel,
+            platform,
+            activatedAt: nowMs,
+            lastSeenAt: nowMs,
+          });
+        }
+
+        target.updatedAt = nowMs;
+        store.upsert(target);
+
+        const leaseExpiresAt = computeLeaseExpiresAt(target, nowMs);
+        const signedToken = signLicenseToken(
+          {
+            licenseId: target.licenseId,
+            productId: target.productId,
+            tier: target.tier,
+            issuedAt: target.issuedAt,
+            expiresAt: target.expiresAt,
+            leaseExpiresAt,
+            planScope: target.planScope,
+            accountId: user.sub,
+            maxDevices: target.maxDevices,
+            deviceId,
+            licenseeHint: target.licenseeHint || undefined,
+          },
+          keypair.privateKey
+        );
+
+        const licenses = store
+          .listByAccountId(user.sub)
+          .map((r) => summarizeLicenseForAccount(r, devHash, nowMs));
+
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            activated: true,
+            hasActiveLicense: true,
+            licenseId: target.licenseId,
+            productId: target.productId,
+            tier: target.tier,
+            planScope: target.planScope,
+            issuedAt: target.issuedAt,
+            expiresAt: target.expiresAt,
+            leaseExpiresAt,
+            activeDeviceCount: target.activeDevices.length,
+            maxDevices: target.maxDevices,
+            licenseToken: signedToken,
+            token: signedToken,
+            licenses,
+            syncedAt: nowMs,
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/account/unbind-device (OneID Bearer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/account/unbind-device') {
+      const user = await requireOneIdUser(req, res);
+      if (!user) return;
+      const licenseId = String(body.licenseId || '').trim();
+      const rawHash = String(body.deviceIdHash || '').trim();
+      const rawDeviceId = String(body.deviceId || '').trim();
+      const targetHash = rawHash || (rawDeviceId ? sha256Hex(rawDeviceId) : '');
+      const currentDeviceId = String(body.currentDeviceId || req.headers['x-pinshot-device-id'] || '').trim();
+      const currentDeviceHash = currentDeviceId ? sha256Hex(currentDeviceId) : '';
+
+      if (!licenseId || !targetHash) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseId 与 deviceIdHash 均为必填项',
+        });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权记录不存在' } };
+        }
+        if (record.accountId !== user.sub) {
+          return { statusCode: 403, body: { ok: false, errorCode: 'FORBIDDEN', error: '无权操作他人账号下的授权' } };
+        }
+
+        const isBound = record.activeDevices.some((d) => d.deviceIdHash === targetHash);
+        if (!isBound) {
+          const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              removed: false,
+              licenseId: record.licenseId,
+              remainingUnbinds30d: quota.remaining30d,
+              maxUnbinds30d: UNBIND_LIMIT_30D,
+              licenses: store
+                .listByAccountId(user.sub)
+                .map((r) => summarizeLicenseForAccount(r, currentDeviceHash, nowMs)),
+              syncedAt: nowMs,
+            },
+          };
+        }
+
+        const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+        if (!quota.allowed) {
+          return {
+            statusCode: 429,
+            body: {
+              ok: false,
+              errorCode: 'UNBIND_RATE_LIMITED',
+              error: quota.reason,
+              nextAvailableAt: quota.nextAvailableAt,
+              remainingUnbinds30d: quota.remaining30d,
+              maxUnbinds30d: UNBIND_LIMIT_30D,
+            },
+          };
+        }
+
+        record.activeDevices = record.activeDevices.filter((d) => d.deviceIdHash !== targetHash);
+        record.unbindHistory = [...quota.prunedHistory, nowMs];
+        record.updatedAt = nowMs;
+        store.upsert(record);
+
+        const nextQuota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            removed: true,
+            licenseId: record.licenseId,
+            activeDeviceCount: record.activeDevices.length,
+            maxDevices: record.maxDevices,
+            remainingUnbinds30d: nextQuota.remaining30d,
+            maxUnbinds30d: UNBIND_LIMIT_30D,
+            licenses: store
+              .listByAccountId(user.sub)
+              .map((r) => summarizeLicenseForAccount(r, currentDeviceHash, nowMs)),
+            syncedAt: nowMs,
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/license/heartbeat (Rolling 30-day lease refresh / revoke)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/license/heartbeat') {
+      const rawToken = String(body.licenseToken ?? body.token ?? '').trim();
+      const deviceId = String(body.deviceId || '').trim();
+      const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
+      const platform = String(body.platform || '').trim().slice(0, 32);
+
+      if (!rawToken || !deviceId) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseToken 与 deviceId 均为必填项',
+        });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        // Allow expired 30-day lease tokens to reconnect and renew if still active & bound
+        const verified = verifyLicenseToken(rawToken, keypair.publicKey, {
+          deviceId,
+          nowMs,
+          ignoreLeaseExpiry: true,
+        });
+        if (!verified.valid) {
+          if (verified.errorCode === 'LICENSE_EXPIRED') {
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                action: 'revoke',
+                errorCode: 'LICENSE_EXPIRED',
+                reason: '按年订阅授权已过期，请续费后继续使用',
+              },
+            };
+          }
+          return {
+            statusCode: 401,
+            body: {
+              ok: false,
+              errorCode: verified.errorCode || 'INVALID_TOKEN',
+              error: verified.reason || '授权令牌签名校验失败',
+            },
+          };
+        }
+
+        const payload = verified.payload;
+        const record = store.getById(payload.licenseId);
+        if (!record) {
+          // Pure legacy offline token not tracked in online ledger: keep intact without revoking
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              action: 'keep',
+              leaseExpiresAt: Number(payload.leaseExpiresAt || 0),
+              reason: '离线独立签发令牌有效',
+            },
+          };
+        }
+
+        if (record.status === 'revoked') {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              action: 'revoke',
+              errorCode: 'LICENSE_REVOKED',
+              reason: record.revokedReason || '该授权已因退款或合规原因撤销',
+              licenseId: record.licenseId,
+            },
+          };
+        }
+
+        if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              action: 'revoke',
+              errorCode: 'LICENSE_EXPIRED',
+              reason: '按年订阅授权已过期，请续费',
+              licenseId: record.licenseId,
+            },
+          };
+        }
+
+        const devHash = sha256Hex(deviceId);
+        const bound = record.activeDevices.find((d) => d.deviceIdHash === devHash);
+        if (!bound) {
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              action: 'revoke',
+              errorCode: 'DEVICE_UNBOUND',
+              reason: '当前设备已在账号设备管理中远程解绑',
+              licenseId: record.licenseId,
+            },
+          };
+        }
+
+        bound.lastSeenAt = nowMs;
+        if (deviceLabel) bound.deviceLabel = deviceLabel;
+        if (platform) bound.platform = platform;
+        record.updatedAt = nowMs;
+        store.upsert(record);
+
+        const leaseExpiresAt = computeLeaseExpiresAt(record, nowMs);
+        const refreshedToken = signLicenseToken(
+          {
+            licenseId: record.licenseId,
+            productId: record.productId,
+            tier: record.tier,
+            issuedAt: record.issuedAt,
+            expiresAt: record.expiresAt,
+            leaseExpiresAt,
+            planScope: record.planScope,
+            accountId: record.accountId || undefined,
+            maxDevices: record.maxDevices,
+            deviceId,
+            licenseeHint: record.licenseeHint || undefined,
+          },
+          keypair.privateKey
+        );
+
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            action: 'refresh',
+            licenseId: record.licenseId,
+            tier: record.tier,
+            planScope: record.planScope,
+            leaseExpiresAt,
+            activeDeviceCount: record.activeDevices.length,
+            maxDevices: record.maxDevices,
+            licenseToken: refreshedToken,
+            token: refreshedToken,
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
 
     // ------------------------------------------------------------------------
     // POST /api/v1/license/issue (Admin Bearer protected)
@@ -647,9 +2264,10 @@ export function createLicenseServer(options = {}) {
     if (pathname === '/api/v1/license/issue') {
       if (!requireAdmin(req, res)) return;
 
-      const tier = normalizeTier(body.tier);
+      const plan = body.planId ? COMMERCIAL_PLANS_BY_ID.get(String(body.planId).trim()) : null;
+      const tier = plan ? plan.tier : normalizeTier(body.tier);
       if (!tier) {
-        sendJson(res, 400, {
+        sendJson(req, res, 400, {
           ok: false,
           errorCode: 'INVALID_TIER',
           error: 'tier 必须为 pro_lifetime（ProLifetime）或 pro_yearly（ProYearly）',
@@ -657,9 +2275,11 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
-      const maxDevicesRaw = body.maxDevices === undefined ? DEFAULT_MAX_DEVICES : Number(body.maxDevices);
+      const planScope = plan ? plan.planScope : normalizePlanScope(body.planScope);
+      const defaultDevices = plan ? plan.maxDevices : planScope === 'all_platforms' ? 5 : DEFAULT_MAX_DEVICES;
+      const maxDevicesRaw = body.maxDevices === undefined ? defaultDevices : Number(body.maxDevices);
       if (!Number.isInteger(maxDevicesRaw) || maxDevicesRaw < 1 || maxDevicesRaw > MAX_DEVICES_CAP) {
-        sendJson(res, 400, {
+        sendJson(req, res, 400, {
           ok: false,
           errorCode: 'INVALID_MAX_DEVICES',
           error: `maxDevices 必须为 1..=${MAX_DEVICES_CAP} 的整数`,
@@ -667,109 +2287,121 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
-      let expiresAt = 0;
-      if (tier === 'pro_yearly') {
-        if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
-          expiresAt = Math.trunc(Number(body.expiresAt));
-        } else if (body.durationDays !== undefined) {
-          const days = Number(body.durationDays);
-          if (!Number.isFinite(days) || days <= 0 || days > 3650) {
-            sendJson(res, 400, {
-              ok: false,
-              errorCode: 'INVALID_DURATION',
-              error: 'durationDays 必须在 1..=3650 之间',
-            });
-            return;
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        let expiresAt = 0;
+        if (tier === 'pro_yearly') {
+          if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
+            expiresAt = Math.trunc(Number(body.expiresAt));
+          } else if (body.durationDays !== undefined) {
+            const days = Number(body.durationDays);
+            if (!Number.isFinite(days) || days <= 0 || days > 3650) {
+              return {
+                statusCode: 400,
+                body: { ok: false, errorCode: 'INVALID_DURATION', error: 'durationDays 必须在 1..=3650 之间' },
+              };
+            }
+            expiresAt = nowMs + Math.trunc(days * MS_PER_DAY);
+          } else if (plan && plan.durationDays > 0) {
+            expiresAt = nowMs + plan.durationDays * MS_PER_DAY;
           }
-          expiresAt = nowMs + Math.trunc(days * MS_PER_DAY);
+          if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowMs) {
+            return {
+              statusCode: 400,
+              body: {
+                ok: false,
+                errorCode: 'MISSING_YEARLY_EXPIRY',
+                error: '按年订阅授权必须提供大于当前时间的 expiresAt（毫秒时间戳）或 durationDays',
+              },
+            };
+          }
         }
-        if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowMs) {
-          sendJson(res, 400, {
-            ok: false,
-            errorCode: 'MISSING_YEARLY_EXPIRY',
-            error: '按年订阅授权必须提供大于当前时间的 expiresAt（毫秒时间戳）或 durationDays',
-          });
-          return;
+
+        const licenseId = String(body.licenseId || '').trim() || generateLicenseId(nowMs);
+        if (store.getById(licenseId)) {
+          return {
+            statusCode: 409,
+            body: { ok: false, errorCode: 'DUPLICATE_LICENSE_ID', error: 'licenseId 已存在' },
+          };
         }
-      }
 
-      const licenseId = String(body.licenseId || '').trim() || generateLicenseId(nowMs);
-      if (store.getById(licenseId)) {
-        sendJson(res, 409, {
-          ok: false,
-          errorCode: 'DUPLICATE_LICENSE_ID',
-          error: 'licenseId 已存在',
-        });
-        return;
-      }
+        const rawCode = String(body.licenseCode || '').trim() || generateLicenseCode();
+        const normCode = normalizeLicenseCode(rawCode);
+        if (normCode.length < 8) {
+          return {
+            statusCode: 400,
+            body: { ok: false, errorCode: 'INVALID_LICENSE_CODE', error: 'licenseCode 长度不得少于 8 位' },
+          };
+        }
+        if (store.getByLicenseCode(normCode)) {
+          return {
+            statusCode: 409,
+            body: { ok: false, errorCode: 'DUPLICATE_LICENSE_CODE', error: 'licenseCode 已存在' },
+          };
+        }
 
-      const rawCode = String(body.licenseCode || '').trim() || generateLicenseCode();
-      const normCode = normalizeLicenseCode(rawCode);
-      if (normCode.length < 8) {
-        sendJson(res, 400, {
-          ok: false,
-          errorCode: 'INVALID_LICENSE_CODE',
-          error: 'licenseCode 长度不得少于 8 位',
-        });
-        return;
-      }
-      if (store.getByLicenseCode(normCode)) {
-        sendJson(res, 409, {
-          ok: false,
-          errorCode: 'DUPLICATE_LICENSE_CODE',
-          error: 'licenseCode 已存在',
-        });
-        return;
-      }
+        const productId = plan ? plan.productId : productIdForTier(tier, planScope);
+        const licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
+        const orderRefMasked = body.orderRef ? maskSensitiveId(body.orderRef) : '';
+        const accountId = String(body.accountId || '').trim();
 
-      const productId = productIdForTier(tier);
-      const licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
-      const orderRefMasked = body.orderRef ? maskSensitiveId(body.orderRef) : '';
-
-      const record = {
-        licenseId,
-        codeHash: sha256Hex(normCode),
-        codeMasked: maskSensitiveId(normCode),
-        productId,
-        tier,
-        issuedAt: nowMs,
-        expiresAt,
-        maxDevices: maxDevicesRaw,
-        activeDevices: [],
-        status: 'active',
-        revokedAt: 0,
-        revokedReason: '',
-        licenseeHint,
-        orderRefMasked,
-        updatedAt: nowMs,
-      };
-      store.upsert(record);
-
-      // Optional unbound offline token (for offline-only delivery when desired)
-      const offlineToken = signLicenseToken(
-        {
+        const record = {
           licenseId,
+          codeHash: sha256Hex(normCode),
+          codeMasked: maskSensitiveId(normCode),
           productId,
           tier,
+          planScope,
+          accountId,
+          source: 'manual',
           issuedAt: nowMs,
           expiresAt,
-          licenseeHint: licenseeHint || undefined,
-        },
-        keypair.privateKey
-      );
+          maxDevices: maxDevicesRaw,
+          activeDevices: [],
+          unbindHistory: [],
+          status: 'active',
+          revokedAt: 0,
+          revokedReason: '',
+          licenseeHint,
+          orderRefMasked,
+          orderId: '',
+          huaweiPurchaseHash: '',
+          updatedAt: nowMs,
+        };
+        store.upsert(record);
 
-      sendJson(res, 201, {
-        ok: true,
-        licenseId,
-        licenseCode: normCode,
-        productId,
-        tier,
-        issuedAt: nowMs,
-        expiresAt,
-        maxDevices: maxDevicesRaw,
-        offlineToken,
-        publicKeyHex: keypair.publicKeyHex,
+        const offlineToken = signLicenseToken(
+          {
+            licenseId,
+            productId,
+            tier,
+            issuedAt: nowMs,
+            expiresAt,
+            planScope,
+            maxDevices: maxDevicesRaw,
+            licenseeHint: licenseeHint || undefined,
+          },
+          keypair.privateKey
+        );
+
+        return {
+          statusCode: 201,
+          body: {
+            ok: true,
+            licenseId,
+            licenseCode: normCode,
+            productId,
+            tier,
+            planScope,
+            issuedAt: nowMs,
+            expiresAt,
+            maxDevices: maxDevicesRaw,
+            offlineToken,
+            publicKeyHex: keypair.publicKeyHex,
+          },
+        };
       });
+      sendJson(req, res, result.statusCode, result.body);
       return;
     }
 
@@ -780,9 +2412,10 @@ export function createLicenseServer(options = {}) {
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? body.code ?? '').trim();
       const deviceId = String(body.deviceId || '').trim();
       const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
+      const platform = String(body.platform || '').trim().slice(0, 32);
 
       if (!rawCode || !deviceId) {
-        sendJson(res, 400, {
+        sendJson(req, res, 400, {
           ok: false,
           errorCode: 'INVALID_REQUEST',
           error: 'licenseCode 与 deviceId 均为必填项',
@@ -790,93 +2423,111 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
-      const record = store.getByLicenseCode(rawCode);
-      if (!record) {
-        sendJson(res, 404, {
-          ok: false,
-          errorCode: 'LICENSE_NOT_FOUND',
-          error: '授权码不存在或输入有误',
-        });
-        return;
-      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getByLicenseCode(rawCode);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权码不存在或输入有误' },
+          };
+        }
+        if (record.status === 'revoked') {
+          return {
+            statusCode: 403,
+            body: {
+              ok: false,
+              errorCode: 'LICENSE_REVOKED',
+              error: '该授权码已因退款或合规原因撤销',
+              licenseId: record.licenseId,
+            },
+          };
+        }
+        if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
+          return {
+            statusCode: 403,
+            body: {
+              ok: false,
+              errorCode: 'LICENSE_EXPIRED',
+              error: '该按年订阅授权已过期，请续费后再激活',
+              licenseId: record.licenseId,
+              expiresAt: record.expiresAt,
+            },
+          };
+        }
 
-      if (record.status === 'revoked') {
-        sendJson(res, 403, {
-          ok: false,
-          errorCode: 'LICENSE_REVOKED',
-          error: '该授权码已因退款或合规原因撤销',
-          licenseId: record.licenseId,
-        });
-        return;
-      }
+        const devHash = sha256Hex(deviceId);
+        const existing = record.activeDevices.find((d) => d.deviceIdHash === devHash);
+        if (existing) {
+          existing.lastSeenAt = nowMs;
+          if (deviceLabel) existing.deviceLabel = deviceLabel;
+          if (platform) existing.platform = platform;
+        } else {
+          if (record.activeDevices.length >= record.maxDevices) {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                errorCode: 'DEVICE_LIMIT_REACHED',
+                error: `该授权码已达到最大激活设备数上限（${record.maxDevices} 台），请先在旧设备解绑后再激活`,
+                licenseId: record.licenseId,
+                activeDeviceCount: record.activeDevices.length,
+                maxDevices: record.maxDevices,
+              },
+            };
+          }
+          record.activeDevices.push({
+            deviceIdHash: devHash,
+            deviceIdMasked: maskSensitiveId(deviceId),
+            deviceLabel,
+            platform,
+            activatedAt: nowMs,
+            lastSeenAt: nowMs,
+          });
+        }
 
-      if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
-        sendJson(res, 403, {
-          ok: false,
-          errorCode: 'LICENSE_EXPIRED',
-          error: '该按年订阅授权已过期，请续费后再激活',
-          licenseId: record.licenseId,
-          expiresAt: record.expiresAt,
-        });
-        return;
-      }
+        record.updatedAt = nowMs;
+        store.upsert(record);
 
-      const devHash = sha256Hex(deviceId);
-      const existing = record.activeDevices.find((d) => d.deviceIdHash === devHash);
-      if (existing) {
-        existing.lastSeenAt = nowMs;
-        if (deviceLabel) existing.deviceLabel = deviceLabel;
-      } else {
-        if (record.activeDevices.length >= record.maxDevices) {
-          sendJson(res, 409, {
-            ok: false,
-            errorCode: 'DEVICE_LIMIT_REACHED',
-            error: `该授权码已达到最大激活设备数上限（${record.maxDevices} 台），请先在旧设备解绑后再激活`,
+        const leaseExpiresAt = computeLeaseExpiresAt(record, nowMs);
+        const signedToken = signLicenseToken(
+          {
             licenseId: record.licenseId,
+            productId: record.productId,
+            tier: record.tier,
+            issuedAt: record.issuedAt,
+            expiresAt: record.expiresAt,
+            leaseExpiresAt,
+            planScope: record.planScope,
+            accountId: record.accountId || undefined,
+            maxDevices: record.maxDevices,
+            deviceId,
+            licenseeHint: record.licenseeHint || undefined,
+          },
+          keypair.privateKey
+        );
+
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            activated: true,
+            licenseId: record.licenseId,
+            productId: record.productId,
+            tier: record.tier,
+            planScope: record.planScope,
+            issuedAt: record.issuedAt,
+            expiresAt: record.expiresAt,
+            leaseExpiresAt,
             activeDeviceCount: record.activeDevices.length,
             maxDevices: record.maxDevices,
-          });
-          return;
-        }
-        record.activeDevices.push({
-          deviceIdHash: devHash,
-          deviceIdMasked: maskSensitiveId(deviceId),
-          deviceLabel,
-          activatedAt: nowMs,
-          lastSeenAt: nowMs,
-        });
-      }
-
-      record.updatedAt = nowMs;
-      store.upsert(record);
-
-      const signedToken = signLicenseToken(
-        {
-          licenseId: record.licenseId,
-          productId: record.productId,
-          tier: record.tier,
-          issuedAt: record.issuedAt,
-          expiresAt: record.expiresAt,
-          deviceId,
-          licenseeHint: record.licenseeHint || undefined,
-        },
-        keypair.privateKey
-      );
-
-      sendJson(res, 200, {
-        ok: true,
-        activated: true,
-        licenseId: record.licenseId,
-        productId: record.productId,
-        tier: record.tier,
-        issuedAt: record.issuedAt,
-        expiresAt: record.expiresAt,
-        activeDeviceCount: record.activeDevices.length,
-        maxDevices: record.maxDevices,
-        licenseToken: signedToken,
-        token: signedToken,
-        offlineToken: signedToken,
+            licenseToken: signedToken,
+            token: signedToken,
+            offlineToken: signedToken,
+          },
+        };
       });
+      sendJson(req, res, result.statusCode, result.body);
       return;
     }
 
@@ -888,89 +2539,129 @@ export function createLicenseServer(options = {}) {
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? body.code ?? '').trim();
       const rawToken = String(body.licenseToken ?? body.token ?? '').trim();
       const rawLicenseId = String(body.licenseId || '').trim();
+      const isAdmin = isAdminRequest(req);
 
       if (!deviceId) {
-        sendJson(res, 400, {
-          ok: false,
-          errorCode: 'INVALID_REQUEST',
-          error: 'deviceId 为必填项',
-        });
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'deviceId 为必填项' });
         return;
       }
 
-      let record = null;
-      const isAdmin = Boolean(adminToken && timingSafeTokenMatch(extractAdminToken(req), adminToken));
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        let record = null;
+        const tokenCandidate =
+          rawToken && rawToken.startsWith(`${LICENSE_PREFIX}.`)
+            ? rawToken
+            : rawCode && rawCode.startsWith(`${LICENSE_PREFIX}.`)
+              ? rawCode
+              : '';
 
-      const tokenCandidate =
-        rawToken && rawToken.startsWith(`${LICENSE_PREFIX}.`)
-          ? rawToken
-          : rawCode && rawCode.startsWith(`${LICENSE_PREFIX}.`)
-            ? rawCode
-            : '';
-
-      if (tokenCandidate) {
-        const verified = verifyLicenseToken(tokenCandidate, keypair.publicKey, { deviceId, nowMs });
-        const tokenBoundDevice = String(verified.payload?.deviceId || '').trim();
-        if (
-          (!verified.valid && verified.errorCode !== 'LICENSE_EXPIRED') ||
-          (tokenBoundDevice && tokenBoundDevice !== deviceId)
-        ) {
-          sendJson(res, 401, {
-            ok: false,
-            errorCode: verified.errorCode || 'INVALID_TOKEN',
-            error: verified.reason || '授权令牌验签失败，无法解绑设备',
+        if (tokenCandidate) {
+          const verified = verifyLicenseToken(tokenCandidate, keypair.publicKey, {
+            deviceId,
+            nowMs,
+            ignoreLeaseExpiry: true,
           });
-          return;
+          const tokenBoundDevice = String(verified.payload?.deviceId || '').trim();
+          if (
+            (!verified.valid && verified.errorCode !== 'LICENSE_EXPIRED') ||
+            (tokenBoundDevice && tokenBoundDevice !== deviceId)
+          ) {
+            return {
+              statusCode: 401,
+              body: {
+                ok: false,
+                errorCode: verified.errorCode || 'INVALID_TOKEN',
+                error: verified.reason || '授权令牌验签失败，无法解绑设备',
+              },
+            };
+          }
+          record = store.getById(verified.payload?.licenseId);
+        } else if (rawCode) {
+          record = store.getByLicenseCode(rawCode);
+        } else if (rawLicenseId) {
+          if (!isAdmin) {
+            return {
+              statusCode: 401,
+              body: {
+                ok: false,
+                errorCode: 'AUTH_REQUIRED',
+                error: '仅凭 licenseId 解绑需要管理员鉴权，请提供 licenseCode 或已签发的 licenseToken',
+              },
+            };
+          }
+          record = store.getById(rawLicenseId);
+        } else {
+          return {
+            statusCode: 400,
+            body: { ok: false, errorCode: 'INVALID_REQUEST', error: '请提供 licenseCode 或已签发的 licenseToken' },
+          };
         }
-        record = store.getById(verified.payload?.licenseId);
-      } else if (rawCode) {
-        record = store.getByLicenseCode(rawCode);
-      } else if (rawLicenseId) {
+
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
+
+        const devHash = sha256Hex(deviceId);
+        const isBound = record.activeDevices.some((d) => d.deviceIdHash === devHash);
+        if (!isBound) {
+          const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              deactivated: true,
+              removed: false,
+              licenseId: record.licenseId,
+              activeDeviceCount: record.activeDevices.length,
+              maxDevices: record.maxDevices,
+              remainingUnbinds30d: quota.remaining30d,
+              maxUnbinds30d: UNBIND_LIMIT_30D,
+            },
+          };
+        }
+
+        const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+        if (!isAdmin && !quota.allowed) {
+          return {
+            statusCode: 429,
+            body: {
+              ok: false,
+              errorCode: 'UNBIND_RATE_LIMITED',
+              error: quota.reason,
+              nextAvailableAt: quota.nextAvailableAt,
+              remainingUnbinds30d: quota.remaining30d,
+              maxUnbinds30d: UNBIND_LIMIT_30D,
+            },
+          };
+        }
+
+        record.activeDevices = record.activeDevices.filter((d) => d.deviceIdHash !== devHash);
         if (!isAdmin) {
-          sendJson(res, 401, {
-            ok: false,
-            errorCode: 'AUTH_REQUIRED',
-            error: '仅凭 licenseId 解绑需要管理员鉴权，请提供 licenseCode 或已签发的 licenseToken',
-          });
-          return;
+          record.unbindHistory = [...quota.prunedHistory, nowMs];
         }
-        record = store.getById(rawLicenseId);
-      } else {
-        sendJson(res, 400, {
-          ok: false,
-          errorCode: 'INVALID_REQUEST',
-          error: '请提供 licenseCode 或已签发的 licenseToken',
-        });
-        return;
-      }
-
-      if (!record) {
-        sendJson(res, 404, {
-          ok: false,
-          errorCode: 'LICENSE_NOT_FOUND',
-          error: '未找到对应的授权记录',
-        });
-        return;
-      }
-
-      const devHash = sha256Hex(deviceId);
-      const before = record.activeDevices.length;
-      record.activeDevices = record.activeDevices.filter((d) => d.deviceIdHash !== devHash);
-      const removed = record.activeDevices.length < before;
-
-      if (removed) {
         record.updatedAt = nowMs;
         store.upsert(record);
-      }
 
-      sendJson(res, 200, {
-        ok: true,
-        deactivated: true,
-        removed,
-        licenseId: record.licenseId,
-        activeDeviceCount: record.activeDevices.length,
-        maxDevices: record.maxDevices,
+        const nextQuota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            deactivated: true,
+            removed: true,
+            licenseId: record.licenseId,
+            activeDeviceCount: record.activeDevices.length,
+            maxDevices: record.maxDevices,
+            remainingUnbinds30d: nextQuota.remaining30d,
+            maxUnbinds30d: UNBIND_LIMIT_30D,
+          },
+        };
       });
+      sendJson(req, res, result.statusCode, result.body);
       return;
     }
 
@@ -984,51 +2675,55 @@ export function createLicenseServer(options = {}) {
       const rawLicenseId = String(body.licenseId || '').trim();
       const reason = String(body.reason || 'refund_revoked').trim().slice(0, 128);
 
-      let record = null;
-      if (rawLicenseId) {
-        record = store.getById(rawLicenseId);
-      } else if (rawCode) {
-        record = store.getByLicenseCode(rawCode);
-      } else {
-        sendJson(res, 400, {
-          ok: false,
-          errorCode: 'INVALID_REQUEST',
-          error: '请提供 licenseId 或 licenseCode',
-        });
-        return;
-      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        let record = null;
+        if (rawLicenseId) {
+          record = store.getById(rawLicenseId);
+        } else if (rawCode) {
+          record = store.getByLicenseCode(rawCode);
+        } else {
+          return {
+            statusCode: 400,
+            body: { ok: false, errorCode: 'INVALID_REQUEST', error: '请提供 licenseId 或 licenseCode' },
+          };
+        }
 
-      if (!record) {
-        sendJson(res, 404, {
-          ok: false,
-          errorCode: 'LICENSE_NOT_FOUND',
-          error: '未找到对应的授权记录',
-        });
-        return;
-      }
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
 
-      record.status = 'revoked';
-      record.revokedAt = nowMs;
-      record.revokedReason = reason || 'refund_revoked';
-      record.activeDevices = [];
-      record.updatedAt = nowMs;
-      store.upsert(record);
+        record.status = 'revoked';
+        record.revokedAt = nowMs;
+        record.revokedReason = reason || 'refund_revoked';
+        record.activeDevices = [];
+        record.updatedAt = nowMs;
+        store.upsert(record);
 
-      sendJson(res, 200, {
-        ok: true,
-        revoked: true,
-        licenseId: record.licenseId,
-        status: record.status,
-        revokedAt: record.revokedAt,
-        revokedReason: record.revokedReason,
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            revoked: true,
+            licenseId: record.licenseId,
+            status: record.status,
+            revokedAt: record.revokedAt,
+            revokedReason: record.revokedReason,
+          },
+        };
       });
+      sendJson(req, res, result.statusCode, result.body);
       return;
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/license/verify (Online signature + revocation + expiry check)
+    // POST /api/v1/license/verify (Online signature + lease + revocation + expiry check)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/license/verify') {
+      const nowMs = nowFn();
       const rawToken = String(body.licenseToken ?? body.token ?? '').trim();
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? '').trim();
       const deviceId = String(body.deviceId || '').trim();
@@ -1038,12 +2733,15 @@ export function createLicenseServer(options = {}) {
       if (candidateToken) {
         const verified = verifyLicenseToken(candidateToken, keypair.publicKey, { deviceId, nowMs });
         if (!verified.valid) {
-          sendJson(res, 200, {
+          sendJson(req, res, 200, {
             ok: true,
             valid: false,
-            verifiedBySignature: verified.errorCode === 'LICENSE_EXPIRED' || verified.errorCode === 'DEVICE_MISMATCH',
+            verifiedBySignature:
+              verified.errorCode === 'LICENSE_EXPIRED' ||
+              verified.errorCode === 'LEASE_EXPIRED' ||
+              verified.errorCode === 'DEVICE_MISMATCH',
             revoked: false,
-            expired: verified.errorCode === 'LICENSE_EXPIRED',
+            expired: verified.errorCode === 'LICENSE_EXPIRED' || verified.errorCode === 'LEASE_EXPIRED',
             errorCode: verified.errorCode,
             reason: verified.reason,
           });
@@ -1054,7 +2752,7 @@ export function createLicenseServer(options = {}) {
         const record = store.getById(payload.licenseId);
         if (record) {
           if (record.status === 'revoked') {
-            sendJson(res, 200, {
+            sendJson(req, res, 200, {
               ok: true,
               valid: false,
               verifiedBySignature: true,
@@ -1069,7 +2767,7 @@ export function createLicenseServer(options = {}) {
             return;
           }
           if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
-            sendJson(res, 200, {
+            sendJson(req, res, 200, {
               ok: true,
               valid: false,
               verifiedBySignature: true,
@@ -1087,7 +2785,7 @@ export function createLicenseServer(options = {}) {
             const devHash = sha256Hex(deviceId);
             const isBound = record.activeDevices.some((d) => d.deviceIdHash === devHash);
             if (!isBound) {
-              sendJson(res, 200, {
+              sendJson(req, res, 200, {
                 ok: true,
                 valid: false,
                 verifiedBySignature: true,
@@ -1105,7 +2803,7 @@ export function createLicenseServer(options = {}) {
           }
         }
 
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           valid: true,
           verifiedBySignature: true,
@@ -1115,8 +2813,10 @@ export function createLicenseServer(options = {}) {
           licenseId: payload.licenseId,
           productId: payload.productId,
           tier: payload.tier,
+          planScope: payload.planScope || record?.planScope || 'desktop',
           issuedAt: payload.issuedAt,
           expiresAt: payload.expiresAt,
+          leaseExpiresAt: Number(payload.leaseExpiresAt || 0),
           activeDeviceCount: record ? record.activeDevices.length : 0,
           maxDevices: record ? record.maxDevices : DEFAULT_MAX_DEVICES,
         });
@@ -1124,7 +2824,7 @@ export function createLicenseServer(options = {}) {
       }
 
       if (!rawCode) {
-        sendJson(res, 400, {
+        sendJson(req, res, 400, {
           ok: false,
           errorCode: 'INVALID_REQUEST',
           error: '请提供 licenseToken 或 licenseCode',
@@ -1134,7 +2834,7 @@ export function createLicenseServer(options = {}) {
 
       const record = store.getByLicenseCode(rawCode);
       if (!record) {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           valid: false,
           revoked: false,
@@ -1146,7 +2846,7 @@ export function createLicenseServer(options = {}) {
       }
 
       if (record.status === 'revoked') {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           valid: false,
           revoked: true,
@@ -1161,7 +2861,7 @@ export function createLicenseServer(options = {}) {
 
       const expired = record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt);
       if (expired) {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           valid: false,
           revoked: false,
@@ -1181,7 +2881,7 @@ export function createLicenseServer(options = {}) {
         deviceBound = record.activeDevices.some((d) => d.deviceIdHash === devHash);
       }
 
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         ok: true,
         valid: deviceBound,
         revoked: false,
@@ -1192,6 +2892,7 @@ export function createLicenseServer(options = {}) {
         licenseId: record.licenseId,
         productId: record.productId,
         tier: record.tier,
+        planScope: record.planScope || 'desktop',
         issuedAt: record.issuedAt,
         expiresAt: record.expiresAt,
         activeDeviceCount: record.activeDevices.length,
@@ -1203,7 +2904,7 @@ export function createLicenseServer(options = {}) {
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch(() => {
       if (!res.headersSent) {
-        sendJson(res, 500, {
+        sendJson(req, res, 500, {
           ok: false,
           errorCode: 'INTERNAL_ERROR',
           error: '服务内部异常',
@@ -1248,6 +2949,7 @@ function runCli() {
   const isProd = process.env.NODE_ENV === 'production';
   const storePath = process.env.PINSHOT_LICENSE_STORE_PATH || path.join(__dirname, 'data', 'licenses.json');
   const adminToken = process.env.PINSHOT_ADMIN_TOKEN || '';
+  const paymentWebhookSecret = process.env.PINSHOT_PAYMENT_WEBHOOK_SECRET || '';
 
   const keyOpts = {
     privateKeyPem: process.env.PINSHOT_ED25519_PRIVATE_KEY_PEM || undefined,
@@ -1256,6 +2958,7 @@ function runCli() {
     seedB64: process.env.PINSHOT_ED25519_SEED_B64 || undefined,
     allowEphemeralKey: !isProd,
     adminToken,
+    paymentWebhookSecret,
     storePath,
   };
 
@@ -1270,7 +2973,7 @@ function runCli() {
   const app = createLicenseServer(keyOpts);
   app.server.listen(port, host, () => {
     console.log(
-      `[pinshot-license-server] v${SERVER_VERSION} listening on http://${host}:${port} (records=${app.store.size()}, pubkey=${app.publicKeyHex.slice(0, 16)}...)`
+      `[pinshot-license-server] v${SERVER_VERSION} listening on http://${host}:${port} (records=${app.store.size()}, orders=${app.store.orderCount()}, pubkey=${app.publicKeyHex.slice(0, 16)}...)`
     );
     if (usingEphemeral) {
       console.warn(

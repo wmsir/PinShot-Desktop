@@ -5,13 +5,17 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.5';
+export const APP_VERSION = '1.1.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
 export const LANDING_PAGE_URL = 'https://fwpt.cn/pinshot.html';
+export const PRICING_PAGE_URL = 'https://fwpt.cn/pinshot.html#pricing';
 export const PRIVACY_POLICY_URL = 'https://fwpt.cn/pinshot-privacy.html';
 export const PRIVACY_POLICY_VERSION = '2.0.0';
+export const DEFAULT_LICENSE_SERVER_URL = 'https://fwpt.cn/pinshot-api';
+export const DEFAULT_FWPT_AUTH_ISSUER = 'https://fwpt.cn/auth';
+export const DEFAULT_FWPT_CLIENT_ID = 'pinshot-desktop';
 
 export const DEFAULT_LIFETIME_PRICE_LABEL = '¥48';
 export const DEFAULT_YEARLY_PRICE_LABEL = '¥18 / 年';
@@ -441,7 +445,125 @@ export interface EntitlementStatus {
   freePinLimit: number;
   verifiedBySignature: boolean;
   trial: TrialStatus;
+  leaseExpiresAt: number;
+  planScope: string;
+  accountLoggedIn: boolean;
+  accountId: string;
+  accountName: string;
+  accountEmail: string;
+  boundDevicesCount: number;
+  maxDevices: number;
 }
+
+export interface FwptAccountProfile {
+  loggedIn: boolean;
+  sub: string;
+  name: string;
+  email: string;
+  role: string;
+  expiresAt: number;
+}
+
+export interface AccountDeviceBinding {
+  deviceIdHash: string;
+  deviceIdMasked: string;
+  deviceLabel: string;
+  platform: string;
+  activatedAt: number;
+  lastSeenAt: number;
+  isCurrentDevice: boolean;
+}
+
+export interface AccountLicenseSummary {
+  licenseId: string;
+  codeMasked: string;
+  productId: string;
+  tier: EntitlementTier;
+  planScope: string;
+  status: string;
+  issuedAt: number;
+  expiresAt: number;
+  maxDevices: number;
+  activeDevicesCount: number;
+  remainingUnbinds30d: number;
+  maxUnbinds30d: number;
+  devices: AccountDeviceBinding[];
+}
+
+export interface AccountEntitlementsSnapshot {
+  profile: FwptAccountProfile;
+  licenses: AccountLicenseSummary[];
+  entitlement: EntitlementStatus;
+  syncedAt: number;
+  message?: string;
+}
+
+export interface LeaseHeartbeatResult {
+  refreshed: boolean;
+  revoked: boolean;
+  leaseExpiresAt: number;
+  message: string;
+  entitlement: EntitlementStatus;
+}
+
+export interface CommercialPlanSpec {
+  id: 'desktop_yearly' | 'desktop_lifetime' | 'all_yearly' | 'all_lifetime';
+  name: string;
+  priceLabel: string;
+  priceFen: number;
+  tier: 'pro_yearly' | 'pro_lifetime';
+  planScope: 'desktop' | 'all_platforms';
+  maxDevices: number;
+  badge?: string;
+  featured?: boolean;
+  desc: string;
+}
+
+export const COMMERCIAL_PLANS: readonly CommercialPlanSpec[] = [
+  {
+    id: 'desktop_yearly',
+    name: '桌面版 · 按年订阅',
+    priceLabel: '¥18 / 年',
+    priceFen: 1800,
+    tier: 'pro_yearly',
+    planScope: 'desktop',
+    maxDevices: 3,
+    desc: '覆盖 Windows / macOS 桌面端，最多绑定 3 台个人设备，解锁全部 Pro 生产力功能。',
+  },
+  {
+    id: 'desktop_lifetime',
+    name: '桌面版 · v1.x 永久买断',
+    priceLabel: '¥48',
+    priceFen: 4800,
+    tier: 'pro_lifetime',
+    planScope: 'desktop',
+    maxDevices: 3,
+    badge: '最受欢迎',
+    featured: true,
+    desc: '一次买断覆盖桌面端 v1.x 全系列更新，最多绑定 3 台 Windows / macOS 设备，支持 30 天离线租约。',
+  },
+  {
+    id: 'all_yearly',
+    name: '全平台 · 按年订阅',
+    priceLabel: '¥28 / 年',
+    priceFen: 2800,
+    tier: 'pro_yearly',
+    planScope: 'all_platforms',
+    maxDevices: 5,
+    desc: 'FWPT 账号统一管理最多 5 台跨端设备，畅享桌面端全功能与多设备自助换机解绑。',
+  },
+  {
+    id: 'all_lifetime',
+    name: '全平台 · v1.x 永久买断',
+    priceLabel: '¥68',
+    priceFen: 6800,
+    tier: 'pro_lifetime',
+    planScope: 'all_platforms',
+    maxDevices: 5,
+    badge: '跨端 5 台',
+    desc: '一次买断最多绑定 5 台设备，覆盖 Windows / macOS 桌面端 v1.x 全部更新与跨端账号权益互通。',
+  },
+];
 
 export interface FeatureTierSpec {
   featureId: string;
@@ -702,7 +824,7 @@ export function createDefaultAppSettings(): AppSettings {
     showRecordingBorder: true,
     lastCaptureRegion: null,
     toolStyles: {},
-    licenseServerUrl: '',
+    licenseServerUrl: DEFAULT_LICENSE_SERVER_URL,
     videoCodecPreset: 'h264_mp4',
     videoQualityPreset: '1080p',
     recordCountdownSeconds: 3,
@@ -757,7 +879,39 @@ export function createDefaultEntitlementStatus(): EntitlementStatus {
       lastSeenAt: 0,
       remainingMs: 0,
     },
+    leaseExpiresAt: 0,
+    planScope: 'desktop',
+    accountLoggedIn: false,
+    accountId: '',
+    accountName: '',
+    accountEmail: '',
+    boundDevicesCount: 0,
+    maxDevices: 0,
   };
+}
+
+export function createDefaultFwptAccountProfile(): FwptAccountProfile {
+  return {
+    loggedIn: false,
+    sub: '',
+    name: '',
+    email: '',
+    role: '',
+    expiresAt: 0,
+  };
+}
+
+export function buildPlanCheckoutUrl(planId: string, baseUrl: string = PRICING_PAGE_URL): string {
+  const [withoutHash, hash = ''] = baseUrl.split('#');
+  const sep = withoutHash.includes('?') ? '&' : '?';
+  return `${withoutHash}${sep}plan=${encodeURIComponent(planId)}${hash ? `#${hash}` : ''}`;
+}
+
+export function formatEpochDate(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '—';
+  const d = new Date(epochMs);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 export function formatFileSize(bytes: number): string {

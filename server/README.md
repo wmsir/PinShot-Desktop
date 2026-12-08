@@ -1,117 +1,68 @@
-# 瞬贴 PinShot Desktop — Ed25519 商业授权服务端
+# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.1.0`)
 
-> **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519）的生产级桌面端授权签发、设备数管理与退款撤销后端。  
-> **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议，客户端激活后即可长期离线验签使用。  
-> **维护方**：FWPT.CN（`admin@fwpt.cn`）
-
----
-
-## 1. 生成生产级 Ed25519 密钥对
-
-```bash
-node server/license_server.mjs --keygen
-```
-
-输出包含：
-1. **PKCS#8 PEM 私钥**：仅保存在服务端安全密钥库 / 环境变量 `PINSHOT_ED25519_PRIVATE_KEY_PEM`（严禁提交至任何仓库或写入日志）。
-2. **`DEFAULT_LICENSE_PUBLIC_KEY: [u8; 32]` Rust 常量代码**：粘贴至 `crates/pinshot-core/src/license.rs` 中，由云端 Release 编入正式客户端。
+> **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS）的生产级桌面端授权签发、FWPT OneID 2.0 账号绑定、在线订单核验、30 天滚动离线租约与防滥用换机限频后端。  
+> **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议。  
+> **线上地址**：`https://fwpt.cn/pinshot-api` ｜ **维护方**：FWPT.CN（`admin@fwpt.cn`）
 
 ---
 
-## 2. 环境变量与启动方式
+## 1. 4 档商业方案（`GET /api/v1/plans`）
+
+| `planId` | 方案名称 | 价格 | 等级 | 覆盖范围 | 最大绑定设备数 |
+| :--- | :--- | :---: | :--- | :--- | :---: |
+| `desktop_yearly` | 桌面版 · 按年订阅 | ¥18 / 年 | `pro_yearly` | `desktop` | 3 台 |
+| `desktop_lifetime` | 桌面版 · v1.x 永久买断 | ¥48 | `pro_lifetime` | `desktop` | 3 台 |
+| `all_yearly` | 全平台通享 · 按年订阅 | ¥28 / 年 | `pro_yearly` | `all_platforms` | 5 台 |
+| `all_lifetime` | 全平台通享 · v1.x 永久买断 | ¥68 | `pro_lifetime` | `all_platforms` | 5 台 |
+
+---
+
+## 2. 防滥用与离线体验设计
+
+- **30 天滚动签名离线租约（`leaseExpiresAt`）**：每次在线激活或静默心跳续期（`POST /api/v1/license/heartbeat`）签发带 30 天租约截止时间戳的 Ed25519 令牌（按年订阅自动截断至 `expiresAt`）。离线 30 天内丝滑可用；启动联网时自动续期 30 天，若该设备已被远程解绑或订单已退款，心跳立即返回 `action: "revoke"`。
+- **滑动窗口换机解绑限额**：每个授权在最近 **30 天内最多解绑 2 次**、**365 天内最多解绑 6 次**（超限返回 `429 UNBIND_RATE_LIMITED` 与下次可用时间戳）；同设备重装/重登幂等刷新（不占新席位、不消耗解绑次数）。
+- **并发写队列 + 按 IP 滑动窗口限流**：所有账本写操作通过串行队列原子落盘，一般接口 `60 req/min`、敏感激活/归集/下单接口 `12 req/min`。
+- **零明文密钥落盘**：账本文件 `licenses.json` 仅存 `codeHash` / `deviceIdHash` / `huaweiPurchaseHash`（SHA-256）及 `maskSensitiveId()` 脱敏尾号。
+
+---
+
+## 3. 环境变量与 Docker 部署
 
 | 环境变量 | 必填 | 默认值 | 说明 |
 | :--- | :---: | :--- | :--- |
-| `NODE_ENV` | 推荐 `production` | — | 为 `production` 时强制校验私钥与管理口令，拒绝临时密钥启动 |
-| `HOST` | 否 | `127.0.0.1` | 监听地址（建议仅监听本机回环，前置 Nginx / Caddy 提供 HTTPS） |
-| `PORT` | 否 | `8788` | 监听端口 |
-| `PINSHOT_ADMIN_TOKEN` | **是** | — | `/issue` 与 `/revoke` 管理接口 Bearer Token（建议 32 字节以上随机串） |
-| `PINSHOT_ED25519_PRIVATE_KEY_PEM` | **四选一** | — | PKCS#8 PEM 私钥文本（支持 `\n` 转义） |
-| `PINSHOT_ED25519_PRIVATE_KEY_PATH` | **四选一** | — | PKCS#8 PEM 私钥文件路径（建议权限 `0600`） |
-| `PINSHOT_ED25519_SEED_HEX` | **四选一** | — | 64 位十六进制原始 32 字节 Ed25519 种子 |
-| `PINSHOT_ED25519_SEED_B64` | **四选一** | — | Base64 / Base64URL 编码的原始 32 字节 Ed25519 种子 |
-| `PINSHOT_LICENSE_STORE_PATH` | 否 | `./server/data/licenses.json` | 原子写入（临时文件 + `rename`）的授权账本路径 |
+| `NODE_ENV` | 生产推荐 `production` | — | 生产模式强制校验私钥与管理口令 |
+| `HOST` / `PORT` | 否 | `127.0.0.1` / `8788` | 监听地址与端口（Docker 内默认 `0.0.0.0:8788`） |
+| `PINSHOT_ADMIN_TOKEN` | **是** | — | 管理接口（`/issue`、`/revoke`、`/orders/confirm`）Bearer Token |
+| `PINSHOT_PAYMENT_WEBHOOK_SECRET` | 推荐 | — | `POST /api/v1/webhooks/payment` 的 `X-PinShot-Signature: sha256=<hmac>` 密钥 |
+| `PINSHOT_ED25519_PRIVATE_KEY_PEM` / `_PATH` / `_SEED_HEX` / `_SEED_B64` | **四选一** | — | Ed25519 签名私钥 |
+| `PINSHOT_AUTH_ISSUER` | 否 | `https://fwpt.cn/auth` | FWPT OneID 2.0 签发方 `iss` |
+| `PINSHOT_AUTH_JWKS_URL` | 否 | `${PINSHOT_AUTH_ISSUER}/.well-known/jwks.json` | RS256 JWKS 公钥集地址（5 分钟缓存 + 未知 `kid` 自动刷新） |
+| `PINSHOT_LICENSE_STORE_PATH` | 否 | `./server/data/licenses.json` | 原子写入的授权与订单 JSON 账本路径 |
+| `PINSHOT_TRUST_PROXY` | 反代时 `1` | `0` | 信任 Nginx `X-Real-IP` / `X-Forwarded-For` |
 
-### 生产启动示例（配合 HTTPS 反向代理）
+### 构建轻量 Alpine 容器
 
 ```bash
-export NODE_ENV=production
-export HOST=127.0.0.1
-export PORT=8788
-export PINSHOT_ADMIN_TOKEN="$(openssl rand -hex 32)"
-export PINSHOT_ED25519_PRIVATE_KEY_PATH="/etc/pinshot/ed25519_private.pem"
-export PINSHOT_LICENSE_STORE_PATH="/var/lib/pinshot/licenses.json"
-
-node server/license_server.mjs
+docker build -t pinshot-license-server:1.1.0 -f server/Dockerfile server/
 ```
 
 ---
 
-## 3. HTTP API 契约
+## 4. API 契约总览
 
-### 3.1 `GET /healthz`
-返回服务健康状态、版本号、公钥指纹与账本记录数。
-
-### 3.2 `POST /api/v1/license/issue`（管理员鉴权）
-Header：`Authorization: Bearer <PINSHOT_ADMIN_TOKEN>`
-
-```json
-{
-  "tier": "pro_lifetime",
-  "maxDevices": 3,
-  "licenseeHint": "u***@example.com",
-  "orderRef": "ORD-2026-0001"
-}
-```
-> 签发按年订阅（`pro_yearly`）时必须提供 `expiresAt`（毫秒时间戳）或 `durationDays`（例如 `365`）。响应仅在签发当次返回明文 `licenseCode`（如 `PS-XXXX-XXXX-XXXX-XXXX`）与未绑定设备的 `offlineToken`；服务端磁盘账本仅存 SHA-256 哈希与脱敏尾号。
-
-### 3.3 `POST /api/v1/license/activate`
-```json
-{
-  "licenseCode": "PS-XXXX-XXXX-XXXX-XXXX",
-  "deviceId": "<客户端设备ID>",
-  "deviceLabel": "Workstation"
-}
-```
-- 同一设备重复激活保持幂等。
-- 达到 `maxDevices`（默认 `3` 台）时返回 `409`（`DEVICE_LIMIT_REACHED`）。
-- 激活成功后返回绑定当前 `deviceId` 的 Ed25519 签名令牌（`licenseToken` / `token` = `PINSHOT1.<payload>.<sig>`），客户端写入系统凭据库后即可完全离线使用。
-
-### 3.4 `POST /api/v1/license/deactivate`
-```json
-{
-  "licenseToken": "PINSHOT1.<payload>.<sig>",
-  "deviceId": "<客户端设备ID>"
-}
-```
-支持凭 `licenseToken`（强制验签且校验 `deviceId` 归属）或 `licenseCode` 释放当前设备席位，以便在新电脑上迁移激活。
-
-### 3.5 `POST /api/v1/license/revoke`（管理员鉴权）
-Header：`Authorization: Bearer <PINSHOT_ADMIN_TOKEN>`
-```json
-{
-  "licenseId": "LIC-2026-XXXXXXXX",
-  "reason": "refund_approved"
-}
-```
-用于处理退款/拒付撤销，立即清空已绑定设备并阻断后续 `/activate` 与 `/verify`。
-
-### 3.6 `POST /api/v1/license/verify`
-```json
-{
-  "licenseToken": "PINSHOT1.<payload>.<sig>",
-  "deviceId": "<客户端设备ID>"
-}
-```
-校验 Ed25519 签名、有效期、服务端退款撤销状态与当前设备绑定状态。
-
----
-
-## 4. 安全设计与本地测试
-
-- **零明文密钥落盘**：账本文件 `licenses.json` 仅保存 `codeHash` / `deviceIdHash`（SHA-256）及 `maskSensitiveId()` 脱敏尾号，不保存原始授权码、原始设备指纹或管理员口令。
-- **常量时间鉴权**：管理员口令对比使用 `crypto.timingSafeEqual`。
-- **原子持久化**：账本写入采用同目录临时文件 + `fs.renameSync`，避免进程异常退出导致 JSON 截断。
+- `GET /healthz` — 健康检查、版本号、公钥指纹、记录数与订单数
+- `GET /api/v1/plans` — 4 档商业方案与防滥用策略元数据
+- `POST /api/v1/orders/create`（OneID Bearer）— 创建微信/支付宝待支付订单（`ORD-YYYYMMDD-XXXXXX`）
+- `GET /api/v1/orders/:orderId`（OneID 本人或 Admin Bearer）— 查询订单与自动入账授权状态
+- `POST /api/v1/orders/confirm`（Admin Bearer）— 幂等确认付款并自动签发绑定至下单账号
+- `POST /api/v1/webhooks/payment`（HMAC 或 Admin Bearer）— `event: "paid"` 自动发卡 / `event: "refund"` 立即撤销关联授权
+- `POST /api/v1/iap/huawei/sync`（OneID Bearer）— 登记华为应用市场鸿蒙端内购桥接（全平台 SKU 同步跨端权益，单端 SKU 透明标注）
+- `GET /api/v1/account/entitlements`（OneID Bearer）— 查询账号下授权、绑定设备列表、剩余解绑次数及近期订单
+- `POST /api/v1/account/claim-code`（OneID Bearer）— 将未归属的独立 `PS-XXXX` 授权码归集到当前账号（拒绝跨账号抢绑）
+- `POST /api/v1/account/activate-device`（OneID Bearer）— 自动选取最优有效授权激活/刷新本机并下发 30 天租约令牌
+- `POST /api/v1/account/unbind-device`（OneID Bearer）— 远程解绑指定设备（校验 2/30 天 & 6/365 天限额）
+- `POST /api/v1/license/heartbeat` — 刷新 30 天滚动离线租约或下发远程解绑/退款撤销指令
+- `POST /api/v1/license/{issue,activate,deactivate,revoke,verify}` — 完整向后兼容的独立授权码管理接口
 
 运行完整自动化测试：
 

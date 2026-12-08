@@ -10,6 +10,9 @@ pub const SUPPORT_EMAIL: &str = "admin@fwpt.cn";
 pub const LANDING_PAGE_URL: &str = "https://fwpt.cn/pinshot.html";
 pub const PRIVACY_POLICY_URL: &str = "https://fwpt.cn/pinshot-privacy.html";
 pub const PRIVACY_POLICY_VERSION: &str = "2.0.0";
+pub const DEFAULT_LICENSE_SERVER_URL: &str = "https://fwpt.cn/pinshot-api";
+pub const DEFAULT_FWPT_AUTH_ISSUER: &str = "https://fwpt.cn/auth";
+pub const DEFAULT_FWPT_CLIENT_ID: &str = "pinshot-desktop";
 
 pub const DEFAULT_LIFETIME_PRICE_LABEL: &str = "¥48";
 pub const DEFAULT_YEARLY_PRICE_LABEL: &str = "¥18 / 年";
@@ -847,6 +850,14 @@ pub struct EntitlementStatus {
     pub tier: EntitlementTier,
     pub active_product_id: String,
     pub expires_at: u64,
+    pub lease_expires_at: u64,
+    pub plan_scope: String,
+    pub account_logged_in: bool,
+    pub account_id: String,
+    pub account_name: String,
+    pub account_email: String,
+    pub bound_devices_count: u32,
+    pub max_devices: u32,
     pub last_verified_at: u64,
     pub last_seen_at: u64,
     pub clock_tampered: bool,
@@ -863,6 +874,14 @@ impl Default for EntitlementStatus {
             tier: EntitlementTier::Free,
             active_product_id: String::new(),
             expires_at: 0,
+            lease_expires_at: 0,
+            plan_scope: String::new(),
+            account_logged_in: false,
+            account_id: String::new(),
+            account_name: String::new(),
+            account_email: String::new(),
+            bound_devices_count: 0,
+            max_devices: 0,
             last_verified_at: 0,
             last_seen_at: 0,
             clock_tampered: false,
@@ -872,6 +891,68 @@ impl Default for EntitlementStatus {
             trial: TrialStatus::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FwptAccountProfile {
+    pub logged_in: bool,
+    pub sub: String,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountDeviceBinding {
+    pub device_id_hash: String,
+    pub device_id_masked: String,
+    pub device_label: String,
+    pub platform: String,
+    pub activated_at: u64,
+    pub last_seen_at: u64,
+    pub is_current_device: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountLicenseSummary {
+    pub license_id: String,
+    pub code_masked: String,
+    pub product_id: String,
+    pub tier: EntitlementTier,
+    pub plan_scope: String,
+    pub status: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub max_devices: u32,
+    pub active_devices_count: u32,
+    pub remaining_unbinds_30d: u32,
+    pub max_unbinds_30d: u32,
+    pub devices: Vec<AccountDeviceBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AccountEntitlementsSnapshot {
+    pub profile: FwptAccountProfile,
+    pub licenses: Vec<AccountLicenseSummary>,
+    pub entitlement: EntitlementStatus,
+    pub synced_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LeaseHeartbeatResult {
+    pub refreshed: bool,
+    pub revoked: bool,
+    pub lease_expires_at: u64,
+    pub message: String,
+    pub entitlement: EntitlementStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1218,7 +1299,7 @@ impl Default for AppSettings {
             show_recording_border: true,
             last_capture_region: None,
             tool_styles: HashMap::new(),
-            license_server_url: String::new(),
+            license_server_url: DEFAULT_LICENSE_SERVER_URL.to_string(),
             video_codec_preset: VideoCodecPreset::H264Mp4,
             video_quality_preset: VideoQualityPreset::Hd1080p,
             record_countdown_seconds: 3,
@@ -1353,8 +1434,11 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.0.5");
+        assert_eq!(APP_VERSION, "1.1.0");
         assert_eq!(DEVELOPER_LEGAL_ENTITY, "FWPT.CN");
+        assert_eq!(DEFAULT_LICENSE_SERVER_URL, "https://fwpt.cn/pinshot-api");
+        assert_eq!(DEFAULT_FWPT_AUTH_ISSUER, "https://fwpt.cn/auth");
+        assert_eq!(DEFAULT_FWPT_CLIENT_ID, "pinshot-desktop");
 
         let meta = PinWindowMeta {
             pin_id: "pin_1".to_string(),
@@ -1537,13 +1621,13 @@ mod tests {
             );
         }
 
-        // Legacy AppSettings JSON missing v1.0.3 fields populates safe defaults cleanly
+        // Legacy AppSettings JSON missing v1.0.3/v1.1.0 fields populates safe defaults cleanly
         let legacy: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.3 AppSettings");
         assert!(legacy.show_recording_border);
         assert!(legacy.preferred_mic_device_id.is_none());
         assert!(legacy.last_capture_region.is_none());
         assert!(legacy.tool_styles.is_empty());
-        assert!(legacy.license_server_url.is_empty());
+        assert_eq!(legacy.license_server_url, DEFAULT_LICENSE_SERVER_URL);
 
         // RecordingConfig v1.0.3 defaults & roundtrip
         let legacy_rec: RecordingConfig =
@@ -1618,5 +1702,84 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RepeatLastCapture).unwrap(),
             "\"repeat_last_capture\""
         );
+    }
+
+    #[test]
+    fn v110_account_entitlement_and_lease_dtos_roundtrip_camel_case() {
+        let profile = FwptAccountProfile {
+            logged_in: true,
+            sub: "usr_001".to_string(),
+            name: "测试用户".to_string(),
+            email: "u@fwpt.cn".to_string(),
+            role: "user".to_string(),
+            expires_at: 1_800_000_000_000,
+        };
+        let summary = AccountLicenseSummary {
+            license_id: "LIC-2026-ABCD1234".to_string(),
+            code_masked: "***1234".to_string(),
+            product_id: "cn.fwpt.pinshot.pro.all.lifetime".to_string(),
+            tier: EntitlementTier::ProLifetime,
+            plan_scope: "all_platforms".to_string(),
+            status: "active".to_string(),
+            issued_at: 1_765_000_000_000,
+            expires_at: 0,
+            max_devices: 5,
+            active_devices_count: 1,
+            remaining_unbinds_30d: 2,
+            max_unbinds_30d: 2,
+            devices: vec![AccountDeviceBinding {
+                device_id_hash: "a".repeat(64),
+                device_id_masked: "***beef".to_string(),
+                device_label: "Windows x64 (PC)".to_string(),
+                platform: "windows".to_string(),
+                activated_at: 1_765_000_000_000,
+                last_seen_at: 1_765_000_100_000,
+                is_current_device: true,
+            }],
+        };
+        let snap = AccountEntitlementsSnapshot {
+            profile,
+            licenses: vec![summary],
+            entitlement: EntitlementStatus {
+                is_pro: true,
+                tier: EntitlementTier::ProLifetime,
+                plan_scope: "all_platforms".to_string(),
+                account_logged_in: true,
+                account_id: "usr_001".to_string(),
+                account_name: "测试用户".to_string(),
+                account_email: "u@fwpt.cn".to_string(),
+                bound_devices_count: 1,
+                max_devices: 5,
+                lease_expires_at: 1_767_592_000_000,
+                ..EntitlementStatus::default()
+            },
+            synced_at: 1_765_000_200_000,
+            message: Some("设备数已满，请先解绑旧设备".to_string()),
+        };
+        let json = serde_json::to_string(&snap).expect("serialize AccountEntitlementsSnapshot");
+        assert!(json.contains("\"remainingUnbinds30d\":2"));
+        assert!(json.contains("\"maxUnbinds30d\":2"));
+        assert!(json.contains("\"activeDevicesCount\":1"));
+        assert!(json.contains("\"isCurrentDevice\":true"));
+        assert!(json.contains("\"leaseExpiresAt\":1767592000000"));
+        assert!(json.contains("\"planScope\":\"all_platforms\""));
+        assert!(json.contains("\"accountLoggedIn\":true"));
+        assert!(json.contains("\"message\":\"设备数已满，请先解绑旧设备\""));
+        let decoded: AccountEntitlementsSnapshot =
+            serde_json::from_str(&json).expect("deserialize AccountEntitlementsSnapshot");
+        assert_eq!(decoded, snap);
+
+        let hb = LeaseHeartbeatResult {
+            refreshed: true,
+            revoked: false,
+            lease_expires_at: 1_767_592_000_000,
+            message: "租约已续期".to_string(),
+            entitlement: EntitlementStatus::default(),
+        };
+        let hb_json = serde_json::to_string(&hb).expect("serialize LeaseHeartbeatResult");
+        assert!(hb_json.contains("\"leaseExpiresAt\":1767592000000"));
+        let hb_dec: LeaseHeartbeatResult =
+            serde_json::from_str(&hb_json).expect("deserialize LeaseHeartbeatResult");
+        assert_eq!(hb_dec, hb);
     }
 }

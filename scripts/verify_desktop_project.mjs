@@ -677,7 +677,14 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
     addError(licenseServerPath, 1, 'license-server-missing', 'server/license_server.mjs is missing');
   } else {
     const srvRaw = readUtf8(licenseServerPath);
-    for (const sym of ['createLicenseServer', 'signLicenseToken', 'verifyLicenseToken']) {
+    for (const sym of [
+      'createLicenseServer',
+      'signLicenseToken',
+      'verifyLicenseToken',
+      'COMMERCIAL_PLANS',
+      'OneIdJwtVerifier',
+      'evaluateUnbindQuota',
+    ]) {
       if (!srvRaw.includes(sym)) {
         addError(licenseServerPath, 1, 'license-server-export-missing', `server/license_server.mjs must export ${sym}`);
       }
@@ -689,6 +696,52 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         lineNumberAt(srvRaw, verMatch.index),
         'app-version-mismatch',
         `server/license_server.mjs SERVER_VERSION='${verMatch[1]}' does not match Cargo workspace version '${workspaceVersion}'`
+      );
+    }
+  }
+
+  const serverDockerfilePath = path.join(ROOT, 'server/Dockerfile');
+  if (!fs.existsSync(serverDockerfilePath)) {
+    addError(serverDockerfilePath, 1, 'server-dockerfile-missing', 'server/Dockerfile is missing');
+  }
+
+  // v1.1.0 Production Ed25519 verifying key guard (never placeholder 7d4d0e7f) & version >= 1.1.0
+  const coreLicensePath = path.join(ROOT, 'crates/pinshot-core/src/license.rs');
+  if (!fs.existsSync(coreLicensePath)) {
+    addError(coreLicensePath, 1, 'core-license-missing', 'crates/pinshot-core/src/license.rs is missing');
+  } else {
+    const licRaw = readUtf8(coreLicensePath);
+    if (licRaw.includes('0x7d, 0x4d, 0x0e, 0x7f')) {
+      addError(
+        coreLicensePath,
+        1,
+        'placeholder-license-pubkey-banned',
+        'crates/pinshot-core/src/license.rs must NOT ship placeholder Ed25519 key 7d4d0e7f...'
+      );
+    }
+    if (!licRaw.includes('0x59, 0xf3, 0x74, 0xe3, 0x3c, 0xc7, 0xf5, 0x0c')) {
+      addError(
+        coreLicensePath,
+        1,
+        'production-license-pubkey-mismatch',
+        'crates/pinshot-core/src/license.rs DEFAULT_LICENSE_PUBLIC_KEY must match production Ed25519 verifying key 59f374e3...'
+      );
+    }
+  }
+
+  if (workspaceVersion) {
+    const semParts = workspaceVersion.split('.').map((n) => Number.parseInt(n, 10));
+    const isAtLeast110 =
+      semParts.length >= 2 &&
+      Number.isFinite(semParts[0]) &&
+      Number.isFinite(semParts[1]) &&
+      (semParts[0] > 1 || (semParts[0] === 1 && semParts[1] >= 1));
+    if (!isAtLeast110) {
+      addError(
+        path.join(ROOT, 'Cargo.toml'),
+        1,
+        'workspace-version-outdated',
+        `Cargo.toml workspace version must be >= 1.1.0 (got '${workspaceVersion}')`
       );
     }
   }

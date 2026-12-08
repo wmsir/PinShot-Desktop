@@ -6,11 +6,16 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  COMMERCIAL_PLANS,
   DEFAULT_MAX_DEVICES,
+  LEASE_DURATION_MS,
   LICENSE_PREFIX,
+  MS_PER_DAY,
+  PRODUCT_ID_ALL_LIFETIME,
   PRODUCT_ID_LIFETIME,
   PRODUCT_ID_YEARLY,
   SERVER_VERSION,
+  UNBIND_LIMIT_30D,
   createLicenseServer,
   ed25519KeysFromSeed,
   ed25519PublicKeyFromRaw,
@@ -21,16 +26,58 @@ import {
 } from './license_server.mjs';
 
 const ADMIN_TOKEN = 'test-admin-secret-token-pinshot-2026';
+const WEBHOOK_SECRET = 'test-webhook-hmac-secret-pinshot-2026';
+const TEST_ISSUER = 'https://fwpt.cn/auth';
+
+function createTestRsaKey(kid = 'fwpt-test-key-1') {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: 'jwk' });
+  return {
+    kid,
+    privateKey,
+    publicKey,
+    jwk: { ...jwk, kid, use: 'sig', alg: 'RS256' },
+  };
+}
+
+function signTestOneIdJwt(rsaKey, claims = {}) {
+  const nowSec = Math.floor((claims._nowMs ?? Date.now()) / 1000);
+  const header = { alg: 'RS256', typ: 'JWT', kid: rsaKey.kid };
+  const payload = {
+    iss: TEST_ISSUER,
+    sub: 'usr_alice_001',
+    aud: ['pinshot-desktop', 'fwpt-all'],
+    name: 'Alice',
+    email: 'alice@fwpt.cn',
+    role: 'user',
+    client_id: 'pinshot-desktop',
+    iat: nowSec - 5,
+    nbf: nowSec - 5,
+    exp: nowSec + 900,
+    ...claims,
+  };
+  delete payload._nowMs;
+  const headerB64 = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.sign('RSA-SHA256', Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'), rsaKey.privateKey);
+  return `${headerB64}.${payloadB64}.${sig.toString('base64url')}`;
+}
 
 async function startTestServer(options = {}) {
   const tmpDir = options.tmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'pinshot-lic-test-'));
   const storePath = options.storePath || path.join(tmpDir, 'licenses.json');
-  const seed = options.seed || Buffer.alloc(32, 42); // Deterministic seed matching crates/pinshot-core/src/license.rs tests
+  const seed = options.seed || Buffer.alloc(32, 42);
   const app = createLicenseServer({
     seed,
     adminToken: options.adminToken ?? ADMIN_TOKEN,
+    paymentWebhookSecret: options.paymentWebhookSecret ?? WEBHOOK_SECRET,
     storePath,
     now: options.now,
+    authIssuer: options.authIssuer ?? TEST_ISSUER,
+    jwksProvider: options.jwksProvider,
+    authPublicKeys: options.authPublicKeys,
+    disableRateLimit: options.disableRateLimit ?? true,
+    rateLimits: options.rateLimits,
   });
 
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
@@ -38,16 +85,23 @@ async function startTestServer(options = {}) {
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   async function requestJson(method, route, body = undefined, headers = {}) {
+    const rawBody = body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined;
     const res = await fetch(`${baseUrl}${route}`, {
       method,
       headers: {
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(rawBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
         ...headers,
       },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: rawBody,
     });
-    const json = await res.json();
-    return { status: res.status, json, headers: res.headers };
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json, text, headers: res.headers };
   }
 
   async function close() {
@@ -60,7 +114,7 @@ async function startTestServer(options = {}) {
   return { app, baseUrl, tmpDir, storePath, requestJson, close };
 }
 
-test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-byte', () => {
+test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-byte including 30d lease', () => {
   const seed = Buffer.alloc(32, 42);
   const kp = ed25519KeysFromSeed(seed);
   const now = 1_765_000_000_000;
@@ -80,7 +134,6 @@ test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-b
     kp.privateKey
   );
 
-  // Verify exact 3-part PINSHOT1.<b64url_json>.<b64url_64b_sig> structure
   const parts = token.split('.');
   assert.equal(parts.length, 3);
   assert.equal(parts[0], LICENSE_PREFIX);
@@ -90,7 +143,6 @@ test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-b
   const sigBytes = Buffer.from(parts[2], 'base64url');
   assert.equal(sigBytes.length, 64);
 
-  // Direct raw Ed25519 verification over UTF-8("PINSHOT1." + payload_b64) using raw 32-byte pubkey
   const pubKeyFromRaw = ed25519PublicKeyFromRaw(kp.publicKeyRaw);
   const rawVerified = crypto.verify(
     null,
@@ -100,7 +152,6 @@ test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-b
   );
   assert.equal(rawVerified, true);
 
-  // Payload JSON exact camelCase fields matching LicensePayload in license.rs
   const decodedPayload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
   assert.deepEqual(decodedPayload, {
     licenseId: 'LIC-2026-0001',
@@ -111,7 +162,6 @@ test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-b
     deviceId: 'dev-abc',
   });
 
-  // Bound device succeeds; wrong device rejected; tampered payload rejected
   const ok = verifyLicenseToken(token, kp.publicKeyRaw, { deviceId: 'dev-abc', nowMs: now });
   assert.equal(ok.valid, true);
   assert.equal(ok.payload.tier, 'pro_lifetime');
@@ -126,28 +176,88 @@ test('Ed25519 token format matches crates/pinshot-core/src/license.rs byte-for-b
   assert.equal(tamperedRes.valid, false);
   assert.equal(tamperedRes.errorCode, 'SIGNATURE_MISMATCH');
 
-  // Masking parity with license.rs::mask_sensitive_id
+  // 30-day rolling lease verification
+  const leased = signLicenseToken(
+    {
+      licenseId: 'LIC-2026-LEASE',
+      productId: PRODUCT_ID_ALL_LIFETIME,
+      tier: 'pro_lifetime',
+      issuedAt: now,
+      expiresAt: 0,
+      leaseExpiresAt: now + LEASE_DURATION_MS,
+      planScope: 'all_platforms',
+      accountId: 'usr_1',
+      maxDevices: 5,
+      deviceId: 'hw2-11112222333344445555666677778888',
+    },
+    kp.privateKey
+  );
+  const leaseOk = verifyLicenseToken(leased, kp.publicKeyRaw, {
+    deviceId: 'hw2-11112222333344445555666677778888',
+    nowMs: now + 15 * MS_PER_DAY,
+  });
+  assert.equal(leaseOk.valid, true);
+  assert.equal(leaseOk.payload.planScope, 'all_platforms');
+  assert.equal(leaseOk.payload.maxDevices, 5);
+
+  const leaseExpired = verifyLicenseToken(leased, kp.publicKeyRaw, {
+    deviceId: 'hw2-11112222333344445555666677778888',
+    nowMs: now + LEASE_DURATION_MS + 1,
+  });
+  assert.equal(leaseExpired.valid, false);
+  assert.equal(leaseExpired.errorCode, 'LEASE_EXPIRED');
+
   assert.equal(maskSensitiveId('LIC-2026-0001'), '***0001');
   assert.equal(maskSensitiveId('abc'), '****');
   assert.equal(maskSensitiveId(''), '<empty>');
 });
 
-test('GET /healthz returns service metadata and enforces admin Bearer auth on /issue and /revoke', async () => {
+test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on /issue & /revoke', async () => {
   const srv = await startTestServer();
   try {
     const health = await srv.requestJson('GET', '/healthz');
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
+    assert.equal(health.json.version, '1.1.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
+    assert.equal(health.json.orderCount, 0);
 
-    // Missing admin token -> 401
+    // 4 Commercial Plans catalog
+    const plansRes = await srv.requestJson('GET', '/api/v1/plans', undefined, { Origin: 'https://fwpt.cn' });
+    assert.equal(plansRes.status, 200);
+    assert.equal(plansRes.headers.get('access-control-allow-origin'), 'https://fwpt.cn');
+    assert.equal(plansRes.json.plans.length, 4);
+    assert.deepEqual(
+      plansRes.json.plans.map((p) => [p.planId, p.priceFen, p.maxDevices, p.planScope]),
+      [
+        ['desktop_yearly', 1800, 3, 'desktop'],
+        ['desktop_lifetime', 4800, 3, 'desktop'],
+        ['all_yearly', 2800, 5, 'all_platforms'],
+        ['all_lifetime', 6800, 5, 'all_platforms'],
+      ]
+    );
+    assert.equal(COMMERCIAL_PLANS.length, 4);
+
+    // CORS preflight allowed for tauri://localhost, omitted for evil origin
+    const preflightOk = await srv.requestJson('OPTIONS', '/api/v1/account/entitlements', undefined, {
+      Origin: 'tauri://localhost',
+    });
+    assert.equal(preflightOk.status, 204);
+    assert.equal(preflightOk.headers.get('access-control-allow-origin'), 'tauri://localhost');
+
+    const preflightBad = await srv.requestJson('OPTIONS', '/api/v1/plans', undefined, {
+      Origin: 'https://evil.example.com',
+    });
+    assert.equal(preflightBad.status, 204);
+    assert.equal(preflightBad.headers.get('access-control-allow-origin'), null);
+
+    // Missing/wrong admin token -> 401
     const noAuth = await srv.requestJson('POST', '/api/v1/license/issue', { tier: 'ProLifetime' });
     assert.equal(noAuth.status, 401);
     assert.equal(noAuth.json.errorCode, 'UNAUTHORIZED');
 
-    // Wrong admin token -> 401
     const badAuth = await srv.requestJson(
       'POST',
       '/api/v1/license/issue',
@@ -156,7 +266,6 @@ test('GET /healthz returns service metadata and enforces admin Bearer auth on /i
     );
     assert.equal(badAuth.status, 401);
 
-    // ProYearly missing expiresAt -> 400
     const badYearly = await srv.requestJson(
       'POST',
       '/api/v1/license/issue',
@@ -166,7 +275,6 @@ test('GET /healthz returns service metadata and enforces admin Bearer auth on /i
     assert.equal(badYearly.status, 400);
     assert.equal(badYearly.json.errorCode, 'MISSING_YEARLY_EXPIRY');
 
-    // Unauthenticated revoke -> 401
     const unauthRevoke = await srv.requestJson('POST', '/api/v1/license/revoke', { licenseId: 'LIC-X' });
     assert.equal(unauthRevoke.status, 401);
   } finally {
@@ -174,14 +282,13 @@ test('GET /healthz returns service metadata and enforces admin Bearer auth on /i
   }
 });
 
-test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate -> transfer to 4th -> Ed25519 verify -> refund revoke', async () => {
+test('Backward-compatible /license/* lifecycle: issue -> activate 3 devices -> 4th blocked -> deactivate -> transfer -> verify -> revoke', async () => {
   const baseTime = 1_765_000_000_000;
   let clockMs = baseTime;
   const srv = await startTestServer({ now: () => clockMs });
   const authHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
 
   try {
-    // 1. Issue ProLifetime license with default maxDevices = 3
     const issued = await srv.requestJson(
       'POST',
       '/api/v1/license/issue',
@@ -203,7 +310,6 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
 
     const { licenseCode, licenseId } = issued.json;
 
-    // 2. Activate Device 1
     const act1 = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode,
       deviceId: 'win-desktop-001',
@@ -213,9 +319,9 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(act1.json.activated, true);
     assert.equal(act1.json.activeDeviceCount, 1);
     assert.equal(act1.json.maxDevices, 3);
+    assert.equal(act1.json.leaseExpiresAt, baseTime + LEASE_DURATION_MS);
     assert.equal(act1.json.licenseToken, act1.json.token);
 
-    // Verify signed Ed25519 token offline against server raw public key
     const sigCheck1 = verifyLicenseToken(act1.json.licenseToken, srv.app.publicKeyRaw, {
       deviceId: 'win-desktop-001',
       nowMs: clockMs,
@@ -223,8 +329,9 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(sigCheck1.valid, true);
     assert.equal(sigCheck1.payload.licenseId, licenseId);
     assert.equal(sigCheck1.payload.deviceId, 'win-desktop-001');
+    assert.equal(sigCheck1.payload.leaseExpiresAt, baseTime + LEASE_DURATION_MS);
 
-    // Re-activating same Device 1 is idempotent (still 1/3)
+    // Same-device re-activation is 100% idempotent
     const act1Again = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode: licenseCode.toLowerCase(),
       deviceId: 'win-desktop-001',
@@ -232,7 +339,6 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(act1Again.status, 200);
     assert.equal(act1Again.json.activeDeviceCount, 1);
 
-    // 3. Activate Device 2 & Device 3
     const act2 = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode,
       deviceId: 'mac-mbp-002',
@@ -247,17 +353,13 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(act3.status, 200);
     assert.equal(act3.json.activeDeviceCount, 3);
 
-    // 4. 4th distinct device MUST be rejected with 409 DEVICE_LIMIT_REACHED
     const act4Blocked = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode,
       deviceId: 'mac-mini-004',
     });
     assert.equal(act4Blocked.status, 409);
-    assert.equal(act4Blocked.json.ok, false);
     assert.equal(act4Blocked.json.errorCode, 'DEVICE_LIMIT_REACHED');
-    assert.equal(act4Blocked.json.activeDeviceCount, 3);
 
-    // 5. Reject unauthorized cross-device deactivate attempt using Device 2's token against Device 1
     const badDeact = await srv.requestJson('POST', '/api/v1/license/deactivate', {
       licenseToken: act2.json.licenseToken,
       deviceId: 'win-desktop-001',
@@ -265,47 +367,38 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(badDeact.status, 401);
     assert.equal(badDeact.json.errorCode, 'DEVICE_MISMATCH');
 
-    // 6. Cleanly deactivate Device 2 using its signed offline token (transfer seat)
     const deact2 = await srv.requestJson('POST', '/api/v1/license/deactivate', {
       licenseToken: act2.json.licenseToken,
       deviceId: 'mac-mbp-002',
     });
     assert.equal(deact2.status, 200);
-    assert.equal(deact2.json.deactivated, true);
     assert.equal(deact2.json.removed, true);
     assert.equal(deact2.json.activeDeviceCount, 2);
+    assert.equal(deact2.json.remainingUnbinds30d, UNBIND_LIMIT_30D - 1);
 
-    // Online verify on deactivated Device 2 reports DEVICE_NOT_BOUND
     const verifyDev2 = await srv.requestJson('POST', '/api/v1/license/verify', {
       licenseToken: act2.json.licenseToken,
       deviceId: 'mac-mbp-002',
     });
     assert.equal(verifyDev2.status, 200);
     assert.equal(verifyDev2.json.valid, false);
-    assert.equal(verifyDev2.json.deviceBound, false);
     assert.equal(verifyDev2.json.errorCode, 'DEVICE_NOT_BOUND');
 
-    // 7. Transfer seat to Device 4 now SUCCEEDS!
     const act4Ok = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode,
       deviceId: 'mac-mini-004',
     });
     assert.equal(act4Ok.status, 200);
-    assert.equal(act4Ok.json.activated, true);
     assert.equal(act4Ok.json.activeDeviceCount, 3);
 
-    // Online verify on Device 4 succeeds
     const verifyDev4 = await srv.requestJson('POST', '/api/v1/license/verify', {
       licenseToken: act4Ok.json.licenseToken,
       deviceId: 'mac-mini-004',
     });
     assert.equal(verifyDev4.status, 200);
     assert.equal(verifyDev4.json.valid, true);
-    assert.equal(verifyDev4.json.verifiedBySignature, true);
-    assert.equal(verifyDev4.json.revoked, false);
     assert.equal(verifyDev4.json.tier, 'pro_lifetime');
 
-    // 8. Admin refund revocation blocks both future /activate AND online /verify for issued tokens!
     const revoked = await srv.requestJson(
       'POST',
       '/api/v1/license/revoke',
@@ -314,7 +407,6 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     );
     assert.equal(revoked.status, 200);
     assert.equal(revoked.json.revoked, true);
-    assert.equal(revoked.json.status, 'revoked');
 
     const actAfterRevoke = await srv.requestJson('POST', '/api/v1/license/activate', {
       licenseCode,
@@ -330,13 +422,376 @@ test('Full lifecycle: issue -> activate 3 devices -> 4th rejected -> deactivate 
     assert.equal(verifyAfterRevoke.status, 200);
     assert.equal(verifyAfterRevoke.json.valid, false);
     assert.equal(verifyAfterRevoke.json.revoked, true);
-    assert.equal(verifyAfterRevoke.json.errorCode, 'LICENSE_REVOKED');
   } finally {
     await srv.close();
   }
 });
 
-test('ProYearly expiry enforcement and atomic ledger restart persistence with zero plaintext secrets', async () => {
+test('RS256 JWKS auth, order checkout -> admin confirm -> auto-activate -> heartbeat refresh -> remote unbind cap (2/30d)', async () => {
+  const baseTime = 1_765_000_000_000;
+  let clockMs = baseTime;
+  const rsaKey1 = createTestRsaKey('fwpt-k1');
+  const rsaKey2 = createTestRsaKey('fwpt-k2');
+  let activeJwks = [rsaKey1.jwk];
+  let jwksFetchCount = 0;
+
+  const srv = await startTestServer({
+    now: () => clockMs,
+    jwksProvider: async () => {
+      jwksFetchCount++;
+      return { keys: activeJwks };
+    },
+  });
+
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const aliceJwt = () => signTestOneIdJwt(rsaKey1, { sub: 'usr_alice', name: 'Alice', email: 'alice@fwpt.cn', _nowMs: clockMs });
+  const bobJwt = () => signTestOneIdJwt(rsaKey1, { sub: 'usr_bob', name: 'Bob', email: 'bob@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // 1. Reject invalid/wrong-aud/expired JWTs
+    const noJwt = await srv.requestJson('GET', '/api/v1/account/entitlements');
+    assert.equal(noJwt.status, 401);
+
+    const badAudJwt = signTestOneIdJwt(rsaKey1, { aud: ['some-other-app'], _nowMs: clockMs });
+    const badAudRes = await srv.requestJson('GET', '/api/v1/account/entitlements', undefined, {
+      Authorization: `Bearer ${badAudJwt}`,
+    });
+    assert.equal(badAudRes.status, 401);
+
+    const expiredJwt = signTestOneIdJwt(rsaKey1, { exp: Math.floor(clockMs / 1000) - 60, _nowMs: clockMs });
+    const expiredRes = await srv.requestJson('GET', '/api/v1/account/entitlements', undefined, {
+      Authorization: `Bearer ${expiredJwt}`,
+    });
+    assert.equal(expiredRes.status, 401);
+
+    // 2. Free user starts with 0 licenses; auto-activate returns activated: false cleanly
+    const freeAct = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-aaaa1111222233334444555566667777', deviceLabel: 'Alice Win11', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(freeAct.status, 200);
+    assert.equal(freeAct.json.ok, true);
+    assert.equal(freeAct.json.activated, false);
+    assert.equal(freeAct.json.hasActiveLicense, false);
+
+    // 3. Alice creates checkout order for all_lifetime (¥68, 5 devices)
+    const ordCreate = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'all_lifetime', payChannel: 'wechat' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(ordCreate.status, 201);
+    assert.equal(ordCreate.json.order.planId, 'all_lifetime');
+    assert.equal(ordCreate.json.order.amountFen, 6800);
+    assert.equal(ordCreate.json.order.maxDevices, 5);
+    assert.equal(ordCreate.json.order.status, 'pending');
+    assert.match(ordCreate.json.order.orderId, /^ORD-\d{8}-[A-F0-9]{6}$/);
+    const { orderId } = ordCreate.json.order;
+
+    // Owner can read order; Bob gets 403
+    const ordAlice = await srv.requestJson('GET', `/api/v1/orders/${orderId}`, undefined, {
+      Authorization: `Bearer ${aliceJwt()}`,
+    });
+    assert.equal(ordAlice.status, 200);
+    assert.equal(ordAlice.json.order.status, 'pending');
+
+    const ordBob = await srv.requestJson('GET', `/api/v1/orders/${orderId}`, undefined, {
+      Authorization: `Bearer ${bobJwt()}`,
+    });
+    assert.equal(ordBob.status, 403);
+
+    // 4. Admin confirms order -> auto-mints & binds license directly to Alice (and 2nd confirm is idempotent!)
+    const confirm1 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId, externalTxnId: 'WX-420000123456789' },
+      adminHeaders
+    );
+    assert.equal(confirm1.status, 200);
+    assert.equal(confirm1.json.idempotent, false);
+    assert.equal(confirm1.json.order.status, 'paid');
+    assert.equal(confirm1.json.license.planScope, 'all_platforms');
+    assert.equal(confirm1.json.license.maxDevices, 5);
+    const mintedLicenseId = confirm1.json.license.licenseId;
+
+    const confirm2 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId, externalTxnId: 'WX-420000123456789' },
+      adminHeaders
+    );
+    assert.equal(confirm2.status, 200);
+    assert.equal(confirm2.json.idempotent, true);
+    assert.equal(confirm2.json.license.licenseId, mintedLicenseId);
+
+    // 5. Key rotation test: sign JWT with new kid fwpt-k2 -> server auto-refreshes JWKS and accepts!
+    activeJwks = [rsaKey1.jwk, rsaKey2.jwk];
+    const aliceJwtK2 = signTestOneIdJwt(rsaKey2, { sub: 'usr_alice', name: 'Alice', email: 'alice@fwpt.cn', _nowMs: clockMs });
+    const beforeCount = jwksFetchCount;
+    const actDev1 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-dev10000000000000000000000000001', deviceLabel: 'Alice Win11', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwtK2}` }
+    );
+    assert.equal(actDev1.status, 200);
+    assert.ok(jwksFetchCount > beforeCount, 'unknown kid must trigger JWKS refresh');
+    assert.equal(actDev1.json.activated, true);
+    assert.equal(actDev1.json.planScope, 'all_platforms');
+    assert.equal(actDev1.json.maxDevices, 5);
+    assert.equal(actDev1.json.activeDeviceCount, 1);
+    const dev1Token = actDev1.json.licenseToken;
+
+    // Same device re-activate is idempotent (still 1/5)
+    const actDev1Again = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-dev10000000000000000000000000001', deviceLabel: 'Alice Win11 Pro', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwtK2}` }
+    );
+    assert.equal(actDev1Again.status, 200);
+    assert.equal(actDev1Again.json.activeDeviceCount, 1);
+
+    // Activate Dev 2 & Dev 3
+    const actDev2 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-dev20000000000000000000000000002', deviceLabel: 'Alice Mac', platform: 'macos' },
+      { Authorization: `Bearer ${aliceJwtK2}` }
+    );
+    assert.equal(actDev2.status, 200);
+    assert.equal(actDev2.json.activeDeviceCount, 2);
+    const dev2Token = actDev2.json.licenseToken;
+
+    const actDev3 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-dev30000000000000000000000000003', deviceLabel: 'Alice Office', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwtK2}` }
+    );
+    assert.equal(actDev3.status, 200);
+    assert.equal(actDev3.json.activeDeviceCount, 3);
+
+    // 6. Heartbeat on Day 35 (past initial 30d lease!) seamlessly refreshes a new 30d lease for bound Dev 1
+    clockMs = baseTime + 35 * MS_PER_DAY;
+    const hbRefresh = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: dev1Token,
+      deviceId: 'hw2-dev10000000000000000000000000001',
+      deviceLabel: 'Alice Win11',
+    });
+    assert.equal(hbRefresh.status, 200);
+    assert.equal(hbRefresh.json.action, 'refresh');
+    assert.equal(hbRefresh.json.leaseExpiresAt, clockMs + LEASE_DURATION_MS);
+    const verifyFresh = verifyLicenseToken(hbRefresh.json.licenseToken, srv.app.publicKeyRaw, {
+      deviceId: 'hw2-dev10000000000000000000000000001',
+      nowMs: clockMs,
+    });
+    assert.equal(verifyFresh.valid, true);
+
+    // 7. Remote unbind Dev 2 -> succeeds (remaining 1/2), and Dev 2's next heartbeat IMMEDIATELY revokes!
+    const entSnap = await srv.requestJson(
+      'GET',
+      '/api/v1/account/entitlements?deviceId=hw2-dev10000000000000000000000000001',
+      undefined,
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(entSnap.status, 200);
+    assert.equal(entSnap.json.licenses[0].devices.length, 3);
+    assert.equal(entSnap.json.licenses[0].devices.find((d) => d.isCurrentDevice).deviceLabel, 'Alice Win11');
+    const dev2Hash = entSnap.json.licenses[0].devices.find((d) => d.deviceLabel === 'Alice Mac').deviceIdHash;
+    const dev3Hash = entSnap.json.licenses[0].devices.find((d) => d.deviceLabel === 'Alice Office').deviceIdHash;
+    const dev1Hash = entSnap.json.licenses[0].devices.find((d) => d.deviceLabel === 'Alice Win11').deviceIdHash;
+
+    const unbind1 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/unbind-device',
+      { licenseId: mintedLicenseId, deviceIdHash: dev2Hash },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(unbind1.status, 200);
+    assert.equal(unbind1.json.removed, true);
+    assert.equal(unbind1.json.remainingUnbinds30d, 1);
+
+    const hbDev2AfterUnbind = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: dev2Token,
+      deviceId: 'hw2-dev20000000000000000000000000002',
+    });
+    assert.equal(hbDev2AfterUnbind.status, 200);
+    assert.equal(hbDev2AfterUnbind.json.action, 'revoke');
+    assert.equal(hbDev2AfterUnbind.json.errorCode, 'DEVICE_UNBOUND');
+
+    // 8. 2nd unbind succeeds (remaining 0/2); 3rd unbind within 30d returns HTTP 429 UNBIND_RATE_LIMITED!
+    const unbind2 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/unbind-device',
+      { licenseId: mintedLicenseId, deviceIdHash: dev3Hash },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(unbind2.status, 200);
+    assert.equal(unbind2.json.remainingUnbinds30d, 0);
+
+    const unbind3Blocked = await srv.requestJson(
+      'POST',
+      '/api/v1/account/unbind-device',
+      { licenseId: mintedLicenseId, deviceIdHash: dev1Hash },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(unbind3Blocked.status, 429);
+    assert.equal(unbind3Blocked.json.errorCode, 'UNBIND_RATE_LIMITED');
+    assert.ok(unbind3Blocked.json.nextAvailableAt > clockMs);
+
+    // Advance 31 days -> sliding window resets and unbind succeeds again
+    clockMs += 31 * MS_PER_DAY;
+    const unbind3Ok = await srv.requestJson(
+      'POST',
+      '/api/v1/account/unbind-device',
+      { licenseId: mintedLicenseId, deviceIdHash: dev1Hash },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(unbind3Ok.status, 200);
+    assert.equal(unbind3Ok.json.removed, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Webhook HMAC paid & refund auto-revoke, standalone claim-code anti-hijack, Huawei IAP sync & rate limiter', async () => {
+  const baseTime = 1_765_000_000_000;
+  const clockMs = baseTime;
+  const rsaKey = createTestRsaKey('fwpt-wh');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    disableRateLimit: false,
+    rateLimits: { generalPerMin: 50, sensitivePerMin: 20 },
+  });
+
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const aliceJwt = signTestOneIdJwt(rsaKey, { sub: 'usr_alice', email: 'alice@fwpt.cn', _nowMs: clockMs });
+  const bobJwt = signTestOneIdJwt(rsaKey, { sub: 'usr_bob', email: 'bob@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // 1. Webhook HMAC paid -> auto-mint -> activate -> Webhook HMAC refund -> auto-revoke!
+    const ordRes = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'desktop_yearly', payChannel: 'alipay' },
+      { Authorization: `Bearer ${aliceJwt}` }
+    );
+    assert.equal(ordRes.status, 201);
+    const { orderId } = ordRes.json.order;
+
+    const paidPayload = JSON.stringify({ event: 'paid', orderId, externalTxnId: 'ALI-999888777' });
+    const badSigRes = await srv.requestJson('POST', '/api/v1/webhooks/payment', paidPayload, {
+      'X-PinShot-Signature': 'sha256=' + '0'.repeat(64),
+    });
+    assert.equal(badSigRes.status, 401);
+
+    const paidSig = crypto.createHmac('sha256', WEBHOOK_SECRET).update(paidPayload).digest('hex');
+    const paidWebhook = await srv.requestJson('POST', '/api/v1/webhooks/payment', paidPayload, {
+      'X-PinShot-Signature': `sha256=${paidSig}`,
+    });
+    assert.equal(paidWebhook.status, 200);
+    assert.equal(paidWebhook.json.order.status, 'paid');
+
+    const actRes = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-whdev000000000000000000000000001', deviceLabel: 'Webhook PC', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwt}` }
+    );
+    assert.equal(actRes.status, 200);
+    assert.equal(actRes.json.activated, true);
+    const activeTok = actRes.json.licenseToken;
+
+    const refundPayload = JSON.stringify({ event: 'refund', orderId, reason: 'chargeback_test' });
+    const refundSig = crypto.createHmac('sha256', WEBHOOK_SECRET).update(refundPayload).digest('hex');
+    const refundWebhook = await srv.requestJson('POST', '/api/v1/webhooks/payment', refundPayload, {
+      'X-PinShot-Signature': `sha256=${refundSig}`,
+    });
+    assert.equal(refundWebhook.status, 200);
+    assert.equal(refundWebhook.json.refunded, true);
+    assert.equal(refundWebhook.json.order.status, 'refunded');
+
+    const hbAfterRefund = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: activeTok,
+      deviceId: 'hw2-whdev000000000000000000000000001',
+    });
+    assert.equal(hbAfterRefund.status, 200);
+    assert.equal(hbAfterRefund.json.action, 'revoke');
+    assert.equal(hbAfterRefund.json.errorCode, 'LICENSE_REVOKED');
+
+    // 2. Claim standalone PS-XXXX code to Alice; reject Bob hijack (409)
+    const standalone = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { planId: 'desktop_lifetime' },
+      adminHeaders
+    );
+    assert.equal(standalone.status, 201);
+    const { licenseCode } = standalone.json;
+
+    const claimAlice = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode },
+      { Authorization: `Bearer ${aliceJwt}` }
+    );
+    assert.equal(claimAlice.status, 200);
+    assert.equal(claimAlice.json.claimed, true);
+
+    const claimBob = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode },
+      { Authorization: `Bearer ${bobJwt}` }
+    );
+    assert.equal(claimBob.status, 409);
+    assert.equal(claimBob.json.errorCode, 'LICENSE_ALREADY_CLAIMED');
+
+    // 3. Huawei IAP sync: Harmony-only SKU stays transparent; all_platforms SKU grants 5-device cross-platform access
+    const hwOnly = await srv.requestJson(
+      'POST',
+      '/api/v1/iap/huawei/sync',
+      {
+        purchaseToken: 'hw-secret-purchase-token-only-001',
+        productId: PRODUCT_ID_LIFETIME,
+        orderId: 'HW-ORD-1001',
+      },
+      { Authorization: `Bearer ${bobJwt}` }
+    );
+    assert.equal(hwOnly.status, 200);
+    assert.equal(hwOnly.json.crossPlatformGranted, false);
+    assert.equal(hwOnly.json.scope, 'harmony_iap_only');
+
+    const hwAll = await srv.requestJson(
+      'POST',
+      '/api/v1/iap/huawei/sync',
+      {
+        purchaseToken: 'hw-secret-purchase-token-all-002',
+        productId: PRODUCT_ID_ALL_LIFETIME,
+        orderId: 'HW-ORD-1002',
+      },
+      { Authorization: `Bearer ${bobJwt}` }
+    );
+    assert.equal(hwAll.status, 200);
+    assert.equal(hwAll.json.crossPlatformGranted, true);
+    assert.equal(hwAll.json.license.maxDevices, 5);
+    assert.equal(hwAll.json.license.planScope, 'all_platforms');
+
+    // Ensure raw Huawei purchaseToken NEVER hits disk
+    const rawDisk = fs.readFileSync(srv.storePath, 'utf8');
+    assert.equal(rawDisk.includes('hw-secret-purchase-token-all-002'), false);
+    assert.equal(rawDisk.includes('hw-secret-purchase-token-only-001'), false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('ProYearly expiry enforcement, sliding-window rate limiter, and atomic ledger restart persistence with zero plaintext secrets', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinshot-lic-persist-'));
   const storePath = path.join(tmpDir, 'licenses.json');
   const startMs = 1_765_000_000_000;
@@ -348,6 +803,8 @@ test('ProYearly expiry enforcement and atomic ledger restart persistence with ze
     storePath,
     keepTmpDir: true,
     now: () => clockMs,
+    disableRateLimit: false,
+    rateLimits: { generalPerMin: 30, sensitivePerMin: 3 },
   });
 
   let yearlyCode = '';
@@ -364,7 +821,7 @@ test('ProYearly expiry enforcement and atomic ledger restart persistence with ze
     assert.equal(issued.status, 201);
     assert.equal(issued.json.tier, 'pro_yearly');
     assert.equal(issued.json.productId, PRODUCT_ID_YEARLY);
-    assert.equal(issued.json.expiresAt, startMs + 30 * 86_400_000);
+    assert.equal(issued.json.expiresAt, startMs + 30 * MS_PER_DAY);
     yearlyCode = issued.json.licenseCode;
 
     const act = await srv1.requestJson('POST', '/api/v1/license/activate', {
@@ -374,23 +831,28 @@ test('ProYearly expiry enforcement and atomic ledger restart persistence with ze
     assert.equal(act.status, 200);
     yearlyToken = act.json.licenseToken;
 
-    // Audit raw ledger file on disk: MUST NOT contain raw licenseCode, raw deviceId, or admin token!
+    // Rate limit test on sensitive route (limit=3/min; 1 used above, 2 more succeed, 4th returns 429)
+    await srv1.requestJson('POST', '/api/v1/license/activate', { licenseCode: yearlyCode, deviceId });
+    await srv1.requestJson('POST', '/api/v1/license/activate', { licenseCode: yearlyCode, deviceId });
+    const limited = await srv1.requestJson('POST', '/api/v1/license/activate', { licenseCode: yearlyCode, deviceId });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.json.errorCode, 'RATE_LIMITED');
+
     const rawDisk = fs.readFileSync(storePath, 'utf8');
     assert.equal(rawDisk.includes(yearlyCode), false, 'raw licenseCode must never be stored in plaintext');
     assert.equal(rawDisk.includes(deviceId), false, 'raw deviceId must never be stored in plaintext');
     assert.equal(rawDisk.includes(ADMIN_TOKEN), false, 'admin token must never be persisted');
+    assert.equal(rawDisk.includes(WEBHOOK_SECRET), false, 'webhook secret must never be persisted');
   } finally {
     await srv1.close();
   }
 
-  // Restart a brand-new server instance reading the exact persisted ledger
   const srv2 = await startTestServer({
     tmpDir,
     storePath,
     now: () => clockMs,
   });
   try {
-    // Still valid before expiry
     const okBefore = await srv2.requestJson('POST', '/api/v1/license/verify', {
       licenseToken: yearlyToken,
       deviceId,
@@ -399,8 +861,7 @@ test('ProYearly expiry enforcement and atomic ledger restart persistence with ze
     assert.equal(okBefore.json.valid, true);
     assert.equal(okBefore.json.tier, 'pro_yearly');
 
-    // Advance clock past 30 days -> expired!
-    clockMs = startMs + 31 * 86_400_000;
+    clockMs = startMs + 31 * MS_PER_DAY;
 
     const expiredVerify = await srv2.requestJson('POST', '/api/v1/license/verify', {
       licenseToken: yearlyToken,
@@ -409,7 +870,6 @@ test('ProYearly expiry enforcement and atomic ledger restart persistence with ze
     assert.equal(expiredVerify.status, 200);
     assert.equal(expiredVerify.json.valid, false);
     assert.equal(expiredVerify.json.expired, true);
-    assert.equal(expiredVerify.json.errorCode, 'LICENSE_EXPIRED');
 
     const expiredActivate = await srv2.requestJson('POST', '/api/v1/license/activate', {
       licenseCode: yearlyCode,

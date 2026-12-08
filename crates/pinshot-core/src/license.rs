@@ -10,11 +10,10 @@ use crate::types::{
 pub const LICENSE_PREFIX: &str = "PINSHOT1";
 pub const CLOCK_ROLLBACK_TOLERANCE_MS: u64 = 300_000; // 5 minutes NTP tolerance
 
-/// Official production Ed25519 public verifying key placeholder (replace with
-/// production signing keypair public bytes before publishing commercial license keys).
+/// Official production Ed25519 public verifying key compiled into PinShot Desktop releases.
 pub const DEFAULT_LICENSE_PUBLIC_KEY: [u8; 32] = [
-    0x7d, 0x4d, 0x0e, 0x7f, 0x61, 0x53, 0xa6, 0x9b, 0x62, 0x42, 0xb5, 0x22, 0xab, 0xbe, 0xe6, 0x85,
-    0xfd, 0xa4, 0x42, 0x0f, 0x88, 0x34, 0xb1, 0x08, 0xc3, 0xbd, 0xae, 0x36, 0x9e, 0xf5, 0x49, 0xfa,
+    0x59, 0xf3, 0x74, 0xe3, 0x3c, 0xc7, 0xf5, 0x0c, 0x46, 0x14, 0xbb, 0xac, 0x2a, 0x80, 0x86, 0x47,
+    0x3e, 0xd1, 0xc6, 0xa1, 0x17, 0x0b, 0x60, 0x1f, 0x00, 0x95, 0x46, 0xb2, 0x95, 0x86, 0x81, 0x69,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +25,14 @@ pub struct LicensePayload {
     pub issued_at: u64,
     #[serde(default)]
     pub expires_at: u64,
+    #[serde(default)]
+    pub lease_expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_devices: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +132,10 @@ pub fn verify_license_token(
         }
     }
 
+    if payload.lease_expires_at > 0 && now_ms > payload.lease_expires_at {
+        return Err("离线租约已超过 30 天续期窗口，请联网同步刷新授权".to_string());
+    }
+
     if let Some(bound_device) = &payload.device_id {
         if !bound_device.trim().is_empty() && bound_device.trim() != current_device_id.trim() {
             return Err("该授权码已绑定至其他设备".to_string());
@@ -196,62 +207,91 @@ pub fn evaluate_trial_record(
 
 /// Resolves effective entitlement using strict priority:
 /// `ProLifetime > ProYearly > ProTrial > Free`.
-/// Enforces monotonic `last_seen_at` anti-clock-rollback and mandatory `expires_at` on `ProYearly`.
+/// Enforces monotonic `last_seen_at` anti-clock-rollback on both `ProYearly` and any leased token (`lease_expires_at > 0`).
 pub fn resolve_entitlement(
     verified_license: Option<&VerifiedLicense>,
-    cached_yearly_last_seen: u64,
+    cached_last_seen: u64,
     trial: TrialStatus,
     now_ms: u64,
 ) -> EntitlementStatus {
     if let Some(lic) = verified_license {
-        if lic.verified_by_signature && lic.payload.tier == EntitlementTier::ProLifetime {
-            return EntitlementStatus {
-                is_pro: true,
-                tier: EntitlementTier::ProLifetime,
-                active_product_id: lic.payload.product_id.clone(),
-                expires_at: 0,
-                last_verified_at: now_ms,
-                last_seen_at: now_ms,
-                clock_tampered: false,
-                license_id: lic.payload.license_id.clone(),
-                free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
-                verified_by_signature: true,
-                trial,
+        if lic.verified_by_signature
+            && matches!(
+                lic.payload.tier,
+                EntitlementTier::ProLifetime | EntitlementTier::ProYearly
+            )
+        {
+            let requires_monotonic =
+                lic.payload.tier == EntitlementTier::ProYearly || lic.payload.lease_expires_at > 0;
+            let clock_tampered = requires_monotonic
+                && now_ms.saturating_add(CLOCK_ROLLBACK_TOLERANCE_MS) < cached_last_seen;
+            let lease_valid =
+                lic.payload.lease_expires_at == 0 || now_ms <= lic.payload.lease_expires_at;
+            let expiry_valid = match lic.payload.tier {
+                EntitlementTier::ProLifetime => true,
+                EntitlementTier::ProYearly => {
+                    lic.payload.expires_at > 0 && now_ms <= lic.payload.expires_at
+                }
+                EntitlementTier::Free | EntitlementTier::ProTrial => false,
             };
-        }
 
-        if lic.verified_by_signature && lic.payload.tier == EntitlementTier::ProYearly {
-            let clock_tampered =
-                now_ms.saturating_add(CLOCK_ROLLBACK_TOLERANCE_MS) < cached_yearly_last_seen;
-            let valid_expiry = lic.payload.expires_at > 0 && now_ms <= lic.payload.expires_at;
-            if !clock_tampered && valid_expiry {
+            if clock_tampered {
+                return EntitlementStatus {
+                    is_pro: false,
+                    tier: EntitlementTier::Free,
+                    last_verified_at: now_ms,
+                    last_seen_at: cached_last_seen,
+                    clock_tampered: true,
+                    free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
+                    trial,
+                    ..EntitlementStatus::default()
+                };
+            }
+
+            if expiry_valid && lease_valid {
+                let plan_scope = lic
+                    .payload
+                    .plan_scope
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if lic.payload.product_id.contains(".all.") {
+                            "all_platforms".to_string()
+                        } else {
+                            "desktop".to_string()
+                        }
+                    });
+                let max_devices = lic.payload.max_devices.unwrap_or(if plan_scope == "all_platforms" {
+                    5
+                } else {
+                    3
+                });
+                let expires_at = if lic.payload.tier == EntitlementTier::ProLifetime {
+                    0
+                } else {
+                    lic.payload.expires_at
+                };
                 return EntitlementStatus {
                     is_pro: true,
-                    tier: EntitlementTier::ProYearly,
+                    tier: lic.payload.tier,
                     active_product_id: lic.payload.product_id.clone(),
-                    expires_at: lic.payload.expires_at,
+                    expires_at,
+                    lease_expires_at: lic.payload.lease_expires_at,
+                    plan_scope,
+                    account_id: lic.payload.account_id.clone().unwrap_or_default(),
+                    max_devices,
                     last_verified_at: now_ms,
-                    last_seen_at: cached_yearly_last_seen.max(now_ms),
+                    last_seen_at: if requires_monotonic {
+                        cached_last_seen.max(now_ms)
+                    } else {
+                        now_ms
+                    },
                     clock_tampered: false,
                     license_id: lic.payload.license_id.clone(),
                     free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
                     verified_by_signature: true,
                     trial,
-                };
-            }
-            if clock_tampered {
-                return EntitlementStatus {
-                    is_pro: false,
-                    tier: EntitlementTier::Free,
-                    active_product_id: String::new(),
-                    expires_at: 0,
-                    last_verified_at: now_ms,
-                    last_seen_at: cached_yearly_last_seen,
-                    clock_tampered: true,
-                    license_id: String::new(),
-                    free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
-                    verified_by_signature: false,
-                    trial,
+                    ..EntitlementStatus::default()
                 };
             }
         }
@@ -266,25 +306,23 @@ pub fn resolve_entitlement(
             last_verified_at: now_ms,
             last_seen_at: now_ms,
             clock_tampered: false,
-            license_id: String::new(),
             free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
             verified_by_signature: false,
             trial,
+            ..EntitlementStatus::default()
         };
     }
 
     EntitlementStatus {
         is_pro: false,
         tier: EntitlementTier::Free,
-        active_product_id: String::new(),
-        expires_at: 0,
         last_verified_at: now_ms,
-        last_seen_at: cached_yearly_last_seen.max(now_ms),
+        last_seen_at: cached_last_seen.max(now_ms),
         clock_tampered: false,
-        license_id: String::new(),
         free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
         verified_by_signature: false,
         trial,
+        ..EntitlementStatus::default()
     }
 }
 
@@ -331,6 +369,10 @@ mod tests {
             tier: EntitlementTier::ProLifetime,
             issued_at: now,
             expires_at: 0,
+            lease_expires_at: 0,
+            plan_scope: None,
+            account_id: None,
+            max_devices: None,
             device_id: Some("dev-abc".to_string()),
             licensee_hint: None,
         };
@@ -353,6 +395,10 @@ mod tests {
             tier: EntitlementTier::ProYearly,
             issued_at: now,
             expires_at: 0,
+            lease_expires_at: 0,
+            plan_scope: None,
+            account_id: None,
+            max_devices: None,
             device_id: None,
             licensee_hint: None,
         };
@@ -383,6 +429,10 @@ mod tests {
             tier: EntitlementTier::ProYearly,
             issued_at: t0,
             expires_at: t0 + 86_400_000 * 365,
+            lease_expires_at: 0,
+            plan_scope: None,
+            account_id: None,
+            max_devices: None,
             device_id: None,
             licensee_hint: None,
         };
@@ -404,6 +454,10 @@ mod tests {
             tier: EntitlementTier::ProLifetime,
             issued_at: t0,
             expires_at: 0,
+            lease_expires_at: 0,
+            plan_scope: None,
+            account_id: None,
+            max_devices: None,
             device_id: None,
             licensee_hint: None,
         };
@@ -421,5 +475,70 @@ mod tests {
 
         assert_eq!(mask_sensitive_id("LIC-2026-0001"), "***0001");
         assert_eq!(mask_sensitive_id("abc"), "****");
+    }
+
+    #[test]
+    fn enforces_rolling_lease_expiry_clock_rollback_and_plan_scope_propagation() {
+        let signing_key = SigningKey::from_bytes(&[77u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let t0 = 1_765_000_000_000u64;
+        let lease_deadline = t0 + 30 * 86_400_000;
+
+        let leased_lifetime = LicensePayload {
+            license_id: "LIC-ALL-1".to_string(),
+            product_id: "cn.fwpt.pinshot.pro.all.lifetime".to_string(),
+            tier: EntitlementTier::ProLifetime,
+            issued_at: t0,
+            expires_at: 0,
+            lease_expires_at: lease_deadline,
+            plan_scope: Some("all_platforms".to_string()),
+            account_id: Some("usr_42".to_string()),
+            max_devices: Some(5),
+            device_id: Some("hw2-0123456789abcdef0123456789abcdef".to_string()),
+            licensee_hint: None,
+        };
+        let tok = sign_test_token(&signing_key, &leased_lifetime);
+
+        // Within 30-day lease window -> accepted & plan_scope/max_devices propagated
+        let verified = verify_license_token(
+            &tok,
+            &pubkey,
+            "hw2-0123456789abcdef0123456789abcdef",
+            t0 + 10 * 86_400_000,
+        )
+        .expect("within lease window");
+        let resolved = resolve_entitlement(
+            Some(&verified),
+            t0 + 5 * 86_400_000,
+            TrialStatus::default(),
+            t0 + 10 * 86_400_000,
+        );
+        assert!(resolved.is_pro);
+        assert_eq!(resolved.tier, EntitlementTier::ProLifetime);
+        assert_eq!(resolved.lease_expires_at, lease_deadline);
+        assert_eq!(resolved.plan_scope, "all_platforms");
+        assert_eq!(resolved.max_devices, 5);
+        assert_eq!(resolved.account_id, "usr_42");
+        assert!(!resolved.clock_tampered);
+
+        // Clock rollback on leased ProLifetime -> denied with clock_tampered = true
+        let rolled_back = resolve_entitlement(
+            Some(&verified),
+            t0 + 15 * 86_400_000,
+            TrialStatus::default(),
+            t0 + 10 * 86_400_000,
+        );
+        assert!(!rolled_back.is_pro);
+        assert!(rolled_back.clock_tampered);
+
+        // Past 30-day lease deadline -> rejected with lease message
+        let expired_err = verify_license_token(
+            &tok,
+            &pubkey,
+            "hw2-0123456789abcdef0123456789abcdef",
+            lease_deadline + 1,
+        )
+        .expect_err("expired lease must fail");
+        assert!(expired_err.contains("30 天"));
     }
 }

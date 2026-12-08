@@ -690,6 +690,27 @@ pub fn run() {
                     windows::hide_main_window(app.handle());
                 }
             }
+
+            // Silent rolling 30-day lease heartbeat once after startup (strictly post-consent)
+            let heartbeat_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                let app_chk = heartbeat_app.clone();
+                let should_run = tauri::async_runtime::spawn_blocking(move || {
+                    let st = app_chk.state::<AppState>();
+                    let consented = st
+                        .privacy_consent
+                        .lock()
+                        .map(|c| c.accepted)
+                        .unwrap_or(false);
+                    consented && st.load_stored_license_token().is_some()
+                })
+                .await
+                .unwrap_or(false);
+                if should_run {
+                    let _ = commands::license::heartbeat_refresh_lease(heartbeat_app).await;
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -833,7 +854,7 @@ pub fn run() {
             commands::tools::copy_history_item,
             commands::tools::stitch_history_items,
             commands::tools::export_history_to_pdf,
-            // License, Trial, Paywall & Local Funnel
+            // License, Trial, FWPT Account, Lease Heartbeat, Paywall & Local Funnel
             commands::license::get_entitlement_status,
             commands::license::get_feature_tier_matrix,
             commands::license::start_free_trial,
@@ -841,6 +862,13 @@ pub fn run() {
             commands::license::deactivate_license_key,
             commands::license::activate_license_online,
             commands::license::deactivate_device_license,
+            commands::license::login_fwpt_account,
+            commands::license::logout_fwpt_account,
+            commands::license::get_fwpt_account_profile,
+            commands::license::sync_fwpt_account_license,
+            commands::license::claim_license_code_to_account,
+            commands::license::unbind_account_device,
+            commands::license::heartbeat_refresh_lease,
             commands::license::open_paywall,
             commands::license::close_paywall,
             commands::license::get_paywall_trigger,

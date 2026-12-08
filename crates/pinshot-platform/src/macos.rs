@@ -1,8 +1,11 @@
-use crate::common::{now_epoch_ms, PlatformError, PlatformResult, RgbaFrame};
+use crate::common::{
+    now_epoch_ms, parse_macos_ioreg_platform_uuid, PlatformError, PlatformResult, RgbaFrame,
+};
 use crate::PlatformPermissions;
 use pinshot_core::types::{OcrResultData, OcrTextBlock, RectArea};
 use serde::Deserialize;
 use std::ffi::{c_char, CStr};
+use std::process::Command;
 use std::time::Instant;
 
 extern "C" {
@@ -42,6 +45,25 @@ pub fn check_permissions() -> PlatformPermissions {
 
 pub fn request_screen_capture_permission() -> bool {
     unsafe { pinshot_macos_request_screen_capture_permission() }
+}
+
+/// Reads the macOS hardware `IOPlatformUUID` via `ioreg -rd1 -c IOPlatformExpertDevice`.
+/// Raw machine IDs are never stored or transmitted; callers hash them via `hash_hardware_fingerprint`.
+pub fn raw_os_machine_id() -> Option<String> {
+    let output = Command::new("/usr/sbin/ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .or_else(|_| {
+            Command::new("ioreg")
+                .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                .output()
+        })
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_macos_ioreg_platform_uuid(&stdout)
 }
 
 /// Runs 0-MB native Apple Vision OCR (`VNRecognizeTextRequest`, zh-Hans + en-US) over RGBA pixels.

@@ -17,6 +17,8 @@ import {
   PRIVACY_POLICY_VERSION,
   createDefaultAppSettings,
   createDefaultEntitlementStatus,
+  createDefaultFwptAccountProfile,
+  type AccountEntitlementsSnapshot,
   type AppSettings,
   type AudioInputDeviceInfo,
   type BeautifyConfig,
@@ -30,11 +32,13 @@ import {
   type FeatureTierSpec,
   type FfmpegDetectedCandidate,
   type FfmpegPluginStatus,
+  type FwptAccountProfile,
   type GifRecordingConfig,
   type GifRecordingState,
   type HotkeyAction,
   type HotkeyBinding,
   type HotkeyRegistrationReport,
+  type LeaseHeartbeatResult,
   type LocalFunnelMetrics,
   type MultiStitchOptions,
   type OcrResultData,
@@ -934,6 +938,85 @@ export async function activateLicenseOnline(licenseCode: string): Promise<Entitl
 
 export async function deactivateDeviceLicense(): Promise<EntitlementStatus> {
   return invoke<EntitlementStatus>('deactivate_device_license');
+}
+
+export async function loginFwptAccount(): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('login_fwpt_account');
+}
+
+export async function logoutFwptAccount(): Promise<EntitlementStatus> {
+  if (!isTauriRuntime()) return createDefaultEntitlementStatus();
+  return invoke<EntitlementStatus>('logout_fwpt_account');
+}
+
+export async function getFwptAccountProfile(): Promise<FwptAccountProfile> {
+  if (!isTauriRuntime()) return createDefaultFwptAccountProfile();
+  return invoke<FwptAccountProfile>('get_fwpt_account_profile');
+}
+
+export async function syncFwptAccountLicense(): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('sync_fwpt_account_license');
+}
+
+export async function claimLicenseCodeToAccount(
+  licenseCode: string
+): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('claim_license_code_to_account', { licenseCode });
+}
+
+export async function unbindAccountDevice(
+  licenseId: string,
+  deviceIdHash: string
+): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('unbind_account_device', {
+    licenseId,
+    deviceIdHash,
+  });
+}
+
+export async function heartbeatRefreshLease(): Promise<LeaseHeartbeatResult> {
+  if (!isTauriRuntime()) {
+    return {
+      refreshed: false,
+      revoked: false,
+      leaseExpiresAt: 0,
+      message: '预览模式无需刷新租约',
+      entitlement: createDefaultEntitlementStatus(),
+    };
+  }
+  return invoke<LeaseHeartbeatResult>('heartbeat_refresh_lease');
 }
 
 export async function openPaywall(

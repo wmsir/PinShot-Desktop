@@ -87,10 +87,10 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
    node server/license_server.mjs --keygen
    ```
    仅将输出的 `DEFAULT_LICENSE_PUBLIC_KEY: [u8; 32]` 写入 `crates/pinshot-core/src/license.rs`；PKCS#8 私钥仅存于生产服务器密钥目录（权限 `0600`），严禁进入任何仓库或 CI 日志。
-2. **启动零依赖授权服务端**（详细部署与接口说明见 [`server/README.md`](../server/README.md)）：
-   - 配置 `NODE_ENV=production`、`PINSHOT_ADMIN_TOKEN`（32 字节以上随机串）、`PINSHOT_ED25519_PRIVATE_KEY_PATH` 与 `PINSHOT_LICENSE_STORE_PATH`，仅监听 `127.0.0.1:8788` 并前置 HTTPS 反向代理（Nginx / Caddy）。
-   - 支持 `/api/v1/license/issue`（管理员签发 `pro_lifetime` ¥48 / `pro_yearly` ¥18/年，默认 3 台设备上限）、`/activate`（绑定设备并签发离线可验签的 `PINSHOT1.<payload>.<sig>` 令牌）、`/deactivate`（换机解绑释放席位）、`/verify`（在线验签与撤销/过期检查）及 `/revoke`（管理员退款撤销）。
-   - 客户端在「设置 → 授权服务地址」留空时自动保持纯离线 `PINSHOT1.` 激活模式；填入服务端 HTTPS 地址后即可一键在线激活与解绑换机。
+2. **启动零依赖授权与订单服务端**（详细部署、Docker 镜像与接口说明见 [`server/README.md`](../server/README.md)）：
+   - 通过 `server/Dockerfile`（`alpine:3.20` + `nodejs`）部署至生产节点并反代至 `https://fwpt.cn/pinshot-api`，配置 `NODE_ENV=production`、`PINSHOT_ADMIN_TOKEN`、`PINSHOT_PAYMENT_WEBHOOK_SECRET`、`PINSHOT_ED25519_PRIVATE_KEY_PATH`、`PINSHOT_AUTH_ISSUER=https://fwpt.cn/auth` 与 `PINSHOT_LICENSE_STORE_PATH`。
+   - 支持 4 档商业方案（`GET /api/v1/plans`）、FWPT OneID 2.0 RS256 JWKS 账号鉴权（`/api/v1/account/{entitlements,claim-code,activate-device,unbind-device}`）、微信/支付宝在线下单与回调发卡/退款撤销（`/api/v1/orders/*`、`/api/v1/webhooks/payment`）、30 天滚动离线租约心跳（`/api/v1/license/heartbeat`）以及完整向后兼容的 `/api/v1/license/{issue,activate,deactivate,revoke,verify}`。
+   - 客户端默认对接 `https://fwpt.cn/pinshot-api`，同时完整保留纯离线 `PINSHOT1.` 激活能力。
 3. **授权载荷与安全规范**：
    - 永久买断（`pro_lifetime`，默认展示 `¥48`，含 v1.x 全版本更新）：签发 `tier = "pro_lifetime"`、`expiresAt = 0`。
    - 按年订阅（`pro_yearly`，默认展示 `¥18 / 年`）：必须签发有效毫秒时间戳 `expiresAt > issuedAt`（服务端与客户端均严格拒绝缺失 `expiresAt` 的年度授权）。
@@ -101,7 +101,7 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.0.3`）完全一致。
+- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.1.0`）完全一致，且 `DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。

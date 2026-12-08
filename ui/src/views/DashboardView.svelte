@@ -7,6 +7,7 @@
     activateLicenseOnline,
     assignPinToGroup,
     checkForUpdates,
+    claimLicenseCodeToAccount,
     clearAllHistory,
     clearAllPinClickThrough,
     clearColorSwatches,
@@ -31,10 +32,12 @@
     getColorSwatches,
     getEntitlementStatus,
     getFfmpegPluginStatus,
+    getFwptAccountProfile,
     getHotkeyStatuses,
     getLocalFunnelMetrics,
     getPlatformPermissions,
     getPrivacyConsent,
+    heartbeatRefreshLease,
     installFfmpegPlugin,
     isTauriRuntime,
     listAudioInputDevices,
@@ -42,6 +45,8 @@
     listHistory,
     listPinGroups,
     listPins,
+    loginFwptAccount,
+    logoutFwptAccount,
     openExternalUrl,
     openLocalImageForAnnotation,
     openVideoExportStudio,
@@ -65,8 +70,10 @@
     startScreenRecording,
     stitchHistoryItems,
     subscribeEvent,
+    syncFwptAccountLicense,
     toggleAllPinsVisibility,
     togglePinGroupVisibility,
+    unbindAccountDevice,
     uninstallFfmpegPlugin,
     updateHotkeyBinding,
     withdrawPrivacyConsent,
@@ -94,8 +101,10 @@
     LANDING_PAGE_URL,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
+    createDefaultFwptAccountProfile,
     formatTrialRemainingText,
     previewFilenameTemplate,
+    type AccountEntitlementsSnapshot,
     type AppSettings,
     type AudioInputDeviceInfo,
     type CaptureHistoryItem,
@@ -104,6 +113,7 @@
     type DisplayTargetInfo,
     type EntitlementStatus,
     type FfmpegPluginStatus,
+    type FwptAccountProfile,
     type HotkeyAction,
     type HotkeyBinding,
     type HotkeyRegistrationReport,
@@ -180,6 +190,10 @@
   let checkingUpdate = $state(false);
   let updateResult = $state<UpdateCheckResult | null>(null);
   let activatingLicense = $state(false);
+  let accountProfile = $state<FwptAccountProfile>(createDefaultFwptAccountProfile());
+  let accountSnapshot = $state<AccountEntitlementsSnapshot | null>(null);
+  let syncingAccount = $state(false);
+  let refreshingLease = $state(false);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -241,6 +255,7 @@
       metrics,
       hkReports,
       audioDevs,
+      acctProf,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -256,6 +271,7 @@
       getLocalFunnelMetrics(),
       getHotkeyStatuses(),
       listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
+      getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile()),
     ]);
 
     settings = st;
@@ -275,6 +291,7 @@
     funnelMetrics = metrics;
     hotkeyReports = hkReports;
     audioInputDevices = audioDevs;
+    accountProfile = acctProf;
   }
 
   onMount(() => {
@@ -297,6 +314,19 @@
       }
       if (disposed) return;
 
+      if (accountProfile.loggedIn || entitlement.accountLoggedIn) {
+        void syncFwptAccountLicense()
+          .then((snap) => {
+            if (disposed) return;
+            accountSnapshot = snap;
+            accountProfile = snap.profile;
+            entitlement = snap.entitlement;
+          })
+          .catch(() => {
+            // Offline startup falls back cleanly to local 30-day Ed25519 lease
+          });
+      }
+
       const subs = await Promise.all([
         subscribeEvent('pins-updated', async () => {
           if (!disposed) pins = await listPins();
@@ -318,7 +348,10 @@
         subscribeEvent('entitlement-updated', async () => {
           if (disposed) return;
           entitlement = await getEntitlementStatus();
-          if (!disposed) funnelMetrics = await getLocalFunnelMetrics();
+          if (!disposed) {
+            funnelMetrics = await getLocalFunnelMetrics();
+            accountProfile = await getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile());
+          }
         }),
         subscribeEvent('settings-updated', async () => {
           if (disposed) return;
@@ -719,11 +752,114 @@
     activatingLicense = true;
     try {
       entitlement = await deactivateDeviceLicense();
+      if (accountProfile.loggedIn) {
+        accountSnapshot = null;
+      }
       notify('已解绑当前设备授权（可用于换机转移）');
     } catch (err) {
       notify(errText(err));
     } finally {
       activatingLicense = false;
+    }
+  }
+
+  async function handleLoginAccount(): Promise<void> {
+    syncingAccount = true;
+    try {
+      const snap = await loginFwptAccount();
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify(
+        snap.message ||
+          (snap.entitlement.isPro
+            ? `已登录 ${snap.profile.name || 'FWPT 账号'}，专业版多端授权已同步生效`
+            : `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权`)
+      );
+    } catch (err) {
+      notify(`FWPT 账号登录失败：${errText(err)}`);
+    } finally {
+      syncingAccount = false;
+    }
+  }
+
+  async function handleLogoutAccount(): Promise<void> {
+    syncingAccount = true;
+    try {
+      entitlement = await logoutFwptAccount();
+      accountProfile = createDefaultFwptAccountProfile();
+      accountSnapshot = null;
+      notify('已退出 FWPT 账号并清除本机登录凭据');
+    } catch (err) {
+      notify(`退出账号失败：${errText(err)}`);
+    } finally {
+      syncingAccount = false;
+    }
+  }
+
+  async function handleSyncAccount(): Promise<void> {
+    syncingAccount = true;
+    try {
+      const snap = await syncFwptAccountLicense();
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify(
+        snap.message ||
+          (snap.entitlement.isPro
+            ? 'FWPT 账号授权与 30 天离线租约已同步更新'
+            : '账号状态已刷新（尚未检测到有效专业版授权）')
+      );
+    } catch (err) {
+      notify(`同步账号授权失败：${errText(err)}`);
+    } finally {
+      syncingAccount = false;
+    }
+  }
+
+  async function handleClaimLicenseCode(licenseCode: string): Promise<void> {
+    syncingAccount = true;
+    try {
+      const snap = await claimLicenseCodeToAccount(licenseCode);
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify(snap.message || '激活码已认领并绑定至当前 FWPT 账号，可多端通用！');
+    } catch (err) {
+      notify(`认领激活码失败：${errText(err)}`);
+    } finally {
+      syncingAccount = false;
+    }
+  }
+
+  async function handleUnbindDevice(licenseId: string, deviceIdHash: string): Promise<void> {
+    syncingAccount = true;
+    try {
+      const snap = await unbindAccountDevice(licenseId, deviceIdHash);
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      notify(snap.message || '已远程解绑该设备授权');
+    } catch (err) {
+      notify(`远程解绑失败：${errText(err)}`);
+    } finally {
+      syncingAccount = false;
+    }
+  }
+
+  async function handleRefreshLease(): Promise<void> {
+    refreshingLease = true;
+    try {
+      const res = await heartbeatRefreshLease();
+      entitlement = res.entitlement;
+      notify(res.message || '已静默刷新 30 天离线 Ed25519 授权租约');
+    } catch (err) {
+      notify(`刷新离线租约失败：${errText(err)}`);
+    } finally {
+      refreshingLease = false;
     }
   }
 
@@ -799,6 +935,39 @@
     </nav>
 
     <div class="sidebar-bottom">
+      <button
+        type="button"
+        class="account-pill"
+        class:logged-in={accountProfile.loggedIn || entitlement.accountLoggedIn}
+        aria-label={accountProfile.loggedIn || entitlement.accountLoggedIn
+          ? `管理 FWPT 账号 ${accountProfile.name || entitlement.accountName} 与多端授权`
+          : '登录 FWPT 账号以同步专业版多端授权'}
+        onclick={() => (activeTab = 'pro')}
+      >
+        <span
+          class="account-pill-dot"
+          class:ok={accountProfile.loggedIn || entitlement.accountLoggedIn}
+        ></span>
+        <div class="account-pill-text">
+          <span class="account-pill-name">
+            {accountProfile.loggedIn || entitlement.accountLoggedIn
+              ? accountProfile.name || entitlement.accountName || 'FWPT 账号'
+              : '登录 FWPT 账号'}
+          </span>
+          <span class="account-pill-sub mono">
+            {#if accountProfile.loggedIn || entitlement.accountLoggedIn}
+              {entitlement.maxDevices > 0
+                ? `已绑 ${entitlement.boundDevicesCount}/${entitlement.maxDevices} 台`
+                : entitlement.isPro
+                  ? 'Pro 已同步'
+                  : '同步授权 / 管理设备'}
+            {:else}
+              多端同步 · 换机解绑
+            {/if}
+          </span>
+        </div>
+      </button>
+
       <button
         type="button"
         class="btn btn-secondary full"
@@ -1442,11 +1611,21 @@
       <ProMembershipTab
         {entitlement}
         metrics={funnelMetrics}
+        {accountProfile}
+        {accountSnapshot}
         activating={activatingLicense}
+        {syncingAccount}
+        {refreshingLease}
         onStartTrial={handleStartTrial}
         onActivateLicense={handleActivateLicense}
         onActivateLicenseOnline={handleActivateLicenseOnline}
         onDeactivateLicense={handleDeactivateLicense}
+        onLoginAccount={handleLoginAccount}
+        onLogoutAccount={handleLogoutAccount}
+        onSyncAccount={handleSyncAccount}
+        onClaimLicenseCode={handleClaimLicenseCode}
+        onUnbindDevice={handleUnbindDevice}
+        onRefreshLease={handleRefreshLease}
         onOpenUrl={openExternalUrl}
       />
     {/if}
@@ -1591,6 +1770,65 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .account-pill {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    text-align: left;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .account-pill:hover {
+    border-color: var(--brand-primary);
+    background: var(--bg-card-hover);
+  }
+
+  .account-pill.logged-in {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .account-pill-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 99px;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .account-pill-dot.ok {
+    background: var(--status-success);
+  }
+
+  .account-pill-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .account-pill-name {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .account-pill-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .full {

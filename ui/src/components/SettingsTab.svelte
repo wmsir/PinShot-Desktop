@@ -801,15 +801,15 @@
 
     <div class="setting-row">
       <div>
-        <strong>在线授权服务器地址（选填）</strong>
-        <p>使用纯离线 Ed25519 授权码时保持留空即可；团队/换机在线解绑时可填入自有服务端地址</p>
+        <strong>在线授权服务器地址</strong>
+        <p>默认连接官方授权网关 <code>https://fwpt.cn/pinshot-api</code>（用于 FWPT 账号同步、30 天租约续期与换机解绑；企业私有部署可自定义）</p>
       </div>
       <input
         type="url"
         class="text-input mono"
         value={settings.licenseServerUrl}
-        placeholder="https://license.fwpt.cn（选填）"
-        aria-label="配置可选的在线授权服务器地址"
+        placeholder="https://fwpt.cn/pinshot-api"
+        aria-label="配置在线授权服务器地址"
         oninput={(e) => patch('licenseServerUrl', e.currentTarget.value)}
       />
     </div>

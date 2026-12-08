@@ -1,12 +1,25 @@
-use crate::state::AppState;
+use crate::state::{AppState, StoredAccountSyncMeta, StoredFwptAccountSession};
 use crate::windows;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use pinshot_core::{
-    canonical_feature_tier_matrix, is_safe_http_url, EntitlementStatus, FeatureTierSpec,
-    LocalFunnelMetrics, ProFeatureKey, APP_VERSION, LICENSE_PREFIX,
+    canonical_feature_tier_matrix, is_safe_http_url, verify_license_token,
+    AccountEntitlementsSnapshot, AccountLicenseSummary, EntitlementStatus, FeatureTierSpec,
+    FwptAccountProfile, LeaseHeartbeatResult, LocalFunnelMetrics, ProFeatureKey, APP_VERSION,
+    DEFAULT_FWPT_AUTH_ISSUER, DEFAULT_FWPT_CLIENT_ID, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
 };
+use pinshot_platform::{describe_local_device_label, now_epoch_ms};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const PKCE_CALLBACK_TIMEOUT_SECS: u64 = 180;
+const ACCESS_TOKEN_REFRESH_MARGIN_MS: u64 = 60_000;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +27,7 @@ struct OnlineActivateRequest<'a> {
     license_code: &'a str,
     device_id: &'a str,
     device_label: String,
+    platform: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +51,656 @@ struct OnlineDeactivateRequest<'a> {
     license_token: Option<&'a str>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct OnlineDeactivateResponse {
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OneIdAuthCodeTokenRequest<'a> {
+    grant_type: &'a str,
+    code: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+    code_verifier: &'a str,
+}
+
+#[derive(Serialize)]
+struct OneIdRefreshTokenRequest<'a> {
+    grant_type: &'a str,
+    client_id: &'a str,
+    refresh_token: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+struct OneIdTokenUser {
+    #[serde(default)]
+    sub: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    role: String,
+}
+
+#[derive(Deserialize, Default)]
+struct OneIdTokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    user: Option<OneIdTokenUser>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountActivateDeviceRequest<'a> {
+    device_id: &'a str,
+    device_label: String,
+    platform: &'static str,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AccountActivateDeviceResponse {
+    ok: bool,
+    activated: bool,
+    has_active_license: bool,
+    license_token: Option<String>,
+    token: Option<String>,
+    error_code: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AccountEntitlementsApiResponse {
+    ok: bool,
+    licenses: Vec<AccountLicenseSummary>,
+    synced_at: u64,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountClaimCodeRequest<'a> {
+    license_code: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AccountClaimCodeResponse {
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountUnbindDeviceRequest<'a> {
+    license_id: &'a str,
+    device_id_hash: &'a str,
+    current_device_id: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AccountUnbindDeviceResponse {
+    ok: bool,
+    licenses: Vec<AccountLicenseSummary>,
+    synced_at: u64,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaseHeartbeatRequest<'a> {
+    license_token: &'a str,
+    device_id: &'a str,
+    device_label: String,
+    platform: &'static str,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct LeaseHeartbeatApiResponse {
+    ok: bool,
+    action: String,
+    lease_expires_at: u64,
+    license_token: Option<String>,
+    token: Option<String>,
+    active_device_count: Option<u32>,
+    max_devices: Option<u32>,
+    reason: Option<String>,
+    error: Option<String>,
+}
+
+fn sha256_hex(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+fn generate_pkce_pair() -> (String, String, String) {
+    let mut verifier_bytes = Vec::with_capacity(48);
+    verifier_bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    verifier_bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    verifier_bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_digest);
+    let state = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+    (code_verifier, code_challenge, state)
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) =
+                    (decode_hex_nibble(bytes[i + 1]), decode_hex_nibble(bytes[i + 2]))
+                {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_http_request_target(raw_req: &str) -> Option<&str> {
+    let first_line = raw_req.lines().next()?.trim();
+    let mut parts = first_line.split_ascii_whitespace();
+    let _method = parts.next()?;
+    parts.next()
+}
+
+fn parse_callback_query(target: &str) -> Option<HashMap<String, String>> {
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    if path != "/callback" {
+        return None;
+    }
+    let mut params = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(
+                percent_decode_query_component(k),
+                percent_decode_query_component(v),
+            );
+        } else {
+            params.insert(percent_decode_query_component(pair), String::new());
+        }
+    }
+    Some(params)
+}
+
+async fn write_callback_http_response(socket: &mut TcpStream, status_line: &str, html: &str) {
+    let body = html.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = socket.write_all(header.as_bytes()).await;
+    let _ = socket.write_all(body).await;
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn callback_result_html(title: &str, message: &str, ok: bool) -> String {
+    let accent = if ok { "#0850E0" } else { "#DC2626" };
+    let badge = if ok { "✓" } else { "!" };
+    let safe_title = escape_html(title);
+    let safe_message = escape_html(message);
+    format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>{safe_title} - 瞬贴 PinShot</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;background:#F8FAFC;color:#0F172A;}}.card{{max-width:420px;padding:32px;border-radius:16px;background:#FFFFFF;box-shadow:0 12px 32px rgba(15,23,42,.08);text-align:center;}}.icon{{width:48px;height:48px;margin:0 auto 16px;border-radius:999px;background:{accent};color:#FFF;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;}}h1{{margin:0 0 10px;font-size:20px;}}p{{margin:0;font-size:14px;line-height:1.6;color:#475569;}}.foot{{margin-top:18px;font-size:12px;color:#94A3B8;}}</style></head><body><div class=\"card\"><div class=\"icon\">{badge}</div><h1>{safe_title}</h1><p>{safe_message}</p><div class=\"foot\">瞬贴 PinShot · FWPT.CN</div></div></body></html>"
+    )
+}
+
+async fn wait_for_loopback_auth_code(
+    listener: TcpListener,
+    expected_state: &str,
+) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(PKCE_CALLBACK_TIMEOUT_SECS);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("等待浏览器完成 FWPT 账号登录超时（180 秒），请重试".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (mut socket, _) = match tokio::time::timeout(remaining, listener.accept()).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(format!("本地登录回调监听异常: {e}")),
+            Err(_) => {
+                return Err("等待浏览器完成 FWPT 账号登录超时（180 秒），请重试".to_string());
+            }
+        };
+
+        let mut buf = [0u8; 8192];
+        let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buf)).await {
+            Ok(Ok(read_n)) if read_n > 0 => read_n,
+            _ => continue,
+        };
+
+        let req_text = String::from_utf8_lossy(&buf[..n]);
+        let Some(target) = parse_http_request_target(&req_text) else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        };
+
+        let Some(params) = parse_callback_query(target) else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await;
+            continue;
+        };
+
+        if let Some(err_code) = params.get("error").filter(|s| !s.trim().is_empty()) {
+            let desc = params
+                .get("error_description")
+                .filter(|s| !s.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| err_code.clone());
+            let html = callback_result_html("登录未完成", &desc, false);
+            write_callback_http_response(&mut socket, "400 Bad Request", &html).await;
+            return Err(format!("FWPT 账号登录被拒绝或取消: {desc}"));
+        }
+
+        let got_state = params.get("state").map(String::as_str).unwrap_or("");
+        if got_state != expected_state {
+            let html = callback_result_html(
+                "安全校验失败",
+                "登录回调状态码（state）不匹配，请回到瞬贴 PinShot 重新发起登录。",
+                false,
+            );
+            write_callback_http_response(&mut socket, "400 Bad Request", &html).await;
+            return Err("登录回调状态校验失败（state 不匹配），请重试".to_string());
+        }
+
+        let code = params
+            .get("code")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(auth_code) = code else {
+            let html = callback_result_html(
+                "缺少授权码",
+                "登录回调缺少有效授权码，请回到瞬贴 PinShot 重试。",
+                false,
+            );
+            write_callback_http_response(&mut socket, "400 Bad Request", &html).await;
+            return Err("登录回调缺少授权码".to_string());
+        };
+
+        let html = callback_result_html(
+            "登录成功",
+            "登录成功，正在返回瞬贴 PinShot，可关闭此标签页。",
+            true,
+        );
+        write_callback_http_response(&mut socket, "200 OK", &html).await;
+        return Ok(auth_code);
+    }
+}
+
+fn extract_sync_meta(licenses: &[AccountLicenseSummary]) -> StoredAccountSyncMeta {
+    let target = licenses
+        .iter()
+        .find(|l| l.status == "active")
+        .or_else(|| licenses.first());
+    match target {
+        Some(lic) => StoredAccountSyncMeta {
+            bound_devices_count: lic.active_devices_count,
+            max_devices: lic.max_devices,
+        },
+        None => StoredAccountSyncMeta::default(),
+    }
+}
+
+fn mark_current_device(licenses: &mut [AccountLicenseSummary], local_device_hash: &str) {
+    for lic in licenses {
+        for dev in &mut lic.devices {
+            dev.is_current_device = dev.device_id_hash.eq_ignore_ascii_case(local_device_hash);
+        }
+    }
+}
+
+async fn ensure_fresh_access_token(app: &AppHandle) -> Result<StoredFwptAccountSession, String> {
+    let app_load = app.clone();
+    let session = tauri::async_runtime::spawn_blocking(move || {
+        app_load.state::<AppState>().load_fwpt_account_session()
+    })
+    .await
+    .map_err(|e| format!("读取 FWPT 账号会话线程异常: {e}"))?
+    .ok_or_else(|| "尚未登录 FWPT 账号，请先点击「使用 FWPT 账号登录」".to_string())?;
+
+    let now = now_epoch_ms();
+    if !session.access_token.trim().is_empty()
+        && session.expires_at > now.saturating_add(ACCESS_TOKEN_REFRESH_MARGIN_MS)
+    {
+        return Ok(session);
+    }
+
+    if session.refresh_token.trim().is_empty() {
+        return Err("FWPT 账号登录态已过期，请重新登录".to_string());
+    }
+
+    let client = build_http_client(10)?;
+    let token_url = format!("{DEFAULT_FWPT_AUTH_ISSUER}/token");
+    let req_body = OneIdRefreshTokenRequest {
+        grant_type: "refresh_token",
+        client_id: DEFAULT_FWPT_CLIENT_ID,
+        refresh_token: &session.refresh_token,
+    };
+
+    let resp = client
+        .post(token_url)
+        .json(&req_body)
+        .send()
+        .await
+        .map_err(|e| format!("刷新 FWPT 账号登录态失败，请检查网络 ({e})"))?;
+
+    let status = resp.status();
+    let parsed: OneIdTokenResponse = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        if status.as_u16() == 400 || status.as_u16() == 401 {
+            let app_clr = app.clone();
+            let ent = tauri::async_runtime::spawn_blocking(move || {
+                let st = app_clr.state::<AppState>();
+                st.clear_fwpt_account_session();
+                st.resolve_entitlement_status()
+            })
+            .await
+            .ok();
+            if let Some(ent_status) = ent {
+                let _ = app.emit("entitlement-updated", &ent_status);
+            }
+            return Err("FWPT 账号登录态已失效，请重新登录".to_string());
+        }
+        let detail = parsed
+            .error_description
+            .or(parsed.error)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(format!("刷新 FWPT 账号令牌失败: {detail}"));
+    }
+
+    let access_token = parsed
+        .access_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "认证中心未返回有效的 access_token".to_string())?;
+    let refresh_token = parsed
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| session.refresh_token.clone());
+    let expires_at = now_epoch_ms().saturating_add(parsed.expires_in.unwrap_or(900).saturating_mul(1000));
+    let user = parsed.user.unwrap_or_default();
+
+    let updated = StoredFwptAccountSession {
+        sub: if user.sub.trim().is_empty() {
+            session.sub
+        } else {
+            user.sub
+        },
+        name: if user.name.trim().is_empty() {
+            session.name
+        } else {
+            user.name
+        },
+        email: if user.email.trim().is_empty() {
+            session.email
+        } else {
+            user.email
+        },
+        role: if user.role.trim().is_empty() {
+            session.role
+        } else {
+            user.role
+        },
+        access_token,
+        refresh_token,
+        expires_at,
+    };
+
+    let app_save = app.clone();
+    let updated_clone = updated.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        app_save
+            .state::<AppState>()
+            .save_fwpt_account_session(&updated_clone)
+    })
+    .await
+    .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
+
+    Ok(updated)
+}
+
+async fn sync_account_and_auto_activate(
+    app: &AppHandle,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    let session = ensure_fresh_access_token(app).await?;
+    let app_ctx = app.clone();
+    let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        (st.effective_license_server_url(), st.get_or_init_device_id())
+    })
+    .await
+    .map_err(|e| format!("读取本地设备标识线程异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+
+    let base_url = server_url.trim_end_matches('/');
+    let client = build_http_client(12)?;
+    let device_label = describe_local_device_label();
+    let local_device_hash = sha256_hex(&device_id);
+
+    // 1. Auto-activate or refresh this machine under the user's best active license
+    let activate_url = format!("{base_url}/api/v1/account/activate-device");
+    let act_req = AccountActivateDeviceRequest {
+        device_id: &device_id,
+        device_label,
+        platform: std::env::consts::OS,
+    };
+    let act_resp = client
+        .post(activate_url)
+        .bearer_auth(&session.access_token)
+        .json(&act_req)
+        .send()
+        .await
+        .map_err(|e| format!("连接瞬贴授权服务失败，请检查网络连接 ({e})"))?;
+
+    let act_status = act_resp.status();
+    let act_body: AccountActivateDeviceResponse = act_resp.json().await.unwrap_or_default();
+    let mut sync_message: Option<String> = None;
+
+    if act_status.is_success() && act_body.ok {
+        let maybe_token = act_body
+            .license_token
+            .or(act_body.token)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if act_body.activated {
+            if let Some(signed_token) = maybe_token {
+                let app_save = app.clone();
+                tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+                    let _ = app_save
+                        .state::<AppState>()
+                        .apply_refreshed_lease_token(&signed_token)?;
+                    Ok(())
+                })
+                .await
+                .map_err(|e| format!("写入本地授权令牌线程异常: {e}"))??;
+            }
+        } else if !act_body.has_active_license {
+            // If current local token belongs to this same account (revoked/expired), clear it cleanly
+            let app_chk = app.clone();
+            let sub_owned = session.sub.clone();
+            let dev_owned = device_id.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let st = app_chk.state::<AppState>();
+                let belongs_to_account = st
+                    .load_stored_license_token()
+                    .and_then(|tok| {
+                        verify_license_token(
+                            &tok,
+                            &DEFAULT_LICENSE_PUBLIC_KEY,
+                            &dev_owned,
+                            now_epoch_ms(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|ver| ver.payload.account_id.as_deref() == Some(sub_owned.as_str()));
+                if belongs_to_account {
+                    let _ = st.revoke_local_license_from_server();
+                }
+            })
+            .await;
+        }
+    } else if act_status.as_u16() == 409
+        || act_body.error_code.as_deref() == Some("DEVICE_LIMIT_REACHED")
+    {
+        sync_message = Some(
+            act_body
+                .error
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    "当前授权已达到最大绑定设备数上限，请在下方「已绑定设备」远程解绑旧设备后再点击同步授权"
+                        .to_string()
+                }),
+        );
+    } else {
+        return Err(act_body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("同步账号设备授权失败 (HTTP {act_status})")));
+    }
+
+    // 2. Fetch authoritative account entitlements & bound devices snapshot
+    let ent_url = format!(
+        "{base_url}/api/v1/account/entitlements?deviceId={}",
+        percent_encode_query_component(&device_id)
+    );
+    let ent_resp = client
+        .get(ent_url)
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("获取账号授权列表失败 ({e})"))?;
+
+    let ent_status = ent_resp.status();
+    let ent_body: AccountEntitlementsApiResponse = ent_resp
+        .json()
+        .await
+        .map_err(|e| format!("解析账号授权响应失败 (HTTP {ent_status}): {e}"))?;
+    if !ent_status.is_success() || !ent_body.ok {
+        return Err(ent_body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("获取账号授权列表失败 (HTTP {ent_status})")));
+    }
+
+    let mut licenses = ent_body.licenses;
+    mark_current_device(&mut licenses, &local_device_hash);
+    let sync_meta = extract_sync_meta(&licenses);
+    let synced_at = if ent_body.synced_at > 0 {
+        ent_body.synced_at
+    } else {
+        now_epoch_ms()
+    };
+
+    let app_fin = app.clone();
+    let entitlement = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_fin.state::<AppState>();
+        st.save_account_sync_meta(&sync_meta);
+        st.resolve_entitlement_status()
+    })
+    .await
+    .map_err(|e| format!("更新本地授权状态线程异常: {e}"))?;
+
+    let _ = app.emit("entitlement-updated", &entitlement);
+
+    Ok(AccountEntitlementsSnapshot {
+        profile: session.to_public_profile(),
+        licenses,
+        entitlement,
+        synced_at,
+        message: sync_message,
+    })
+}
+
 #[tauri::command]
 pub async fn get_entitlement_status(app: AppHandle) -> Result<EntitlementStatus, String> {
     let app_bg = app.clone();
@@ -55,7 +719,7 @@ pub fn get_feature_tier_matrix() -> Result<Vec<FeatureTierSpec>, String> {
 #[tauri::command]
 pub async fn start_free_trial(app: AppHandle) -> Result<EntitlementStatus, String> {
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || {
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
         app_bg.state::<AppState>().start_trial()
     })
     .await
@@ -70,7 +734,7 @@ pub async fn activate_license_key(
     license_key: String,
 ) -> Result<EntitlementStatus, String> {
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || {
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
         app_bg.state::<AppState>().activate_license(&license_key)
     })
     .await
@@ -105,32 +769,22 @@ pub async fn activate_license_online(
         return Err("请输入有效的授权码或离线签名激活令牌".to_string());
     }
 
-    let server_url = state
-        .settings
-        .lock()
-        .map(|s| s.license_server_url.trim().to_string())
-        .unwrap_or_default();
-
     // Direct offline Ed25519 token path (works 100% offline with zero network calls)
     let token_prefix = format!("{LICENSE_PREFIX}.");
     if trimmed.starts_with(&token_prefix) {
         let app_bg = app.clone();
         let tok = trimmed.clone();
-        let status = tauri::async_runtime::spawn_blocking(move || {
-            app_bg.state::<AppState>().activate_license(&tok)
-        })
-        .await
-        .map_err(|e| format!("离线验签线程异常: {e}"))??;
+        let status =
+            tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
+                app_bg.state::<AppState>().activate_license(&tok)
+            })
+            .await
+            .map_err(|e| format!("离线验签线程异常: {e}"))??;
         let _ = app.emit("entitlement-updated", &status);
         return Ok(status);
     }
 
-    if server_url.is_empty() {
-        return Err(
-            "当前未配置在线授权服务器地址；请粘贴以 PINSHOT1. 开头的离线授权令牌，或在「设置 → 授权」配置服务器地址"
-                .to_string(),
-        );
-    }
+    let server_url = state.effective_license_server_url();
     if !is_safe_http_url(&server_url) {
         return Err("在线授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
     }
@@ -143,21 +797,17 @@ pub async fn activate_license_online(
     .map_err(|e| format!("获取设备标识线程异常: {e}"))?;
 
     let endpoint = format!("{}/api/v1/license/activate", server_url.trim_end_matches('/'));
-    let device_label = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化网络客户端失败: {e}"))?;
+    let device_label = describe_local_device_label();
+    let client = build_http_client(10)?;
 
     let req_body = OnlineActivateRequest {
         license_code: &trimmed,
         device_id: &device_id,
         device_label,
+        platform: std::env::consts::OS,
     };
     let resp = client
-        .post(&endpoint)
+        .post(endpoint)
         .json(&req_body)
         .send()
         .await
@@ -186,11 +836,11 @@ pub async fn activate_license_online(
 
     // Always verify Ed25519 signature & device binding locally against DEFAULT_LICENSE_PUBLIC_KEY
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || {
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
         let st = app_bg.state::<AppState>();
         let status = st.activate_license(&signed_token)?;
         st.save_online_license_code(&trimmed);
-        Ok::<EntitlementStatus, String>(status)
+        Ok(status)
     })
     .await
     .map_err(|e| format!("保存授权信息线程异常: {e}"))??;
@@ -198,18 +848,14 @@ pub async fn activate_license_online(
     Ok(status)
 }
 
-/// Unbinds the current device from the optional online license server (best-effort) and clears
+/// Unbinds the current device from the online license server (best-effort) and clears
 /// local keyring license credentials so the seat can be transferred to another machine.
 #[tauri::command]
 pub async fn deactivate_device_license(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<EntitlementStatus, String> {
-    let server_url = state
-        .settings
-        .lock()
-        .map(|s| s.license_server_url.trim().to_string())
-        .unwrap_or_default();
+    let server_url = state.effective_license_server_url();
 
     let app_load = app.clone();
     let (stored_code, stored_token, device_id) = tauri::async_runtime::spawn_blocking(move || {
@@ -226,26 +872,35 @@ pub async fn deactivate_device_license(
     .await
     .map_err(|e| format!("读取本地授权凭据线程异常: {e}"))?;
 
-    if !server_url.is_empty()
-        && is_safe_http_url(&server_url)
-        && (stored_code.is_some() || stored_token.is_some())
-    {
+    if !server_url.is_empty() && is_safe_http_url(&server_url) {
         if let Some(dev_id) = device_id {
             let endpoint = format!(
                 "{}/api/v1/license/deactivate",
                 server_url.trim_end_matches('/')
             );
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(8))
-                .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-                .build()
-            {
+            if let Ok(client) = build_http_client(8) {
                 let payload = OnlineDeactivateRequest {
                     device_id: &dev_id,
                     license_code: stored_code.as_deref(),
                     license_token: stored_token.as_deref(),
                 };
-                let _ = client.post(&endpoint).json(&payload).send().await;
+                if let Ok(resp) = client.post(endpoint).json(&payload).send().await {
+                    let http_status = resp.status();
+                    if matches!(http_status.as_u16(), 401 | 403 | 429) {
+                        let body: OnlineDeactivateResponse = resp.json().await.unwrap_or_default();
+                        let fallback = if http_status.as_u16() == 429 {
+                            "换机解绑次数已达近 30 天上限，暂无法解绑当前设备（本地授权已保留）"
+                                .to_string()
+                        } else {
+                            format!("服务端拒绝解绑请求 (HTTP {http_status})，本地授权已保留")
+                        };
+                        let msg = body
+                            .error
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(fallback);
+                        return Err(msg);
+                    }
+                }
             }
         }
     }
@@ -258,6 +913,499 @@ pub async fn deactivate_device_license(
     .map_err(|e| format!("解绑设备线程异常: {e}"))?;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
+}
+
+/// Launches FWPT OneID 2.0 PKCE S256 login in the system browser via a loopback HTTP callback,
+/// persists the resulting OAuth tokens in OS Keyring, and immediately syncs & activates this device.
+#[tauri::command]
+pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSnapshot, String> {
+    let app_chk = app.clone();
+    let consented = tauri::async_runtime::spawn_blocking(move || {
+        app_chk
+            .state::<AppState>()
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
+    if !consented {
+        return Err("请先同意隐私声明后再登录 FWPT 账号".to_string());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法绑定本机回环回调端口: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地回调端口失败: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+    let (code_verifier, code_challenge, state_nonce) = generate_pkce_pair();
+    let auth_url = format!(
+        "{DEFAULT_FWPT_AUTH_ISSUER}/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
+        percent_encode_query_component(DEFAULT_FWPT_CLIENT_ID),
+        percent_encode_query_component(&redirect_uri),
+        percent_encode_query_component("openid profile email offline_access"),
+        percent_encode_query_component(&code_challenge),
+        percent_encode_query_component(&state_nonce),
+    );
+
+    app.opener()
+        .open_url(auth_url, None::<&str>)
+        .map_err(|e| format!("无法拉起系统浏览器完成 FWPT 账号登录: {e}"))?;
+
+    let auth_code = wait_for_loopback_auth_code(listener, &state_nonce).await?;
+
+    let client = build_http_client(12)?;
+    let token_url = format!("{DEFAULT_FWPT_AUTH_ISSUER}/token");
+    let token_req = OneIdAuthCodeTokenRequest {
+        grant_type: "authorization_code",
+        code: &auth_code,
+        client_id: DEFAULT_FWPT_CLIENT_ID,
+        redirect_uri: &redirect_uri,
+        code_verifier: &code_verifier,
+    };
+
+    let resp = client
+        .post(token_url)
+        .json(&token_req)
+        .send()
+        .await
+        .map_err(|e| format!("向 FWPT 认证中心交换令牌失败 ({e})"))?;
+
+    let status = resp.status();
+    let body: OneIdTokenResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 FWPT 认证响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() {
+        let msg = body
+            .error_description
+            .or(body.error)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(format!("FWPT 账号令牌交换失败: {msg}"));
+    }
+
+    let access_token = body
+        .access_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "FWPT 认证中心未返回有效的 access_token".to_string())?;
+    let refresh_token = body
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let expires_at =
+        now_epoch_ms().saturating_add(body.expires_in.unwrap_or(900).saturating_mul(1000));
+    let user = body.user.unwrap_or_default();
+    if user.sub.trim().is_empty() {
+        return Err("FWPT 认证中心未返回有效账号标识".to_string());
+    }
+
+    let session = StoredFwptAccountSession {
+        sub: user.sub,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        access_token,
+        refresh_token,
+        expires_at,
+    };
+
+    let app_save = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        app_save
+            .state::<AppState>()
+            .save_fwpt_account_session(&session)
+    })
+    .await
+    .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
+
+    windows::show_main_window(&app);
+    sync_account_and_auto_activate(&app).await
+}
+
+#[tauri::command]
+pub async fn logout_fwpt_account(app: AppHandle) -> Result<EntitlementStatus, String> {
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        st.clear_fwpt_account_session();
+        st.resolve_entitlement_status()
+    })
+    .await
+    .map_err(|e| format!("退出 FWPT 账号线程异常: {e}"))?;
+    let _ = app.emit("entitlement-updated", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn get_fwpt_account_profile(app: AppHandle) -> Result<FwptAccountProfile, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .load_fwpt_account_session()
+            .map(|s| s.to_public_profile())
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("读取 FWPT 账号信息线程异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn sync_fwpt_account_license(
+    app: AppHandle,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    sync_account_and_auto_activate(&app).await
+}
+
+#[tauri::command]
+pub async fn claim_license_code_to_account(
+    app: AppHandle,
+    license_code: String,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    let trimmed = license_code.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请输入需要归集到账号的授权码（PS-XXXX-...）".to_string());
+    }
+
+    let session = ensure_fresh_access_token(&app).await?;
+    let app_url = app.clone();
+    let server_url = tauri::async_runtime::spawn_blocking(move || {
+        app_url.state::<AppState>().effective_license_server_url()
+    })
+    .await
+    .map_err(|e| format!("读取授权服务地址线程异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+
+    let endpoint = format!(
+        "{}/api/v1/account/claim-code",
+        server_url.trim_end_matches('/')
+    );
+    let client = build_http_client(12)?;
+    let resp = client
+        .post(endpoint)
+        .bearer_auth(&session.access_token)
+        .json(&AccountClaimCodeRequest {
+            license_code: &trimmed,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("连接授权服务归集授权码失败 ({e})"))?;
+
+    let status = resp.status();
+    let body: AccountClaimCodeResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析归集授权码响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() || !body.ok {
+        return Err(body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("归集授权码失败 (HTTP {status})")));
+    }
+
+    sync_account_and_auto_activate(&app).await
+}
+
+#[tauri::command]
+pub async fn unbind_account_device(
+    app: AppHandle,
+    license_id: String,
+    device_id_hash: String,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    let lic_id = license_id.trim().to_string();
+    let target_hash = device_id_hash.trim().to_string();
+    if lic_id.is_empty() || target_hash.is_empty() {
+        return Err("缺少待解绑的授权 ID 或设备标识".to_string());
+    }
+
+    let session = ensure_fresh_access_token(&app).await?;
+    let app_ctx = app.clone();
+    let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        (st.effective_license_server_url(), st.get_or_init_device_id())
+    })
+    .await
+    .map_err(|e| format!("读取本地设备信息线程异常: {e}"))?;
+
+    if !is_safe_http_url(&server_url) {
+        return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
+    }
+
+    let local_device_hash = sha256_hex(&device_id);
+    let endpoint = format!(
+        "{}/api/v1/account/unbind-device",
+        server_url.trim_end_matches('/')
+    );
+    let client = build_http_client(12)?;
+    let resp = client
+        .post(endpoint)
+        .bearer_auth(&session.access_token)
+        .json(&AccountUnbindDeviceRequest {
+            license_id: &lic_id,
+            device_id_hash: &target_hash,
+            current_device_id: &device_id,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("连接授权服务解绑设备失败 ({e})"))?;
+
+    let status = resp.status();
+    let body: AccountUnbindDeviceResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析远程解绑响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() || !body.ok {
+        return Err(body
+            .error
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("远程解绑失败 (HTTP {status})")));
+    }
+
+    let mut licenses = body.licenses;
+    mark_current_device(&mut licenses, &local_device_hash);
+    let sync_meta = extract_sync_meta(&licenses);
+    let unbinding_self = target_hash.eq_ignore_ascii_case(&local_device_hash);
+    let synced_at = if body.synced_at > 0 {
+        body.synced_at
+    } else {
+        now_epoch_ms()
+    };
+
+    let app_fin = app.clone();
+    let entitlement = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_fin.state::<AppState>();
+        st.save_account_sync_meta(&sync_meta);
+        if unbinding_self {
+            st.revoke_local_license_from_server()
+        } else {
+            st.resolve_entitlement_status()
+        }
+    })
+    .await
+    .map_err(|e| format!("更新本地解绑状态线程异常: {e}"))?;
+
+    let _ = app.emit("entitlement-updated", &entitlement);
+
+    let message = if unbinding_self {
+        Some("当前设备已成功解绑并释放席位".to_string())
+    } else if !entitlement.is_pro {
+        Some("已远程解绑旧设备，请点击「同步云端授权」立即激活当前设备".to_string())
+    } else {
+        Some("已远程解绑目标设备并释放席位".to_string())
+    };
+
+    Ok(AccountEntitlementsSnapshot {
+        profile: session.to_public_profile(),
+        licenses,
+        entitlement,
+        synced_at,
+        message,
+    })
+}
+
+/// Refreshes the 30-day rolling signed offline lease against the license server.
+/// Offline / network failures keep the valid local 30-day lease completely intact;
+/// only an explicit server `action == "revoke"` revokes the local license token.
+#[tauri::command]
+pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatResult, String> {
+    let app_load = app.clone();
+    let (consented, stored_token, device_id, server_url, current_ent) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_load.state::<AppState>();
+            let consented = st
+                .privacy_consent
+                .lock()
+                .map(|c| c.accepted)
+                .unwrap_or(false);
+            let tok = st.load_stored_license_token();
+            let dev = if consented {
+                st.get_or_init_device_id()
+            } else {
+                String::new()
+            };
+            let url = st.effective_license_server_url();
+            let ent = st.resolve_entitlement_status();
+            (consented, tok, dev, url, ent)
+        })
+        .await
+        .map_err(|e| format!("读取本地租约信息线程异常: {e}"))?;
+
+    let Some(license_token) = stored_token else {
+        return Ok(LeaseHeartbeatResult {
+            refreshed: false,
+            revoked: false,
+            lease_expires_at: current_ent.lease_expires_at,
+            message: "当前设备尚无待续期的签名授权令牌".to_string(),
+            entitlement: current_ent,
+        });
+    };
+
+    if !consented || !is_safe_http_url(&server_url) {
+        return Ok(LeaseHeartbeatResult {
+            refreshed: false,
+            revoked: false,
+            lease_expires_at: current_ent.lease_expires_at,
+            message: "保持本地签名授权状态".to_string(),
+            entitlement: current_ent,
+        });
+    }
+
+    let endpoint = format!(
+        "{}/api/v1/license/heartbeat",
+        server_url.trim_end_matches('/')
+    );
+    let client = match build_http_client(10) {
+        Ok(c) => c,
+        Err(_) => {
+            return Ok(LeaseHeartbeatResult {
+                refreshed: false,
+                revoked: false,
+                lease_expires_at: current_ent.lease_expires_at,
+                message: "离线模式：继续使用本地 30 天签名租约".to_string(),
+                entitlement: current_ent,
+            });
+        }
+    };
+
+    let req_body = LeaseHeartbeatRequest {
+        license_token: &license_token,
+        device_id: &device_id,
+        device_label: describe_local_device_label(),
+        platform: std::env::consts::OS,
+    };
+
+    let resp = match client.post(endpoint).json(&req_body).send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return Ok(LeaseHeartbeatResult {
+                refreshed: false,
+                revoked: false,
+                lease_expires_at: current_ent.lease_expires_at,
+                message: "当前处于离线或弱网状态，继续使用本地 30 天签名租约".to_string(),
+                entitlement: current_ent,
+            });
+        }
+    };
+
+    if !resp.status().is_success() {
+        return Ok(LeaseHeartbeatResult {
+            refreshed: false,
+            revoked: false,
+            lease_expires_at: current_ent.lease_expires_at,
+            message: format!(
+                "授权服务暂不可用（HTTP {}），保留本地有效租约",
+                resp.status()
+            ),
+            entitlement: current_ent,
+        });
+    }
+
+    let body: LeaseHeartbeatApiResponse = match resp.json().await {
+        Ok(b) => b,
+        Err(_) => {
+            return Ok(LeaseHeartbeatResult {
+                refreshed: false,
+                revoked: false,
+                lease_expires_at: current_ent.lease_expires_at,
+                message: "租约响应解析异常，保留本地有效租约".to_string(),
+                entitlement: current_ent,
+            });
+        }
+    };
+
+    if !body.ok {
+        return Ok(LeaseHeartbeatResult {
+            refreshed: false,
+            revoked: false,
+            lease_expires_at: current_ent.lease_expires_at,
+            message: body
+                .error
+                .unwrap_or_else(|| "租约校验未完成，保留本地有效租约".to_string()),
+            entitlement: current_ent,
+        });
+    }
+
+    match body.action.as_str() {
+        "revoke" => {
+            let reason = body
+                .reason
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "该设备授权已在服务端撤销或远程解绑".to_string());
+            let app_rev = app.clone();
+            let entitlement = tauri::async_runtime::spawn_blocking(move || {
+                app_rev.state::<AppState>().revoke_local_license_from_server()
+            })
+            .await
+            .map_err(|e| format!("更新本地撤销状态线程异常: {e}"))?;
+            let _ = app.emit("entitlement-updated", &entitlement);
+            Ok(LeaseHeartbeatResult {
+                refreshed: false,
+                revoked: true,
+                lease_expires_at: 0,
+                message: reason,
+                entitlement,
+            })
+        }
+        "refresh" => {
+            if let Some(new_token) = body
+                .license_token
+                .or(body.token)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let active_devices = body.active_device_count;
+                let max_devices = body.max_devices;
+                let app_ref = app.clone();
+                let entitlement = tauri::async_runtime::spawn_blocking(
+                    move || -> Result<EntitlementStatus, String> {
+                        let st = app_ref.state::<AppState>();
+                        if let (Some(bound), Some(max_d)) = (active_devices, max_devices) {
+                            st.save_account_sync_meta(&StoredAccountSyncMeta {
+                                bound_devices_count: bound,
+                                max_devices: max_d,
+                            });
+                        }
+                        st.apply_refreshed_lease_token(&new_token)
+                    },
+                )
+                .await
+                .map_err(|e| format!("保存续期租约线程异常: {e}"))??;
+                let _ = app.emit("entitlement-updated", &entitlement);
+                return Ok(LeaseHeartbeatResult {
+                    refreshed: true,
+                    revoked: false,
+                    lease_expires_at: entitlement.lease_expires_at.max(body.lease_expires_at),
+                    message: "离线租约已联网刷新，有效期延长 30 天".to_string(),
+                    entitlement,
+                });
+            }
+            Ok(LeaseHeartbeatResult {
+                refreshed: false,
+                revoked: false,
+                lease_expires_at: current_ent.lease_expires_at,
+                message: "租约刷新响应缺少令牌，保留本地有效租约".to_string(),
+                entitlement: current_ent,
+            })
+        }
+        _ => Ok(LeaseHeartbeatResult {
+            refreshed: false,
+            revoked: false,
+            lease_expires_at: current_ent.lease_expires_at,
+            message: body
+                .reason
+                .unwrap_or_else(|| "离线签名授权当前有效".to_string()),
+            entitlement: current_ent,
+        }),
+    }
 }
 
 #[tauri::command]
@@ -310,4 +1458,51 @@ pub fn get_local_funnel_metrics(state: State<'_, AppState>) -> Result<LocalFunne
         .lock()
         .map_err(|_| "funnel_metrics lock poisoned".to_string())?;
     Ok(guard.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_s256_pair_matches_rfc7636_and_auth_center_requirements() {
+        let (verifier, challenge, state) = generate_pkce_pair();
+        assert!(verifier.len() >= 43 && verifier.len() <= 128);
+        assert!(!verifier.contains('='));
+        assert!(!challenge.contains('='));
+        assert!(!state.is_empty());
+
+        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(challenge, expected);
+    }
+
+    #[test]
+    fn callback_query_parser_handles_code_state_and_ignores_favicon() {
+        let target = parse_http_request_target(
+            "GET /callback?code=abc%2B123&state=xyz_99 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .expect("target");
+        let params = parse_callback_query(target).expect("callback params");
+        assert_eq!(params.get("code").map(String::as_str), Some("abc+123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz_99"));
+
+        assert!(parse_callback_query("/favicon.ico").is_none());
+        assert_eq!(
+            percent_encode_query_component("http://127.0.0.1:54321/callback"),
+            "http%3A%2F%2F127.0.0.1%3A54321%2Fcallback"
+        );
+    }
+
+    #[test]
+    fn callback_result_html_escapes_xss_payloads() {
+        let html = callback_result_html(
+            "Error <script>alert(1)</script>",
+            "bad & \"quoted\" 'single' <img src=x onerror=alert(1)>",
+            false,
+        );
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&amp; &quot;quoted&quot; &#39;single&#39;"));
+    }
 }

@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.0.5）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.1.0）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)，Linux 桌面就绪  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html
@@ -96,8 +96,9 @@ pinshot-desktop/
 
 - **免费核心 vs Pro 专业版**：以 `crates/pinshot-core/src/types.rs` 中的 `canonical_feature_tier_matrix()` 为唯一真相源——基础截屏、打开/拖入本地图片、常用标注、**手动马赛克与模糊打码**、复制与 PNG/JPEG/WebP 导出、下载目录直存、取色色板、离线扫码与同时 1 张置顶贴图**永久免费**；Pro 权益解锁无限张贴图与分组/穿透/变换、滚动长截图、高级标注与一键美化水印、离线 OCR 与智能脱敏、高清录屏与转码/GIF/多图拼图。
 - **3 天全功能试用**：首次点击按需激活，通过 `keyring` 持久化至 Windows 凭据管理器 / macOS 钥匙串防止卸载重置，配合 5 分钟单调时钟水印防回拨检测。
-- **Ed25519 离线授权与可选在线授权后端（`server/license_server.mjs`）**：
-  - 支持两种无感交付形态：**离线模式**直接粘贴签发好的 `PINSHOT1.<payload>.<sig>` 凭证并通过 `ed25519-dalek` 本地验签；**在线授权模式**配置 `licenseServerUrl` 后，客户端调用 `activate_license_online` / `deactivate_device_license` 对接零依赖 Node.js 授权服务 `server/license_server.mjs`，实现单授权码最多 3 台设备激活、自助解绑换机与管理员退款撤销，并在激活成功后下发绑定设备 ID 的 Ed25519 离线令牌，离线时照常可用。
-  - 年度订阅强制校验 `expiresAt` 且拒绝缺失到期时间的异常令牌；账本仅存 SHA-256 哈希与 `mask_sensitive_id()` 脱敏尾号，零明文密钥落盘。
+- **Ed25519 离线授权、FWPT OneID 2.0 账号绑定与在线服务（`server/license_server.mjs`，`https://fwpt.cn/pinshot-api`）**：
+  - **FWPT OneID 2.0 PKCE 账号体系**：客户端通过本机回环回调完成 `S256` PKCE 登录，将访问令牌与刷新令牌安全存入 OS Keyring，并自动调用 `/api/v1/account/activate-device` 与 `/api/v1/account/entitlements` 同步云端授权、归集独立授权码及远程解绑旧设备。
+  - **硬件指纹 + 30 天滚动离线租约 + 防滥用限额**：基于操作系统硬件标识（Windows `MachineGuid` / macOS `IOPlatformUUID` / Linux `machine-id`）计算单向加盐 SHA-256（`hw2-<32hex>`，原始 ID 永不落盘或传输）；在线签发的 `PINSHOT1` 令牌附带 30 天 `leaseExpiresAt` 与单调时钟防回拨保护，启动联网 6 秒后静默心跳续期（离线绝不误撤销），远程解绑执行每授权 30 天 2 次 / 365 天 6 次滑动窗口防滥用限额。
+  - **4 档商业方案与离线兜底**：支持桌面按年（¥18/年 · 3 台）、桌面永久（¥48 · 3 台）、全平台按年（¥28/年 · 5 台）、全平台永久（¥68 · 5 台）在线下单与 Webhook 自动发卡/退款即刻撤销，并 100% 兼容纯离线 `PINSHOT1.<payload>.<sig>` 签名凭证；账本仅存 SHA-256 哈希与 `mask_sensitive_id()` 脱敏尾号，零明文密钥落盘。
 - **应用内更新检查（`check_for_updates`）**：设置页支持主动检测 `https://fwpt.cn/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），离线时优雅提示而不打扰正常使用。
 - **零遥测与本地诊断**：所有截图、标注、历史、OCR 与转化漏斗计数仅存本地；CrashGuard 仅在本地记录经路径/邮箱/密钥脱敏的异常摘要，供用户主动复制反馈至 `admin@fwpt.cn`。

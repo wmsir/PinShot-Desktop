@@ -11,7 +11,9 @@ use pinshot_core::types::{
     ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, PixelColorSample, RectArea,
     WindowSnapRect, APP_IDENTIFIER,
 };
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1007,14 +1009,129 @@ pub fn keyring_delete_secret(key: &str, fallback_dir: Option<&Path>) {
     }
 }
 
-/// Returns or creates a stable per-device identifier anchored in OS Keyring.
-pub fn get_or_create_device_id(fallback_dir: Option<&Path>) -> String {
-    const DEVICE_ID_KEY: &str = "device_anchor_id_v1";
-    if let Some(existing) = keyring_get_secret(DEVICE_ID_KEY, fallback_dir) {
+/// Hashes a raw OS machine identifier with an OS-salted domain prefix into an irreversible
+/// 36-character fingerprint (`hw2-<32 lowercase hex chars>`). Raw machine IDs are never stored
+/// or transmitted. Returns `None` for empty, too-short (<6 chars), or dummy all-zero identifiers.
+pub fn hash_hardware_fingerprint(os_tag: &str, raw_machine_id: &str) -> Option<String> {
+    let normalized = raw_machine_id.trim();
+    if normalized.len() < 6 {
+        return None;
+    }
+    let meaningful: String = normalized
+        .chars()
+        .filter(|c| !matches!(c, '-' | ':' | '_' | ' ' | '{' | '}'))
+        .collect();
+    if meaningful.len() < 6 || meaningful.chars().all(|c| c == '0') {
+        return None;
+    }
+
+    let os_clean = os_tag.trim().to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(b"pinshot:hw:v2:");
+    hasher.update(os_clean.as_bytes());
+    hasher.update(b":");
+    hasher.update(normalized.to_ascii_lowercase().as_bytes());
+    let digest = hasher.finalize();
+
+    let mut hex_out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(&mut hex_out, "{byte:02x}");
+    }
+    Some(format!("hw2-{hex_out}"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_ioreg_platform_uuid(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let Some(key_idx) = line.find("\"IOPlatformUUID\"") else {
+            continue;
+        };
+        let rest = &line[key_idx + "\"IOPlatformUUID\"".len()..];
+        let Some((_, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let trimmed = rhs.trim();
+        let value = if let Some(after_open) = trimmed.strip_prefix('"') {
+            after_open.split('"').next().unwrap_or("")
+        } else {
+            trimmed.trim_matches('"')
+        };
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn format_device_label(os: &str, arch: &str, raw_host: Option<&str>) -> String {
+    let os_label = match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let arch_label = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let clean_host: String = raw_host
+        .map(|h| {
+            h.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(36)
+                .collect()
+        })
+        .unwrap_or_default();
+    let clean_host = clean_host.trim();
+    if clean_host.is_empty() {
+        format!("{os}-{arch}")
+    } else {
+        format!("{os_label} {arch_label} ({clean_host})")
+    }
+}
+
+/// Returns a human-friendly local device label such as `Windows x64 (PC-NAME)` or
+/// `macOS arm64 (host)` using `COMPUTERNAME` / `HOSTNAME` truncated to 36 chars,
+/// falling back safely to `<os>-<arch>` when unavailable.
+pub fn describe_local_device_label() -> String {
+    let raw_host = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    format_device_label(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        raw_host.as_deref(),
+    )
+}
+
+/// Returns a deterministic hardware-anchored per-device identifier (`hw2-<32hex>`), caching it
+/// best-effort under `"device_id"` in OS Keyring / fallback. Falls back to a persisted random
+/// `ps-<uuid>` only when the OS hardware identifier cannot be read (e.g., restricted containers).
+pub fn get_or_create_device_id(app_data_dir: Option<&Path>) -> String {
+    const HW_DEVICE_CACHE_KEY: &str = "device_id";
+    const FALLBACK_DEVICE_ID_KEY: &str = "device_anchor_id_v1";
+
+    if let Some(hw_id) = crate::compute_hardware_device_id() {
+        if keyring_get_secret(HW_DEVICE_CACHE_KEY, app_data_dir).as_deref() != Some(hw_id.as_str())
+        {
+            let _ = keyring_set_secret(HW_DEVICE_CACHE_KEY, &hw_id, app_data_dir);
+        }
+        return hw_id;
+    }
+
+    if let Some(existing) = keyring_get_secret(FALLBACK_DEVICE_ID_KEY, app_data_dir) {
         return existing;
     }
     let generated = format!("ps-{}", uuid::Uuid::new_v4());
-    let _ = keyring_set_secret(DEVICE_ID_KEY, &generated, fallback_dir);
+    let _ = keyring_set_secret(FALLBACK_DEVICE_ID_KEY, &generated, app_data_dir);
     generated
 }
 
