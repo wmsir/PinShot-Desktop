@@ -608,7 +608,7 @@ pub fn repeat_last_capture(
     let last = state
         .settings
         .lock()
-        .map(|s| s.last_capture_region.clone())
+        .map(|s| s.last_capture_region)
         .unwrap_or(None)
         .ok_or_else(|| "尚未记录上次截图选区，请先完成一次区域截图".to_string())?;
 
