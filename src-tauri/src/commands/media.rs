@@ -5,10 +5,10 @@ use crate::commands::pin::create_and_open_pin;
 use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
 use pinshot_core::{
-    format_export_file_name, CaptureHistoryItem, CaptureHistoryKind, FfmpegPluginStatus,
-    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ProFeatureKey, RecordingConfig,
-    RecordingState, RecordingStatus, RectArea, ScrollStitchProgress, VideoExportSession,
-    VideoTranscodeProfile,
+    format_export_file_name, CaptureHistoryItem, CaptureHistoryKind, FfmpegDetectedCandidate,
+    FfmpegPluginStatus, GifRecordingConfig, GifRecordingState, GifRecordingStatus, ProFeatureKey,
+    RecordingConfig, RecordingState, RecordingStatus, RectArea, ScrollStitchProgress,
+    VideoExportSession, VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
     copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_image, now_epoch_ms,
@@ -492,10 +492,13 @@ pub fn stop_screen_recording(
     state.record_history_item(hist);
     state.increment_completed_capture_count();
 
+    let media_id = state.register_media_file(&probe.path);
     let session = VideoExportSession {
         video_path: video_path_str,
         cover_path: cover_path_str,
         cover_frame_id,
+        media_id,
+        has_audio: probe.has_audio,
         codec_preset,
         width: probe.width,
         height: probe.height,
@@ -562,10 +565,13 @@ pub fn open_video_export_studio(
         }
     }
 
+    let media_id = state.register_media_file(path);
     let session = VideoExportSession {
         video_path: video_path.trim().to_string(),
         cover_path: String::new(),
         cover_frame_id,
+        media_id,
+        has_audio: probe.has_audio,
         codec_preset: pinshot_core::VideoCodecPreset::H264Mp4,
         width: probe.width,
         height: probe.height,
@@ -632,6 +638,36 @@ pub fn extract_active_video_cover(
     let frame = state
         .media_manager
         .extract_cover_rgba(Path::new(&session.video_path), 500, 1920)
+        .map_err(|e| e.to_string())?;
+
+    if pin_after.unwrap_or(false) {
+        let (w, h) = (frame.width, frame.height);
+        let fid = state
+            .frames
+            .lock()
+            .map_err(|_| "frames lock poisoned".to_string())?
+            .insert_pinned(frame.clone(), "cover_pin");
+        let _ = create_and_open_pin(&app, &state, fid, w, h, None, false, None)?;
+    }
+
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref())
+}
+
+/// Extracts a cover PNG at any arbitrary scrubbed timestamp `time_ms` (ALWAYS FREE).
+#[tauri::command]
+pub fn extract_video_cover_at(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+    time_ms: u64,
+    pin_after: Option<bool>,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    let resolved_path = resolve_target_video_path(&state, video_path.as_deref())?;
+    let frame = state
+        .media_manager
+        .extract_cover_rgba(Path::new(&resolved_path), time_ms, 1920)
         .map_err(|e| e.to_string())?;
 
     if pin_after.unwrap_or(false) {
@@ -735,6 +771,106 @@ pub fn convert_active_video_to_gif(
     Ok(saved)
 }
 
+/// Converts a custom `[startSec, endSec]` video slice into a looping GIF89a without FFmpeg (Pro-gated on `ScreenRecord`).
+#[tauri::command]
+pub fn convert_video_segment_to_gif(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: VideoSegmentRequest,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    ensure_pro_or_paywall(&app, &state, ProFeatureKey::ScreenRecord, "视频片段转 GIF")?;
+    let resolved_path = resolve_target_video_path(&state, Some(&request.video_path))?;
+    let tmp_gif = state
+        .app_data_dir
+        .join("gifs")
+        .join(format!("seggif_{}.gif", uuid::Uuid::new_v4().simple()));
+
+    let fps = request.fps.clamp(4, 15);
+    let max_w = request.max_width_px.clamp(240, 1280);
+    let (gif_path, w, h, frames) = state
+        .media_manager
+        .convert_video_segment_to_gif(
+            Path::new(&resolved_path),
+            &tmp_gif,
+            request.start_sec,
+            request.end_sec,
+            fps,
+            max_w,
+        )
+        .map_err(|e| e.to_string())?;
+    let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
+
+    let seg_id = format!("seggif_{}", uuid::Uuid::new_v4().simple());
+    state.record_history_item(CaptureHistoryItem {
+        id: seg_id.clone(),
+        frame_id: seg_id,
+        file_path: gif_path.to_string_lossy().into_owned(),
+        title: format!("视频片段 GIF ({frames} 帧)"),
+        kind: CaptureHistoryKind::Gif,
+        width: w,
+        height: h,
+        created_at: now_epoch_ms(),
+        file_size_bytes: size,
+        ocr_preview: String::new(),
+        thumbnail_path: None,
+    });
+
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let saved = export_media_file_with_policy(&gif_path, "SegmentGif", "gif", &settings, target_path.as_deref())?;
+    let _ = app.emit("history-updated", true);
+    Ok(saved)
+}
+
+/// Trims `[startSec, endSec]` and adjusts playback speed (`1.0x`/`1.5x`/`2.0x`) using the optional FFmpeg plugin.
+#[tauri::command]
+pub fn trim_speed_video_with_ffmpeg(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: VideoTrimSpeedRequest,
+) -> Result<String, String> {
+    ensure_pro_or_paywall(&app, &state, ProFeatureKey::ScreenRecord, "视频裁剪与变速")?;
+    let resolved_path = resolve_target_video_path(&state, Some(&request.video_path))?;
+    let has_audio = state
+        .media_manager
+        .probe_video(Path::new(&resolved_path))
+        .map(|p| p.has_audio)
+        .unwrap_or(false);
+
+    let tmp_out = state
+        .app_data_dir
+        .join("transcode_tmp")
+        .join(format!("trim_{}.mp4", uuid::Uuid::new_v4().simple()));
+    let end_opt = if request.end_sec > request.start_sec + 0.05 {
+        Some(request.end_sec)
+    } else {
+        None
+    };
+
+    let produced = state
+        .media_manager
+        .trim_and_speed_video(
+            Path::new(&resolved_path),
+            &tmp_out,
+            request.start_sec,
+            end_opt,
+            f64::from(request.speed_multiplier),
+            has_audio,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let final_path = export_media_file_with_policy(
+        &produced,
+        "Trimmed",
+        "mp4",
+        &settings,
+        request.target_path.as_deref(),
+    )?;
+    let _ = fs::remove_file(&produced);
+    Ok(final_path)
+}
+
 // --- Optional On-Demand FFmpeg Plugin Management ---
 
 #[tauri::command]
@@ -743,24 +879,72 @@ pub fn get_ffmpeg_plugin_status(state: State<'_, AppState>) -> Result<FfmpegPlug
 }
 
 #[tauri::command]
+pub fn detect_system_ffmpeg(
+    state: State<'_, AppState>,
+) -> Result<Vec<FfmpegDetectedCandidate>, String> {
+    Ok(state.media_manager.detect_system_ffmpeg())
+}
+
+#[tauri::command]
+pub fn enable_system_ffmpeg(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    binary_path: String,
+) -> Result<FfmpegPluginStatus, String> {
+    let status = state
+        .media_manager
+        .enable_system_ffmpeg(Path::new(binary_path.trim()))
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("ffmpeg-status-updated", &status);
+    Ok(status)
+}
+
+fn resolve_target_video_path(
+    state: &AppState,
+    explicit_path: Option<&str>,
+) -> Result<String, String> {
+    if let Some(p) = explicit_path {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let session = state
+        .active_video_export
+        .lock()
+        .map_err(|_| "active_video_export lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| "当前没有打开的视频导出会话".to_string())?;
+    Ok(session.video_path)
+}
+
+#[tauri::command]
 pub fn install_ffmpeg_plugin(
+    app: AppHandle,
     state: State<'_, AppState>,
     source_path: String,
     expected_sha256: String,
 ) -> Result<FfmpegPluginStatus, String> {
-    state
+    let status = state
         .media_manager
         .install_ffmpeg_plugin(Path::new(source_path.trim()), &expected_sha256)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("ffmpeg-status-updated", &status);
+    Ok(status)
 }
 
 #[tauri::command]
-pub fn uninstall_ffmpeg_plugin(state: State<'_, AppState>) -> Result<FfmpegPluginStatus, String> {
+pub fn uninstall_ffmpeg_plugin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FfmpegPluginStatus, String> {
     state
         .media_manager
         .uninstall_ffmpeg_plugin()
         .map_err(|e| e.to_string())?;
-    Ok(state.media_manager.ffmpeg_status())
+    let status = state.media_manager.ffmpeg_status();
+    let _ = app.emit("ffmpeg-status-updated", &status);
+    Ok(status)
 }
 
 fn export_media_file_with_policy(

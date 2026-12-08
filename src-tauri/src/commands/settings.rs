@@ -1,13 +1,15 @@
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    AppSettings, HotkeyAction, HotkeyBinding, PrivacyConsentState, APP_DISPLAY_NAME,
-    APP_IDENTIFIER, APP_VERSION, PRIVACY_POLICY_VERSION,
+    default_hotkeys, AppSettings, CornerToastPayload, HotkeyAction, HotkeyBinding,
+    HotkeyRegistrationReport, PrivacyConsentState, APP_DISPLAY_NAME, APP_IDENTIFIER, APP_VERSION,
+    PRIVACY_POLICY_VERSION,
 };
 use pinshot_platform::{
     check_permissions, copy_text_to_clipboard, list_displays, now_epoch_ms,
     request_screen_capture_permission as platform_req_screen_perm, PlatformPermissions,
 };
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
 
@@ -68,6 +70,102 @@ pub fn update_hotkey_binding(
     let updated = crate::apply_registered_hotkeys(&app, &state);
     let _ = app.emit("hotkeys-updated", &updated);
     Ok(updated)
+}
+
+#[tauri::command]
+pub fn rebind_hotkeys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bindings: Vec<HotkeyBinding>,
+) -> Result<Vec<HotkeyRegistrationReport>, String> {
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        guard.hotkeys = bindings;
+        state.persist_settings(&guard);
+    }
+    let reports = crate::rebind_global_shortcuts(&app, &state);
+    if let Ok(settings) = state.settings.lock() {
+        let _ = app.emit("hotkeys-updated", &settings.hotkeys);
+        let _ = app.emit("settings-updated", &*settings);
+    }
+    Ok(reports)
+}
+
+#[tauri::command]
+pub fn reset_default_hotkeys(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<HotkeyRegistrationReport>, String> {
+    {
+        let mut guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        guard.hotkeys = default_hotkeys();
+        state.persist_settings(&guard);
+    }
+    let reports = crate::rebind_global_shortcuts(&app, &state);
+    if let Ok(settings) = state.settings.lock() {
+        let _ = app.emit("hotkeys-updated", &settings.hotkeys);
+        let _ = app.emit("settings-updated", &*settings);
+    }
+    Ok(reports)
+}
+
+#[tauri::command]
+pub fn get_hotkey_statuses(
+    state: State<'_, AppState>,
+) -> Result<Vec<HotkeyRegistrationReport>, String> {
+    let existing = state
+        .hotkey_reports
+        .lock()
+        .map_err(|_| "hotkey_reports lock poisoned".to_string())?
+        .clone();
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    let hotkeys = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .hotkeys
+        .clone();
+    Ok(hotkeys
+        .into_iter()
+        .map(|h| {
+            let conflict = if h.conflict_message.trim().is_empty() {
+                None
+            } else {
+                Some(h.conflict_message.clone())
+            };
+            HotkeyRegistrationReport {
+                action: h.action,
+                shortcut: h.shortcut,
+                registered: h.enabled && conflict.is_none(),
+                conflict_message: conflict,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn show_corner_toast(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: CornerToastPayload,
+) -> Result<(), String> {
+    let enabled = state
+        .settings
+        .lock()
+        .map(|s| s.show_corner_toast)
+        .unwrap_or(true);
+    if !enabled {
+        return Ok(());
+    }
+    windows::show_corner_toast(&app, Arc::clone(&state.toast_generation), &payload)
 }
 
 #[tauri::command]

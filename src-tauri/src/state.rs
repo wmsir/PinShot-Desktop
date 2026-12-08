@@ -2,12 +2,12 @@ use pinshot_core::{
     analyze_scroll_frame, compose_scroll_rgba, evaluate_trial_record, is_feature_unlocked,
     mask_sensitive_id, resolve_entitlement, start_new_trial, verify_license_token,
     AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ColorSwatchItem,
-    EntitlementStatus, EntitlementTier, GifRecordingState, LocalFunnelMetrics, OcrResultData,
-    PinGroupInfo, PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData,
-    RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord,
-    TrialStatus, VideoExportSession, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_MAX_SCROLL_HEIGHT_PX,
-    DEFAULT_PIN_GROUP_ID, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK,
-    SCROLL_STATUS_STATIC,
+    EntitlementStatus, EntitlementTier, GifRecordingState, HotkeyRegistrationReport,
+    LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState,
+    ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
+    ScrollStitchStatus, StoredTrialRecord, TrialStatus, VideoExportSession,
+    DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
+    SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
@@ -19,7 +19,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -396,6 +396,9 @@ pub struct AppState {
     pub device_id: Mutex<Option<String>>,
     pub media_manager: MediaEngineManager,
     pub frames: Arc<Mutex<PixelFrameStore>>,
+    pub media_files: Mutex<HashMap<String, PathBuf>>,
+    pub hotkey_reports: Mutex<Vec<HotkeyRegistrationReport>>,
+    pub toast_generation: Arc<AtomicU64>,
     pub active_capture: Mutex<Option<CaptureSessionData>>,
     pub active_capture_preserved: Mutex<bool>,
     pub pins: Mutex<Vec<PinWindowMeta>>,
@@ -472,6 +475,9 @@ impl AppState {
             device_id: Mutex::new(device_id),
             media_manager,
             frames: Arc::new(Mutex::new(PixelFrameStore::new())),
+            media_files: Mutex::new(HashMap::new()),
+            hotkey_reports: Mutex::new(Vec::new()),
+            toast_generation: Arc::new(AtomicU64::new(0)),
             active_capture: Mutex::new(None),
             active_capture_preserved: Mutex::new(false),
             pins: Mutex::new(Vec::new()),
@@ -588,6 +594,46 @@ impl AppState {
         };
         self.record_history_item(item.clone());
         Some(item)
+    }
+
+    /// Registers an on-disk video file for zero-copy HTTP 206 streaming via `pinshot://localhost/media/<id>`.
+    pub fn register_media_file(&self, path: &Path) -> String {
+        let mut guard = self.media_files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((existing_id, _)) = guard.iter().find(|(_, p)| p.as_path() == path) {
+            return existing_id.clone();
+        }
+        if guard.len() >= 32 {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        let media_id = format!("media_{}", uuid::Uuid::new_v4().simple());
+        guard.insert(media_id.clone(), path.to_path_buf());
+        media_id
+    }
+
+    /// Resolves a registered media ID back to its on-disk video path (falling back to persisted recording history).
+    pub fn resolve_media_file_path(&self, media_id: &str) -> Option<PathBuf> {
+        if let Ok(guard) = self.media_files.lock() {
+            if let Some(path) = guard.get(media_id) {
+                if path.is_file() {
+                    return Some(path.clone());
+                }
+            }
+        }
+        let guard = self.history.lock().ok()?;
+        let item = guard
+            .iter()
+            .find(|h| h.id == media_id || h.frame_id == media_id)?;
+        if item.file_path.is_empty() {
+            return None;
+        }
+        let pb = PathBuf::from(&item.file_path);
+        if pb.is_file() {
+            Some(pb)
+        } else {
+            None
+        }
     }
 
     /// Resolves persisted history thumbnail/image bytes on disk when an in-memory frame has been evicted or after restart.
@@ -1001,6 +1047,25 @@ mod tests {
             .expect("disk fallback RGBA decode for OCR");
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 4);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn media_registry_registers_deduplicates_and_resolves_video_files() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_media_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::initialize(base.clone());
+        let mp4_path = base.join("recordings").join("clip.mp4");
+        fs::write(&mp4_path, b"0000ftypisom12345678").expect("write mock mp4");
+
+        let id1 = state.register_media_file(&mp4_path);
+        let id2 = state.register_media_file(&mp4_path);
+        assert_eq!(id1, id2);
+        assert_eq!(state.resolve_media_file_path(&id1), Some(mp4_path));
+        assert_eq!(state.resolve_media_file_path("nonexistent"), None);
 
         let _ = fs::remove_dir_all(&base);
     }

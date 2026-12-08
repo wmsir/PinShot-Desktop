@@ -1,27 +1,27 @@
-# 瞬贴 PinShot 桌面版 (`v1.0.1`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
+# 瞬贴 PinShot 桌面版 (`v1.0.2`) — Windows / macOS 原生截图、置顶贴图、长截图、录屏、GIF 与 0 MB 离线 OCR 工具
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具（同步支持 Linux 测试与开发），采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **包头市青山区精诚科创网络科技工作室** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，客服与退款协助：`admin@fwpt.cn`）。
 
 ## 核心架构优势
 
 - **极致轻量（~15 MB 安装包）**：不捆绑 Chromium 或 FFmpeg，直接调用操作系统原生能力实现硬解录屏、硬件转码与离线 OCR。
-- **< 40 ms 极速呼出截图**：后台预热透明无边框覆盖窗 + 零 Base64 自定义二进制协议 `pinshot://localhost/frame/<id>`（Windows WebView2 映射 `http://pinshot.localhost/frame/<id>`）直出像素帧。
+- **< 40 ms 极速呼出截图与 HTTP 206 本地视频流**：后台预热透明无边框覆盖窗 + 零 Base64 自定义二进制协议 `pinshot://localhost/frame/<id>` 与支持 `Range` 拖动播放的 `pinshot://localhost/media/<id>`（Windows WebView2 映射 `http://pinshot.localhost/...`）。
 - **0 MB 离线原生 OCR**：Windows 调用系统 `Windows.Media.Ocr`（WinRT），macOS 调用 Apple `Vision` (`VNRecognizeTextRequest`)，零额外模型下载、100% 本地离线不上传画面。
-- **零 FFmpeg 原生硬件视频管线 + 按需扩展插件**：开箱即用支持 H.264 / H.265 区域/全屏录屏、暂停/继续、720p 压缩、封面提取与 MP4 转循环 GIF；如需 WebM (VP9)、MOV、MP3 抽音等进阶格式，可在设置中按需下载经 SHA-256 校验的独立 FFmpeg 扩展插件。
+- **零 FFmpeg 原生硬件音视频管线 + 本机/扩展 FFmpeg 插件**：开箱即用支持 H.264 / H.265 区域/全屏录屏（Windows WASAPI / macOS AVFoundation 原生 AAC 音频混流）、暂停/继续、交互式回放抽帧、自定义片段转循环 GIF 与 720p 压缩；如需裁剪倍速、WebM (VP9)、MOV、MP3 抽音等进阶能力，可在设置中一键检测启用本机 FFmpeg 或安装经 SHA-256 校验的独立 FFmpeg 扩展插件。
 
 ## 功能矩阵（免费版与 Pro 专业版单一真实口径）
 
 | 能力模块 | 核心特性 | 版本权益 |
 | :--- | :--- | :--- |
-| **精准截屏 & 本地图片标注** | 多显示器区域冻帧截图、OS 窗口树实时吸附 + 像素智能吸附、比例锁定、方向键 `1px`/`10px` 微调、打开或拖入本地图片标注、延迟截图 | 永久免费 |
-| **常用标注与手动打码** | 矩形、椭圆、箭头、直线、画笔、带高对比胶囊底衬的文字、像素标尺测距（快捷键 `9`）、**手动马赛克与模糊打码**；全套点选移动/缩放/撤销重做 | 永久免费 |
+| **精准截屏 & 本地图片标注** | 多显示器区域冻帧截图、OS 窗口树实时吸附 + 像素智能吸附、选区内部拖动、双击快拷 / 右键重置取消、比例锁定、方向键 `1px`/`10px` 微调、非抢焦角标提示与快门音效、打开或拖入本地图片标注、延迟截图 | 永久免费 |
+| **常用标注与手动打码** | 矩形 / 椭圆 / 箭头 / 直线 / 标尺（支持 `Shift` 正圆正方与 45° 角度吸附）、画笔、带高对比胶囊底衬的文字、像素标尺测距（快捷键 `9`）、**手动马赛克与模糊打码**；全套点选移动/缩放/撤销重做 | 永久免费 |
 | **多格式导出 & 下载目录直存** | 支持 **PNG / JPEG / WebP** 导出、自定义文件命名模板、一键直存 `Downloads/PinShot` 目录 | 永久免费 |
 | **取色器 & 离线屏幕扫码** | 120fps 16× 放大镜取色（HEX / RGB / HSL + 16 色历史色板）、纯本地离线二维码识别（URL 安全校验跳转、Wi-Fi 密码复制、纯文本提取） | 永久免费 |
 | **独立置顶贴图与鼠标穿透** | 独立无边框置顶窗（主窗口最小化到托盘后贴图仍持久置顶）、滚轮缩放、透明调节、旋转/镜像/灰阶、原生 `set_ignore_cursor_events` 鼠标穿透（`Ctrl+Shift+T` 一键解除）、分组管理与剪贴板一键贴图 | 免费 1 张 / Pro 无限张与分组穿透 |
 | **高级标注 · 渐变美化 · 水印** | 荧光笔、步骤序号、聚光灯高亮、6 套精选渐变美化背景、桌面窗口栏与自定义文字水印 | Pro 专业版 |
 | **滚动长截图** | 支持自动滚轮滚动 + 手动引导双模式、自动检测并排除固定页眉/页脚、NCC+SAD 无缝去重拼接 | Pro 专业版 |
 | **0 MB 原生离线 OCR & 智能脱敏** | Windows WinRT / macOS Vision 本地文字识别与中英文智能去换行，结合 GB 11643-1999 / Luhn 本地规则一键对手机号/身份证/银行卡/邮箱/IP/API 密钥打码 | Pro 专业版 |
-| **高清录屏 · 导出工作台 · 区域 GIF · 多图拼图** | H.264 / H.265 区域/全屏录屏（支持暂停/继续与 3-2-1 倒计时）、录后工作台一键导出原始 MP4（免费可用）/ 720p 压缩 / H.265 转码 / MP4 转循环 GIF / 封面提取；纯 Rust 自适应 256 色 GIF89a 动图录制与 2–6 张横纵向多图拼图 | Pro 专业版（原始 MP4 与封面导出不受限） |
+| **高清录屏 · 交互式导出工作台 · 区域 GIF · 多图拼图** | H.264 / H.265 区域/全屏录屏（原生 AAC 音频混流、暂停/继续与 3-2-1 倒计时）、录后工作台支持内置播放器实时回放、截取任意当前帧作为封面或贴图、自定义片段转循环 GIF、一键导出原始 MP4（免费可用）/ 720p 压缩 / H.265 转码，以及接入 FFmpeg 后的精准裁剪倍速与 WebM/MP3 导出；纯 Rust 自适应 256 色 GIF89a 动图录制与 2–6 张横纵向多图拼图 | Pro 专业版（原始 MP4 与封面导出不受限） |
 
 ## 授权说明
 
@@ -35,7 +35,7 @@
 pinshot-desktop/
 ├── Cargo.toml                         # Rust Workspace（release lto + opt-level="s" + strip）
 ├── crates/
-│   ├── pinshot-core/                  # 纯 Rust 跨平台核心：types / stitch / gif_encoder / beautifier / smart_snap / pii_redact / qr_scan / filename / license
+│   ├── pinshot-core/                  # 纯 Rust 跨平台核心：types / http_range / stitch / gif_encoder / beautifier / smart_snap / pii_redact / qr_scan / filename / license
 │   ├── pinshot-platform/              # OS 原生层：xcap 多屏窗口树、WinRT/Vision 0 MB OCR、arboard 剪贴板、keyring 凭据库、enigo 自动滚动
 │   └── pinshot-media/                 # 零 FFmpeg 原生硬件录屏/转码/抽帧引擎（Media Foundation / AVFoundation）+ 可选 SHA-256 校验 FFmpeg 插件管理
 ├── src-tauri/                         # Tauri v2 多窗口宿主、系统托盘、全局热键、pinshot:// 二进制零拷贝协议、多平台打包配置与品牌图标

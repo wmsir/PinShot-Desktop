@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { frameUrl } from '../api';
+import { frameUrl, mediaUrl } from '../api';
 import { formatRgbSample } from '../colorUtils';
 import { APP_VERSION, formatDurationMmSs, formatFileSize, previewFilenameTemplate } from '../types';
 
@@ -38,6 +38,15 @@ describe('api.ts contract & UI compliance', () => {
     }
     expect(invoked).toContain('exit_application');
     expect(invoked).toContain('save_text_file');
+    expect(invoked).toContain('extract_video_cover_at');
+    expect(invoked).toContain('convert_video_segment_to_gif');
+    expect(invoked).toContain('trim_speed_video_with_ffmpeg');
+    expect(invoked).toContain('detect_system_ffmpeg');
+    expect(invoked).toContain('enable_system_ffmpeg');
+    expect(invoked).toContain('rebind_hotkeys');
+    expect(invoked).toContain('reset_default_hotkeys');
+    expect(invoked).toContain('get_hotkey_statuses');
+    expect(invoked).toContain('show_corner_toast');
   });
 
   it('prevents macOS WKWebView blob download hacks and unfiltered window-drag handlers', () => {
@@ -53,7 +62,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.0.1');
+    expect(APP_VERSION).toBe('1.0.2');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy hardcoded prices across ui/src', () => {
@@ -100,5 +109,13 @@ describe('api.ts contract & UI compliance', () => {
 
     expect(frameUrl('f_123', false)).toBe('pinshot://localhost/frame/f_123');
     expect(frameUrl('f_123', true)).toBe('http://pinshot.localhost/frame/f_123');
+    expect(frameUrl('', false)).toBe('');
+  });
+
+  it('routes mediaUrl cleanly across Windows WebView2 and macOS/Linux WKWebView with URI encoding', () => {
+    expect(mediaUrl('m_42', false)).toBe('pinshot://localhost/media/m_42');
+    expect(mediaUrl('m_42', true)).toBe('http://pinshot.localhost/media/m_42');
+    expect(mediaUrl('clip 1/a', false)).toBe('pinshot://localhost/media/clip%201%2Fa');
+    expect(mediaUrl('', true)).toBe('');
   });
 });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
   import {
     APP_DISPLAY_NAME,
     APP_IDENTIFIER,
@@ -13,6 +14,8 @@
     type AppSettings,
     type FfmpegPluginStatus,
     type HotkeyAction,
+    type HotkeyBinding,
+    type HotkeyRegistrationReport,
     type ImageExportFormat,
     type ThemeMode,
     type TrayLeftClickAction,
@@ -23,11 +26,16 @@
   interface Props {
     settings: AppSettings;
     ffmpegStatus: FfmpegPluginStatus;
+    hotkeyReports?: HotkeyRegistrationReport[];
     installingFfmpeg?: boolean;
+    detectingFfmpeg?: boolean;
     onUpdateSettings: (next: AppSettings) => void;
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
+    onRebindHotkeys?: (bindings: HotkeyBinding[]) => void;
     onResetHotkeys: () => void;
     onInstallFfmpeg: (source: string, expectedSha256: string) => void;
+    onDetectSystemFfmpeg?: () => void;
+    onEnableSystemFfmpeg?: (path: string) => void;
     onPickFfmpegBinary?: () => Promise<string | null>;
     onUninstallFfmpeg: () => void;
     onCheckUpdate: () => void;
@@ -40,11 +48,16 @@
   let {
     settings,
     ffmpegStatus,
+    hotkeyReports = [],
     installingFfmpeg = false,
+    detectingFfmpeg = false,
     onUpdateSettings,
     onUpdateHotkey,
+    onRebindHotkeys,
     onResetHotkeys,
     onInstallFfmpeg,
+    onDetectSystemFfmpeg,
+    onEnableSystemFfmpeg,
     onPickFfmpegBinary,
     onUninstallFfmpeg,
     onCheckUpdate,
@@ -56,12 +69,17 @@
 
   let editingHotkeyAction = $state<HotkeyAction | null>(null);
   let editingShortcutDraft = $state('');
+  let recordingKeyHint = $state('');
   let ffmpegSourceInput = $state('');
   let ffmpegSha256Input = $state('');
   let showWithdrawConfirm = $state(false);
 
   const filenamePreview = $derived(previewFilenameTemplate(settings.filenameTemplate, 'shot'));
   const isValidSha256 = $derived(/^[a-fA-F0-9]{64}$/.test(ffmpegSha256Input.trim()));
+
+  function getHotkeyReport(action: HotkeyAction): HotkeyRegistrationReport | undefined {
+    return hotkeyReports.find((r) => r.action === action);
+  }
 
   async function handleBrowseFfmpeg(): Promise<void> {
     if (!onPickFfmpegBinary) return;
@@ -78,14 +96,54 @@
   function startEditHotkey(action: HotkeyAction, current: string): void {
     editingHotkeyAction = action;
     editingShortcutDraft = current;
+    recordingKeyHint = '请直接按下组合键（如 Ctrl+Shift+A 或 F2）…';
+  }
+
+  function handleRecordShortcutKeyDown(e: KeyboardEvent, action: HotkeyAction, enabled: boolean): void {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      editingHotkeyAction = null;
+      recordingKeyHint = '';
+      return;
+    }
+    if (e.key === 'Enter' && editingShortcutDraft.trim()) {
+      e.preventDefault();
+      saveEditHotkey(action, enabled);
+      return;
+    }
+    const captured = keyboardEventToShortcut(e);
+    if (captured) {
+      e.preventDefault();
+      editingShortcutDraft = captured;
+      recordingKeyHint = `已录入：${formatShortcutForDisplay(captured)}（按 Enter 或点击保存生效）`;
+    }
   }
 
   function saveEditHotkey(action: HotkeyAction, enabled: boolean): void {
     const trimmed = editingShortcutDraft.trim();
     if (trimmed) {
-      onUpdateHotkey(action, trimmed, enabled);
+      if (onRebindHotkeys) {
+        const nextBindings = settings.hotkeys.map((hk) =>
+          hk.action === action ? { ...hk, shortcut: trimmed, enabled } : hk
+        );
+        onRebindHotkeys(nextBindings);
+      } else {
+        onUpdateHotkey(action, trimmed, enabled);
+      }
     }
     editingHotkeyAction = null;
+    recordingKeyHint = '';
+  }
+
+  function toggleHotkeyItem(action: HotkeyAction, shortcut: string, enabled: boolean): void {
+    if (onRebindHotkeys) {
+      const nextBindings = settings.hotkeys.map((hk) =>
+        hk.action === action ? { ...hk, enabled } : hk
+      );
+      onRebindHotkeys(nextBindings);
+    } else {
+      onUpdateHotkey(action, shortcut, enabled);
+    }
   }
 
   const FORMATS: Array<{ id: ImageExportFormat; label: string }> = [
@@ -206,6 +264,26 @@
           onchange={(e) => patch('enableSmartSnap', e.currentTarget.checked)}
         />
         <span>启用系统窗口树与智能边缘吸附</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.playShutterSound}
+          aria-label="复制或保存截图成功时播放清脆快门音效"
+          onchange={(e) => patch('playShutterSound', e.currentTarget.checked)}
+        />
+        <span>截屏快门音效（0 KB 纯合成清脆反馈）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.showCornerToast}
+          aria-label="主窗口最小化到托盘时显示右下角轻反馈提示"
+          onchange={(e) => patch('showCornerToast', e.currentTarget.checked)}
+        />
+        <span>后台操作角标提示（不抢占窗口焦点）</span>
       </label>
     </div>
   </section>
@@ -379,30 +457,70 @@
         <div class="title-with-badge">
           <h3>按需扩展：独立 FFmpeg 专业转码插件</h3>
           <span class={ffmpegStatus.installed ? 'badge-free' : 'tag-optional'}>
-            {ffmpegStatus.installed ? `已安装 · ${ffmpegStatus.version || '已校验'}` : '未安装（非必需）'}
+            {ffmpegStatus.installed
+              ? `${ffmpegStatus.sourceKind === 'system' ? '本机已启用' : '插件已安装'} · ${ffmpegStatus.version || '已校验'}`
+              : '未安装（非必需）'}
           </span>
         </div>
         <p>
-          <strong>核心功能无需 FFmpeg</strong>（原生 H.264/H.265 MP4 录屏、720p 压缩、封面提取与区域 GIF 开箱即用）。
-          仅当您需要 <strong>WebM (VP9) / MOV / MP3 音频提取 / 剪辑倍速</strong> 时按需下载独立插件，严格 SHA-256 校验并与主程序进程隔离。
+          <strong>核心功能无需 FFmpeg</strong>（原生 H.264/H.265 MP4 录屏、720p 压缩、封面提取与区域/片段 GIF 开箱即用）。
+          仅当您需要 <strong>WebM (VP9) / MP3 音频提取 / 精准剪辑与 1.5×/2.0× 倍速</strong> 时可一键检测启用本机 FFmpeg 或导入经 SHA-256 校验的独立插件。
         </p>
       </div>
+      {#if onDetectSystemFfmpeg}
+        <button
+          type="button"
+          class="btn btn-soft"
+          disabled={detectingFfmpeg}
+          aria-label="自动检测系统 PATH、Homebrew 或 Winget 中的 FFmpeg"
+          onclick={onDetectSystemFfmpeg}
+        >
+          {detectingFfmpeg ? '检测中…' : '🔍 自动检测本机 FFmpeg'}
+        </button>
+      {/if}
     </div>
+
+    {#if ffmpegStatus.detectedSystemCandidates && ffmpegStatus.detectedSystemCandidates.length > 0}
+      <div class="detected-list">
+        <div class="detected-title">检测到以下本机可用 FFmpeg（点击一键启用，零额外体积）：</div>
+        {#each ffmpegStatus.detectedSystemCandidates as cand (cand.path)}
+          <div class="detected-row">
+            <div class="detected-meta">
+              <strong class="mono">{cand.path}</strong>
+              <span class="muted">{cand.source.toUpperCase()} · {cand.versionLine}</span>
+            </div>
+            {#if onEnableSystemFfmpeg}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                disabled={installingFfmpeg || (ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path)}
+                aria-label={`启用本机 FFmpeg：${cand.path}`}
+                onclick={() => onEnableSystemFfmpeg(cand.path)}
+              >
+                {ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path ? '已启用' : '启用本机 FFmpeg'}
+              </button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
 
     {#if ffmpegStatus.installed}
       <div class="plugin-installed">
         <div class="mono plugin-meta">
-          <div>路径：{ffmpegStatus.binaryPath}</div>
-          <div>SHA-256：{ffmpegStatus.sha256 || '已验证'}</div>
-          <div>已解锁能力：{ffmpegStatus.capabilities.join(' · ') || 'WebM / MP3 / 专业剪辑'}</div>
+          <div>来源：{ffmpegStatus.sourceKind === 'system' ? '本机系统 FFmpeg' : '独立 SHA-256 插件'} · 路径：{ffmpegStatus.binaryPath}</div>
+          {#if ffmpegStatus.sha256}
+            <div>SHA-256：{ffmpegStatus.sha256}</div>
+          {/if}
+          <div>已解锁能力：{ffmpegStatus.capabilities.join(' · ') || 'WebM / MP3 / 裁剪倍速'}</div>
         </div>
         <button
           type="button"
           class="btn btn-danger"
-          aria-label="卸载可选 FFmpeg 专业转码插件"
+          aria-label="停用并卸载可选 FFmpeg 专业转码插件"
           onclick={onUninstallFfmpeg}
         >
-          卸载插件释放空间
+          {ffmpegStatus.sourceKind === 'system' ? '停用本机联动' : '卸载插件释放空间'}
         </button>
       </div>
     {:else}
@@ -473,11 +591,25 @@
 
     <div class="hotkey-list">
       {#each settings.hotkeys as hk (hk.action)}
+        {@const report = getHotkeyReport(hk.action)}
+        {@const conflictMsg = report?.conflictMessage || hk.conflictMessage}
         <div class="hotkey-row">
-          <div>
-            <strong>{hk.label}</strong>
-            {#if hk.conflictMessage}
-              <span class="conflict">{hk.conflictMessage}</span>
+          <div class="hk-left">
+            <div class="hk-title-row">
+              <strong>{hk.label}</strong>
+              {#if !hk.enabled}
+                <span class="hk-badge off">已停用</span>
+              {:else if conflictMsg}
+                <span class="hk-badge warn">冲突</span>
+              {:else if report?.registered || !conflictMsg}
+                <span class="hk-badge ok">已生效</span>
+              {/if}
+            </div>
+            {#if conflictMsg}
+              <div class="conflict">{conflictMsg}</div>
+            {/if}
+            {#if editingHotkeyAction === hk.action && recordingKeyHint}
+              <div class="rec-hint">{recordingKeyHint}</div>
             {/if}
           </div>
 
@@ -486,12 +618,11 @@
               <input
                 type="text"
                 class="hk-input mono"
-                bind:value={editingShortcutDraft}
-                aria-label={`编辑 ${hk.label} 的快捷键组合`}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter') saveEditHotkey(hk.action, hk.enabled);
-                  if (e.key === 'Escape') editingHotkeyAction = null;
-                }}
+                readonly
+                value={formatShortcutForDisplay(editingShortcutDraft)}
+                placeholder="请按下新快捷键…"
+                aria-label={`录制 ${hk.label} 的新快捷键组合`}
+                onkeydown={(e) => handleRecordShortcutKeyDown(e, hk.action, hk.enabled)}
               />
               <button
                 type="button"
@@ -501,15 +632,26 @@
               >
                 保存
               </button>
-            {:else}
-              <kbd class="mono">{hk.shortcut}</kbd>
               <button
                 type="button"
                 class="btn btn-sm btn-secondary"
-                aria-label={`修改 ${hk.label} 快捷键`}
+                aria-label={`取消修改 ${hk.label} 快捷键`}
+                onclick={() => {
+                  editingHotkeyAction = null;
+                  recordingKeyHint = '';
+                }}
+              >
+                取消
+              </button>
+            {:else}
+              <kbd class="mono">{formatShortcutForDisplay(hk.shortcut)}</kbd>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label={`点击录入 ${hk.label} 的新快捷键`}
                 onclick={() => startEditHotkey(hk.action, hk.shortcut)}
               >
-                修改
+                录入修改
               </button>
             {/if}
 
@@ -517,7 +659,7 @@
               type="checkbox"
               checked={hk.enabled}
               aria-label={`启用或停用 ${hk.label} 全局快捷键`}
-              onchange={(e) => onUpdateHotkey(hk.action, hk.shortcut, e.currentTarget.checked)}
+              onchange={(e) => toggleHotkeyItem(hk.action, hk.shortcut, e.currentTarget.checked)}
             />
           </div>
         </div>
@@ -795,6 +937,77 @@
   .sha-hint.ok {
     color: var(--status-success);
     font-weight: 600;
+  }
+
+  .detected-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .detected-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--brand-text);
+  }
+
+  .detected-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .detected-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11.5px;
+  }
+
+  .hk-left {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .hk-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .hk-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+  }
+
+  .hk-badge.ok {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .hk-badge.warn {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .hk-badge.off {
+    background: var(--bg-card);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .rec-hint {
+    font-size: 11px;
+    color: var(--brand-text);
   }
 
   .hotkey-list {

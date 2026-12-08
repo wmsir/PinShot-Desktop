@@ -3,6 +3,7 @@
   import {
     AnnotationHistory,
     computeExportCropMapping,
+    constrainPointWithShift,
     exportAnnotatedSelectionPng,
     getAnnotationBounds,
     getNextStepNumber,
@@ -34,6 +35,7 @@
     subscribeEvent,
   } from '../lib/api';
   import { formatRgbSample } from '../lib/colorUtils';
+  import { playShutterClick } from '../lib/shutterSound';
   import { applyAspectRatioToRect } from '../lib/toolbarLayout';
   import {
     createDefaultAppSettings,
@@ -680,7 +682,13 @@
           points: [...draftItem.points, { x, y }],
         };
       } else {
-        draftItem = { ...draftItem, endX: x, endY: y };
+        const constrained = constrainPointWithShift(
+          draftItem.tool,
+          { x: draftItem.startX, y: draftItem.startY },
+          { x, y },
+          e.shiftKey
+        );
+        draftItem = { ...draftItem, endX: constrained.x, endY: constrained.y };
       }
       return;
     }
@@ -879,7 +887,9 @@
         beautify: showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined,
         targetPath,
       });
-      if (!res.success && res.message) {
+      if (res.success && (action === 'copy' || action === 'save')) {
+        playShutterClick(settings.playShutterSound);
+      } else if (!res.success && res.message) {
         showNotice(res.message);
       }
     } catch (err) {
@@ -1007,6 +1017,16 @@
     }
   }
 
+  function handleCanvasDoubleClick(e: MouseEvent): void {
+    if (!selection || isEyedropper || textDraft || activeTool !== 'select') return;
+    if (!isInsideSelection(e.clientX, e.clientY)) return;
+    if (hitTestAnnotation(annotations, e.clientX, e.clientY, selectedAnnId)) {
+      return;
+    }
+    e.preventDefault();
+    void finalizeAction('copy');
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (textDraft) {
       if (e.key === 'Escape') {
@@ -1115,6 +1135,9 @@
     e.preventDefault();
     if (selection) {
       selection = null;
+      selectedAnnId = null;
+      showBeautifyPanel = false;
+      qrOverlay = null;
       resetAnnotations([]);
     } else {
       void cancelCapture();
@@ -1130,6 +1153,7 @@
     class="stage-canvas"
     class:crosshair={!selection || activeTool !== 'select'}
     onmousedown={handleCanvasMouseDown}
+    ondblclick={handleCanvasDoubleClick}
   ></canvas>
 
   <!-- Selection Dimension Pill + Aspect Ratio Bar + 8 Resize Handles -->

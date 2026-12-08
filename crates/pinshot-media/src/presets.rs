@@ -131,6 +131,57 @@ pub fn compute_gif_sample_timestamps_ms(
     out
 }
 
+/// Computes evenly spaced millisecond timestamps within a user-selected `[start_sec, end_sec]`
+/// segment of a video clip for zero-FFmpeg MP4 -> GIF conversion (capped at 60 frames / 20s).
+pub fn compute_gif_segment_timestamps_ms(
+    start_sec: f64,
+    end_sec: f64,
+    duration_ms: u64,
+    fps: u32,
+) -> Vec<u64> {
+    if duration_ms == 0 {
+        return Vec::new();
+    }
+    let max_ts = duration_ms.saturating_sub(1);
+    let safe_start_sec = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let start_ms = ((safe_start_sec * 1000.0).round() as u64).min(max_ts);
+
+    let safe_end_sec = if end_sec.is_finite() && end_sec > safe_start_sec {
+        end_sec
+    } else {
+        (start_ms as f64 / 1000.0) + 6.0
+    };
+    let raw_end_ms = ((safe_end_sec * 1000.0).round() as u64).min(duration_ms);
+    let min_end_ms = start_ms.saturating_add(100).min(duration_ms);
+    let max_end_ms = start_ms.saturating_add(20_000).min(duration_ms);
+    let clamped_end_ms = raw_end_ms.clamp(min_end_ms, max_end_ms);
+
+    let span_ms = clamped_end_ms.saturating_sub(start_ms);
+    if span_ms == 0 {
+        return vec![start_ms];
+    }
+
+    let safe_fps = fps.clamp(2, 15);
+    let desired_frames = ((span_ms as f64 / 1000.0) * f64::from(safe_fps))
+        .round()
+        .clamp(1.0, 60.0) as usize;
+    if desired_frames <= 1 {
+        return vec![start_ms];
+    }
+
+    let step = span_ms as f64 / desired_frames as f64;
+    let mut out = Vec::with_capacity(desired_frames);
+    for idx in 0..desired_frames {
+        let ts = start_ms.saturating_add(((idx as f64) * step).round() as u64);
+        out.push(ts.min(max_ts));
+    }
+    out
+}
+
 pub fn format_file_size_label(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -261,6 +312,29 @@ mod tests {
         assert_eq!(ts[0], 0);
         assert!(*ts.last().unwrap_or(&0) < 30_000);
         assert!(compute_gif_sample_timestamps_ms(0, 8, 8).is_empty());
+    }
+
+    #[test]
+    fn gif_segment_timestamps_stay_within_requested_window_and_cap_frames() {
+        let seg = compute_gif_segment_timestamps_ms(2.0, 5.0, 12_000, 10);
+        assert_eq!(seg.len(), 30);
+        assert_eq!(seg[0], 2_000);
+        assert!(*seg.last().unwrap_or(&0) < 5_000);
+
+        // Long 30s selection caps to 20s and max 60 frames
+        let capped = compute_gif_segment_timestamps_ms(1.0, 40.0, 50_000, 15);
+        assert_eq!(capped.len(), 60);
+        assert_eq!(capped[0], 1_000);
+        assert!(*capped.last().unwrap_or(&0) <= 21_000);
+
+        // Reversed bounds still produce valid timestamps within clip duration
+        let reversed = compute_gif_segment_timestamps_ms(4.0, 2.0, 8_000, 8);
+        assert!(!reversed.is_empty());
+        assert_eq!(reversed[0], 4_000);
+        assert!(*reversed.last().unwrap_or(&0) < 8_000);
+
+        // Zero duration clip returns empty
+        assert!(compute_gif_segment_timestamps_ms(0.0, 3.0, 0, 10).is_empty());
     }
 
     #[test]

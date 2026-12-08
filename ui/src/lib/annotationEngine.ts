@@ -91,6 +91,57 @@ export const ANNOTATION_COLORS: readonly string[] = [
 
 export const STROKE_WIDTH_PRESETS: readonly number[] = [2, 4, 6, 10];
 
+/**
+ * Applies Shift-key geometric constraints during interactive drag creation:
+ * - `rect` / `ellipse` / `mosaic` / `blur` / `spotlight`: locks exact Square / Circle (1:1).
+ * - `arrow` / `line` / `ruler`: snaps direction to the nearest 45-degree increment (0/45/90/135/180 deg).
+ * - All other tools or `shiftKey === false`: returns `end` untouched.
+ */
+export function constrainPointWithShift(
+  tool: AnnotationToolId,
+  start: Vec2,
+  end: Vec2,
+  shiftKey: boolean
+): Vec2 {
+  if (!shiftKey) {
+    return { x: end.x, y: end.y };
+  }
+
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+
+  if (
+    tool === 'rect' ||
+    tool === 'ellipse' ||
+    tool === 'mosaic' ||
+    tool === 'blur' ||
+    tool === 'spotlight'
+  ) {
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    const sx = dx >= 0 ? 1 : -1;
+    const sy = dy >= 0 ? 1 : -1;
+    return {
+      x: start.x + sx * side,
+      y: start.y + sy * side,
+    };
+  }
+
+  if (tool === 'arrow' || tool === 'line' || tool === 'ruler') {
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.001) {
+      return { x: end.x, y: end.y };
+    }
+    const step = Math.PI / 4; // 45 degrees
+    const snappedAngle = Math.round(Math.atan2(dy, dx) / step) * step;
+    return {
+      x: start.x + Math.cos(snappedAngle) * dist,
+      y: start.y + Math.sin(snappedAngle) * dist,
+    };
+  }
+
+  return { x: end.x, y: end.y };
+}
+
 export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
   return {
     id: item.id,

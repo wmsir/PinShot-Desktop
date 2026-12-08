@@ -2,22 +2,23 @@
   import { onMount } from 'svelte';
   import {
     closeVideoExportStudio,
-    convertActiveVideoToGif,
+    convertVideoSegmentToGif,
     exportActiveVideoRaw,
-    extractActiveVideoCover,
+    extractVideoCoverAt,
     frameUrl,
     getActiveVideoExport,
     getAppSettings,
     getEntitlementStatus,
     getFfmpegPluginStatus,
+    mediaUrl,
     openPaywall,
     resolveSaveTargetPath,
     subscribeEvent,
     transcodeActiveVideo,
+    trimSpeedVideoWithFfmpeg,
   } from '../lib/api';
   import {
     createDefaultEntitlementStatus,
-    formatDurationMmSs,
     formatFileSize,
     previewFilenameTemplate,
     type EntitlementStatus,
@@ -25,6 +26,7 @@
     type VideoExportSession,
     type VideoTranscodeProfile,
   } from '../lib/types';
+  import { clampVideoSegment, formatSecondsPrecise } from '../lib/videoSegment';
 
   let session = $state<VideoExportSession | null>(null);
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
@@ -35,11 +37,40 @@
     sha256: '',
     verified: false,
     capabilities: [],
+    detectedSystemCandidates: [],
+    sourceKind: 'none',
   });
   let busyLabel = $state('');
   let statusMsg = $state('');
 
+  // Interactive HTML5 video playback & segment selection
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let videoFallbackToCover = $state(false);
+  let currentTimeSec = $state(0);
+  let detectedDurationSec = $state(0);
+  let segStartSec = $state(0);
+  let segEndSec = $state(6);
+  let speedMultiplier = $state<1.0 | 1.5 | 2.0>(1.0);
+
   const isPro = $derived(entitlement.isPro);
+  const ffmpegReady = $derived(ffmpegStatus.installed && ffmpegStatus.verified);
+  const totalDurationSec = $derived.by(() => {
+    const fromSession = (session?.durationMs ?? 0) / 1000;
+    return Math.max(0.1, detectedDurationSec > 0 ? detectedDurationSec : fromSession);
+  });
+  const clampedSegment = $derived(
+    clampVideoSegment(segStartSec, segEndSec, totalDurationSec, 0.5)
+  );
+  const videoStreamSrc = $derived(session?.mediaId ? mediaUrl(session.mediaId) : '');
+
+  function syncSegmentDefaults(next: VideoExportSession | null): void {
+    videoFallbackToCover = false;
+    currentTimeSec = 0;
+    const dur = Math.max(0.5, (next?.durationMs ?? 0) / 1000);
+    detectedDurationSec = dur;
+    segStartSec = 0;
+    segEndSec = Math.round(Math.min(dur, 12) * 10) / 10;
+  }
 
   onMount(() => {
     let disposed = false;
@@ -53,9 +84,13 @@
         getFfmpegPluginStatus(),
       ]);
       if (disposed) return;
+      const changedPath = s?.videoPath !== session?.videoPath;
       session = s;
       entitlement = e;
       ffmpegStatus = f;
+      if (changedPath) {
+        syncSegmentDefaults(s);
+      }
     };
 
     void (async () => {
@@ -67,6 +102,9 @@
         }),
         subscribeEvent('entitlement-updated', async () => {
           if (!disposed) entitlement = await getEntitlementStatus();
+        }),
+        subscribeEvent('ffmpeg-status-updated', async () => {
+          if (!disposed) ffmpegStatus = await getFfmpegPluginStatus();
         }),
       ]);
       for (const fn of subs) {
@@ -83,6 +121,33 @@
 
   function errText(err: unknown): string {
     return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+  }
+
+  function handleVideoTimeUpdate(): void {
+    if (videoEl) {
+      currentTimeSec = videoEl.currentTime;
+    }
+  }
+
+  function handleVideoMetadata(): void {
+    if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      detectedDurationSec = videoEl.duration;
+      if (segEndSec <= segStartSec || segEndSec > videoEl.duration) {
+        segEndSec = Math.round(Math.min(videoEl.duration, 15) * 10) / 10;
+      }
+    }
+  }
+
+  function setStartFromPlayhead(): void {
+    const next = clampVideoSegment(currentTimeSec, Math.max(currentTimeSec + 0.5, segEndSec), totalDurationSec, 0.5);
+    segStartSec = next.startSec;
+    segEndSec = next.endSec;
+  }
+
+  function setEndFromPlayhead(): void {
+    const next = clampVideoSegment(Math.min(segStartSec, Math.max(0, currentTimeSec - 0.5)), currentTimeSec, totalDurationSec, 0.5);
+    segStartSec = next.startSec;
+    segEndSec = next.endSec;
   }
 
   async function handleExportRaw(): Promise<void> {
@@ -108,8 +173,12 @@
     }
   }
 
-  async function handleExtractCover(pinAfter: boolean): Promise<void> {
-    busyLabel = pinAfter ? '正在提取封面并置顶贴图…' : '正在导出高清封面 PNG…';
+  async function handleExtractCurrentFrame(pinAfter: boolean): Promise<void> {
+    if (!session) return;
+    const timeMs = Math.max(0, Math.round(currentTimeSec * 1000));
+    busyLabel = pinAfter
+      ? `正在截取 ${formatSecondsPrecise(currentTimeSec)} 播放帧并贴图…`
+      : `正在导出 ${formatSecondsPrecise(currentTimeSec)} 播放帧 PNG…`;
     try {
       let targetPath: string | undefined = undefined;
       if (!pinAfter) {
@@ -118,7 +187,7 @@
           st.autoSaveToDownloadDir,
           previewFilenameTemplate(st.filenameTemplate, 'cover'),
           'png',
-          'PNG 封面图'
+          'PNG 高清帧'
         );
         if (picked === null) {
           busyLabel = '';
@@ -126,10 +195,94 @@
         }
         targetPath = picked;
       }
-      const out = await extractActiveVideoCover(pinAfter, targetPath);
-      statusMsg = pinAfter ? '已将视频高清封面置顶贴图' : `高清封面已保存：${out}`;
+      const out = await extractVideoCoverAt({
+        videoPath: session.videoPath,
+        timeMs,
+        pinAfter,
+        targetPath,
+      });
+      statusMsg = pinAfter
+        ? `已将 ${formatSecondsPrecise(currentTimeSec)} 帧置顶贴图`
+        : `当前播放帧已保存：${out}`;
     } catch (err) {
-      statusMsg = `提取封面失败：${errText(err)}`;
+      statusMsg = `截取播放帧失败：${errText(err)}`;
+    } finally {
+      busyLabel = '';
+    }
+  }
+
+  async function handleExportSegmentGif(): Promise<void> {
+    if (!session) return;
+    if (!isPro) {
+      await openPaywall('screen_record', false);
+      return;
+    }
+    const seg = clampVideoSegment(segStartSec, segEndSec, totalDurationSec, 0.5, 15);
+    busyLabel = `正在将 ${formatSecondsPrecise(seg.startSec)}–${formatSecondsPrecise(seg.endSec)} 转为循环 GIF…`;
+    try {
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'gif_clip'),
+        'gif',
+        'GIF 动图'
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const out = await convertVideoSegmentToGif(
+        {
+          videoPath: session.videoPath,
+          startSec: seg.startSec,
+          endSec: seg.endSec,
+          fps: st.gifFps || 10,
+          maxWidthPx: 960,
+        },
+        targetPath
+      );
+      statusMsg = `片段 GIF 已导出（零 FFmpeg）：${out}`;
+    } catch (err) {
+      statusMsg = `片段转 GIF 失败：${errText(err)}`;
+    } finally {
+      busyLabel = '';
+    }
+  }
+
+  async function handleTrimAndSpeedMp4(): Promise<void> {
+    if (!session) return;
+    if (!isPro) {
+      await openPaywall('screen_record', false);
+      return;
+    }
+    if (!ffmpegReady) {
+      statusMsg = '精准裁剪与倍速需先在设置中启用已校验的本机 FFmpeg 或独立插件';
+      return;
+    }
+    const seg = clampedSegment;
+    busyLabel = `正在裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4…`;
+    try {
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, `trim_${speedMultiplier}x`),
+        'mp4',
+        'MP4 视频'
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const out = await trimSpeedVideoWithFfmpeg({
+        videoPath: session.videoPath,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+        speedMultiplier,
+        targetPath,
+      });
+      statusMsg = `裁剪倍速 MP4 已导出：${out}`;
+    } catch (err) {
+      statusMsg = `裁剪倍速失败：${errText(err)}`;
     } finally {
       busyLabel = '';
     }
@@ -170,33 +323,6 @@
     }
   }
 
-  async function handleConvertGif(): Promise<void> {
-    if (!isPro) {
-      await openPaywall('screen_record', false);
-      return;
-    }
-    busyLabel = '正在采样并编码 GIF 动图…';
-    try {
-      const st = await getAppSettings();
-      const targetPath = await resolveSaveTargetPath(
-        st.autoSaveToDownloadDir,
-        previewFilenameTemplate(st.filenameTemplate, 'clip'),
-        'gif',
-        'GIF 动图'
-      );
-      if (targetPath === null) {
-        busyLabel = '';
-        return;
-      }
-      const out = await convertActiveVideoToGif(15, targetPath);
-      statusMsg = `GIF 动图已导出：${out}`;
-    } catch (err) {
-      statusMsg = `转 GIF 失败：${errText(err)}`;
-    } finally {
-      busyLabel = '';
-    }
-  }
-
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
       void closeVideoExportStudio();
@@ -210,7 +336,7 @@
   <header class="head">
     <div>
       <h1>🎬 录屏导出与视频工作台</h1>
-      <p class="subtitle">零 FFmpeg 原生硬件处理 · 原始 MP4 与封面导出永久免费</p>
+      <p class="subtitle">HTTP 206 实时流畅回放 · 任意播放帧截取 · 零 FFmpeg 片段转 GIF 与硬件转码</p>
     </div>
     <button
       type="button"
@@ -226,10 +352,26 @@
     <div class="empty card">未检测到活动录屏会话，请从历史记录或新录屏打开。</div>
   {:else}
     <div class="workspace">
-      <!-- Left: Real Extracted Cover & Video Metadata -->
+      <!-- Left: Real HTML5 <video controls> Player Streaming HTTP 206 Media Protocol -->
       <section class="preview-pane card">
         <div class="cover-box">
-          {#if session.coverFrameId}
+          {#if videoStreamSrc && !videoFallbackToCover}
+            <video
+              bind:this={videoEl}
+              class="video-player"
+              src={videoStreamSrc}
+              poster={session.coverFrameId ? frameUrl(session.coverFrameId) : undefined}
+              controls
+              playsinline
+              preload="metadata"
+              aria-label="录制视频交互预览播放器"
+              ontimeupdate={handleVideoTimeUpdate}
+              onloadedmetadata={handleVideoMetadata}
+              onerror={() => (videoFallbackToCover = true)}
+            >
+              <track kind="captions" />
+            </video>
+          {:else if session.coverFrameId}
             <img src={frameUrl(session.coverFrameId)} alt="录屏视频封面预览" class="cover-img" />
           {:else}
             <div class="cover-placeholder">🎬 {session.width}×{session.height}</div>
@@ -239,99 +381,183 @@
         <div class="meta-chips mono">
           <span class="chip">{session.codecPreset === 'h265_mp4' ? 'H.265 / HEVC' : 'H.264 / AVC'}</span>
           <span class="chip">{session.width}×{session.height}</span>
-          <span class="chip">{formatDurationMmSs(Math.round(session.durationMs / 1000))}</span>
+          <span class="chip" class:audio-on={session.hasAudio}>
+            {session.hasAudio ? '🔊 有声音 (AAC)' : '🔇 纯画面'}
+          </span>
+          <span class="chip">{formatSecondsPrecise(currentTimeSec)} / {formatSecondsPrecise(totalDurationSec)}</span>
           <span class="chip">{formatFileSize(session.fileSizeBytes)}</span>
+        </div>
+
+        <div class="frame-strip">
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={Boolean(busyLabel)}
+            aria-label="截取当前播放时间点帧并保存为 PNG"
+            onclick={() => handleExtractCurrentFrame(false)}
+          >
+            📸 截取当前播放帧 ({formatSecondsPrecise(currentTimeSec)})
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={Boolean(busyLabel)}
+            aria-label="截取当前播放帧并置顶贴图"
+            onclick={() => handleExtractCurrentFrame(true)}
+          >
+            📌 当前帧贴图
+          </button>
         </div>
 
         <div class="path-box mono selectable">{session.videoPath}</div>
       </section>
 
-      <!-- Right: Free + Pro + Optional FFmpeg Actions -->
+      <!-- Right: Free + Segment GIF/Trim + Pro Native + Optional FFmpeg Actions -->
       <section class="actions-pane">
         <div class="card group">
           <div class="group-title">
             <strong>基础导出</strong>
             <span class="badge-free">永久免费</span>
           </div>
-          <div class="btn-col">
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={Boolean(busyLabel)}
+            aria-label="导出原始无损录制的 MP4 视频文件"
+            onclick={handleExportRaw}
+          >
+            💾 导出原始 MP4
+          </button>
+        </div>
+
+        <!-- Segment Selector for Zero-FFmpeg GIF & FFmpeg Trim/Speed -->
+        <div class="card group">
+          <div class="group-title">
+            <strong>区间片段选择（GIF / 裁剪倍速）</strong>
+            <span class="mono range-pill">
+              {formatSecondsPrecise(clampedSegment.startSec)} → {formatSecondsPrecise(clampedSegment.endSec)}（{clampedSegment.durationSec.toFixed(1)}s）
+            </span>
+          </div>
+
+          <div class="seg-sliders">
+            <label class="slider-line">
+              <span>起点</span>
+              <input
+                type="range"
+                min="0"
+                max={totalDurationSec}
+                step="0.1"
+                bind:value={segStartSec}
+                aria-label="选择片段起始时间（秒）"
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="将当前播放位置设为片段起点"
+                onclick={setStartFromPlayhead}
+              >
+                当前点
+              </button>
+            </label>
+
+            <label class="slider-line">
+              <span>终点</span>
+              <input
+                type="range"
+                min="0"
+                max={totalDurationSec}
+                step="0.1"
+                bind:value={segEndSec}
+                aria-label="选择片段结束时间（秒）"
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="将当前播放位置设为片段终点"
+                onclick={setEndFromPlayhead}
+              >
+                当前点
+              </button>
+            </label>
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-soft"
+            disabled={Boolean(busyLabel)}
+            aria-label="将选中的视频片段无 FFmpeg 转为循环 GIF 动图"
+            onclick={handleExportSegmentGif}
+          >
+            🎞 将选中片段转为循环 GIF（零 FFmpeg）{#if !isPro} · PRO{/if}
+          </button>
+
+          <div class="trim-bar">
+            <div class="speed-seg" role="group" aria-label="选择视频导出倍速">
+              {#each [1.0, 1.5, 2.0] as spd}
+                <button
+                  type="button"
+                  class="spd-btn mono"
+                  class:active={speedMultiplier === spd}
+                  aria-label={`导出倍速 ${spd.toFixed(1)} 倍`}
+                  onclick={() => (speedMultiplier = spd as 1.0 | 1.5 | 2.0)}
+                >
+                  {spd.toFixed(1)}×
+                </button>
+              {/each}
+            </div>
             <button
               type="button"
-              class="btn btn-primary"
-              disabled={Boolean(busyLabel)}
-              aria-label="导出原始无损录制的 MP4 视频文件"
-              onclick={handleExportRaw}
+              class="btn btn-secondary trim-btn"
+              disabled={Boolean(busyLabel) || !ffmpegReady}
+              aria-label="使用可选 FFmpeg 插件精准裁剪并按倍速导出 MP4"
+              onclick={handleTrimAndSpeedMp4}
             >
-              💾 导出原始 MP4
+              ✂ 精准裁剪并导出 MP4 ({speedMultiplier.toFixed(1)}×)
             </button>
-            <div class="two-col">
-              <button
-                type="button"
-                class="btn btn-secondary"
-                disabled={Boolean(busyLabel)}
-                aria-label="提取并保存高清 PNG 封面图"
-                onclick={() => handleExtractCover(false)}
-              >
-                🖼 导出高清封面 PNG
-              </button>
-              <button
-                type="button"
-                class="btn btn-secondary"
-                disabled={Boolean(busyLabel)}
-                aria-label="提取高清封面并立即置顶贴图"
-                onclick={() => handleExtractCover(true)}
-              >
-                📌 封面置顶贴图
-              </button>
-            </div>
           </div>
         </div>
 
         <div class="card group">
           <div class="group-title">
-            <strong>原生硬件转码与动图（零 FFmpeg）</strong>
+            <strong>原生硬件压缩转码（零 FFmpeg）</strong>
             {#if !isPro}<span class="badge-pro">PRO</span>{/if}
           </div>
-          <div class="btn-col">
+          <div class="two-col">
             <button
               type="button"
               class="btn btn-soft"
               disabled={Boolean(busyLabel)}
               aria-label="硬件压缩为 720p H.264 轻量分享版"
-              onclick={() => handleTranscode('compact720p_h264', '720p 分享压缩版')}
+              onclick={() => handleTranscode('compact720p_h264', '720p 轻量压缩版')}
             >
-              📦 720p 轻量压缩（微信/飞书直传）
+              📦 720p 轻量分享
             </button>
             <button
               type="button"
               class="btn btn-soft"
               disabled={Boolean(busyLabel)}
               aria-label="硬件转码为 1080p H.265 HEVC 高压缩版"
-              onclick={() => handleTranscode('hevc1080p_h265', '1080p H.265 高压缩版')}
+              onclick={() => handleTranscode('hevc1080p_h265', '1080p H.265 省体积')}
             >
-              ⚡ 1080p H.265 / HEVC 省体积版
-            </button>
-            <button
-              type="button"
-              class="btn btn-soft"
-              disabled={Boolean(busyLabel)}
-              aria-label="从录屏视频提取片段转为 GIF89a 动图"
-              onclick={handleConvertGif}
-            >
-              🎞 导出精彩片段 GIF 动图（最长 15s）
+              ⚡ 1080p H.265
             </button>
           </div>
         </div>
 
         <div class="card group">
           <div class="group-title">
-            <strong>按需 FFmpeg 插件扩展</strong>
-            <span class="mini-tag">{ffmpegStatus.installed ? '插件已就绪' : '未安装（可在设置中按需下载）'}</span>
+            <strong>按需 FFmpeg 专业扩展</strong>
+            <span class="mini-tag">
+              {ffmpegReady
+                ? `${ffmpegStatus.sourceKind === 'system' ? '本机 FFmpeg 已就绪' : '插件已就绪'}`
+                : '未启用（可在设置中一键检测本机 FFmpeg）'}
+            </span>
           </div>
           <div class="two-col">
             <button
               type="button"
               class="btn btn-secondary"
-              disabled={Boolean(busyLabel) || !ffmpegStatus.installed}
+              disabled={Boolean(busyLabel) || !ffmpegReady}
               aria-label="使用可选 FFmpeg 插件转码为 WebM VP9 视频"
               onclick={() => handleTranscode('ffmpeg_webm_vp9', 'WebM (VP9) 导出')}
             >
@@ -340,7 +566,7 @@
             <button
               type="button"
               class="btn btn-secondary"
-              disabled={Boolean(busyLabel) || !ffmpegStatus.installed}
+              disabled={Boolean(busyLabel) || !ffmpegReady}
               aria-label="使用可选 FFmpeg 插件提取纯 MP3 音频"
               onclick={() => handleTranscode('ffmpeg_audio_mp3', 'MP3 音频提取')}
             >
@@ -372,10 +598,10 @@
     height: 100%;
     background: var(--bg-canvas);
     color: var(--text-primary);
-    padding: 18px 20px;
+    padding: 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     overflow-y: auto;
   }
 
@@ -387,29 +613,29 @@
 
   h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: 17.5px;
     font-weight: 800;
   }
 
   .subtitle {
-    margin: 3px 0 0;
+    margin: 2px 0 0;
     font-size: 12px;
     color: var(--text-muted);
   }
 
   .workspace {
     display: grid;
-    grid-template-columns: 1.15fr 1fr;
-    gap: 14px;
+    grid-template-columns: 1.18fr 1fr;
+    gap: 12px;
     flex: 1;
     min-height: 0;
   }
 
   .preview-pane {
-    padding: 14px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .cover-box {
@@ -423,10 +649,13 @@
     justify-content: center;
   }
 
+  .video-player,
   .cover-img {
-    max-width: 100%;
-    max-height: 100%;
+    width: 100%;
+    height: 100%;
+    max-height: 52vh;
     object-fit: contain;
+    background: #0b0f17;
   }
 
   .cover-placeholder {
@@ -449,8 +678,21 @@
     color: var(--text-secondary);
   }
 
+  .chip.audio-on {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    border-color: transparent;
+    font-weight: 600;
+  }
+
+  .frame-strip {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
   .path-box {
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--text-muted);
     word-break: break-all;
   }
@@ -458,32 +700,85 @@
   .actions-pane {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .group {
-    padding: 14px;
+    padding: 12px 13px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
 
   .group-title {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 13.5px;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .range-pill {
+    font-size: 11px;
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .seg-sliders {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .slider-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .slider-line input[type='range'] {
+    flex: 1;
+    accent-color: var(--brand-primary);
+  }
+
+  .trim-bar {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .speed-seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .spd-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .spd-btn.active {
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 700;
+  }
+
+  .trim-btn {
+    flex: 1;
   }
 
   .mini-tag {
     font-size: 11px;
     color: var(--text-muted);
-  }
-
-  .btn-col {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
   }
 
   .two-col {
@@ -493,7 +788,7 @@
   }
 
   .progress {
-    padding: 10px 12px;
+    padding: 9px 12px;
     display: flex;
     justify-content: space-between;
     border-color: var(--brand-primary);
@@ -502,7 +797,7 @@
   }
 
   .status {
-    padding: 10px 12px;
+    padding: 9px 12px;
     font-size: 12px;
     color: var(--status-success);
     border-color: var(--status-success);

@@ -34,7 +34,7 @@ Pop-Location
 - **Job 2 `rust-check-matrix`**（`ubuntu-24.04` × `windows-latest` × `macos-latest`）：三端并行运行 `cargo test --workspace` 与 `cargo clippy --workspace --all-targets -- -D warnings`，完整验证 Windows WinRT/Media Foundation、macOS Vision/AVFoundation Objective-C 桥接与 Linux 适配层。
 
 ### 2.2 正式版本发布（`.github/workflows/release.yml`）
-- 触发：推送 `v*` 标签（如 `v1.0.1`）或手动 `workflow_dispatch`。
+- 触发：推送 `v*` 标签（如 `v1.0.2`）或手动 `workflow_dispatch`。
 - **并行打包产物**：
   - **Windows x64**：`PinShot-<ver>-windows-x64-setup.exe`（NSIS 安装包）、`PinShot-<ver>-windows-x64.msi`（企业 MSI）、`PinShot-<ver>-windows-x64-portable.exe`（免安装绿色便携版）。
   - **macOS Apple Silicon (arm64)**：`PinShot-<ver>-macos-arm64.dmg`（以及签名模式下 `.app.tar.gz` + `.sig`）。

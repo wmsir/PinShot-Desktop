@@ -325,6 +325,8 @@ pub struct VideoExportSession {
     pub video_path: String,
     pub cover_path: String,
     pub cover_frame_id: String,
+    pub media_id: String,
+    pub has_audio: bool,
     pub codec_preset: VideoCodecPreset,
     pub width: u32,
     pub height: u32,
@@ -334,6 +336,51 @@ pub struct VideoExportSession {
     pub transcoding: bool,
     pub transcode_progress: f32,
     pub transcode_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoSegmentRequest {
+    pub video_path: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub fps: u32,
+    pub max_width_px: u32,
+}
+
+impl Default for VideoSegmentRequest {
+    fn default() -> Self {
+        Self {
+            video_path: String::new(),
+            start_sec: 0.0,
+            end_sec: 6.0,
+            fps: 10,
+            max_width_px: 960,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VideoTrimSpeedRequest {
+    pub video_path: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub speed_multiplier: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+}
+
+impl Default for VideoTrimSpeedRequest {
+    fn default() -> Self {
+        Self {
+            video_path: String::new(),
+            start_sec: 0.0,
+            end_sec: 0.0,
+            speed_multiplier: 1.0,
+            target_path: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +480,14 @@ impl Default for ScrollStitchProgress {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct FfmpegDetectedCandidate {
+    pub path: String,
+    pub version_line: String,
+    pub source: String, // "path" | "homebrew" | "winget" | "plugin"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct FfmpegPluginStatus {
     pub installed: bool,
     pub binary_path: String,
@@ -440,6 +495,23 @@ pub struct FfmpegPluginStatus {
     pub sha256: String,
     pub verified: bool,
     pub capabilities: Vec<String>,
+    pub detected_system_candidates: Vec<FfmpegDetectedCandidate>,
+    pub source_kind: String, // "none" | "plugin" | "system"
+}
+
+impl Default for FfmpegPluginStatus {
+    fn default() -> Self {
+        Self {
+            installed: false,
+            binary_path: String::new(),
+            version: String::new(),
+            sha256: String::new(),
+            verified: false,
+            capabilities: Vec::new(),
+            detected_system_candidates: Vec::new(),
+            source_kind: "none".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -945,6 +1017,44 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyRegistrationReport {
+    pub action: HotkeyAction,
+    pub shortcut: String,
+    pub registered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastPosition {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CornerToastPayload {
+    pub title: String,
+    pub subtitle: String,
+    pub kind: String, // "success" | "info" | "warning"
+}
+
+impl Default for CornerToastPayload {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            subtitle: String::new(),
+            kind: "info".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -958,6 +1068,7 @@ pub struct AppSettings {
     pub tray_left_click_action: TrayLeftClickAction,
     pub show_magnifier: bool,
     pub play_shutter_sound: bool,
+    pub show_corner_toast: bool,
     pub max_scroll_height_px: u32,
     pub recording_fps: u32,
     pub recording_width: u32,
@@ -994,7 +1105,8 @@ impl Default for AppSettings {
             launch_at_startup: false,
             tray_left_click_action: TrayLeftClickAction::Capture,
             show_magnifier: true,
-            play_shutter_sound: false,
+            play_shutter_sound: true,
+            show_corner_toast: true,
             max_scroll_height_px: DEFAULT_MAX_SCROLL_HEIGHT_PX,
             recording_fps: 30,
             recording_width: 1920,
@@ -1135,7 +1247,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.0.1");
+        assert_eq!(APP_VERSION, "1.0.2");
 
         let meta = PinWindowMeta {
             pin_id: "pin_1".to_string(),
@@ -1188,5 +1300,96 @@ mod tests {
             serde_json::from_str(&sess_json).expect("deserialize CaptureSessionData");
         assert_eq!(decoded_sess.display_origin_x, -1920);
         assert_eq!(decoded_sess.display_origin_y, -120);
+    }
+
+    #[test]
+    fn v102_media_ffmpeg_hotkey_toast_and_settings_defaults_roundtrip() {
+        // Legacy AppSettings JSON missing v1.0.2 toggles defaults both to true
+        let legacy_settings: AppSettings =
+            serde_json::from_str("{}").expect("deserialize empty legacy AppSettings");
+        assert!(legacy_settings.play_shutter_sound);
+        assert!(legacy_settings.show_corner_toast);
+
+        // VideoExportSession includes mediaId + hasAudio with safe defaults on legacy JSON
+        let legacy_video: VideoExportSession =
+            serde_json::from_str("{\"videoPath\":\"/tmp/a.mp4\"}").expect("legacy VideoExportSession");
+        assert!(legacy_video.media_id.is_empty());
+        assert!(!legacy_video.has_audio);
+
+        let video = VideoExportSession {
+            video_path: "/tmp/demo.mp4".to_string(),
+            media_id: "media_42".to_string(),
+            has_audio: true,
+            ..VideoExportSession::default()
+        };
+        let video_json = serde_json::to_string(&video).expect("serialize VideoExportSession");
+        assert!(video_json.contains("\"mediaId\":\"media_42\""));
+        assert!(video_json.contains("\"hasAudio\":true"));
+
+        // VideoSegmentRequest & VideoTrimSpeedRequest serde defaults + roundtrip
+        let seg: VideoSegmentRequest =
+            serde_json::from_str("{\"videoPath\":\"/tmp/demo.mp4\",\"startSec\":1.5,\"endSec\":5.0}")
+                .expect("partial VideoSegmentRequest");
+        assert_eq!(seg.fps, 10);
+        assert_eq!(seg.max_width_px, 960);
+        assert!((seg.start_sec - 1.5).abs() < f64::EPSILON);
+        assert!((seg.end_sec - 5.0).abs() < f64::EPSILON);
+
+        let trim = VideoTrimSpeedRequest {
+            video_path: "/tmp/demo.mp4".to_string(),
+            start_sec: 2.0,
+            end_sec: 8.5,
+            speed_multiplier: 1.5,
+            target_path: Some("/tmp/out.mp4".to_string()),
+        };
+        let trim_json = serde_json::to_string(&trim).expect("serialize VideoTrimSpeedRequest");
+        assert!(trim_json.contains("\"speedMultiplier\":1.5"));
+        assert!(trim_json.contains("\"targetPath\":\"/tmp/out.mp4\""));
+        let trim_dec: VideoTrimSpeedRequest =
+            serde_json::from_str(&trim_json).expect("deserialize VideoTrimSpeedRequest");
+        assert_eq!(trim_dec, trim);
+
+        // FfmpegPluginStatus default sourceKind == "none" + candidate serialization
+        let legacy_ff: FfmpegPluginStatus =
+            serde_json::from_str("{}").expect("legacy FfmpegPluginStatus");
+        assert_eq!(legacy_ff.source_kind, "none");
+        assert!(legacy_ff.detected_system_candidates.is_empty());
+
+        let ff = FfmpegPluginStatus {
+            installed: true,
+            binary_path: "/opt/homebrew/bin/ffmpeg".to_string(),
+            source_kind: "system".to_string(),
+            detected_system_candidates: vec![FfmpegDetectedCandidate {
+                path: "/opt/homebrew/bin/ffmpeg".to_string(),
+                version_line: "ffmpeg version 7.1".to_string(),
+                source: "homebrew".to_string(),
+            }],
+            ..FfmpegPluginStatus::default()
+        };
+        let ff_json = serde_json::to_string(&ff).expect("serialize FfmpegPluginStatus");
+        assert!(ff_json.contains("\"sourceKind\":\"system\""));
+        assert!(ff_json.contains("\"detectedSystemCandidates\""));
+
+        // HotkeyRegistrationReport & CornerToastPayload & ToastPosition
+        let hk = HotkeyRegistrationReport {
+            action: HotkeyAction::Capture,
+            shortcut: "F1".to_string(),
+            registered: false,
+            conflict_message: Some("快捷键已被其他应用占用".to_string()),
+        };
+        let hk_json = serde_json::to_string(&hk).expect("serialize HotkeyRegistrationReport");
+        assert!(hk_json.contains("\"conflictMessage\":\"快捷键已被其他应用占用\""));
+        let hk_dec: HotkeyRegistrationReport =
+            serde_json::from_str(&hk_json).expect("deserialize HotkeyRegistrationReport");
+        assert_eq!(hk_dec, hk);
+
+        let toast = CornerToastPayload {
+            title: "已复制到剪贴板".to_string(),
+            subtitle: "1920 × 1080 PNG".to_string(),
+            kind: "success".to_string(),
+        };
+        let toast_json = serde_json::to_string(&toast).expect("serialize CornerToastPayload");
+        assert!(toast_json.contains("\"kind\":\"success\""));
+        assert_eq!(ToastPosition::default(), ToastPosition::BottomRight);
     }
 }

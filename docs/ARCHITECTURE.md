@@ -25,6 +25,7 @@ pinshot-desktop/
 │   │       ├── pii_redact.rs   # 离线敏感信息智能脱敏（GB 11643 身份证 / Luhn 银行卡 / 手机 / 邮箱 / IP / Token）
 │   │       ├── qr_scan.rs      # 纯 Rust 离线二维码解码（rqrr）+ URL 白名单 + Wi-Fi 转义解析
 │   │       ├── filename.rs     # 自定义命名模板展开与非法文件名字符清理
+│   │       ├── http_range.rs   # 纯 Rust HTTP Byte-Range 解析器（支撑 HTTP 206 MP4 拖拽播放）
 │   │       └── license.rs      # Ed25519 离线授权验签 + 3 天防回拨试用评估 + 日志脱敏 mask_sensitive_id
 │   ├── pinshot-platform/       # OS 原生能力适配层（按 target_os 条件编译）
 │   │   └── src/
@@ -33,17 +34,17 @@ pinshot-desktop/
 │   │       ├── macos.rs        # macOS 桥接层（Screen Recording / Accessibility 权限预检）
 │   │       ├── macos_native.m  # Objective-C ARC 桥接：Apple Vision (zh-Hans/en-US) 0 MB 离线 OCR
 │   │       └── linux.rs        # Linux trait 适配（支撑 Ubuntu CI 全量编译、单测与 Clippy）
-│   └── pinshot-media/          # 零 FFmpeg 原生硬件媒体引擎 + 可选独立 FFmpeg 扩展管理
+│   └── pinshot-media/          # 零 FFmpeg 原生硬件音视频引擎 + 可选独立 FFmpeg 扩展管理
 │       └── src/
-│           ├── presets.rs      # 720p/1080p/2K × H.264/H.265 偶对齐码率策略与 GIF 采样点计算
-│           ├── native_engine.rs# Windows Media Foundation + macOS AVAssetWriter/VideoToolbox + 跨平台区域 GIF
-│           ├── media_macos.m   # AVFoundation / CoreMedia / CoreVideo 硬件录屏、720p/HEVC 转码与封面抽帧
-│           └── ffmpeg_plugin.rs# 可选按需下载独立 FFmpeg 子进程插件（SHA-256 校验 + 严格 LGPL 进程隔离）
+│           ├── presets.rs      # 720p/1080p/2K × H.264/H.265 偶对齐码率策略与片段 GIF 采样点计算
+│           ├── native_engine.rs# Windows Media Foundation + WASAPI AAC 音视频混流 / macOS VideoToolbox + 跨平台区域 GIF
+│           ├── media_macos.m   # AVFoundation / AVCaptureSession AAC 录屏、720p/HEVC 转码与任意时刻抽帧
+│           └── ffmpeg_plugin.rs# 本机 FFmpeg 一键探测 + SHA-256 独立插件校验 + 裁剪倍速（严格 LGPL 进程隔离）
 ├── src-tauri/                  # Tauri v2 轻量多窗口桌面宿主
 │   └── src/
-│       ├── lib.rs              # 单实例锁、托盘菜单、全局热键、开机自启、pinshot://localhost/frame/<id> 二进制协议(含 CORS)、CrashGuard
-│       ├── state.rs            # 线程安全有界 PixelFrameStore、设置/历史/贴图分组与本地转化漏斗统计
-│       ├── windows.rs          # 预热隐身 overlay、无边框置顶 pin-*（原生鼠标穿透）、录屏/GIF/长图 HUD
+│       ├── lib.rs              # 单实例锁、托盘菜单、动态全局热键、开机自启、pinshot:// 二进制帧与 HTTP 206 媒体协议、CrashGuard
+│       ├── state.rs            # 线程安全有界 PixelFrameStore、媒体流注册表、设置/历史/贴图分组与本地转化漏斗统计
+│       ├── windows.rs          # 预热隐身 overlay、无边框置顶 pin-*、不抢焦点角标 toast、录屏/GIF/长图 HUD
 │       └── commands/           # 按领域拆分的 typed #[tauri::command] 命令模块
 └── ui/                         # Svelte 5 (Runes) + TypeScript + Vite 6 + 120fps High-DPI Canvas2D
 ```
@@ -55,8 +56,11 @@ pinshot-desktop/
 ### 2.1 `<40ms` 瞬时截屏与零 Base64 帧传输
 
 1. **预热隐藏覆盖窗口（Pre-warmed Overlay）**：应用启动后在后台预创建透明无边框 `overlay` WebView 窗口；用户按下 `F1` / `Ctrl+Shift+A` 时，Rust 后端先通过 `xcap` 抓取目标屏幕原始帧并存入有界 `PixelFrameStore`，再瞬间展示预热窗口并触发渲染，彻底消除冷建窗口白屏。
-2. **自定义二进制协议 `pinshot://localhost/frame/<id>` / `http://pinshot.localhost/frame/<id>`**：WebView 直接以 `<img crossOrigin="anonymous" src="...">` 拉取原始 PNG/RGBA 二进制帧（后端携带 `Access-Control-Allow-Origin: *` 响应头防止 Canvas2D 污染），避免数 MB 图像经过 Base64 + JSON IPC 序列化导致的卡顿与内存峰值翻倍。
-3. **120fps 高 DPI Canvas2D 标注引擎**：`ui/src/lib/annotationEngine.ts` 支持全部 13 种工具（选择/矩形/椭圆/箭头/直线/画笔/荧光笔/步骤序号/文字/手动马赛克/手动模糊/聚光灯/像素标尺），支持绘制后二次选中、拖拽、端点缩放、换色、删除与完整撤销/重做栈；放大镜取色器在前端像素缓冲中 O(1) 同步采样，零跨进程 IPC。
+2. **自定义二进制协议（帧 + HTTP 206 媒体流）**：
+   - 截图帧：`pinshot://localhost/frame/<id>`（macOS/Linux）与 `http://pinshot.localhost/frame/<id>`（Windows），以 `<img crossOrigin="anonymous">` + `Access-Control-Allow-Origin: *` 零 Base64 直传。
+   - 录屏视频：`pinshot://localhost/media/<id>` 与 `http://pinshot.localhost/media/<id>`，由 `pinshot-core::http_range` 解析 `Range` 请求头返回标准 **`206 Partial Content`**（`Content-Range` / `Accept-Ranges: bytes`），让录后工作台内的 HTML5 `<video controls>` 支持毫秒级进度拖拽与当前帧截取。
+3. **120fps 高 DPI Canvas2D 标注与桌面顺手交互**：`ui/src/lib/annotationEngine.ts` 支持全部 13 种工具（选择/矩形/椭圆/箭头/直线/画笔/荧光笔/步骤序号/文字/手动马赛克/手动模糊/聚光灯/像素标尺），内置选区双击秒复制、右键智能重置/退出、选区内部整体拖拽、`Shift` 几何约束（正方/正圆/45° 吸附）、0 KB Web Audio 合成快门音效与非抢焦点右下角 `toast` 反馈窗；放大镜取色器在前端像素缓冲中 O(1) 同步采样，零跨进程 IPC。
+4. **动态全局热键与冲突报告**：设置页支持实时按键录制、`rebind_hotkeys` 逐键独立重绑定（单键冲突不影响其余快捷键，并展示每键「已生效 / 冲突」状态）及一键恢复默认热键。
 
 ### 2.2 真原生无边框置顶贴图与鼠标穿透
 
@@ -75,13 +79,13 @@ pinshot-desktop/
 
 | 能力 | 默认内置引擎（`NativeMediaEngine`，零 FFmpeg） | 可选按需 FFmpeg 插件（`FfmpegPluginEngine`） |
 | :--- | :--- | :--- |
-| 全屏 / 任意区域录屏（含暂停/恢复） | **内置**：Windows Media Foundation（`IMFSinkWriter`） / macOS `AVAssetWriter`（VideoToolbox 硬编 H.264/H.265） | — |
+| 全屏 / 任意区域带声音录屏（含暂停/恢复） | **内置**：Windows Media Foundation（`IMFSinkWriter` + WASAPI Loopback/Mic AAC 混流）/ macOS `AVAssetWriter` + `AVCaptureSession` AAC（VideoToolbox 硬编 H.264/H.265，无音频设备时自动安全降级为纯画面） | — |
 | 录后 720p 压缩 / H.265 省空间转码 | **内置**：Windows Media Foundation / macOS `AVAssetExportSession` | 支持更多码率/容器参数 |
-| 录屏封面 PNG 提取 & MP4 转 GIF | **内置**：原生抽帧 + `pinshot_core::gif_encoder` | 支持 2-pass `palettegen` 调色板增强 |
+| 任意播放帧封面 PNG 提取 & 选定片段 MP4→GIF | **内置**：原生精准抽帧 + `[startSec, endSec]` 切片 `pinshot_core::gif_encoder` | 支持 2-pass `palettegen` 调色板增强 |
 | 区域直接录制 GIF89a | **内置**：`xcap` 区域采帧 + 纯 Rust `gif_encoder` | — |
-| WebM (VP9) / MOV / MP3 音频提取 / 剪辑倍速 | 引导用户按需启用插件 | **按需解锁**：独立子进程执行，用完可一键卸载 |
+| WebM (VP9) / MOV / MP3 音频提取 / 精准裁剪与 `1.0×/1.5×/2.0×` 倍速 | 引导用户按需启用插件或一键检测本机 FFmpeg | **按需解锁**：支持一键检测本机 PATH/Homebrew/Winget FFmpeg 或 SHA-256 校验导入独立可执行文件，严格子进程隔离 |
 
-- **严格许可证与安全边界**：安装包默认**不包含** FFmpeg 二进制（体积保持在 ~15–20 MB 左右且规避 GPL/LGPL 静态链接风险）。用户仅在需要 WebM/MOV/MP3 等高级格式时，于「设置 → FFmpeg 扩展插件」手动下载或导入独立可执行文件；`ffmpeg_plugin.rs` 执行严格 **SHA-256 校验** 并仅以 `std::process::Command` 子进程方式调用。
+- **严格许可证与安全边界**：安装包默认**不包含** FFmpeg 二进制（实测安装包体积仅 **3.6–7.2 MB**，且彻底规避 GPL/LGPL 静态链接风险）。用户仅在需要 WebM/MOV/MP3/裁剪倍速时，于「设置 → FFmpeg 扩展插件」主动开启本机已安装 FFmpeg 或导入经 **SHA-256 校验** 的独立可执行文件，全程仅通过 `std::process::Command`（Windows 下附带 `CREATE_NO_WINDOW`）以独立子进程调用。
 
 ---
 

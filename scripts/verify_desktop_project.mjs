@@ -362,6 +362,7 @@ runSection('b', 'tauri.conf.json, capabilities/default.json, version parity & ic
         'video-preview',
         'ocr-result',
         'paywall',
+        'toast',
       ];
       for (const lbl of requiredWinLabels) {
         if (!wins.includes(lbl) && !wins.includes('*')) {
@@ -701,7 +702,30 @@ runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS
     }
   }
 
-  // 3. Canonical custom URI host (pinshot://localhost/frame/ & http://pinshot.localhost/frame/) + Rust CORS header
+  // 3. Canonical custom URI host (frame + HTTP 206 media streaming) + Rust CORS / 206 Range + CSP media-src
+  if (tauriConfig) {
+    const csp = String(tauriConfig.app?.security?.csp || '');
+    const mediaDirective = csp
+      .split(';')
+      .map((s) => s.trim())
+      .find((s) => s.toLowerCase().startsWith('media-src '));
+    const tauriConfPath = path.join(ROOT, 'src-tauri/tauri.conf.json');
+    if (!mediaDirective) {
+      addError(tauriConfPath, 1, 'csp-media-src-missing', 'tauri.conf.json security.csp must declare a media-src directive');
+    } else {
+      for (const reqOrigin of ['pinshot:', 'http://pinshot.localhost', 'https://pinshot.localhost']) {
+        if (!mediaDirective.includes(reqOrigin)) {
+          addError(
+            tauriConfPath,
+            1,
+            'csp-media-src-pinshot',
+            `tauri.conf.json security.csp media-src must permit "${reqOrigin}" for HTML5 <video> HTTP 206 playback`
+          );
+        }
+      }
+    }
+  }
+
   const apiPath = path.join(ROOT, 'ui/src/lib/api.ts');
   if (fs.existsSync(apiPath)) {
     const apiRaw = readUtf8(apiPath);
@@ -721,6 +745,25 @@ runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS
         'ui/src/lib/api.ts frameUrl() must use "http://pinshot.localhost/frame/" for Windows WebView2'
       );
     }
+    if (!/\bexport\s+function\s+mediaUrl\b/.test(apiRaw)) {
+      addError(apiPath, 1, 'media-url-export-missing', 'ui/src/lib/api.ts must export mediaUrl() for video playback');
+    }
+    if (!apiRaw.includes('pinshot://localhost/media/')) {
+      addError(
+        apiPath,
+        1,
+        'media-uri-macos-host',
+        'ui/src/lib/api.ts mediaUrl() must use "pinshot://localhost/media/" for macOS/Linux WKWebView'
+      );
+    }
+    if (!apiRaw.includes('http://pinshot.localhost/media/')) {
+      addError(
+        apiPath,
+        1,
+        'media-uri-windows-host',
+        'ui/src/lib/api.ts mediaUrl() must use "http://pinshot.localhost/media/" for Windows WebView2'
+      );
+    }
   }
 
   const tauriLibPath = path.join(ROOT, 'src-tauri/src/lib.rs');
@@ -732,6 +775,22 @@ runSection('g', 'Real-runtime regression guards (APP_VERSION, capabilities, CORS
         1,
         'custom-uri-cors-missing',
         'src-tauri/src/lib.rs pinshot URI scheme handler must return Access-Control-Allow-Origin header to prevent tainted Canvas2D'
+      );
+    }
+    if (!libRaw.includes('/media/')) {
+      addError(
+        tauriLibPath,
+        1,
+        'media-protocol-route-missing',
+        'src-tauri/src/lib.rs pinshot URI scheme handler must serve /media/<id> for recorded MP4 playback'
+      );
+    }
+    if (!(/206|PARTIAL_CONTENT/.test(libRaw) && /Content-Range/i.test(libRaw))) {
+      addError(
+        tauriLibPath,
+        1,
+        'media-protocol-range-206-missing',
+        'src-tauri/src/lib.rs /media/ handler must support HTTP 206 Partial Content with Content-Range header'
       );
     }
   }

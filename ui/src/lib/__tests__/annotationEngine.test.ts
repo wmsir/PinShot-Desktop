@@ -6,6 +6,7 @@ import {
   computeExportCropMapping,
   computeRulerMetrics,
   computeSpotlightMaskRects,
+  constrainPointWithShift,
   getAnnotationBounds,
   getAnnotationHandles,
   getNextStepNumber,
@@ -190,5 +191,121 @@ describe('annotationEngine', () => {
     const scaledStage = { x: 40, y: 75, width: 1840, height: 920 };
     const mapped4k = computeExportCropMapping(3840, 2160, scaledStage, 1, scaledStage);
     expect(mapped4k).toMatchObject({ sx: 0, sy: 0, sw: 3840, sh: 2160, outW: 3840, outH: 2160 });
+  });
+
+  it('constrainPointWithShift locks Rect/Ellipse to exact Square/Circle across quadrants', () => {
+    // Shift off returns exact input
+    expect(constrainPointWithShift('rect', { x: 10, y: 20 }, { x: 90, y: 50 }, false)).toEqual({
+      x: 90,
+      y: 50,
+    });
+
+    // Bottom-right square (dx=80, dy=30 -> side=80)
+    expect(constrainPointWithShift('rect', { x: 10, y: 20 }, { x: 90, y: 50 }, true)).toEqual({
+      x: 90,
+      y: 100,
+    });
+
+    // Top-left negative quadrant circle (dx=-30, dy=-70 -> side=70)
+    expect(constrainPointWithShift('ellipse', { x: 100, y: 100 }, { x: 70, y: 30 }, true)).toEqual({
+      x: 30,
+      y: 30,
+    });
+  });
+
+  it('constrainPointWithShift snaps Arrow, Line, and Ruler to 45-degree increments', () => {
+    // Near horizontal (0 deg)
+    const horiz = constrainPointWithShift('line', { x: 0, y: 0 }, { x: 100, y: 12 }, true);
+    expect(horiz.y).toBeCloseTo(0, 5);
+    expect(horiz.x).toBeCloseTo(Math.hypot(100, 12), 5);
+
+    // Near 45 deg diagonal
+    const diag = constrainPointWithShift('arrow', { x: 10, y: 10 }, { x: 110, y: 95 }, true);
+    expect(diag.x - 10).toBeCloseTo(diag.y - 10, 5);
+
+    // Near vertical (90 deg)
+    const vert = constrainPointWithShift('ruler', { x: 50, y: 50 }, { x: 58, y: 150 }, true);
+    expect(vert.x).toBeCloseTo(50, 5);
+    expect(vert.y).toBeGreaterThan(149);
+
+    // Near 180 deg negative X
+    const negX = constrainPointWithShift('arrow', { x: 100, y: 100 }, { x: 0, y: 108 }, true);
+    expect(negX.y).toBeCloseTo(100, 5);
+    expect(negX.x).toBeLessThan(1);
+  });
+
+  it('computes accurate bounds and hit-testing for Pen, Highlighter, and Text annotations', () => {
+    const pen: AnnotationItem = {
+      id: 'p1',
+      tool: 'pen',
+      color: '#10B981',
+      strokeWidth: 4,
+      startX: 10,
+      startY: 10,
+      endX: 80,
+      endY: 40,
+      points: [
+        { x: 10, y: 10 },
+        { x: 45, y: 25 },
+        { x: 80, y: 40 },
+      ],
+    };
+    const hl: AnnotationItem = {
+      id: 'h1',
+      tool: 'highlight',
+      color: '#F59E0B',
+      strokeWidth: 4,
+      startX: 20,
+      startY: 120,
+      endX: 160,
+      endY: 120,
+      points: [
+        { x: 20, y: 120 },
+        { x: 160, y: 120 },
+      ],
+    };
+    const txt: AnnotationItem = {
+      id: 't1',
+      tool: 'text',
+      color: '#FFFFFF',
+      strokeWidth: 4,
+      startX: 200,
+      startY: 200,
+      endX: 280,
+      endY: 230,
+      points: [],
+      text: '瞬贴 PinShot\n高亮说明',
+      fontSize: 18,
+    };
+
+    const list = [pen, hl, txt];
+    expect(hitTestAnnotation(list, 45, 25)?.itemId).toBe('p1');
+    expect(hitTestAnnotation(list, 90, 124)?.itemId).toBe('h1');
+    const txtBounds = getAnnotationBounds(txt);
+    expect(txtBounds.width).toBeGreaterThan(80);
+    expect(txtBounds.height).toBeGreaterThan(40);
+    expect(hitTestAnnotation(list, 220, 215)?.itemId).toBe('t1');
+  });
+
+  it('computes diagonal ruler WxH label and clamps out-of-bounds spotlight masks safely', () => {
+    const diag = computeRulerMetrics(0, 0, 30, 40, 2);
+    expect(diag.distancePx).toBe(100);
+    expect(diag.label).toBe('100 px (60×80)');
+
+    // Out-of-bounds spotlight extending past edges still conserves total area
+    const masks = computeSpotlightMaskRects(800, 600, { x: -50, y: -20, width: 250, height: 120 });
+    const maskArea = masks.reduce((acc, r) => acc + r.width * r.height, 0);
+    expect(maskArea + 200 * 100).toBe(800 * 600);
+  });
+
+  it('ignores Shift constraint for freehand tools (pen, highlight, text, stepNumber)', () => {
+    expect(constrainPointWithShift('pen', { x: 0, y: 0 }, { x: 37, y: 19 }, true)).toEqual({
+      x: 37,
+      y: 19,
+    });
+    expect(constrainPointWithShift('highlight', { x: 0, y: 0 }, { x: 52, y: 11 }, true)).toEqual({
+      x: 52,
+      y: 11,
+    });
   });
 });

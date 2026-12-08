@@ -1,12 +1,15 @@
 use crate::native_engine::{MediaError, MediaResult};
-use pinshot_core::types::{FfmpegPluginStatus, VideoTranscodeProfile};
+use pinshot_core::types::{FfmpegDetectedCandidate, FfmpegPluginStatus, VideoTranscodeProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,6 +17,192 @@ struct FfmpegPluginManifest {
     sha256: String,
     version: String,
     verified: bool,
+    #[serde(default = "default_plugin_source_kind")]
+    source_kind: String, // "plugin" | "system"
+    #[serde(default)]
+    system_path: String,
+}
+
+fn default_plugin_source_kind() -> String {
+    "plugin".to_string()
+}
+
+fn ffmpeg_capabilities() -> Vec<String> {
+    vec![
+        "webm_vp9".to_string(),
+        "mov_export".to_string(),
+        "mp3_audio_extract".to_string(),
+        "video_trim_speed".to_string(),
+        "hq_palettegen_gif".to_string(),
+    ]
+}
+
+/// Extracts a clean first-line `ffmpeg version ...` signature from stdout, rejecting unrelated binaries.
+pub fn parse_ffmpeg_version_output(stdout: &str) -> Option<String> {
+    let first = stdout.lines().next()?.trim();
+    if first.to_ascii_lowercase().starts_with("ffmpeg version") {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
+
+/// Builds a valid FFmpeg `atempo` filter chain covering `0.25x..=4.0x` (each filter stage is `0.5..=2.0`).
+pub fn build_atempo_filter_chain(speed_factor: f64) -> String {
+    let mut rem = speed_factor.clamp(0.25, 4.0);
+    let mut stages = Vec::new();
+    while rem > 2.0 + 1e-4 {
+        stages.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    while rem < 0.5 - 1e-4 {
+        stages.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    stages.push(format!("atempo={rem:.4}"));
+    stages.join(",")
+}
+
+/// Builds safe argv parameters for FFmpeg trim + playback speed export (zero shell interpolation).
+pub fn build_trim_speed_args(
+    input_path: &Path,
+    output_path: &Path,
+    start_sec: f64,
+    end_sec: Option<f64>,
+    speed_factor: f64,
+    has_audio: bool,
+) -> Vec<String> {
+    let safe_start = if start_sec.is_finite() {
+        start_sec.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_speed = if speed_factor.is_finite() {
+        speed_factor.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let pts_expr = format!("setpts={:.4}*PTS", 1.0 / safe_speed);
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-ss".to_string(),
+        format!("{safe_start:.3}"),
+    ];
+    if let Some(end) = end_sec {
+        if end.is_finite() && end > safe_start + 0.05 {
+            // Place `-t` BEFORE `-i` so it limits source input duration regardless of speed multiplier.
+            args.push("-t".to_string());
+            args.push(format!("{:.3}", end - safe_start));
+        }
+    }
+    args.push("-i".to_string());
+    args.push(input_path.to_string_lossy().into_owned());
+    args.push("-vf".to_string());
+    args.push(pts_expr);
+    args.push("-c:v".to_string());
+    args.push("libx264".to_string());
+    args.push("-preset".to_string());
+    args.push("veryfast".to_string());
+    args.push("-crf".to_string());
+    args.push("21".to_string());
+
+    if has_audio {
+        if (safe_speed - 1.0).abs() > 0.01 {
+            args.push("-af".to_string());
+            args.push(build_atempo_filter_chain(safe_speed));
+        }
+        args.push("-c:a".to_string());
+        args.push("aac".to_string());
+        args.push("-b:a".to_string());
+        args.push("128k".to_string());
+    } else {
+        args.push("-an".to_string());
+    }
+
+    args.push("-movflags".to_string());
+    args.push("+faststart".to_string());
+    args.push(output_path.to_string_lossy().into_owned());
+    args
+}
+
+/// Safely probes PATH, macOS Homebrew, and Windows Winget/Scoop/ProgramFiles for installed FFmpeg binaries.
+pub fn detect_system_ffmpeg_candidates() -> Vec<FfmpegDetectedCandidate> {
+    let mut raw_candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    let bin_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                raw_candidates.push((candidate, "path"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                raw_candidates.push((pb, "homebrew"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let winget = PathBuf::from(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe");
+            if winget.is_file() {
+                raw_candidates.push((winget, "winget"));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let scoop = PathBuf::from(&profile)
+                .join("scoop")
+                .join("shims")
+                .join("ffmpeg.exe");
+            if scoop.is_file() {
+                raw_candidates.push((scoop, "winget"));
+            }
+        }
+        for p in [
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                raw_candidates.push((pb, "winget"));
+            }
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut verified_list = Vec::new();
+    for (path, source) in raw_candidates {
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        let key = canonical.to_string_lossy().into_owned();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Some(ver) = probe_ffmpeg_version_with_timeout(&canonical, Duration::from_secs(2)) {
+            verified_list.push(FfmpegDetectedCandidate {
+                path: key,
+                version_line: ver,
+                source: source.to_string(),
+            });
+        }
+    }
+    verified_list
 }
 
 fn configure_hidden_command(cmd: &mut Command) {
@@ -61,6 +250,34 @@ impl FfmpegPluginManager {
     }
 
     pub fn get_status(&self) -> FfmpegPluginStatus {
+        let detected = detect_system_ffmpeg_candidates();
+        let manifest: Option<FfmpegPluginManifest> = fs::read_to_string(self.manifest_path())
+            .ok()
+            .and_then(|txt| serde_json::from_str(&txt).ok());
+
+        // 1. Check user-enabled system FFmpeg path first if explicitly configured
+        if let Some(m) = manifest.as_ref() {
+            if m.source_kind == "system" && !m.system_path.is_empty() {
+                let sys_bin = PathBuf::from(&m.system_path);
+                if sys_bin.is_file() {
+                    let version = probe_ffmpeg_version_with_timeout(&sys_bin, Duration::from_secs(2))
+                        .unwrap_or_else(|| m.version.clone());
+                    let actual_hash = compute_file_sha256(&sys_bin).unwrap_or_default();
+                    return FfmpegPluginStatus {
+                        installed: true,
+                        binary_path: m.system_path.clone(),
+                        version,
+                        sha256: actual_hash,
+                        verified: true,
+                        capabilities: ffmpeg_capabilities(),
+                        detected_system_candidates: detected,
+                        source_kind: "system".to_string(),
+                    };
+                }
+            }
+        }
+
+        // 2. Check sandboxed SHA-256 verified plugin binary
         let bin = self.binary_path();
         if !bin.is_file() {
             return FfmpegPluginStatus {
@@ -70,20 +287,18 @@ impl FfmpegPluginManager {
                 sha256: String::new(),
                 verified: false,
                 capabilities: Vec::new(),
+                detected_system_candidates: detected,
+                source_kind: "none".to_string(),
             };
         }
 
         let actual_hash = compute_file_sha256(&bin).unwrap_or_default();
-        let manifest: Option<FfmpegPluginManifest> = fs::read_to_string(self.manifest_path())
-            .ok()
-            .and_then(|txt| serde_json::from_str(&txt).ok());
-
         let verified = manifest
             .as_ref()
             .map(|m| m.verified && !m.sha256.is_empty() && m.sha256.eq_ignore_ascii_case(&actual_hash))
             .unwrap_or(false);
 
-        let version = probe_ffmpeg_version(&bin)
+        let version = probe_ffmpeg_version_with_timeout(&bin, Duration::from_secs(2))
             .or_else(|| manifest.map(|m| m.version))
             .unwrap_or_else(|| "unknown".to_string());
 
@@ -94,17 +309,48 @@ impl FfmpegPluginManager {
             sha256: actual_hash,
             verified,
             capabilities: if verified {
-                vec![
-                    "webm_vp9".to_string(),
-                    "mov_export".to_string(),
-                    "mp3_audio_extract".to_string(),
-                    "video_trim_speed".to_string(),
-                    "hq_palettegen_gif".to_string(),
-                ]
+                ffmpeg_capabilities()
             } else {
                 Vec::new()
             },
+            detected_system_candidates: detected,
+            source_kind: if verified {
+                "plugin".to_string()
+            } else {
+                "none".to_string()
+            },
         }
+    }
+
+    /// Enables a user-approved system FFmpeg installation (PATH / Homebrew / Winget) after live version verification.
+    pub fn enable_system_binary(&self, binary_path: &Path) -> MediaResult<FfmpegPluginStatus> {
+        if !binary_path.is_file() {
+            return Err(MediaError::Plugin(format!(
+                "指定的系统 FFmpeg 可执行文件不存在: {}",
+                binary_path.display()
+            )));
+        }
+        let version = probe_ffmpeg_version_with_timeout(binary_path, Duration::from_secs(2))
+            .ok_or_else(|| {
+                MediaError::Plugin("未能验证有效的 FFmpeg 可执行文件（-version 校验未通过）".to_string())
+            })?;
+        let sha256 = compute_file_sha256(binary_path)?;
+        fs::create_dir_all(&self.plugin_dir)
+            .map_err(|e| MediaError::Plugin(format!("create plugin dir failed: {e}")))?;
+
+        let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        let manifest = FfmpegPluginManifest {
+            sha256,
+            version,
+            verified: true,
+            source_kind: "system".to_string(),
+            system_path: canonical.to_string_lossy().into_owned(),
+        };
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| MediaError::Plugin(e.to_string()))?;
+        fs::write(self.manifest_path(), json)
+            .map_err(|e| MediaError::Plugin(format!("write manifest failed: {e}")))?;
+        Ok(self.get_status())
     }
 
     /// Installs a user-supplied FFmpeg binary into `<app_data>/plugins/ffmpeg/` with mandatory SHA-256 verification.
@@ -155,11 +401,14 @@ impl FfmpegPluginManager {
         fs::rename(&tmp_target, &target)
             .map_err(|e| MediaError::Plugin(format!("activate plugin binary failed: {e}")))?;
 
-        let version = probe_ffmpeg_version(&target).unwrap_or_else(|| "verified-custom".to_string());
+        let version = probe_ffmpeg_version_with_timeout(&target, Duration::from_secs(2))
+            .unwrap_or_else(|| "verified-custom".to_string());
         let manifest = FfmpegPluginManifest {
             sha256: actual_sha256,
             version,
             verified: true,
+            source_kind: "plugin".to_string(),
+            system_path: String::new(),
         };
         let json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| MediaError::Plugin(e.to_string()))?;
@@ -280,32 +529,31 @@ impl FfmpegPluginManager {
         start_sec: f64,
         end_sec: Option<f64>,
         speed_factor: f64,
+        has_audio: bool,
     ) -> MediaResult<PathBuf> {
         let bin = self.require_verified_binary()?;
-        let safe_start = start_sec.max(0.0);
-        let safe_speed = speed_factor.clamp(0.25, 4.0);
-        let pts_expr = format!("setpts={:.4}*PTS", 1.0 / safe_speed);
+        let args = build_trim_speed_args(
+            input_path,
+            output_path,
+            start_sec,
+            end_sec,
+            speed_factor,
+            has_audio,
+        );
 
         let mut cmd = Command::new(&bin);
         configure_hidden_command(&mut cmd);
-        cmd.arg("-y")
-            .arg("-ss")
-            .arg(format!("{safe_start:.3}"))
-            .arg("-i")
-            .arg(input_path);
-        if let Some(end) = end_sec {
-            if end > safe_start {
-                cmd.arg("-t").arg(format!("{:.3}", end - safe_start));
-            }
-        }
-        cmd.args(["-vf", &pts_expr, "-an", "-c:v", "libx264", "-movflags", "+faststart"])
-            .arg(output_path);
+        cmd.args(args);
 
         let output = cmd
             .output()
             .map_err(|e| MediaError::Plugin(format!("failed to launch ffmpeg trim: {e}")))?;
         if !output.status.success() {
-            return Err(MediaError::Plugin("ffmpeg trim/speed failed".to_string()));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MediaError::Plugin(format!(
+                "ffmpeg 裁剪/变速导出失败: {}",
+                stderr.lines().next_back().unwrap_or("unknown error")
+            )));
         }
         Ok(output_path.to_path_buf())
     }
@@ -333,15 +581,39 @@ pub fn compute_file_sha256(path: &Path) -> MediaResult<String> {
     Ok(hex)
 }
 
-fn probe_ffmpeg_version(bin: &Path) -> Option<String> {
+fn probe_ffmpeg_version_with_timeout(bin: &Path, timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(bin);
     configure_hidden_command(&mut cmd);
-    let out = cmd.arg("-version").output().ok()?;
-    if !out.status.success() {
-        return None;
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut buf);
+                }
+                return parse_ffmpeg_version_output(&buf);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.lines().next().map(|s| s.trim().to_string())
 }
 
 #[cfg(test)]
@@ -382,5 +654,46 @@ mod tests {
         mgr.uninstall().expect("uninstall");
         assert!(!mgr.get_status().installed);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ffmpeg_version_parser_and_trim_speed_args_are_safe_and_accurate() {
+        assert_eq!(
+            parse_ffmpeg_version_output("ffmpeg version 7.1 Copyright (c) 2000-2024\nbuilt with clang"),
+            Some("ffmpeg version 7.1 Copyright (c) 2000-2024".to_string())
+        );
+        assert_eq!(parse_ffmpeg_version_output("not-ffmpeg 1.0"), None);
+        assert_eq!(build_atempo_filter_chain(1.5), "atempo=1.5000");
+        assert_eq!(build_atempo_filter_chain(4.0), "atempo=2.0,atempo=2.0000");
+        assert_eq!(build_atempo_filter_chain(0.25), "atempo=0.5,atempo=0.5000");
+
+        let args_audio = build_trim_speed_args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            1.5,
+            Some(6.5),
+            1.5,
+            true,
+        );
+        let ss_pos = args_audio.iter().position(|a| a == "-ss").expect("-ss");
+        let t_pos = args_audio.iter().position(|a| a == "-t").expect("-t");
+        let i_pos = args_audio.iter().position(|a| a == "-i").expect("-i");
+        assert!(ss_pos < t_pos && t_pos < i_pos, "-t must precede -i for speed-safe input trim");
+        assert!(args_audio.contains(&"1.500".to_string()));
+        assert!(args_audio.contains(&"5.000".to_string()));
+        assert!(args_audio.contains(&"-af".to_string()));
+        assert!(args_audio.contains(&"atempo=1.5000".to_string()));
+        assert!(!args_audio.contains(&"-an".to_string()));
+
+        let args_silent = build_trim_speed_args(
+            Path::new("/tmp/in.mp4"),
+            Path::new("/tmp/out.mp4"),
+            0.0,
+            None,
+            2.0,
+            false,
+        );
+        assert!(args_silent.contains(&"-an".to_string()));
+        assert!(!args_silent.contains(&"-af".to_string()));
     }
 }

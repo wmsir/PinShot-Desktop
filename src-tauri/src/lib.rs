@@ -2,8 +2,14 @@ pub mod commands;
 pub mod state;
 pub mod windows;
 
-use pinshot_core::{CaptureMode, HotkeyAction, HotkeyBinding, TrayLeftClickAction};
+use pinshot_core::{
+    parse_byte_range_capped, CaptureMode, HotkeyAction, HotkeyBinding, HotkeyRegistrationReport,
+    RangeParseError, TrayLeftClickAction,
+};
 use state::{install_crash_guard_hook, AppState};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use tauri::{
     menu::{MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -12,8 +18,9 @@ use tauri::{
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// Applies all enabled global hotkeys and records any OS/app conflict message back into settings.
-pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<HotkeyBinding> {
+/// Dynamically unregisters old shortcuts and registers each enabled hotkey independently,
+/// recording per-key conflict status into both `AppSettings` and `AppState::hotkey_reports`.
+pub fn rebind_global_shortcuts(app: &AppHandle, state: &AppState) -> Vec<HotkeyRegistrationReport> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -23,12 +30,20 @@ pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<Hotkey
         .map(|s| s.hotkeys.clone())
         .unwrap_or_default();
 
+    let mut reports = Vec::with_capacity(bindings.len());
     for binding in &mut bindings {
         binding.conflict_message.clear();
-        if !binding.enabled || binding.shortcut.trim().is_empty() {
+        let trimmed = binding.shortcut.trim().to_string();
+        if !binding.enabled || trimmed.is_empty() {
+            reports.push(HotkeyRegistrationReport {
+                action: binding.action,
+                shortcut: trimmed,
+                registered: false,
+                conflict_message: None,
+            });
             continue;
         }
-        match binding.shortcut.parse::<Shortcut>() {
+        match trimmed.parse::<Shortcut>() {
             Ok(sc) => {
                 let action = binding.action;
                 let res = gs.on_shortcut(sc, move |handle, _shortcut, event| {
@@ -36,21 +51,58 @@ pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<Hotkey
                         dispatch_hotkey_action(handle, action);
                     }
                 });
-                if let Err(err) = res {
-                    binding.conflict_message = format!("快捷键已被占用或系统保留 ({err})");
+                match res {
+                    Ok(()) => {
+                        reports.push(HotkeyRegistrationReport {
+                            action: binding.action,
+                            shortcut: trimmed,
+                            registered: true,
+                            conflict_message: None,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("快捷键已被占用或系统保留 ({err})");
+                        binding.conflict_message = msg.clone();
+                        reports.push(HotkeyRegistrationReport {
+                            action: binding.action,
+                            shortcut: trimmed,
+                            registered: false,
+                            conflict_message: Some(msg),
+                        });
+                    }
                 }
             }
             Err(err) => {
-                binding.conflict_message = format!("快捷键格式无效 ({err})");
+                let msg = format!("快捷键格式无效 ({err})");
+                binding.conflict_message = msg.clone();
+                reports.push(HotkeyRegistrationReport {
+                    action: binding.action,
+                    shortcut: trimmed,
+                    registered: false,
+                    conflict_message: Some(msg),
+                });
             }
         }
     }
 
     if let Ok(mut guard) = state.settings.lock() {
-        guard.hotkeys = bindings.clone();
+        guard.hotkeys = bindings;
         state.persist_settings(&guard);
     }
-    bindings
+    if let Ok(mut rep_guard) = state.hotkey_reports.lock() {
+        *rep_guard = reports.clone();
+    }
+    reports
+}
+
+/// Applies all enabled global hotkeys and returns updated `HotkeyBinding` list.
+pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<HotkeyBinding> {
+    let _ = rebind_global_shortcuts(app, state);
+    state
+        .settings
+        .lock()
+        .map(|s| s.hotkeys.clone())
+        .unwrap_or_default()
 }
 
 fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
@@ -199,18 +251,193 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Extracts `<frame_id>` cleanly from both `pinshot://frame/<id>` (macOS/Linux)
+/// Extracts `<frame_id>` cleanly from both `pinshot://localhost/frame/<id>` (macOS/Linux)
 /// and `http://pinshot.localhost/frame/<id>` (Windows WebView2).
 fn extract_frame_id_from_uri(uri: &str) -> Option<String> {
+    extract_segment_after(uri, "/frame/")
+}
+
+/// Extracts `<media_id>` cleanly from both `pinshot://localhost/media/<id>` (macOS/Linux)
+/// and `http://pinshot.localhost/media/<id>` (Windows WebView2).
+fn extract_media_id_from_uri(uri: &str) -> Option<String> {
+    extract_segment_after(uri, "/media/")
+}
+
+fn extract_segment_after(uri: &str, marker: &str) -> Option<String> {
     let without_query = uri.split('?').next().unwrap_or(uri);
-    let idx = without_query.find("/frame/")?;
-    let raw = &without_query[idx + "/frame/".len()..];
+    let idx = without_query.find(marker)?;
+    let raw = &without_query[idx + marker.len()..];
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
         None
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn infer_media_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "gif" => "image/gif",
+        _ => "video/mp4",
+    }
+}
+
+/// Serves an on-disk media file with full RFC 9110 HTTP `206 Partial Content` & `HEAD` support.
+fn serve_media_range_response(
+    path: &Path,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> tauri::http::Response<Vec<u8>> {
+    const MAX_STREAM_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        return tauri::http::Response::builder()
+            .status(404)
+            .header("Content-Type", "text/plain")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(if head_only {
+                Vec::new()
+            } else {
+                b"media not found".to_vec()
+            })
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    };
+    let Ok(meta) = file.metadata() else {
+        return tauri::http::Response::builder()
+            .status(500)
+            .header("Access-Control-Allow-Origin", "*")
+            .body(if head_only {
+                Vec::new()
+            } else {
+                b"media stat failed".to_vec()
+            })
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    };
+    let total = meta.len();
+    let mime = infer_media_mime(path);
+
+    if let Some(raw_range) = range_header {
+        match parse_byte_range_capped(raw_range, total, MAX_STREAM_CHUNK_BYTES) {
+            Ok(range) => {
+                if head_only {
+                    return tauri::http::Response::builder()
+                        .status(206)
+                        .header("Content-Type", mime)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Content-Range", range.content_range_header())
+                        .header("Content-Length", range.len().to_string())
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "Content-Range, Accept-Ranges, Content-Length",
+                        )
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                }
+                let chunk_len = range.len() as usize;
+                let mut buf = Vec::with_capacity(chunk_len);
+                if file.seek(SeekFrom::Start(range.start)).is_ok()
+                    && file.take(range.len()).read_to_end(&mut buf).is_ok()
+                {
+                    let actual_end = if buf.is_empty() {
+                        range.start
+                    } else {
+                        range.start + (buf.len() as u64) - 1
+                    };
+                    let content_range = format!("bytes {}-{}/{}", range.start, actual_end, total);
+                    return tauri::http::Response::builder()
+                        .status(206)
+                        .header("Content-Type", mime)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Content-Range", content_range)
+                        .header("Content-Length", buf.len().to_string())
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "Content-Range, Accept-Ranges, Content-Length",
+                        )
+                        .body(buf)
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                }
+                return tauri::http::Response::builder()
+                    .status(500)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(b"media read failed".to_vec())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+            Err(RangeParseError::Unsatisfiable) => {
+                return tauri::http::Response::builder()
+                    .status(416)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Range", format!("bytes */{total}"))
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(Vec::new())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+            Err(RangeParseError::Malformed) => {
+                return tauri::http::Response::builder()
+                    .status(400)
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only {
+                        Vec::new()
+                    } else {
+                        b"malformed range header".to_vec()
+                    })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+        }
+    }
+
+    if head_only {
+        return tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", total.to_string())
+            .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
+            .header(
+                "Access-Control-Expose-Headers",
+                "Content-Range, Accept-Ranges, Content-Length",
+            )
+            .body(Vec::new())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
+    // No Range header: serve initial chunk as 206 for very large videos (>32 MB), or 200 OK for standard clips
+    if total > 32 * 1024 * 1024 {
+        return serve_media_range_response(path, Some("bytes=0-"), false);
+    }
+    let mut all_bytes = Vec::with_capacity(total as usize);
+    if file.read_to_end(&mut all_bytes).is_err() {
+        return tauri::http::Response::builder()
+            .status(500)
+            .header("Access-Control-Allow-Origin", "*")
+            .body(b"media read failed".to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", all_bytes.len().to_string())
+        .header("Cache-Control", "no-store")
+        .header("Access-Control-Allow-Origin", "*")
+        .header(
+            "Access-Control-Expose-Headers",
+            "Content-Range, Accept-Ranges, Content-Length",
+        )
+        .body(all_bytes)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -230,20 +457,45 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        // Zero-Base64 binary frame protocol: pinshot://localhost/frame/<id> & http://pinshot.localhost/frame/<id>
+        // Zero-Base64 binary frame + HTTP 206 media streaming protocol:
+        //   pinshot://localhost/frame/<id> | http://pinshot.localhost/frame/<id>
+        //   pinshot://localhost/media/<id> | http://pinshot.localhost/media/<id>
         .register_uri_scheme_protocol("pinshot", |ctx, request| {
             if request.method() == tauri::http::Method::OPTIONS {
                 return tauri::http::Response::builder()
                     .status(204)
                     .header("Access-Control-Allow-Origin", "*")
-                    .header("Access-Control-Allow-Methods", "GET, OPTIONS")
-                    .header("Access-Control-Allow-Headers", "*")
+                    .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                    .header("Access-Control-Allow-Headers", "Range, *")
+                    .header(
+                        "Access-Control-Expose-Headers",
+                        "Content-Range, Accept-Ranges, Content-Length",
+                    )
                     .body(Vec::new())
                     .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
             }
 
+            let head_only = request.method() == tauri::http::Method::HEAD;
             let uri = request.uri().to_string();
             let app = ctx.app_handle();
+            if let Some(media_id) = extract_media_id_from_uri(&uri) {
+                let range_hdr = request
+                    .headers()
+                    .get("range")
+                    .and_then(|v| v.to_str().ok());
+                if let Some(st) = app.try_state::<AppState>() {
+                    if let Some(media_path) = st.resolve_media_file_path(&media_id) {
+                        return serve_media_range_response(&media_path, range_hdr, head_only);
+                    }
+                }
+                return tauri::http::Response::builder()
+                    .status(404)
+                    .header("Content-Type", "text/plain")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(b"media not found".to_vec())
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+
             if let Some(frame_id) = extract_frame_id_from_uri(&uri) {
                 if let Some(st) = app.try_state::<AppState>() {
                     if let Some(png_bytes) =
@@ -292,6 +544,7 @@ pub fn run() {
 
             let _ = setup_system_tray(app.handle());
             let _ = windows::prewarm_overlay_window(app.handle());
+            let _ = windows::prewarm_toast_window(app.handle());
 
             if consented {
                 let managed = app.state::<AppState>();
@@ -400,9 +653,14 @@ pub fn run() {
             commands::media::close_video_export_studio,
             commands::media::export_active_video_raw,
             commands::media::extract_active_video_cover,
+            commands::media::extract_video_cover_at,
             commands::media::transcode_active_video,
             commands::media::convert_active_video_to_gif,
+            commands::media::convert_video_segment_to_gif,
+            commands::media::trim_speed_video_with_ffmpeg,
             commands::media::get_ffmpeg_plugin_status,
+            commands::media::detect_system_ffmpeg,
+            commands::media::enable_system_ffmpeg,
             commands::media::install_ffmpeg_plugin,
             commands::media::uninstall_ffmpeg_plugin,
             // Tools (0-MB OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
@@ -438,6 +696,10 @@ pub fn run() {
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
             commands::settings::update_hotkey_binding,
+            commands::settings::rebind_hotkeys,
+            commands::settings::reset_default_hotkeys,
+            commands::settings::get_hotkey_statuses,
+            commands::settings::show_corner_toast,
             commands::settings::set_autostart_enabled,
             commands::settings::get_privacy_consent,
             commands::settings::accept_privacy_consent,
@@ -474,5 +736,61 @@ mod tests {
             Some("pin_abc99".to_string())
         );
         assert_eq!(extract_frame_id_from_uri("pinshot://other/foo"), None);
+    }
+
+    #[test]
+    fn extract_media_id_and_http_206_range_streaming_work_end_to_end() {
+        assert_eq!(
+            extract_media_id_from_uri("pinshot://localhost/media/media_xyz?t=1"),
+            Some("media_xyz".to_string())
+        );
+        assert_eq!(
+            extract_media_id_from_uri("http://pinshot.localhost/media/rec_42"),
+            Some("rec_42".to_string())
+        );
+        assert_eq!(extract_media_id_from_uri("pinshot://localhost/frame/cap_1"), None);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pinshot_http206_{}.mp4",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, b"0123456789ABCDEF").expect("write mock mp4");
+
+        // Full 200 response
+        let full = serve_media_range_response(&tmp, None, false);
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.body().as_slice(), b"0123456789ABCDEF");
+        assert_eq!(
+            full.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+
+        // HEAD 200 response (empty body, exact Content-Length)
+        let head = serve_media_range_response(&tmp, None, true);
+        assert_eq!(head.status(), 200);
+        assert!(head.body().is_empty());
+        assert_eq!(
+            head.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+
+        // Partial 206 response (WKWebView/WebView2 probe bytes=0-3)
+        let part = serve_media_range_response(&tmp, Some("bytes=0-3"), false);
+        assert_eq!(part.status(), 206);
+        assert_eq!(part.body().as_slice(), b"0123");
+        assert_eq!(
+            part.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 0-3/16")
+        );
+
+        // Unsatisfiable 416 response
+        let bad = serve_media_range_response(&tmp, Some("bytes=999-1000"), false);
+        assert_eq!(bad.status(), 416);
+        assert_eq!(
+            bad.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes */16")
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -11,7 +11,8 @@
     "scroll-hud",
     "video-preview",
     "ocr-result",
-    "paywall"
+    "paywall",
+    "toast"
   ],
   "permissions": [
     "core:default",

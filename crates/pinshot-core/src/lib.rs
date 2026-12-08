@@ -1,6 +1,7 @@
 pub mod beautifier;
 pub mod filename;
 pub mod gif_encoder;
+pub mod http_range;
 pub mod license;
 pub mod pii_redact;
 pub mod qr_scan;
@@ -15,6 +16,7 @@ pub use beautifier::{
 };
 pub use filename::{format_export_file_name, sanitize_filename_segment};
 pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};
+pub use http_range::{parse_byte_range, parse_byte_range_capped, HttpByteRange, RangeParseError};
 pub use license::{
     evaluate_trial_record, is_feature_unlocked, mask_sensitive_id, resolve_entitlement,
     start_new_trial, verify_license_token, LicensePayload, StoredTrialRecord, VerifiedLicense,

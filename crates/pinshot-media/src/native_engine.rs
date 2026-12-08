@@ -1,6 +1,6 @@
 use crate::presets::{
-    compute_gif_sample_timestamps_ms, compute_transcode_spec, resize_rgba_bilinear,
-    resolve_recording_spec,
+    compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
+    resize_rgba_bilinear, resolve_recording_spec,
 };
 use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
@@ -38,6 +38,34 @@ pub struct VideoProbeInfo {
     pub width: u32,
     pub height: u32,
     pub file_size_bytes: u64,
+    pub has_audio: bool,
+}
+
+/// Mixes two 16-bit signed little-endian stereo PCM buffers with saturating addition.
+pub fn mix_pcm16_stereo_buffers(primary: &[u8], secondary: &[u8]) -> Vec<u8> {
+    if primary.is_empty() {
+        return secondary.to_vec();
+    }
+    if secondary.is_empty() {
+        return primary.to_vec();
+    }
+    let primary_samples = primary.as_chunks::<2>().0;
+    let secondary_samples = secondary.as_chunks::<2>().0;
+    let total_samples = primary_samples.len().max(secondary_samples.len());
+    let mut out = Vec::with_capacity(total_samples * 2);
+    for idx in 0..total_samples {
+        let a = primary_samples
+            .get(idx)
+            .map(|b| i32::from(i16::from_le_bytes(*b)))
+            .unwrap_or(0);
+        let b = secondary_samples
+            .get(idx)
+            .map(|b| i32::from(i16::from_le_bytes(*b)))
+            .unwrap_or(0);
+        let mixed = (a + b).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        out.extend_from_slice(&mixed.to_le_bytes());
+    }
+    out
 }
 
 pub struct ActiveVideoRecorder {
@@ -389,6 +417,7 @@ pub fn probe_video_native(input_path: &Path) -> MediaResult<VideoProbeInfo> {
             width: 0,
             height: 0,
             file_size_bytes,
+            has_audio: false,
         })
     }
 }
@@ -464,17 +493,43 @@ pub fn convert_video_to_gif_native(
     let probe = probe_video_native(input_path)?;
     let duration_ms = resolve_gif_source_duration_ms(probe.duration_ms, max_seconds);
     let timestamps = compute_gif_sample_timestamps_ms(duration_ms, max_seconds, fps);
+    encode_video_timestamps_to_gif(input_path, output_path, &timestamps, fps, max_width)
+}
+
+/// Converts a custom `[start_sec, end_sec]` slice of an MP4 into a looping GIF89a without FFmpeg.
+pub fn convert_video_segment_to_gif_native(
+    input_path: &Path,
+    output_path: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    fps: u32,
+    max_width: u32,
+) -> MediaResult<(PathBuf, u32, u32, usize)> {
+    let probe = probe_video_native(input_path)?;
+    let fallback_secs = (end_sec - start_sec).ceil().clamp(1.0, 20.0) as u32;
+    let duration_ms = resolve_gif_source_duration_ms(probe.duration_ms, fallback_secs);
+    let timestamps = compute_gif_segment_timestamps_ms(start_sec, end_sec, duration_ms, fps);
+    encode_video_timestamps_to_gif(input_path, output_path, &timestamps, fps, max_width)
+}
+
+fn encode_video_timestamps_to_gif(
+    input_path: &Path,
+    output_path: &Path,
+    timestamps: &[u64],
+    fps: u32,
+    max_width: u32,
+) -> MediaResult<(PathBuf, u32, u32, usize)> {
     if timestamps.is_empty() {
         return Err(MediaError::Gif("视频时长为 0，无法转换为 GIF".to_string()));
     }
 
     #[cfg(target_os = "windows")]
-    let raw_frames = windows_impl::extract_frames_rgba_batch(input_path, &timestamps, max_width)?;
+    let raw_frames = windows_impl::extract_frames_rgba_batch(input_path, timestamps, max_width)?;
 
     #[cfg(not(target_os = "windows"))]
     let raw_frames: Vec<RgbaFrame> = {
         let mut collected = Vec::with_capacity(timestamps.len());
-        for ts in timestamps {
+        for &ts in timestamps {
             if let Ok(frame) = extract_cover_rgba_native(input_path, ts, max_width) {
                 collected.push(frame);
             }
@@ -525,9 +580,12 @@ mod macos_impl {
             fps: u32,
             bitrate: u32,
             use_hevc: bool,
+            record_microphone: bool,
+            out_has_audio: *mut bool,
             err_buf: *mut c_char,
             err_len: usize,
         ) -> *mut c_void;
+        fn pinshot_macos_recorder_set_paused(handle: *mut c_void, paused: bool);
         fn pinshot_macos_recorder_append_rgba(
             handle: *mut c_void,
             rgba_bytes: *const u8,
@@ -539,6 +597,7 @@ mod macos_impl {
         ) -> c_int;
         fn pinshot_macos_recorder_finish(
             handle: *mut c_void,
+            out_has_audio: *mut bool,
             err_buf: *mut c_char,
             err_len: usize,
         ) -> c_int;
@@ -548,6 +607,7 @@ mod macos_impl {
             out_duration_ms: *mut u64,
             out_width: *mut u32,
             out_height: *mut u32,
+            out_has_audio: *mut bool,
         ) -> c_int;
         fn pinshot_macos_transcode_mp4(
             input_path: *const c_char,
@@ -597,6 +657,7 @@ mod macos_impl {
         let c_out = CString::new(output_path.to_string_lossy().as_ref())
             .map_err(|_| MediaError::Recording("invalid output path".to_string()))?;
         let mut err_buf = vec![0 as c_char; 512];
+        let mut has_audio_init = false;
         let handle = unsafe {
             pinshot_macos_recorder_create(
                 c_out.as_ptr(),
@@ -605,6 +666,8 @@ mod macos_impl {
                 fps,
                 bitrate,
                 use_hevc,
+                config.record_microphone,
+                &mut has_audio_init,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -619,11 +682,17 @@ mod macos_impl {
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let mut active_pts_ms: i64 = 0;
         let mut last_tick = Instant::now();
+        let mut last_paused = false;
         let display_opt = normalize_recording_display_id(config.display_id);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let frame_start = Instant::now();
-            if paused_flag.load(Ordering::SeqCst) {
+            let now_paused = paused_flag.load(Ordering::SeqCst);
+            if now_paused != last_paused {
+                unsafe { pinshot_macos_recorder_set_paused(handle, now_paused) };
+                last_paused = now_paused;
+            }
+            if now_paused {
                 last_tick = Instant::now();
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -668,7 +737,15 @@ mod macos_impl {
             }
         }
 
-        let fin = unsafe { pinshot_macos_recorder_finish(handle, err_buf.as_mut_ptr(), err_buf.len()) };
+        let mut has_audio_final = false;
+        let fin = unsafe {
+            pinshot_macos_recorder_finish(
+                handle,
+                &mut has_audio_final,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
         if fin != 0 {
             return Err(MediaError::Recording(read_err_buf(
                 &err_buf,
@@ -683,6 +760,7 @@ mod macos_impl {
             width: out_w,
             height: out_h,
             file_size_bytes: size,
+            has_audio: has_audio_init && has_audio_final,
         })
     }
 
@@ -692,7 +770,10 @@ mod macos_impl {
         let mut dur_ms = 0u64;
         let mut w = 0u32;
         let mut h = 0u32;
-        let rc = unsafe { pinshot_macos_probe_video(c_in.as_ptr(), &mut dur_ms, &mut w, &mut h) };
+        let mut has_audio = false;
+        let rc = unsafe {
+            pinshot_macos_probe_video(c_in.as_ptr(), &mut dur_ms, &mut w, &mut h, &mut has_audio)
+        };
         if rc != 0 {
             return Err(MediaError::Probe("AVURLAsset probe failed".to_string()));
         }
@@ -702,6 +783,7 @@ mod macos_impl {
             width: w,
             height: h,
             file_size_bytes,
+            has_audio,
         })
     }
 
@@ -781,19 +863,31 @@ mod windows_impl {
     use windows::{
         core::PCWSTR,
         Win32::{
-            Media::MediaFoundation::{
-                IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-                IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
-                MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-                MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC,
-                MFVideoFormat_RGB32, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-                MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-                MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
-                MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            Media::{
+                Audio::{
+                    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient,
+                    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+                },
+                MediaFoundation::{
+                    IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+                    IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
+                    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+                    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+                    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
+                    MFVideoFormat_HEVC, MFVideoFormat_RGB32, MF_MT_AAC_PAYLOAD_TYPE,
+                    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+                    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+                    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+                    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+                    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
+                    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                },
             },
             System::Com::{
-                CoInitializeEx, CoUninitialize, StructuredStorage::PropVariantToUInt64,
-                COINIT_MULTITHREADED,
+                CoCreateInstance, CoInitializeEx, CoUninitialize,
+                StructuredStorage::PropVariantToUInt64, CLSCTX_ALL, COINIT_MULTITHREADED,
             },
         },
     };
@@ -801,9 +895,94 @@ mod windows_impl {
     const MF_API_VERSION: u32 = 0x0002_0070;
     const MF_STARTUP_FULL_FLAG: u32 = 0;
     const MF_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
+    const MF_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
     const MF_MEDIASOURCE_STREAM: u32 = 0xFFFF_FFFF;
     const MF_READERF_ENDOFSTREAM_FLAG: u32 = 0x0000_0002;
     const MF_INTERLACE_PROGRESSIVE: u32 = 2;
+    const AUDIO_SAMPLE_RATE: u32 = 48_000;
+    const AUDIO_CHANNELS: u32 = 2;
+    const AUDIO_BITS_PER_SAMPLE: u32 = 16;
+    const AUDIO_BLOCK_ALIGN: u32 = 4;
+    const WAVE_FORMAT_PCM_TAG: u16 = 1;
+    const AUDCLNT_BUFFERFLAGS_SILENT_MASK: u32 = 0x2;
+
+    /// Lightweight WASAPI shared-mode PCM capture client (supports both loopback and microphone).
+    struct WasapiPcmCapture {
+        client: IAudioClient,
+        capture: IAudioCaptureClient,
+    }
+
+    impl WasapiPcmCapture {
+        unsafe fn try_open(loopback: bool) -> Option<Self> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let flow = if loopback { eRender } else { eCapture };
+            let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+
+            let wfx = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM_TAG,
+                nChannels: AUDIO_CHANNELS as u16,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * AUDIO_BLOCK_ALIGN,
+                nBlockAlign: AUDIO_BLOCK_ALIGN as u16,
+                wBitsPerSample: AUDIO_BITS_PER_SAMPLE as u16,
+                cbSize: 0,
+            };
+
+            let mut stream_flags =
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if loopback {
+                stream_flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+
+            // 100ms shared-mode ring buffer (1_000_000 in 100ns units)
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 1_000_000, 0, &wfx, None)
+                .ok()?;
+            let capture: IAudioCaptureClient = client.GetService().ok()?;
+            client.Start().ok()?;
+            Some(Self { client, capture })
+        }
+
+        unsafe fn drain_pcm_bytes(&self) -> Vec<u8> {
+            let mut out = Vec::new();
+            while let Ok(packet_frames) = self.capture.GetNextPacketSize() {
+                if packet_frames == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut flags: u32 = 0;
+                if self
+                    .capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+                let byte_len = (num_frames as usize) * (AUDIO_BLOCK_ALIGN as usize);
+                if byte_len > 0 {
+                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT_MASK) != 0 || data_ptr.is_null() {
+                        out.resize(out.len() + byte_len, 0u8);
+                    } else {
+                        let slice = std::slice::from_raw_parts(data_ptr, byte_len);
+                        out.extend_from_slice(slice);
+                    }
+                }
+                let _ = self.capture.ReleaseBuffer(num_frames);
+            }
+            out
+        }
+    }
+
+    impl Drop for WasapiPcmCapture {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.client.Stop();
+            }
+        }
+    }
 
     struct MfSessionGuard {
         com_initialized: bool,
@@ -850,6 +1029,68 @@ mod windows_impl {
         ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
     }
 
+    unsafe fn try_add_aac_audio_stream(writer: &IMFSinkWriter) -> MediaResult<u32> {
+        let aac_out: IMFMediaType = MFCreateMediaType()
+            .map_err(|e| MediaError::Recording(format!("audio out MFCreateMediaType failed: {e}")))?;
+        aac_out
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        aac_out
+            .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        let audio_stream_idx = writer
+            .AddStream(&aac_out)
+            .map_err(|e| MediaError::Recording(format!("audio AddStream failed: {e}")))?;
+
+        let pcm_in: IMFMediaType = MFCreateMediaType()
+            .map_err(|e| MediaError::Recording(format!("audio in MFCreateMediaType failed: {e}")))?;
+        pcm_in
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, AUDIO_BITS_PER_SAMPLE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, AUDIO_BLOCK_ALIGN)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        pcm_in
+            .SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                AUDIO_SAMPLE_RATE * AUDIO_BLOCK_ALIGN,
+            )
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        writer
+            .SetInputMediaType(audio_stream_idx, &pcm_in, None)
+            .map_err(|e| MediaError::Recording(format!("audio SetInputMediaType failed: {e}")))?;
+        Ok(audio_stream_idx)
+    }
+
     unsafe fn create_sink_writer_with_codec(
         output_path: &Path,
         width: u32,
@@ -857,7 +1098,8 @@ mod windows_impl {
         fps: u32,
         bitrate: u32,
         use_hevc: bool,
-    ) -> MediaResult<(IMFSinkWriter, u32)> {
+        enable_audio: bool,
+    ) -> MediaResult<(IMFSinkWriter, u32, Option<u32>)> {
         let mut attrs_opt: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs_opt, 1)
             .map_err(|e| MediaError::Recording(format!("MFCreateAttributes failed: {e}")))?;
@@ -934,15 +1176,21 @@ mod windows_impl {
                 MediaError::Recording(format!("IMFSinkWriter::SetInputMediaType failed: {e}"))
             })?;
 
+        let audio_stream_idx = if enable_audio {
+            Some(try_add_aac_audio_stream(&writer)?)
+        } else {
+            None
+        };
+
         writer
             .BeginWriting()
             .map_err(|e| MediaError::Recording(format!("IMFSinkWriter::BeginWriting failed: {e}")))?;
 
-        Ok((writer, stream_index))
+        Ok((writer, stream_index, audio_stream_idx))
     }
 
-    /// Creates a hardware-accelerated SinkWriter, gracefully falling back from HEVC to H.264
-    /// on Windows machines without Microsoft's paid HEVC Video Extensions installed.
+    /// Creates a hardware-accelerated SinkWriter with clean fallback across both HEVC -> H.264
+    /// and AAC audio -> video-only (avoiding half-configured audio streams on headless/driver-limited hosts).
     unsafe fn create_sink_writer(
         output_path: &Path,
         width: u32,
@@ -950,16 +1198,82 @@ mod windows_impl {
         fps: u32,
         bitrate: u32,
         use_hevc: bool,
-    ) -> MediaResult<(IMFSinkWriter, u32)> {
-        match create_sink_writer_with_codec(output_path, width, height, fps, bitrate, use_hevc) {
-            Ok(pair) => Ok(pair),
-            Err(hevc_err) if use_hevc => {
-                let _ = fs::remove_file(output_path);
-                create_sink_writer_with_codec(output_path, width, height, fps, bitrate, false)
-                    .map_err(|_| hevc_err)
-            }
-            Err(err) => Err(err),
+        enable_audio: bool,
+    ) -> MediaResult<(IMFSinkWriter, u32, Option<u32>)> {
+        let mut attempts: Vec<(bool, bool)> = vec![(use_hevc, enable_audio)];
+        if use_hevc {
+            attempts.push((false, enable_audio));
         }
+        if enable_audio {
+            attempts.push((use_hevc, false));
+            if use_hevc {
+                attempts.push((false, false));
+            }
+        }
+
+        let mut last_err: Option<MediaError> = None;
+        for (idx, (hevc_flag, audio_flag)) in attempts.into_iter().enumerate() {
+            if idx > 0 {
+                let _ = fs::remove_file(output_path);
+            }
+            match create_sink_writer_with_codec(
+                output_path,
+                width,
+                height,
+                fps,
+                bitrate,
+                hevc_flag,
+                audio_flag,
+            ) {
+                Ok(triple) => return Ok(triple),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| MediaError::Recording("IMFSinkWriter initialization failed".to_string())))
+    }
+
+    unsafe fn write_pcm_audio_sample(
+        writer: &IMFSinkWriter,
+        audio_stream_index: u32,
+        pcm_bytes: &[u8],
+        pts_hns: i64,
+    ) -> MediaResult<i64> {
+        let valid_len = (pcm_bytes.len() / (AUDIO_BLOCK_ALIGN as usize)) * (AUDIO_BLOCK_ALIGN as usize);
+        if valid_len == 0 {
+            return Ok(0);
+        }
+        let frames = (valid_len / (AUDIO_BLOCK_ALIGN as usize)) as i64;
+        let duration_hns = (frames * 10_000_000) / i64::from(AUDIO_SAMPLE_RATE);
+
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(valid_len as u32)
+            .map_err(|e| MediaError::Recording(format!("audio MFCreateMemoryBuffer failed: {e}")))?;
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        buffer
+            .Lock(&mut dst_ptr, None, None)
+            .map_err(|e| MediaError::Recording(format!("audio buffer Lock failed: {e}")))?;
+        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, valid_len);
+        dst_slice.copy_from_slice(&pcm_bytes[..valid_len]);
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(valid_len as u32)
+            .map_err(|e| MediaError::Recording(format!("audio SetCurrentLength failed: {e}")))?;
+
+        let sample: IMFSample = MFCreateSample()
+            .map_err(|e| MediaError::Recording(format!("audio MFCreateSample failed: {e}")))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleTime(pts_hns)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleDuration(duration_hns.max(1))
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        writer
+            .WriteSample(audio_stream_index, &sample)
+            .map_err(|e| MediaError::Recording(format!("audio WriteSample failed: {e}")))?;
+        Ok(duration_hns)
     }
 
     /// Writes an RGBA frame into an `IMFSample` formatted as top-down RGB32 (BGRA, positive stride).
@@ -1030,19 +1344,49 @@ mod windows_impl {
         elapsed_ms: Arc<AtomicU64>,
     ) -> MediaResult<VideoProbeInfo> {
         let _mf = MfSessionGuard::start()?;
-        let (writer, stream_index) =
-            unsafe { create_sink_writer(&output_path, out_w, out_h, fps, bitrate, use_hevc)? };
+        let loopback_cap = if config.record_system_audio {
+            unsafe { WasapiPcmCapture::try_open(true) }
+        } else {
+            None
+        };
+        let mic_cap = if config.record_microphone {
+            unsafe { WasapiPcmCapture::try_open(false) }
+        } else {
+            None
+        };
+        let wants_audio = loopback_cap.is_some() || mic_cap.is_some();
+
+        let (writer, stream_index, audio_stream_idx) = unsafe {
+            create_sink_writer(
+                &output_path,
+                out_w,
+                out_h,
+                fps,
+                bitrate,
+                use_hevc,
+                wants_audio,
+            )?
+        };
 
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let frame_dur_hns: i64 = 10_000_000 / i64::from(fps.max(1));
         let mut active_ms: i64 = 0;
         let mut frames_written: u64 = 0;
+        let mut audio_samples_written: u64 = 0;
+        let mut audio_pts_hns: i64 = 0;
         let mut last_tick = Instant::now();
         let display_opt = normalize_recording_display_id(config.display_id);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
             if paused_flag.load(Ordering::SeqCst) {
+                // Drain and discard WASAPI buffers during pause so audio stays synced on resume
+                if let Some(cap) = loopback_cap.as_ref() {
+                    let _ = unsafe { cap.drain_pcm_bytes() };
+                }
+                if let Some(cap) = mic_cap.as_ref() {
+                    let _ = unsafe { cap.drain_pcm_bytes() };
+                }
                 last_tick = Instant::now();
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -1068,16 +1412,53 @@ mod windows_impl {
                 frames_written = frames_written.saturating_add(1);
             }
 
+            if let Some(a_idx) = audio_stream_idx {
+                let sys_pcm = loopback_cap
+                    .as_ref()
+                    .map(|c| unsafe { c.drain_pcm_bytes() })
+                    .unwrap_or_default();
+                let mic_pcm = mic_cap
+                    .as_ref()
+                    .map(|c| unsafe { c.drain_pcm_bytes() })
+                    .unwrap_or_default();
+                let mixed = mix_pcm16_stereo_buffers(&sys_pcm, &mic_pcm);
+                if !mixed.is_empty() {
+                    let target_pts = audio_pts_hns.max((active_ms.saturating_sub(40)) * 10_000);
+                    if let Ok(dur_hns) =
+                        unsafe { write_pcm_audio_sample(&writer, a_idx, &mixed, target_pts) }
+                    {
+                        if dur_hns > 0 {
+                            audio_pts_hns = target_pts + dur_hns;
+                            audio_samples_written = audio_samples_written.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
             let spent = tick.elapsed();
             if spent < interval {
                 thread::sleep(interval - spent);
             }
         }
 
+        drop(loopback_cap);
+        drop(mic_cap);
+
         if frames_written == 0 {
             drop(writer);
             let _ = fs::remove_file(&output_path);
             return Err(MediaError::Recording("未录制到有效画面帧".to_string()));
+        }
+
+        // Prevent MF_E_SINK_NO_SAMPLES_PROCESSED (0xC00D4A44) on silent Windows desktops
+        // where WASAPI loopback delivered 0 packets before Finalize().
+        if let Some(a_idx) = audio_stream_idx {
+            if audio_samples_written == 0 {
+                let silent_pcm = vec![0u8; 1024 * (AUDIO_BLOCK_ALIGN as usize)];
+                if unsafe { write_pcm_audio_sample(&writer, a_idx, &silent_pcm, 0) }.is_ok() {
+                    audio_samples_written = 1;
+                }
+            }
         }
 
         unsafe {
@@ -1093,6 +1474,7 @@ mod windows_impl {
             width: out_w,
             height: out_h,
             file_size_bytes: size,
+            has_audio: audio_stream_idx.is_some() && audio_samples_written > 0,
         })
     }
 
@@ -1182,7 +1564,7 @@ mod windows_impl {
     /// falling back to a lightweight compressed-sample timestamp scan (zero RGB32 frame decoding).
     pub fn probe_video(input_path: &Path, file_size_bytes: u64) -> MediaResult<VideoProbeInfo> {
         let _mf = MfSessionGuard::start()?;
-        let (w, h, duration_ms) = unsafe {
+        let (w, h, duration_ms, has_audio) = unsafe {
             let wide = path_to_wide_null(input_path);
             let reader: IMFSourceReader =
                 MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(|e| {
@@ -1196,6 +1578,7 @@ mod windows_impl {
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .map_err(|e| MediaError::Probe(format!("GetUINT64 MF_MT_FRAME_SIZE failed: {e}")))?;
             let (raw_w, raw_h) = unpack_u32_pair(packed);
+            let has_audio_stream = reader.GetNativeMediaType(MF_FIRST_AUDIO_STREAM, 0).is_ok();
 
             let mut dur_ms: u64 = reader
                 .GetPresentationAttribute(MF_MEDIASOURCE_STREAM, &MF_PD_DURATION)
@@ -1233,7 +1616,7 @@ mod windows_impl {
                 }
                 dur_ms = (last_ts_hns.max(0) / 10_000) as u64;
             }
-            (raw_w.max(2), raw_h.max(2), dur_ms)
+            (raw_w.max(2), raw_h.max(2), dur_ms, has_audio_stream)
         };
 
         Ok(VideoProbeInfo {
@@ -1242,6 +1625,7 @@ mod windows_impl {
             width: w,
             height: h,
             file_size_bytes,
+            has_audio,
         })
     }
 
@@ -1348,8 +1732,8 @@ mod windows_impl {
     ) -> MediaResult<()> {
         let _mf = MfSessionGuard::start()?;
         let (reader, src_w, src_h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
-        let (writer, stream_index) =
-            unsafe { create_sink_writer(output_path, target_w, target_h, 30, bitrate, use_hevc)? };
+        let (writer, stream_index, _audio_idx) =
+            unsafe { create_sink_writer(output_path, target_w, target_h, 30, bitrate, use_hevc, false)? };
         let frame_dur_hns: i64 = 10_000_000 / 30;
 
         unsafe {
@@ -1401,5 +1785,16 @@ mod tests {
     fn recording_display_id_zero_maps_to_none_for_true_primary_monitor() {
         assert_eq!(normalize_recording_display_id(0), None);
         assert_eq!(normalize_recording_display_id(2), Some(2));
+    }
+
+    #[test]
+    fn pcm16_stereo_mixer_sums_and_clamps_without_overflow() {
+        let a = [20_000i16.to_le_bytes(), (-20_000i16).to_le_bytes()].concat();
+        let b = [20_000i16.to_le_bytes(), (-20_000i16).to_le_bytes()].concat();
+        let mixed = mix_pcm16_stereo_buffers(&a, &b);
+        let chunks = mixed.as_chunks::<2>().0;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(i16::from_le_bytes(chunks[0]), i16::MAX);
+        assert_eq!(i16::from_le_bytes(chunks[1]), i16::MIN);
     }
 }

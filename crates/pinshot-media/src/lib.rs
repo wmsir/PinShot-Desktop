@@ -3,20 +3,26 @@ pub mod native_engine;
 pub mod presets;
 
 use pinshot_core::types::{
-    FfmpegPluginStatus, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
+    FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig, RecordingConfig, RectArea,
+    VideoTranscodeProfile,
 };
 use pinshot_platform::RgbaFrame;
 use std::path::{Path, PathBuf};
 
-pub use ffmpeg_plugin::{compute_file_sha256, FfmpegPluginManager};
+pub use ffmpeg_plugin::{
+    build_atempo_filter_chain, build_trim_speed_args, compute_file_sha256,
+    detect_system_ffmpeg_candidates, parse_ffmpeg_version_output, FfmpegPluginManager,
+};
 pub use native_engine::{
-    convert_video_to_gif_native, extract_cover_rgba_native, probe_video_native,
-    start_native_video_recording, start_region_gif_recording, transcode_mp4_native,
-    ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult, VideoProbeInfo,
+    convert_video_segment_to_gif_native, convert_video_to_gif_native, extract_cover_rgba_native,
+    mix_pcm16_stereo_buffers, probe_video_native, start_native_video_recording,
+    start_region_gif_recording, transcode_mp4_native, ActiveGifRecorder, ActiveVideoRecorder,
+    MediaError, MediaResult, VideoProbeInfo,
 };
 pub use presets::{
-    compute_gif_sample_timestamps_ms, compute_transcode_spec, format_file_size_label,
-    resize_rgba_bilinear, resolve_recording_spec, ResolvedRecordingSpec, TranscodeSpec,
+    compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
+    format_file_size_label, resize_rgba_bilinear, resolve_recording_spec, ResolvedRecordingSpec,
+    TranscodeSpec,
 };
 
 /// Unified facade dispatching seamlessly between the zero-FFmpeg OS-native hardware engine
@@ -35,6 +41,14 @@ impl MediaEngineManager {
 
     pub fn ffmpeg_status(&self) -> FfmpegPluginStatus {
         self.ffmpeg.get_status()
+    }
+
+    pub fn detect_system_ffmpeg(&self) -> Vec<FfmpegDetectedCandidate> {
+        detect_system_ffmpeg_candidates()
+    }
+
+    pub fn enable_system_ffmpeg(&self, binary_path: &Path) -> MediaResult<FfmpegPluginStatus> {
+        self.ffmpeg.enable_system_binary(binary_path)
     }
 
     pub fn install_ffmpeg_plugin(
@@ -92,6 +106,18 @@ impl MediaEngineManager {
         convert_video_to_gif_native(input_path, output_path, max_seconds, fps, max_width)
     }
 
+    pub fn convert_video_segment_to_gif(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        fps: u32,
+        max_width: u32,
+    ) -> MediaResult<(PathBuf, u32, u32, usize)> {
+        convert_video_segment_to_gif_native(input_path, output_path, start_sec, end_sec, fps, max_width)
+    }
+
     /// Dispatches standard MP4 compression (720p/H.264/H.265) to OS-native hardware engine
     /// and advanced formats (WebM VP9 / MP3 audio extract) to the optional FFmpeg plugin.
     pub fn transcode_video(
@@ -128,8 +154,9 @@ impl MediaEngineManager {
         start_sec: f64,
         end_sec: Option<f64>,
         speed_factor: f64,
+        has_audio: bool,
     ) -> MediaResult<PathBuf> {
         self.ffmpeg
-            .trim_and_speed_video(input_path, output_path, start_sec, end_sec, speed_factor)
+            .trim_and_speed_video(input_path, output_path, start_sec, end_sec, speed_factor, has_audio)
     }
 }

@@ -13,6 +13,7 @@
   import VideoPreviewView from './views/VideoPreviewView.svelte';
   import OcrResultView from './views/OcrResultView.svelte';
   import PaywallView from './views/PaywallView.svelte';
+  import ToastView from './views/ToastView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -74,6 +75,8 @@
   <OcrResultView />
 {:else if activeView === 'paywall'}
   <PaywallView />
+{:else if activeView === 'toast'}
+  <ToastView />
 {:else}
   <DashboardView />
 {/if}

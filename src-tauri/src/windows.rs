@@ -1,4 +1,10 @@
-use pinshot_core::{CaptureSessionData, DisplayTargetInfo, PinWindowMeta};
+use crate::state::AppState;
+use pinshot_core::{CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -12,6 +18,7 @@ pub const WINDOW_SCROLL_HUD: &str = "scroll-hud";
 pub const WINDOW_VIDEO_PREVIEW: &str = "video-preview";
 pub const WINDOW_OCR_RESULT: &str = "ocr-result";
 pub const WINDOW_PAYWALL: &str = "paywall";
+pub const WINDOW_TOAST: &str = "toast";
 
 /// Pre-warms a hidden transparent always-on-top fullscreen capture overlay window at startup
 /// so pressing the screenshot hotkey activates in <40ms without WebView cold-boot lag.
@@ -259,4 +266,144 @@ pub fn open_paywall_window(app: &AppHandle) -> Result<(), String> {
         true,
         false,
     )
+}
+
+pub fn is_main_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window(WINDOW_MAIN)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Pre-warms a hidden transparent non-focusable corner toast window at startup so background
+/// notifications appear immediately without cold-boot WebView listener races.
+pub fn prewarm_toast_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_TOAST).is_some() {
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
+        app,
+        WINDOW_TOAST,
+        WebviewUrl::App("index.html?view=toast".into()),
+    )
+    .title("瞬贴 PinShot Toast")
+    .inner_size(320.0, 76.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false)
+    .focusable(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to pre-warm toast window: {e}"))?;
+    let _ = win.set_ignore_cursor_events(true);
+    Ok(())
+}
+
+/// Shows a non-focus-stealing bottom-right desktop toast notification that auto-hides after 2.2s.
+pub fn show_corner_toast(
+    app: &AppHandle,
+    generation: Arc<AtomicU64>,
+    payload: &CornerToastPayload,
+) -> Result<(), String> {
+    let toast_w_logical = 320.0_f64;
+    let toast_h_logical = 76.0_f64;
+
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_TOAST) {
+        existing
+    } else {
+        // Encode initial payload into URL query params so cold-booted ToastView renders immediately
+        // without missing the first 'toast-show' event before mount.
+        let url = format!(
+            "index.html?view=toast&title={}&subtitle={}&kind={}",
+            encode_query_component(&payload.title),
+            encode_query_component(&payload.subtitle),
+            encode_query_component(&payload.kind),
+        );
+        WebviewWindowBuilder::new(app, WINDOW_TOAST, WebviewUrl::App(url.into()))
+            .title("瞬贴 PinShot Toast")
+            .inner_size(toast_w_logical, toast_h_logical)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .focusable(false)
+            .visible(false)
+            .build()
+            .map_err(|e| format!("failed to create toast window: {e}"))?
+    };
+
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_always_on_top(true);
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let scale = monitor.scale_factor().max(0.5);
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let toast_w_px = (toast_w_logical * scale).round() as i32;
+        let toast_h_px = (toast_h_logical * scale).round() as i32;
+        let margin_x = (20.0 * scale).round() as i32;
+        let margin_y = (64.0 * scale).round() as i32;
+        let x = mon_pos.x + (mon_size.width as i32) - toast_w_px - margin_x;
+        let y = mon_pos.y + (mon_size.height as i32) - toast_h_px - margin_y;
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+
+    let _ = win.show();
+    let _ = app.emit("toast-show", payload);
+
+    let seq = generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let app_clone = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2200));
+        if generation.load(Ordering::SeqCst) == seq {
+            if let Some(w) = app_clone.get_webview_window(WINDOW_TOAST) {
+                let _ = w.hide();
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Displays a subtle corner toast when background tray actions complete while `main` is hidden.
+pub fn maybe_show_tray_toast(
+    app: &AppHandle,
+    state: &AppState,
+    title: &str,
+    subtitle: &str,
+    kind: &str,
+) {
+    let enabled = state
+        .settings
+        .lock()
+        .map(|s| s.show_corner_toast)
+        .unwrap_or(true);
+    if !enabled || is_main_window_visible(app) {
+        return;
+    }
+    let payload = CornerToastPayload {
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        kind: kind.to_string(),
+    };
+    let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
 }

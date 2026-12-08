@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 export const DEVELOPER_LEGAL_ENTITY = '包头市青山区精诚科创网络科技工作室';
 export const DEVELOPER_CREDIT_CODE = '92150204MA7N301753';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
@@ -183,6 +183,8 @@ export interface VideoExportSession {
   videoPath: string;
   coverPath: string;
   coverFrameId: string;
+  mediaId: string;
+  hasAudio: boolean;
   codecPreset: VideoCodecPreset;
   width: number;
   height: number;
@@ -192,6 +194,22 @@ export interface VideoExportSession {
   transcoding: boolean;
   transcodeProgress: number;
   transcodeLabel: string;
+}
+
+export interface VideoSegmentRequest {
+  videoPath: string;
+  startSec: number;
+  endSec: number;
+  fps: number;
+  maxWidthPx: number;
+}
+
+export interface VideoTrimSpeedRequest {
+  videoPath: string;
+  startSec: number;
+  endSec: number;
+  speedMultiplier: number;
+  targetPath?: string;
 }
 
 export interface GifRecordingConfig {
@@ -238,6 +256,12 @@ export interface ScrollStitchProgress {
   autoScrollActive: boolean;
 }
 
+export interface FfmpegDetectedCandidate {
+  path: string;
+  versionLine: string;
+  source: string;
+}
+
 export interface FfmpegPluginStatus {
   installed: boolean;
   binaryPath: string;
@@ -245,6 +269,8 @@ export interface FfmpegPluginStatus {
   sha256: string;
   verified: boolean;
   capabilities: string[];
+  detectedSystemCandidates: FfmpegDetectedCandidate[];
+  sourceKind: string;
 }
 
 export interface OcrTextBlock {
@@ -494,6 +520,21 @@ export interface HotkeyBinding {
   conflictMessage: string;
 }
 
+export interface HotkeyRegistrationReport {
+  action: HotkeyAction;
+  shortcut: string;
+  registered: boolean;
+  conflictMessage?: string;
+}
+
+export type ToastPosition = 'bottom_right' | 'bottom_left' | 'top_right' | 'top_left';
+
+export interface CornerToastPayload {
+  title: string;
+  subtitle: string;
+  kind: string;
+}
+
 export interface AppSettings {
   exportFormat: ImageExportFormat;
   jpegQuality: number;
@@ -505,6 +546,7 @@ export interface AppSettings {
   trayLeftClickAction: TrayLeftClickAction;
   showMagnifier: boolean;
   playShutterSound: boolean;
+  showCornerToast: boolean;
   maxScrollHeightPx: number;
   recordingFps: number;
   recordingWidth: number;
@@ -598,7 +640,8 @@ export function createDefaultAppSettings(): AppSettings {
     launchAtStartup: false,
     trayLeftClickAction: 'capture',
     showMagnifier: true,
-    playShutterSound: false,
+    playShutterSound: true,
+    showCornerToast: true,
     maxScrollHeightPx: DEFAULT_MAX_SCROLL_HEIGHT_PX,
     recordingFps: 30,
     recordingWidth: 1920,

@@ -17,7 +17,9 @@
     createPinGroup,
     deactivateLicenseKey,
     deleteHistoryItem,
+    detectSystemFfmpeg,
     dismissRatingPrompt,
+    enableSystemFfmpeg,
     exitApplication,
     frameUrl,
     getActiveQrResult,
@@ -25,6 +27,7 @@
     getColorSwatches,
     getEntitlementStatus,
     getFfmpegPluginStatus,
+    getHotkeyStatuses,
     getLocalFunnelMetrics,
     getPlatformPermissions,
     getPrivacyConsent,
@@ -43,7 +46,9 @@
     pinHistoryItem,
     reAnnotatePin,
     reEditHistoryItem,
+    rebindHotkeys,
     requestScreenCapturePermission,
+    resetDefaultHotkeys,
     resolveSaveTargetPath,
     runOcrOnFrame,
     saveAppSettings,
@@ -77,6 +82,8 @@
     type EntitlementStatus,
     type FfmpegPluginStatus,
     type HotkeyAction,
+    type HotkeyBinding,
+    type HotkeyRegistrationReport,
     type LocalFunnelMetrics,
     type MultiStitchDirection,
     type PinGroupInfo,
@@ -114,6 +121,8 @@
     sha256: '',
     verified: false,
     capabilities: [],
+    detectedSystemCandidates: [],
+    sourceKind: 'none',
   });
   let permissions = $state<PlatformPermissions>({
     screenCaptureGranted: true,
@@ -137,6 +146,8 @@
   let showOnboarding = $state(false);
   let stitching = $state(false);
   let installingFfmpeg = $state(false);
+  let detectingFfmpeg = $state(false);
+  let hotkeyReports = $state<HotkeyRegistrationReport[]>([]);
   let activatingLicense = $state(false);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -171,6 +182,7 @@
       ff,
       perms,
       metrics,
+      hkReports,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -184,6 +196,7 @@
       getFfmpegPluginStatus(),
       getPlatformPermissions(),
       getLocalFunnelMetrics(),
+      getHotkeyStatuses(),
     ]);
 
     settings = st;
@@ -200,6 +213,7 @@
     ffmpegStatus = ff;
     permissions = perms;
     funnelMetrics = metrics;
+    hotkeyReports = hkReports;
   }
 
   onMount(() => {
@@ -249,6 +263,9 @@
           if (disposed) return;
           settings = await getAppSettings();
           if (!disposed) applyThemePreference(settings.themeMode);
+        }),
+        subscribeEvent('hotkeys-updated', async () => {
+          if (!disposed) hotkeyReports = await getHotkeyStatuses();
         }),
         subscribeEvent('privacy-consent-updated', async () => {
           if (!disposed) consent = await getPrivacyConsent();
@@ -370,18 +387,30 @@
     try {
       const updated = await updateHotkeyBinding(action, shortcut, enabled);
       settings = { ...settings, hotkeys: updated };
+      hotkeyReports = await getHotkeyStatuses();
       notify('全局快捷键已更新');
     } catch (err) {
       notify(`快捷键更新失败：${errText(err)}`);
     }
   }
 
+  async function handleRebindHotkeys(bindings: HotkeyBinding[]): Promise<void> {
+    try {
+      const reports = await rebindHotkeys(bindings);
+      hotkeyReports = reports;
+      settings = await getAppSettings();
+      const conflicts = reports.filter((r) => r.conflictMessage).length;
+      notify(conflicts > 0 ? `快捷键已保存（有 ${conflicts} 项冲突请检查）` : '全局快捷键已实时生效');
+    } catch (err) {
+      notify(`重绑快捷键失败：${errText(err)}`);
+    }
+  }
+
   async function handleResetHotkeys(): Promise<void> {
     try {
-      const defaults = createDefaultAppSettings().hotkeys;
-      const next = { ...settings, hotkeys: defaults };
-      settings = await saveAppSettings(next);
-      notify('已恢复默认全局快捷键');
+      hotkeyReports = await resetDefaultHotkeys();
+      settings = await getAppSettings();
+      notify('已恢复并重新注册默认全局快捷键');
     } catch (err) {
       notify(errText(err));
     }
@@ -440,6 +469,35 @@
     }
     pins = await listPins();
     notify(`已关闭本组 ${targets.length} 张贴图`);
+  }
+
+  async function handleDetectSystemFfmpeg(): Promise<void> {
+    detectingFfmpeg = true;
+    try {
+      const candidates = await detectSystemFfmpeg();
+      ffmpegStatus = { ...ffmpegStatus, detectedSystemCandidates: candidates };
+      notify(
+        candidates.length > 0
+          ? `检测到 ${candidates.length} 个本机可用 FFmpeg`
+          : '未在 PATH / Homebrew / Winget 中检测到本机 FFmpeg，可手动导入插件'
+      );
+    } catch (err) {
+      notify(`检测本机 FFmpeg 失败：${errText(err)}`);
+    } finally {
+      detectingFfmpeg = false;
+    }
+  }
+
+  async function handleEnableSystemFfmpeg(binaryPath: string): Promise<void> {
+    installingFfmpeg = true;
+    try {
+      ffmpegStatus = await enableSystemFfmpeg(binaryPath);
+      notify('已启用本机 FFmpeg，专业裁剪/倍速与 WebM/MP3 已解锁');
+    } catch (err) {
+      notify(`启用本机 FFmpeg 失败：${errText(err)}`);
+    } finally {
+      installingFfmpeg = false;
+    }
   }
 
   async function handleInstallFfmpeg(source: string, sha256: string): Promise<void> {
@@ -977,11 +1035,16 @@
       <SettingsTab
         {settings}
         {ffmpegStatus}
+        {hotkeyReports}
         {installingFfmpeg}
+        {detectingFfmpeg}
         onUpdateSettings={handleUpdateSettings}
         onUpdateHotkey={handleUpdateHotkey}
+        onRebindHotkeys={handleRebindHotkeys}
         onResetHotkeys={handleResetHotkeys}
         onInstallFfmpeg={handleInstallFfmpeg}
+        onDetectSystemFfmpeg={handleDetectSystemFfmpeg}
+        onEnableSystemFfmpeg={handleEnableSystemFfmpeg}
         onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
         onCheckUpdate={() => {

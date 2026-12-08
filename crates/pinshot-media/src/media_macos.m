@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -21,16 +22,111 @@ static void pinshot_media_write_err(char *err_buf, size_t err_len, NSString *mes
     err_buf[err_len - 1] = '\0';
 }
 
+@class PinShotMacAudioDelegate;
+
 @interface PinShotMacRecorder : NSObject
 @property (nonatomic, strong) AVAssetWriter *writer;
 @property (nonatomic, strong) AVAssetWriterInput *videoInput;
 @property (nonatomic, strong) AVAssetWriterInputPixelBufferAdaptor *adaptor;
+@property (nonatomic, strong) AVAssetWriterInput *audioInput;
+@property (nonatomic, strong) AVCaptureSession *captureSession;
+@property (nonatomic, strong) PinShotMacAudioDelegate *audioDelegate;
+@property (nonatomic, strong) dispatch_queue_t audioQueue;
 @property (nonatomic, assign) uint32_t width;
 @property (nonatomic, assign) uint32_t height;
-@property (nonatomic, assign) BOOL started;
+@property (atomic, assign) BOOL started;
+@property (atomic, assign) BOOL paused;
+@property (atomic, assign) BOOL finishing;
+@property (atomic, assign) BOOL hasAudio;
+@property (atomic, assign) BOOL audioSampleAppended;
+@property (atomic, assign) int64_t latestVideoPtsMs;
+@property (nonatomic, assign) CMTime lastAudioEndPts;
 @end
 
 @implementation PinShotMacRecorder
+@end
+
+@interface PinShotMacAudioDelegate : NSObject <AVCaptureAudioDataOutputSampleBufferDelegate>
+@property (nonatomic, weak) PinShotMacRecorder *recorder;
+@end
+
+@implementation PinShotMacAudioDelegate
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    (void)connection;
+    PinShotMacRecorder *rec = self.recorder;
+    if (rec == nil) {
+        return;
+    }
+
+    @synchronized(rec) {
+        if (rec.finishing || !rec.started || rec.paused || rec.audioInput == nil) {
+            return;
+        }
+        if (rec.writer.status != AVAssetWriterStatusWriting || !rec.audioInput.isReadyForMoreMediaData) {
+            return;
+        }
+
+        CMItemCount count = 0;
+        if (CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, 0, NULL, &count) != noErr || count <= 0) {
+            return;
+        }
+        CMSampleTimingInfo *timing = (CMSampleTimingInfo *)calloc((size_t)count, sizeof(CMSampleTimingInfo));
+        if (timing == NULL) {
+            return;
+        }
+        if (CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, count, timing, &count) != noErr) {
+            free(timing);
+            return;
+        }
+
+        CMTime videoPts = CMTimeMake(rec.latestVideoPtsMs, 1000);
+        CMTime startPts = videoPts;
+        if (CMTIME_IS_VALID(rec.lastAudioEndPts) && CMTimeCompare(rec.lastAudioEndPts, startPts) > 0) {
+            startPts = rec.lastAudioEndPts;
+        }
+
+        CMTime origFirstPts = timing[0].presentationTimeStamp;
+        for (CMItemCount i = 0; i < count; i++) {
+            CMTime relOffset = kCMTimeZero;
+            if (CMTIME_IS_VALID(origFirstPts) && CMTIME_IS_VALID(timing[i].presentationTimeStamp)) {
+                relOffset = CMTimeSubtract(timing[i].presentationTimeStamp, origFirstPts);
+                if (CMTimeCompare(relOffset, kCMTimeZero) < 0) {
+                    relOffset = kCMTimeZero;
+                }
+            }
+            timing[i].presentationTimeStamp = CMTimeAdd(startPts, relOffset);
+            timing[i].decodeTimeStamp = kCMTimeInvalid;
+        }
+
+        CMSampleBufferRef retimed = NULL;
+        OSStatus copyStatus = CMSampleBufferCreateCopyWithNewTiming(
+            kCFAllocatorDefault,
+            sampleBuffer,
+            count,
+            timing,
+            &retimed
+        );
+        free(timing);
+
+        if (copyStatus == noErr && retimed != NULL) {
+            if ([rec.audioInput appendSampleBuffer:retimed]) {
+                CMTime bufDur = CMSampleBufferGetDuration(retimed);
+                if (!CMTIME_IS_VALID(bufDur) || CMTimeCompare(bufDur, kCMTimeZero) <= 0) {
+                    CMItemCount numSamples = CMSampleBufferGetNumSamples(retimed);
+                    bufDur = numSamples > 0 ? CMTimeMake((int64_t)numSamples, 48000) : CMTimeMake(21, 1000);
+                }
+                rec.lastAudioEndPts = CMTimeAdd(startPts, bufDur);
+                rec.audioSampleAppended = YES;
+            }
+            CFRelease(retimed);
+        }
+    }
+}
+
 @end
 
 void *pinshot_macos_recorder_create(
@@ -40,10 +136,15 @@ void *pinshot_macos_recorder_create(
     uint32_t fps,
     uint32_t bitrate,
     bool use_hevc,
+    bool record_microphone,
+    bool *out_has_audio,
     char *err_buf,
     size_t err_len
 ) {
     @autoreleasepool {
+        if (out_has_audio != NULL) {
+            *out_has_audio = false;
+        }
         if (output_path == NULL || width < 2 || height < 2) {
             pinshot_media_write_err(err_buf, err_len, @"Invalid recorder arguments");
             return NULL;
@@ -100,11 +201,6 @@ void *pinshot_macos_recorder_create(
             [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
                                                                              sourcePixelBufferAttributes:pixelAttrs];
 
-        if (![writer startWriting]) {
-            pinshot_media_write_err(err_buf, err_len, writer.error.localizedDescription ?: @"AVAssetWriter startWriting failed");
-            return NULL;
-        }
-
         PinShotMacRecorder *rec = [[PinShotMacRecorder alloc] init];
         rec.writer = writer;
         rec.videoInput = input;
@@ -112,7 +208,80 @@ void *pinshot_macos_recorder_create(
         rec.width = width;
         rec.height = height;
         rec.started = NO;
+        rec.paused = NO;
+        rec.finishing = NO;
+        rec.hasAudio = NO;
+        rec.audioSampleAppended = NO;
+        rec.latestVideoPtsMs = 0;
+        rec.lastAudioEndPts = kCMTimeInvalid;
+
+        // Optional hardware AAC microphone capture (gracefully degrades to video-only on headless/denied mic)
+        if (record_microphone) {
+            BOOL micAllowed = YES;
+            if (@available(macOS 10.14, *)) {
+                micAllowed = ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized);
+            }
+            if (micAllowed) {
+                AVCaptureDevice *micDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+                NSError *micErr = nil;
+                AVCaptureDeviceInput *micInput = micDevice != nil
+                    ? [AVCaptureDeviceInput deviceInputWithDevice:micDevice error:&micErr]
+                    : nil;
+                if (micInput != nil) {
+                    NSDictionary *audioSettings = @{
+                        AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                        AVNumberOfChannelsKey: @(2),
+                        AVSampleRateKey: @(48000),
+                        AVEncoderBitRateKey: @(128000)
+                    };
+                    AVAssetWriterInput *audioInput =
+                        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+                    audioInput.expectsMediaDataInRealTime = YES;
+                    if ([writer canAddInput:audioInput]) {
+                        AVCaptureSession *session = [[AVCaptureSession alloc] init];
+                        AVCaptureAudioDataOutput *audioOut = [[AVCaptureAudioDataOutput alloc] init];
+                        if ([session canAddInput:micInput] && [session canAddOutput:audioOut]) {
+                            [session addInput:micInput];
+                            [session addOutput:audioOut];
+                            dispatch_queue_t q = dispatch_queue_create("cn.fwpt.pinshot.audio", DISPATCH_QUEUE_SERIAL);
+                            PinShotMacAudioDelegate *delegate = [[PinShotMacAudioDelegate alloc] init];
+                            delegate.recorder = rec;
+                            [audioOut setSampleBufferDelegate:delegate queue:q];
+
+                            [writer addInput:audioInput];
+                            rec.audioInput = audioInput;
+                            rec.captureSession = session;
+                            rec.audioDelegate = delegate;
+                            rec.audioQueue = q;
+                            rec.hasAudio = YES;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (![writer startWriting]) {
+            pinshot_media_write_err(err_buf, err_len, writer.error.localizedDescription ?: @"AVAssetWriter startWriting failed");
+            return NULL;
+        }
+
+        if (rec.captureSession != nil) {
+            [rec.captureSession startRunning];
+        }
+        if (out_has_audio != NULL) {
+            *out_has_audio = rec.hasAudio ? true : false;
+        }
         return (__bridge_retained void *)rec;
+    }
+}
+
+void pinshot_macos_recorder_set_paused(void *handle, bool paused) {
+    if (handle == NULL) {
+        return;
+    }
+    PinShotMacRecorder *rec = (__bridge PinShotMacRecorder *)handle;
+    @synchronized(rec) {
+        rec.paused = paused ? YES : NO;
     }
 }
 
@@ -140,9 +309,12 @@ int pinshot_macos_recorder_append_rgba(
         }
 
         CMTime pts = CMTimeMake(pts_ms >= 0 ? pts_ms : 0, 1000);
-        if (!rec.started) {
-            [rec.writer startSessionAtSourceTime:pts];
-            rec.started = YES;
+        @synchronized(rec) {
+            rec.latestVideoPtsMs = pts_ms >= 0 ? pts_ms : 0;
+            if (!rec.started) {
+                [rec.writer startSessionAtSourceTime:pts];
+                rec.started = YES;
+            }
         }
 
         CVPixelBufferPoolRef pool = rec.adaptor.pixelBufferPool;
@@ -206,18 +378,33 @@ int pinshot_macos_recorder_append_rgba(
     }
 }
 
-int pinshot_macos_recorder_finish(void *handle, char *err_buf, size_t err_len) {
+int pinshot_macos_recorder_finish(void *handle, bool *out_has_audio, char *err_buf, size_t err_len) {
     @autoreleasepool {
+        if (out_has_audio != NULL) {
+            *out_has_audio = false;
+        }
         if (handle == NULL) {
             return 0;
         }
         PinShotMacRecorder *rec = (__bridge_transfer PinShotMacRecorder *)handle;
+        @synchronized(rec) {
+            rec.finishing = YES;
+        }
+        if (rec.captureSession != nil) {
+            [rec.captureSession stopRunning];
+        }
+        if (rec.audioQueue != nil) {
+            dispatch_sync(rec.audioQueue, ^{});
+        }
         if (!rec.started) {
             [rec.writer cancelWriting];
             pinshot_media_write_err(err_buf, err_len, @"未录制到有效画面帧");
             return -3;
         }
         [rec.videoInput markAsFinished];
+        if (rec.audioInput != nil) {
+            [rec.audioInput markAsFinished];
+        }
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [rec.writer finishWritingWithCompletionHandler:^{
@@ -232,6 +419,9 @@ int pinshot_macos_recorder_finish(void *handle, char *err_buf, size_t err_len) {
             pinshot_media_write_err(err_buf, err_len, rec.writer.error.localizedDescription ?: @"AVAssetWriter did not complete");
             return -2;
         }
+        if (out_has_audio != NULL) {
+            *out_has_audio = (rec.hasAudio && rec.audioSampleAppended) ? true : false;
+        }
         return 0;
     }
 }
@@ -242,6 +432,15 @@ void pinshot_macos_recorder_cancel(void *handle) {
             return;
         }
         PinShotMacRecorder *rec = (__bridge_transfer PinShotMacRecorder *)handle;
+        @synchronized(rec) {
+            rec.finishing = YES;
+        }
+        if (rec.captureSession != nil) {
+            [rec.captureSession stopRunning];
+        }
+        if (rec.audioQueue != nil) {
+            dispatch_sync(rec.audioQueue, ^{});
+        }
         [rec.writer cancelWriting];
     }
 }
@@ -250,7 +449,8 @@ int pinshot_macos_probe_video(
     const char *input_path,
     uint64_t *out_duration_ms,
     uint32_t *out_width,
-    uint32_t *out_height
+    uint32_t *out_height,
+    bool *out_has_audio
 ) {
     @autoreleasepool {
         if (input_path == NULL) {
@@ -276,6 +476,10 @@ int pinshot_macos_probe_video(
             if (out_height != NULL) {
                 *out_height = (uint32_t)fabs(natural.height);
             }
+        }
+        if (out_has_audio != NULL) {
+            NSArray<AVAssetTrack *> *audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+            *out_has_audio = (audioTracks.count > 0) ? true : false;
         }
         return 0;
     }

@@ -351,6 +351,13 @@ pub fn complete_capture_action(
             );
             state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "截图已复制",
+                "已写入系统剪贴板，可直接粘贴使用",
+                "success",
+            );
             let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "copy".to_string(),
@@ -374,6 +381,13 @@ pub fn complete_capture_action(
             );
             state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "截图已保存",
+                &saved_path,
+                "success",
+            );
             let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "save".to_string(),
@@ -413,6 +427,13 @@ pub fn complete_capture_action(
                 }
                 state.increment_completed_capture_count();
                 windows::hide_overlay_window(&app);
+                windows::maybe_show_tray_toast(
+                    &app,
+                    &state,
+                    "贴图已更新",
+                    "二次标注已同步更新原置顶贴图",
+                    "success",
+                );
                 let _ = app.emit("history-updated", true);
                 return Ok(CaptureActionResponse {
                     action: "pin".to_string(),
@@ -469,6 +490,13 @@ pub fn complete_capture_action(
             }
             state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "已置顶贴图",
+                "贴图已悬浮置顶，滚轮缩放 / 右键操作",
+                "success",
+            );
             let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
@@ -510,6 +538,13 @@ pub fn complete_capture_action(
             state.increment_completed_capture_count();
             windows::hide_overlay_window(&app);
             windows::open_ocr_result_window(&app)?;
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "离线 OCR 识别完成",
+                "文字已提取并在独立窗口打开",
+                "info",
+            );
             let _ = app.emit("history-updated", true);
             Ok(CaptureActionResponse {
                 action: "ocr".to_string(),

@@ -176,7 +176,15 @@ pub fn pin_from_clipboard(
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
                 .insert_pinned(frame, "pin");
-            create_and_open_pin(&app, &state, frame_id, w, h, None, false, None)
+            let meta = create_and_open_pin(&app, &state, frame_id, w, h, None, false, None)?;
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "剪贴板图片已贴图",
+                "滚轮缩放 / Ctrl+滚轮调节透明度",
+                "success",
+            );
+            Ok(meta)
         }
         ClipboardPayload::Text(text) => {
             let frame = render_text_card_rgba(&text);
@@ -186,7 +194,15 @@ pub fn pin_from_clipboard(
                 .lock()
                 .map_err(|_| "frame store lock poisoned".to_string())?
                 .insert_pinned(frame, "pin_text");
-            create_and_open_pin(&app, &state, frame_id, w, h, None, true, Some(text))
+            let meta = create_and_open_pin(&app, &state, frame_id, w, h, None, true, Some(text))?;
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "剪贴板文本已贴图",
+                "便签卡片已置顶，支持一键复制原文",
+                "success",
+            );
+            Ok(meta)
         }
         ClipboardPayload::Empty => Err("系统剪贴板中没有可贴图的图片或文本".to_string()),
     }

@@ -21,14 +21,17 @@ import {
   type CaptureMode,
   type CaptureSessionData,
   type ColorSwatchItem,
+  type CornerToastPayload,
   type DisplayTargetInfo,
   type EntitlementStatus,
   type FeatureTierSpec,
+  type FfmpegDetectedCandidate,
   type FfmpegPluginStatus,
   type GifRecordingConfig,
   type GifRecordingState,
   type HotkeyAction,
   type HotkeyBinding,
+  type HotkeyRegistrationReport,
   type LocalFunnelMetrics,
   type MultiStitchOptions,
   type OcrResultData,
@@ -44,7 +47,9 @@ import {
   type RectArea,
   type ScrollStitchProgress,
   type VideoExportSession,
+  type VideoSegmentRequest,
   type VideoTranscodeProfile,
+  type VideoTrimSpeedRequest,
 } from './types';
 
 export interface CaptureActionResponse {
@@ -85,6 +90,23 @@ export function frameUrl(frameId: string, forceWindows?: boolean): string {
   return isWin
     ? `http://pinshot.localhost/frame/${encoded}`
     : `pinshot://localhost/frame/${encoded}`;
+}
+
+/**
+ * Zero-copy HTTP 206 Byte-Range media URI served by Rust `pinshot://` protocol (`/media/<id>`).
+ * Uses `http://pinshot.localhost/media/<id>` on Windows WebView2 and
+ * `pinshot://localhost/media/<id>` on macOS WKWebView / Linux WebKitGTK.
+ */
+export function mediaUrl(mediaId: string, forceWindows?: boolean): string {
+  if (!mediaId) return '';
+  const isWin =
+    forceWindows !== undefined
+      ? forceWindows
+      : typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const encoded = encodeURIComponent(mediaId);
+  return isWin
+    ? `http://pinshot.localhost/media/${encoded}`
+    : `pinshot://localhost/media/${encoded}`;
 }
 
 export async function subscribeEvent<T>(
@@ -526,6 +548,43 @@ export async function convertActiveVideoToGif(
   });
 }
 
+export async function extractVideoCoverAt(params: {
+  videoPath?: string | null;
+  timeMs: number;
+  pinAfter?: boolean | null;
+  targetPath?: string | null;
+}): Promise<string> {
+  return invoke<string>('extract_video_cover_at', {
+    videoPath: params.videoPath ?? null,
+    timeMs: Math.max(0, Math.round(params.timeMs)),
+    pinAfter: params.pinAfter ?? null,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+export async function convertVideoSegmentToGif(
+  request: VideoSegmentRequest,
+  targetPath?: string
+): Promise<string> {
+  return invoke<string>('convert_video_segment_to_gif', {
+    request,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function trimSpeedVideoWithFfmpeg(request: VideoTrimSpeedRequest): Promise<string> {
+  return invoke<string>('trim_speed_video_with_ffmpeg', { request });
+}
+
+export async function detectSystemFfmpeg(): Promise<FfmpegDetectedCandidate[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<FfmpegDetectedCandidate[]>('detect_system_ffmpeg');
+}
+
+export async function enableSystemFfmpeg(binaryPath: string): Promise<FfmpegPluginStatus> {
+  return invoke<FfmpegPluginStatus>('enable_system_ffmpeg', { binaryPath });
+}
+
 export async function getFfmpegPluginStatus(): Promise<FfmpegPluginStatus> {
   if (!isTauriRuntime()) {
     return {
@@ -535,6 +594,8 @@ export async function getFfmpegPluginStatus(): Promise<FfmpegPluginStatus> {
       sha256: '',
       verified: false,
       capabilities: [],
+      detectedSystemCandidates: [],
+      sourceKind: 'none',
     };
   }
   return invoke<FfmpegPluginStatus>('get_ffmpeg_plugin_status');
@@ -742,6 +803,34 @@ export async function updateHotkeyBinding(
   enabled: boolean
 ): Promise<HotkeyBinding[]> {
   return invoke<HotkeyBinding[]>('update_hotkey_binding', { action, shortcut, enabled });
+}
+
+export async function rebindHotkeys(
+  bindings: HotkeyBinding[]
+): Promise<HotkeyRegistrationReport[]> {
+  if (!isTauriRuntime()) {
+    return bindings.map((b) => ({
+      action: b.action,
+      shortcut: b.shortcut,
+      registered: b.enabled,
+    }));
+  }
+  return invoke<HotkeyRegistrationReport[]>('rebind_hotkeys', { bindings });
+}
+
+export async function resetDefaultHotkeys(): Promise<HotkeyRegistrationReport[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HotkeyRegistrationReport[]>('reset_default_hotkeys');
+}
+
+export async function getHotkeyStatuses(): Promise<HotkeyRegistrationReport[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<HotkeyRegistrationReport[]>('get_hotkey_statuses');
+}
+
+export async function showCornerToast(payload: CornerToastPayload): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('show_corner_toast', { payload });
 }
 
 export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
