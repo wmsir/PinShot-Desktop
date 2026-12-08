@@ -191,14 +191,34 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 char *pinshot_macos_list_audio_inputs_json(void) {
     @autoreleasepool {
-        NSArray<AVCaptureDeviceType> *deviceTypes = nil;
-        if (@available(macOS 14.0, *)) {
-            deviceTypes = @[ AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal ];
-        } else {
+        // Avoid `@available(macOS 14.0, *)` because Rust Release LTO links with `-nodefaultlibs`
+        // (omitting `libclang_rt.osx.a`'s `___isPlatformVersionAtLeast` under MACOSX_DEPLOYMENT_TARGET=12.0).
+        NSMutableArray<AVCaptureDeviceType> *deviceTypes = [NSMutableArray array];
+        NSOperatingSystemVersion macOS14 = { 14, 0, 0 };
+        BOOL isMacOS14Plus = [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:macOS14];
 #pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+#pragma clang diagnostic ignored "-Wtautological-pointer-compare"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            deviceTypes = @[ AVCaptureDeviceTypeBuiltInMicrophone, AVCaptureDeviceTypeExternalUnknown ];
+        if (isMacOS14Plus) {
+            if (&AVCaptureDeviceTypeMicrophone != NULL && AVCaptureDeviceTypeMicrophone != nil) {
+                [deviceTypes addObject:AVCaptureDeviceTypeMicrophone];
+            }
+            if (&AVCaptureDeviceTypeExternal != NULL && AVCaptureDeviceTypeExternal != nil) {
+                [deviceTypes addObject:AVCaptureDeviceTypeExternal];
+            }
+        }
+        if (deviceTypes.count == 0) {
+            if (&AVCaptureDeviceTypeBuiltInMicrophone != NULL && AVCaptureDeviceTypeBuiltInMicrophone != nil) {
+                [deviceTypes addObject:AVCaptureDeviceTypeBuiltInMicrophone];
+            }
+            if (&AVCaptureDeviceTypeExternalUnknown != NULL && AVCaptureDeviceTypeExternalUnknown != nil) {
+                [deviceTypes addObject:AVCaptureDeviceTypeExternalUnknown];
+            }
+        }
 #pragma clang diagnostic pop
+        if (deviceTypes.count == 0) {
+            return strdup("[]");
         }
 
         AVCaptureDeviceDiscoverySession *session =
