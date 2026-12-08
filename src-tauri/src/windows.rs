@@ -522,7 +522,7 @@ pub fn open_scroll_hud(app: &AppHandle) -> Result<(), String> {
             height: 1080,
         },
         &fallback,
-        &[fallback.clone()],
+        std::slice::from_ref(&fallback),
     )
 }
 
@@ -920,7 +920,8 @@ mod tests {
         assert_eq!(oy, secondary.y + 32);
 
         // (5) Single-monitor fullscreen fallback -> bottom-right inside primary
-        let (fx, fy) = compute_scroll_hud_position(full_reg, &primary, &[primary.clone()], 360, 340);
+        let (fx, fy) =
+            compute_scroll_hud_position(full_reg, &primary, std::slice::from_ref(&primary), 360, 340);
         assert_eq!(fx, 1920 - 360 - 16);
         assert_eq!(fy, 1080 - 340 - 16);
 
