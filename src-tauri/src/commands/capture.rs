@@ -1136,10 +1136,14 @@ async fn execute_capture_action(
                 let app_bg = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let st = app_bg.state::<AppState>();
-                    if let Ok(guard) = st.settings.lock() {
+                    let updated_s = {
+                        let Ok(guard) = st.settings.lock() else {
+                            return;
+                        };
                         st.persist_settings(&guard);
-                        let _ = app_bg.emit("settings-updated", &*guard);
-                    }
+                        guard.clone()
+                    };
+                    let _ = app_bg.emit("settings-updated", &updated_s);
                 });
             }
             let _ = app.emit("qr-result-updated", true);

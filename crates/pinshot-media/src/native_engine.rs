@@ -1128,7 +1128,7 @@ pub(crate) fn decode_nv12_with_aperture(
 /// Converts a contiguous NV12 (YUV 4:2:0 semi-planar: Y plane + interleaved UV plane) buffer into
 /// an `RgbaFrame` using BT.709 limited-range conversion. Handles both padded/compacted strides
 /// and 16-row hardware macroblock surface alignment (e.g., 1080p stored in 1088-row surfaces).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn decode_nv12_buffer_to_rgba(
     src: &[u8],
     width: u32,
@@ -1292,7 +1292,7 @@ pub(crate) fn decode_iyuv_with_aperture(
 }
 
 /// Converts a planar IYUV / I420 (YUV 4:2:0: Y plane + U plane + V plane) buffer into an `RgbaFrame`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn decode_iyuv_buffer_to_rgba(
     src: &[u8],
     width: u32,
