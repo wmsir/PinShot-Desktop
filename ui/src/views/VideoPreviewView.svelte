@@ -48,6 +48,7 @@
   let videoFallbackToCover = $state(false);
   let currentTimeSec = $state(0);
   let detectedDurationSec = $state(0);
+  let durationKnownAtInit = $state(false);
   let segStartSec = $state(0);
   let segEndSec = $state(6);
   let speedMultiplier = $state<1.0 | 1.5 | 2.0>(1.0);
@@ -66,7 +67,9 @@
   function syncSegmentDefaults(next: VideoExportSession | null): void {
     videoFallbackToCover = false;
     currentTimeSec = 0;
-    const dur = Math.max(0.5, (next?.durationMs ?? 0) / 1000);
+    const rawDurSec = (next?.durationMs ?? 0) / 1000;
+    durationKnownAtInit = Number.isFinite(rawDurSec) && rawDurSec > 0;
+    const dur = Math.max(0.5, rawDurSec);
     detectedDurationSec = dur;
     segStartSec = 0;
     segEndSec = Math.round(Math.min(dur, 12) * 10) / 10;
@@ -132,10 +135,38 @@
   function handleVideoMetadata(): void {
     if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
       detectedDurationSec = videoEl.duration;
-      if (segEndSec <= segStartSec || segEndSec > videoEl.duration) {
+      if (!durationKnownAtInit) {
+        durationKnownAtInit = true;
+        segStartSec = 0;
+        segEndSec = Math.round(Math.min(videoEl.duration, 12) * 10) / 10;
+      } else if (segEndSec <= segStartSec || segEndSec > videoEl.duration) {
         segEndSec = Math.round(Math.min(videoEl.duration, 15) * 10) / 10;
       }
     }
+  }
+
+  function handleSegStartInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    const rawVal = Number(e.currentTarget.value);
+    const minSpan = Math.min(0.5, totalDurationSec);
+    const maxStart = Math.max(0, Math.round((totalDurationSec - minSpan) * 10) / 10);
+    const nextStart = Math.max(0, Math.min(maxStart, Math.round(rawVal * 10) / 10));
+    segStartSec = nextStart;
+    if (segEndSec < nextStart + minSpan) {
+      segEndSec = Math.min(totalDurationSec, Math.round((nextStart + minSpan) * 10) / 10);
+    }
+    e.currentTarget.value = String(segStartSec);
+  }
+
+  function handleSegEndInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    const rawVal = Number(e.currentTarget.value);
+    const minSpan = Math.min(0.5, totalDurationSec);
+    const minEnd = Math.min(totalDurationSec, minSpan);
+    const nextEnd = Math.max(minEnd, Math.min(totalDurationSec, Math.round(rawVal * 10) / 10));
+    segEndSec = nextEnd;
+    if (segStartSec > nextEnd - minSpan) {
+      segStartSec = Math.max(0, Math.round((nextEnd - minSpan) * 10) / 10);
+    }
+    e.currentTarget.value = String(segEndSec);
   }
 
   function setStartFromPlayhead(): void {
@@ -324,7 +355,10 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
+      if (typeof document !== 'undefined' && document.fullscreenElement) return;
+      if (busyLabel) return;
       void closeVideoExportStudio();
     }
   }
@@ -447,7 +481,8 @@
                 min="0"
                 max={totalDurationSec}
                 step="0.1"
-                bind:value={segStartSec}
+                value={segStartSec}
+                oninput={handleSegStartInput}
                 aria-label="选择片段起始时间（秒）"
               />
               <button
@@ -467,7 +502,8 @@
                 min="0"
                 max={totalDurationSec}
                 step="0.1"
-                bind:value={segEndSec}
+                value={segEndSec}
+                oninput={handleSegEndInput}
                 aria-label="选择片段结束时间（秒）"
               />
               <button

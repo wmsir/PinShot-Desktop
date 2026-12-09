@@ -55,6 +55,7 @@
   let refreshingLease = $state(false);
   let notice = $state('');
   let activeLegalDoc = $state<LegalDocTab | null>(null);
+  let proTabModalState = $state({ hasModal: false, hasPaidCode: false });
   let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
   function scheduleAutoClose(delayMs: number = 450): void {
@@ -143,7 +144,8 @@
   });
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (e.key === 'Escape' && !activeLegalDoc) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape' && !activeLegalDoc && !proTabModalState.hasModal) {
       e.stopPropagation();
       void closePaywall();
     }
@@ -191,6 +193,9 @@
       {activating}
       {syncingAccount}
       {refreshingLease}
+      onModalStateChange={(st) => {
+        proTabModalState = st;
+      }}
       onStartTrial={async () => {
         activating = true;
         try {

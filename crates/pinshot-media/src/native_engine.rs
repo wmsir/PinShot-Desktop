@@ -6,7 +6,7 @@ use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
     AudioInputDeviceInfo, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
 };
-use pinshot_platform::{capture_display, capture_display_region, RgbaFrame};
+use pinshot_platform::{capture_display, capture_display_region, crop_rgba, RgbaFrame};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -248,6 +248,28 @@ pub fn resolve_gif_source_duration_ms(probed_duration_ms: u64, max_seconds: u32)
     }
 }
 
+/// Resolves source dimensions for MP4 transcoding without upscaling valid small/portrait clips
+/// (only substituting 1280x720 when video metadata probing returned 0).
+pub(crate) fn resolve_transcode_source_dims(probed_width: u32, probed_height: u32) -> (u32, u32) {
+    let w = if probed_width > 0 { probed_width } else { 1280 };
+    let h = if probed_height > 0 { probed_height } else { 720 };
+    (w, h)
+}
+
+/// Computes the true 1.0x playback FPS for a GIF given captured/sampled `frame_count` over
+/// `span_ms`, preventing slow captures or 60-frame-capped long clips from fast-forwarding 2x-4x.
+pub fn compute_effective_gif_fps(frame_count: usize, span_ms: u64, requested_fps: u32) -> u32 {
+    let max_fps = requested_fps.clamp(1, 30);
+    if frame_count <= 1 || span_ms == 0 {
+        return max_fps;
+    }
+    let actual = ((frame_count as f64) * 1000.0 / (span_ms as f64)).round();
+    if !actual.is_finite() {
+        return max_fps;
+    }
+    (actual as u32).clamp(1, max_fps)
+}
+
 /// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
 pub fn start_native_video_recording(
     config: RecordingConfig,
@@ -392,8 +414,10 @@ pub fn start_region_gif_recording(
             return Err(MediaError::Gif("未能捕获到有效的 GIF 画面帧".to_string()));
         }
 
+        let actual_elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+        let effective_fps = compute_effective_gif_fps(frames.len(), actual_elapsed_ms, safe_fps);
         let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
-        let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, safe_fps)
+        let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, effective_fps)
             .map_err(MediaError::Gif)?;
         fs::write(&out_c, &gif_bytes)
             .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))?;
@@ -521,7 +545,8 @@ pub fn transcode_mp4_native(
             .map_err(|e| MediaError::Transcode(format!("mkdir failed: {e}")))?;
     }
     let probe = probe_video_native(input_path)?;
-    let spec = compute_transcode_spec(probe.width.max(1280), probe.height.max(720), profile);
+    let (src_w, src_h) = resolve_transcode_source_dims(probe.width, probe.height);
+    let spec = compute_transcode_spec(src_w, src_h, profile);
 
     #[cfg(target_os = "macos")]
     {
@@ -618,9 +643,18 @@ fn encode_video_timestamps_to_gif(
     #[cfg(not(target_os = "windows"))]
     let raw_frames: Vec<RgbaFrame> = {
         let mut collected = Vec::with_capacity(timestamps.len());
+        let mut last_err: Option<MediaError> = None;
         for &ts in timestamps {
-            if let Ok(frame) = extract_cover_rgba_native(input_path, ts, max_width) {
-                collected.push(frame);
+            match extract_cover_rgba_native(input_path, ts, max_width) {
+                Ok(frame) => collected.push(frame),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if collected.is_empty() {
+            if let Some(err) = last_err {
+                return Err(MediaError::Gif(format!(
+                    "未能从视频中抽取有效画面帧: {err}"
+                )));
             }
         }
         collected
@@ -643,8 +677,21 @@ fn encode_video_timestamps_to_gif(
         return Err(MediaError::Gif("未能从视频中抽取有效画面帧".to_string()));
     }
 
+    let total_span_ms = if timestamps.len() >= 2 {
+        let raw_span = timestamps
+            .last()
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(timestamps[0]);
+        let step_ms = (raw_span as f64) / ((timestamps.len() - 1) as f64);
+        (step_ms * (timestamps.len() as f64)).round() as u64
+    } else {
+        0
+    };
+    let effective_fps = compute_effective_gif_fps(frames.len(), total_span_ms, fps.clamp(4, 15));
+
     let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
-    let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, fps.clamp(4, 15))
+    let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, effective_fps)
         .map_err(MediaError::Gif)?;
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)
@@ -668,11 +715,220 @@ pub(crate) enum DecodedPixelKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) struct DecodedVideoFormat {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub offset_x: u32,
+    pub offset_y: u32,
     pub width: u32,
     pub height: u32,
     pub stride_bytes: usize,
     pub bottom_up: bool,
     pub kind: DecodedPixelKind,
+}
+
+/// Parses a 16-byte Win32 `MFVideoArea` blob (`MF_MT_MINIMUM_DISPLAY_APERTURE` /
+/// `MF_MT_GEOMETRIC_APERTURE`) into `(offset_x, offset_y, visible_w, visible_h)` clamped
+/// strictly inside `(coded_w, coded_h)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn parse_mf_video_area_blob(
+    blob: &[u8],
+    coded_w: u32,
+    coded_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if blob.len() < 16 || coded_w < 2 || coded_h < 2 {
+        return None;
+    }
+    let offset_x = i16::from_le_bytes([blob[2], blob[3]]);
+    let offset_y = i16::from_le_bytes([blob[6], blob[7]]);
+    let area_cx = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    let area_cy = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+    if offset_x < 0 || offset_y < 0 || area_cx < 2 || area_cy < 2 {
+        return None;
+    }
+    let ox = offset_x as u32;
+    let oy = offset_y as u32;
+    let vw = area_cx as u32;
+    let vh = area_cy as u32;
+    if ox.saturating_add(vw) > coded_w || oy.saturating_add(vh) > coded_h {
+        return None;
+    }
+    Some((ox, oy, vw, vh))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum WasapiSampleEncoding {
+    IeeeFloat32,
+    PcmInt16,
+    PcmInt24,
+    PcmInt32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct WasapiCaptureFormat {
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub block_align: u16,
+    pub encoding: WasapiSampleEncoding,
+}
+
+#[inline]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn read_wasapi_sample_f32(frame: &[u8], ch_idx: usize, encoding: WasapiSampleEncoding) -> f32 {
+    match encoding {
+        WasapiSampleEncoding::IeeeFloat32 => {
+            let off = ch_idx * 4;
+            if off + 4 > frame.len() {
+                return 0.0;
+            }
+            let v = f32::from_le_bytes([
+                frame[off],
+                frame[off + 1],
+                frame[off + 2],
+                frame[off + 3],
+            ]);
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        WasapiSampleEncoding::PcmInt16 => {
+            let off = ch_idx * 2;
+            if off + 2 > frame.len() {
+                return 0.0;
+            }
+            let s = i16::from_le_bytes([frame[off], frame[off + 1]]);
+            (f32::from(s) / 32_768.0).clamp(-1.0, 1.0)
+        }
+        WasapiSampleEncoding::PcmInt24 => {
+            let off = ch_idx * 3;
+            if off + 3 > frame.len() {
+                return 0.0;
+            }
+            let raw = (i32::from(frame[off]))
+                | (i32::from(frame[off + 1]) << 8)
+                | (i32::from(frame[off + 2]) << 16);
+            let signed = (raw << 8) >> 8;
+            ((signed as f32) / 8_388_608.0).clamp(-1.0, 1.0)
+        }
+        WasapiSampleEncoding::PcmInt32 => {
+            let off = ch_idx * 4;
+            if off + 4 > frame.len() {
+                return 0.0;
+            }
+            let s = i32::from_le_bytes([
+                frame[off],
+                frame[off + 1],
+                frame[off + 2],
+                frame[off + 3],
+            ]);
+            ((s as f32) / 2_147_483_648.0).clamp(-1.0, 1.0)
+        }
+    }
+}
+
+/// Converts arbitrary WASAPI mix-format PCM / IEEE-float audio (mono, stereo, 5.1/7.1 surround,
+/// 44.1kHz / 48kHz / 96kHz) into 48 kHz 16-bit signed little-endian stereo PCM for MF AAC encoding.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn convert_audio_to_pcm16_stereo_48k(raw: &[u8], fmt: WasapiCaptureFormat) -> Vec<u8> {
+    let channels = usize::from(fmt.channels);
+    let block_align = usize::from(fmt.block_align);
+    if raw.is_empty() || channels == 0 || fmt.sample_rate == 0 || block_align == 0 {
+        return Vec::new();
+    }
+    if fmt.encoding == WasapiSampleEncoding::PcmInt16
+        && fmt.channels == 2
+        && fmt.sample_rate == 48_000
+        && fmt.block_align == 4
+    {
+        let aligned_len = (raw.len() / 4) * 4;
+        return raw[..aligned_len].to_vec();
+    }
+
+    let in_frames = raw.len() / block_align;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+
+    let mut stereo = Vec::with_capacity(in_frames);
+    for frame_idx in 0..in_frames {
+        let base = frame_idx * block_align;
+        let frame = &raw[base..base + block_align];
+        let (l, r) = match channels {
+            1 => {
+                let c0 = read_wasapi_sample_f32(frame, 0, fmt.encoding);
+                (c0, c0)
+            }
+            2 => (
+                read_wasapi_sample_f32(frame, 0, fmt.encoding),
+                read_wasapi_sample_f32(frame, 1, fmt.encoding),
+            ),
+            6.. => {
+                let fl = read_wasapi_sample_f32(frame, 0, fmt.encoding);
+                let fr = read_wasapi_sample_f32(frame, 1, fmt.encoding);
+                let fc = read_wasapi_sample_f32(frame, 2, fmt.encoding);
+                let bl = read_wasapi_sample_f32(frame, 4, fmt.encoding);
+                let br = read_wasapi_sample_f32(frame, 5, fmt.encoding);
+                let mut left = fl + 0.707_106_77 * fc + 0.5 * bl;
+                let mut right = fr + 0.707_106_77 * fc + 0.5 * br;
+                if channels >= 8 {
+                    left += 0.5 * read_wasapi_sample_f32(frame, 6, fmt.encoding);
+                    right += 0.5 * read_wasapi_sample_f32(frame, 7, fmt.encoding);
+                }
+                (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
+            }
+            _ => {
+                let mut left = read_wasapi_sample_f32(frame, 0, fmt.encoding);
+                let mut right = read_wasapi_sample_f32(frame, 1, fmt.encoding);
+                for ch in 2..channels {
+                    let s = read_wasapi_sample_f32(frame, ch, fmt.encoding) * 0.5;
+                    if ch.is_multiple_of(2) {
+                        left += s;
+                    } else {
+                        right += s;
+                    }
+                }
+                (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
+            }
+        };
+        stereo.push((l, r));
+    }
+
+    let push_sample = |out: &mut Vec<u8>, l: f32, r: f32| {
+        let li = (l.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        let ri = (r.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        out.extend_from_slice(&li.to_le_bytes());
+        out.extend_from_slice(&ri.to_le_bytes());
+    };
+
+    if fmt.sample_rate == 48_000 {
+        let mut out = Vec::with_capacity(stereo.len() * 4);
+        for (l, r) in stereo {
+            push_sample(&mut out, l, r);
+        }
+        return out;
+    }
+
+    let out_frames = ((in_frames as f64) * 48_000.0 / f64::from(fmt.sample_rate))
+        .round()
+        .max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_frames * 4);
+    let ratio = f64::from(fmt.sample_rate) / 48_000.0;
+    let last_idx = stereo.len() - 1;
+    for i in 0..out_frames {
+        let pos = (i as f64) * ratio;
+        let idx0 = (pos.floor() as usize).min(last_idx);
+        let idx1 = (idx0 + 1).min(last_idx);
+        let frac = (pos - idx0 as f64) as f32;
+        let (l0, r0) = stereo[idx0];
+        let (l1, r1) = stereo[idx1];
+        let l = l0 + (l1 - l0) * frac;
+        let r = r0 + (r1 - r0) * frac;
+        push_sample(&mut out, l, r);
+    }
+    out
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -795,40 +1051,52 @@ pub(crate) fn decode_rgb32_buffer_to_rgba(
     RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
 }
 
-/// Converts a contiguous NV12 (YUV 4:2:0 semi-planar: Y plane + interleaved UV plane) buffer into
-/// an `RgbaFrame` using BT.709 limited-range conversion. Handles both padded/compacted strides
-/// and 16-row hardware macroblock surface alignment (e.g., 1080p stored in 1088-row surfaces).
+/// Converts a contiguous NV12 (YUV 4:2:0 semi-planar) buffer into an `RgbaFrame` using BT.709
+/// limited-range conversion, honoring coded surface dimensions + display aperture crop cleanly.
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn decode_nv12_buffer_to_rgba(
+pub(crate) fn decode_nv12_with_aperture(
     src: &[u8],
-    width: u32,
-    height: u32,
+    coded_width: u32,
+    coded_height: u32,
+    offset_x: u32,
+    offset_y: u32,
+    visible_width: u32,
+    visible_height: u32,
     stride_bytes: usize,
 ) -> MediaResult<RgbaFrame> {
-    if width == 0 || height == 0 {
+    if visible_width == 0 || visible_height == 0 {
         return Err(MediaError::Probe("invalid NV12 video frame dimensions".to_string()));
     }
-    let w = width as usize;
-    let h = height as usize;
+    let w = visible_width as usize;
+    let h = visible_height as usize;
+    let ox = offset_x as usize;
+    let oy = offset_y as usize;
+    let coded_w = coded_width.max(offset_x.saturating_add(visible_width));
+    let coded_h = coded_height.max(offset_y.saturating_add(visible_height)) as usize;
     let total_bytes = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| MediaError::Probe("NV12 output byte length overflow".to_string()))?;
     let stride = resolve_contiguous_stride(
         src.len(),
-        width,
-        height,
+        coded_w,
+        visible_height,
         stride_bytes,
         DecodedPixelKind::Nv12,
     );
-    let y_plane_min = stride.saturating_mul(h);
+    let min_rows = oy.saturating_add(h);
+    let y_plane_min = stride.saturating_mul(min_rows);
     if src.len() < y_plane_min {
         return Err(MediaError::Probe("NV12 sample buffer smaller than Y plane".to_string()));
     }
 
-    let aligned_h = h.div_ceil(16).saturating_mul(16);
+    let coded_total = stride.saturating_mul(coded_h.saturating_add(coded_h.div_ceil(2)));
+    let aligned_h = min_rows.div_ceil(16).saturating_mul(16);
     let aligned_total = stride.saturating_mul(aligned_h.saturating_add(aligned_h / 2));
-    let uv_plane_offset = if aligned_h > h && src.len() >= aligned_total {
+    let uv_plane_offset = if coded_h > min_rows && src.len() >= coded_total {
+        stride.saturating_mul(coded_h)
+    } else if aligned_h > min_rows && src.len() >= aligned_total {
         stride.saturating_mul(aligned_h)
     } else {
         y_plane_min
@@ -836,12 +1104,14 @@ pub(crate) fn decode_nv12_buffer_to_rgba(
 
     let mut rgba = vec![0u8; total_bytes];
     for y in 0..h {
-        let y_row_off = y.saturating_mul(stride);
-        let uv_row_off = uv_plane_offset.saturating_add((y / 2).saturating_mul(stride));
+        let src_y = oy + y;
+        let y_row_off = src_y.saturating_mul(stride);
+        let uv_row_off = uv_plane_offset.saturating_add((src_y / 2).saturating_mul(stride));
         let dst_row_off = y.saturating_mul(w).saturating_mul(4);
         for x in 0..w {
-            let y_val = src.get(y_row_off + x).copied().unwrap_or(16);
-            let uv_idx = uv_row_off + (x & !1);
+            let src_x = ox + x;
+            let y_val = src.get(y_row_off + src_x).copied().unwrap_or(16);
+            let uv_idx = uv_row_off + (src_x & !1);
             let u_val = src.get(uv_idx).copied().unwrap_or(128);
             let v_val = src.get(uv_idx + 1).copied().unwrap_or(128);
             let (r, g, b) = yuv_bt709_to_rgb(y_val, u_val, v_val);
@@ -852,7 +1122,20 @@ pub(crate) fn decode_nv12_buffer_to_rgba(
             rgba[dst + 3] = 255;
         }
     }
-    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+    RgbaFrame::new(visible_width, visible_height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
+/// Converts a contiguous NV12 (YUV 4:2:0 semi-planar: Y plane + interleaved UV plane) buffer into
+/// an `RgbaFrame` using BT.709 limited-range conversion. Handles both padded/compacted strides
+/// and 16-row hardware macroblock surface alignment (e.g., 1080p stored in 1088-row surfaces).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_nv12_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+) -> MediaResult<RgbaFrame> {
+    decode_nv12_with_aperture(src, width, height, 0, 0, width, height, stride_bytes)
 }
 
 /// Converts a packed YUY2 (YUV 4:2:2: `Y0 U Y1 V`) buffer into an `RgbaFrame` using BT.709 conversion.
@@ -918,61 +1201,83 @@ pub(crate) fn decode_yuy2_buffer_to_rgba(
     RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
 }
 
-/// Converts a planar IYUV / I420 (YUV 4:2:0: Y plane + U plane + V plane) buffer into an `RgbaFrame`.
+/// Converts a planar IYUV / I420 buffer into an `RgbaFrame`, honoring coded surface dimensions
+/// and display aperture cropping.
+#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn decode_iyuv_buffer_to_rgba(
+pub(crate) fn decode_iyuv_with_aperture(
     src: &[u8],
-    width: u32,
-    height: u32,
+    coded_width: u32,
+    coded_height: u32,
+    offset_x: u32,
+    offset_y: u32,
+    visible_width: u32,
+    visible_height: u32,
     stride_bytes: usize,
 ) -> MediaResult<RgbaFrame> {
-    if width == 0 || height == 0 {
+    if visible_width == 0 || visible_height == 0 {
         return Err(MediaError::Probe("invalid IYUV video frame dimensions".to_string()));
     }
-    let w = width as usize;
-    let h = height as usize;
+    let w = visible_width as usize;
+    let h = visible_height as usize;
+    let ox = offset_x as usize;
+    let oy = offset_y as usize;
+    let coded_w = coded_width.max(offset_x.saturating_add(visible_width));
+    let coded_h = coded_height.max(offset_y.saturating_add(visible_height)) as usize;
     let total_bytes = w
         .checked_mul(h)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| MediaError::Probe("IYUV output byte length overflow".to_string()))?;
     let stride = resolve_contiguous_stride(
         src.len(),
-        width,
-        height,
+        coded_w,
+        visible_height,
         stride_bytes,
         DecodedPixelKind::Iyuv,
     );
     let uv_stride = stride.div_ceil(2);
-    let y_plane_min = stride.saturating_mul(h);
+    let min_rows = oy.saturating_add(h);
+    let y_plane_min = stride.saturating_mul(min_rows);
     if src.len() < y_plane_min {
         return Err(MediaError::Probe("IYUV sample buffer smaller than Y plane".to_string()));
     }
 
-    let aligned_h = h.div_ceil(16).saturating_mul(16);
+    let coded_uv_h = coded_h.div_ceil(2);
+    let coded_total = stride
+        .saturating_mul(coded_h)
+        .saturating_add(uv_stride.saturating_mul(coded_uv_h).saturating_mul(2));
+    let aligned_h = min_rows.div_ceil(16).saturating_mul(16);
     let aligned_uv_h = aligned_h / 2;
     let aligned_total = stride
         .saturating_mul(aligned_h)
         .saturating_add(uv_stride.saturating_mul(aligned_uv_h).saturating_mul(2));
-    let (u_plane_offset, uv_plane_len) = if aligned_h > h && src.len() >= aligned_total {
+    let (u_plane_offset, uv_plane_len) = if coded_h > min_rows && src.len() >= coded_total {
+        (
+            stride.saturating_mul(coded_h),
+            uv_stride.saturating_mul(coded_uv_h),
+        )
+    } else if aligned_h > min_rows && src.len() >= aligned_total {
         (
             stride.saturating_mul(aligned_h),
             uv_stride.saturating_mul(aligned_uv_h),
         )
     } else {
-        (y_plane_min, uv_stride.saturating_mul(h.div_ceil(2)))
+        (y_plane_min, uv_stride.saturating_mul(min_rows.div_ceil(2)))
     };
     let v_plane_offset = u_plane_offset.saturating_add(uv_plane_len);
 
     let mut rgba = vec![0u8; total_bytes];
     for y in 0..h {
-        let y_row_off = y.saturating_mul(stride);
-        let uv_row = y / 2;
+        let src_y = oy + y;
+        let y_row_off = src_y.saturating_mul(stride);
+        let uv_row = src_y / 2;
         let u_row_off = u_plane_offset.saturating_add(uv_row.saturating_mul(uv_stride));
         let v_row_off = v_plane_offset.saturating_add(uv_row.saturating_mul(uv_stride));
         let dst_row_off = y.saturating_mul(w).saturating_mul(4);
         for x in 0..w {
-            let y_val = src.get(y_row_off + x).copied().unwrap_or(16);
-            let uv_col = x / 2;
+            let src_x = ox + x;
+            let y_val = src.get(y_row_off + src_x).copied().unwrap_or(16);
+            let uv_col = src_x / 2;
             let u_val = src.get(u_row_off + uv_col).copied().unwrap_or(128);
             let v_val = src.get(v_row_off + uv_col).copied().unwrap_or(128);
             let (r, g, b) = yuv_bt709_to_rgb(y_val, u_val, v_val);
@@ -983,7 +1288,104 @@ pub(crate) fn decode_iyuv_buffer_to_rgba(
             rgba[dst + 3] = 255;
         }
     }
-    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+    RgbaFrame::new(visible_width, visible_height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
+/// Converts a planar IYUV / I420 (YUV 4:2:0: Y plane + U plane + V plane) buffer into an `RgbaFrame`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_iyuv_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+) -> MediaResult<RgbaFrame> {
+    decode_iyuv_with_aperture(src, width, height, 0, 0, width, height, stride_bytes)
+}
+
+/// Decodes a Media Foundation sample buffer according to `DecodedVideoFormat`, applying display
+/// aperture cropping when `MF_MT_MINIMUM_DISPLAY_APERTURE` is smaller than `MF_MT_FRAME_SIZE`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_video_buffer_to_rgba(
+    src: &[u8],
+    fmt: DecodedVideoFormat,
+) -> MediaResult<RgbaFrame> {
+    let needs_crop = fmt.offset_x > 0
+        || fmt.offset_y > 0
+        || fmt.coded_width > fmt.width
+        || fmt.coded_height > fmt.height;
+    match fmt.kind {
+        DecodedPixelKind::Nv12 => decode_nv12_with_aperture(
+            src,
+            fmt.coded_width,
+            fmt.coded_height,
+            fmt.offset_x,
+            fmt.offset_y,
+            fmt.width,
+            fmt.height,
+            fmt.stride_bytes,
+        ),
+        DecodedPixelKind::Iyuv => decode_iyuv_with_aperture(
+            src,
+            fmt.coded_width,
+            fmt.coded_height,
+            fmt.offset_x,
+            fmt.offset_y,
+            fmt.width,
+            fmt.height,
+            fmt.stride_bytes,
+        ),
+        DecodedPixelKind::Rgb32 => {
+            if needs_crop {
+                let coded_min = compute_default_stride(fmt.coded_width, DecodedPixelKind::Rgb32)
+                    .saturating_mul(fmt.coded_height as usize);
+                if src.len() >= coded_min {
+                    let full = decode_rgb32_buffer_to_rgba(
+                        src,
+                        fmt.coded_width,
+                        fmt.coded_height,
+                        fmt.stride_bytes,
+                        fmt.bottom_up,
+                    )?;
+                    return crop_rgba(
+                        &full,
+                        RectArea {
+                            x: fmt.offset_x as i32,
+                            y: fmt.offset_y as i32,
+                            width: fmt.width,
+                            height: fmt.height,
+                        },
+                    )
+                    .map_err(|e| MediaError::Probe(e.to_string()));
+                }
+            }
+            decode_rgb32_buffer_to_rgba(src, fmt.width, fmt.height, fmt.stride_bytes, fmt.bottom_up)
+        }
+        DecodedPixelKind::Yuy2 => {
+            if needs_crop {
+                let coded_min = compute_default_stride(fmt.coded_width, DecodedPixelKind::Yuy2)
+                    .saturating_mul(fmt.coded_height as usize);
+                if src.len() >= coded_min {
+                    let full = decode_yuy2_buffer_to_rgba(
+                        src,
+                        fmt.coded_width,
+                        fmt.coded_height,
+                        fmt.stride_bytes,
+                    )?;
+                    return crop_rgba(
+                        &full,
+                        RectArea {
+                            x: fmt.offset_x as i32,
+                            y: fmt.offset_y as i32,
+                            width: fmt.width,
+                            height: fmt.height,
+                        },
+                    )
+                    .map_err(|e| MediaError::Probe(e.to_string()));
+                }
+            }
+            decode_yuy2_buffer_to_rgba(src, fmt.width, fmt.height, fmt.stride_bytes)
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1320,19 +1722,22 @@ mod windows_impl {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        core::{GUID, PCWSTR},
+        core::{GUID, PCWSTR, PROPVARIANT},
         Win32::{
             Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+            Foundation::BOOL,
             Media::{
                 Audio::{
                     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
                     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
                     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+                    WAVEFORMATEXTENSIBLE,
                 },
                 MediaFoundation::{
                     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-                    IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
+                    IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM,
+                    MFCreateAttributes,
                     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
                     MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
                     MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_ARGB32,
@@ -1342,8 +1747,9 @@ mod windows_impl {
                     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
                     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
                     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-                    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-                    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                    MF_MT_GEOMETRIC_APERTURE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+                    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+                    MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
                 },
             },
@@ -1359,6 +1765,8 @@ mod windows_impl {
     const MF_STARTUP_FULL_FLAG: u32 = 0;
     const MF_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
     const MF_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
+    const MF_ANY_STREAM: u32 = 0xFFFF_FFFE;
+    const MF_ALL_STREAMS: u32 = 0xFFFF_FFFE;
     const MF_MEDIASOURCE_STREAM: u32 = 0xFFFF_FFFF;
     const MF_READERF_ENDOFSTREAM_FLAG: u32 = 0x0000_0002;
     const MF_READERF_CURRENTMEDIATYPECHANGED_FLAG: u32 = 0x0000_0020;
@@ -1368,6 +1776,12 @@ mod windows_impl {
     const AUDIO_BITS_PER_SAMPLE: u32 = 16;
     const AUDIO_BLOCK_ALIGN: u32 = 4;
     const WAVE_FORMAT_PCM_TAG: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_PCM_GUID: GUID =
+        GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: GUID =
+        GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const AUDCLNT_BUFFERFLAGS_SILENT_MASK: u32 = 0x2;
 
     fn read_endpoint_id(device: &IMMDevice) -> Option<String> {
@@ -1426,10 +1840,60 @@ mod windows_impl {
         }
     }
 
+    unsafe fn parse_waveformat_ex(mix_ptr: *const WAVEFORMATEX) -> Option<WasapiCaptureFormat> {
+        if mix_ptr.is_null() {
+            return None;
+        }
+        let wfx = std::ptr::read_unaligned(mix_ptr);
+        let tag = wfx.wFormatTag;
+        let channels = wfx.nChannels;
+        let sample_rate = wfx.nSamplesPerSec;
+        let bits = wfx.wBitsPerSample;
+        let block_align = wfx.nBlockAlign;
+        let cb_size = wfx.cbSize;
+        if channels == 0 || sample_rate == 0 || block_align == 0 {
+            return None;
+        }
+        let encoding = if tag == WAVE_FORMAT_EXTENSIBLE_TAG && cb_size >= 22 {
+            let ext = std::ptr::read_unaligned(mix_ptr.cast::<WAVEFORMATEXTENSIBLE>());
+            let sub = ext.SubFormat;
+            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID && bits == 32 {
+                WasapiSampleEncoding::IeeeFloat32
+            } else if sub == KSDATAFORMAT_SUBTYPE_PCM_GUID {
+                match bits {
+                    16 => WasapiSampleEncoding::PcmInt16,
+                    24 => WasapiSampleEncoding::PcmInt24,
+                    32 => WasapiSampleEncoding::PcmInt32,
+                    _ => return None,
+                }
+            } else {
+                return None;
+            }
+        } else if tag == WAVE_FORMAT_IEEE_FLOAT_TAG && bits == 32 {
+            WasapiSampleEncoding::IeeeFloat32
+        } else if tag == WAVE_FORMAT_PCM_TAG {
+            match bits {
+                16 => WasapiSampleEncoding::PcmInt16,
+                24 => WasapiSampleEncoding::PcmInt24,
+                32 => WasapiSampleEncoding::PcmInt32,
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+        Some(WasapiCaptureFormat {
+            channels,
+            sample_rate,
+            block_align,
+            encoding,
+        })
+    }
+
     /// Lightweight WASAPI shared-mode PCM capture client (supports both loopback and microphone).
     struct WasapiPcmCapture {
         client: IAudioClient,
         capture: IAudioCaptureClient,
+        format: WasapiCaptureFormat,
     }
 
     impl WasapiPcmCapture {
@@ -1451,8 +1915,44 @@ mod windows_impl {
             } else {
                 enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?
             };
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
 
+            // For loopback capture, initialize with the render endpoint's native `GetMixFormat()`
+            // and ONLY `AUDCLNT_STREAMFLAGS_LOOPBACK` (combining `LOOPBACK | AUTOCONVERTPCM` fails
+            // on many 44.1kHz, Bluetooth, USB DAC, and surround endpoints).
+            if loopback {
+                if let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                    if let Ok(mix_ptr) = client.GetMixFormat() {
+                        let parsed = parse_waveformat_ex(mix_ptr);
+                        let init_ok = parsed.is_some()
+                            && client
+                                .Initialize(
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                    1_000_000,
+                                    0,
+                                    mix_ptr,
+                                    None,
+                                )
+                                .is_ok();
+                        CoTaskMemFree(Some(mix_ptr.cast()));
+                        if init_ok {
+                            if let Some(format) = parsed {
+                                if let Ok(capture) = client.GetService::<IAudioCaptureClient>() {
+                                    if client.Start().is_ok() {
+                                        return Some(Self {
+                                            client,
+                                            capture,
+                                            format,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
             let wfx = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM_TAG,
                 nChannels: AUDIO_CHANNELS as u16,
@@ -1475,11 +1975,21 @@ mod windows_impl {
                 .ok()?;
             let capture: IAudioCaptureClient = client.GetService().ok()?;
             client.Start().ok()?;
-            Some(Self { client, capture })
+            Some(Self {
+                client,
+                capture,
+                format: WasapiCaptureFormat {
+                    channels: AUDIO_CHANNELS as u16,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    block_align: AUDIO_BLOCK_ALIGN as u16,
+                    encoding: WasapiSampleEncoding::PcmInt16,
+                },
+            })
         }
 
         unsafe fn drain_pcm_bytes(&self) -> Vec<u8> {
-            let mut out = Vec::new();
+            let mut raw = Vec::new();
+            let block_align = usize::from(self.format.block_align).max(1);
             while let Ok(packet_frames) = self.capture.GetNextPacketSize() {
                 if packet_frames == 0 {
                     break;
@@ -1494,18 +2004,18 @@ mod windows_impl {
                 {
                     break;
                 }
-                let byte_len = (num_frames as usize) * (AUDIO_BLOCK_ALIGN as usize);
+                let byte_len = (num_frames as usize).saturating_mul(block_align);
                 if byte_len > 0 {
                     if (flags & AUDCLNT_BUFFERFLAGS_SILENT_MASK) != 0 || data_ptr.is_null() {
-                        out.resize(out.len() + byte_len, 0u8);
+                        raw.resize(raw.len() + byte_len, 0u8);
                     } else {
                         let slice = std::slice::from_raw_parts(data_ptr, byte_len);
-                        out.extend_from_slice(slice);
+                        raw.extend_from_slice(slice);
                     }
                 }
                 let _ = self.capture.ReleaseBuffer(num_frames);
             }
-            out
+            convert_audio_to_pcm16_stereo_48k(&raw, self.format)
         }
     }
 
@@ -1624,6 +2134,7 @@ mod windows_impl {
         Ok(audio_stream_idx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn create_sink_writer_with_codec(
         output_path: &Path,
         width: u32,
@@ -1632,18 +2143,25 @@ mod windows_impl {
         bitrate: u32,
         use_hevc: bool,
         enable_audio: bool,
+        enable_hw: bool,
     ) -> MediaResult<(IMFSinkWriter, u32, Option<u32>)> {
-        let mut attrs_opt: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs_opt, 1)
-            .map_err(|e| MediaError::Recording(format!("MFCreateAttributes failed: {e}")))?;
-        let attrs = attrs_opt
-            .ok_or_else(|| MediaError::Recording("MFCreateAttributes returned None".to_string()))?;
-        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-
         let wide = path_to_wide_null(output_path);
-        let writer: IMFSinkWriter =
-            MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs)
-                .map_err(|e| MediaError::Recording(format!("MFCreateSinkWriterFromURL failed: {e}")))?;
+        let writer: IMFSinkWriter = if enable_hw {
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs_opt, 1)
+                .map_err(|e| MediaError::Recording(format!("MFCreateAttributes failed: {e}")))?;
+            let attrs = attrs_opt.ok_or_else(|| {
+                MediaError::Recording("MFCreateAttributes returned None".to_string())
+            })?;
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs).map_err(|e| {
+                MediaError::Recording(format!("MFCreateSinkWriterFromURL(hw) failed: {e}"))
+            })?
+        } else {
+            MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None).map_err(|e| {
+                MediaError::Recording(format!("MFCreateSinkWriterFromURL(sw) failed: {e}"))
+            })?
+        };
 
         let out_type: IMFMediaType = MFCreateMediaType()
             .map_err(|e| MediaError::Recording(format!("MFCreateMediaType out failed: {e}")))?;
@@ -1722,8 +2240,8 @@ mod windows_impl {
         Ok((writer, stream_index, audio_stream_idx))
     }
 
-    /// Creates a hardware-accelerated SinkWriter with clean fallback across both HEVC -> H.264
-    /// and AAC audio -> video-only (avoiding half-configured audio streams on headless/driver-limited hosts).
+    /// Creates a hardware-accelerated SinkWriter with clean fallback across HEVC -> H.264,
+    /// hardware -> inbox software H.264 encoder, and AAC audio -> video-only.
     unsafe fn create_sink_writer(
         output_path: &Path,
         width: u32,
@@ -1733,19 +2251,30 @@ mod windows_impl {
         use_hevc: bool,
         enable_audio: bool,
     ) -> MediaResult<(IMFSinkWriter, u32, Option<u32>)> {
-        let mut attempts: Vec<(bool, bool)> = vec![(use_hevc, enable_audio)];
-        if use_hevc {
-            attempts.push((false, enable_audio));
-        }
-        if enable_audio {
-            attempts.push((use_hevc, false));
-            if use_hevc {
-                attempts.push((false, false));
+        let mut attempts: Vec<(bool, bool, bool)> = Vec::new();
+        let mut push_unique = |hevc_flag: bool, audio_flag: bool, hw_flag: bool| {
+            let entry = (hevc_flag, audio_flag, hw_flag);
+            if !attempts.contains(&entry) {
+                attempts.push(entry);
             }
+        };
+
+        push_unique(use_hevc, enable_audio, true);
+        if use_hevc {
+            push_unique(false, enable_audio, true);
+        }
+        push_unique(false, enable_audio, false);
+
+        if enable_audio {
+            if use_hevc {
+                push_unique(true, false, true);
+            }
+            push_unique(false, false, true);
+            push_unique(false, false, false);
         }
 
         let mut last_err: Option<MediaError> = None;
-        for (idx, (hevc_flag, audio_flag)) in attempts.into_iter().enumerate() {
+        for (idx, (hevc_flag, audio_flag, hw_flag)) in attempts.into_iter().enumerate() {
             if idx > 0 {
                 let _ = fs::remove_file(output_path);
             }
@@ -1757,11 +2286,13 @@ mod windows_impl {
                 bitrate,
                 hevc_flag,
                 audio_flag,
+                hw_flag,
             ) {
                 Ok(triple) => return Ok(triple),
                 Err(err) => last_err = Some(err),
             }
         }
+        let _ = fs::remove_file(output_path);
         Err(last_err
             .unwrap_or_else(|| MediaError::Recording("IMFSinkWriter initialization failed".to_string())))
     }
@@ -1904,6 +2435,14 @@ mod windows_impl {
             )?
         };
 
+        // Discard any pre-recording audio packets buffered while SinkWriter initialized.
+        if let Some(cap) = loopback_cap.as_ref() {
+            let _ = unsafe { cap.drain_pcm_bytes() };
+        }
+        if let Some(cap) = mic_cap.as_ref() {
+            let _ = unsafe { cap.drain_pcm_bytes() };
+        }
+
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let frame_dur_hns: i64 = 10_000_000 / i64::from(fps.max(1));
         let mut active_ms: i64 = 0;
@@ -2038,6 +2577,27 @@ mod windows_impl {
         })
     }
 
+    unsafe fn read_media_type_display_aperture(
+        media_type: &IMFMediaType,
+        coded_w: u32,
+        coded_h: u32,
+    ) -> (u32, u32, u32, u32) {
+        let mut blob = [0u8; 32];
+        for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+            let mut size = 0u32;
+            if media_type
+                .GetBlob(key, &mut blob, Some(std::ptr::from_mut(&mut size)))
+                .is_ok()
+            {
+                let len = (size as usize).min(blob.len());
+                if let Some(area) = parse_mf_video_area_blob(&blob[..len], coded_w, coded_h) {
+                    return area;
+                }
+            }
+        }
+        (0, 0, coded_w, coded_h)
+    }
+
     unsafe fn extract_video_format_from_media_type(
         media_type: &IMFMediaType,
         fallback_kind: DecodedPixelKind,
@@ -2046,8 +2606,10 @@ mod windows_impl {
             .GetUINT64(&MF_MT_FRAME_SIZE)
             .map_err(|e| MediaError::Probe(format!("GetUINT64 MF_MT_FRAME_SIZE failed: {e}")))?;
         let (raw_w, raw_h) = unpack_u32_pair(packed);
-        let width = raw_w.max(2);
-        let height = raw_h.max(2);
+        let coded_width = raw_w.max(2);
+        let coded_height = raw_h.max(2);
+        let (offset_x, offset_y, width, height) =
+            read_media_type_display_aperture(media_type, coded_width, coded_height);
 
         let kind = match media_type.GetGUID(&MF_MT_SUBTYPE).ok() {
             Some(g) if g == MFVideoFormat_RGB32 || g == MFVideoFormat_ARGB32 => {
@@ -2059,7 +2621,7 @@ mod windows_impl {
             _ => fallback_kind,
         };
 
-        let min_stride = compute_default_stride(width, kind);
+        let min_stride = compute_default_stride(coded_width, kind);
         let (stride_bytes, bottom_up) = match media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
             Ok(raw) => {
                 let signed = raw as i32;
@@ -2071,6 +2633,10 @@ mod windows_impl {
         };
 
         Ok(DecodedVideoFormat {
+            coded_width,
+            coded_height,
+            offset_x,
+            offset_y,
             width,
             height,
             stride_bytes,
@@ -2221,24 +2787,7 @@ mod windows_impl {
             Err(MediaError::Probe("empty locked video sample buffer".to_string()))
         } else {
             let src_slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-            match fmt.kind {
-                DecodedPixelKind::Rgb32 => decode_rgb32_buffer_to_rgba(
-                    src_slice,
-                    fmt.width,
-                    fmt.height,
-                    fmt.stride_bytes,
-                    fmt.bottom_up,
-                ),
-                DecodedPixelKind::Nv12 => {
-                    decode_nv12_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
-                }
-                DecodedPixelKind::Yuy2 => {
-                    decode_yuy2_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
-                }
-                DecodedPixelKind::Iyuv => {
-                    decode_iyuv_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
-                }
-            }
+            decode_video_buffer_to_rgba(src_slice, fmt)
         };
         let _ = buffer.Unlock();
         decoded
@@ -2262,6 +2811,8 @@ mod windows_impl {
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .map_err(|e| MediaError::Probe(format!("GetUINT64 MF_MT_FRAME_SIZE failed: {e}")))?;
             let (raw_w, raw_h) = unpack_u32_pair(packed);
+            let (_, _, vis_w, vis_h) =
+                read_media_type_display_aperture(&native_type, raw_w.max(2), raw_h.max(2));
             let has_audio_stream = reader.GetNativeMediaType(MF_FIRST_AUDIO_STREAM, 0).is_ok();
 
             let mut dur_ms: u64 = reader
@@ -2300,7 +2851,7 @@ mod windows_impl {
                 }
                 dur_ms = (last_ts_hns.max(0) / 10_000) as u64;
             }
-            (raw_w.max(2), raw_h.max(2), dur_ms, has_audio_stream)
+            (vis_w.max(2), vis_h.max(2), dur_ms, has_audio_stream)
         };
 
         Ok(VideoProbeInfo {
@@ -2347,6 +2898,15 @@ mod windows_impl {
         let mut last_sample: Option<(IMFSample, DecodedVideoFormat)> = None;
 
         unsafe {
+            if let Some(&first_target) = sorted_targets.first() {
+                if first_target > 2_000_000 {
+                    let seek_hns = first_target.saturating_sub(20_000_000).max(0);
+                    let seek_pos = PROPVARIANT::from(seek_hns);
+                    let guid_null = GUID::zeroed();
+                    let _ = reader.SetCurrentPosition(&guid_null, &seek_pos);
+                }
+            }
+
             while target_idx < sorted_targets.len() {
                 let mut flags: u32 = 0;
                 let mut ts: i64 = 0;
@@ -2408,6 +2968,110 @@ mod windows_impl {
             .ok_or_else(|| MediaError::Probe("no video frames decoded from MP4".to_string()))
     }
 
+    unsafe fn read_audio_pcm_format(media_type: &IMFMediaType) -> WasapiCaptureFormat {
+        let is_float = media_type
+            .GetGUID(&MF_MT_SUBTYPE)
+            .ok()
+            .is_some_and(|g| g == MFAudioFormat_Float);
+        let channels = media_type
+            .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+            .unwrap_or(AUDIO_CHANNELS)
+            .clamp(1, 8) as u16;
+        let sample_rate = media_type
+            .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+            .unwrap_or(AUDIO_SAMPLE_RATE)
+            .max(8_000);
+        let default_bits = if is_float { 32 } else { AUDIO_BITS_PER_SAMPLE };
+        let bits = media_type
+            .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+            .unwrap_or(default_bits);
+        let block_align = media_type
+            .GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)
+            .unwrap_or(u32::from(channels) * (bits / 8).max(1))
+            .max(1) as u16;
+        let encoding = if is_float && bits == 32 {
+            WasapiSampleEncoding::IeeeFloat32
+        } else {
+            match bits {
+                24 => WasapiSampleEncoding::PcmInt24,
+                32 => WasapiSampleEncoding::PcmInt32,
+                _ => WasapiSampleEncoding::PcmInt16,
+            }
+        };
+        WasapiCaptureFormat {
+            channels,
+            sample_rate,
+            block_align,
+            encoding,
+        }
+    }
+
+    unsafe fn configure_reader_audio_pcm(
+        reader: &IMFSourceReader,
+        audio_stream_idx: u32,
+    ) -> Option<WasapiCaptureFormat> {
+        // Request only MajorType + SubType so MF's inbox AAC/audio decoder outputs at the stream's
+        // native sample rate and channel layout (resampled/downmixed to 48kHz PCM16 stereo in Rust).
+        for subtype in [MFAudioFormat_PCM, MFAudioFormat_Float] {
+            let Ok(out_type) = MFCreateMediaType() else {
+                continue;
+            };
+            if out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).is_err() {
+                continue;
+            }
+            if out_type.SetGUID(&MF_MT_SUBTYPE, &subtype).is_err() {
+                continue;
+            }
+            if reader
+                .SetCurrentMediaType(audio_stream_idx, None, &out_type)
+                .is_ok()
+            {
+                if let Ok(cur) = reader.GetCurrentMediaType(audio_stream_idx) {
+                    return Some(read_audio_pcm_format(&cur));
+                }
+            }
+        }
+        None
+    }
+
+    unsafe fn discover_reader_stream_indices(reader: &IMFSourceReader) -> (Option<u32>, Option<u32>) {
+        let mut video_idx: Option<u32> = None;
+        let mut audio_idx: Option<u32> = None;
+        for idx in 0..16u32 {
+            let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
+                break;
+            };
+            if let Ok(major) = mt.GetGUID(&MF_MT_MAJOR_TYPE) {
+                if major == MFMediaType_Video && video_idx.is_none() {
+                    video_idx = Some(idx);
+                } else if major == MFMediaType_Audio && audio_idx.is_none() {
+                    audio_idx = Some(idx);
+                }
+            }
+        }
+        (video_idx, audio_idx)
+    }
+
+    unsafe fn sample_to_pcm16_stereo_48k(
+        sample: &IMFSample,
+        audio_fmt: WasapiCaptureFormat,
+    ) -> Option<Vec<u8>> {
+        let buffer: IMFMediaBuffer = sample.ConvertToContiguousBuffer().ok()?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut cur_len: u32 = 0;
+        buffer
+            .Lock(&mut ptr, None, Some(std::ptr::from_mut(&mut cur_len)))
+            .ok()?;
+        let out = if ptr.is_null() || cur_len == 0 {
+            None
+        } else {
+            let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+            Some(convert_audio_to_pcm16_stereo_48k(slice, audio_fmt))
+        };
+        let _ = buffer.Unlock();
+        out
+    }
+
     pub fn transcode_mp4(
         input_path: &Path,
         output_path: &Path,
@@ -2418,35 +3082,143 @@ mod windows_impl {
     ) -> MediaResult<()> {
         let _mf = MfSessionGuard::start()?;
         let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
-        let (writer, stream_index, _audio_idx) =
-            unsafe { create_sink_writer(output_path, target_w, target_h, 30, bitrate, use_hevc, false)? };
-        let frame_dur_hns: i64 = 10_000_000 / 30;
+        let (video_reader_idx_opt, audio_reader_idx_opt) =
+            unsafe { discover_reader_stream_indices(&reader) };
+        let video_reader_idx = video_reader_idx_opt.unwrap_or(0);
+
+        let mut audio_reader_fmt = audio_reader_idx_opt
+            .and_then(|a_idx| unsafe { configure_reader_audio_pcm(&reader, a_idx) });
+        let audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx_opt
+        } else {
+            None
+        };
 
         unsafe {
-            loop {
+            let _ = reader.SetStreamSelection(MF_ALL_STREAMS, BOOL(0));
+            let _ = reader.SetStreamSelection(video_reader_idx, BOOL(1));
+            if let Some(a_idx) = audio_reader_idx {
+                if reader.SetStreamSelection(a_idx, BOOL(1)).is_err() {
+                    audio_reader_fmt = None;
+                }
+            }
+        }
+        let active_audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx
+        } else {
+            None
+        };
+
+        let (writer, stream_index, writer_audio_idx) = unsafe {
+            create_sink_writer(
+                output_path,
+                target_w,
+                target_h,
+                30,
+                bitrate,
+                use_hevc,
+                active_audio_reader_idx.is_some(),
+            )?
+        };
+        let frame_dur_hns: i64 = 10_000_000 / 30;
+        let mut frames_written: u64 = 0;
+        let mut audio_samples_written: u64 = 0;
+        let mut last_video_pts: Option<i64> = None;
+        let mut last_audio_pts: Option<i64> = None;
+        let mut video_eos = false;
+        let mut audio_eos = active_audio_reader_idx.is_none() || writer_audio_idx.is_none();
+
+        unsafe {
+            while !(video_eos && audio_eos) {
+                let read_stream = match (video_eos, audio_eos, active_audio_reader_idx) {
+                    (false, false, Some(_)) => MF_ANY_STREAM,
+                    (false, true, _) => video_reader_idx,
+                    (true, false, Some(a_idx)) => a_idx,
+                    _ => break,
+                };
+                let mut actual_stream: u32 = if read_stream == MF_ANY_STREAM {
+                    video_reader_idx
+                } else {
+                    read_stream
+                };
                 let mut flags: u32 = 0;
                 let mut ts: i64 = 0;
                 let mut sample: Option<IMFSample> = None;
                 reader
                     .ReadSample(
-                        MF_FIRST_VIDEO_STREAM,
+                        read_stream,
                         0,
-                        None,
+                        Some(std::ptr::from_mut(&mut actual_stream)),
                         Some(std::ptr::from_mut(&mut flags)),
                         Some(std::ptr::from_mut(&mut ts)),
                         Some(std::ptr::from_mut(&mut sample)),
                     )
                     .map_err(|e| MediaError::Transcode(format!("ReadSample failed: {e}")))?;
 
-                refresh_video_format_if_changed(&reader, flags, &mut fmt);
-
-                if let Some(smp) = sample {
-                    let frame = sample_to_rgba_frame(&smp, fmt)?;
-                    let scaled = resize_rgba_bilinear(&frame, target_w, target_h);
-                    write_rgba_sample(&writer, stream_index, &scaled, ts.max(0), frame_dur_hns)?;
+                if actual_stream == video_reader_idx || read_stream == video_reader_idx {
+                    refresh_video_format_if_changed(&reader, flags, &mut fmt);
+                    if let Some(smp) = sample {
+                        let frame = sample_to_rgba_frame(&smp, fmt)?;
+                        let scaled = resize_rgba_bilinear(&frame, target_w, target_h);
+                        let next_pts = match last_video_pts {
+                            Some(prev) => ts.max(prev.saturating_add(1)),
+                            None => ts.max(0),
+                        };
+                        write_rgba_sample(&writer, stream_index, &scaled, next_pts, frame_dur_hns)?;
+                        last_video_pts = Some(next_pts);
+                        frames_written = frames_written.saturating_add(1);
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        video_eos = true;
+                    }
+                } else if Some(actual_stream) == active_audio_reader_idx {
+                    if (flags & MF_READERF_CURRENTMEDIATYPECHANGED_FLAG) != 0 {
+                        if let Ok(mt) = reader.GetCurrentMediaType(actual_stream) {
+                            audio_reader_fmt = Some(read_audio_pcm_format(&mt));
+                        }
+                    }
+                    if let (Some(smp), Some(a_out_idx), Some(a_fmt)) =
+                        (sample, writer_audio_idx, audio_reader_fmt)
+                    {
+                        if let Some(pcm) = sample_to_pcm16_stereo_48k(&smp, a_fmt) {
+                            if !pcm.is_empty() {
+                                let next_pts = match last_audio_pts {
+                                    Some(prev) => ts.max(prev.saturating_add(1)),
+                                    None => ts.max(0),
+                                };
+                                if let Ok(dur_hns) =
+                                    write_pcm_audio_sample(&writer, a_out_idx, &pcm, next_pts)
+                                {
+                                    if dur_hns > 0 {
+                                        last_audio_pts = Some(next_pts.saturating_add(dur_hns));
+                                        audio_samples_written =
+                                            audio_samples_written.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        audio_eos = true;
+                    }
+                } else if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    video_eos = true;
+                    audio_eos = true;
                 }
-                if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
-                    break;
+            }
+
+            if frames_written == 0 {
+                drop(writer);
+                let _ = fs::remove_file(output_path);
+                return Err(MediaError::Transcode(
+                    "未能从源视频中解码有效画面帧".to_string(),
+                ));
+            }
+
+            if let Some(a_out_idx) = writer_audio_idx {
+                if audio_samples_written == 0 {
+                    let silent_pcm = vec![0u8; 1024 * (AUDIO_BLOCK_ALIGN as usize)];
+                    let _ = write_pcm_audio_sample(&writer, a_out_idx, &silent_pcm, 0);
                 }
             }
 
@@ -2596,5 +3368,141 @@ mod tests {
         let f_iyuv = decode_iyuv_buffer_to_rgba(&iyuv, 2, 2, 4).expect("decode IYUV");
         assert!(f_iyuv.rgba[0] <= 5 && f_iyuv.rgba[1] <= 5 && f_iyuv.rgba[2] >= 250);
         assert_eq!(f_iyuv.rgba[3], 255);
+    }
+
+    #[test]
+    fn transcode_source_dims_preserve_small_and_portrait_regions() {
+        assert_eq!(resolve_transcode_source_dims(400, 800), (400, 800));
+        assert_eq!(resolve_transcode_source_dims(600, 400), (600, 400));
+        assert_eq!(resolve_transcode_source_dims(0, 0), (1280, 720));
+
+        let portrait_spec =
+            compute_transcode_spec(400, 800, VideoTranscodeProfile::Compact720pH264);
+        assert_eq!(portrait_spec.width, 400);
+        assert_eq!(portrait_spec.height, 800);
+
+        let region_spec =
+            compute_transcode_spec(600, 400, VideoTranscodeProfile::Balanced1080pH264);
+        assert_eq!(region_spec.width, 600);
+        assert_eq!(region_spec.height, 400);
+    }
+
+    #[test]
+    fn effective_gif_fps_tracks_real_elapsed_and_60frame_cap() {
+        // 15s clip capped to 60 frames at requested 10fps -> effective 4fps (true 1.0x speed)
+        assert_eq!(compute_effective_gif_fps(60, 15_000, 10), 4);
+        // 3s clip with 30 frames at requested 10fps -> stays 10fps
+        assert_eq!(compute_effective_gif_fps(30, 3_000, 10), 10);
+        // Slow 4K region capture: 24 frames over 6 seconds at requested 15fps -> 4fps
+        assert_eq!(compute_effective_gif_fps(24, 6_000, 15), 4);
+        // Single-frame edge case returns requested fps
+        assert_eq!(compute_effective_gif_fps(1, 500, 12), 12);
+    }
+
+    #[test]
+    fn mf_video_area_blob_and_1088p_nv12_crop_to_clean_1080p() {
+        // Build a 16-byte MFVideoArea blob for Offset=(0, 0), Area=(1920, 1080) inside 1920x1088
+        let mut blob = [0u8; 16];
+        blob[8..12].copy_from_slice(&1920i32.to_le_bytes());
+        blob[12..16].copy_from_slice(&1080i32.to_le_bytes());
+        assert_eq!(
+            parse_mf_video_area_blob(&blob, 1920, 1088),
+            Some((0, 0, 1920, 1080))
+        );
+        // Out-of-bounds aperture is rejected cleanly
+        assert_eq!(parse_mf_video_area_blob(&blob, 1280, 720), None);
+
+        // Simulate 4x1088 coded NV12 surface with 4x1080 visible aperture:
+        // rows 0..1080 = pure white (Y=235, UV=128,128); rows 1080..1088 = garbage green (Y=0, UV=0,0)
+        let coded_w = 4u32;
+        let coded_h = 1088u32;
+        let vis_h = 1080u32;
+        let stride = 4usize;
+        let mut nv12 = vec![0u8; stride * (coded_h as usize + (coded_h as usize) / 2)];
+        // Fill visible Y rows 0..1080 with white (235), bottom padding rows 1080..1088 stay 0 (green)
+        for y in 0..(vis_h as usize) {
+            nv12[y * stride..y * stride + stride].fill(235);
+        }
+        // Fill UV plane (starts at row 1088): visible UV rows 0..540 = neutral 128, pad UV rows 540..544 = 0
+        let uv_off = stride * (coded_h as usize);
+        for uv_y in 0..(vis_h as usize / 2) {
+            nv12[uv_off + uv_y * stride..uv_off + (uv_y + 1) * stride].fill(128);
+        }
+
+        let fmt = DecodedVideoFormat {
+            coded_width: coded_w,
+            coded_height: coded_h,
+            offset_x: 0,
+            offset_y: 0,
+            width: coded_w,
+            height: vis_h,
+            stride_bytes: stride,
+            bottom_up: false,
+            kind: DecodedPixelKind::Nv12,
+        };
+        let frame = decode_video_buffer_to_rgba(&nv12, fmt).expect("cropped 1080p NV12");
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 1080);
+        let last_row_off = (1079 * 4) * 4;
+        assert_eq!(&frame.rgba[last_row_off..last_row_off + 4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn wasapi_audio_converter_handles_44k_float_stereo_51_surround_and_48k_pcm16() {
+        // 1) 48kHz PCM16 stereo identity fast-path
+        let pcm48 = [12_000i16.to_le_bytes(), (-12_000i16).to_le_bytes()].concat();
+        let out_id = convert_audio_to_pcm16_stereo_48k(
+            &pcm48,
+            WasapiCaptureFormat {
+                channels: 2,
+                sample_rate: 48_000,
+                block_align: 4,
+                encoding: WasapiSampleEncoding::PcmInt16,
+            },
+        );
+        assert_eq!(out_id, pcm48);
+
+        // 2) 44.1kHz IEEE float32 stereo (441 frames = 10ms -> resamples to 480 frames at 48kHz)
+        let mut f44 = Vec::with_capacity(441 * 8);
+        for _ in 0..441 {
+            f44.extend_from_slice(&0.5_f32.to_le_bytes());
+            f44.extend_from_slice(&(-0.5_f32).to_le_bytes());
+        }
+        let out48 = convert_audio_to_pcm16_stereo_48k(
+            &f44,
+            WasapiCaptureFormat {
+                channels: 2,
+                sample_rate: 44_100,
+                block_align: 8,
+                encoding: WasapiSampleEncoding::IeeeFloat32,
+            },
+        );
+        assert_eq!(out48.len(), 480 * 4);
+        let first_l = i16::from_le_bytes([out48[0], out48[1]]);
+        let first_r = i16::from_le_bytes([out48[2], out48[3]]);
+        assert!((first_l - 16_384).abs() <= 4, "L={first_l}");
+        assert!((first_r + 16_384).abs() <= 4, "R={first_r}");
+
+        // 3) 48kHz IEEE float32 5.1 surround (FL=0.25, FR=0.0, FC=0.5, LFE=0.0, BL=0.2, BR=0.4)
+        let mut f51 = Vec::with_capacity(24);
+        for sample in [0.25_f32, 0.0, 0.5, 0.0, 0.2, 0.4] {
+            f51.extend_from_slice(&sample.to_le_bytes());
+        }
+        let out51 = convert_audio_to_pcm16_stereo_48k(
+            &f51,
+            WasapiCaptureFormat {
+                channels: 6,
+                sample_rate: 48_000,
+                block_align: 24,
+                encoding: WasapiSampleEncoding::IeeeFloat32,
+            },
+        );
+        assert_eq!(out51.len(), 4);
+        let l51 = i16::from_le_bytes([out51[0], out51[1]]);
+        let r51 = i16::from_le_bytes([out51[2], out51[3]]);
+        // Expected L ≈ 0.25 + 0.7071*0.5 + 0.5*0.2 = 0.70355 -> ~23053
+        // Expected R ≈ 0.0  + 0.7071*0.5 + 0.5*0.4 = 0.55355 -> ~18138
+        assert!((l51 - 23_053).abs() <= 30, "L51={l51}");
+        assert!((r51 - 18_138).abs() <= 30, "R51={r51}");
     }
 }

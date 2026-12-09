@@ -294,69 +294,112 @@ void *pinshot_macos_recorder_create(
         }
 
         NSURL *url = [NSURL fileURLWithPath:pathStr];
-        NSError *writerErr = nil;
-        AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeMPEG4 error:&writerErr];
-        if (writer == nil) {
-            pinshot_media_write_err(err_buf, err_len, writerErr.localizedDescription ?: @"Failed to create AVAssetWriter");
-            return NULL;
-        }
-
-        NSString *codecType = use_hevc ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264;
         uint32_t safeFps = fps > 0 ? fps : 30;
         uint32_t safeBitrate = bitrate > 0 ? bitrate : 5000000;
 
-        NSDictionary *compressionProps = @{
-            AVVideoAverageBitRateKey: @(safeBitrate),
-            AVVideoExpectedSourceFrameRateKey: @(safeFps),
-            AVVideoMaxKeyFrameIntervalKey: @(safeFps * 2)
-        };
-        NSDictionary *videoSettings = @{
-            AVVideoCodecKey: codecType,
-            AVVideoWidthKey: @(width),
-            AVVideoHeightKey: @(height),
-            AVVideoCompressionPropertiesKey: compressionProps
-        };
-
-        AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
-        input.expectsMediaDataInRealTime = YES;
-
-        if (![writer canAddInput:input]) {
-            pinshot_media_write_err(err_buf, err_len, @"AVAssetWriter cannot accept configured video input");
-            return NULL;
-        }
-        [writer addInput:input];
-
-        NSDictionary *pixelAttrs = @{
-            (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-            (NSString *)kCVPixelBufferWidthKey: @(width),
-            (NSString *)kCVPixelBufferHeightKey: @(height)
-        };
-        AVAssetWriterInputPixelBufferAdaptor *adaptor =
-            [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
-                                                                             sourcePixelBufferAttributes:pixelAttrs];
-
-        PinShotMacRecorder *rec = [[PinShotMacRecorder alloc] init];
-        rec.writer = writer;
-        rec.videoInput = input;
-        rec.adaptor = adaptor;
-        rec.width = width;
-        rec.height = height;
-        rec.started = NO;
-        rec.paused = NO;
-        rec.finishing = NO;
-        rec.hasAudio = NO;
-        rec.audioSampleAppended = NO;
-        rec.latestVideoPtsMs = 0;
-        rec.micLevel = 0.0f;
-        rec.lastAudioEndPts = kCMTimeInvalid;
-
-        // Optional hardware AAC microphone capture (gracefully degrades to video-only on headless/denied mic)
+        // Check/request microphone permission once before initializing writer attempts.
+        BOOL micAllowed = NO;
         if (record_microphone) {
-            BOOL micAllowed = YES;
+            micAllowed = YES;
             if (@available(macOS 10.14, *)) {
-                micAllowed = ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized);
+                AVAuthorizationStatus authStatus =
+                    [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+                if (authStatus == AVAuthorizationStatusAuthorized) {
+                    micAllowed = YES;
+                } else if (authStatus == AVAuthorizationStatusNotDetermined
+                           && ![NSThread isMainThread]) {
+                    __block BOOL granted = NO;
+                    dispatch_semaphore_t authSem = dispatch_semaphore_create(0);
+                    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                             completionHandler:^(BOOL allowed) {
+                        granted = allowed;
+                        dispatch_semaphore_signal(authSem);
+                    }];
+                    dispatch_time_t authTimeout =
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC));
+                    if (dispatch_semaphore_wait(authSem, authTimeout) == 0) {
+                        micAllowed = granted;
+                    } else {
+                        micAllowed = NO;
+                    }
+                } else {
+                    micAllowed = NO;
+                }
             }
-            if (micAllowed) {
+        }
+
+        // Try HEVC when requested, automatically falling back to H.264 on older Macs/VMs
+        // where VideoToolbox HEVC encoding is unavailable.
+        NSArray<NSString *> *codecAttempts = use_hevc
+            ? @[ AVVideoCodecTypeHEVC, AVVideoCodecTypeH264 ]
+            : @[ AVVideoCodecTypeH264 ];
+        NSString *lastErrMsg = @"Failed to create AVAssetWriter";
+
+        for (NSUInteger attemptIdx = 0; attemptIdx < codecAttempts.count; attemptIdx++) {
+            NSString *codecType = codecAttempts[attemptIdx];
+            if ([fm fileExistsAtPath:pathStr]) {
+                [fm removeItemAtPath:pathStr error:nil];
+            }
+
+            NSError *writerErr = nil;
+            AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:url
+                                                             fileType:AVFileTypeMPEG4
+                                                                error:&writerErr];
+            if (writer == nil) {
+                lastErrMsg = writerErr.localizedDescription ?: @"Failed to create AVAssetWriter";
+                continue;
+            }
+
+            NSDictionary *compressionProps = @{
+                AVVideoAverageBitRateKey: @(safeBitrate),
+                AVVideoExpectedSourceFrameRateKey: @(safeFps),
+                AVVideoMaxKeyFrameIntervalKey: @(safeFps * 2)
+            };
+            NSDictionary *videoSettings = @{
+                AVVideoCodecKey: codecType,
+                AVVideoWidthKey: @(width),
+                AVVideoHeightKey: @(height),
+                AVVideoCompressionPropertiesKey: compressionProps
+            };
+
+            AVAssetWriterInput *input =
+                [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
+                                                   outputSettings:videoSettings];
+            input.expectsMediaDataInRealTime = YES;
+
+            if (![writer canAddInput:input]) {
+                lastErrMsg = @"AVAssetWriter cannot accept configured video input";
+                continue;
+            }
+            [writer addInput:input];
+
+            NSDictionary *pixelAttrs = @{
+                (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+                (NSString *)kCVPixelBufferWidthKey: @(width),
+                (NSString *)kCVPixelBufferHeightKey: @(height)
+            };
+            AVAssetWriterInputPixelBufferAdaptor *adaptor =
+                [AVAssetWriterInputPixelBufferAdaptor
+                    assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input
+                                               sourcePixelBufferAttributes:pixelAttrs];
+
+            PinShotMacRecorder *rec = [[PinShotMacRecorder alloc] init];
+            rec.writer = writer;
+            rec.videoInput = input;
+            rec.adaptor = adaptor;
+            rec.width = width;
+            rec.height = height;
+            rec.started = NO;
+            rec.paused = NO;
+            rec.finishing = NO;
+            rec.hasAudio = NO;
+            rec.audioSampleAppended = NO;
+            rec.latestVideoPtsMs = 0;
+            rec.micLevel = 0.0f;
+            rec.lastAudioEndPts = kCMTimeInvalid;
+
+            // Optional hardware AAC microphone capture (gracefully degrades to video-only on denied mic)
+            if (record_microphone && micAllowed) {
                 AVCaptureDevice *micDevice = nil;
                 if (microphone_device_id != NULL && strlen(microphone_device_id) > 0) {
                     NSString *requestedId = [NSString stringWithUTF8String:microphone_device_id];
@@ -379,7 +422,8 @@ void *pinshot_macos_recorder_create(
                         AVEncoderBitRateKey: @(128000)
                     };
                     AVAssetWriterInput *audioInput =
-                        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audioSettings];
+                        [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                           outputSettings:audioSettings];
                     audioInput.expectsMediaDataInRealTime = YES;
                     if ([writer canAddInput:audioInput]) {
                         AVCaptureSession *session = [[AVCaptureSession alloc] init];
@@ -387,7 +431,10 @@ void *pinshot_macos_recorder_create(
                         if ([session canAddInput:micInput] && [session canAddOutput:audioOut]) {
                             [session addInput:micInput];
                             [session addOutput:audioOut];
-                            dispatch_queue_t q = dispatch_queue_create("cn.fwpt.pinshot.audio", DISPATCH_QUEUE_SERIAL);
+                            dispatch_queue_t q = dispatch_queue_create(
+                                "cn.fwpt.pinshot.audio",
+                                DISPATCH_QUEUE_SERIAL
+                            );
                             PinShotMacAudioDelegate *delegate = [[PinShotMacAudioDelegate alloc] init];
                             delegate.recorder = rec;
                             [audioOut setSampleBufferDelegate:delegate queue:q];
@@ -402,20 +449,26 @@ void *pinshot_macos_recorder_create(
                     }
                 }
             }
+
+            if (![writer startWriting]) {
+                lastErrMsg = writer.error.localizedDescription ?: @"AVAssetWriter startWriting failed";
+                continue;
+            }
+
+            if (rec.captureSession != nil) {
+                [rec.captureSession startRunning];
+            }
+            if (out_has_audio != NULL) {
+                *out_has_audio = rec.hasAudio ? true : false;
+            }
+            return (__bridge_retained void *)rec;
         }
 
-        if (![writer startWriting]) {
-            pinshot_media_write_err(err_buf, err_len, writer.error.localizedDescription ?: @"AVAssetWriter startWriting failed");
-            return NULL;
+        if ([fm fileExistsAtPath:pathStr]) {
+            [fm removeItemAtPath:pathStr error:nil];
         }
-
-        if (rec.captureSession != nil) {
-            [rec.captureSession startRunning];
-        }
-        if (out_has_audio != NULL) {
-            *out_has_audio = rec.hasAudio ? true : false;
-        }
-        return (__bridge_retained void *)rec;
+        pinshot_media_write_err(err_buf, err_len, lastErrMsg);
+        return NULL;
     }
 }
 
@@ -665,9 +718,12 @@ int pinshot_macos_transcode_mp4(
         }
 
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:inStr] options:nil];
+        NSArray<NSString *> *compatible = [AVAssetExportSession exportPresetsCompatibleWithAsset:asset];
         NSString *preset = AVAssetExportPreset1920x1080;
         if (use_hevc) {
-            preset = AVAssetExportPresetHEVC1920x1080;
+            preset = [compatible containsObject:AVAssetExportPresetHEVC1920x1080]
+                ? AVAssetExportPresetHEVC1920x1080
+                : AVAssetExportPreset1920x1080;
         } else if (target_height <= 720) {
             preset = AVAssetExportPreset1280x720;
         }
@@ -728,12 +784,30 @@ uint8_t *pinshot_macos_extract_frame_rgba(
         gen.requestedTimeToleranceBefore = CMTimeMake(100, 1000);
         gen.requestedTimeToleranceAfter = CMTimeMake(100, 1000);
         if (max_width > 0) {
-            gen.maximumSize = CGSizeMake((CGFloat)max_width, (CGFloat)max_width);
+            // Height=0 keeps vertical dimension unconstrained so portrait clips are not over-shrunk.
+            gen.maximumSize = CGSizeMake((CGFloat)max_width, 0);
         }
 
-        CMTime time = CMTimeMake((int64_t)timestamp_ms, 1000);
+        uint64_t effectiveMs = timestamp_ms;
+        double durSec = CMTimeGetSeconds(asset.duration);
+        if (isfinite(durSec) && durSec > 0.0) {
+            uint64_t durMs = (uint64_t)(durSec * 1000.0);
+            uint64_t maxMs = durMs > 1 ? (durMs - 1) : 0;
+            if (effectiveMs > maxMs) {
+                effectiveMs = maxMs;
+            }
+        }
+
+        CMTime time = CMTimeMake((int64_t)effectiveMs, 1000);
         NSError *genErr = nil;
         CGImageRef cgImg = [gen copyCGImageAtTime:time actualTime:NULL error:&genErr];
+        if (cgImg == NULL) {
+            // Retry once with unbounded tolerance at t=0 for ultra-short or sparse-keyframe clips.
+            gen.requestedTimeToleranceBefore = kCMTimePositiveInfinity;
+            gen.requestedTimeToleranceAfter = kCMTimePositiveInfinity;
+            genErr = nil;
+            cgImg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:&genErr];
+        }
         if (cgImg == NULL) {
             pinshot_media_write_err(err_buf, err_len, genErr.localizedDescription ?: @"AVAssetImageGenerator failed");
             return NULL;

@@ -237,40 +237,9 @@ pub fn render_beautified_rgba(
         }
     }
 
-    // 4. Optional subtle watermark band when enabled (pure RGBA stamp without external font deps)
-    if config.watermark.enabled && !config.watermark.text.trim().is_empty() {
-        let wm_alpha = f64::from(config.watermark.opacity.clamp(0.08, 0.55));
-        let step_x = 180usize;
-        let step_y = 120usize;
-        let positions: Vec<(usize, usize)> = match config.watermark.position.as_str() {
-            "top_right" => vec![(cw.saturating_sub(140), 22)],
-            "bottom_left" => vec![(22, ch.saturating_sub(32))],
-            "tile" | "center_tile" => {
-                let mut pts = Vec::new();
-                let mut yy = 36usize;
-                while yy < ch.saturating_sub(16) {
-                    let mut xx = 36usize;
-                    while xx < cw.saturating_sub(64) {
-                        pts.push((xx, yy));
-                        xx += step_x;
-                    }
-                    yy += step_y;
-                }
-                pts
-            }
-            _ => vec![(cw.saturating_sub(140), ch.saturating_sub(32))],
-        };
-        for (wx, wy) in positions {
-            let bw = 112usize.min(cw.saturating_sub(wx));
-            let bh = 14usize.min(ch.saturating_sub(wy));
-            for dy in 0..bh {
-                for dx in 0..bw {
-                    let idx = ((wy + dy) * cw + (wx + dx)) * 4;
-                    blend_pixel(&mut canvas[idx..idx + 4], [255, 255, 255], wm_alpha * 0.45);
-                }
-            }
-        }
-    }
+    // 4. Watermark text (including CJK typography) is rendered in the frontend Canvas2D pipeline
+    //    before beautification so Rust never needs bundled font binaries and never stamps blank
+    //    placeholder rectangles over real text watermarks.
 
     Ok((canvas, layout.canvas_width, layout.canvas_height))
 }
@@ -581,29 +550,32 @@ mod tests {
     }
 
     #[test]
-    fn beautifier_watermark_center_tile_matches_tile_and_differs_from_bottom_right() {
+    fn beautifier_does_not_stamp_blank_stub_watermark_rectangles() {
         let src = vec![32u8; 260 * 180 * 4];
+        let cfg_plain = BeautifyConfig::default();
+
         let mut cfg_tile = BeautifyConfig::default();
         cfg_tile.watermark.enabled = true;
         cfg_tile.watermark.text = "瞬贴 PinShot".to_string();
         cfg_tile.watermark.opacity = 0.45;
-        cfg_tile.watermark.position = "tile".to_string();
-
-        let mut cfg_center = cfg_tile.clone();
-        cfg_center.watermark.position = "center_tile".to_string();
+        cfg_tile.watermark.position = "center_tile".to_string();
 
         let mut cfg_br = cfg_tile.clone();
         cfg_br.watermark.position = "bottom_right".to_string();
 
-        let (img_tile, _, _) = render_beautified_rgba(&src, 260, 180, &cfg_tile).expect("tile");
-        let (img_center, _, _) =
-            render_beautified_rgba(&src, 260, 180, &cfg_center).expect("center_tile");
-        let (img_br, _, _) = render_beautified_rgba(&src, 260, 180, &cfg_br).expect("br");
+        let (img_plain, pw, ph) = render_beautified_rgba(&src, 260, 180, &cfg_plain).expect("plain");
+        let (img_tile, tw, th) = render_beautified_rgba(&src, 260, 180, &cfg_tile).expect("tile");
+        let (img_br, bw, bh) = render_beautified_rgba(&src, 260, 180, &cfg_br).expect("br");
 
-        assert_eq!(img_center, img_tile, "center_tile must match tile watermark layout");
-        assert_ne!(
-            img_center, img_br,
-            "center_tile must not fall back to bottom_right"
+        assert_eq!((pw, ph), (tw, th));
+        assert_eq!((pw, ph), (bw, bh));
+        assert_eq!(
+            img_plain, img_tile,
+            "Rust beautifier must not stamp blank stub watermark rectangles over Canvas2D text"
+        );
+        assert_eq!(
+            img_plain, img_br,
+            "Rust beautifier must leave watermark typography strictly to Canvas2D"
         );
     }
 

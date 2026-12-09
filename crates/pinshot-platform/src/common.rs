@@ -8,8 +8,8 @@ use image::{
     DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage,
 };
 use pinshot_core::types::{
-    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, PixelColorSample, RectArea,
-    WindowSnapRect, APP_IDENTIFIER,
+    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, OcrTextBlock, PixelColorSample,
+    RectArea, WindowSnapRect, APP_IDENTIFIER,
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -303,20 +303,135 @@ pub fn list_displays() -> PlatformResult<Vec<DisplayTargetInfo>> {
     Ok(out)
 }
 
+/// Computes vertical OCR bands `(y_offset, band_height)` for tall stitched long screenshots so
+/// Windows WinRT OCR (`MaxImageDimension ~ 2600`) preserves crisp readable typography instead of
+/// crushing a `1000x12000` strip down to 216px wide.
+pub fn compute_ocr_vertical_bands(width: u32, height: u32, max_dim: u32) -> Vec<(u32, u32)> {
+    let limit = max_dim.max(256);
+    if height == 0 {
+        return Vec::new();
+    }
+    if height <= limit || height <= width.saturating_mul(2) {
+        return vec![(0, height)];
+    }
+
+    let band_h = limit.min(height);
+    let overlap = (band_h / 10).clamp(64, 240).min(band_h / 2);
+    let step = band_h.saturating_sub(overlap).max(1);
+    let mut bands = Vec::new();
+    let mut y = 0u32;
+    while y < height && bands.len() < 32 {
+        let cur_h = height.saturating_sub(y).min(band_h);
+        bands.push((y, cur_h));
+        if y.saturating_add(cur_h) >= height {
+            break;
+        }
+        y = y.saturating_add(step);
+    }
+    bands
+}
+
+/// Merges `OcrTextBlock`s emitted across overlapping vertical OCR bands, deduplicating lines
+/// recognized twice in band seam zones and re-indexing in reading order `(y, x)`.
+pub fn merge_tiled_ocr_blocks(mut raw_blocks: Vec<OcrTextBlock>) -> Vec<OcrTextBlock> {
+    raw_blocks.sort_by(|a, b| a.bounds.y.cmp(&b.bounds.y).then_with(|| a.bounds.x.cmp(&b.bounds.x)));
+    let mut merged: Vec<OcrTextBlock> = Vec::with_capacity(raw_blocks.len());
+    for block in raw_blocks {
+        let trimmed = block.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cy = block.bounds.y + (block.bounds.height as i32) / 2;
+        let is_dup = merged.iter().rev().take(12).any(|prev| {
+            if prev.text.trim() != trimmed {
+                return false;
+            }
+            let prev_cy = prev.bounds.y + (prev.bounds.height as i32) / 2;
+            let y_tol = (prev.bounds.height.max(block.bounds.height) as i32).clamp(16, 64);
+            let x_diff = (prev.bounds.x - block.bounds.x).abs();
+            (cy - prev_cy).abs() <= y_tol && x_diff <= 48
+        });
+        if !is_dup {
+            merged.push(block);
+        }
+    }
+    for (idx, block) in merged.iter_mut().enumerate() {
+        block.id = format!("win_ocr_{idx}");
+    }
+    merged
+}
+
+/// Returns `true` for PinShot's own internal floating chrome windows (capture overlay, toast,
+/// recording border, recorder/GIF bars, scroll HUD) so window-snapping never snaps onto them.
+pub fn is_pinshot_internal_chrome_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let is_pinshot = lower.contains("pinshot") || title.contains("瞬贴");
+    if !is_pinshot {
+        return false;
+    }
+    lower.contains("overlay")
+        || lower.contains("toast")
+        || lower.contains("gif 录制栏")
+        || lower.contains("gif-bar")
+        || title.contains("录制区域边框")
+        || title.contains("录屏控制栏")
+        || title.contains("滚动长截图")
+}
+
+/// Selects the display ID containing a CoreGraphics logical cursor point `(lx, ly)` by projecting
+/// each `DisplayTargetInfo` back into non-overlapping logical coordinates (`x / scale`, `w / scale`).
+/// Eliminates mixed-DPI overlap on macOS (e.g. 2x Retina + 1x external monitor).
+pub fn select_display_for_logical_cursor(
+    displays: &[DisplayTargetInfo],
+    cursor_logical: Option<(f64, f64)>,
+) -> Option<u32> {
+    if let Some((lx, ly)) = cursor_logical {
+        if lx.is_finite() && ly.is_finite() {
+            if let Some(hit) = displays.iter().find(|d| {
+                let scale = d.scale_factor.max(0.5);
+                let left = f64::from(d.x) / scale;
+                let top = f64::from(d.y) / scale;
+                let right = left + f64::from(d.width_px) / scale;
+                let bottom = top + f64::from(d.height_px) / scale;
+                lx >= left && lx < right && ly >= top && ly < bottom
+            }) {
+                return Some(hit.display_id);
+            }
+        }
+    }
+    displays
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| displays.first())
+        .map(|d| d.display_id)
+}
+
 /// Selects the display ID containing the physical cursor `(cx, cy)`, falling back to the
 /// primary display (`is_default`) or the first available display.
 pub fn select_display_for_cursor(
     displays: &[DisplayTargetInfo],
     cursor_xy: Option<(i32, i32)>,
 ) -> Option<u32> {
-    if let Some(hit) = cursor_xy.and_then(|(cx, cy)| {
-        displays.iter().find(|d| {
-            let right = d.x.saturating_add(i32::try_from(d.width_px).unwrap_or(i32::MAX));
-            let bottom = d.y.saturating_add(i32::try_from(d.height_px).unwrap_or(i32::MAX));
-            cx >= d.x && cx < right && cy >= d.y && cy < bottom
-        })
-    }) {
-        return Some(hit.display_id);
+    if let Some((cx, cy)) = cursor_xy {
+        let matches: Vec<&DisplayTargetInfo> = displays
+            .iter()
+            .filter(|d| {
+                let right = d.x.saturating_add(i32::try_from(d.width_px).unwrap_or(i32::MAX));
+                let bottom = d.y.saturating_add(i32::try_from(d.height_px).unwrap_or(i32::MAX));
+                cx >= d.x && cx < right && cy >= d.y && cy < bottom
+            })
+            .collect();
+        #[cfg(target_os = "macos")]
+        if matches.len() > 1 {
+            if let Some(logical_xy) = crate::macos::get_cursor_position_logical() {
+                if let Some(id) = select_display_for_logical_cursor(displays, Some(logical_xy)) {
+                    return Some(id);
+                }
+            }
+        }
+        if let Some(first) = matches.first() {
+            return Some(first.display_id);
+        }
     }
     displays
         .iter()
@@ -334,7 +449,6 @@ pub fn capture_display(display_id: Option<u32>) -> PlatformResult<(DisplayTarget
 
     let is_macos = cfg!(target_os = "macos");
     let resolved_display_id = display_id.or_else(|| {
-        let cursor_xy = crate::get_cursor_position_physical();
         let infos: Vec<DisplayTargetInfo> = monitors
             .iter()
             .enumerate()
@@ -360,7 +474,15 @@ pub fn capture_display(display_id: Option<u32>) -> PlatformResult<(DisplayTarget
                 }
             })
             .collect();
-        select_display_for_cursor(&infos, cursor_xy)
+        #[cfg(target_os = "macos")]
+        {
+            select_display_for_logical_cursor(&infos, crate::macos::get_cursor_position_logical())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cursor_xy = crate::get_cursor_position_physical();
+            select_display_for_cursor(&infos, cursor_xy)
+        }
     });
 
     let selected_idx = if let Some(target_id) = resolved_display_id {
@@ -460,12 +582,11 @@ pub fn list_visible_window_rects(
 
         let title = win.title().unwrap_or_default();
         let app_name = win.app_name().unwrap_or_default();
-        let lower_title = title.to_lowercase();
         let lower_app = app_name.to_lowercase();
-        if lower_title.contains("pinshot") && lower_title.contains("overlay") {
+        if is_pinshot_internal_chrome_title(&title) {
             continue;
         }
-        if lower_app == "window server" || (lower_title.is_empty() && lower_app.is_empty()) {
+        if lower_app == "window server" || (title.is_empty() && lower_app.is_empty()) {
             continue;
         }
 

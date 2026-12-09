@@ -145,16 +145,96 @@ pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) 
                     .map(|mut hidden| std::mem::take(&mut *hidden))
             })
             .unwrap_or_default();
-        let all_hidden = app
-            .try_state::<AppState>()
-            .is_some_and(|st| st.all_pins_hidden.lock().is_ok_and(|g| *g));
-        if !all_hidden {
-            for label in to_restore {
-                if let Some(win) = app.get_webview_window(&label) {
-                    let _ = win.show();
-                    let _ = win.set_always_on_top(true);
+        if let Some(st) = app.try_state::<AppState>() {
+            let all_hidden = st.all_pins_hidden.lock().is_ok_and(|g| *g);
+            if !all_hidden {
+                for label in to_restore {
+                    if !st.is_pin_window_group_visible(&label) {
+                        continue;
+                    }
+                    if let Some(win) = app.get_webview_window(&label) {
+                        show_pin_window_if_allowed(app, &win, &label);
+                    }
                 }
             }
+        }
+    }
+}
+
+/// Shows a pin window unless scroll capture or Windows recording self-exclusion is currently
+/// hiding pins; when deferred, queues `window_label` so it is cleanly revealed once the
+/// capture/recording session ends.
+pub fn show_pin_window_if_allowed(app: &AppHandle, win: &WebviewWindow, window_label: &str) {
+    if let Some(st) = app.try_state::<AppState>() {
+        if st.is_scroll_capture_active() {
+            let _ = win.hide();
+            if let Ok(mut hidden) = st.hidden_pins_for_scroll.lock() {
+                if !hidden.iter().any(|item| item == window_label) {
+                    hidden.push(window_label.to_string());
+                }
+            }
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if st.should_exclude_self_during_recording() {
+            let _ = win.hide();
+            if let Ok(mut hidden) = st.hidden_pins_for_recording.lock() {
+                if !hidden.iter().any(|item| item == window_label) {
+                    hidden.push(window_label.to_string());
+                }
+            }
+            return;
+        }
+    }
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+}
+
+/// Temporarily hides all currently visible `pin-*` windows before scroll capture starts so
+/// floating desktop pins never contaminate stitched scroll-capture frames on any OS.
+pub fn hide_pins_for_scroll(app: &AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    for (label, win) in app.webview_windows() {
+        if label.starts_with("pin-") && win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            if let Ok(mut hidden) = st.hidden_pins_for_scroll.lock() {
+                if !hidden.contains(&label) {
+                    hidden.push(label);
+                }
+            }
+        }
+    }
+}
+
+/// Restores `pin-*` windows temporarily hidden for scroll capture, honoring `all_pins_hidden`,
+/// per-group visibility, and any still-active Windows recording exclusion.
+pub fn restore_pins_after_scroll(app: &AppHandle) {
+    let to_restore: Vec<String> = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.hidden_pins_for_scroll
+                .lock()
+                .ok()
+                .map(|mut hidden| std::mem::take(&mut *hidden))
+        })
+        .unwrap_or_default();
+    if to_restore.is_empty() {
+        return;
+    }
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    if st.all_pins_hidden.lock().is_ok_and(|g| *g) {
+        return;
+    }
+    for label in to_restore {
+        if !st.is_pin_window_group_visible(&label) {
+            continue;
+        }
+        if let Some(win) = app.get_webview_window(&label) {
+            show_pin_window_if_allowed(app, &win, &label);
         }
     }
 }
@@ -472,8 +552,7 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
         if exclude_self {
             apply_window_capture_exclusion(&existing, true);
         }
-        let _ = existing.show();
-        let _ = existing.set_always_on_top(true);
+        show_pin_window_if_allowed(app, &existing, &meta.window_label);
         return Ok(existing);
     }
 
@@ -498,7 +577,7 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
     if meta.click_through {
         let _ = win.set_ignore_cursor_events(true);
     }
-    let _ = win.show();
+    show_pin_window_if_allowed(app, &win, &meta.window_label);
     Ok(win)
 }
 
@@ -887,6 +966,35 @@ pub fn maybe_show_tray_toast(
     let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
 }
 
+/// Pre-warms a hidden click-through transparent exterior recording border window at startup
+/// so regional MP4/GIF/scroll sessions show the highlight frame immediately without cold-boot lag.
+pub fn prewarm_recording_border_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_RECORDING_BORDER).is_some() {
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
+        app,
+        WINDOW_RECORDING_BORDER,
+        WebviewUrl::App("index.html?view=recording-border&mode=mp4&paused=false".into()),
+    )
+    .title("瞬贴 PinShot 录制区域边框")
+    .inner_size(320.0, 200.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false)
+    .focusable(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to pre-warm recording border window: {e}"))?;
+    let _ = win.set_ignore_cursor_events(true);
+    apply_window_capture_exclusion(&win, true);
+    Ok(())
+}
+
 /// Shows a non-focusable, click-through exterior recording frame strictly outside the
 /// captured region so recorded MP4/GIF pixels are never contaminated by the border stroke.
 pub fn show_recording_border(
@@ -937,8 +1045,9 @@ pub fn show_recording_border(
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.set_position(target_pos);
     let _ = win.set_size(target_size);
-    // Re-apply position after size change to neutralize Windows mixed-DPI drift.
+    // Double-apply position & size to neutralize Windows mixed-DPI WM_DPICHANGED drift/shrinkage.
     let _ = win.set_position(target_pos);
+    let _ = win.set_size(target_size);
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
     let _ = win.show();

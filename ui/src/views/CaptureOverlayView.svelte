@@ -15,6 +15,7 @@
     moveAnnotation,
     normalizeTextBackgroundColor,
     renderAnnotationsToContext,
+    renderWatermarkToContext,
     resizeAnnotationHandle,
     type AnnotationItem,
     type AnnotationToolId,
@@ -49,7 +50,7 @@
   } from '../lib/api';
   import { formatColorValue, formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
-  import { resolveToolStyle, updateToolStyleMap } from '../lib/studioHelpers';
+  import { isEditableEventTarget, resolveToolStyle, updateToolStyleMap } from '../lib/studioHelpers';
   import { applyAspectRatioToRect } from '../lib/toolbarLayout';
   import {
     createDefaultAppSettings,
@@ -66,6 +67,7 @@
     type ProFeatureKey,
     type QrScanResultData,
     type RectArea,
+    type WatermarkConfig,
   } from '../lib/types';
 
   import FloatingToolbar from '../components/FloatingToolbar.svelte';
@@ -121,6 +123,7 @@
   let dragAnnMode = $state<'none' | 'move' | 'handle'>('none');
   let dragAnnHandle = $state<HandleKind | null>(null);
   let dragAnnPrev = $state({ x: 0, y: 0 });
+  let dragAnnDirty = $state(false);
 
   // Text input overlay
   let textDraft = $state<{
@@ -322,6 +325,9 @@
     resetAnnotations([]);
     draftItem = null;
     selectedAnnId = null;
+    dragAnnMode = 'none';
+    dragAnnHandle = null;
+    dragAnnDirty = false;
     textDraft = null;
     showBeautifyPanel = false;
     qrOverlay = null;
@@ -359,6 +365,9 @@
     resetAnnotations([]);
     draftItem = null;
     selectedAnnId = null;
+    dragAnnMode = 'none';
+    dragAnnHandle = null;
+    dragAnnDirty = false;
     textDraft = null;
     qrOverlay = null;
     showBeautifyPanel = false;
@@ -493,6 +502,17 @@
     if (!isEyedropper) {
       if (selection && selection.width > 1 && selection.height > 1) {
         const s = selection;
+        if (
+          showBeautifyPanel &&
+          isPro &&
+          beautifyConfig.watermark.enabled &&
+          beautifyConfig.watermark.text.trim().length > 0
+        ) {
+          ctx.save();
+          ctx.translate(s.x, s.y);
+          renderWatermarkToContext(ctx, s.width, s.height, beautifyConfig.watermark, 1);
+          ctx.restore();
+        }
         ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
         ctx.fillRect(0, 0, viewportW, s.y);
         ctx.fillRect(0, s.y + s.height, viewportW, Math.max(0, viewportH - (s.y + s.height)));
@@ -549,6 +569,9 @@
     void selectedAnnId;
     void activeTool;
     void textDraft?.editingId;
+    void showBeautifyPanel;
+    void beautifyConfig;
+    void isPro;
     void frameLoaded;
     scheduleRedraw();
   });
@@ -913,6 +936,7 @@
         if (hit) {
           selectedAnnId = hit.itemId;
           dragAnnPrev = { x, y };
+          dragAnnDirty = false;
           if (hit.handle) {
             dragAnnMode = 'handle';
             dragAnnHandle = hit.handle;
@@ -1060,7 +1084,11 @@
     if (dragAnnMode !== 'none' && selectedAnnId) {
       const dx = x - dragAnnPrev.x;
       const dy = y - dragAnnPrev.y;
+      if (dx === 0 && dy === 0) {
+        return;
+      }
       dragAnnPrev = { x, y };
+      dragAnnDirty = true;
       annotations = annotations.map((it) => {
         if (it.id !== selectedAnnId) return it;
         if (dragAnnMode === 'move') return moveAnnotation(it, dx, dy);
@@ -1133,9 +1161,13 @@
     }
 
     if (dragAnnMode !== 'none') {
+      const shouldCommit = dragAnnDirty;
       dragAnnMode = 'none';
       dragAnnHandle = null;
-      commitAnnotations(annotations);
+      dragAnnDirty = false;
+      if (shouldCommit) {
+        commitAnnotations(annotations);
+      }
     }
   }
 
@@ -1161,7 +1193,7 @@
       return;
     }
     if (textDraft) {
-      textDraft = null;
+      cancelTextDraft();
       return;
     }
     if (selecting) {
@@ -1367,10 +1399,26 @@
         width: Math.round(selection.width * dpr),
         height: Math.round(selection.height * dpr),
       };
-      const beautifyPayload = showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined;
+      const useBeautify = showBeautifyPanel && isPro;
+      const canvasWatermark: WatermarkConfig | undefined =
+        action !== 'ocr' &&
+        action !== 'qr' &&
+        useBeautify &&
+        beautifyConfig.watermark.enabled &&
+        beautifyConfig.watermark.text.trim().length > 0
+          ? beautifyConfig.watermark
+          : undefined;
+      const beautifyPayload: BeautifyConfig | undefined = useBeautify
+        ? {
+            ...beautifyConfig,
+            enabled: true,
+            // Real CJK+Latin watermark text is rendered directly via Canvas2D before Rust beautify framing
+            watermark: { ...beautifyConfig.watermark, enabled: false },
+          }
+        : undefined;
 
       let res;
-      if (annotations.length === 0 && session?.frameId) {
+      if (annotations.length === 0 && !canvasWatermark && session?.frameId) {
         // Zero-IPC fast path: crop directly inside Rust RAM store (<1ms, zero pixel transfer!)
         res = await completeCaptureRegionAction({
           frameId: session.frameId,
@@ -1390,7 +1438,8 @@
           selection,
           annotations,
           dpr,
-          imageStageRect
+          imageStageRect,
+          canvasWatermark
         );
         res = await completeCaptureActionBinary({
           action,
@@ -1428,8 +1477,21 @@
     uploading = true;
     actionBusy = true;
     try {
-      const beautifyPayload = showBeautifyPanel && isPro ? { ...beautifyConfig, enabled: true } : undefined;
-      if (annotations.length === 0 && !beautifyPayload && session?.frameId) {
+      const useBeautify = showBeautifyPanel && isPro;
+      const canvasWatermark: WatermarkConfig | undefined =
+        useBeautify &&
+        beautifyConfig.watermark.enabled &&
+        beautifyConfig.watermark.text.trim().length > 0
+          ? beautifyConfig.watermark
+          : undefined;
+      const beautifyPayload: BeautifyConfig | undefined = useBeautify
+        ? {
+            ...beautifyConfig,
+            enabled: true,
+            watermark: { ...beautifyConfig.watermark, enabled: false },
+          }
+        : undefined;
+      if (annotations.length === 0 && !beautifyPayload && !canvasWatermark && session?.frameId) {
         await uploadCaptureRegion(session.frameId, computePhysicalRegionForSelection());
       } else {
         if (!baseCanvas) {
@@ -1440,7 +1502,8 @@
           selection,
           annotations,
           dpr,
-          imageStageRect
+          imageStageRect,
+          canvasWatermark
         );
         await uploadCaptureBinary({
           bytes: exported.rgba,
@@ -1729,14 +1792,27 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+
     if (textDraft) {
-      if (e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         commitTextDraft();
       } else if (e.key === 'Escape') {
         e.preventDefault();
         cancelTextDraft();
+      }
+      return;
+    }
+
+    if (isEditableEventTarget(e.target)) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        const el = e.target as { blur?: () => void };
+        el.blur?.();
+        if (showBeautifyPanel) {
+          showBeautifyPanel = false;
+        }
       }
       return;
     }
@@ -1784,6 +1860,10 @@
     }
 
     if ((e.ctrlKey || e.metaKey) && k === 'c' && selection && !isRecordMode) {
+      const selectedText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+      if (qrOverlay && selectedText) {
+        return;
+      }
       e.preventDefault();
       void finalizeAction('copy');
       return;
@@ -1901,7 +1981,11 @@
       return;
     }
 
-    if (k === 'c' && !e.ctrlKey && !e.metaKey) {
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+
+    if (k === 'c') {
       flushPendingMouseMove();
       sampleColorAt(cursorX, cursorY);
       const val = formatColorValue(cursorSample, eyedropperFormat);
@@ -1926,7 +2010,7 @@
       void handleSelectTool('highlight');
     } else if (k === '7') {
       void handleSelectTool('stepNumber');
-    } else if (k === '8' || (k === 't' && !e.ctrlKey && !e.metaKey)) {
+    } else if (k === '8' || k === 't') {
       void handleSelectTool('text');
     } else if (k === '9') {
       void handleSelectTool('ruler');
@@ -1934,7 +2018,7 @@
       void handleSelectTool('mosaic');
     } else if (k === 'b') {
       void handleSelectTool('blur');
-    } else if (k === 's' && !e.ctrlKey && !e.metaKey) {
+    } else if (k === 's') {
       void handleSelectTool('spotlight');
     }
   }
@@ -2407,7 +2491,15 @@
 
   <!-- Inline Offline QR Decode Result Card -->
   {#if qrOverlay && qrOverlay.items.length > 0}
-    <div class="qr-card hud-glass" role="dialog" aria-label="离线二维码识别结果">
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="qr-card hud-glass"
+      role="dialog"
+      tabindex="-1"
+      aria-label="离线二维码识别结果"
+      onmousedown={(e) => e.stopPropagation()}
+      oncontextmenu={(e) => e.stopPropagation()}
+    >
       <div class="qr-head">
         <strong>🔍 离线扫码结果 ({qrOverlay.items.length})</strong>
         <button type="button" class="qr-close" aria-label="关闭扫码结果卡片" onclick={() => (qrOverlay = null)}>✕</button>

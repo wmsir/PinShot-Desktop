@@ -293,33 +293,53 @@ pub async fn switch_capture_display(
     windows::hide_overlay_window_silent(&app);
     tokio::time::sleep(Duration::from_millis(45)).await;
 
+    let capture_result = tauri::async_runtime::spawn_blocking(move || {
+        let available_displays = platform_list_displays().unwrap_or_default();
+        let (display_info, frame) =
+            capture_display(Some(display_id)).map_err(|e| format!("切换显示器截屏失败: {e}"))?;
+        let window_rects = list_visible_window_rects(
+            display_info.x,
+            display_info.y,
+            display_info.width_px,
+            display_info.height_px,
+            display_info.scale_factor,
+        );
+        let smart_snap_rects = if enable_smart_snap {
+            detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+        } else {
+            Vec::new()
+        };
+        Ok::<_, String>((
+            display_info,
+            frame,
+            window_rects,
+            smart_snap_rects,
+            available_displays,
+        ))
+    })
+    .await;
+
     let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let available_displays = platform_list_displays().unwrap_or_default();
-            let (display_info, frame) =
-                capture_display(Some(display_id)).map_err(|e| format!("切换显示器截屏失败: {e}"))?;
-            let window_rects = list_visible_window_rects(
-                display_info.x,
-                display_info.y,
-                display_info.width_px,
-                display_info.height_px,
-                display_info.scale_factor,
-            );
-            let smart_snap_rects = if enable_smart_snap {
-                detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
-            } else {
-                Vec::new()
-            };
-            Ok::<_, String>((
-                display_info,
-                frame,
-                window_rects,
-                smart_snap_rects,
-                available_displays,
-            ))
-        })
-        .await
-        .map_err(|e| format!("切换显示器截屏线程异常: {e}"))??;
+        match capture_result {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                // Recover the previously active overlay so the user is never stranded with an invisible session.
+                if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
+                    let _ = win.set_always_on_top(true);
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
+                    let _ = win.set_always_on_top(true);
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                return Err(format!("切换显示器截屏线程异常: {err}"));
+            }
+        };
 
     let (frame_id, entry) = state
         .frames
@@ -378,6 +398,73 @@ pub async fn start_window_pick_capture(
     open_frame_in_reannotate_overlay_async(&app, &state, frame, "winpick", None).await
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_uri_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Normalizes a local image file path or `file://` URI for `open_local_image_for_annotation`.
+/// - Raw filesystem paths are returned verbatim (preserving literal `%20`, `+`, and CJK characters).
+/// - `file://` URIs undergo UTF-8 `%XX` percent-decoding (preserving `+` literally), strip
+///   `localhost` authority, preserve UNC shares as `//host/share/...`, and strip the leading `/`
+///   before Windows drive letters (`C:/...`).
+pub(crate) fn normalize_local_image_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        return trimmed.to_string();
+    }
+    let after_scheme = &trimmed[7..];
+    let (is_unc, uri_path) = if after_scheme.starts_with('/') {
+        (false, after_scheme)
+    } else if after_scheme
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
+    {
+        (false, &after_scheme[9..])
+    } else {
+        (true, after_scheme)
+    };
+
+    let decoded = percent_decode_uri_utf8(uri_path);
+    if is_unc {
+        return format!("//{decoded}");
+    }
+    if let Some(rest) = decoded.strip_prefix('/') {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    decoded
+}
+
 #[tauri::command]
 pub async fn open_local_image_for_annotation(
     app: AppHandle,
@@ -385,16 +472,7 @@ pub async fn open_local_image_for_annotation(
     file_path: String,
 ) -> Result<CaptureSessionData, String> {
     let frame = tauri::async_runtime::spawn_blocking(move || {
-        let mut normalized = file_path.trim().replace("%20", " ");
-        if let Some(stripped) = normalized.strip_prefix("file://") {
-            normalized = stripped.to_string();
-        }
-        // Windows file URIs like `file:///C:/path/img.png` leave a leading `/` before `C:`.
-        if let Some(rest) = normalized.strip_prefix('/') {
-            if rest.len() > 2 && rest.as_bytes()[1] == b':' {
-                normalized = rest.to_string();
-            }
-        }
+        let normalized = normalize_local_image_path(&file_path);
         decode_image_file(Path::new(&normalized))
             .map_err(|e| format!("无法解码本地图片（请确认格式为 PNG/JPEG/WebP）: {e}"))
     })
@@ -1054,12 +1132,14 @@ async fn execute_capture_action(
             if let Ok(mut active) = state.active_qr.lock() {
                 *active = Some(qr);
             }
-            if let Some(updated_s) = updated_settings_for_emit {
+            if updated_settings_for_emit.is_some() {
                 let app_bg = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let st = app_bg.state::<AppState>();
-                    st.persist_settings(&updated_s);
-                    let _ = app_bg.emit("settings-updated", &updated_s);
+                    if let Ok(guard) = st.settings.lock() {
+                        st.persist_settings(&guard);
+                        let _ = app_bg.emit("settings-updated", &*guard);
+                    }
                 });
             }
             let _ = app.emit("qr-result-updated", true);
@@ -1523,5 +1603,57 @@ mod tests {
         assert_eq!(format_swatch_copy_value(&swatch, "rgb"), "rgb(37, 99, 235)");
         assert_eq!(format_swatch_copy_value(&swatch, "hsl"), "hsl(221, 83%, 53%)");
         assert_eq!(format_swatch_copy_value(&swatch, "unknown"), "#2563EB");
+    }
+
+    #[test]
+    fn normalize_local_image_path_decodes_cjk_file_uris_and_preserves_raw_paths() {
+        // Windows file:/// URI with UTF-8 CJK percent-encoding, spaces, and literal '+'
+        assert_eq!(
+            normalize_local_image_path(
+                "file:///C:/Users/%E5%BC%A0%E4%B8%89/My%20Shots/a+b%20%E6%88%AA%E5%9B%BE.png"
+            ),
+            "C:/Users/张三/My Shots/a+b 截图.png"
+        );
+        // Encoded drive colon
+        assert_eq!(
+            normalize_local_image_path("file:///D%3A/%E5%9B%BE%E7%89%87/shot.webp"),
+            "D:/图片/shot.webp"
+        );
+        // macOS file:/// URI and file://localhost/ authority
+        assert_eq!(
+            normalize_local_image_path("file:///Users/alice/%E6%A1%8C%E9%9D%A2/a+b%20%E5%9B%BE.png"),
+            "/Users/alice/桌面/a+b 图.png"
+        );
+        assert_eq!(
+            normalize_local_image_path("file://localhost/Users/alice/%E5%9B%BE.png"),
+            "/Users/alice/图.png"
+        );
+        assert_eq!(
+            normalize_local_image_path("file://localhost/C:/Users/%E5%9B%BE.png"),
+            "C:/Users/图.png"
+        );
+        // Windows UNC share URIs (ASCII & non-ASCII host)
+        assert_eq!(
+            normalize_local_image_path("file://nas01/share/%E6%88%AA%E5%9B%BE/a%20b.png"),
+            "//nas01/share/截图/a b.png"
+        );
+        assert_eq!(
+            normalize_local_image_path("file://服务器/share/%E5%9B%BE.png"),
+            "//服务器/share/图.png"
+        );
+        // Raw filesystem paths with literal '%20' and '+' must stay completely untouched
+        assert_eq!(
+            normalize_local_image_path(r"  C:\Users\张三\shot%20final+1.png  "),
+            r"C:\Users\张三\shot%20final+1.png"
+        );
+        assert_eq!(
+            normalize_local_image_path("/Users/alice/Desktop/report%20100%.png"),
+            "/Users/alice/Desktop/report%20100%.png"
+        );
+        // Malformed percent sequences in file:// URIs do not panic and stay literal
+        assert_eq!(
+            normalize_local_image_path("file:///tmp/bad%ZZname%2.png"),
+            "/tmp/bad%ZZname%2.png"
+        );
     }
 }

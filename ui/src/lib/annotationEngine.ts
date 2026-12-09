@@ -10,6 +10,8 @@
  * decoupled from DOM globals so Vitest can test every tool headlessly.
  */
 
+import type { WatermarkConfig } from './types';
+
 export type AnnotationToolId =
   | 'select'
   | 'rect'
@@ -1199,13 +1201,98 @@ export interface RgbaExportResult {
   height: number;
 }
 
+/**
+ * Renders real crisp CJK + Latin watermark text onto a 2D canvas context inside (width x height)
+ * CSS coordinates scaled by `scale` (DPR / export pixel ratio).
+ * Supports `bottom_right`, `top_right`, `bottom_left`, `top_left`, and rotated `-24deg`
+ * diagonal `tile` / `center_tile` layouts.
+ */
+export function renderWatermarkToContext(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  watermark: WatermarkConfig | null | undefined,
+  scale: number = 1
+): void {
+  if (!watermark || !watermark.enabled) return;
+  const text = typeof watermark.text === 'string' ? watermark.text.trim() : '';
+  if (!text || width <= 0 || height <= 0) return;
+
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const opacity = Number.isFinite(watermark.opacity)
+    ? Math.max(0.05, Math.min(1, watermark.opacity))
+    : 0.38;
+  const rawFont = Number.isFinite(watermark.fontSizePx) && watermark.fontSizePx > 0 ? watermark.fontSizePx : 14;
+  const fontPx = Math.max(10, Math.min(48, Math.round(rawFont)));
+  const pos = (watermark.position || 'bottom_right').toLowerCase();
+
+  ctx.save();
+  ctx.scale(safeScale, safeScale);
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+
+  ctx.font = `600 ${fontPx}px "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif`;
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.shadowColor = 'rgba(15, 23, 42, 0.72)';
+  ctx.shadowBlur = 4;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 1;
+
+  if (pos === 'tile' || pos === 'center_tile') {
+    const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(text).width : text.length * fontPx;
+    const textW = Math.max(fontPx * 2, Number.isFinite(measuredW) ? measuredW : text.length * fontPx);
+    const stepX = Math.max(120, Math.ceil(textW + fontPx * 3.5));
+    const stepY = Math.max(76, Math.ceil(fontPx * 4.5));
+    const diag = Math.ceil(Math.hypot(width, height));
+
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate((-24 * Math.PI) / 180);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    let rowIdx = 0;
+    for (let y = -diag; y <= diag; y += stepY) {
+      const stagger = rowIdx % 2 === 1 ? stepX / 2 : 0;
+      for (let x = -diag - stepX; x <= diag + stepX; x += stepX) {
+        ctx.fillText(text, x + stagger, y);
+      }
+      rowIdx += 1;
+    }
+  } else {
+    const padX = Math.max(12, Math.round(fontPx * 1.1));
+    const padY = Math.max(10, Math.round(fontPx * 0.9));
+    if (pos === 'top_right') {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'top';
+      ctx.fillText(text, width - padX, padY);
+    } else if (pos === 'bottom_left') {
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(text, padX, height - padY);
+    } else if (pos === 'top_left') {
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(text, padX, padY);
+    } else {
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(text, width - padX, height - padY);
+    }
+  }
+
+  ctx.restore();
+}
+
 function renderAnnotatedSelectionCanvas(
   sourceImage: HTMLImageElement | HTMLCanvasElement,
   selection: BoundsRect,
   items: readonly AnnotationItem[],
   dpr: number = 1,
   stageRect?: BoundsRect,
-  willReadFrequently: boolean = false
+  willReadFrequently: boolean = false,
+  watermark?: WatermarkConfig | null
 ): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; width: number; height: number } {
   const srcW = sourceImage instanceof HTMLImageElement ? sourceImage.naturalWidth : sourceImage.width;
   const srcH = sourceImage instanceof HTMLImageElement ? sourceImage.naturalHeight : sourceImage.height;
@@ -1244,20 +1331,24 @@ function renderAnnotatedSelectionCanvas(
 
   const localItems = items.map((it) => moveAnnotation(it, -cropOriginCssX, -cropOriginCssY));
   renderAnnotationsToContext(ctx, localItems, cropCssW, cropCssH, renderScale, null, false);
+  if (watermark) {
+    renderWatermarkToContext(ctx, cropCssW, cropCssH, watermark, renderScale);
+  }
 
   return { canvas, ctx, width: mapping.outW, height: mapping.outH };
 }
 
 /**
- * Synchronously flattens a cropped sub-region + annotations into raw RGBA8 bytes (~8-15ms)
- * for zero-PNG-encode binary IPC transfer to Rust (`pixelFormat: 'rgba'`).
+ * Synchronously flattens a cropped sub-region + annotations (+ optional WYSIWYG CJK watermark)
+ * into raw RGBA8 bytes (~8-15ms) for zero-PNG-encode binary IPC transfer to Rust (`pixelFormat: 'rgba'`).
  */
 export function exportAnnotatedSelectionRgba(
   sourceImage: HTMLImageElement | HTMLCanvasElement,
   selection: BoundsRect,
   items: readonly AnnotationItem[],
   dpr: number = 1,
-  stageRect?: BoundsRect
+  stageRect?: BoundsRect,
+  watermark?: WatermarkConfig | null
 ): RgbaExportResult {
   const { ctx, width, height } = renderAnnotatedSelectionCanvas(
     sourceImage,
@@ -1265,7 +1356,8 @@ export function exportAnnotatedSelectionRgba(
     items,
     dpr,
     stageRect,
-    true
+    true,
+    watermark
   );
   const imgData = ctx.getImageData(0, 0, width, height);
   return {
@@ -1277,16 +1369,26 @@ export function exportAnnotatedSelectionRgba(
 
 /**
  * Flattens a cropped sub-region of a source HTMLImageElement / HTMLCanvasElement
- * plus annotations translated to selection-local coordinates into a crisp PNG byte array.
+ * plus annotations (+ optional WYSIWYG CJK watermark) translated to selection-local coordinates
+ * into a crisp PNG byte array.
  */
 export async function exportAnnotatedSelectionPng(
   sourceImage: HTMLImageElement | HTMLCanvasElement,
   selection: BoundsRect,
   items: readonly AnnotationItem[],
   dpr: number = 1,
-  stageRect?: BoundsRect
+  stageRect?: BoundsRect,
+  watermark?: WatermarkConfig | null
 ): Promise<Uint8Array> {
-  const { canvas } = renderAnnotatedSelectionCanvas(sourceImage, selection, items, dpr, stageRect, false);
+  const { canvas } = renderAnnotatedSelectionCanvas(
+    sourceImage,
+    selection,
+    items,
+    dpr,
+    stageRect,
+    false,
+    watermark
+  );
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) {
     throw new Error('Failed to encode annotated selection to PNG');

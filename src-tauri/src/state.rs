@@ -535,6 +535,7 @@ pub struct AppState {
     pub exclude_self_active: AtomicBool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub hidden_pins_for_recording: Mutex<Vec<String>>,
+    pub hidden_pins_for_scroll: Mutex<Vec<String>>,
     pub gif_state: Mutex<GifRecordingState>,
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
@@ -630,6 +631,7 @@ impl AppState {
             recording_vu_stop: Mutex::new(None),
             exclude_self_active: AtomicBool::new(false),
             hidden_pins_for_recording: Mutex::new(Vec::new()),
+            hidden_pins_for_scroll: Mutex::new(Vec::new()),
             gif_state: Mutex::new(GifRecordingState::default()),
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
@@ -645,6 +647,30 @@ impl AppState {
 
     pub fn should_exclude_self_during_recording(&self) -> bool {
         self.exclude_self_active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_scroll_capture_active(&self) -> bool {
+        self.scroll_session.lock().is_ok_and(|g| g.is_some())
+    }
+
+    pub fn is_pin_group_visible(&self, group_id: &str) -> bool {
+        self.pin_groups
+            .lock()
+            .ok()
+            .and_then(|groups| groups.iter().find(|g| g.id == group_id).map(|g| g.visible))
+            .unwrap_or(true)
+    }
+
+    pub fn is_pin_window_group_visible(&self, window_label: &str) -> bool {
+        let group_id = self.pins.lock().ok().and_then(|pins| {
+            pins.iter()
+                .find(|p| p.window_label == window_label)
+                .map(|p| p.group_id.clone())
+        });
+        match group_id {
+            Some(gid) => self.is_pin_group_visible(&gid),
+            None => true,
+        }
     }
 
     pub fn persist_privacy_consent(&self, consent: &PrivacyConsentState) {
@@ -930,7 +956,7 @@ impl AppState {
 
         if (status.tier == EntitlementTier::ProYearly || status.lease_expires_at > 0)
             && !status.clock_tampered
-            && now > prev_yearly_seen
+            && should_persist_yearly_last_seen(prev_yearly_seen, now)
         {
             if let Ok(mut g) = self.cached_yearly_last_seen.lock() {
                 *g = now;
@@ -1412,12 +1438,27 @@ fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
+const YEARLY_LAST_SEEN_WRITE_INTERVAL_MS: u64 = 60_000;
+
+fn should_persist_yearly_last_seen(prev_seen: u64, now: u64) -> bool {
+    now > prev_seen
+        && (prev_seen == 0 || now.saturating_sub(prev_seen) >= YEARLY_LAST_SEEN_WRITE_INTERVAL_MS)
+}
+
 fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) {
-    if let Ok(json) = serde_json::to_string_pretty(value) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(
+        "{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if fs::write(&tmp, json).is_err() || fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -1567,6 +1608,59 @@ mod tests {
             .expect("RepeatLastCapture appended");
         assert!(!conflicted.enabled);
         assert_eq!(legacy_hotkeys[0].shortcut, "CommandOrControl+Alt+R");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn yearly_last_seen_keyring_write_throttles_to_60s_without_weakening_rollback_check() {
+        // Initial observation (prev_seen == 0) persists immediately
+        assert!(should_persist_yearly_last_seen(0, 1_700_000_000_000));
+        // Within 60s window -> throttled
+        assert!(!should_persist_yearly_last_seen(
+            1_700_000_000_000,
+            1_700_000_059_999
+        ));
+        // Exactly at 60s boundary -> persists
+        assert!(should_persist_yearly_last_seen(
+            1_700_000_000_000,
+            1_700_000_060_000
+        ));
+        // Clock rollback -> never overwrites stored high-water mark
+        assert!(!should_persist_yearly_last_seen(
+            1_700_000_060_000,
+            1_700_000_000_000
+        ));
+        assert!(!should_persist_yearly_last_seen(
+            1_700_000_060_000,
+            1_700_000_060_000
+        ));
+    }
+
+    #[test]
+    fn save_json_atomic_writes_concurrently_without_leaving_temp_files() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_atomic_json_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base).expect("mkdir");
+        let target = base.join("settings.json");
+
+        save_json_atomic(&target, &serde_json::json!({ "version": 1 }));
+        save_json_atomic(&target, &serde_json::json!({ "version": 2, "ok": true }));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&target).expect("read target"))
+                .expect("valid json");
+        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["ok"], true);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&base)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "must not leave .tmp artifacts");
 
         let _ = fs::remove_dir_all(&base);
     }

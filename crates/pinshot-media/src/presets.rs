@@ -19,7 +19,7 @@ pub struct TranscodeSpec {
 }
 
 fn align_even(value: u32) -> u32 {
-    let clamped = value.max(2);
+    let clamped = value.max(16);
     clamped - (clamped % 2)
 }
 
@@ -303,6 +303,24 @@ mod tests {
         );
         assert_eq!(spec.width, 640);
         assert_eq!(spec.height, 362);
+    }
+
+    #[test]
+    fn ultra_thin_regions_clamp_to_minimum_encoder_macroblock_dimensions() {
+        let wide_rec = resolve_recording_spec(
+            3840,
+            16,
+            VideoQualityPreset::Compact720p,
+            VideoCodecPreset::H264Mp4,
+            30,
+        );
+        assert_eq!(wide_rec.width, 1280);
+        assert!(wide_rec.height >= 16 && wide_rec.height.is_multiple_of(2));
+
+        let tall_transcode =
+            compute_transcode_spec(20, 3000, VideoTranscodeProfile::Compact720pH264);
+        assert!(tall_transcode.width >= 16 && tall_transcode.width.is_multiple_of(2));
+        assert_eq!(tall_transcode.height, 1280);
     }
 
     #[test]

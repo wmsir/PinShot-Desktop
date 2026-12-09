@@ -43,7 +43,13 @@
   }
 </script>
 
-<aside class="panel hud-glass" aria-label="截图美化与水印设置面板">
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<aside
+  class="panel hud-glass"
+  aria-label="截图美化与水印设置面板"
+  onmousedown={(e) => e.stopPropagation()}
+  oncontextmenu={(e) => e.stopPropagation()}
+>
   <div class="header">
     <span class="title">✨ 截图美化与水印</span>
     <button

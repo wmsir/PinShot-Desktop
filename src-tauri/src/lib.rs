@@ -135,13 +135,24 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 let _ = commands::pin::pin_from_clipboard(app_owned.clone(), state).await;
             }
             HotkeyAction::ScrollCapture => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::Scroll),
-                    None,
-                )
-                .await;
+                let is_scrolling = state.scroll_session.lock().is_ok_and(|g| g.is_some());
+                if is_scrolling {
+                    let _ = commands::media::finish_scroll_capture(
+                        app_owned.clone(),
+                        state,
+                        "copy".to_string(),
+                        None,
+                    )
+                    .await;
+                } else {
+                    let _ = commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::Scroll),
+                        None,
+                    )
+                    .await;
+                }
             }
             HotkeyAction::OcrCapture => {
                 let _ = commands::capture::start_capture(
@@ -189,13 +200,19 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 }
             }
             HotkeyAction::GifCapture => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::GifRegion),
-                    None,
-                )
-                .await;
+                let is_gif_recording = state.gif_recorder.lock().is_ok_and(|g| g.is_some());
+                if is_gif_recording {
+                    let _ =
+                        commands::media::stop_gif_recording(app_owned.clone(), state, None).await;
+                } else {
+                    let _ = commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::GifRegion),
+                        None,
+                    )
+                    .await;
+                }
             }
             HotkeyAction::ToggleClickThrough => {
                 let _ = commands::pin::clear_all_pin_click_through(app_owned.clone(), state).await;
@@ -553,11 +570,9 @@ fn serve_media_range_response(
             .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
     }
 
-    // No Range header: serve initial chunk as 206 for very large videos (>32 MB), or 200 OK for standard clips
-    if total > 32 * 1024 * 1024 {
-        return serve_media_range_response(path, Some("bytes=0-"), false);
-    }
-    let mut all_bytes = Vec::with_capacity(total as usize);
+    // No Range header: always return RFC-compliant 200 OK with Accept-Ranges: bytes
+    // (never return an unsolicited 206 Partial Content response).
+    let mut all_bytes = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     if file.read_to_end(&mut all_bytes).is_err() {
         return tauri::http::Response::builder()
             .status(500)
@@ -721,6 +736,7 @@ pub fn run() {
             let _ = windows::prewarm_overlay_window(app.handle());
             let _ = windows::prewarm_toast_window(app.handle());
             let _ = windows::prewarm_scroll_hud_window(app.handle());
+            let _ = windows::prewarm_recording_border_window(app.handle());
 
             if consented {
                 let managed = app.state::<AppState>();
@@ -991,7 +1007,7 @@ mod tests {
         ));
         std::fs::write(&tmp, b"0123456789ABCDEF").expect("write mock mp4");
 
-        // Full 200 response
+        // Full 200 response (strictly RFC-compliant: 200 OK, no unsolicited Content-Range)
         let full = serve_media_range_response(&tmp, None, false);
         assert_eq!(full.status(), 200);
         assert_eq!(full.body().as_slice(), b"0123456789ABCDEF");
@@ -999,6 +1015,11 @@ mod tests {
             full.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
             Some("bytes")
         );
+        assert_eq!(
+            full.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+        assert!(full.headers().get("content-range").is_none());
 
         // HEAD 200 response (empty body, exact Content-Length)
         let head = serve_media_range_response(&tmp, None, true);

@@ -109,9 +109,39 @@
   let editingHotkeyAction = $state<HotkeyAction | null>(null);
   let editingShortcutDraft = $state('');
   let recordingKeyHint = $state('');
+  let hotkeyInputEl = $state<HTMLInputElement | null>(null);
   let ffmpegSourceInput = $state('');
   let ffmpegSha256Input = $state('');
   let showWithdrawConfirm = $state(false);
+
+  // Local text drafts so typing filenameTemplate / licenseServerUrl does not spam saveAppSettings IPC per keystroke
+  let filenameTemplateDraft = $state('');
+  let lastSyncedFilenameTemplate: string | null = null;
+  let pendingFilenameTemplate: string | null = null;
+  let licenseServerUrlDraft = $state('');
+  let lastSyncedLicenseServerUrl: string | null = null;
+  let pendingLicenseServerUrl: string | null = null;
+
+  $effect(() => {
+    if (!editingHotkeyAction) return;
+    const raf = requestAnimationFrame(() => {
+      hotkeyInputEl?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  });
+
+  $effect(() => {
+    if (settings.filenameTemplate !== lastSyncedFilenameTemplate) {
+      lastSyncedFilenameTemplate = settings.filenameTemplate;
+      filenameTemplateDraft = settings.filenameTemplate;
+      pendingFilenameTemplate = null;
+    }
+    if (settings.licenseServerUrl !== lastSyncedLicenseServerUrl) {
+      lastSyncedLicenseServerUrl = settings.licenseServerUrl;
+      licenseServerUrlDraft = settings.licenseServerUrl;
+      pendingLicenseServerUrl = null;
+    }
+  });
 
   // Cloud Image Upload local draft (secret kept out of settings.json, saved directly to OS keyring)
   let uploadDraft = $state<ImageUploadConfig>(createDefaultImageUploadConfig());
@@ -162,7 +192,9 @@
     { id: 'url', label: '纯链接' },
   ];
 
-  const filenamePreview = $derived(previewFilenameTemplate(settings.filenameTemplate, 'shot'));
+  const filenamePreview = $derived(
+    previewFilenameTemplate(filenameTemplateDraft || settings.filenameTemplate, 'shot')
+  );
   const isValidSha256 = $derived(/^[a-fA-F0-9]{64}$/.test(ffmpegSha256Input.trim()));
 
   function getHotkeyReport(action: HotkeyAction): HotkeyRegistrationReport | undefined {
@@ -181,6 +213,29 @@
     onUpdateSettings({ ...settings, [key]: value });
   }
 
+  function commitFilenameTemplate(): void {
+    const next = filenameTemplateDraft.trim();
+    if (!next) {
+      filenameTemplateDraft = settings.filenameTemplate;
+      pendingFilenameTemplate = null;
+      return;
+    }
+    if (next === settings.filenameTemplate || next === pendingFilenameTemplate) {
+      return;
+    }
+    pendingFilenameTemplate = next;
+    patch('filenameTemplate', next);
+  }
+
+  function commitLicenseServerUrl(): void {
+    const next = licenseServerUrlDraft.trim();
+    if (next === settings.licenseServerUrl || next === pendingLicenseServerUrl) {
+      return;
+    }
+    pendingLicenseServerUrl = next;
+    patch('licenseServerUrl', next);
+  }
+
   function startEditHotkey(action: HotkeyAction, current: string): void {
     editingHotkeyAction = action;
     editingShortcutDraft = current;
@@ -188,6 +243,7 @@
   }
 
   function handleRecordShortcutKeyDown(e: KeyboardEvent, action: HotkeyAction, enabled: boolean): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       editingHotkeyAction = null;
@@ -468,9 +524,16 @@
       <input
         type="text"
         class="text-input mono"
-        value={settings.filenameTemplate}
+        bind:value={filenameTemplateDraft}
         aria-label="自定义导出文件名模板"
-        oninput={(e) => patch('filenameTemplate', e.currentTarget.value)}
+        oninput={() => (pendingFilenameTemplate = null)}
+        onchange={commitFilenameTemplate}
+        onblur={commitFilenameTemplate}
+        onkeydown={(e) => {
+          if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter') {
+            e.currentTarget.blur();
+          }
+        }}
       />
     </div>
 
@@ -1108,6 +1171,7 @@
           <div class="hotkey-controls">
             {#if editingHotkeyAction === hk.action}
               <input
+                bind:this={hotkeyInputEl}
                 type="text"
                 class="hk-input mono"
                 readonly
@@ -1178,10 +1242,17 @@
       <input
         type="url"
         class="text-input mono"
-        value={settings.licenseServerUrl}
+        bind:value={licenseServerUrlDraft}
         placeholder="https://fwpt.cn/pinshot-api"
         aria-label="配置在线授权服务器地址"
-        oninput={(e) => patch('licenseServerUrl', e.currentTarget.value)}
+        oninput={() => (pendingLicenseServerUrl = null)}
+        onchange={commitLicenseServerUrl}
+        onblur={commitLicenseServerUrl}
+        onkeydown={(e) => {
+          if (!e.isComposing && e.keyCode !== 229 && e.key === 'Enter') {
+            e.currentTarget.blur();
+          }
+        }}
       />
     </div>
 

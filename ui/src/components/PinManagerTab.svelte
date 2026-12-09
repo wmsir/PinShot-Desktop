@@ -124,7 +124,7 @@
           maxlength="24"
           placeholder="新建分组名称（如：设计稿、文档对照）"
           aria-label="输入新建贴图分组名称"
-          onkeydown={(e) => e.key === 'Enter' && handleCreateGroup()}
+          onkeydown={(e) => !e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && handleCreateGroup()}
         />
         <button
           type="button"

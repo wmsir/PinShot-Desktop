@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.3.5");
+        assert_eq!(APP_VERSION, "1.3.6");
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);

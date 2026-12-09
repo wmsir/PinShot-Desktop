@@ -49,6 +49,7 @@
     onCopyText?: (text: string) => Promise<void> | void;
     onOrderPaidUnlocked?: (res: InAppOrderStatusResult) => void;
     onPaidDone?: (res: InAppOrderStatusResult) => void;
+    onModalStateChange?: (state: { hasModal: boolean; hasPaidCode: boolean }) => void;
     onOpenLegalDoc: (tab: LegalDocTab) => void;
     onOpenUrl: (url: string) => void;
   }
@@ -77,6 +78,7 @@
     onCopyText,
     onOrderPaidUnlocked,
     onPaidDone,
+    onModalStateChange,
     onOpenLegalDoc,
     onOpenUrl,
   }: Props = $props();
@@ -347,7 +349,36 @@
         ? '已切换为微信收款码，转账备注请粘贴上方订单号。'
         : '已切换为支付宝收款码，转账备注请粘贴上方订单号。';
   }
+
+  $effect(() => {
+    const hasModal = showDoubleBillingModal || checkoutOpen;
+    const hasPaidCode = Boolean(checkoutOpen && checkoutPaidResult?.licenseCode);
+    onModalStateChange?.({ hasModal, hasPaidCode });
+  });
+
+  function handleModalKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'Escape') return;
+    if (showDoubleBillingModal) {
+      e.preventDefault();
+      e.stopPropagation();
+      showDoubleBillingModal = false;
+      pendingPlanForUpgrade = null;
+      return;
+    }
+    if (checkoutOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      // Protect paid guest license code from accidental Escape dismissal before the user copies it
+      if (checkoutPaidResult?.licenseCode) {
+        return;
+      }
+      closeCheckoutModal();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleModalKeyDown} />
 
 <div class="tab-wrap">
   <!-- 1. Clean Status Hero Card + 7-Day Free Experience CTA -->
@@ -565,7 +596,7 @@
           bind:value={licenseInput}
           placeholder="粘贴 PS-XXXX-XXXX-XXXX-XXXX 授权码…"
           aria-label="输入专业版授权码"
-          onkeydown={(e) => e.key === 'Enter' && submitLicense()}
+          onkeydown={(e) => !e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && submitLicense()}
         />
         <button
           type="button"
@@ -721,7 +752,7 @@
               bind:value={claimInput}
               placeholder="将已购买的 PS-XXXX-... 授权码归集到当前账号统一管理"
               aria-label="输入独立授权码以归集到当前官方账号"
-              onkeydown={(e) => e.key === 'Enter' && submitClaimCode()}
+              onkeydown={(e) => !e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && submitClaimCode()}
             />
             <button
               type="button"

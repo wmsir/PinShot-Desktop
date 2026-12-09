@@ -92,6 +92,7 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       void closeOcrResultWindow();
     }

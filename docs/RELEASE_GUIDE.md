@@ -101,9 +101,9 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-> **v1.3.5 补丁说明**：文字标注新增可配置背景颜色且**默认透明背景**（无遮挡底框、轻可读性文字阴影，同时支持工具栏与输入框动作条实时切换「透明 / 白 / 深色 / 浅黄 / 浅红 / 浅蓝」并按工具持久化至 `ToolStylePreset.backgroundColor`，完全向后兼容旧版配置）。授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
+> **v1.3.6 全面稳定性与体验修复说明**：涵盖全部 15 项核心功能深度巡检修复——后端补齐全局热键 `Ctrl+Shift+G`（GIF）/ `Ctrl+Shift+L`（长截图）二次按键结束、本地图片 `file://` UTF-8 中文百分比解码与原始 `%20` 路径保护、移除 Rust 占位白条以支持前端 Canvas2D 中文水印、统一置顶贴图分组可见性/Windows 录屏排除/长截图防贴图入画、多屏切换失败自动恢复覆盖层、`recording-border` 预热与混合 DPI 二次 `set_size`、原子写配置唯一临时文件与加锁序列化、年度 Keyring 写节流（60s）、视频抽帧贴图免费 5 张上限校验及非 Range `GET` 严格 RFC `200 OK`；同步覆盖前端 10 项修复与音视频/OS 原生层 15 项健壮性修复。授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
 
-- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.5`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
+- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.6`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。

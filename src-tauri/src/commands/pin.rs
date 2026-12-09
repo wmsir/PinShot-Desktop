@@ -438,11 +438,10 @@ pub async fn toggle_all_pins_visibility(
         .unwrap_or_default();
     for meta in &pins {
         if let Some(win) = app.get_webview_window(&meta.window_label) {
-            if next_hidden {
+            if next_hidden || !state.is_pin_group_visible(&meta.group_id) {
                 let _ = win.hide();
             } else {
-                let _ = win.show();
-                let _ = win.set_always_on_top(true);
+                windows::show_pin_window_if_allowed(&app, &win, &meta.window_label);
             }
         }
     }
@@ -670,8 +669,7 @@ pub async fn assign_pin_to_group(
 
     if let Some(win) = app.get_webview_window(&updated.window_label) {
         if group_visible && !all_hidden {
-            let _ = win.show();
-            let _ = win.set_always_on_top(true);
+            windows::show_pin_window_if_allowed(&app, &win, &updated.window_label);
         } else {
             let _ = win.hide();
         }
@@ -716,8 +714,7 @@ pub async fn toggle_pin_group_visibility(
     for meta in pins.iter().filter(|p| p.group_id == group_id) {
         if let Some(win) = app.get_webview_window(&meta.window_label) {
             if next_visible {
-                let _ = win.show();
-                let _ = win.set_always_on_top(true);
+                windows::show_pin_window_if_allowed(&app, &win, &meta.window_label);
             } else {
                 let _ = win.hide();
             }

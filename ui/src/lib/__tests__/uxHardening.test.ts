@@ -1,0 +1,276 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { renderWatermarkToContext } from '../annotationEngine';
+import { shouldIgnoreWindowDragTarget } from '../api';
+import { isEditableEventTarget } from '../studioHelpers';
+import type { WatermarkConfig } from '../types';
+
+interface RecordedFillText {
+  text: string;
+  x: number;
+  y: number;
+  align: CanvasTextAlign;
+  baseline: CanvasTextBaseline;
+  alpha: number;
+  font: string;
+}
+
+function createMockWatermarkContext() {
+  const fillTexts: RecordedFillText[] = [];
+  const scales: Array<[number, number]> = [];
+  const rotations: number[] = [];
+  const rects: Array<[number, number, number, number]> = [];
+  let saveDepth = 0;
+  let clipped = false;
+
+  const ctx = {
+    font: '',
+    globalAlpha: 1,
+    fillStyle: '',
+    shadowColor: '',
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    textAlign: 'start' as CanvasTextAlign,
+    textBaseline: 'alphabetic' as CanvasTextBaseline,
+    save() {
+      saveDepth += 1;
+    },
+    restore() {
+      saveDepth -= 1;
+    },
+    scale(x: number, y: number) {
+      scales.push([x, y]);
+    },
+    beginPath() {},
+    rect(x: number, y: number, w: number, h: number) {
+      rects.push([x, y, w, h]);
+    },
+    clip() {
+      clipped = true;
+    },
+    translate() {},
+    rotate(rad: number) {
+      rotations.push(rad);
+    },
+    measureText(text: string) {
+      return { width: text.length * 12 } as TextMetrics;
+    },
+    fillText(text: string, x: number, y: number) {
+      fillTexts.push({
+        text,
+        x,
+        y,
+        align: this.textAlign,
+        baseline: this.textBaseline,
+        alpha: this.globalAlpha,
+        font: this.font,
+      });
+    },
+  };
+
+  return {
+    ctx: ctx as unknown as CanvasRenderingContext2D,
+    fillTexts,
+    scales,
+    rotations,
+    rects,
+    getSaveDepth: () => saveDepth,
+    wasClipped: () => clipped,
+  };
+}
+
+describe('v1.3.6 UX hardening helpers', () => {
+  it('detects editable targets (input/textarea/select/contentEditable) and ignores non-editable nodes', () => {
+    expect(isEditableEventTarget(null)).toBe(false);
+    expect(isEditableEventTarget({ tagName: 'INPUT' } as unknown as EventTarget)).toBe(true);
+    expect(isEditableEventTarget({ tagName: 'textarea' } as unknown as EventTarget)).toBe(true);
+    expect(isEditableEventTarget({ tagName: 'SELECT' } as unknown as EventTarget)).toBe(true);
+    expect(isEditableEventTarget({ tagName: 'DIV', isContentEditable: true } as unknown as EventTarget)).toBe(true);
+    expect(
+      isEditableEventTarget({
+        tagName: 'DIV',
+        getAttribute: (n: string) => (n === 'contenteditable' ? 'plaintext-only' : null),
+      } as unknown as EventTarget)
+    ).toBe(true);
+    expect(
+      isEditableEventTarget({
+        tagName: 'DIV',
+        getAttribute: (n: string) => (n === 'contenteditable' ? '' : null),
+      } as unknown as EventTarget)
+    ).toBe(true);
+    expect(isEditableEventTarget({ tagName: 'CANVAS', isContentEditable: false } as unknown as EventTarget)).toBe(
+      false
+    );
+    expect(isEditableEventTarget({ tagName: 'BUTTON', isContentEditable: false } as unknown as EventTarget)).toBe(
+      false
+    );
+  });
+
+  it('ignores OS window drag inside interactive controls, .selectable, .text-pin-body, and text child nodes', () => {
+    const makeEl = (matches: string[]) =>
+      ({
+        closest: (selector: string) =>
+          matches.some((m) => selector.includes(m)) ? {} : null,
+      }) as unknown as EventTarget;
+
+    expect(shouldIgnoreWindowDragTarget(null)).toBe(false);
+    expect(shouldIgnoreWindowDragTarget(makeEl(['.text-pin-body']))).toBe(true);
+    expect(shouldIgnoreWindowDragTarget(makeEl(['.selectable']))).toBe(true);
+    expect(shouldIgnoreWindowDragTarget(makeEl(['button']))).toBe(true);
+    expect(shouldIgnoreWindowDragTarget(makeEl(['input']))).toBe(true);
+
+    // Text node child inside .text-pin-body should fall back to parentElement.closest(...)
+    const textNodeInsideCard = {
+      parentElement: {
+        closest: (selector: string) => (selector.includes('.text-pin-body') ? {} : null),
+      },
+    } as unknown as EventTarget;
+    expect(shouldIgnoreWindowDragTarget(textNodeInsideCard)).toBe(true);
+
+    // Header bar and image stage remain draggable
+    expect(shouldIgnoreWindowDragTarget(makeEl(['.text-pin-head']))).toBe(false);
+    expect(shouldIgnoreWindowDragTarget(makeEl(['.pin-img']))).toBe(false);
+  });
+
+  it('renders crisp CJK + Latin watermarks in corner and diagonal tile modes with DPR scaling & clamping', () => {
+    const disabledWm: WatermarkConfig = {
+      enabled: false,
+      text: '瞬贴 PinShot · 机密',
+      opacity: 0.4,
+      position: 'bottom_right',
+      fontSizePx: 14,
+    };
+    const disabledMock = createMockWatermarkContext();
+    renderWatermarkToContext(disabledMock.ctx, 800, 500, disabledWm, 2);
+    expect(disabledMock.fillTexts).toHaveLength(0);
+
+    const blankMock = createMockWatermarkContext();
+    renderWatermarkToContext(blankMock.ctx, 800, 500, { ...disabledWm, enabled: true, text: '   ' }, 2);
+    expect(blankMock.fillTexts).toHaveLength(0);
+
+    // Corner positioning: bottom_right, top_right, bottom_left
+    for (const [position, expectedAlign, expectedBaseline] of [
+      ['bottom_right', 'right', 'bottom'],
+      ['top_right', 'right', 'top'],
+      ['bottom_left', 'left', 'bottom'],
+    ] as const) {
+      const m = createMockWatermarkContext();
+      renderWatermarkToContext(
+        m.ctx,
+        640,
+        360,
+        {
+          enabled: true,
+          text: '瞬贴 PinShot · 内部参考',
+          opacity: 0.45,
+          position,
+          fontSizePx: 16,
+        },
+        1.5
+      );
+      expect(m.getSaveDepth()).toBe(0);
+      expect(m.wasClipped()).toBe(true);
+      expect(m.scales).toEqual([[1.5, 1.5]]);
+      expect(m.rects).toEqual([[0, 0, 640, 360]]);
+      expect(m.fillTexts).toHaveLength(1);
+      expect(m.fillTexts[0].text).toBe('瞬贴 PinShot · 内部参考');
+      expect(m.fillTexts[0].align).toBe(expectedAlign);
+      expect(m.fillTexts[0].baseline).toBe(expectedBaseline);
+      expect(m.fillTexts[0].alpha).toBeCloseTo(0.45, 4);
+      expect(m.fillTexts[0].font).toContain('16px');
+    }
+
+    // Diagonal tiled watermark (-24deg)
+    const tileMock = createMockWatermarkContext();
+    renderWatermarkToContext(
+      tileMock.ctx,
+      800,
+      500,
+      {
+        enabled: true,
+        text: '机密 · FWPT.CN',
+        opacity: 1.5, // clamped to 1
+        position: 'center_tile',
+        fontSizePx: 14,
+      },
+      2
+    );
+    expect(tileMock.getSaveDepth()).toBe(0);
+    expect(tileMock.wasClipped()).toBe(true);
+    expect(tileMock.rotations).toHaveLength(1);
+    expect(tileMock.rotations[0]).toBeCloseTo((-24 * Math.PI) / 180, 5);
+    expect(tileMock.fillTexts.length).toBeGreaterThan(6);
+    expect(tileMock.fillTexts[0].alpha).toBe(1);
+    expect(tileMock.fillTexts[0].text).toBe('机密 · FWPT.CN');
+  });
+});
+
+describe('v1.3.6 regression guards across views & components', () => {
+  it('guards CaptureOverlayView keyboard/contextmenu, WYSIWYG watermark export, and no-op drag undo', () => {
+    const overlaySrc = readFileSync(resolve(__dirname, '../../views/CaptureOverlayView.svelte'), 'utf8');
+    const beautifySrc = readFileSync(resolve(__dirname, '../../components/BeautifyPanel.svelte'), 'utf8');
+
+    expect(overlaySrc).toContain('isEditableEventTarget(e.target)');
+    expect(overlaySrc).toContain('renderWatermarkToContext');
+    expect(overlaySrc).toContain('dragAnnDirty');
+    expect(overlaySrc).toContain('cancelTextDraft();');
+    expect(overlaySrc).toContain('if (e.ctrlKey || e.metaKey || e.altKey)');
+    expect(overlaySrc).toContain('watermark: { ...beautifyConfig.watermark, enabled: false }');
+    expect(overlaySrc).toContain("action !== 'ocr' &&");
+    expect(overlaySrc).toContain("action !== 'qr' &&");
+    expect(overlaySrc).toContain('oncontextmenu={(e) => e.stopPropagation()}');
+    expect(beautifySrc).toContain('oncontextmenu={(e) => e.stopPropagation()}');
+    expect(beautifySrc).toContain('onmousedown={(e) => e.stopPropagation()}');
+  });
+
+  it('guards PaywallView + ProMembershipTab Escape against open checkout / paid guest license codes and IME Enter', () => {
+    const paywallSrc = readFileSync(resolve(__dirname, '../../views/PaywallView.svelte'), 'utf8');
+    const proTabSrc = readFileSync(resolve(__dirname, '../../components/ProMembershipTab.svelte'), 'utf8');
+
+    expect(paywallSrc).toContain('e.isComposing || e.keyCode === 229');
+    expect(paywallSrc).toContain('!proTabModalState.hasModal');
+    expect(paywallSrc).toContain('onModalStateChange=');
+
+    expect(proTabSrc).toContain('onModalStateChange?:');
+    expect(proTabSrc).toContain('handleModalKeyDown');
+    expect(proTabSrc).toContain('if (checkoutPaidResult?.licenseCode)');
+    expect(proTabSrc).toContain('!e.isComposing && e.keyCode !== 229 && e.key === \'Enter\' && submitLicense()');
+    expect(proTabSrc).toContain('!e.isComposing && e.keyCode !== 229 && e.key === \'Enter\' && submitClaimCode()');
+  });
+
+  it('guards PinWindowView text selection, Ctrl+C selection preservation, and scrollable clamped ctx-menu', () => {
+    const pinSrc = readFileSync(resolve(__dirname, '../../views/PinWindowView.svelte'), 'utf8');
+
+    expect(pinSrc).toContain('meta.isTextCard && selectedText');
+    expect(pinSrc).toContain('max-height: calc(100% - 8px);');
+    expect(pinSrc).toContain('overflow-y: auto;');
+    expect(pinSrc).toContain('Math.min(340, Math.max(80, window.innerHeight - 8))');
+  });
+
+  it('guards OcrResultView, PinManagerTab, SettingsTab, and VideoPreviewView against IME, focus, IPC spam, and stale segment bugs', () => {
+    const ocrSrc = readFileSync(resolve(__dirname, '../../views/OcrResultView.svelte'), 'utf8');
+    const pinMgrSrc = readFileSync(resolve(__dirname, '../../components/PinManagerTab.svelte'), 'utf8');
+    const settingsSrc = readFileSync(resolve(__dirname, '../../components/SettingsTab.svelte'), 'utf8');
+    const videoSrc = readFileSync(resolve(__dirname, '../../views/VideoPreviewView.svelte'), 'utf8');
+
+    expect(ocrSrc).toContain('if (e.isComposing || e.keyCode === 229) return;');
+    expect(pinMgrSrc).toContain('!e.isComposing && e.keyCode !== 229 && e.key === \'Enter\' && handleCreateGroup()');
+
+    expect(settingsSrc).toContain('bind:this={hotkeyInputEl}');
+    expect(settingsSrc).toContain('hotkeyInputEl?.focus()');
+    expect(settingsSrc).toContain('commitFilenameTemplate');
+    expect(settingsSrc).toContain('commitLicenseServerUrl');
+    expect(settingsSrc).not.toContain("oninput={(e) => patch('filenameTemplate'");
+    expect(settingsSrc).not.toContain("oninput={(e) => patch('licenseServerUrl'");
+
+    expect(videoSrc).toContain('durationKnownAtInit');
+    expect(videoSrc).toContain('document.fullscreenElement');
+    expect(videoSrc).toContain('if (busyLabel) return;');
+    expect(videoSrc).toContain('handleSegStartInput');
+    expect(videoSrc).toContain('handleSegEndInput');
+    expect(videoSrc).toContain('e.currentTarget.value = String(segStartSec)');
+    expect(videoSrc).toContain('e.currentTarget.value = String(segEndSec)');
+  });
+});

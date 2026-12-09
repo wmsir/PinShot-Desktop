@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Vision/Vision.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -52,6 +53,24 @@ bool pinshot_macos_request_screen_capture_permission(void) {
 
 bool pinshot_macos_has_accessibility_permission(void) {
     return AXIsProcessTrusted();
+}
+
+bool pinshot_macos_get_cursor_location(double *out_x, double *out_y) {
+    if (out_x == NULL || out_y == NULL) {
+        return false;
+    }
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev == NULL) {
+        return false;
+    }
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    if (!isfinite(pt.x) || !isfinite(pt.y)) {
+        return false;
+    }
+    *out_x = (double)pt.x;
+    *out_y = (double)pt.y;
+    return true;
 }
 
 /**

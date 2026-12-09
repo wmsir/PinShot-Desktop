@@ -166,14 +166,35 @@ export async function startWindowDragging(): Promise<void> {
   }
 }
 
+const NON_DRAGGABLE_TARGET_SELECTOR =
+  'button, a, input, select, textarea, .selectable, .text-pin-body';
+
+/**
+ * Returns true when a mouse-down target is an interactive control or selectable text container
+ * so OS window dragging does not hijack clicks or text drag-selection (e.g. clipboard text pin cards).
+ */
+export function shouldIgnoreWindowDragTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const maybeNode = target as {
+    closest?: (selector: string) => unknown;
+    parentElement?: { closest?: (selector: string) => unknown } | null;
+  };
+  if (typeof maybeNode.closest === 'function') {
+    return Boolean(maybeNode.closest(NON_DRAGGABLE_TARGET_SELECTOR));
+  }
+  if (maybeNode.parentElement && typeof maybeNode.parentElement.closest === 'function') {
+    return Boolean(maybeNode.parentElement.closest(NON_DRAGGABLE_TARGET_SELECTOR));
+  }
+  return false;
+}
+
 /**
  * Initiates native OS window drag on primary mouse-down ONLY when the target is not
- * an interactive child control (`button`, `a`, `input`, `select`, `textarea`).
+ * an interactive child control or selectable text area.
  */
 export function startWindowDragFromEvent(e: MouseEvent): void {
   if (e.button !== 0) return;
-  const target = e.target as HTMLElement | null;
-  if (target && target.closest('button, a, input, select, textarea')) return;
+  if (shouldIgnoreWindowDragTarget(e.target)) return;
   void startWindowDragging();
 }
 

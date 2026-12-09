@@ -15,17 +15,18 @@ use serde::{Deserialize, Serialize};
 pub use common::{
     build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
     capture_window_by_id, compute_global_region_bounds, compute_global_region_center,
-    compute_ocr_downscale_dims, copy_file_to_download_dir, copy_rgba_to_clipboard,
-    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
-    describe_local_device_label, encode_rgba_image, encode_rgba_png_fast, get_or_create_device_id,
-    hash_hardware_fingerprint, is_cursor_inside_global_rect, keyring_delete_secret,
+    compute_ocr_downscale_dims, compute_ocr_vertical_bands, copy_file_to_download_dir,
+    copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch, crop_rgba,
+    decode_image_bytes, decode_image_file, describe_local_device_label, encode_rgba_image,
+    encode_rgba_png_fast, get_or_create_device_id, hash_hardware_fingerprint,
+    is_cursor_inside_global_rect, is_pinshot_internal_chrome_title, keyring_delete_secret,
     keyring_get_secret, keyring_set_secret, list_displays, list_visible_window_rects,
-    move_cursor_physical, now_epoch_ms, pinshot_download_dir, project_window_rect_to_display,
-    read_clipboard_payload, render_text_card_rgba, rescale_ocr_bounds,
-    resize_rgba_bilinear_platform, resolve_unique_file_path, rgb_to_hsl_string, sample_rgba_color,
-    save_bytes_to_download_dir, save_rgba_to_download_dir,
+    merge_tiled_ocr_blocks, move_cursor_physical, now_epoch_ms, pinshot_download_dir,
+    project_window_rect_to_display, read_clipboard_payload, render_text_card_rgba,
+    rescale_ocr_bounds, resize_rgba_bilinear_platform, resolve_unique_file_path,
+    rgb_to_hsl_string, sample_rgba_color, save_bytes_to_download_dir, save_rgba_to_download_dir,
     scale_monitor_origin_and_size_to_physical, scroll_wheel_down, select_display_for_cursor,
-    ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
+    select_display_for_logical_cursor, ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +87,11 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
     {
         windows::get_cursor_position_physical()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::get_cursor_position_physical()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
@@ -536,5 +541,118 @@ mod tests {
     fn set_window_excluded_from_capture_rejects_null_hwnd_safely() {
         assert!(!set_window_excluded_from_capture(0, true));
         assert!(!set_window_excluded_from_capture(0, false));
+    }
+
+    #[test]
+    fn logical_cursor_selection_resolves_macos_mixed_dpi_without_overlap() {
+        use pinshot_core::types::DisplayTargetInfo;
+        // Built-in 2x Retina at logical (0,0,1440x900) -> scaled (0,0,2880x1800)
+        // External 1x 1080p right of built-in at logical (1440,0,1920x1080) -> scaled (1440,0,1920x1080)
+        // External 2x 4K left of built-in at logical (-1920,0,1920x1080) -> scaled (-3840,0,3840x2160)
+        let displays = vec![
+            DisplayTargetInfo {
+                display_id: 1,
+                name: "Retina".to_string(),
+                x: 0,
+                y: 0,
+                width_px: 2880,
+                height_px: 1800,
+                scale_factor: 2.0,
+                is_default: true,
+            },
+            DisplayTargetInfo {
+                display_id: 2,
+                name: "External 1080p".to_string(),
+                x: 1440,
+                y: 0,
+                width_px: 1920,
+                height_px: 1080,
+                scale_factor: 1.0,
+                is_default: false,
+            },
+            DisplayTargetInfo {
+                display_id: 3,
+                name: "Left 4K".to_string(),
+                x: -3840,
+                y: 0,
+                width_px: 3840,
+                height_px: 2160,
+                scale_factor: 2.0,
+                is_default: false,
+            },
+        ];
+        // Cursor at logical (1900, 400) is strictly on Display 2 even though 1900 < 2880
+        assert_eq!(
+            select_display_for_logical_cursor(&displays, Some((1900.0, 400.0))),
+            Some(2)
+        );
+        assert_eq!(
+            select_display_for_logical_cursor(&displays, Some((700.0, 400.0))),
+            Some(1)
+        );
+        assert_eq!(
+            select_display_for_logical_cursor(&displays, Some((-500.0, 400.0))),
+            Some(3)
+        );
+        assert_eq!(select_display_for_logical_cursor(&displays, None), Some(1));
+    }
+
+    #[test]
+    fn ocr_vertical_tiling_and_dedup_preserve_long_screenshot_lines() {
+        use pinshot_core::types::OcrTextBlock;
+
+        // Normal 1080p image stays single-pass
+        assert_eq!(compute_ocr_vertical_bands(1920, 1080, 2600), vec![(0, 1080)]);
+
+        // Tall 1000x12000 stitched scroll capture tiles into overlapping <=2600px bands covering 0..12000
+        let bands = compute_ocr_vertical_bands(1000, 12_000, 2600);
+        assert!(bands.len() >= 5);
+        assert_eq!(bands[0].0, 0);
+        for &(_, h) in &bands {
+            assert!(h <= 2600 && h > 0);
+        }
+        let last = bands.last().copied().expect("last band");
+        assert_eq!(last.0 + last.1, 12_000);
+        assert!(bands[1].0 < bands[0].0 + bands[0].1, "consecutive bands must overlap");
+
+        // Overlapping duplicate line at y=2450 vs y=2456 is deduplicated, while distant same text is kept
+        let merged = merge_tiled_ocr_blocks(vec![
+            OcrTextBlock {
+                id: "b0".to_string(),
+                text: "Hello Line".to_string(),
+                bounds: RectArea { x: 40, y: 2450, width: 120, height: 24 },
+                confidence: 0.96,
+            },
+            OcrTextBlock {
+                id: "b1".to_string(),
+                text: "Hello Line".to_string(),
+                bounds: RectArea { x: 44, y: 2456, width: 118, height: 24 },
+                confidence: 0.96,
+            },
+            OcrTextBlock {
+                id: "b2".to_string(),
+                text: "Hello Line".to_string(),
+                bounds: RectArea { x: 40, y: 5200, width: 120, height: 24 },
+                confidence: 0.96,
+            },
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].bounds.y, 2450);
+        assert_eq!(merged[1].bounds.y, 5200);
+        assert_eq!(merged[0].id, "win_ocr_0");
+        assert_eq!(merged[1].id, "win_ocr_1");
+    }
+
+    #[test]
+    fn internal_chrome_window_filter_skips_toast_border_and_hud_but_keeps_user_apps() {
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot Capture Overlay"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot Toast"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 录制区域边框"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 录屏控制栏"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 滚动长截图"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot GIF 录制栏"));
+        assert!(!is_pinshot_internal_chrome_title("Visual Studio Code"));
+        assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot"));
+        assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot · pin_abc123"));
     }
 }

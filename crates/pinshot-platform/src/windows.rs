@@ -1,6 +1,7 @@
 use crate::common::{
-    build_win32_cf_dib_bytes, compute_ocr_downscale_dims, copy_rgba_to_clipboard_arboard,
-    copy_text_to_clipboard_arboard, encode_rgba_png_fast, now_epoch_ms, rescale_ocr_bounds,
+    build_win32_cf_dib_bytes, compute_ocr_downscale_dims, compute_ocr_vertical_bands,
+    copy_rgba_to_clipboard_arboard, copy_text_to_clipboard_arboard, crop_rgba,
+    encode_rgba_png_fast, merge_tiled_ocr_blocks, now_epoch_ms, rescale_ocr_bounds,
     resize_rgba_bilinear_platform, PlatformError, PlatformResult, RgbaFrame,
 };
 use crate::PlatformPermissions;
@@ -238,16 +239,12 @@ pub fn request_screen_capture_permission() -> bool {
     true
 }
 
-/// Runs 0-MB native offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) directly from RGBA pixels.
-/// Automatically initializes COM MTA on worker threads and downscales frames exceeding `MaxImageDimension()`.
-pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> PlatformResult<OcrResultData> {
-    let _com = ComMtaGuard::enter();
-    let started = Instant::now();
-    if frame.width == 0 || frame.height == 0 {
-        return Err(PlatformError::Ocr("empty RGBA frame for Windows OCR".to_string()));
-    }
-
-    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
+fn recognize_single_rgba_band(
+    engine: &OcrEngine,
+    frame: &RgbaFrame,
+    max_dim: u32,
+    y_offset: u32,
+) -> PlatformResult<(Vec<OcrTextBlock>, String)> {
     let (ocr_w, ocr_h) = compute_ocr_downscale_dims(frame.width, frame.height, max_dim);
     let owned_scaled;
     let ocr_frame: &RgbaFrame = if ocr_w != frame.width || ocr_h != frame.height {
@@ -289,7 +286,6 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
     )
     .map_err(|e| PlatformError::Ocr(format!("SoftwareBitmap creation failed: {e}")))?;
 
-    let engine = create_windows_ocr_engine()?;
     let ocr_op = engine
         .RecognizeAsync(&bitmap)
         .map_err(|e| PlatformError::Ocr(format!("RecognizeAsync failed: {e}")))?;
@@ -298,8 +294,7 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
         .map_err(|e| PlatformError::Ocr(format!("RecognizeAsync::get failed: {e}")))?;
 
     let mut blocks = Vec::new();
-    let mut line_texts = Vec::new();
-
+    let y_off_i32 = i32::try_from(y_offset).unwrap_or(0);
     if let Ok(lines) = ocr_res.Lines() {
         for (idx, line) in lines.into_iter().enumerate() {
             let text = line.Text().map(|h| h.to_string()).unwrap_or_default();
@@ -307,14 +302,14 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
                 continue;
             }
             let raw_bounds = compute_line_bounds(&line, ocr_frame.width, ocr_frame.height);
-            let bounds = rescale_ocr_bounds(
+            let mut bounds = rescale_ocr_bounds(
                 raw_bounds,
                 ocr_frame.width,
                 ocr_frame.height,
                 frame.width,
                 frame.height,
             );
-            line_texts.push(text.clone());
+            bounds.y = bounds.y.saturating_add(y_off_i32);
             blocks.push(OcrTextBlock {
                 id: format!("win_ocr_{idx}"),
                 text,
@@ -324,10 +319,59 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
         }
     }
 
-    let full_text = if line_texts.is_empty() {
-        ocr_res.Text().map(|h| h.to_string()).unwrap_or_default()
+    let fallback_text = ocr_res.Text().map(|h| h.to_string()).unwrap_or_default();
+    Ok((blocks, fallback_text))
+}
+
+/// Runs 0-MB native offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) directly from RGBA pixels.
+/// Automatically initializes COM MTA on worker threads, tiles tall stitched long screenshots into
+/// overlapping bands (`<= MaxImageDimension()`), and downscales oversized frames cleanly.
+pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> PlatformResult<OcrResultData> {
+    let _com = ComMtaGuard::enter();
+    let started = Instant::now();
+    if frame.width == 0 || frame.height == 0 {
+        return Err(PlatformError::Ocr("empty RGBA frame for Windows OCR".to_string()));
+    }
+
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
+    let engine = create_windows_ocr_engine()?;
+    let bands = compute_ocr_vertical_bands(frame.width, frame.height, max_dim);
+
+    let (blocks, fallback_text) = if bands.len() <= 1 {
+        recognize_single_rgba_band(&engine, frame, max_dim, 0)?
     } else {
-        line_texts.join("\n")
+        let mut all_blocks = Vec::new();
+        let mut fallback_parts = Vec::new();
+        for (band_y, band_h) in bands {
+            let band_frame = crop_rgba(
+                frame,
+                RectArea {
+                    x: 0,
+                    y: i32::try_from(band_y).unwrap_or(0),
+                    width: frame.width,
+                    height: band_h,
+                },
+            )?;
+            if let Ok((mut band_blocks, band_text)) =
+                recognize_single_rgba_band(&engine, &band_frame, max_dim, band_y)
+            {
+                all_blocks.append(&mut band_blocks);
+                if !band_text.trim().is_empty() {
+                    fallback_parts.push(band_text);
+                }
+            }
+        }
+        (merge_tiled_ocr_blocks(all_blocks), fallback_parts.join("\n"))
+    };
+
+    let full_text = if blocks.is_empty() {
+        fallback_text
+    } else {
+        blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let char_count = full_text.chars().filter(|c| !c.is_whitespace()).count();
     let line_count = blocks.len();

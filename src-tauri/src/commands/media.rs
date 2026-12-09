@@ -52,6 +52,32 @@ async fn ensure_pro_or_paywall_async(
     Err(format!("{label}为 Pro 专业版功能，请开启免费试用或升级"))
 }
 
+async fn ensure_pin_cap_or_paywall_async(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+    })
+    .await
+    .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+    if unlocked {
+        return Ok(());
+    }
+    let app_pw = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app_pw
+            .state::<AppState>()
+            .track_paywall_view(Some(ProFeatureKey::UnlimitedPin));
+    })
+    .await;
+    if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+        *trig = Some(ProFeatureKey::UnlimitedPin);
+    }
+    let _ = windows::open_paywall_window(app);
+    Err("免费版同时支持 5 张置顶贴图，升级专业版可解锁不限张数贴图".to_string())
+}
+
 fn resolve_display_and_all(display_id: Option<u32>) -> (DisplayTargetInfo, Vec<DisplayTargetInfo>) {
     let normalized_id = display_id.filter(|&id| id != 0);
     let displays = list_displays().unwrap_or_default();
@@ -162,7 +188,9 @@ pub async fn start_scroll_capture(
 ) -> Result<ScrollStitchProgress, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::LongScreenshot, "滚动长截图").await?;
 
+    windows::hide_main_window(&app);
     windows::hide_overlay_window(&app);
+    windows::hide_pins_for_scroll(&app);
     tokio::time::sleep(Duration::from_millis(120)).await;
     let max_h = state
         .settings
@@ -171,24 +199,34 @@ pub async fn start_scroll_capture(
         .unwrap_or(16000);
     let frames_store = Arc::clone(&state.frames);
 
-    let (session, progress, target_display, all_displays) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let (target_display, all_displays) = resolve_display_and_all(display_id);
-            let session = ActiveScrollSession::start(
-                display_id,
-                target_display.x,
-                target_display.y,
-                target_display.scale_factor,
-                region,
-                max_h,
-                auto_scroll.unwrap_or(true),
-                frames_store,
-            )?;
-            let progress = session.progress_snapshot();
-            Ok::<_, String>((session, progress, target_display, all_displays))
-        })
-        .await
-        .map_err(|e| format!("启动长截图线程异常: {e}"))??;
+    let start_res = tauri::async_runtime::spawn_blocking(move || {
+        let (target_display, all_displays) = resolve_display_and_all(display_id);
+        let session = ActiveScrollSession::start(
+            display_id,
+            target_display.x,
+            target_display.y,
+            target_display.scale_factor,
+            region,
+            max_h,
+            auto_scroll.unwrap_or(true),
+            frames_store,
+        )?;
+        let progress = session.progress_snapshot();
+        Ok::<_, String>((session, progress, target_display, all_displays))
+    })
+    .await;
+
+    let (session, progress, target_display, all_displays) = match start_res {
+        Ok(Ok(data)) => data,
+        Ok(Err(err)) => {
+            windows::restore_pins_after_scroll(&app);
+            return Err(err);
+        }
+        Err(err) => {
+            windows::restore_pins_after_scroll(&app);
+            return Err(format!("启动长截图线程异常: {err}"));
+        }
+    };
 
     let prev_session = state
         .scroll_session
@@ -222,6 +260,7 @@ pub async fn start_scroll_capture(
             let _ = tauri::async_runtime::spawn_blocking(move || sess.cancel()).await;
         }
         windows::hide_recording_border(&app);
+        windows::restore_pins_after_scroll(&app);
         return Err(err);
     }
     Ok(progress)
@@ -270,9 +309,10 @@ pub async fn finish_scroll_capture(
 
     windows::hide_scroll_hud(&app);
     windows::hide_recording_border(&app);
-    let (frame, _prog) = tauri::async_runtime::spawn_blocking(move || session.finish_and_compose())
-        .await
-        .map_err(|e| format!("拼接长截图线程异常: {e}"))??;
+    let compose_res =
+        tauri::async_runtime::spawn_blocking(move || session.finish_and_compose()).await;
+    windows::restore_pins_after_scroll(&app);
+    let (frame, _prog) = compose_res.map_err(|e| format!("拼接长截图线程异常: {e}"))??;
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let frame_arc = Arc::new(frame);
@@ -358,6 +398,13 @@ pub async fn finish_scroll_capture(
             })
             .await
             .map_err(|e| format!("复制长截图线程异常: {e}"))??;
+            windows::maybe_show_tray_toast(
+                &app,
+                &state,
+                "滚动长截图已完成",
+                "已复制到系统剪贴板",
+                "success",
+            );
             Ok(CaptureActionResponse {
                 action: "copy".to_string(),
                 success: true,
@@ -385,6 +432,7 @@ pub async fn cancel_scroll_capture(
     }
     windows::hide_scroll_hud(&app);
     windows::hide_recording_border(&app);
+    windows::restore_pins_after_scroll(&app);
     Ok(())
 }
 
@@ -416,6 +464,7 @@ pub async fn start_gif_recording(
     config: Option<GifRecordingConfig>,
 ) -> Result<GifRecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "区域 GIF 录制").await?;
+    windows::hide_main_window(&app);
     windows::hide_overlay_window(&app);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
@@ -594,6 +643,7 @@ pub async fn stop_gif_recording(
     let exported = stop_res.map_err(|e| format!("编码 GIF 线程异常: {e}"))??;
 
     let _ = app.emit("history-updated", true);
+    windows::maybe_show_tray_toast(&app, &state, "GIF 动图已导出", &exported, "success");
     Ok(exported)
 }
 
@@ -1080,6 +1130,7 @@ pub async fn export_active_video_raw(
 }
 
 /// Cover PNG extraction is ALWAYS FREE (parity with HarmonyOS v1.0.8).
+/// Pinning the extracted cover (`pin_after = true`) still honors the Free 5-pin cap.
 #[tauri::command]
 pub async fn extract_active_video_cover(
     app: AppHandle,
@@ -1087,6 +1138,10 @@ pub async fn extract_active_video_cover(
     pin_after: Option<bool>,
     target_path: Option<String>,
 ) -> Result<String, String> {
+    let want_pin = pin_after.unwrap_or(false);
+    if want_pin {
+        ensure_pin_cap_or_paywall_async(&app, &state).await?;
+    }
     let session = state
         .active_video_export
         .lock()
@@ -1106,7 +1161,7 @@ pub async fn extract_active_video_cover(
     .await
     .map_err(|e| format!("提取封面线程异常: {e}"))??;
 
-    if pin_after.unwrap_or(false) {
+    if want_pin {
         let (w, h) = (frame.width, frame.height);
         let (fid, entry) = {
             let mut store = state
@@ -1131,6 +1186,7 @@ pub async fn extract_active_video_cover(
 }
 
 /// Extracts a cover PNG at any arbitrary scrubbed timestamp `time_ms` (ALWAYS FREE).
+/// Pinning the extracted frame (`pin_after = true`) still honors the Free 5-pin cap.
 #[tauri::command]
 pub async fn extract_video_cover_at(
     app: AppHandle,
@@ -1140,6 +1196,10 @@ pub async fn extract_video_cover_at(
     pin_after: Option<bool>,
     target_path: Option<String>,
 ) -> Result<String, String> {
+    let want_pin = pin_after.unwrap_or(false);
+    if want_pin {
+        ensure_pin_cap_or_paywall_async(&app, &state).await?;
+    }
     let resolved_path = resolve_target_video_path(&state, video_path.as_deref())?;
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
@@ -1154,7 +1214,7 @@ pub async fn extract_video_cover_at(
     .await
     .map_err(|e| format!("截取视频帧线程异常: {e}"))??;
 
-    if pin_after.unwrap_or(false) {
+    if want_pin {
         let (w, h) = (frame.width, frame.height);
         let (fid, entry) = {
             let mut store = state

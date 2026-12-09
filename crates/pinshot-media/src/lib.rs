@@ -14,11 +14,11 @@ pub use ffmpeg_plugin::{
     detect_system_ffmpeg_candidates, parse_ffmpeg_version_output, FfmpegPluginManager,
 };
 pub use native_engine::{
-    compute_pcm16_bytes_rms_level, compute_pcm16_rms_level, convert_video_segment_to_gif_native,
-    convert_video_to_gif_native, extract_cover_rgba_native, list_audio_input_devices_native,
-    mix_pcm16_stereo_buffers, probe_video_native, start_native_video_recording,
-    start_region_gif_recording, transcode_mp4_native, ActiveGifRecorder, ActiveVideoRecorder,
-    MediaError, MediaResult, VideoProbeInfo,
+    compute_effective_gif_fps, compute_pcm16_bytes_rms_level, compute_pcm16_rms_level,
+    convert_video_segment_to_gif_native, convert_video_to_gif_native, extract_cover_rgba_native,
+    list_audio_input_devices_native, mix_pcm16_stereo_buffers, probe_video_native,
+    start_native_video_recording, start_region_gif_recording, transcode_mp4_native,
+    ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult, VideoProbeInfo,
 };
 pub use presets::{
     compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
@@ -141,7 +141,7 @@ impl MediaEngineManager {
                 match transcode_mp4_native(input_path, output_path, profile) {
                     Ok(info) => Ok(info.path),
                     Err(native_err) => {
-                        if self.ffmpeg.get_status().verified {
+                        if self.ffmpeg.is_verified_fast() {
                             self.ffmpeg.transcode_advanced(input_path, output_path, profile)
                         } else {
                             Err(native_err)

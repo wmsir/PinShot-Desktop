@@ -7,11 +7,13 @@ use serde::Deserialize;
 use std::ffi::{c_char, CStr};
 use std::process::Command;
 use std::time::Instant;
+use xcap::Monitor;
 
 extern "C" {
     fn pinshot_macos_has_screen_capture_permission() -> bool;
     fn pinshot_macos_request_screen_capture_permission() -> bool;
     fn pinshot_macos_has_accessibility_permission() -> bool;
+    fn pinshot_macos_get_cursor_location(out_x: *mut f64, out_y: *mut f64) -> bool;
     fn pinshot_macos_ocr_rgba(
         rgba_bytes: *const u8,
         width: u32,
@@ -45,6 +47,42 @@ pub fn check_permissions() -> PlatformPermissions {
 
 pub fn request_screen_capture_permission() -> bool {
     unsafe { pinshot_macos_request_screen_capture_permission() }
+}
+
+/// Returns the current macOS cursor coordinates in CoreGraphics global logical point space.
+pub fn get_cursor_position_logical() -> Option<(f64, f64)> {
+    let mut x = 0.0_f64;
+    let mut y = 0.0_f64;
+    let ok = unsafe { pinshot_macos_get_cursor_location(&mut x, &mut y) };
+    if ok && x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+/// Returns the current macOS cursor coordinates scaled by the containing monitor's DPI scale factor,
+/// matching `DisplayTargetInfo` / `compute_global_region_bounds` on both single- and multi-monitor Macs.
+pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
+    let (lx, ly) = get_cursor_position_logical()?;
+    let scale = Monitor::all()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .iter()
+                .find(|m| {
+                    let mx = f64::from(m.x().unwrap_or(0));
+                    let my = f64::from(m.y().unwrap_or(0));
+                    let mw = f64::from(m.width().unwrap_or(0));
+                    let mh = f64::from(m.height().unwrap_or(0));
+                    lx >= mx && lx < mx + mw && ly >= my && ly < my + mh
+                })
+                .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+                .or_else(|| monitors.first())
+                .map(|m| f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5))
+        })
+        .unwrap_or(1.0);
+    Some(((lx * scale).round() as i32, (ly * scale).round() as i32))
 }
 
 /// Reads the macOS hardware `IOPlatformUUID` via `ioreg -rd1 -c IOPlatformExpertDevice`.

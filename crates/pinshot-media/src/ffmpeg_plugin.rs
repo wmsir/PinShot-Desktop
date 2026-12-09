@@ -2,14 +2,66 @@ use crate::native_engine::{MediaError, MediaResult};
 use pinshot_core::types::{FfmpegDetectedCandidate, FfmpegPluginStatus, VideoTranscodeProfile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+struct CachedSha256Entry {
+    file_len: u64,
+    modified_ns: u128,
+    sha256: String,
+}
+
+static SHA256_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSha256Entry>>> = OnceLock::new();
+
+fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, CachedSha256Entry>> {
+    SHA256_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn compute_file_sha256_cached(path: &Path) -> MediaResult<String> {
+    const CACHE_MIN_BYTES: u64 = 1024 * 1024;
+    let meta = fs::metadata(path)
+        .map_err(|e| MediaError::Plugin(format!("stat '{}' failed: {e}", path.display())))?;
+    let file_len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    if file_len >= CACHE_MIN_BYTES && modified_ns > 0 {
+        if let Ok(guard) = sha256_cache().lock() {
+            if let Some(hit) = guard.get(path) {
+                if hit.file_len == file_len && hit.modified_ns == modified_ns {
+                    return Ok(hit.sha256.clone());
+                }
+            }
+        }
+    }
+
+    let digest = compute_file_sha256(path)?;
+    if file_len >= CACHE_MIN_BYTES && modified_ns > 0 {
+        if let Ok(mut guard) = sha256_cache().lock() {
+            guard.insert(
+                path.to_path_buf(),
+                CachedSha256Entry {
+                    file_len,
+                    modified_ns,
+                    sha256: digest.clone(),
+                },
+            );
+        }
+    }
+    Ok(digest)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,7 +314,7 @@ impl FfmpegPluginManager {
                 if sys_bin.is_file() {
                     let version = probe_ffmpeg_version_with_timeout(&sys_bin, Duration::from_secs(2))
                         .unwrap_or_else(|| m.version.clone());
-                    let actual_hash = compute_file_sha256(&sys_bin).unwrap_or_default();
+                    let actual_hash = compute_file_sha256_cached(&sys_bin).unwrap_or_default();
                     return FfmpegPluginStatus {
                         installed: true,
                         binary_path: m.system_path.clone(),
@@ -292,7 +344,7 @@ impl FfmpegPluginManager {
             };
         }
 
-        let actual_hash = compute_file_sha256(&bin).unwrap_or_default();
+        let actual_hash = compute_file_sha256_cached(&bin).unwrap_or_default();
         let verified = manifest
             .as_ref()
             .map(|m| m.verified && !m.sha256.is_empty() && m.sha256.eq_ignore_ascii_case(&actual_hash))
@@ -426,14 +478,46 @@ impl FfmpegPluginManager {
         Ok(())
     }
 
-    fn require_verified_binary(&self) -> MediaResult<PathBuf> {
-        let status = self.get_status();
-        if !status.installed || !status.verified {
-            return Err(MediaError::Plugin(
-                "尚未安装或校验可选 FFmpeg 插件，请在「设置 -> 可选 FFmpeg 扩展」中完成安装".to_string(),
-            ));
+    /// Fast verification of the configured plugin/system FFmpeg binary WITHOUT scanning PATH
+    /// or spawning `-version` probes on every candidate.
+    pub fn verify_configured_binary(&self) -> MediaResult<PathBuf> {
+        let manifest: Option<FfmpegPluginManifest> = fs::read_to_string(self.manifest_path())
+            .ok()
+            .and_then(|txt| serde_json::from_str(&txt).ok());
+
+        if let Some(m) = manifest.as_ref() {
+            if m.source_kind == "system" && !m.system_path.is_empty() {
+                let sys_bin = PathBuf::from(&m.system_path);
+                if sys_bin.is_file() {
+                    return Ok(sys_bin);
+                }
+            }
         }
-        Ok(PathBuf::from(status.binary_path))
+
+        let bin = self.binary_path();
+        if bin.is_file() {
+            if let Some(m) = manifest.as_ref() {
+                if m.verified && !m.sha256.is_empty() {
+                    let actual_hash = compute_file_sha256_cached(&bin).unwrap_or_default();
+                    if m.sha256.eq_ignore_ascii_case(&actual_hash) {
+                        return Ok(bin);
+                    }
+                }
+            }
+        }
+
+        Err(MediaError::Plugin(
+            "尚未安装或校验可选 FFmpeg 插件，请在「设置 -> 可选 FFmpeg 扩展」中完成安装".to_string(),
+        ))
+    }
+
+    /// Lightweight boolean check for fallback routing without scanning system PATH candidates.
+    pub fn is_verified_fast(&self) -> bool {
+        self.verify_configured_binary().is_ok()
+    }
+
+    fn require_verified_binary(&self) -> MediaResult<PathBuf> {
+        self.verify_configured_binary()
     }
 
     pub fn transcode_advanced(
@@ -642,11 +726,14 @@ mod tests {
             .expect("verified install");
         assert!(st.installed);
         assert!(st.verified);
+        assert!(mgr.is_verified_fast());
+        assert_eq!(mgr.verify_configured_binary().expect("fast path"), mgr.binary_path());
         assert_eq!(st.sha256, real_hash);
         assert!(st.capabilities.iter().any(|c| c == "webm_vp9"));
 
         // Tampering with installed binary invalidates verification immediately
         fs::write(mgr.binary_path(), b"TAMPERED_BYTES").expect("tamper");
+        assert!(!mgr.is_verified_fast());
         let tampered = mgr.get_status();
         assert!(tampered.installed);
         assert!(!tampered.verified);

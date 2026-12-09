@@ -210,3 +210,23 @@ export function formatUpdateSummary(result: UpdateSummaryInput): string {
   }
   return `已是最新版本 v${result.currentVersion.replace(/^v/i, '')}`;
 }
+
+/**
+ * Returns true when a keyboard event originated from a form control or contentEditable element
+ * so global overlay/window shortcuts do not hijack text typing, IME input, or slider controls.
+ */
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    getAttribute?: (name: string) => string | null;
+  };
+  if (el.isContentEditable === true) return true;
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  }
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}

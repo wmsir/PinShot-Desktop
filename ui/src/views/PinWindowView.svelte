@@ -235,6 +235,11 @@
         void closePinWindow(meta.pinId);
       }
     } else if ((e.ctrlKey || e.metaKey) && lower === 'c') {
+      const selectedText = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+      if (meta.isTextCard && selectedText) {
+        return;
+      }
+      e.preventDefault();
       void handleCopy();
     } else if ((e.ctrlKey || e.metaKey) && lower === 's') {
       e.preventDefault();
@@ -294,8 +299,10 @@
     onwheel={handleWheel}
     oncontextmenu={(e) => {
       e.preventDefault();
-      const clampedX = Math.max(4, Math.min(e.clientX, window.innerWidth - 176));
-      const clampedY = Math.max(4, Math.min(e.clientY, window.innerHeight - 280));
+      const menuW = 176;
+      const menuH = Math.min(340, Math.max(80, window.innerHeight - 8));
+      const clampedX = Math.max(4, Math.min(e.clientX, window.innerWidth - menuW));
+      const clampedY = Math.max(4, Math.min(e.clientY, window.innerHeight - menuH - 4));
       menuPos = { x: clampedX, y: clampedY };
       menuOpen = true;
     }}
@@ -342,7 +349,10 @@
             style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
           >
             <div class="text-pin-head">📝 剪贴板文字贴图</div>
-            <pre class="text-pin-body selectable">{meta.cardText}</pre>
+            <pre
+              class="text-pin-body selectable"
+              ondblclick={(e) => e.stopPropagation()}
+            >{meta.cardText}</pre>
           </div>
         {:else}
           <img
@@ -509,6 +519,7 @@
     font-size: 13.5px;
     line-height: 1.55;
     color: var(--text-primary);
+    cursor: text;
   }
 
   .collapsed-bar {
@@ -629,6 +640,8 @@
     position: fixed;
     z-index: 60;
     width: 168px;
+    max-height: calc(100% - 8px);
+    overflow-y: auto;
     padding: 5px;
     border-radius: 9px;
     display: flex;
