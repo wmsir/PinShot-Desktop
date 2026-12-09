@@ -39,6 +39,7 @@
 | `PINSHOT_ED25519_PRIVATE_KEY_PEM` / `_PATH` / `_SEED_HEX` / `_SEED_B64` | **四选一** | — | Ed25519 签名私钥 |
 | `PINSHOT_AUTH_ISSUER` | 否 | `https://fwpt.cn/auth` | FWPT OneID 2.0 签发方 `iss` |
 | `PINSHOT_AUTH_JWKS_URL` | 否 | `${PINSHOT_AUTH_ISSUER}/.well-known/jwks.json` | RS256 JWKS 公钥集地址（5 分钟缓存 + 未知 `kid` 自动刷新） |
+| `PINSHOT_PORTAL_PROFILE_URL` | 否 | `https://fwpt.cn/api/v1/user/profile` | FWPT 门户超级管理员 JWT 校验接口（验证通过后按哈希缓存 60 秒） |
 | `PINSHOT_LICENSE_STORE_PATH` | 否 | `./server/data/licenses.json` | 原子写入的授权与订单 JSON 账本路径 |
 | `PINSHOT_TRUST_PROXY` | 反代时 `1` | `0` | 信任 Nginx `X-Real-IP` / `X-Forwarded-For` |
 
@@ -54,6 +55,10 @@ docker build -t pinshot-license-server:1.3.0 -f server/Dockerfile server/
 
 - `GET /healthz` — 健康检查、版本号、公钥指纹、记录数与订单数
 - `GET /api/v1/plans` — 4 档商业方案（含买断方案 `v2UpgradePolicy`）与防滥用策略元数据
+- `GET /api/v1/admin/overview`（超级管理员：静态 Token / OneID 管理员 JWT / FWPT 门户超级管理员 JWT）— 付费客户数、已绑机器与平台分布、实收金额（含 UTC+8 今日统计）、待确认订单与换机风控总览
+- `GET /api/v1/admin/licenses?status=&tier=&scope=&q=`（超级管理员）— 按状态/类型/范围/关键词（含绑定机器名）检索付费授权及绑定机器明细
+- `GET /api/v1/admin/orders?status=&q=`（超级管理员）— 按状态与关键词检索在线订单（含访客与账号订单，列表不泄露明文授权码与令牌哈希）
+- `POST /api/v1/admin/devices/unbind`（超级管理员）— 管理员强制解绑指定设备（默认不扣除客户 30 天换机额度）
 - `POST /api/v1/orders/create`（可选 OneID Bearer 或免登录访客）— 创建微信/支付宝待支付订单（`ORD-YYYYMMDD-XXXXXX`，访客模式一次性返回 `guestAccessToken`）
 - `GET /api/v1/orders/:orderId`（OneID 本人、访客 `X-Order-Token` / `?token=` 或 Admin Bearer）— 查询订单状态；确认付款后向合法调用方返回 `licenseCode` 供客户端自动激活
 - `POST /api/v1/orders/confirm`（Admin Bearer）— 幂等确认付款并自动签发授权（绑定账号或支持访客轮询激活）

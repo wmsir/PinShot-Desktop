@@ -19,7 +19,11 @@
  *   POST /api/v1/account/activate-device- (OneID Bearer) Activate/refresh current device & return 30d leased token
  *   POST /api/v1/account/unbind-device  - (OneID Bearer) Remote unbind device (2/30d & 6/365d anti-abuse cap)
  *   POST /api/v1/license/heartbeat      - Rolling 30-day lease refresh / immediate remote-unbind & refund revoke
- *   POST /api/v1/license/issue          - (Admin Bearer) Mint license code (offlineToken only when deviceId provided)
+ *   GET  /api/v1/admin/overview         - (Super-Admin Token / OneID / Portal JWT) Live customer, device, revenue & risk KPIs
+ *   GET  /api/v1/admin/licenses         - (Super-Admin) Search & filter paid licenses with bound machines
+ *   GET  /api/v1/admin/orders           - (Super-Admin) Search & filter online orders (guest + account)
+ *   POST /api/v1/admin/devices/unbind   - (Super-Admin) Force-unbind a bound machine (default: preserves customer quota)
+ *   POST /api/v1/license/issue          - (Admin Auth) Mint license code (offlineToken only when deviceId provided)
  *   POST /api/v1/license/activate       - Activate by licenseCode + deviceId (returns 30d leased PINSHOT1 token)
  *   POST /api/v1/license/deactivate     - Unbind device (enforces 2/30d & 6/365d anti-abuse cap)
  *   POST /api/v1/license/revoke         - (Admin Bearer) Refund / chargeback revocation
@@ -56,7 +60,11 @@ export const BACKUP_RETENTION_DAYS = 30;
 export const UNBIND_LIMIT_30D = 2;
 export const UNBIND_LIMIT_365D = 6;
 export const DEFAULT_AUTH_ISSUER = 'https://fwpt.cn/auth';
+export const DEFAULT_PORTAL_PROFILE_URL = 'https://fwpt.cn/api/v1/user/profile';
 export const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const ADMIN_PORTAL_CACHE_TTL_MS = 60 * 1000;
+const ADMIN_PORTAL_CACHE_MAX_ENTRIES = 200;
+const CHINA_TZ_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 export const COMMERCIAL_PLANS = Object.freeze([
   Object.freeze({
@@ -1098,10 +1106,62 @@ export class LicenseLedgerStore {
   }
 }
 
+export function inferDevicePlatform(device) {
+  const raw = `${String(device?.platform || '')} ${String(device?.deviceLabel || '')}`.toLowerCase();
+  if (raw.includes('harmony') || raw.includes('ohos') || raw.includes('openharmony') || raw.includes('鸿蒙')) {
+    return 'harmonyos';
+  }
+  if (raw.includes('win') || raw.includes('windows')) {
+    return 'windows';
+  }
+  if (raw.includes('mac') || raw.includes('darwin') || raw.includes('osx') || raw.includes('macos')) {
+    return 'macos';
+  }
+  if (raw.includes('linux') || raw.includes('ubuntu') || raw.includes('debian') || raw.includes('fedora')) {
+    return 'linux';
+  }
+  return 'unknown';
+}
+
+export function computeEffectiveStatus(record, nowMs = Date.now()) {
+  if (record?.status === 'revoked') return 'revoked';
+  if (record?.tier === 'pro_yearly' && (Number(record.expiresAt || 0) <= 0 || nowMs > Number(record.expiresAt))) {
+    return 'expired';
+  }
+  return 'active';
+}
+
+export function looksLikeUnexpiredJwt(token, nowMs = Date.now()) {
+  const raw = String(token || '').trim();
+  if (!raw || raw.length > 4096) return false;
+  const parts = raw.split('.');
+  if (parts.length !== 3) return false;
+  if (!parts[0] || !parts[1] || !parts[2]) return false;
+  if (!BASE64URL_RE.test(parts[0]) || !BASE64URL_RE.test(parts[1]) || !BASE64URL_RE.test(parts[2])) {
+    return false;
+  }
+  try {
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+    if (!header || typeof header !== 'object' || Array.isArray(header)) return false;
+    const alg = typeof header.alg === 'string' ? header.alg.trim() : '';
+    if (!alg || alg.toLowerCase() === 'none') return false;
+
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+
+    if (payload.exp !== undefined) {
+      if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return false;
+      if (payload.exp * 1000 <= nowMs) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
   const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
-  const expired = record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt);
-  const status = record.status === 'revoked' ? 'revoked' : expired ? 'expired' : 'active';
+  const status = computeEffectiveStatus(record, nowMs);
   return {
     licenseId: record.licenseId,
     codeMasked: record.codeMasked,
@@ -1123,6 +1183,44 @@ function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
       activatedAt: d.activatedAt,
       lastSeenAt: d.lastSeenAt,
       isCurrentDevice: Boolean(currentDeviceHash && d.deviceIdHash === currentDeviceHash),
+    })),
+  };
+}
+
+function summarizeLicenseForAdmin(record, nowMs) {
+  const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+  const status = computeEffectiveStatus(record, nowMs);
+  const unbindsUsed30d = quota.prunedHistory.filter((t) => nowMs - t < 30 * MS_PER_DAY).length;
+  const unbindsUsed365d = quota.prunedHistory.length;
+  return {
+    licenseId: record.licenseId,
+    codeMasked: record.codeMasked,
+    productId: record.productId,
+    tier: record.tier,
+    planScope: record.planScope || 'desktop',
+    status,
+    source: record.source || 'manual',
+    accountId: record.accountId || '',
+    licenseeHint: record.licenseeHint || '',
+    orderRefMasked: record.orderRefMasked || '',
+    issuedAt: record.issuedAt,
+    expiresAt: record.expiresAt,
+    updatedAt: record.updatedAt || record.issuedAt,
+    revokedAt: record.revokedAt || 0,
+    revokedReason: record.revokedReason || '',
+    maxDevices: record.maxDevices,
+    activeDevicesCount: record.activeDevices.length,
+    remainingUnbinds30d: quota.remaining30d,
+    maxUnbinds30d: UNBIND_LIMIT_30D,
+    unbindsUsed30d,
+    unbindsUsed365d,
+    devices: record.activeDevices.map((d) => ({
+      deviceIdHash: d.deviceIdHash,
+      deviceIdMasked: d.deviceIdMasked,
+      deviceLabel: d.deviceLabel || '',
+      platform: inferDevicePlatform(d),
+      activatedAt: d.activatedAt || 0,
+      lastSeenAt: d.lastSeenAt || d.activatedAt || 0,
     })),
   };
 }
@@ -1223,6 +1321,12 @@ export function createLicenseServer(options = {}) {
 
   const adminToken = String(options.adminToken || '').trim();
   const paymentWebhookSecret = String(options.paymentWebhookSecret || '').trim();
+  const portalProfileUrl = String(
+    options.portalProfileUrl ?? process.env.PINSHOT_PORTAL_PROFILE_URL ?? DEFAULT_PORTAL_PROFILE_URL
+  ).trim();
+  const portalProfileVerifier =
+    typeof options.portalProfileVerifier === 'function' ? options.portalProfileVerifier : null;
+  const adminPortalCache = new Map(); // sha256(token) -> { expiresAt, role, actor }
   const trustProxy = Boolean(options.trustProxy ?? process.env.PINSHOT_TRUST_PROXY === '1');
   const extraCorsOrigins = Array.isArray(options.corsOrigins)
     ? options.corsOrigins
@@ -1342,28 +1446,158 @@ export function createLicenseServer(options = {}) {
     return String(req.socket?.remoteAddress || '127.0.0.1');
   }
 
-  function isAdminRequest(req) {
+  function isAdminRole(role) {
+    const upper = String(role || '').trim().toUpperCase();
+    return upper === 'ADMIN' || upper === 'SUPER_ADMIN';
+  }
+
+  function isStaticAdminRequest(req) {
     return Boolean(adminToken && timingSafeTokenMatch(extractAdminToken(req), adminToken));
   }
 
-  function requireAdmin(req, res) {
-    if (!adminToken) {
-      sendJson(req, res, 503, {
-        ok: false,
-        errorCode: 'ADMIN_NOT_CONFIGURED',
-        error: '服务端未配置 PINSHOT_ADMIN_TOKEN，管理接口已安全关闭',
-      });
-      return false;
-    }
-    if (!isAdminRequest(req)) {
-      sendJson(req, res, 401, {
-        ok: false,
-        errorCode: 'UNAUTHORIZED',
-        error: '管理员凭据无效或缺失',
-      });
+  function isCachedPortalAdminRequest(req) {
+    const bearer = extractBearerToken(req);
+    if (!bearer) return false;
+    const entry = adminPortalCache.get(sha256Hex(bearer));
+    if (!entry) return false;
+    if (entry.expiresAt <= nowFn()) {
+      adminPortalCache.delete(sha256Hex(bearer));
       return false;
     }
     return true;
+  }
+
+  function cacheVerifiedPortalAdmin(tokenHash, role, actor, nowMs) {
+    for (const [key, val] of adminPortalCache.entries()) {
+      if (val.expiresAt <= nowMs) {
+        adminPortalCache.delete(key);
+      }
+    }
+    while (adminPortalCache.size >= ADMIN_PORTAL_CACHE_MAX_ENTRIES) {
+      const oldestKey = adminPortalCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      adminPortalCache.delete(oldestKey);
+    }
+    adminPortalCache.set(tokenHash, {
+      expiresAt: nowMs + ADMIN_PORTAL_CACHE_TTL_MS,
+      role,
+      actor,
+    });
+  }
+
+  async function verifyAdminRequest(req) {
+    // 1. Static PINSHOT_ADMIN_TOKEN via Bearer or X-Admin-Token
+    if (isStaticAdminRequest(req)) {
+      return { ok: true, source: 'static_token', role: 'SUPER_ADMIN', actor: 'static-admin' };
+    }
+
+    const bearer = extractBearerToken(req);
+    if (!bearer) {
+      return {
+        ok: false,
+        statusCode: 401,
+        errorCode: 'ADMIN_UNAUTHORIZED',
+        error: '管理员身份验证失败',
+      };
+    }
+
+    // 2. OneID 2.0 RS256 JWT with ADMIN / SUPER_ADMIN role
+    try {
+      const user = await jwtVerifier.verifyAccessToken(bearer);
+      if (isAdminRole(user.role)) {
+        return {
+          ok: true,
+          source: 'oneid_jwt',
+          role: String(user.role || '').trim().toUpperCase(),
+          actor: user.sub,
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'ADMIN_FORBIDDEN',
+        error: '当前账号无管理员权限',
+      };
+    } catch {
+      // Not a valid OneID RS256 token; fall through to FWPT Portal Super-Admin JWT verification
+    }
+
+    // 3. FWPT Portal Super-Admin JWT verified via GET <portalProfileUrl> (60s hash-keyed cache)
+    const nowMs = nowFn();
+    const tokenHash = sha256Hex(bearer);
+    const cached = adminPortalCache.get(tokenHash);
+    if (cached) {
+      if (cached.expiresAt > nowMs) {
+        return { ok: true, source: 'portal_jwt_cache', role: cached.role, actor: cached.actor };
+      }
+      adminPortalCache.delete(tokenHash);
+    }
+
+    let profileDoc = null;
+    if (portalProfileVerifier) {
+      try {
+        profileDoc = await portalProfileVerifier(bearer);
+      } catch {
+        profileDoc = null;
+      }
+    } else if (portalProfileUrl && looksLikeUnexpiredJwt(bearer, nowMs)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const resp = await fetch(portalProfileUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${bearer}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        if (resp.status === 200) {
+          profileDoc = await resp.json();
+        }
+      } catch {
+        profileDoc = null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (profileDoc && (profileDoc.code === '00000' || profileDoc.success === true)) {
+      const role = String(profileDoc.data?.role ?? profileDoc.role ?? '').trim().toUpperCase();
+      if (isAdminRole(role)) {
+        const actor = String(
+          profileDoc.data?.username || profileDoc.data?.email || profileDoc.data?.id || 'portal-admin'
+        );
+        cacheVerifiedPortalAdmin(tokenHash, role, actor, nowMs);
+        return { ok: true, source: 'portal_jwt', role, actor };
+      }
+      return {
+        ok: false,
+        statusCode: 403,
+        errorCode: 'ADMIN_FORBIDDEN',
+        error: '当前账号无管理员权限',
+      };
+    }
+
+    return {
+      ok: false,
+      statusCode: 401,
+      errorCode: 'ADMIN_UNAUTHORIZED',
+      error: '管理员身份验证失败',
+    };
+  }
+
+  async function requireAdminAuth(req, res) {
+    const verdict = await verifyAdminRequest(req);
+    if (!verdict.ok) {
+      sendJson(req, res, verdict.statusCode, {
+        ok: false,
+        errorCode: verdict.errorCode,
+        error: verdict.error,
+      });
+      return null;
+    }
+    return verdict;
   }
 
   async function requireOneIdUser(req, res) {
@@ -1513,6 +1747,13 @@ export function createLicenseServer(options = {}) {
     '/api/v1/account/activate-device',
     '/api/v1/account/unbind-device',
     '/api/v1/orders/create',
+    '/api/v1/admin/overview',
+    '/api/v1/admin/licenses',
+    '/api/v1/admin/orders',
+    '/api/v1/admin/devices/unbind',
+    '/api/v1/orders/confirm',
+    '/api/v1/license/issue',
+    '/api/v1/license/revoke',
   ]);
 
   async function handleRequest(req, res) {
@@ -1528,8 +1769,8 @@ export function createLicenseServer(options = {}) {
       return;
     }
 
-    // Per-IP sliding-window rate limit (bypassed for /healthz and admin requests)
-    if (pathname !== '/healthz' && !isAdminRequest(req)) {
+    // Per-IP sliding-window rate limit (bypassed for /healthz and verified admin requests)
+    if (pathname !== '/healthz' && !isStaticAdminRequest(req) && !isCachedPortalAdminRequest(req)) {
       const ip = resolveClientIp(req);
       const gen = rateLimiter.check(`gen:${ip}`, rateLimits.generalPerMin);
       if (!gen.allowed) {
@@ -1638,7 +1879,277 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // GET /api/v1/orders/:orderId (Admin Bearer, OneID owner, or Guest X-Order-Token / ?token=)
+    // GET /api/v1/admin/overview (Super-Admin Token / OneID Admin / Portal Super-Admin JWT)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/overview') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      if (!(await requireAdminAuth(req, res))) return;
+
+      const nowMs = nowFn();
+      const paidAccountIds = new Set();
+      let paidStandaloneCount = 0;
+      const activeAccountIds = new Set();
+      let activeStandaloneCount = 0;
+
+      let totalLicenses = 0;
+      let activeLicenses = 0;
+      let expiredLicenses = 0;
+      let revokedLicenses = 0;
+      let lifetimeLicenses = 0;
+      let yearlyLicenses = 0;
+      let desktopLicenses = 0;
+      let allPlatformLicenses = 0;
+      let totalBoundDevices = 0;
+      let totalDeviceSeats = 0;
+      let activeDevices7d = 0;
+      let activeDevices30d = 0;
+      let totalUnbinds30d = 0;
+      let licensesAtUnbindCap = 0;
+      const platformBreakdown = {
+        windows: 0,
+        macos: 0,
+        harmonyos: 0,
+        linux: 0,
+        unknown: 0,
+      };
+
+      const cutoff7d = nowMs - 7 * MS_PER_DAY;
+      const cutoff30d = nowMs - 30 * MS_PER_DAY;
+
+      for (const rec of store.records.values()) {
+        totalLicenses++;
+        const effStatus = computeEffectiveStatus(rec, nowMs);
+        const quota = evaluateUnbindQuota(rec.unbindHistory, nowMs);
+        const recent30dUnbinds = quota.prunedHistory.filter((t) => nowMs - t < 30 * MS_PER_DAY).length;
+        totalUnbinds30d += recent30dUnbinds;
+
+        if (effStatus === 'revoked') {
+          revokedLicenses++;
+          continue;
+        }
+
+        const acct = String(rec.accountId || '').trim();
+        if (acct) {
+          paidAccountIds.add(acct);
+        } else {
+          paidStandaloneCount++;
+        }
+
+        if (effStatus === 'expired') {
+          expiredLicenses++;
+          continue;
+        }
+
+        // Active license aggregates
+        activeLicenses++;
+        if (acct) {
+          activeAccountIds.add(acct);
+        } else {
+          activeStandaloneCount++;
+        }
+        if (rec.tier === 'pro_lifetime') {
+          lifetimeLicenses++;
+        } else if (rec.tier === 'pro_yearly') {
+          yearlyLicenses++;
+        }
+        if ((rec.planScope || 'desktop') === 'all_platforms') {
+          allPlatformLicenses++;
+        } else {
+          desktopLicenses++;
+        }
+        if (quota.remaining30d === 0) {
+          licensesAtUnbindCap++;
+        }
+
+        totalDeviceSeats += Number(rec.maxDevices || 0);
+        const devices = Array.isArray(rec.activeDevices) ? rec.activeDevices : [];
+        totalBoundDevices += devices.length;
+        for (const dev of devices) {
+          const seen = Number(dev.lastSeenAt || dev.activatedAt || 0);
+          if (seen >= cutoff7d) activeDevices7d++;
+          if (seen >= cutoff30d) activeDevices30d++;
+          const plat = inferDevicePlatform(dev);
+          platformBreakdown[plat] = (platformBreakdown[plat] || 0) + 1;
+        }
+      }
+
+      const seatUtilizationPct =
+        totalDeviceSeats > 0 ? Math.round((totalBoundDevices / totalDeviceSeats) * 1000) / 10 : 0;
+
+      const todayChinaDay = new Date(nowMs + CHINA_TZ_OFFSET_MS).toISOString().slice(0, 10);
+      let totalOrders = 0;
+      let pendingOrders = 0;
+      let paidOrders = 0;
+      let refundedOrders = 0;
+      let paidRevenueFen = 0;
+      let todayPaidOrders = 0;
+      let todayRevenueFen = 0;
+
+      for (const ord of store.orders.values()) {
+        totalOrders++;
+        if (ord.status === 'pending') {
+          pendingOrders++;
+        } else if (ord.status === 'paid') {
+          paidOrders++;
+          const fen = Number(ord.amountFen || 0);
+          paidRevenueFen += fen;
+          const paidTs = Number(ord.paidAt || ord.updatedAt || ord.createdAt || 0);
+          if (paidTs > 0) {
+            const ordChinaDay = new Date(paidTs + CHINA_TZ_OFFSET_MS).toISOString().slice(0, 10);
+            if (ordChinaDay === todayChinaDay) {
+              todayPaidOrders++;
+              todayRevenueFen += fen;
+            }
+          }
+        } else if (ord.status === 'refunded') {
+          refundedOrders++;
+        }
+      }
+
+      sendJson(req, res, 200, {
+        ok: true,
+        serverVersion: SERVER_VERSION,
+        generatedAt: nowMs,
+        summary: {
+          paidCustomerCount: paidAccountIds.size + paidStandaloneCount,
+          activePaidCustomerCount: activeAccountIds.size + activeStandaloneCount,
+          totalLicenses,
+          activeLicenses,
+          expiredLicenses,
+          revokedLicenses,
+          lifetimeLicenses,
+          yearlyLicenses,
+          desktopLicenses,
+          allPlatformLicenses,
+          totalBoundDevices,
+          totalDeviceSeats,
+          seatUtilizationPct,
+          activeDevices7d,
+          activeDevices30d,
+          platformBreakdown,
+          totalOrders,
+          pendingOrders,
+          paidOrders,
+          refundedOrders,
+          paidRevenueFen,
+          paidRevenueYuan: Number((paidRevenueFen / 100).toFixed(2)),
+          todayPaidOrders,
+          todayRevenueYuan: Number((todayRevenueFen / 100).toFixed(2)),
+          totalUnbinds30d,
+          licensesAtUnbindCap,
+        },
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /api/v1/admin/licenses?status=&tier=&scope=&q= (Super-Admin)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      if (!(await requireAdminAuth(req, res))) return;
+
+      const nowMs = nowFn();
+      const statusFilter = String(parsedUrl.searchParams.get('status') || 'all').trim().toLowerCase();
+      const tierFilter = String(parsedUrl.searchParams.get('tier') || 'all').trim().toLowerCase();
+      const scopeFilter = String(parsedUrl.searchParams.get('scope') || 'all').trim().toLowerCase();
+      const q = String(parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+
+      const all = Array.from(store.records.values()).map((rec) => summarizeLicenseForAdmin(rec, nowMs));
+      const filteredList = all
+        .filter((lic) => {
+          if (statusFilter && statusFilter !== 'all' && lic.status !== statusFilter) return false;
+          if (tierFilter && tierFilter !== 'all' && lic.tier !== tierFilter) return false;
+          if (scopeFilter && scopeFilter !== 'all' && lic.planScope !== scopeFilter) return false;
+          if (q) {
+            const fields = [
+              lic.licenseId,
+              lic.codeMasked,
+              lic.accountId,
+              lic.licenseeHint,
+              lic.orderRefMasked,
+            ];
+            for (const dev of lic.devices) {
+              fields.push(dev.deviceLabel, dev.deviceIdMasked, dev.platform);
+            }
+            const matched = fields.some((val) => String(val || '').toLowerCase().includes(q));
+            if (!matched) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.issuedAt - a.issuedAt));
+
+      sendJson(req, res, 200, {
+        ok: true,
+        total: all.length,
+        filtered: filteredList.length,
+        licenses: filteredList,
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /api/v1/admin/orders?status=&q= (Super-Admin)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/orders') {
+      if (method !== 'GET') {
+        sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+        return;
+      }
+      if (!(await requireAdminAuth(req, res))) return;
+
+      const statusFilter = String(parsedUrl.searchParams.get('status') || 'all').trim().toLowerCase();
+      const q = String(parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+
+      const allOrders = Array.from(store.orders.values()).map((ord) =>
+        sanitizeOrderForResponse(ord, {
+          includeLicenseCode: false,
+          extra: {
+            isGuest: !ord.accountId,
+            issuedLicenseId: ord.licenseId || '',
+            externalTxnId: ord.externalTxnIdMasked || '',
+          },
+        })
+      );
+
+      const filteredList = allOrders
+        .filter((ord) => {
+          if (statusFilter && statusFilter !== 'all' && ord.status !== statusFilter) return false;
+          if (q) {
+            const fields = [
+              ord.orderId,
+              ord.planId,
+              ord.planName,
+              ord.accountId,
+              ord.accountNameMasked,
+              ord.contactEmailMasked,
+              ord.issuedLicenseId,
+              ord.externalTxnId,
+            ];
+            const matched = fields.some((val) => String(val || '').toLowerCase().includes(q));
+            if (!matched) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+
+      sendJson(req, res, 200, {
+        ok: true,
+        total: allOrders.length,
+        filtered: filteredList.length,
+        orders: filteredList,
+      });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GET /api/v1/orders/:orderId (Admin Auth, OneID owner, or Guest X-Order-Token / ?token=)
     // ------------------------------------------------------------------------
     if (pathname.startsWith('/api/v1/orders/') && pathname !== '/api/v1/orders/create' && pathname !== '/api/v1/orders/confirm') {
       if (method !== 'GET') {
@@ -1664,7 +2175,8 @@ export function createLicenseServer(options = {}) {
         });
         return;
       }
-      const adminOk = isAdminRequest(req);
+      const adminVerdict = await verifyAdminRequest(req);
+      const adminOk = adminVerdict.ok;
       let user = null;
       const bearer = !adminOk ? extractBearerToken(req) : '';
       const rawGuestToken = String(
@@ -1732,6 +2244,7 @@ export function createLicenseServer(options = {}) {
     }
 
     const postRoutes = new Set([
+      '/api/v1/admin/devices/unbind',
       '/api/v1/orders/create',
       '/api/v1/orders/confirm',
       '/api/v1/webhooks/payment',
@@ -1766,6 +2279,62 @@ export function createLicenseServer(options = {}) {
         errorCode: err.errorCode || 'INVALID_JSON',
         error: err.message || '请求体解析失败',
       });
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/devices/unbind (Super-Admin — force unbind device)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/devices/unbind') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const licenseId = String(body.licenseId || '').trim();
+      const deviceIdHash = String(body.deviceIdHash || '').trim();
+      const consumeQuota = body.consumeQuota === true;
+      if (!licenseId || !deviceIdHash) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseId 与 deviceIdHash 均为必填项',
+        });
+        return;
+      }
+
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
+        const target = record.activeDevices.find((d) => d.deviceIdHash === deviceIdHash);
+        if (!target) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'DEVICE_NOT_FOUND', error: '该设备未绑定在此授权下' },
+          };
+        }
+        record.activeDevices = record.activeDevices.filter((d) => d.deviceIdHash !== deviceIdHash);
+        if (consumeQuota) {
+          const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
+          record.unbindHistory = [...quota.prunedHistory, nowMs];
+        }
+        record.updatedAt = nowMs;
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            licenseId: record.licenseId,
+            removedDeviceMasked: target.deviceIdMasked,
+            activeDevicesCount: record.activeDevices.length,
+            maxDevices: record.maxDevices,
+            license: summarizeLicenseForAdmin(record, nowMs),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
       return;
     }
 
@@ -1868,10 +2437,10 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/orders/confirm (Admin Bearer)
+    // POST /api/v1/orders/confirm (Admin Auth)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/orders/confirm') {
-      if (!requireAdmin(req, res)) return;
+      if (!(await requireAdminAuth(req, res))) return;
       const orderId = String(body.orderId || '').trim();
       const externalTxnId = String(body.externalTxnId || '').trim();
       if (!orderId) {
@@ -1890,12 +2459,12 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/webhooks/payment (HMAC X-PinShot-Signature or Admin Bearer)
+    // POST /api/v1/webhooks/payment (HMAC X-PinShot-Signature or Admin Auth)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/webhooks/payment') {
       const sigHeader = req.headers['x-pinshot-signature'];
       const hmacOk = paymentWebhookSecret && verifyWebhookHmacSignature(rawBodyBuf, sigHeader, paymentWebhookSecret);
-      const adminOk = isAdminRequest(req);
+      const adminOk = hmacOk ? false : (await verifyAdminRequest(req)).ok;
       if (!hmacOk && !adminOk) {
         sendJson(req, res, 401, {
           ok: false,
@@ -2487,10 +3056,10 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/license/issue (Admin Bearer protected)
+    // POST /api/v1/license/issue (Admin Auth protected)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/license/issue') {
-      if (!requireAdmin(req, res)) return;
+      if (!(await requireAdminAuth(req, res))) return;
 
       const plan = body.planId ? COMMERCIAL_PLANS_BY_ID.get(String(body.planId).trim()) : null;
       const tier = plan ? plan.tier : normalizeTier(body.tier);
@@ -2812,7 +3381,9 @@ export function createLicenseServer(options = {}) {
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? body.code ?? '').trim();
       const rawToken = String(body.licenseToken ?? body.token ?? '').trim();
       const rawLicenseId = String(body.licenseId || '').trim();
-      const isAdmin = isAdminRequest(req);
+      const isAdmin =
+        isStaticAdminRequest(req) ||
+        (Boolean(rawLicenseId && !rawCode && !rawToken) ? (await verifyAdminRequest(req)).ok : false);
 
       if (!deviceId) {
         sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'deviceId 为必填项' });
@@ -2939,10 +3510,10 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/license/revoke (Admin Bearer protected — refund / chargeback)
+    // POST /api/v1/license/revoke (Admin Auth protected — refund / chargeback)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/license/revoke') {
-      if (!requireAdmin(req, res)) return;
+      if (!(await requireAdminAuth(req, res))) return;
 
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? '').trim();
       const rawLicenseId = String(body.licenseId || '').trim();

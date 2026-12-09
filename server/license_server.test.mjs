@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -19,10 +20,13 @@ import {
   PRODUCT_ID_YEARLY,
   SERVER_VERSION,
   UNBIND_LIMIT_30D,
+  computeEffectiveStatus,
   createLicenseServer,
   ed25519KeysFromSeed,
   ed25519PublicKeyFromRaw,
   formatRustPublicKeyArray,
+  inferDevicePlatform,
+  looksLikeUnexpiredJwt,
   maskSensitiveId,
   signLicenseToken,
   verifyLicenseToken,
@@ -79,6 +83,8 @@ async function startTestServer(options = {}) {
     authIssuer: options.authIssuer ?? TEST_ISSUER,
     jwksProvider: options.jwksProvider,
     authPublicKeys: options.authPublicKeys,
+    portalProfileUrl: options.portalProfileUrl ?? '',
+    portalProfileVerifier: options.portalProfileVerifier,
     disableRateLimit: options.disableRateLimit ?? true,
     rateLimits: options.rateLimits,
   });
@@ -267,7 +273,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     // Missing/wrong admin token -> 401
     const noAuth = await srv.requestJson('POST', '/api/v1/license/issue', { tier: 'ProLifetime' });
     assert.equal(noAuth.status, 401);
-    assert.equal(noAuth.json.errorCode, 'UNAUTHORIZED');
+    assert.equal(noAuth.json.errorCode, 'ADMIN_UNAUTHORIZED');
 
     const badAuth = await srv.requestJson(
       'POST',
@@ -1130,5 +1136,486 @@ test('v1.2.0 anti-sharing /license/issue device-bound offlineToken, guest order 
     assert.equal(pollAfterRefund.json.order.licenseCode, undefined);
   } finally {
     await srv2.close();
+  }
+});
+
+test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cache) & /api/v1/admin/* analytics + management', async () => {
+  const rsaKey = createTestRsaKey('fwpt-admin-k1');
+  // 2026-06-15 10:00:00 UTC+8 (= 2026-06-15 02:00:00 UTC)
+  const day0Ms = Date.UTC(2026, 5, 15, 2, 0, 0);
+  let clockMs = day0Ms;
+
+  let portalVerifyCalls = 0;
+  const portalProfileVerifier = async (token) => {
+    portalVerifyCalls++;
+    if (token === 'portal.super.admin.jwt') {
+      return { code: '00000', data: { id: 1, username: 'admin', role: 'SUPER_ADMIN' } };
+    }
+    if (token === 'portal.regular.user.jwt') {
+      return { code: '00000', data: { id: 9, username: 'normal', role: 'USER' } };
+    }
+    return { code: '40100', message: 'invalid token' };
+  };
+
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    portalProfileVerifier,
+  });
+
+  const staticAdminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const portalAdminHeaders = { Authorization: 'Bearer portal.super.admin.jwt' };
+  const portalUserHeaders = { Authorization: 'Bearer portal.regular.user.jwt' };
+  const portalBadHeaders = { Authorization: 'Bearer portal.expired.jwt' };
+  const oneIdAdminJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_super', role: 'ADMIN', _nowMs: clockMs });
+  const oneIdUserJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_alice', role: 'user', email: 'alice@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // Platform & status helpers
+    assert.equal(inferDevicePlatform({ platform: 'win32' }), 'windows');
+    assert.equal(inferDevicePlatform({ deviceLabel: 'MacBook Pro M3' }), 'macos');
+    assert.equal(inferDevicePlatform({ platform: 'HarmonyOS PC' }), 'harmonyos');
+    assert.equal(inferDevicePlatform({ platform: 'ubuntu' }), 'linux');
+    assert.equal(inferDevicePlatform({}), 'unknown');
+    assert.equal(computeEffectiveStatus({ status: 'revoked', tier: 'pro_lifetime' }, clockMs), 'revoked');
+
+    // 1. Auth matrix on /api/v1/admin/overview
+    const unauth = await srv.requestJson('GET', '/api/v1/admin/overview');
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.json.errorCode, 'ADMIN_UNAUTHORIZED');
+
+    const badPortal = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalBadHeaders);
+    assert.equal(badPortal.status, 401);
+    assert.equal(badPortal.json.errorCode, 'ADMIN_UNAUTHORIZED');
+
+    const userOneId = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${oneIdUserJwt()}`,
+    });
+    assert.equal(userOneId.status, 403);
+    assert.equal(userOneId.json.errorCode, 'ADMIN_FORBIDDEN');
+
+    const userPortal = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalUserHeaders);
+    assert.equal(userPortal.status, 403);
+    assert.equal(userPortal.json.errorCode, 'ADMIN_FORBIDDEN');
+
+    const okOneId = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${oneIdAdminJwt()}`,
+    });
+    assert.equal(okOneId.status, 200);
+    assert.equal(okOneId.json.serverVersion, '1.3.0');
+
+    // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
+    const beforeCalls = portalVerifyCalls;
+    const okPortal1 = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalAdminHeaders);
+    assert.equal(okPortal1.status, 200);
+    assert.equal(portalVerifyCalls, beforeCalls + 1);
+
+    clockMs = day0Ms + 30_000;
+    const okPortalCached = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalAdminHeaders);
+    assert.equal(okPortalCached.status, 200);
+    assert.equal(portalVerifyCalls, beforeCalls + 1, 'valid portal admin JWT must be cached for 60s');
+
+    clockMs = day0Ms + 61_000;
+    const okPortalRefreshed = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalAdminHeaders);
+    assert.equal(okPortalRefreshed.status, 200);
+    assert.equal(portalVerifyCalls, beforeCalls + 2, 'portal admin cache must expire after 60s');
+
+    // Reset clock for deterministic day/window math
+    clockMs = day0Ms - 10 * MS_PER_DAY;
+
+    // 2. Seed rich dataset:
+    // (a) Standalone guest active lifetime license with 1 Windows device active 10 days ago (in 30d, outside 7d)
+    const guestIssued = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { planId: 'desktop_lifetime', licenseeHint: 'guest@example.com' },
+      staticAdminHeaders
+    );
+    assert.equal(guestIssued.status, 201);
+    const guestCode = guestIssued.json.licenseCode;
+    const guestAct = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: guestCode,
+      deviceId: 'hw2-guest-win-old-001',
+      deviceLabel: 'Guest Office Win11',
+      platform: 'windows',
+    });
+    assert.equal(guestAct.status, 200);
+
+    // (b) Expired standalone yearly license (duration 5 days -> expired by day0)
+    const expIssued = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { tier: 'pro_yearly', durationDays: 5, licenseeHint: 'expired@example.com' },
+      staticAdminHeaders
+    );
+    assert.equal(expIssued.status, 201);
+
+    // (c) Yesterday (UTC+8) paid order for Alice (all_yearly, ¥28, 5 seats)
+    clockMs = day0Ms - 1 * MS_PER_DAY;
+    const ordAlice1 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'all_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${oneIdUserJwt()}` }
+    );
+    assert.equal(ordAlice1.status, 201);
+    const confAlice1 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId: ordAlice1.json.order.orderId, externalTxnId: 'WX-YEST-001' },
+      portalAdminHeaders
+    );
+    assert.equal(confAlice1.status, 200);
+    const aliceAllLicId = confAlice1.json.license.licenseId;
+
+    // Bind 1 HarmonyOS device to Alice's all_yearly license
+    const actAliceHarmony = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      {
+        licenseId: aliceAllLicId,
+        deviceId: 'hw2-alice-harmony-001',
+        deviceLabel: 'MateBook HarmonyOS',
+        platform: 'harmonyos',
+      },
+      { Authorization: `Bearer ${oneIdUserJwt()}` }
+    );
+    assert.equal(actAliceHarmony.status, 200);
+
+    // (d) Today (UTC+8) paid order for Alice (desktop_lifetime, ¥48, 3 seats) — SAME accountId!
+    clockMs = day0Ms;
+    const ordAlice2 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'desktop_lifetime', payChannel: 'alipay' },
+      { Authorization: `Bearer ${oneIdUserJwt()}` }
+    );
+    assert.equal(ordAlice2.status, 201);
+    const confAlice2 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId: ordAlice2.json.order.orderId, externalTxnId: 'ALI-TODAY-002' },
+      portalAdminHeaders
+    );
+    assert.equal(confAlice2.status, 200);
+    const aliceDeskLicId = confAlice2.json.license.licenseId;
+
+    // Bind 2 devices (Windows + macOS) to Alice's desktop_lifetime license
+    const actAliceWin = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      {
+        licenseId: aliceDeskLicId,
+        deviceId: 'hw2-alice-win-002',
+        deviceLabel: 'Alice Studio Win11',
+        platform: 'windows',
+      },
+      { Authorization: `Bearer ${oneIdUserJwt()}` }
+    );
+    assert.equal(actAliceWin.status, 200);
+
+    const actAliceMac = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      {
+        licenseId: aliceDeskLicId,
+        deviceId: 'hw2-alice-mac-003',
+        deviceLabel: 'Alice MacBook Pro',
+        platform: 'macos',
+      },
+      { Authorization: `Bearer ${oneIdUserJwt()}` }
+    );
+    assert.equal(actAliceMac.status, 200);
+
+    // (e) Refunded order (desktop_yearly, ¥18 -> creates revoked license)
+    const ordRefund = await srv.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'desktop_yearly',
+      payChannel: 'wechat',
+      contactEmail: 'refund@example.com',
+    });
+    assert.equal(ordRefund.status, 201);
+    const confRefund = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId: ordRefund.json.order.orderId },
+      portalAdminHeaders
+    );
+    assert.equal(confRefund.status, 200);
+    const doRefund = await srv.requestJson(
+      'POST',
+      '/api/v1/webhooks/payment',
+      { event: 'refund', orderId: ordRefund.json.order.orderId, reason: '7d_refund' },
+      portalAdminHeaders
+    );
+    assert.equal(doRefund.status, 200);
+
+    // (f) Pending guest order (all_lifetime, ¥68)
+    const ordPending = await srv.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'all_lifetime',
+      payChannel: 'wechat',
+      contactEmail: 'pending.buyer@example.com',
+    });
+    assert.equal(ordPending.status, 201);
+    const pendingOrderId = ordPending.json.order.orderId;
+
+    // 3. Verify GET /api/v1/admin/overview exact aggregates!
+    const ov = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, portalAdminHeaders);
+    assert.equal(ov.status, 200);
+    const s = ov.json.summary;
+    assert.equal(s.paidCustomerCount, 3, 'Alice (2 licenses deduped=1) + guest active (1) + expired standalone (1)');
+    assert.equal(s.activePaidCustomerCount, 2, 'Alice (1) + guest active (1)');
+    assert.equal(s.totalLicenses, 5);
+    assert.equal(s.activeLicenses, 3);
+    assert.equal(s.expiredLicenses, 1);
+    assert.equal(s.revokedLicenses, 1);
+    assert.equal(s.lifetimeLicenses, 2);
+    assert.equal(s.yearlyLicenses, 1);
+    assert.equal(s.desktopLicenses, 2);
+    assert.equal(s.allPlatformLicenses, 1);
+    assert.equal(s.totalBoundDevices, 4);
+    assert.equal(s.totalDeviceSeats, 11);
+    assert.equal(s.seatUtilizationPct, 36.4);
+    assert.equal(s.activeDevices7d, 3);
+    assert.equal(s.activeDevices30d, 4);
+    assert.deepEqual(s.platformBreakdown, {
+      windows: 2,
+      macos: 1,
+      harmonyos: 1,
+      linux: 0,
+      unknown: 0,
+    });
+    assert.equal(s.totalOrders, 4);
+    assert.equal(s.pendingOrders, 1);
+    assert.equal(s.paidOrders, 2);
+    assert.equal(s.refundedOrders, 1);
+    assert.equal(s.paidRevenueFen, 7600);
+    assert.equal(s.paidRevenueYuan, 76);
+    assert.equal(s.todayPaidOrders, 1);
+    assert.equal(s.todayRevenueYuan, 48);
+    assert.equal(s.totalUnbinds30d, 0);
+    assert.equal(s.licensesAtUnbindCap, 0);
+
+    // 4. Verify GET /api/v1/admin/licenses search & filtering (including searching by bound machine label!)
+    const licByMachine = await srv.requestJson(
+      'GET',
+      '/api/v1/admin/licenses?status=active&q=MacBook%20Pro',
+      undefined,
+      portalAdminHeaders
+    );
+    assert.equal(licByMachine.status, 200);
+    assert.equal(licByMachine.json.total, 5);
+    assert.equal(licByMachine.json.filtered, 1);
+    assert.equal(licByMachine.json.licenses[0].licenseId, aliceDeskLicId);
+    assert.equal(licByMachine.json.licenses[0].devices.length, 2);
+    assert.equal(licByMachine.json.licenses[0].remainingUnbinds30d, 2);
+    assert.equal(licByMachine.text.includes(guestCode), false, 'raw license code must never appear in admin list');
+    assert.equal(licByMachine.text.includes('hw2-alice-mac-003'), false, 'raw deviceId must never appear in admin list');
+
+    const macDeviceHash = licByMachine.json.licenses[0].devices.find((d) => d.deviceLabel === 'Alice MacBook Pro').deviceIdHash;
+
+    // 5. Verify POST /api/v1/admin/devices/unbind does NOT consume customer's 30d quota by default
+    const adminUnbind = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/devices/unbind',
+      { licenseId: aliceDeskLicId, deviceIdHash: macDeviceHash },
+      portalAdminHeaders
+    );
+    assert.equal(adminUnbind.status, 200);
+    assert.equal(adminUnbind.json.activeDevicesCount, 1);
+    assert.equal(adminUnbind.json.license.remainingUnbinds30d, 2, 'admin unbind must NOT penalize customer quota by default');
+    assert.equal(adminUnbind.json.license.unbindsUsed30d, 0);
+
+    // 6. Verify GET /api/v1/admin/orders filtering + zero guestTokenHash / plaintext licenseCode leak
+    const ordPendingList = await srv.requestJson(
+      'GET',
+      `/api/v1/admin/orders?status=pending&q=${encodeURIComponent(pendingOrderId)}`,
+      undefined,
+      portalAdminHeaders
+    );
+    assert.equal(ordPendingList.status, 200);
+    assert.equal(ordPendingList.json.total, 4);
+    assert.equal(ordPendingList.json.filtered, 1);
+    assert.equal(ordPendingList.json.orders[0].orderId, pendingOrderId);
+    assert.equal(ordPendingList.json.orders[0].isGuest, true);
+    assert.equal('guestTokenHash' in ordPendingList.json.orders[0], false);
+    assert.equal('licenseCode' in ordPendingList.json.orders[0], false);
+
+    // 7. Super-Admin Portal JWT confirms pending order & revokes license
+    const confPending = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/confirm',
+      { orderId: pendingOrderId, externalTxnId: 'WX-ADMIN-CONF-999' },
+      portalAdminHeaders
+    );
+    assert.equal(confPending.status, 200);
+    assert.equal(confPending.json.order.status, 'paid');
+    const newLicId = confPending.json.license.licenseId;
+
+    const revByPortalAdmin = await srv.requestJson(
+      'POST',
+      '/api/v1/license/revoke',
+      { licenseId: newLicId, reason: 'admin_console_revoke_test' },
+      portalAdminHeaders
+    );
+    assert.equal(revByPortalAdmin.status, 200);
+    assert.equal(revByPortalAdmin.json.revoked, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Portal JWT pre-check blocks upstream fetch amplification & admin routes enforce sensitive rate-limiting', async () => {
+  const nowMs = 1_776_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const makeFakeJwt = (header, payload, sig = 'c2lnbmF0dXJlMTIz') => {
+    const h = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    return `${h}.${p}.${sig}`;
+  };
+
+  const validPortalJwt = makeFakeJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'admin-1', exp: nowSec + 600 });
+  const expiredPortalJwt = makeFakeJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'admin-1', exp: nowSec - 10 });
+  const noneAlgJwt = makeFakeJwt({ alg: 'none', typ: 'JWT' }, { sub: 'admin-1', exp: nowSec + 600 });
+  const missingAlgJwt = makeFakeJwt({ typ: 'JWT' }, { sub: 'admin-1', exp: nowSec + 600 });
+  const badExpJwt = makeFakeJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'admin-1', exp: 'never' });
+  const noExpJwt = makeFakeJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'admin-1' });
+  const oversizedJwt = makeFakeJwt(
+    { alg: 'HS256', typ: 'JWT' },
+    { sub: 'admin-1', pad: 'x'.repeat(4200), exp: nowSec + 600 }
+  );
+
+  // Direct unit checks for looksLikeUnexpiredJwt
+  assert.equal(looksLikeUnexpiredJwt('a.b.c', nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt('not-a-jwt', nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(`${validPortalJwt}=`, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(expiredPortalJwt, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(noneAlgJwt, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(missingAlgJwt, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(badExpJwt, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(oversizedJwt, nowMs), false);
+  assert.equal(looksLikeUnexpiredJwt(validPortalJwt, nowMs), true);
+  assert.equal(looksLikeUnexpiredJwt(noExpJwt, nowMs), true);
+
+  // Spin up a real local mock portalProfileUrl server to count upstream HTTP hits
+  let upstreamHits = 0;
+  const mockPortal = http.createServer((req, res) => {
+    upstreamHits++;
+    const auth = String(req.headers.authorization || '');
+    if (auth === `Bearer ${validPortalJwt}`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          code: '00000',
+          data: { id: 'admin-1', username: 'portal-super', role: 'SUPER_ADMIN' },
+        })
+      );
+      return;
+    }
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: 'A0230', message: 'invalid token' }));
+  });
+  await new Promise((resolve) => mockPortal.listen(0, '127.0.0.1', resolve));
+  const mockPortalUrl = `http://127.0.0.1:${mockPortal.address().port}/api/v1/user/profile`;
+
+  const rsaKey = createTestRsaKey('fwpt-precheck-key');
+  const expiredOneIdJwt = signTestOneIdJwt(rsaKey, {
+    sub: 'usr_expired_01',
+    role: 'user',
+    exp: nowSec - 60,
+    _nowMs: nowMs,
+  });
+
+  // Server 1: verify 0 upstream fetches for malformed/expired tokens & 1 hit + cache for valid Portal JWT
+  const srv = await startTestServer({
+    now: () => nowMs,
+    portalProfileUrl: mockPortalUrl,
+    jwksProvider: async () => ({ keys: [rsaKey.jwk] }),
+    disableRateLimit: true,
+  });
+  // Server 2: verify sensitive rate-limiting on unauthenticated admin routes vs bypass for static & cached portal admins
+  const rlSrv = await startTestServer({
+    now: () => nowMs,
+    portalProfileUrl: mockPortalUrl,
+    jwksProvider: async () => ({ keys: [rsaKey.jwk] }),
+    disableRateLimit: false,
+    rateLimits: { generalPerMin: 60, sensitivePerMin: 3 },
+  });
+
+  try {
+    for (const badToken of ['a.b.c', 'random-garbage', expiredPortalJwt, noneAlgJwt, missingAlgJwt, oversizedJwt]) {
+      const r = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+        Authorization: `Bearer ${badToken}`,
+      });
+      assert.equal(r.status, 401);
+      assert.equal(r.json.errorCode, 'ADMIN_UNAUTHORIZED');
+    }
+    // Expired OneID JWT hitting GET /api/v1/orders/:orderId must also NOT amplify to portalProfileUrl
+    const expOrderReq = await srv.requestJson('GET', '/api/v1/orders/ORD-20260413-NOPE01', undefined, {
+      Authorization: `Bearer ${expiredOneIdJwt}`,
+    });
+    assert.equal(expOrderReq.status, 401);
+    assert.equal(upstreamHits, 0, 'malformed and expired tokens must trigger 0 upstream portal HTTP requests');
+
+    // Valid unexpired Portal Super-Admin JWT triggers exactly 1 upstream fetch and caches for 60s
+    const ok1 = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${validPortalJwt}`,
+    });
+    assert.equal(ok1.status, 200);
+    assert.equal(upstreamHits, 1);
+
+    const ok2 = await srv.requestJson('GET', '/api/v1/admin/licenses', undefined, {
+      Authorization: `Bearer ${validPortalJwt}`,
+    });
+    assert.equal(ok2.status, 200);
+    assert.equal(upstreamHits, 1, 'second call within 60s must hit cache without upstream HTTP');
+
+    // Sensitive rate-limit check on unauthenticated admin probes (sensitivePerMin = 3 << generalPerMin = 60)
+    // First populate rlSrv portal cache with validPortalJwt (1 slot used)
+    const primePortal = await rlSrv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${validPortalJwt}`,
+    });
+    assert.equal(primePortal.status, 200);
+    assert.equal(upstreamHits, 2);
+
+    // Next 2 unauthenticated admin probes consume slots 2 and 3 -> 401
+    const p2 = await rlSrv.requestJson('GET', '/api/v1/admin/licenses');
+    assert.equal(p2.status, 401);
+    const p3 = await rlSrv.requestJson('POST', '/api/v1/orders/confirm', { orderId: 'ORD-FAKE' });
+    assert.equal(p3.status, 401);
+
+    // 4th unauthenticated probe across sensitive admin routes MUST hit 429 RATE_LIMITED!
+    const p4 = await rlSrv.requestJson('POST', '/api/v1/license/issue', { tier: 'pro_lifetime' });
+    assert.equal(p4.status, 429);
+    assert.equal(p4.json.errorCode, 'RATE_LIMITED');
+
+    const p5 = await rlSrv.requestJson('POST', '/api/v1/license/revoke', { licenseId: 'LIC-FAKE' });
+    assert.equal(p5.status, 429);
+
+    const p6 = await rlSrv.requestJson('GET', '/api/v1/admin/orders');
+    assert.equal(p6.status, 429);
+
+    const p7 = await rlSrv.requestJson('POST', '/api/v1/admin/devices/unbind', {
+      licenseId: 'LIC-FAKE',
+      deviceIdHash: 'a'.repeat(64),
+    });
+    assert.equal(p7.status, 429);
+
+    // Static admin and cached portal super-admin MUST still bypass rate limits cleanly
+    const staticOk = await rlSrv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${ADMIN_TOKEN}`,
+    });
+    assert.equal(staticOk.status, 200);
+
+    const cachedPortalOk = await rlSrv.requestJson('GET', '/api/v1/admin/overview', undefined, {
+      Authorization: `Bearer ${validPortalJwt}`,
+    });
+    assert.equal(cachedPortalOk.status, 200);
+    assert.equal(upstreamHits, 2, 'cached portal admin bypasses both upstream fetch and rate limit');
+  } finally {
+    await rlSrv.close();
+    await srv.close();
+    await new Promise((resolve) => mockPortal.close(resolve));
   }
 });
