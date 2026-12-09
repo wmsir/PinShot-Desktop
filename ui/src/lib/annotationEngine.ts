@@ -50,6 +50,7 @@ export interface AnnotationItem {
   text?: string;
   stepNumber?: number;
   fontSize?: number;
+  backgroundColor?: string;
   mosaicBlockSize?: number;
   blurRadius?: number;
 }
@@ -90,6 +91,33 @@ export const ANNOTATION_COLORS: readonly string[] = [
 ];
 
 export const STROKE_WIDTH_PRESETS: readonly number[] = [2, 4, 6, 10];
+
+export interface TextBgPreset {
+  id: string;
+  label: string;
+  value: string;
+}
+
+export const TEXT_BG_PRESETS: readonly TextBgPreset[] = [
+  { id: 'transparent', label: '透明背景（默认）', value: 'transparent' },
+  { id: 'white', label: '白色背景', value: '#FFFFFF' },
+  { id: 'dark', label: '深色背景', value: '#0F172A' },
+  { id: 'amber', label: '浅黄高亮底', value: '#FEF3C7' },
+  { id: 'rose', label: '浅红提示底', value: '#FEE2E2' },
+  { id: 'sky', label: '浅蓝标注底', value: '#DBEAFE' },
+];
+
+export function normalizeTextBackgroundColor(raw?: string | null): string {
+  if (typeof raw !== 'string') return 'transparent';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'transparent' || trimmed.toLowerCase() === 'none') {
+    return 'transparent';
+  }
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return 'transparent';
+}
 
 export function computeTextFontSize(strokeWidth: number): number {
   return Math.max(15, strokeWidth * 3 + 10);
@@ -176,6 +204,7 @@ export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     text: item.text,
     stepNumber: item.stepNumber,
     fontSize: item.fontSize,
+    backgroundColor: item.backgroundColor,
     mosaicBlockSize: item.mosaicBlockSize,
     blurRadius: item.blurRadius,
   };
@@ -785,6 +814,15 @@ export function isLightHexColor(hex: string): boolean {
   return lum > 0.62;
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(255, 255, 255, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -995,21 +1033,37 @@ export function renderAnnotationsToContext(
         const lineHeight = fontSize * 1.35;
         const boxW = Math.ceil(maxW) + padX * 2;
         const boxH = Math.ceil(lines.length * lineHeight) + padY * 2;
+        const bg = normalizeTextBackgroundColor(item.backgroundColor);
 
-        // Contrast pill backdrop so text stays crisp over both light and dark content
-        const darkText = !isLightHexColor(item.color);
-        ctx.fillStyle = darkText ? 'rgba(255, 255, 255, 0.9)' : 'rgba(15, 23, 42, 0.84)';
-        drawRoundedRectPath(ctx, item.startX - padX, item.startY - padY, boxW, boxH, 7);
-        ctx.fill();
-        ctx.strokeStyle = darkText ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.22)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
+        if (bg !== 'transparent') {
+          const lightBg = isLightHexColor(bg);
+          ctx.fillStyle = hexToRgba(bg, 0.92);
+          drawRoundedRectPath(ctx, item.startX - padX, item.startY - padY, boxW, boxH, 7);
+          ctx.fill();
+          ctx.strokeStyle = lightBg ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.22)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          ctx.shadowColor = isLightHexColor(item.color)
+            ? 'rgba(0, 0, 0, 0.55)'
+            : 'rgba(255, 255, 255, 0.45)';
+          ctx.shadowBlur = 2;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 1;
+        }
 
         ctx.fillStyle = item.color;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
         for (let idx = 0; idx < lines.length; idx++) {
           ctx.fillText(lines[idx], item.startX, item.startY + idx * lineHeight);
+        }
+
+        if (bg === 'transparent') {
+          ctx.shadowColor = 'transparent';
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 0;
         }
       }
     } else if (item.tool === 'ruler') {

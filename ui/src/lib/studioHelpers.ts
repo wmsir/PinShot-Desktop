@@ -6,12 +6,16 @@
  * - Update-check banner formatting
  */
 
-import type { AnnotationToolId } from './annotationEngine';
+import {
+  normalizeTextBackgroundColor,
+  type AnnotationToolId,
+} from './annotationEngine';
 import type { RectArea } from './types';
 
 export interface ToolStyleValue {
   color: string;
   strokeWidth: number;
+  backgroundColor?: string;
 }
 
 export interface SavedCaptureRegion {
@@ -77,7 +81,7 @@ export const DEFAULT_TOOL_STYLES: Readonly<Record<string, ToolStyleValue>> = {
   pen: { color: '#EF4444', strokeWidth: 4 },
   highlight: { color: '#FACC15', strokeWidth: 16 },
   stepNumber: { color: '#EF4444', strokeWidth: 4 },
-  text: { color: '#EF4444', strokeWidth: 4 },
+  text: { color: '#EF4444', strokeWidth: 4, backgroundColor: 'transparent' },
   mosaic: { color: '#111827', strokeWidth: 6 },
   blur: { color: '#111827', strokeWidth: 6 },
   spotlight: { color: '#FFFFFF', strokeWidth: 2 },
@@ -102,10 +106,16 @@ export function resolveToolStyle(
     typeof custom.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(custom.color.trim())
       ? custom.color.trim().toUpperCase()
       : fallback.color;
-  return {
+  const resolved: ToolStyleValue = {
     color,
     strokeWidth: clampStrokeWidth(custom.strokeWidth),
   };
+  if (tool === 'text' || custom.backgroundColor !== undefined || fallback.backgroundColor !== undefined) {
+    resolved.backgroundColor = normalizeTextBackgroundColor(
+      custom.backgroundColor ?? fallback.backgroundColor
+    );
+  }
+  return resolved;
 }
 
 export function updateToolStyleMap(
@@ -116,11 +126,17 @@ export function updateToolStyleMap(
   const next: Record<string, ToolStyleValue> = {};
   if (savedStyles) {
     for (const [k, v] of Object.entries(savedStyles)) {
-      next[k] = { color: v.color, strokeWidth: v.strokeWidth };
+      next[k] = {
+        color: v.color,
+        strokeWidth: v.strokeWidth,
+        ...(v.backgroundColor !== undefined
+          ? { backgroundColor: normalizeTextBackgroundColor(v.backgroundColor) }
+          : {}),
+      };
     }
   }
   const current = resolveToolStyle(tool, next);
-  next[tool] = {
+  const updated: ToolStyleValue = {
     color:
       typeof patch.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(patch.color.trim())
         ? patch.color.trim().toUpperCase()
@@ -128,6 +144,16 @@ export function updateToolStyleMap(
     strokeWidth:
       patch.strokeWidth !== undefined ? clampStrokeWidth(patch.strokeWidth) : current.strokeWidth,
   };
+  if (
+    tool === 'text' ||
+    patch.backgroundColor !== undefined ||
+    current.backgroundColor !== undefined
+  ) {
+    updated.backgroundColor = normalizeTextBackgroundColor(
+      patch.backgroundColor !== undefined ? patch.backgroundColor : current.backgroundColor
+    );
+  }
+  next[tool] = updated;
   return next;
 }
 

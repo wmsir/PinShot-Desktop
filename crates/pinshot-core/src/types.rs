@@ -354,6 +354,8 @@ pub struct LastCaptureRegion {
 pub struct ToolStylePreset {
     pub color: String,
     pub stroke_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_color: Option<String>,
 }
 
 impl Default for ToolStylePreset {
@@ -361,6 +363,7 @@ impl Default for ToolStylePreset {
         Self {
             color: "#EF4444".to_string(),
             stroke_width: 3.0,
+            background_color: None,
         }
     }
 }
@@ -1642,7 +1645,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.3.4");
+        assert_eq!(APP_VERSION, "1.3.5");
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
@@ -1857,15 +1860,40 @@ mod tests {
         assert!(legacy_rec.exclude_self_from_recording);
         assert!(legacy_rec.microphone_device_id.is_none());
 
-        // Full v1.0.3 AppSettings roundtrip with toolStyles + lastCaptureRegion + preferredMicDeviceId
+        // Legacy ToolStylePreset JSON without backgroundColor defaults cleanly to None (transparent)
+        let legacy_style: ToolStylePreset =
+            serde_json::from_str("{\"color\":\"#EF4444\",\"strokeWidth\":4.0}")
+                .expect("legacy ToolStylePreset");
+        assert_eq!(legacy_style.background_color, None);
+        let legacy_style_json =
+            serde_json::to_string(&legacy_style).expect("serialize legacy ToolStylePreset");
+        assert!(!legacy_style_json.contains("backgroundColor"));
+
+        let tinted_style: ToolStylePreset = serde_json::from_str(
+            "{\"color\":\"#111827\",\"strokeWidth\":4.0,\"backgroundColor\":\"#FEF3C7\"}",
+        )
+        .expect("tinted ToolStylePreset");
+        assert_eq!(tinted_style.background_color.as_deref(), Some("#FEF3C7"));
+        let tinted_json =
+            serde_json::to_string(&tinted_style).expect("serialize tinted ToolStylePreset");
+        assert!(tinted_json.contains("\"backgroundColor\":\"#FEF3C7\""));
+        assert_eq!(
+            serde_json::from_str::<ToolStylePreset>(&tinted_json)
+                .expect("roundtrip tinted ToolStylePreset"),
+            tinted_style
+        );
+
+        // Full v1.0.3/v1.3.5 AppSettings roundtrip with toolStyles + lastCaptureRegion + preferredMicDeviceId
         let mut styles = HashMap::new();
         styles.insert(
             "highlight".to_string(),
             ToolStylePreset {
                 color: "#FACC15".to_string(),
                 stroke_width: 16.0,
+                background_color: None,
             },
         );
+        styles.insert("text".to_string(), tinted_style);
         let settings = AppSettings {
             preferred_mic_device_id: Some("mic-usb-01".to_string()),
             show_recording_border: true,

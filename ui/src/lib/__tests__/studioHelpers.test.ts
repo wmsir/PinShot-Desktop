@@ -63,6 +63,30 @@ describe('studioHelpers — per-tool annotation style memory', () => {
     expect(original.arrow).toEqual({ color: '#EF4444', strokeWidth: 3 });
     expect(updated.arrow).toEqual({ color: '#10B981', strokeWidth: 6 });
   });
+
+  it('defaults text backgroundColor to transparent and persists/normalizes custom hex backgrounds', () => {
+    expect(resolveToolStyle('text')).toEqual({
+      color: '#EF4444',
+      strokeWidth: 4,
+      backgroundColor: 'transparent',
+    });
+    // Legacy saved settings without backgroundColor default cleanly to transparent
+    expect(resolveToolStyle('text', { text: { color: '#2563EB', strokeWidth: 6 } })).toEqual({
+      color: '#2563EB',
+      strokeWidth: 6,
+      backgroundColor: 'transparent',
+    });
+    const withBg = updateToolStyleMap({}, 'text', { backgroundColor: '#fef3c7' });
+    expect(resolveToolStyle('text', withBg)).toEqual({
+      color: '#EF4444',
+      strokeWidth: 4,
+      backgroundColor: '#FEF3C7',
+    });
+    const backToTransparent = updateToolStyleMap(withBg, 'text', { backgroundColor: 'transparent' });
+    expect(resolveToolStyle('text', backToTransparent).backgroundColor).toBe('transparent');
+    const invalidBg = updateToolStyleMap(withBg, 'text', { backgroundColor: 'bad-value' });
+    expect(resolveToolStyle('text', invalidBg).backgroundColor).toBe('transparent');
+  });
 });
 
 describe('studioHelpers — 5-bar real-time audio VU meter mapping', () => {

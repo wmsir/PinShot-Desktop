@@ -2,6 +2,8 @@
   import {
     ANNOTATION_COLORS,
     STROKE_WIDTH_PRESETS,
+    TEXT_BG_PRESETS,
+    normalizeTextBackgroundColor,
     type AnnotationToolId,
   } from '../lib/annotationEngine';
   import { computeFloatingToolbarPosition, type BoxRect } from '../lib/toolbarLayout';
@@ -21,6 +23,8 @@
     activeTool: AnnotationToolId;
     activeColor: string;
     strokeWidth: number;
+    textBgColor?: string;
+    showTextBgControl?: boolean;
     canUndo: boolean;
     canRedo: boolean;
     isPro: boolean;
@@ -32,6 +36,7 @@
     onSelectTool: (tool: AnnotationToolId) => void;
     onSelectColor: (color: string) => void;
     onSelectStroke: (width: number) => void;
+    onSelectTextBg?: (bg: string) => void;
     onUndo: () => void;
     onRedo: () => void;
     onSmartRedact: () => void;
@@ -55,6 +60,8 @@
     activeTool,
     activeColor,
     strokeWidth,
+    textBgColor = 'transparent',
+    showTextBgControl = false,
     canUndo,
     canRedo,
     isPro,
@@ -66,6 +73,7 @@
     onSelectTool,
     onSelectColor,
     onSelectStroke,
+    onSelectTextBg,
     onUndo,
     onRedo,
     onSmartRedact,
@@ -110,6 +118,7 @@
       viewportHeight
     )
   );
+  const normalizedTextBg = $derived(normalizeTextBackgroundColor(textBgColor));
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -295,6 +304,30 @@
         </button>
       {/each}
     </div>
+
+    {#if showTextBgControl && onSelectTextBg}
+      <div class="divider"></div>
+      <div class="group bg-swatches" role="group" aria-label="文字背景颜色选择">
+        <span class="bg-label">背景</span>
+        {#each TEXT_BG_PRESETS as preset (preset.id)}
+          <button
+            type="button"
+            class="bg-swatch-btn"
+            class:transparent-swatch={preset.value === 'transparent'}
+            class:selected={normalizedTextBg === preset.value}
+            style:background={preset.value === 'transparent' ? undefined : preset.value}
+            title={preset.label}
+            aria-label={`文字背景：${preset.label}`}
+            aria-pressed={normalizedTextBg === preset.value}
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={() => onSelectTextBg(preset.value)}
+          ></button>
+        {/each}
+      </div>
+    {/if}
 
     <div class="spacer"></div>
 
@@ -502,6 +535,57 @@
     border-radius: 99px;
     background: #f8fafc;
     display: block;
+  }
+
+  .bg-swatches {
+    gap: 4px;
+  }
+
+  .bg-label {
+    font-size: 11px;
+    color: #cbd5e1;
+    margin-right: 2px;
+    white-space: nowrap;
+  }
+
+  .bg-swatch-btn {
+    position: relative;
+    width: 17px;
+    height: 17px;
+    border-radius: 4px;
+    border: 1.5px solid rgba(255, 255, 255, 0.45);
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .bg-swatch-btn.transparent-swatch {
+    background-color: #ffffff;
+    background-image:
+      linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
+      linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
+    background-size: 8px 8px;
+    background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+  }
+
+  .bg-swatch-btn.transparent-swatch::after {
+    content: '';
+    position: absolute;
+    inset: -2px;
+    background: linear-gradient(
+      135deg,
+      transparent calc(50% - 1px),
+      #ef4444 calc(50% - 1px),
+      #ef4444 calc(50% + 1px),
+      transparent calc(50% + 1px)
+    );
+  }
+
+  .bg-swatch-btn.selected {
+    transform: scale(1.16);
+    border: 2px solid #38bdf8;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
   }
 
   .act-btn {

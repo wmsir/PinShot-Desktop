@@ -2,12 +2,15 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  TEXT_BG_PRESETS,
   clampTextEditorPosition,
   computeTextFontSize,
   getAnnotationBounds,
   hitTestAnnotation,
   isLightHexColor,
   moveAnnotation,
+  normalizeTextBackgroundColor,
+  renderAnnotationsToContext,
   type AnnotationItem,
 } from '../annotationEngine';
 
@@ -108,5 +111,87 @@ describe('v1.3.3 inline text annotation engine & WebView2 regression guards', ()
     expect(overlaySrc).toMatch(/if\s*\(tool\s*===\s*'text'\s*&&\s*textDraft\)\s*\{\s*textAreaEl\?\.focus\(\);\s*return;\s*\}/);
     expect(overlaySrc).toMatch(/if\s*\(e\.target\s*!==\s*textAreaEl\)\s*\{\s*e\.preventDefault\(\);\s*\}/);
     expect(overlaySrc).toMatch(/function handleKeyDown[\s\S]*?if\s*\(textDraft\)[\s\S]*?\(e\.ctrlKey\s*\|\|\s*e\.metaKey\)\s*&&\s*e\.key\s*===\s*'Enter'[\s\S]*?commitTextDraft\(\);/);
+    // Regression 9 (v1.3.5): handleSelectTextBg also guards !textDraft so canceling re-edit never mutates stored annotation
+    expect(overlaySrc).toMatch(/function handleSelectTextBg[\s\S]*?if\s*\(!textDraft\s*&&\s*selectedAnnId\s*&&\s*activeTool\s*===\s*'select'/);
+    expect(overlaySrc).toContain("showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}");
+    expect(toolbarSrc).toMatch(/class="bg-swatch-btn"[\s\S]*?onmousedown=\{\(e\)\s*=>\s*\{\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);/);
+  });
+
+  it('normalizes text background presets with transparent default and renders transparent vs filled text accurately', () => {
+    expect(TEXT_BG_PRESETS[0].value).toBe('transparent');
+    expect(normalizeTextBackgroundColor(undefined)).toBe('transparent');
+    expect(normalizeTextBackgroundColor(null)).toBe('transparent');
+    expect(normalizeTextBackgroundColor('')).toBe('transparent');
+    expect(normalizeTextBackgroundColor('transparent')).toBe('transparent');
+    expect(normalizeTextBackgroundColor('none')).toBe('transparent');
+    expect(normalizeTextBackgroundColor('#fef3c7')).toBe('#FEF3C7');
+    expect(normalizeTextBackgroundColor('rgb(1,2,3)')).toBe('transparent');
+
+    const makeMockCtx = () => {
+      const fills: string[] = [];
+      const texts: string[] = [];
+      const ctx = {
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        lineCap: 'round',
+        lineJoin: 'round',
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+        shadowColor: 'transparent',
+        shadowBlur: 0,
+        shadowOffsetX: 0,
+        shadowOffsetY: 0,
+        save: () => {},
+        restore: () => {},
+        scale: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        quadraticCurveTo: () => {},
+        closePath: () => {},
+        fill: () => {
+          fills.push(String(ctx.fillStyle));
+        },
+        stroke: () => {},
+        measureText: (s: string) => ({ width: s.length * 16 }),
+        fillText: (s: string) => {
+          texts.push(s);
+        },
+      };
+      return { ctx: ctx as unknown as CanvasRenderingContext2D, fills, texts };
+    };
+
+    // 1. Default / undefined / 'transparent' -> draws text directly with ZERO pill fill()
+    const transparentItem: AnnotationItem = {
+      id: 'txt_tr',
+      tool: 'text',
+      color: '#EF4444',
+      strokeWidth: 4,
+      startX: 40,
+      startY: 50,
+      endX: 160,
+      endY: 82,
+      points: [],
+      text: '默认透明文字',
+      fontSize: computeTextFontSize(4),
+    };
+    const mock1 = makeMockCtx();
+    renderAnnotationsToContext(mock1.ctx, [transparentItem], 800, 600, 1);
+    expect(mock1.fills).toHaveLength(0);
+    expect(mock1.texts).toEqual(['默认透明文字']);
+
+    // 2. Explicit hex background (#FEF3C7) -> draws rounded pill fill() with rgba(254, 243, 199, 0.92) + text
+    const filledItem: AnnotationItem = {
+      ...transparentItem,
+      id: 'txt_bg',
+      backgroundColor: '#FEF3C7',
+      text: '浅黄底文字',
+    };
+    const mock2 = makeMockCtx();
+    renderAnnotationsToContext(mock2.ctx, [filledItem], 800, 600, 1);
+    expect(mock2.fills).toEqual(['rgba(254, 243, 199, 0.92)']);
+    expect(mock2.texts).toEqual(['浅黄底文字']);
   });
 });

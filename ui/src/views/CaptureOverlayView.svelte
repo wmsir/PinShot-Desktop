@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import {
     AnnotationHistory,
+    TEXT_BG_PRESETS,
     clampTextEditorPosition,
     computeExportCropMapping,
     computeTextFontSize,
@@ -12,6 +13,7 @@
     hitTestAnnotation,
     isLightHexColor,
     moveAnnotation,
+    normalizeTextBackgroundColor,
     renderAnnotationsToContext,
     resizeAnnotationHandle,
     type AnnotationItem,
@@ -114,6 +116,7 @@
   let activeTool = $state<AnnotationToolId>('select');
   let activeColor = $state('#EF4444');
   let strokeWidth = $state(4);
+  let activeTextBg = $state<string>('transparent');
   let selectedAnnId = $state<string | null>(null);
   let dragAnnMode = $state<'none' | 'move' | 'handle'>('none');
   let dragAnnHandle = $state<HandleKind | null>(null);
@@ -130,10 +133,28 @@
 
   const textEditorPos = $derived.by(() => {
     if (!textDraft) return { left: 8, top: 8 };
-    return clampTextEditorPosition(textDraft.x, textDraft.y, viewportW, viewportH, 240, 96);
+    return clampTextEditorPosition(textDraft.x, textDraft.y, viewportW, viewportH, 280, 108);
   });
   const textEditorFontSize = $derived(computeTextFontSize(strokeWidth));
-  const textEditorLightBg = $derived(!isLightHexColor(activeColor));
+  const textEditorIsTransparent = $derived(activeTextBg === 'transparent');
+  const textEditorLightBg = $derived(activeTextBg !== 'transparent' && isLightHexColor(activeTextBg));
+  const textEditorShadow = $derived(
+    activeTextBg === 'transparent'
+      ? isLightHexColor(activeColor)
+        ? '0 1px 2px rgba(0, 0, 0, 0.55)'
+        : '0 1px 2px rgba(255, 255, 255, 0.45)'
+      : 'none'
+  );
+  const selectedTextAnnotation = $derived.by(() => {
+    if (!selectedAnnId) return null;
+    const found = annotations.find((it) => it.id === selectedAnnId);
+    return found && found.tool === 'text' ? found : null;
+  });
+  const toolbarTextBgColor = $derived(
+    !textDraft && activeTool === 'select' && selectedTextAnnotation
+      ? normalizeTextBackgroundColor(selectedTextAnnotation.backgroundColor)
+      : activeTextBg
+  );
 
   $effect(() => {
     const draftKey = textDraft
@@ -567,6 +588,9 @@
         const initPreset = resolveToolStyle(activeTool, st.toolStyles);
         activeColor = initPreset.color;
         strokeWidth = initPreset.strokeWidth;
+        activeTextBg = normalizeTextBackgroundColor(
+          resolveToolStyle('text', st.toolStyles).backgroundColor
+        );
         if (active) {
           loadSessionFrame(active);
         }
@@ -709,6 +733,7 @@
     selectedAnnId = item.id;
     activeColor = item.color;
     strokeWidth = item.strokeWidth;
+    activeTextBg = normalizeTextBackgroundColor(item.backgroundColor);
     textDraft = {
       x: item.startX,
       y: item.startY,
@@ -738,6 +763,7 @@
                   color: activeColor,
                   strokeWidth,
                   fontSize: computeTextFontSize(strokeWidth),
+                  backgroundColor: activeTextBg,
                 }
               : it
           )
@@ -765,6 +791,7 @@
         points: [],
         text: val,
         fontSize: computeTextFontSize(strokeWidth),
+        backgroundColor: activeTextBg,
       };
       commitAnnotations([...annotations, item]);
       selectedAnnId = item.id;
@@ -1172,7 +1199,10 @@
   let toolStyleSaveSeq = 0;
   let pendingToolStyleSaves = 0;
 
-  function persistToolStyle(tool: AnnotationToolId, patch: { color?: string; strokeWidth?: number }): void {
+  function persistToolStyle(
+    tool: AnnotationToolId,
+    patch: { color?: string; strokeWidth?: number; backgroundColor?: string }
+  ): void {
     if (tool === 'select') return;
     const nextLocalStyles = updateToolStyleMap(settings.toolStyles, tool, patch);
     settings = { ...settings, toolStyles: nextLocalStyles };
@@ -1219,6 +1249,24 @@
     const preset = resolveToolStyle(tool, settings.toolStyles);
     activeColor = preset.color;
     strokeWidth = preset.strokeWidth;
+    if (tool === 'text') {
+      activeTextBg = normalizeTextBackgroundColor(preset.backgroundColor);
+    }
+  }
+
+  function handleSelectTextBg(bg: string): void {
+    const normalized = normalizeTextBackgroundColor(bg);
+    activeTextBg = normalized;
+    persistToolStyle('text', { backgroundColor: normalized });
+    if (!textDraft && selectedAnnId && activeTool === 'select' && selectedTextAnnotation) {
+      commitAnnotations(
+        annotations.map((it) =>
+          it.id === selectedAnnId && it.tool === 'text'
+            ? { ...it, backgroundColor: normalized }
+            : it
+        )
+      );
+    }
   }
 
   function handleSelectColor(color: string): void {
@@ -2187,6 +2235,8 @@
         {activeTool}
         {activeColor}
         {strokeWidth}
+        textBgColor={toolbarTextBgColor}
+        showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}
         {canUndo}
         {canRedo}
         {isPro}
@@ -2198,6 +2248,7 @@
         onSelectTool={handleSelectTool}
         onSelectColor={handleSelectColor}
         onSelectStroke={handleSelectStroke}
+        onSelectTextBg={handleSelectTextBg}
         onUndo={undoAnnotations}
         onRedo={redoAnnotations}
         onSmartRedact={handleSmartRedact}
@@ -2244,12 +2295,13 @@
     />
   {/if}
 
-  <!-- Inline Text Annotation Editor (WYSIWYG, IME-safe, zero-blur-loss) -->
+  <!-- Inline Text Annotation Editor (WYSIWYG, default-transparent, IME-safe, zero-blur-loss) -->
   {#if textDraft}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       class="inline-text-wrap"
+      class:transparent-mode={textEditorIsTransparent}
       class:light-bg={textEditorLightBg}
       role="dialog"
       tabindex="-1"
@@ -2269,9 +2321,12 @@
       <textarea
         bind:this={textAreaEl}
         class="inline-text"
+        class:transparent-mode={textEditorIsTransparent}
         class:light-bg={textEditorLightBg}
         style:color={activeColor}
+        style:background={textEditorIsTransparent ? 'transparent' : activeTextBg}
         style:font-size="{textEditorFontSize}px"
+        style:text-shadow={textEditorShadow}
         rows={2}
         bind:value={textDraft.value}
         placeholder="输入标注文字…"
@@ -2290,11 +2345,30 @@
         }}
       ></textarea>
       <div class="inline-text-actions">
-        <span class="inline-text-hint">Ctrl+Enter 确认 · Esc 取消</span>
+        <div class="inline-bg-swatches" role="group" aria-label="快捷切换文字背景颜色">
+          {#each TEXT_BG_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="inline-bg-dot"
+              class:transparent-swatch={preset.value === 'transparent'}
+              class:selected={activeTextBg === preset.value}
+              style:background={preset.value === 'transparent' ? undefined : preset.value}
+              title={preset.label}
+              aria-label={`文字背景：${preset.label}`}
+              aria-pressed={activeTextBg === preset.value}
+              onmousedown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onclick={() => handleSelectTextBg(preset.value)}
+            ></button>
+          {/each}
+        </div>
         <div class="inline-text-btns">
           <button
             type="button"
             class="inline-text-btn cancel"
+            title="取消 (Esc)"
             aria-label="取消本次文字标注"
             onmousedown={(e) => {
               e.preventDefault();
@@ -2307,6 +2381,7 @@
           <button
             type="button"
             class="inline-text-btn confirm"
+            title="确认 (Ctrl+Enter)"
             aria-label="确认添加文字标注"
             onmousedown={(e) => {
               e.preventDefault();
@@ -2462,13 +2537,11 @@
   .inline-text-wrap {
     position: fixed;
     z-index: 56;
-    min-width: 240px;
-    max-width: min(480px, calc(100vw - 16px));
-    padding: 6px;
-    border-radius: 8px;
-    border: 1.5px solid #38bdf8;
-    background: rgba(15, 23, 42, 0.9);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    min-width: 268px;
+    max-width: min(500px, calc(100vw - 16px));
+    padding: 0;
+    border: none;
+    background: transparent;
     display: flex;
     flex-direction: column;
     gap: 5px;
@@ -2476,20 +2549,14 @@
     -webkit-user-select: text;
   }
 
-  .inline-text-wrap.light-bg {
-    background: rgba(255, 255, 255, 0.94);
-    border-color: #0850e0;
-    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.24);
-  }
-
   .inline-text {
     width: 100%;
-    min-width: 224px;
+    min-width: 240px;
     min-height: 48px;
-    padding: 4px 6px;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1.5px solid #38bdf8;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
     font-family: 'Segoe UI Variable', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
     font-weight: 600;
     line-height: 1.35;
@@ -2499,13 +2566,29 @@
     -webkit-user-select: text;
   }
 
+  .inline-text.transparent-mode {
+    background: transparent;
+    border: 1.5px dashed #38bdf8;
+    box-shadow: none;
+  }
+
+  .inline-text.light-bg {
+    border-color: #0850e0;
+  }
+
   .inline-text::placeholder {
-    color: rgba(226, 232, 240, 0.62);
+    color: rgba(226, 232, 240, 0.72);
     font-weight: 400;
+  }
+
+  .inline-text.transparent-mode::placeholder {
+    color: rgba(248, 250, 252, 0.78);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
   }
 
   .inline-text.light-bg::placeholder {
     color: rgba(51, 65, 85, 0.56);
+    text-shadow: none;
   }
 
   .inline-text-actions {
@@ -2513,22 +2596,57 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding-top: 4px;
-    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 4px 6px;
+    border-radius: 7px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   }
 
-  .inline-text-wrap.light-bg .inline-text-actions {
-    border-top-color: rgba(15, 23, 42, 0.12);
+  .inline-bg-swatches {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
-  .inline-text-hint {
-    font-size: 10.5px;
-    color: #cbd5e1;
-    white-space: nowrap;
+  .inline-bg-dot {
+    position: relative;
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1.5px solid rgba(255, 255, 255, 0.45);
+    padding: 0;
+    overflow: hidden;
   }
 
-  .inline-text-wrap.light-bg .inline-text-hint {
-    color: #475569;
+  .inline-bg-dot.transparent-swatch {
+    background-color: #ffffff;
+    background-image:
+      linear-gradient(45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(-45deg, #cbd5e1 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #cbd5e1 75%),
+      linear-gradient(-45deg, transparent 75%, #cbd5e1 75%);
+    background-size: 6px 6px;
+    background-position: 0 0, 0 3px, 3px -3px, -3px 0;
+  }
+
+  .inline-bg-dot.transparent-swatch::after {
+    content: '';
+    position: absolute;
+    inset: -2px;
+    background: linear-gradient(
+      135deg,
+      transparent calc(50% - 1px),
+      #ef4444 calc(50% - 1px),
+      #ef4444 calc(50% + 1px),
+      transparent calc(50% + 1px)
+    );
+  }
+
+  .inline-bg-dot.selected {
+    transform: scale(1.16);
+    border: 2px solid #38bdf8;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
   }
 
   .inline-text-btns {
@@ -2553,15 +2671,6 @@
 
   .inline-text-btn.cancel:hover {
     background: rgba(255, 255, 255, 0.24);
-  }
-
-  .inline-text-wrap.light-bg .inline-text-btn.cancel {
-    background: rgba(15, 23, 42, 0.08);
-    color: #334155;
-  }
-
-  .inline-text-wrap.light-bg .inline-text-btn.cancel:hover {
-    background: rgba(15, 23, 42, 0.16);
   }
 
   .inline-text-btn.confirm {
