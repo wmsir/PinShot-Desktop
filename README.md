@@ -1,4 +1,4 @@
-# 瞬贴 PinShot 桌面版 (`v1.3.2`) — Windows / macOS 原生截图、置顶贴图、全文搜字、图床直传、操作手册与高清录屏工具
+# 瞬贴 PinShot 桌面版 (`v1.3.3`) — Windows / macOS 原生截图、置顶贴图、全文搜字、图床直传、操作手册与高清录屏工具
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具，采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **FWPT.CN** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，用户协议：[fwpt.cn/pinshot-terms.html](https://fwpt.cn/pinshot-terms.html)，客服与退款协助：`admin@fwpt.cn`）。
 

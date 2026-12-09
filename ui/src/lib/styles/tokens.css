@@ -137,6 +137,12 @@ textarea {
   color: inherit;
 }
 
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 button {
   cursor: pointer;
   border: none;

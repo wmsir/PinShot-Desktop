@@ -91,6 +91,26 @@ export const ANNOTATION_COLORS: readonly string[] = [
 
 export const STROKE_WIDTH_PRESETS: readonly number[] = [2, 4, 6, 10];
 
+export function computeTextFontSize(strokeWidth: number): number {
+  return Math.max(15, strokeWidth * 3 + 10);
+}
+
+export function clampTextEditorPosition(
+  x: number,
+  y: number,
+  viewportW: number,
+  viewportH: number,
+  editorW: number = 240,
+  editorH: number = 96
+): { left: number; top: number } {
+  const maxLeft = Math.max(8, viewportW - editorW - 8);
+  const maxTop = Math.max(8, viewportH - editorH - 8);
+  return {
+    left: Math.round(Math.max(8, Math.min(maxLeft, x))),
+    top: Math.round(Math.max(8, Math.min(maxTop, y))),
+  };
+}
+
 /**
  * Applies Shift-key geometric constraints during interactive drag creation:
  * - `rect` / `ellipse` / `mosaic` / `blur` / `spotlight`: locks exact Square / Circle (1:1).
@@ -534,7 +554,7 @@ export function getAnnotationBounds(item: AnnotationItem): BoundsRect {
   }
 
   if (item.tool === 'text') {
-    const fontSize = item.fontSize ?? Math.max(15, item.strokeWidth * 3 + 10);
+    const fontSize = item.fontSize ?? computeTextFontSize(item.strokeWidth);
     const content = item.text ?? '';
     const lines = content.length > 0 ? content.split('\n') : [' '];
     let maxChars = 1;
@@ -755,7 +775,7 @@ export function resizeAnnotationHandle(
   return next;
 }
 
-function isLightHexColor(hex: string): boolean {
+export function isLightHexColor(hex: string): boolean {
   const clean = hex.replace('#', '');
   if (clean.length !== 6) return false;
   const r = parseInt(clean.slice(0, 2), 16);
@@ -962,7 +982,7 @@ export function renderAnnotationsToContext(
     } else if (item.tool === 'text') {
       const content = item.text ?? '';
       if (content.length > 0) {
-        const fontSize = item.fontSize ?? Math.max(15, item.strokeWidth * 3 + 10);
+        const fontSize = item.fontSize ?? computeTextFontSize(item.strokeWidth);
         ctx.font = `600 ${fontSize}px "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif`;
         const lines = content.split('\n');
         let maxW = 0;

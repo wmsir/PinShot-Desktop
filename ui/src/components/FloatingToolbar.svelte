@@ -112,12 +112,15 @@
   );
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="toolbar hud-glass"
   style:left="{placement.x}px"
   style:top="{placement.y}px"
   role="toolbar"
+  tabindex="-1"
   aria-label="截图浮动标注与操作工具栏"
+  onmousedown={(e) => e.stopPropagation()}
 >
   <!-- Row 1: 13 Annotation Tools + Undo/Redo + Quick Actions -->
   <div class="bar-row">
@@ -264,6 +267,10 @@
           class:selected={activeColor.toLowerCase() === color.toLowerCase()}
           style:background={color}
           aria-label={`选择标注颜色 ${color}`}
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
           onclick={() => onSelectColor(color)}
         ></button>
       {/each}
@@ -278,6 +285,10 @@
           class="stroke-btn"
           class:active={strokeWidth === w}
           aria-label={`线条粗细 ${w} 像素`}
+          onmousedown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
           onclick={() => onSelectStroke(w)}
         >
           <span class="stroke-dot" style:width="{Math.min(12, w + 3)}px" style:height="{Math.min(12, w + 3)}px"></span>

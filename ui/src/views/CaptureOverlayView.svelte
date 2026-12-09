@@ -2,12 +2,15 @@
   import { onMount } from 'svelte';
   import {
     AnnotationHistory,
+    clampTextEditorPosition,
     computeExportCropMapping,
+    computeTextFontSize,
     constrainPointWithShift,
     exportAnnotatedSelectionRgba,
     getAnnotationBounds,
     getNextStepNumber,
     hitTestAnnotation,
+    isLightHexColor,
     moveAnnotation,
     renderAnnotationsToContext,
     resizeAnnotationHandle,
@@ -117,13 +120,36 @@
   let dragAnnPrev = $state({ x: 0, y: 0 });
 
   // Text input overlay
-  let textDraft = $state<{ x: number; y: number; value: string } | null>(null);
+  let textDraft = $state<{
+    x: number;
+    y: number;
+    value: string;
+    editingId: string | null;
+  } | null>(null);
   let textAreaEl = $state<HTMLTextAreaElement | null>(null);
 
+  const textEditorPos = $derived.by(() => {
+    if (!textDraft) return { left: 8, top: 8 };
+    return clampTextEditorPosition(textDraft.x, textDraft.y, viewportW, viewportH, 240, 96);
+  });
+  const textEditorFontSize = $derived(computeTextFontSize(strokeWidth));
+  const textEditorLightBg = $derived(!isLightHexColor(activeColor));
+
   $effect(() => {
-    if (textDraft && textAreaEl) {
-      textAreaEl.focus();
-    }
+    const draftKey = textDraft
+      ? `${textDraft.x}:${textDraft.y}:${textDraft.editingId ?? 'new'}`
+      : null;
+    const el = textAreaEl;
+    if (!draftKey || !el) return;
+    const rafId = requestAnimationFrame(() => {
+      if (textDraft && textAreaEl === el) {
+        window.focus();
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
   });
 
   // Panels & feedback
@@ -215,6 +241,7 @@
   }
 
   function undoAnnotations(): void {
+    if (textDraft) commitTextDraft();
     const prev = history.undo();
     if (prev) {
       annotations = prev;
@@ -223,6 +250,7 @@
   }
 
   function redoAnnotations(): void {
+    if (textDraft) commitTextDraft();
     const next = history.redo();
     if (next) {
       annotations = next;
@@ -420,8 +448,11 @@
       Math.round(imageStageRect.height * dpr)
     );
 
-    // Draw all annotations + live draft (pixel mosaic/blur operate on captured desktop pixels!)
-    const allItems = draftItem ? [...annotations, draftItem] : annotations;
+    // Draw all annotations + live draft (hide text item currently being re-edited to prevent ghost double text)
+    const visibleAnnotations = textDraft?.editingId
+      ? annotations.filter((it) => it.id !== textDraft?.editingId)
+      : annotations;
+    const allItems = draftItem ? [...visibleAnnotations, draftItem] : visibleAnnotations;
     if (allItems.length > 0) {
       renderAnnotationsToContext(
         ctx,
@@ -496,6 +527,7 @@
     void hoveredSnapRect;
     void selectedAnnId;
     void activeTool;
+    void textDraft?.editingId;
     void frameLoaded;
     scheduleRedraw();
   });
@@ -673,27 +705,70 @@
     );
   }
 
+  function openExistingTextForEdit(item: AnnotationItem): void {
+    selectedAnnId = item.id;
+    activeColor = item.color;
+    strokeWidth = item.strokeWidth;
+    textDraft = {
+      x: item.startX,
+      y: item.startY,
+      value: item.text ?? '',
+      editingId: item.id,
+    };
+  }
+
+  function cancelTextDraft(): void {
+    textDraft = null;
+  }
+
   function commitTextDraft(): void {
     if (!textDraft) return;
-    const val = textDraft.value.trim();
+    const draft = textDraft;
+    const val = draft.value.trim();
+    textDraft = null;
+
+    if (draft.editingId) {
+      if (val.length > 0) {
+        commitAnnotations(
+          annotations.map((it) =>
+            it.id === draft.editingId
+              ? {
+                  ...it,
+                  text: val,
+                  color: activeColor,
+                  strokeWidth,
+                  fontSize: computeTextFontSize(strokeWidth),
+                }
+              : it
+          )
+        );
+        selectedAnnId = draft.editingId;
+      } else {
+        commitAnnotations(annotations.filter((it) => it.id !== draft.editingId));
+        if (selectedAnnId === draft.editingId) {
+          selectedAnnId = null;
+        }
+      }
+      return;
+    }
+
     if (val.length > 0) {
       const item: AnnotationItem = {
         id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         tool: 'text',
         color: activeColor,
         strokeWidth,
-        startX: textDraft.x,
-        startY: textDraft.y,
-        endX: textDraft.x + 120,
-        endY: textDraft.y + 32,
+        startX: draft.x,
+        startY: draft.y,
+        endX: draft.x + 120,
+        endY: draft.y + 32,
         points: [],
         text: val,
-        fontSize: Math.max(15, strokeWidth * 3 + 10),
+        fontSize: computeTextFontSize(strokeWidth),
       };
       commitAnnotations([...annotations, item]);
       selectedAnnId = item.id;
     }
-    textDraft = null;
   }
 
   async function switchToDisplay(targetDisplayId: number): Promise<void> {
@@ -772,7 +847,9 @@
     }
 
     if (textDraft) {
+      e.preventDefault();
       commitTextDraft();
+      return;
     }
 
     // No selection yet -> start drawing selection (or click to snap window!)
@@ -826,7 +903,16 @@
       }
 
       if (activeTool === 'text') {
-        textDraft = { x, y, value: '' };
+        e.preventDefault();
+        const hit = hitTestAnnotation(annotations, x, y, selectedAnnId);
+        if (hit) {
+          const existing = annotations.find((it) => it.id === hit.itemId);
+          if (existing && existing.tool === 'text') {
+            openExistingTextForEdit(existing);
+            return;
+          }
+        }
+        textDraft = { x, y, value: '', editingId: null };
         return;
       }
 
@@ -1028,6 +1114,7 @@
 
   function startResize(edge: ResizeEdge, e: MouseEvent): void {
     if (!selection) return;
+    if (textDraft) commitTextDraft();
     flushPendingMouseMove();
     e.stopPropagation();
     resizingEdge = edge;
@@ -1116,6 +1203,13 @@
   }
 
   async function handleSelectTool(tool: AnnotationToolId): Promise<void> {
+    if (textDraft && tool !== 'text') {
+      commitTextDraft();
+    }
+    if (tool === 'text' && textDraft) {
+      textAreaEl?.focus();
+      return;
+    }
     // Manual MOSAIC and BLUR are permanently FREE!
     if (tool === 'spotlight') {
       const ok = await requireProPreservingCapture('advanced_annotation');
@@ -1130,7 +1224,7 @@
   function handleSelectColor(color: string): void {
     activeColor = color;
     persistToolStyle(activeTool, { color });
-    if (selectedAnnId && activeTool === 'select') {
+    if (!textDraft && selectedAnnId && activeTool === 'select') {
       commitAnnotations(
         annotations.map((it) => (it.id === selectedAnnId ? { ...it, color } : it))
       );
@@ -1140,9 +1234,15 @@
   function handleSelectStroke(w: number): void {
     strokeWidth = w;
     persistToolStyle(activeTool, { strokeWidth: w });
-    if (selectedAnnId && activeTool === 'select') {
+    if (!textDraft && selectedAnnId && activeTool === 'select') {
       commitAnnotations(
-        annotations.map((it) => (it.id === selectedAnnId ? { ...it, strokeWidth: w } : it))
+        annotations.map((it) =>
+          it.id === selectedAnnId
+            ? it.tool === 'text'
+              ? { ...it, strokeWidth: w, fontSize: computeTextFontSize(w) }
+              : { ...it, strokeWidth: w }
+            : it
+        )
       );
     }
   }
@@ -1313,6 +1413,7 @@
 
   async function handleSmartRedact(): Promise<void> {
     if (!selection || redacting || actionBusy) return;
+    if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('offline_ocr');
     if (!ok) return;
     redacting = true;
@@ -1372,6 +1473,7 @@
 
   async function handleScanQr(): Promise<void> {
     if (!selection || scanningQr || actionBusy) return;
+    if (textDraft) commitTextDraft();
     scanningQr = true;
     try {
       let res;
@@ -1402,6 +1504,7 @@
 
   async function handleStartScroll(): Promise<void> {
     if (!selection || !session) return;
+    if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('long_screenshot');
     if (!ok) return;
     try {
@@ -1416,6 +1519,7 @@
 
   async function handleStartGif(): Promise<void> {
     if (!selection || !session) return;
+    if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('screen_record');
     if (!ok) return;
     try {
@@ -1488,6 +1592,7 @@
 
   async function handleStartRecord(): Promise<void> {
     if (!selection || !session || actionBusy) return;
+    if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('screen_record');
     if (!ok) return;
     actionBusy = true;
@@ -1562,7 +1667,13 @@
       return;
     }
     if (activeTool !== 'select') return;
-    if (hitTestAnnotation(annotations, e.clientX, e.clientY, selectedAnnId)) {
+    const hit = hitTestAnnotation(annotations, e.clientX, e.clientY, selectedAnnId);
+    if (hit) {
+      const existing = annotations.find((it) => it.id === hit.itemId);
+      if (existing && existing.tool === 'text') {
+        e.preventDefault();
+        openExistingTextForEdit(existing);
+      }
       return;
     }
     e.preventDefault();
@@ -1571,8 +1682,13 @@
 
   function handleKeyDown(e: KeyboardEvent): void {
     if (textDraft) {
-      if (e.key === 'Escape') {
-        textDraft = null;
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        commitTextDraft();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelTextDraft();
       }
       return;
     }
@@ -1762,7 +1878,7 @@
       void handleSelectTool('highlight');
     } else if (k === '7') {
       void handleSelectTool('stepNumber');
-    } else if (k === '8') {
+    } else if (k === '8' || (k === 't' && !e.ctrlKey && !e.metaKey)) {
       void handleSelectTool('text');
     } else if (k === '9') {
       void handleSelectTool('ruler');
@@ -2087,6 +2203,7 @@
         onSmartRedact={handleSmartRedact}
         onScanQr={handleScanQr}
         onToggleBeautify={async () => {
+          if (textDraft) commitTextDraft();
           if (!showBeautifyPanel) {
             const ok = await requireProPreservingCapture('advanced_annotation');
             if (!ok) return;
@@ -2127,25 +2244,81 @@
     />
   {/if}
 
-  <!-- Inline Text Annotation Editor -->
+  <!-- Inline Text Annotation Editor (WYSIWYG, IME-safe, zero-blur-loss) -->
   {#if textDraft}
-    <textarea
-      bind:this={textAreaEl}
-      class="inline-text"
-      style:left="{textDraft.x}px"
-      style:top="{textDraft.y}px"
-      style:color={activeColor}
-      bind:value={textDraft.value}
-      placeholder="输入标注文字，Ctrl+Enter 确认…"
-      aria-label="输入截图文字标注内容"
-      onblur={commitTextDraft}
-      onkeydown={(e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="inline-text-wrap"
+      class:light-bg={textEditorLightBg}
+      role="dialog"
+      tabindex="-1"
+      aria-label="文字标注编辑框"
+      style:left="{textEditorPos.left}px"
+      style:top="{textEditorPos.top}px"
+      onmousedown={(e) => {
+        e.stopPropagation();
+        if (e.target !== textAreaEl) {
           e.preventDefault();
-          commitTextDraft();
         }
       }}
-    ></textarea>
+      onclick={(e) => e.stopPropagation()}
+      ondblclick={(e) => e.stopPropagation()}
+      oncontextmenu={(e) => e.stopPropagation()}
+    >
+      <textarea
+        bind:this={textAreaEl}
+        class="inline-text"
+        class:light-bg={textEditorLightBg}
+        style:color={activeColor}
+        style:font-size="{textEditorFontSize}px"
+        rows={2}
+        bind:value={textDraft.value}
+        placeholder="输入标注文字…"
+        aria-label="输入截图文字标注内容"
+        onkeydown={(e) => {
+          if (e.isComposing || e.keyCode === 229) return;
+          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            commitTextDraft();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelTextDraft();
+          }
+        }}
+      ></textarea>
+      <div class="inline-text-actions">
+        <span class="inline-text-hint">Ctrl+Enter 确认 · Esc 取消</span>
+        <div class="inline-text-btns">
+          <button
+            type="button"
+            class="inline-text-btn cancel"
+            aria-label="取消本次文字标注"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={cancelTextDraft}
+          >
+            ✕ 取消
+          </button>
+          <button
+            type="button"
+            class="inline-text-btn confirm"
+            aria-label="确认添加文字标注"
+            onmousedown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            onclick={commitTextDraft}
+          >
+            ✓ 确认
+          </button>
+        </div>
+      </div>
+    </div>
   {/if}
 
   <!-- Beautify Side Panel -->
@@ -2286,18 +2459,118 @@
     cursor: ew-resize;
   }
 
-  .inline-text {
+  .inline-text-wrap {
     position: fixed;
     z-index: 56;
-    min-width: 180px;
-    min-height: 44px;
-    padding: 6px 8px;
-    border-radius: 6px;
+    min-width: 240px;
+    max-width: min(480px, calc(100vw - 16px));
+    padding: 6px;
+    border-radius: 8px;
     border: 1.5px solid #38bdf8;
-    background: rgba(15, 23, 42, 0.88);
-    font-size: 15px;
+    background: rgba(15, 23, 42, 0.9);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .inline-text-wrap.light-bg {
+    background: rgba(255, 255, 255, 0.94);
+    border-color: #0850e0;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.24);
+  }
+
+  .inline-text {
+    width: 100%;
+    min-width: 224px;
+    min-height: 48px;
+    padding: 4px 6px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    font-family: 'Segoe UI Variable', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
     font-weight: 600;
+    line-height: 1.35;
     resize: both;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .inline-text::placeholder {
+    color: rgba(226, 232, 240, 0.62);
+    font-weight: 400;
+  }
+
+  .inline-text.light-bg::placeholder {
+    color: rgba(51, 65, 85, 0.56);
+  }
+
+  .inline-text-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  .inline-text-wrap.light-bg .inline-text-actions {
+    border-top-color: rgba(15, 23, 42, 0.12);
+  }
+
+  .inline-text-hint {
+    font-size: 10.5px;
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+
+  .inline-text-wrap.light-bg .inline-text-hint {
+    color: #475569;
+  }
+
+  .inline-text-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .inline-text-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .inline-text-btn.cancel {
+    background: rgba(255, 255, 255, 0.14);
+    color: #e2e8f0;
+  }
+
+  .inline-text-btn.cancel:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .inline-text-wrap.light-bg .inline-text-btn.cancel {
+    background: rgba(15, 23, 42, 0.08);
+    color: #334155;
+  }
+
+  .inline-text-wrap.light-bg .inline-text-btn.cancel:hover {
+    background: rgba(15, 23, 42, 0.16);
+  }
+
+  .inline-text-btn.confirm {
+    background: #0850e0;
+    color: #ffffff;
+  }
+
+  .inline-text-btn.confirm:hover {
+    background: #1d5ce0;
   }
 
   .qr-card {
