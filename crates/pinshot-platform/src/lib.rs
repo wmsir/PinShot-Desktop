@@ -92,6 +92,20 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
     }
 }
 
+/// Excludes (or re-includes) a native window from OS screen capture APIs when supported.
+/// On Windows this applies `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)`.
+pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_excluded_from_capture(hwnd_raw, excluded)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, excluded);
+        false
+    }
+}
+
 /// Reads the OS-native machine identifier (never stored or transmitted raw).
 pub fn raw_os_machine_id() -> Option<String> {
     #[cfg(target_os = "windows")]
@@ -516,5 +530,11 @@ mod tests {
         let empty_bounds = compute_global_region_bounds(0, 0, empty_px);
         assert_eq!(empty_bounds, (50, 50, 50, 50));
         assert!(!is_cursor_inside_global_rect((50, 50), empty_bounds));
+    }
+
+    #[test]
+    fn set_window_excluded_from_capture_rejects_null_hwnd_safely() {
+        assert!(!set_window_excluded_from_capture(0, true));
+        assert!(!set_window_excluded_from_capture(0, false));
     }
 }

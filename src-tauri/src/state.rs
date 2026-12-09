@@ -532,6 +532,7 @@ pub struct AppState {
     pub recording_state: Mutex<RecordingState>,
     pub video_recorder: Mutex<Option<ActiveVideoRecorder>>,
     pub recording_vu_stop: Mutex<Option<Arc<AtomicBool>>>,
+    pub exclude_self_active: AtomicBool,
     pub gif_state: Mutex<GifRecordingState>,
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
@@ -625,6 +626,7 @@ impl AppState {
             recording_state: Mutex::new(RecordingState::default()),
             video_recorder: Mutex::new(None),
             recording_vu_stop: Mutex::new(None),
+            exclude_self_active: AtomicBool::new(false),
             gif_state: Mutex::new(GifRecordingState::default()),
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
@@ -636,6 +638,10 @@ impl AppState {
 
     pub fn persist_settings(&self, settings: &AppSettings) {
         save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
+    }
+
+    pub fn should_exclude_self_during_recording(&self) -> bool {
+        self.exclude_self_active.load(Ordering::SeqCst)
     }
 
     pub fn persist_privacy_consent(&self, consent: &PrivacyConsentState) {

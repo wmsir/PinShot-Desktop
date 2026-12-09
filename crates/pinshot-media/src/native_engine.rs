@@ -656,6 +656,336 @@ fn encode_video_timestamps_to_gif(
     Ok((output_path.to_path_buf(), target_w, target_h, frames.len()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum DecodedPixelKind {
+    Rgb32,
+    Nv12,
+    Yuy2,
+    Iyuv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct DecodedVideoFormat {
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: usize,
+    pub bottom_up: bool,
+    pub kind: DecodedPixelKind,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn compute_default_stride(width: u32, kind: DecodedPixelKind) -> usize {
+    let w = width.max(1) as usize;
+    match kind {
+        DecodedPixelKind::Rgb32 => w.saturating_mul(4),
+        DecodedPixelKind::Nv12 | DecodedPixelKind::Iyuv => w,
+        DecodedPixelKind::Yuy2 => w.saturating_mul(2),
+    }
+}
+
+/// Resolves the actual row stride of a contiguous Media Foundation sample buffer.
+/// `ConvertToContiguousBuffer()` may either keep `MF_MT_DEFAULT_STRIDE` row padding or compact
+/// rows down to tight width-based stride; checking buffer byte length avoids diagonal shear.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn resolve_contiguous_stride(
+    cur_len: usize,
+    width: u32,
+    height: u32,
+    reported_stride: usize,
+    kind: DecodedPixelKind,
+) -> usize {
+    let min_stride = compute_default_stride(width, kind);
+    let h = height.max(1) as usize;
+    let candidate = reported_stride.max(min_stride);
+    if candidate == min_stride {
+        return min_stride;
+    }
+    let needed_for_candidate = match kind {
+        DecodedPixelKind::Rgb32 | DecodedPixelKind::Yuy2 => candidate.saturating_mul(h),
+        DecodedPixelKind::Nv12 => {
+            let uv_rows = h.div_ceil(2);
+            candidate.saturating_mul(h.saturating_add(uv_rows))
+        }
+        DecodedPixelKind::Iyuv => {
+            let uv_rows = h.div_ceil(2);
+            let uv_stride = candidate.div_ceil(2);
+            candidate
+                .saturating_mul(h)
+                .saturating_add(uv_stride.saturating_mul(uv_rows).saturating_mul(2))
+        }
+    };
+    if cur_len >= needed_for_candidate {
+        candidate
+    } else {
+        min_stride
+    }
+}
+
+#[inline]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn yuv_bt709_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = i32::from(y) - 16;
+    let d = i32::from(u) - 128;
+    let e = i32::from(v) - 128;
+    let y_term = 76_309 * c + 32_768;
+    let r = ((y_term + 117_489 * e) >> 16).clamp(0, 255) as u8;
+    let g = ((y_term - 13_975 * d - 34_925 * e) >> 16).clamp(0, 255) as u8;
+    let b = ((y_term + 138_438 * d) >> 16).clamp(0, 255) as u8;
+    (r, g, b)
+}
+
+/// Converts a Windows MF RGB32/ARGB32 (BGRA) sample buffer into an `RgbaFrame`,
+/// supporting arbitrary padded row strides (`>= width * 4`) and bottom-up orientation.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_rgb32_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    bottom_up: bool,
+) -> MediaResult<RgbaFrame> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Probe("invalid RGB32 video frame dimensions".to_string()));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w
+        .checked_mul(4)
+        .ok_or_else(|| MediaError::Probe("RGB32 row byte length overflow".to_string()))?;
+    let total_bytes = row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| MediaError::Probe("RGB32 frame byte length overflow".to_string()))?;
+    let stride = resolve_contiguous_stride(
+        src.len(),
+        width,
+        height,
+        stride_bytes,
+        DecodedPixelKind::Rgb32,
+    );
+    if src.len() < row_bytes {
+        return Err(MediaError::Probe("RGB32 sample buffer shorter than one row".to_string()));
+    }
+
+    let mut rgba = vec![0u8; total_bytes];
+    for y in 0..h {
+        let src_start = y.saturating_mul(stride);
+        let Some(src_end) = src_start.checked_add(row_bytes) else {
+            break;
+        };
+        if src_end > src.len() {
+            break;
+        }
+        let dst_y = if bottom_up { h - 1 - y } else { y };
+        let src_row = &src[src_start..src_end];
+        let dst_row = &mut rgba[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+    }
+    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
+/// Converts a contiguous NV12 (YUV 4:2:0 semi-planar: Y plane + interleaved UV plane) buffer into
+/// an `RgbaFrame` using BT.709 limited-range conversion. Handles both padded/compacted strides
+/// and 16-row hardware macroblock surface alignment (e.g., 1080p stored in 1088-row surfaces).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_nv12_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+) -> MediaResult<RgbaFrame> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Probe("invalid NV12 video frame dimensions".to_string()));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| MediaError::Probe("NV12 output byte length overflow".to_string()))?;
+    let stride = resolve_contiguous_stride(
+        src.len(),
+        width,
+        height,
+        stride_bytes,
+        DecodedPixelKind::Nv12,
+    );
+    let y_plane_min = stride.saturating_mul(h);
+    if src.len() < y_plane_min {
+        return Err(MediaError::Probe("NV12 sample buffer smaller than Y plane".to_string()));
+    }
+
+    let aligned_h = h.div_ceil(16).saturating_mul(16);
+    let aligned_total = stride.saturating_mul(aligned_h.saturating_add(aligned_h / 2));
+    let uv_plane_offset = if aligned_h > h && src.len() >= aligned_total {
+        stride.saturating_mul(aligned_h)
+    } else {
+        y_plane_min
+    };
+
+    let mut rgba = vec![0u8; total_bytes];
+    for y in 0..h {
+        let y_row_off = y.saturating_mul(stride);
+        let uv_row_off = uv_plane_offset.saturating_add((y / 2).saturating_mul(stride));
+        let dst_row_off = y.saturating_mul(w).saturating_mul(4);
+        for x in 0..w {
+            let y_val = src.get(y_row_off + x).copied().unwrap_or(16);
+            let uv_idx = uv_row_off + (x & !1);
+            let u_val = src.get(uv_idx).copied().unwrap_or(128);
+            let v_val = src.get(uv_idx + 1).copied().unwrap_or(128);
+            let (r, g, b) = yuv_bt709_to_rgb(y_val, u_val, v_val);
+            let dst = dst_row_off + x * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = 255;
+        }
+    }
+    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
+/// Converts a packed YUY2 (YUV 4:2:2: `Y0 U Y1 V`) buffer into an `RgbaFrame` using BT.709 conversion.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_yuy2_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+) -> MediaResult<RgbaFrame> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Probe("invalid YUY2 video frame dimensions".to_string()));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| MediaError::Probe("YUY2 output byte length overflow".to_string()))?;
+    let stride = resolve_contiguous_stride(
+        src.len(),
+        width,
+        height,
+        stride_bytes,
+        DecodedPixelKind::Yuy2,
+    );
+    let min_row = w.saturating_mul(2);
+    if src.len() < min_row {
+        return Err(MediaError::Probe("YUY2 sample buffer shorter than one row".to_string()));
+    }
+
+    let mut rgba = vec![0u8; total_bytes];
+    for y in 0..h {
+        let src_row_off = y.saturating_mul(stride);
+        if src_row_off >= src.len() {
+            break;
+        }
+        let dst_row_off = y.saturating_mul(w).saturating_mul(4);
+        for x in (0..w).step_by(2) {
+            let pair_off = src_row_off + x * 2;
+            let y0 = src.get(pair_off).copied().unwrap_or(16);
+            let u = src.get(pair_off + 1).copied().unwrap_or(128);
+            let y1 = src.get(pair_off + 2).copied().unwrap_or(y0);
+            let v = src.get(pair_off + 3).copied().unwrap_or(128);
+
+            let (r0, g0, b0) = yuv_bt709_to_rgb(y0, u, v);
+            let dst0 = dst_row_off + x * 4;
+            rgba[dst0] = r0;
+            rgba[dst0 + 1] = g0;
+            rgba[dst0 + 2] = b0;
+            rgba[dst0 + 3] = 255;
+
+            if x + 1 < w {
+                let (r1, g1, b1) = yuv_bt709_to_rgb(y1, u, v);
+                let dst1 = dst0 + 4;
+                rgba[dst1] = r1;
+                rgba[dst1 + 1] = g1;
+                rgba[dst1 + 2] = b1;
+                rgba[dst1 + 3] = 255;
+            }
+        }
+    }
+    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
+/// Converts a planar IYUV / I420 (YUV 4:2:0: Y plane + U plane + V plane) buffer into an `RgbaFrame`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn decode_iyuv_buffer_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+) -> MediaResult<RgbaFrame> {
+    if width == 0 || height == 0 {
+        return Err(MediaError::Probe("invalid IYUV video frame dimensions".to_string()));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| MediaError::Probe("IYUV output byte length overflow".to_string()))?;
+    let stride = resolve_contiguous_stride(
+        src.len(),
+        width,
+        height,
+        stride_bytes,
+        DecodedPixelKind::Iyuv,
+    );
+    let uv_stride = stride.div_ceil(2);
+    let y_plane_min = stride.saturating_mul(h);
+    if src.len() < y_plane_min {
+        return Err(MediaError::Probe("IYUV sample buffer smaller than Y plane".to_string()));
+    }
+
+    let aligned_h = h.div_ceil(16).saturating_mul(16);
+    let aligned_uv_h = aligned_h / 2;
+    let aligned_total = stride
+        .saturating_mul(aligned_h)
+        .saturating_add(uv_stride.saturating_mul(aligned_uv_h).saturating_mul(2));
+    let (u_plane_offset, uv_plane_len) = if aligned_h > h && src.len() >= aligned_total {
+        (
+            stride.saturating_mul(aligned_h),
+            uv_stride.saturating_mul(aligned_uv_h),
+        )
+    } else {
+        (y_plane_min, uv_stride.saturating_mul(h.div_ceil(2)))
+    };
+    let v_plane_offset = u_plane_offset.saturating_add(uv_plane_len);
+
+    let mut rgba = vec![0u8; total_bytes];
+    for y in 0..h {
+        let y_row_off = y.saturating_mul(stride);
+        let uv_row = y / 2;
+        let u_row_off = u_plane_offset.saturating_add(uv_row.saturating_mul(uv_stride));
+        let v_row_off = v_plane_offset.saturating_add(uv_row.saturating_mul(uv_stride));
+        let dst_row_off = y.saturating_mul(w).saturating_mul(4);
+        for x in 0..w {
+            let y_val = src.get(y_row_off + x).copied().unwrap_or(16);
+            let uv_col = x / 2;
+            let u_val = src.get(u_row_off + uv_col).copied().unwrap_or(128);
+            let v_val = src.get(v_row_off + uv_col).copied().unwrap_or(128);
+            let (r, g, b) = yuv_bt709_to_rgb(y_val, u_val, v_val);
+            let dst = dst_row_off + x * 4;
+            rgba[dst] = r;
+            rgba[dst + 1] = g;
+            rgba[dst + 2] = b;
+            rgba[dst + 3] = 255;
+        }
+    }
+    RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
@@ -990,7 +1320,7 @@ mod windows_impl {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        core::PCWSTR,
+        core::{GUID, PCWSTR},
         Win32::{
             Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
             Media::{
@@ -1005,14 +1335,16 @@ mod windows_impl {
                     IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
                     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
                     MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-                    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
-                    MFVideoFormat_HEVC, MFVideoFormat_RGB32, MF_MT_AAC_PAYLOAD_TYPE,
-                    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-                    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-                    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-                    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-                    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_PD_DURATION,
-                    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_ARGB32,
+                    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_IYUV,
+                    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
+                    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+                    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+                    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+                    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
+                    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+                    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
                 },
             },
             System::Com::{
@@ -1029,6 +1361,7 @@ mod windows_impl {
     const MF_FIRST_AUDIO_STREAM: u32 = 0xFFFF_FFFD;
     const MF_MEDIASOURCE_STREAM: u32 = 0xFFFF_FFFF;
     const MF_READERF_ENDOFSTREAM_FLAG: u32 = 0x0000_0002;
+    const MF_READERF_CURRENTMEDIATYPECHANGED_FLAG: u32 = 0x0000_0020;
     const MF_INTERLACE_PROGRESSIVE: u32 = 2;
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
@@ -1705,51 +2038,175 @@ mod windows_impl {
         })
     }
 
-    unsafe fn create_rgb32_reader(input_path: &Path) -> MediaResult<(IMFSourceReader, u32, u32, bool)> {
-        let mut attrs_opt: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs_opt, 1)
-            .map_err(|e| MediaError::Probe(format!("MFCreateAttributes failed: {e}")))?;
-        let attrs = attrs_opt
-            .ok_or_else(|| MediaError::Probe("MFCreateAttributes returned None".to_string()))?;
-        let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-
-        let wide = path_to_wide_null(input_path);
-        let reader: IMFSourceReader =
-            MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
-                .map_err(|e| MediaError::Probe(format!("MFCreateSourceReaderFromURL failed: {e}")))?;
-
-        let rgb_type: IMFMediaType = MFCreateMediaType()
-            .map_err(|e| MediaError::Probe(e.to_string()))?;
-        rgb_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| MediaError::Probe(e.to_string()))?;
-        rgb_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-            .map_err(|e| MediaError::Probe(e.to_string()))?;
-        reader
-            .SetCurrentMediaType(MF_FIRST_VIDEO_STREAM, None, &rgb_type)
-            .map_err(|e| MediaError::Probe(format!("SetCurrentMediaType RGB32 failed: {e}")))?;
-
-        let current_type = reader
-            .GetCurrentMediaType(MF_FIRST_VIDEO_STREAM)
-            .map_err(|e| MediaError::Probe(e.to_string()))?;
-        let packed = current_type
+    unsafe fn extract_video_format_from_media_type(
+        media_type: &IMFMediaType,
+        fallback_kind: DecodedPixelKind,
+    ) -> MediaResult<DecodedVideoFormat> {
+        let packed = media_type
             .GetUINT64(&MF_MT_FRAME_SIZE)
-            .map_err(|e| MediaError::Probe(e.to_string()))?;
-        let (w, h) = unpack_u32_pair(packed);
-        let stride_signed = current_type
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .map(|v| v as i32)
-            .unwrap_or((w.max(2) * 4) as i32);
-        let bottom_up = stride_signed < 0;
-        Ok((reader, w.max(2), h.max(2), bottom_up))
+            .map_err(|e| MediaError::Probe(format!("GetUINT64 MF_MT_FRAME_SIZE failed: {e}")))?;
+        let (raw_w, raw_h) = unpack_u32_pair(packed);
+        let width = raw_w.max(2);
+        let height = raw_h.max(2);
+
+        let kind = match media_type.GetGUID(&MF_MT_SUBTYPE).ok() {
+            Some(g) if g == MFVideoFormat_RGB32 || g == MFVideoFormat_ARGB32 => {
+                DecodedPixelKind::Rgb32
+            }
+            Some(g) if g == MFVideoFormat_NV12 => DecodedPixelKind::Nv12,
+            Some(g) if g == MFVideoFormat_YUY2 => DecodedPixelKind::Yuy2,
+            Some(g) if g == MFVideoFormat_IYUV => DecodedPixelKind::Iyuv,
+            _ => fallback_kind,
+        };
+
+        let min_stride = compute_default_stride(width, kind);
+        let (stride_bytes, bottom_up) = match media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+            Ok(raw) => {
+                let signed = raw as i32;
+                let abs_stride = signed.unsigned_abs() as usize;
+                let resolved = abs_stride.max(min_stride);
+                (resolved, signed < 0 && kind == DecodedPixelKind::Rgb32)
+            }
+            Err(_) => (min_stride, false),
+        };
+
+        Ok(DecodedVideoFormat {
+            width,
+            height,
+            stride_bytes,
+            bottom_up,
+            kind,
+        })
+    }
+
+    unsafe fn try_negotiate_reader_subtypes(
+        reader: &IMFSourceReader,
+        candidates: &[(GUID, DecodedPixelKind)],
+    ) -> Result<DecodedVideoFormat, String> {
+        let mut last_err = String::from("no supported output subtype matched");
+        for &(subtype, kind) in candidates {
+            let media_type: IMFMediaType = match MFCreateMediaType() {
+                Ok(mt) => mt,
+                Err(e) => {
+                    last_err = format!("MFCreateMediaType failed: {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video) {
+                last_err = e.to_string();
+                continue;
+            }
+            if let Err(e) = media_type.SetGUID(&MF_MT_SUBTYPE, &subtype) {
+                last_err = e.to_string();
+                continue;
+            }
+            if let Err(e) = reader.SetCurrentMediaType(MF_FIRST_VIDEO_STREAM, None, &media_type) {
+                last_err = format!("SetCurrentMediaType({kind:?}) failed: {e}");
+                continue;
+            }
+            match reader
+                .GetCurrentMediaType(MF_FIRST_VIDEO_STREAM)
+                .map_err(|e| format!("GetCurrentMediaType({kind:?}) failed: {e}"))
+                .and_then(|cur| {
+                    extract_video_format_from_media_type(&cur, kind).map_err(|e| e.to_string())
+                }) {
+                Ok(fmt) => return Ok(fmt),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    unsafe fn create_reader_with_uint32_attr(
+        wide_path: &[u16],
+        attr_key: Option<&GUID>,
+    ) -> Result<IMFSourceReader, String> {
+        if let Some(key) = attr_key {
+            let mut attrs_opt: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs_opt, 1)
+                .map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
+            let attrs =
+                attrs_opt.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+            let _ = attrs.SetUINT32(key, 1);
+            MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), &attrs)
+                .map_err(|e| format!("MFCreateSourceReaderFromURL failed: {e}"))
+        } else {
+            MFCreateSourceReaderFromURL(PCWSTR(wide_path.as_ptr()), None)
+                .map_err(|e| format!("MFCreateSourceReaderFromURL(none) failed: {e}"))
+        }
+    }
+
+    /// Creates a Windows Media Foundation `IMFSourceReader` with multi-tier format negotiation:
+    /// - Tier 1: `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = 1` -> `RGB32` / `ARGB32`
+    /// - Tier 2: `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = 1` (and pure software fallback `None`)
+    ///   -> `NV12` / `YUY2` / `IYUV` / `RGB32`, decoded cleanly in pure Rust.
+    unsafe fn create_video_reader(input_path: &Path) -> MediaResult<(IMFSourceReader, DecodedVideoFormat)> {
+        let wide = path_to_wide_null(input_path);
+        let mut errors: Vec<String> = Vec::new();
+
+        // Tier 1: Enable MF Video Processing (Color Converter DSP) for RGB32 / ARGB32 without mixing flags.
+        match create_reader_with_uint32_attr(&wide, Some(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING)) {
+            Ok(reader) => {
+                match try_negotiate_reader_subtypes(
+                    &reader,
+                    &[
+                        (MFVideoFormat_RGB32, DecodedPixelKind::Rgb32),
+                        (MFVideoFormat_ARGB32, DecodedPixelKind::Rgb32),
+                    ],
+                ) {
+                    Ok(fmt) => return Ok((reader, fmt)),
+                    Err(e) => errors.push(format!("tier1(video-processing): {e}")),
+                }
+            }
+            Err(e) => errors.push(format!("tier1-open: {e}")),
+        }
+
+        // Tier 2: Native decoder output (NV12 / YUY2 / IYUV / RGB32) with hardware transforms, then software.
+        let tier2_candidates = [
+            (MFVideoFormat_NV12, DecodedPixelKind::Nv12),
+            (MFVideoFormat_YUY2, DecodedPixelKind::Yuy2),
+            (MFVideoFormat_IYUV, DecodedPixelKind::Iyuv),
+            (MFVideoFormat_RGB32, DecodedPixelKind::Rgb32),
+        ];
+        for (label, attr) in [
+            ("tier2(hw)", Some(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS)),
+            ("tier2(sw)", None),
+        ] {
+            match create_reader_with_uint32_attr(&wide, attr) {
+                Ok(reader) => match try_negotiate_reader_subtypes(&reader, &tier2_candidates) {
+                    Ok(fmt) => return Ok((reader, fmt)),
+                    Err(e) => errors.push(format!("{label}: {e}")),
+                },
+                Err(e) => errors.push(format!("{label}-open: {e}")),
+            }
+        }
+
+        Err(MediaError::Probe(format!(
+            "IMFSourceReader failed to negotiate any video format ({})",
+            errors.join("; ")
+        )))
+    }
+
+    unsafe fn refresh_video_format_if_changed(
+        reader: &IMFSourceReader,
+        flags: u32,
+        fmt: &mut DecodedVideoFormat,
+    ) {
+        if (flags & MF_READERF_CURRENTMEDIATYPECHANGED_FLAG) == 0 {
+            return;
+        }
+        let updated = reader
+            .GetCurrentMediaType(MF_FIRST_VIDEO_STREAM)
+            .ok()
+            .and_then(|mt| extract_video_format_from_media_type(&mt, fmt.kind).ok());
+        if let Some(next_fmt) = updated {
+            *fmt = next_fmt;
+        }
     }
 
     unsafe fn sample_to_rgba_frame(
         sample: &IMFSample,
-        width: u32,
-        height: u32,
-        bottom_up: bool,
+        fmt: DecodedVideoFormat,
     ) -> MediaResult<RgbaFrame> {
         let buffer: IMFMediaBuffer = sample
             .ConvertToContiguousBuffer()
@@ -1760,31 +2217,31 @@ mod windows_impl {
             .Lock(&mut ptr, None, Some(std::ptr::from_mut(&mut cur_len)))
             .map_err(|e| MediaError::Probe(format!("Lock failed: {e}")))?;
 
-        let row_bytes = (width as usize) * 4;
-        let h = height as usize;
-        let expected = row_bytes * h;
-        let avail = (cur_len as usize).min(expected);
-        let src_slice = std::slice::from_raw_parts(ptr, avail);
-        let mut rgba = vec![0u8; expected];
-        let full_rows = avail / row_bytes;
-        for y in 0..full_rows.min(h) {
-            let dst_y = if bottom_up { h - 1 - y } else { y };
-            let src_row = &src_slice[y * row_bytes..(y + 1) * row_bytes];
-            let dst_row = &mut rgba[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-            for (src_px, dst_px) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-            {
-                dst_px[0] = src_px[2];
-                dst_px[1] = src_px[1];
-                dst_px[2] = src_px[0];
-                dst_px[3] = 255;
+        let decoded = if ptr.is_null() || cur_len == 0 {
+            Err(MediaError::Probe("empty locked video sample buffer".to_string()))
+        } else {
+            let src_slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+            match fmt.kind {
+                DecodedPixelKind::Rgb32 => decode_rgb32_buffer_to_rgba(
+                    src_slice,
+                    fmt.width,
+                    fmt.height,
+                    fmt.stride_bytes,
+                    fmt.bottom_up,
+                ),
+                DecodedPixelKind::Nv12 => {
+                    decode_nv12_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
+                }
+                DecodedPixelKind::Yuy2 => {
+                    decode_yuy2_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
+                }
+                DecodedPixelKind::Iyuv => {
+                    decode_iyuv_buffer_to_rgba(src_slice, fmt.width, fmt.height, fmt.stride_bytes)
+                }
             }
-        }
+        };
         let _ = buffer.Unlock();
-        RgbaFrame::new(width, height, rgba).map_err(|e| MediaError::Probe(e.to_string()))
+        decoded
     }
 
     /// O(1) MP4 metadata probe reading native stream dimensions & `MF_PD_DURATION` directly,
@@ -1877,7 +2334,7 @@ mod windows_impl {
             return Ok(Vec::new());
         }
         let _mf = MfSessionGuard::start()?;
-        let (reader, w, h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+        let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
 
         let mut sorted_targets: Vec<i64> = timestamps_ms
             .iter()
@@ -1887,7 +2344,7 @@ mod windows_impl {
 
         let mut out: Vec<RgbaFrame> = Vec::with_capacity(sorted_targets.len());
         let mut target_idx = 0usize;
-        let mut last_sample: Option<IMFSample> = None;
+        let mut last_sample: Option<(IMFSample, DecodedVideoFormat)> = None;
 
         unsafe {
             while target_idx < sorted_targets.len() {
@@ -1905,9 +2362,11 @@ mod windows_impl {
                     )
                     .map_err(|e| MediaError::Probe(format!("ReadSample batch failed: {e}")))?;
 
+                refresh_video_format_if_changed(&reader, flags, &mut fmt);
+
                 if let Some(smp) = sample {
                     if ts >= sorted_targets[target_idx] {
-                        let decoded = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
+                        let decoded = sample_to_rgba_frame(&smp, fmt)?;
                         let resized = scale_frame_to_max_width(decoded, max_width);
                         while target_idx < sorted_targets.len() && ts >= sorted_targets[target_idx]
                         {
@@ -1915,7 +2374,7 @@ mod windows_impl {
                             target_idx += 1;
                         }
                     }
-                    last_sample = Some(smp);
+                    last_sample = Some((smp, fmt));
                 }
 
                 if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
@@ -1924,8 +2383,8 @@ mod windows_impl {
             }
 
             if target_idx < sorted_targets.len() {
-                if let Some(smp) = last_sample {
-                    let decoded = sample_to_rgba_frame(&smp, w, h, bottom_up)?;
+                if let Some((smp, last_fmt)) = last_sample {
+                    let decoded = sample_to_rgba_frame(&smp, last_fmt)?;
                     let resized = scale_frame_to_max_width(decoded, max_width);
                     while target_idx < sorted_targets.len() {
                         out.push(resized.clone());
@@ -1958,7 +2417,7 @@ mod windows_impl {
         use_hevc: bool,
     ) -> MediaResult<()> {
         let _mf = MfSessionGuard::start()?;
-        let (reader, src_w, src_h, bottom_up) = unsafe { create_rgb32_reader(input_path)? };
+        let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
         let (writer, stream_index, _audio_idx) =
             unsafe { create_sink_writer(output_path, target_w, target_h, 30, bitrate, use_hevc, false)? };
         let frame_dur_hns: i64 = 10_000_000 / 30;
@@ -1979,8 +2438,10 @@ mod windows_impl {
                     )
                     .map_err(|e| MediaError::Transcode(format!("ReadSample failed: {e}")))?;
 
+                refresh_video_format_if_changed(&reader, flags, &mut fmt);
+
                 if let Some(smp) = sample {
-                    let frame = sample_to_rgba_frame(&smp, src_w, src_h, bottom_up)?;
+                    let frame = sample_to_rgba_frame(&smp, fmt)?;
                     let scaled = resize_rgba_bilinear(&frame, target_w, target_h);
                     write_rgba_sample(&writer, stream_index, &scaled, ts.max(0), frame_dur_hns)?;
                 }
@@ -2037,5 +2498,103 @@ mod tests {
         let bytes = [16_384i16.to_le_bytes(), (-16_384i16).to_le_bytes()].concat();
         let byte_rms = compute_pcm16_bytes_rms_level(&bytes);
         assert!((byte_rms - mid).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decode_rgb32_handles_padded_stride_and_bottom_up_rows() {
+        // 2x2 BGRA image with 12-byte padded stride (row_bytes = 8, 4 trailing pad bytes per row)
+        // Stored bottom-up: row 0 in src = bottom (green, blue), row 1 in src = top (red, white)
+        let mut src = vec![0u8; 12 * 2];
+        // src row 0 (bottom): (0,1)=green BGRA [0,255,0,0], (1,1)=blue BGRA [255,0,0,0]
+        src[0..8].copy_from_slice(&[0, 255, 0, 0, 255, 0, 0, 0]);
+        // src row 1 (top): (0,0)=red BGRA [0,0,255,0], (1,0)=white BGRA [255,255,255,0]
+        src[12..20].copy_from_slice(&[0, 0, 255, 0, 255, 255, 255, 0]);
+
+        let frame = decode_rgb32_buffer_to_rgba(&src, 2, 2, 12, true).expect("decode RGB32");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 2);
+        assert_eq!(&frame.rgba[0..4], &[255, 0, 0, 255]); // top-left red
+        assert_eq!(&frame.rgba[4..8], &[255, 255, 255, 255]); // top-right white
+        assert_eq!(&frame.rgba[8..12], &[0, 255, 0, 255]); // bottom-left green
+        assert_eq!(&frame.rgba[12..16], &[0, 0, 255, 255]); // bottom-right blue
+
+        // Compacted contiguous buffer falls back cleanly from reported padded stride 12 to 8
+        let compact = [0, 0, 255, 0, 255, 255, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0];
+        let f_compact =
+            decode_rgb32_buffer_to_rgba(&compact, 2, 2, 12, false).expect("compact RGB32");
+        assert_eq!(&f_compact.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&f_compact.rgba[12..16], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decode_nv12_decodes_bt709_primaries_padded_stride_and_16row_alignment() {
+        // Test pure black, white, red, green, blue via BT.709 limited-range NV12 with padded stride 8 for 2x2
+        let cases: &[(u8, u8, u8, [u8; 3])] = &[
+            (16, 128, 128, [0, 0, 0]),       // black
+            (235, 128, 128, [255, 255, 255]), // white
+            (63, 102, 240, [255, 0, 0]),     // red
+            (173, 42, 26, [0, 255, 0]),      // green
+            (32, 240, 118, [0, 0, 255]),     // blue
+        ];
+        for &(y_v, u_v, v_v, [er, eg, eb]) in cases {
+            let stride = 8usize;
+            let mut buf = vec![0u8; stride * 3]; // 2 Y rows + 1 UV row
+            for row in 0..2 {
+                buf[row * stride] = y_v;
+                buf[row * stride + 1] = y_v;
+            }
+            buf[2 * stride] = u_v;
+            buf[2 * stride + 1] = v_v;
+
+            let frame = decode_nv12_buffer_to_rgba(&buf, 2, 2, stride).expect("decode NV12");
+            let px = &frame.rgba[0..4];
+            assert!((i32::from(px[0]) - i32::from(er)).abs() <= 3, "R mismatch: {px:?}");
+            assert!((i32::from(px[1]) - i32::from(eg)).abs() <= 3, "G mismatch: {px:?}");
+            assert!((i32::from(px[2]) - i32::from(eb)).abs() <= 3, "B mismatch: {px:?}");
+            assert_eq!(px[3], 255);
+        }
+
+        // Verify 16-row macroblock surface alignment (e.g. 2x4 frame inside 2x16 NV12 surface)
+        let stride = 4usize;
+        let mut aligned_buf = vec![16u8; stride * 24]; // 16 Y rows + 8 UV rows
+        for row in 0..4 {
+            aligned_buf[row * stride] = 63;
+            aligned_buf[row * stride + 1] = 63;
+        }
+        // Put red UV starting at row 16 (not row 4)
+        for uv_row in 0..2 {
+            let off = (16 + uv_row) * stride;
+            aligned_buf[off] = 102;
+            aligned_buf[off + 1] = 240;
+        }
+        let aligned_frame =
+            decode_nv12_buffer_to_rgba(&aligned_buf, 2, 4, stride).expect("16-row aligned NV12");
+        assert!(aligned_frame.rgba[0] >= 250 && aligned_frame.rgba[1] <= 5 && aligned_frame.rgba[2] <= 5);
+    }
+
+    #[test]
+    fn decode_yuy2_and_iyuv_buffers_convert_to_accurate_rgba() {
+        // YUY2 2x2: pixel 0 = white (Y=235,U=128,V=128), pixel 1 = black (Y=16,U=128,V=128), padded stride=8
+        let mut yuy2 = vec![0u8; 8 * 2];
+        for row in 0..2 {
+            yuy2[row * 8..row * 8 + 4].copy_from_slice(&[235, 128, 16, 128]);
+        }
+        let f_yuy2 = decode_yuy2_buffer_to_rgba(&yuy2, 2, 2, 8).expect("decode YUY2");
+        assert_eq!(&f_yuy2.rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&f_yuy2.rgba[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&f_yuy2.rgba[8..12], &[255, 255, 255, 255]);
+        assert_eq!(&f_yuy2.rgba[12..16], &[0, 0, 0, 255]);
+
+        // IYUV 2x2 planar blue (Y=32, U=240, V=118) with padded stride=4 (uv_stride=2)
+        let mut iyuv = vec![0u8; 4 * 2 + 2 + 2];
+        iyuv[0] = 32;
+        iyuv[1] = 32;
+        iyuv[4] = 32;
+        iyuv[5] = 32;
+        iyuv[8] = 240; // U plane
+        iyuv[10] = 118; // V plane
+        let f_iyuv = decode_iyuv_buffer_to_rgba(&iyuv, 2, 2, 4).expect("decode IYUV");
+        assert!(f_iyuv.rgba[0] <= 5 && f_iyuv.rgba[1] <= 5 && f_iyuv.rgba[2] >= 250);
+        assert_eq!(f_iyuv.rgba[3], 255);
     }
 }

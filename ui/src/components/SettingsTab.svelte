@@ -926,6 +926,19 @@
         />
         <span>录制区域显示高亮边框（外置防遮挡，不录进画面）</span>
       </label>
+
+      <label class="toggle-item toggle-item-wide">
+        <input
+          type="checkbox"
+          checked={settings.excludeSelfFromRecording}
+          aria-label="录屏和 GIF 时自动隐藏瞬贴自身窗口不录进视频"
+          onchange={(e) => patch('excludeSelfFromRecording', e.currentTarget.checked)}
+        />
+        <span class="toggle-copy">
+          <strong>录屏 / GIF 时不录软件自身窗口</strong>
+          <small>开启后录制全屏、区域视频或 GIF 时会自动隐藏控制条、录制边框、主窗口与贴图（你仍可在屏幕上看到并操作控制条，但不会出现在录出的视频里）</small>
+        </span>
+      </label>
     </div>
   </section>
 
@@ -1400,6 +1413,34 @@
     background: var(--bg-input);
     font-size: 12.5px;
     cursor: pointer;
+  }
+
+  .toggle-item-wide {
+    grid-column: 1 / -1;
+    align-items: flex-start;
+  }
+
+  .toggle-item-wide input[type='checkbox'] {
+    margin-top: 3px;
+    flex-shrink: 0;
+  }
+
+  .toggle-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .toggle-copy strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .toggle-copy small {
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
   }
 
   .text-input,

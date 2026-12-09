@@ -33,6 +33,7 @@
       recordMicrophone: false,
       microphoneDeviceId: null,
       showRecordingBorder: true,
+      excludeSelfFromRecording: true,
       displayId: 0,
       codecPreset: 'h264_mp4',
       qualityPreset: '1080p',
@@ -272,6 +273,8 @@
 <style>
   :global(html),
   :global(body) {
+    width: 100%;
+    height: 100%;
     background: #0f172a;
     margin: 0;
     padding: 0;
@@ -279,39 +282,47 @@
   }
 
   .hud-root {
+    position: relative;
     width: 100%;
     height: 100%;
     background: #0f172a;
     display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    padding: 4px;
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
     box-sizing: border-box;
   }
 
   .err-tip {
-    max-width: 96%;
-    padding: 2px 10px;
-    border-radius: 6px;
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 2px;
+    padding: 2px 8px;
+    border-radius: 4px;
     font-size: 11px;
-    background: rgba(200, 30, 30, 0.9);
+    text-align: center;
+    background: rgba(200, 30, 30, 0.94);
     color: #ffffff;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    pointer-events: none;
   }
 
   .pill {
+    width: 100%;
+    height: 100%;
+    min-height: 56px;
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
-    height: 44px;
-    padding: 0 10px 0 12px;
-    border-radius: var(--radius-pill);
-    background: #0f172a;
-    border: 1px solid rgba(148, 163, 184, 0.28);
+    padding: 0 12px;
+    border-radius: 0;
+    background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    box-sizing: border-box;
     white-space: nowrap;
   }
 

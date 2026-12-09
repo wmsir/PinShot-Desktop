@@ -296,6 +296,8 @@ pub struct RecordingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microphone_device_id: Option<String>,
     pub show_recording_border: bool,
+    #[serde(default = "default_true")]
+    pub exclude_self_from_recording: bool,
     pub display_id: u32,
     pub codec_preset: VideoCodecPreset,
     pub quality_preset: VideoQualityPreset,
@@ -315,6 +317,7 @@ impl Default for RecordingConfig {
             record_microphone: false,
             microphone_device_id: None,
             show_recording_border: true,
+            exclude_self_from_recording: true,
             display_id: 0,
             codec_preset: VideoCodecPreset::H264Mp4,
             quality_preset: VideoQualityPreset::Hd1080p,
@@ -1373,6 +1376,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_mic_device_id: Option<String>,
     pub show_recording_border: bool,
+    #[serde(default = "default_true")]
+    pub exclude_self_from_recording: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_capture_region: Option<LastCaptureRegion>,
     pub tool_styles: HashMap<String, ToolStylePreset>,
@@ -1424,6 +1429,7 @@ impl Default for AppSettings {
             recording_microphone: false,
             preferred_mic_device_id: None,
             show_recording_border: true,
+            exclude_self_from_recording: true,
             last_capture_region: None,
             tool_styles: HashMap::new(),
             license_server_url: DEFAULT_LICENSE_SERVER_URL.to_string(),
@@ -1636,7 +1642,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.3.1");
+        assert_eq!(APP_VERSION, "1.3.2");
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
@@ -1835,18 +1841,20 @@ mod tests {
             );
         }
 
-        // Legacy AppSettings JSON missing v1.0.3/v1.1.0 fields populates safe defaults cleanly
+        // Legacy AppSettings JSON missing v1.0.3/v1.1.0/v1.3.2 fields populates safe defaults cleanly
         let legacy: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.3 AppSettings");
         assert!(legacy.show_recording_border);
+        assert!(legacy.exclude_self_from_recording);
         assert!(legacy.preferred_mic_device_id.is_none());
         assert!(legacy.last_capture_region.is_none());
         assert!(legacy.tool_styles.is_empty());
         assert_eq!(legacy.license_server_url, DEFAULT_LICENSE_SERVER_URL);
 
-        // RecordingConfig v1.0.3 defaults & roundtrip
+        // RecordingConfig v1.0.3/v1.3.2 defaults & roundtrip
         let legacy_rec: RecordingConfig =
             serde_json::from_str("{}").expect("legacy RecordingConfig");
         assert!(legacy_rec.show_recording_border);
+        assert!(legacy_rec.exclude_self_from_recording);
         assert!(legacy_rec.microphone_device_id.is_none());
 
         // Full v1.0.3 AppSettings roundtrip with toolStyles + lastCaptureRegion + preferredMicDeviceId
@@ -1877,6 +1885,7 @@ mod tests {
         let json = serde_json::to_string(&settings).expect("serialize v1.0.3 AppSettings");
         assert!(json.contains("\"preferredMicDeviceId\":\"mic-usb-01\""));
         assert!(json.contains("\"showRecordingBorder\":true"));
+        assert!(json.contains("\"excludeSelfFromRecording\":true"));
         assert!(json.contains("\"lastCaptureRegion\""));
         assert!(json.contains("\"toolStyles\""));
         assert!(json.contains("\"licenseServerUrl\":\"https://license.fwpt.cn\""));

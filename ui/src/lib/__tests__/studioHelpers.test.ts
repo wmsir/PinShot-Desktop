@@ -187,6 +187,7 @@ describe('studioHelpers — RepeatLastCapture, v1.0.3 defaults & UpdateCheckResu
   it('ships v1.0.3 AppSettings defaults with strictly unique non-conflicting global hotkeys', () => {
     const st = createDefaultAppSettings();
     expect(st.showRecordingBorder).toBe(true);
+    expect(st.excludeSelfFromRecording).toBe(true);
     expect(st.preferredMicDeviceId).toBeNull();
     expect(st.lastCaptureRegion).toBeNull();
     expect(st.toolStyles).toEqual({});

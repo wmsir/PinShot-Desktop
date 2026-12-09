@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.1）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.2）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
@@ -85,8 +85,8 @@ pinshot-desktop/
 
 | 能力 | 默认内置引擎（`NativeMediaEngine`，零 FFmpeg） | 可选按需 FFmpeg 插件（`FfmpegPluginEngine`） |
 | :--- | :--- | :--- |
-| 全屏 / 任意区域带声音录屏（含暂停/恢复、麦克风切换、实时 5 格 VU 电平表与外置穿透红框） | **内置**：Windows Media Foundation（`IMFSinkWriter` + WASAPI 麦克风枚举/无锁 `AtomicU32` 12Hz RMS 电平/AAC 混流）/ macOS `AVAssetWriter` + `AVCaptureDeviceDiscoverySession` + `AVCaptureAudioDataOutput` 实时电平与 AAC（VideoToolbox 硬编 H.264/H.265）；区域录屏/GIF 自动显示位于录制区外侧的 `recording-border` 穿透边框窗（绝不污染画面像素） | — |
-| 录后 720p 压缩 / H.265 省空间转码 | **内置**：Windows Media Foundation / macOS `AVAssetExportSession` | 支持更多码率/容器参数 |
+| 全屏 / 任意区域带声音录屏（含暂停/恢复、麦克风切换、实时 5 格 VU 电平表、外置穿透红框与**OS 原生防自身入画**） | **内置**：Windows Media Foundation（`IMFSinkWriter` + WASAPI 麦克风枚举/无锁 `AtomicU32` 12Hz RMS 电平/AAC 混流）+ Win32 `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` 原生排除自身控制条、录制边框、主窗与贴图不入画（可在设置切换，且零黑框）；区域录屏/GIF 自动显示位于录制区外侧的 `recording-border` 穿透边框窗（绝不污染画面像素） | — |
+| 录后 720p 压缩 / H.265 省空间转码 | **内置**：Windows Media Foundation（支持 `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` 与 `RGB32`/`ARGB32`/`NV12`/`YUY2`/`IYUV` 自适应解码及动态步幅/媒体类型变更处理）/ macOS `AVAssetExportSession` | 支持更多码率/容器参数 |
 | 任意播放帧封面 PNG 提取 & 选定片段 MP4→GIF | **内置**：原生精准抽帧 + `[startSec, endSec]` 切片 `pinshot_core::gif_encoder` | 支持 2-pass `palettegen` 调色板增强 |
 | 区域直接录制 GIF89a | **内置**：`xcap` 区域采帧 + 纯 Rust `gif_encoder` | — |
 | WebM (VP9) / MOV / MP3 音频提取 / 精准裁剪与 `1.0×/1.5×/2.0×` 倍速 | 引导用户按需启用插件或一键检测本机 FFmpeg | **按需解锁**：支持一键检测本机 PATH/Homebrew/Winget FFmpeg 或 SHA-256 校验导入独立可执行文件，严格子进程隔离 |

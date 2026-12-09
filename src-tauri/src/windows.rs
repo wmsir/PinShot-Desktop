@@ -31,7 +31,49 @@ const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
 pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 540.0;
-pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 72.0;
+pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
+
+/// Returns `true` for floating recording/capture chrome windows that should always stay
+/// invisible in captured MP4/GIF frames while remaining interactive on screen.
+pub fn is_capture_chrome_window(label: &str) -> bool {
+    matches!(
+        label,
+        WINDOW_RECORDER_BAR
+            | WINDOW_GIF_BAR
+            | WINDOW_SCROLL_HUD
+            | WINDOW_RECORDING_BORDER
+            | WINDOW_TOAST
+    )
+}
+
+/// Applies OS-native screen-capture exclusion to a window (`WDA_EXCLUDEFROMCAPTURE` on Windows,
+/// `NSWindowSharingNone` via `set_content_protected` on macOS) so the user can see and click it
+/// while screen recordings and GIF captures omit it completely without drawing a black box.
+pub fn apply_window_capture_exclusion(win: &WebviewWindow, excluded: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = pinshot_platform::set_window_excluded_from_capture(hwnd.0 as isize, excluded);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_content_protected(excluded);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (win, excluded);
+    }
+}
+
+/// Updates capture exclusion across all live PinShot windows: capture chrome windows remain
+/// excluded (`true`), while user-facing windows (`main`, `overlay`, `pin-*`, tools) follow `excluded`.
+pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) {
+    for (label, win) in app.webview_windows() {
+        let should_exclude = is_capture_chrome_window(&label) || excluded;
+        apply_window_capture_exclusion(&win, should_exclude);
+    }
+}
 
 /// Default logical exterior border outset in CSS px so a 3px CSS border stays strictly
 /// outside the recorded interior pixels across 100%/125%/150%/200% DPI displays.
@@ -187,7 +229,7 @@ pub fn prewarm_scroll_hud_window(app: &AppHandle) -> Result<(), String> {
     if app.get_webview_window(WINDOW_SCROLL_HUD).is_some() {
         return Ok(());
     }
-    WebviewWindowBuilder::new(
+    let win = WebviewWindowBuilder::new(
         app,
         WINDOW_SCROLL_HUD,
         WebviewUrl::App("index.html?view=scroll".into()),
@@ -205,6 +247,7 @@ pub fn prewarm_scroll_hud_window(app: &AppHandle) -> Result<(), String> {
     .visible(false)
     .build()
     .map_err(|e| format!("failed to pre-warm scroll HUD window: {e}"))?;
+    apply_window_capture_exclusion(&win, true);
     Ok(())
 }
 
@@ -239,6 +282,7 @@ pub fn open_scroll_hud_for_region(
     // Double-apply position to neutralize Windows mixed-DPI WM_DPICHANGED drift.
     let _ = win.set_position(target_pos);
     let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
     let _ = win.show();
     let _ = app.emit("scroll-hud-updated", true);
     Ok(())
@@ -317,6 +361,12 @@ pub fn hide_overlay_window(app: &AppHandle) {
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        if app
+            .try_state::<AppState>()
+            .is_some_and(|s| s.should_exclude_self_during_recording())
+        {
+            apply_window_capture_exclusion(&win, true);
+        }
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -331,7 +381,13 @@ pub fn hide_main_window(app: &AppHandle) {
 
 /// Creates an independent frameless always-on-top desktop pin window (`pin-*`).
 pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewWindow, String> {
+    let exclude_self = app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.should_exclude_self_during_recording());
     if let Some(existing) = app.get_webview_window(&meta.window_label) {
+        if exclude_self {
+            apply_window_capture_exclusion(&existing, true);
+        }
         let _ = existing.show();
         let _ = existing.set_always_on_top(true);
         return Ok(existing);
@@ -350,6 +406,9 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
         .build()
         .map_err(|e| format!("failed to create pin window '{}': {e}", meta.window_label))?;
 
+    if exclude_self {
+        apply_window_capture_exclusion(&win, true);
+    }
     let _ = win.set_size(PhysicalSize::new(meta.width.max(80), meta.height.max(60)));
     let _ = win.set_position(PhysicalPosition::new(meta.x, meta.y));
     if meta.click_through {
@@ -397,7 +456,14 @@ pub fn open_or_focus_tool_window(
     always_on_top: bool,
     transparent: bool,
 ) -> Result<(), String> {
+    let should_exclude = is_capture_chrome_window(label)
+        || app
+            .try_state::<AppState>()
+            .is_some_and(|s| s.should_exclude_self_during_recording());
     if let Some(win) = app.get_webview_window(label) {
+        if should_exclude {
+            apply_window_capture_exclusion(&win, true);
+        }
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_always_on_top(always_on_top);
@@ -426,6 +492,9 @@ pub fn open_or_focus_tool_window(
     let win = builder
         .build()
         .map_err(|e| format!("failed to open tool window '{label}': {e}"))?;
+    if should_exclude {
+        apply_window_capture_exclusion(&win, true);
+    }
     let _ = win.show();
 
     let _ = app.emit(&format!("{label}-updated"), true);
@@ -440,7 +509,7 @@ pub fn open_recorder_bar_on_display(
     let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDER_BAR) {
         existing
     } else {
-        WebviewWindowBuilder::new(
+        let created = WebviewWindowBuilder::new(
             app,
             WINDOW_RECORDER_BAR,
             WebviewUrl::App("index.html?view=recorder".into()),
@@ -457,7 +526,9 @@ pub fn open_recorder_bar_on_display(
         .focused(false)
         .visible(false)
         .build()
-        .map_err(|e| format!("failed to open recorder bar window: {e}"))?
+        .map_err(|e| format!("failed to open recorder bar window: {e}"))?;
+        apply_window_capture_exclusion(&created, true);
+        created
     };
 
     if let Some(disp) = display {
@@ -479,6 +550,7 @@ pub fn open_recorder_bar_on_display(
         let _ = win.center();
     }
     let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
     let _ = win.show();
     let _ = app.emit(&format!("{WINDOW_RECORDER_BAR}-updated"), true);
     Ok(())
@@ -495,7 +567,7 @@ pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
         "gif",
         "瞬贴 PinShot GIF 录制栏",
         430.0,
-        72.0,
+        56.0,
         false,
         true,
         false,
@@ -619,6 +691,7 @@ pub fn prewarm_toast_window(app: &AppHandle) -> Result<(), String> {
     .build()
     .map_err(|e| format!("failed to pre-warm toast window: {e}"))?;
     let _ = win.set_ignore_cursor_events(true);
+    apply_window_capture_exclusion(&win, true);
     Ok(())
 }
 
@@ -642,7 +715,7 @@ pub fn show_corner_toast(
             encode_query_component(&payload.subtitle),
             encode_query_component(&payload.kind),
         );
-        WebviewWindowBuilder::new(app, WINDOW_TOAST, WebviewUrl::App(url.into()))
+        let created = WebviewWindowBuilder::new(app, WINDOW_TOAST, WebviewUrl::App(url.into()))
             .title("瞬贴 PinShot Toast")
             .inner_size(toast_w_logical, toast_h_logical)
             .decorations(false)
@@ -655,11 +728,14 @@ pub fn show_corner_toast(
             .focusable(false)
             .visible(false)
             .build()
-            .map_err(|e| format!("failed to create toast window: {e}"))?
+            .map_err(|e| format!("failed to create toast window: {e}"))?;
+        apply_window_capture_exclusion(&created, true);
+        created
     };
 
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
 
     if let Ok(Some(monitor)) = win.primary_monitor() {
         let scale = monitor.scale_factor().max(0.5);
@@ -742,7 +818,7 @@ pub fn show_recording_border(
             "index.html?view=recording-border&mode={}&paused=false",
             encode_query_component(mode)
         );
-        WebviewWindowBuilder::new(app, WINDOW_RECORDING_BORDER, WebviewUrl::App(url.into()))
+        let created = WebviewWindowBuilder::new(app, WINDOW_RECORDING_BORDER, WebviewUrl::App(url.into()))
             .title("瞬贴 PinShot 录制区域边框")
             .decorations(false)
             .transparent(true)
@@ -754,7 +830,9 @@ pub fn show_recording_border(
             .focusable(false)
             .visible(false)
             .build()
-            .map_err(|e| format!("failed to create recording border window: {e}"))?
+            .map_err(|e| format!("failed to create recording border window: {e}"))?;
+        apply_window_capture_exclusion(&created, true);
+        created
     };
 
     let target_pos = PhysicalPosition::new(wx, wy);
@@ -765,6 +843,7 @@ pub fn show_recording_border(
     // Re-apply position after size change to neutralize Windows mixed-DPI drift.
     let _ = win.set_position(target_pos);
     let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
     let _ = win.show();
 
     let payload = RecordingBorderPayload {
@@ -929,5 +1008,36 @@ mod tests {
         let (rcx, rcy) = compute_recorder_bar_top_center(&secondary, 675);
         assert_eq!(rcx, 1920 + (2560 - 675) / 2);
         assert_eq!(rcy, 25);
+    }
+
+    #[test]
+    fn capture_chrome_window_classifier_identifies_recording_hud_windows() {
+        for chrome in [
+            WINDOW_RECORDER_BAR,
+            WINDOW_GIF_BAR,
+            WINDOW_SCROLL_HUD,
+            WINDOW_RECORDING_BORDER,
+            WINDOW_TOAST,
+        ] {
+            assert!(
+                is_capture_chrome_window(chrome),
+                "expected '{chrome}' to be classified as capture chrome"
+            );
+        }
+        for normal in [
+            WINDOW_MAIN,
+            WINDOW_OVERLAY,
+            WINDOW_VIDEO_PREVIEW,
+            WINDOW_OCR_RESULT,
+            WINDOW_PAYWALL,
+            "pin-abc123",
+            "",
+        ] {
+            assert!(
+                !is_capture_chrome_window(normal),
+                "expected '{normal}' NOT to be classified as capture chrome"
+            );
+        }
+        assert!((RECORDER_BAR_LOGICAL_HEIGHT - 56.0).abs() < f64::EPSILON);
     }
 }

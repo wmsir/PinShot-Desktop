@@ -391,6 +391,23 @@ pub async fn cancel_scroll_capture(
 
 // --- Cross-Platform Zero-FFmpeg Region GIF Recorder ---
 
+fn restore_self_window_exclusion_if_idle(app: &AppHandle, state: &AppState) {
+    let video_active = state
+        .video_recorder
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    let gif_active = state
+        .gif_recorder
+        .lock()
+        .ok()
+        .is_some_and(|g| g.is_some());
+    if !video_active && !gif_active {
+        state.exclude_self_active.store(false, Ordering::SeqCst);
+        windows::set_self_windows_excluded_for_recording(app, false);
+    }
+}
+
 #[tauri::command]
 pub async fn start_gif_recording(
     app: AppHandle,
@@ -413,8 +430,14 @@ pub async fn start_gif_recording(
     let output_path_str = output_path.to_string_lossy().into_owned();
     let show_border = settings.show_recording_border;
 
+    if settings.exclude_self_from_recording {
+        state.exclude_self_active.store(true, Ordering::SeqCst);
+        windows::set_self_windows_excluded_for_recording(&app, true);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+
     let app_bg = app.clone();
-    let (recorder, border_geom) = tauri::async_runtime::spawn_blocking(move || {
+    let (recorder, border_geom) = match tauri::async_runtime::spawn_blocking(move || {
         let recorder = app_bg
             .state::<AppState>()
             .media_manager
@@ -428,7 +451,17 @@ pub async fn start_gif_recording(
         Ok::<_, String>((recorder, border_geom))
     })
     .await
-    .map_err(|e| format!("启动 GIF 录制线程异常: {e}"))??;
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(err);
+        }
+        Err(err) => {
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(format!("启动 GIF 录制线程异常: {err}"));
+        }
+    };
 
     let initial_state = GifRecordingState {
         status: GifRecordingStatus::Recording,
@@ -467,6 +500,7 @@ pub async fn start_gif_recording(
             *st = GifRecordingState::default();
         }
         windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
         return Err(err);
     }
     Ok(initial_state)
@@ -511,7 +545,7 @@ pub async fn stop_gif_recording(
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     let app_bg = app.clone();
-    let exported = tauri::async_runtime::spawn_blocking(move || {
+    let stop_res = tauri::async_runtime::spawn_blocking(move || {
         let (gif_path, w, h, frame_count) = recorder.stop().map_err(|e| e.to_string())?;
         let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
         let gif_path_str = gif_path.to_string_lossy().into_owned();
@@ -545,8 +579,9 @@ pub async fn stop_gif_recording(
 
         export_media_file_with_policy(&gif_path, "Gif", "gif", &settings, target_path.as_deref())
     })
-    .await
-    .map_err(|e| format!("编码 GIF 线程异常: {e}"))??;
+    .await;
+    restore_self_window_exclusion_if_idle(&app, &state);
+    let exported = stop_res.map_err(|e| format!("编码 GIF 线程异常: {e}"))??;
 
     let _ = app.emit("history-updated", true);
     Ok(exported)
@@ -570,6 +605,7 @@ pub async fn cancel_gif_recording(
     }
     windows::close_window_if_open(&app, windows::WINDOW_GIF_BAR);
     windows::hide_recording_border(&app);
+    restore_self_window_exclusion_if_idle(&app, &state);
     Ok(())
 }
 
@@ -616,6 +652,7 @@ pub async fn start_screen_recording(
                 record_microphone: settings.recording_microphone,
                 microphone_device_id: settings.preferred_mic_device_id.clone(),
                 show_recording_border: settings.show_recording_border,
+                exclude_self_from_recording: settings.exclude_self_from_recording,
                 display_id: resolved_display_id,
                 codec_preset: settings.video_codec_preset,
                 quality_preset: settings.video_quality_preset,
@@ -629,8 +666,14 @@ pub async fn start_screen_recording(
     let output_path_str = output_path.to_string_lossy().into_owned();
     let cfg_bg = cfg.clone();
 
+    if cfg.exclude_self_from_recording {
+        state.exclude_self_active.store(true, Ordering::SeqCst);
+        windows::set_self_windows_excluded_for_recording(&app, true);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+
     let app_bg = app.clone();
-    let (recorder, border_geom, target_display) = tauri::async_runtime::spawn_blocking(move || {
+    let (recorder, border_geom, target_display) = match tauri::async_runtime::spawn_blocking(move || {
         let recorder = app_bg
             .state::<AppState>()
             .media_manager
@@ -663,7 +706,17 @@ pub async fn start_screen_recording(
         Ok::<_, String>((recorder, border_geom, target_display))
     })
     .await
-    .map_err(|e| format!("启动高清录屏线程异常: {e}"))??;
+    {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(err);
+        }
+        Err(err) => {
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(format!("启动高清录屏线程异常: {err}"));
+        }
+    };
 
     let st = RecordingState {
         status: RecordingStatus::Recording,
@@ -704,6 +757,7 @@ pub async fn start_screen_recording(
             *rs = RecordingState::default();
         }
         windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
         return Err(err);
     }
     Ok(st)
@@ -786,7 +840,7 @@ pub async fn stop_screen_recording(
     );
 
     let app_bg = app.clone();
-    let session = tauri::async_runtime::spawn_blocking(move || {
+    let stop_res = tauri::async_runtime::spawn_blocking(move || {
         let probe = recorder.stop().map_err(|e| e.to_string())?;
         let st = app_bg.state::<AppState>();
 
@@ -865,8 +919,9 @@ pub async fn stop_screen_recording(
         }
         Ok::<VideoExportSession, String>(session)
     })
-    .await
-    .map_err(|e| format!("结束录屏线程异常: {e}"))??;
+    .await;
+    restore_self_window_exclusion_if_idle(&app, &state);
+    let session = stop_res.map_err(|e| format!("结束录屏线程异常: {e}"))??;
 
     windows::open_video_preview_window(&app)?;
     let _ = app.emit("history-updated", true);
@@ -892,6 +947,7 @@ pub async fn cancel_screen_recording(
     }
     windows::close_window_if_open(&app, windows::WINDOW_RECORDER_BAR);
     windows::hide_recording_border(&app);
+    restore_self_window_exclusion_if_idle(&app, &state);
     let _ = app.emit(
         "recording-audio-level",
         &AudioLevelPayload {

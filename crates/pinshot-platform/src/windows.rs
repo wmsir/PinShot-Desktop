@@ -24,7 +24,9 @@ use windows::{
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
         },
-        UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos},
+        UI::WindowsAndMessaging::{
+            GetCursorPos, SetCursorPos, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        },
     },
 };
 
@@ -129,6 +131,22 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
 pub fn move_cursor_physical(x: i32, y: i32) -> PlatformResult<()> {
     unsafe { SetCursorPos(x, y) }
         .map_err(|e| PlatformError::Input(format!("SetCursorPos({x}, {y}) failed: {e}")))
+}
+
+/// Excludes (or re-includes) a Win32 window from OS screen capture / recording APIs using
+/// `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+). Never falls back to `WDA_MONITOR`, which
+/// renders an opaque black box in recordings.
+pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    let affinity = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
 }
 
 /// Writes both standard Win32 `CF_DIB` (universal compatibility with WeChat/QQ/Office/Paint/Chrome)

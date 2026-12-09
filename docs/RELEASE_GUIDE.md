@@ -101,9 +101,9 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-> **v1.3.1 补丁说明**：内置应用内离线《隐私政策（v2.2.0）与双清单》及《用户服务协议（v1.3）》阅读器（`LegalDocModal.svelte` + `legalDocs.ts`），首次弹窗/设置页/专业版页不再跳转外部浏览器，同步对齐官网条款文案；授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
+> **v1.3.2 补丁说明**：(1) 录屏 / GIF 默认采用 Win32 `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` 自动排除瞬贴自身控制条、录制边框、主窗口与贴图不入画（零黑框，支持设置开关），同时收紧悬浮录屏/GIF 控制条至 56px 齐边视觉；(2) 修复 Windows Media Foundation 片段转 GIF / 抽帧 / 转码 `0xC00D36B4`（启用视频处理管线并内置 `RGB32`/`ARGB32`/`NV12`/`YUY2`/`IYUV` 纯 Rust 多格式解码与步幅/媒体类型变化处理）。授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
 
-- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.1`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
+- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.2`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。
