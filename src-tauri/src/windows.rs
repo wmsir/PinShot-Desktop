@@ -46,12 +46,41 @@ pub fn is_capture_chrome_window(label: &str) -> bool {
     )
 }
 
+/// Returns `true` for `.transparent(true)` WebView2 windows where Win32
+/// `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` breaks DWM DirectComposition alpha
+/// blending and turns transparent pixels solid opaque black (`#000000`).
+pub fn is_transparent_webview_window(label: &str) -> bool {
+    matches!(
+        label,
+        WINDOW_RECORDING_BORDER | WINDOW_OVERLAY | WINDOW_TOAST
+    ) || label.starts_with("pin-")
+}
+
+/// Returns `true` when `region` covers essentially the entire target monitor (`display`),
+/// in which case spawning an exterior `recording-border` window is unnecessary.
+pub fn is_fullscreen_capture_region(region: RectArea, display: &DisplayTargetInfo) -> bool {
+    if display.width_px == 0 || display.height_px == 0 {
+        return false;
+    }
+    (region.x <= 4
+        && region.y <= 4
+        && region.width.saturating_add(8) >= display.width_px
+        && region.height.saturating_add(8) >= display.height_px)
+        || (region.width >= display.width_px && region.height >= display.height_px)
+}
+
 /// Applies OS-native screen-capture exclusion to a window (`WDA_EXCLUDEFROMCAPTURE` on Windows,
 /// `NSWindowSharingNone` via `set_content_protected` on macOS) so the user can see and click it
 /// while screen recordings and GIF captures omit it completely without drawing a black box.
+///
+/// On Windows, `.transparent(true)` WebView2 windows are intentionally skipped because Win32
+/// `WDA_EXCLUDEFROMCAPTURE` corrupts DirectComposition alpha channels into solid black.
 pub fn apply_window_capture_exclusion(win: &WebviewWindow, excluded: bool) {
     #[cfg(target_os = "windows")]
     {
+        if is_transparent_webview_window(win.label()) {
+            return;
+        }
         if let Ok(hwnd) = win.hwnd() {
             let _ = pinshot_platform::set_window_excluded_from_capture(hwnd.0 as isize, excluded);
         }
@@ -66,12 +95,67 @@ pub fn apply_window_capture_exclusion(win: &WebviewWindow, excluded: bool) {
     }
 }
 
-/// Updates capture exclusion across all live PinShot windows: capture chrome windows remain
-/// excluded (`true`), while user-facing windows (`main`, `overlay`, `pin-*`, tools) follow `excluded`.
+/// Updates capture exclusion across all live PinShot windows:
+/// - Opaque windows (`recorder-bar`, `gif-bar`, `scroll-hud`, `main`, tool windows) receive OS
+///   capture exclusion directly.
+/// - Transparent windows (`recording-border`, `overlay`, `toast`, `pin-*`) use `set_content_protected`
+///   on macOS, and on Windows avoid `WDA_EXCLUDEFROMCAPTURE` (instead temporarily hiding visible
+///   `pin-*` and `toast` windows during recording and restoring hidden pins afterward).
 pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) {
     for (label, win) in app.webview_windows() {
-        let should_exclude = is_capture_chrome_window(&label) || excluded;
-        apply_window_capture_exclusion(&win, should_exclude);
+        if !is_transparent_webview_window(&label) {
+            let should_exclude = is_capture_chrome_window(&label) || excluded;
+            apply_window_capture_exclusion(&win, should_exclude);
+            continue;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let should_exclude = is_capture_chrome_window(&label) || excluded;
+            apply_window_capture_exclusion(&win, should_exclude);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if excluded {
+                if label == WINDOW_TOAST {
+                    let _ = win.hide();
+                } else if label.starts_with("pin-") && win.is_visible().unwrap_or(false) {
+                    let _ = win.hide();
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if let Ok(mut hidden) = st.hidden_pins_for_recording.lock() {
+                            if !hidden.contains(&label) {
+                                hidden.push(label);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if !excluded {
+        let to_restore: Vec<String> = app
+            .try_state::<AppState>()
+            .and_then(|st| {
+                st.hidden_pins_for_recording
+                    .lock()
+                    .ok()
+                    .map(|mut hidden| std::mem::take(&mut *hidden))
+            })
+            .unwrap_or_default();
+        let all_hidden = app
+            .try_state::<AppState>()
+            .is_some_and(|st| st.all_pins_hidden.lock().is_ok_and(|g| *g));
+        if !all_hidden {
+            for label in to_restore {
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.show();
+                    let _ = win.set_always_on_top(true);
+                }
+            }
+        }
     }
 }
 
@@ -701,6 +785,14 @@ pub fn show_corner_toast(
     generation: Arc<AtomicU64>,
     payload: &CornerToastPayload,
 ) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.should_exclude_self_during_recording())
+    {
+        return Ok(());
+    }
+
     let toast_w_logical = 320.0_f64;
     let toast_h_logical = 76.0_f64;
 
@@ -774,6 +866,11 @@ pub fn maybe_show_tray_toast(
     subtitle: &str,
     kind: &str,
 ) {
+    #[cfg(target_os = "windows")]
+    if state.should_exclude_self_during_recording() {
+        return;
+    }
+
     let enabled = state
         .settings
         .lock()
@@ -1039,5 +1136,106 @@ mod tests {
             );
         }
         assert!((RECORDER_BAR_LOGICAL_HEIGHT - 56.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn transparent_webview_window_classifier_protects_windows_dwm_alpha() {
+        for transparent in [
+            WINDOW_RECORDING_BORDER,
+            WINDOW_OVERLAY,
+            WINDOW_TOAST,
+            "pin-abc",
+            "pin-0123456789",
+        ] {
+            assert!(
+                is_transparent_webview_window(transparent),
+                "expected '{transparent}' to be classified as transparent WebView2 window"
+            );
+        }
+        for opaque in [
+            WINDOW_RECORDER_BAR,
+            WINDOW_GIF_BAR,
+            WINDOW_SCROLL_HUD,
+            WINDOW_MAIN,
+            WINDOW_VIDEO_PREVIEW,
+            WINDOW_OCR_RESULT,
+            WINDOW_PAYWALL,
+            "",
+        ] {
+            assert!(
+                !is_transparent_webview_window(opaque),
+                "expected '{opaque}' to be classified as opaque window safe for WDA_EXCLUDEFROMCAPTURE"
+            );
+        }
+    }
+
+    #[test]
+    fn fullscreen_capture_region_detector_skips_exterior_border_on_full_monitor() {
+        let fhd = DisplayTargetInfo {
+            display_id: 1,
+            name: "1080p".to_string(),
+            x: 0,
+            y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale_factor: 1.0,
+            is_default: true,
+        };
+        let qhd = DisplayTargetInfo {
+            display_id: 2,
+            name: "1440p".to_string(),
+            x: 1920,
+            y: 0,
+            width_px: 2560,
+            height_px: 1440,
+            scale_factor: 1.25,
+            is_default: false,
+        };
+
+        assert!(is_fullscreen_capture_region(
+            RectArea {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            &fhd,
+        ));
+        assert!(is_fullscreen_capture_region(
+            RectArea {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            &qhd,
+        ));
+        assert!(is_fullscreen_capture_region(
+            RectArea {
+                x: 2,
+                y: 2,
+                width: 1916,
+                height: 1076,
+            },
+            &fhd,
+        ));
+        assert!(!is_fullscreen_capture_region(
+            RectArea {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600,
+            },
+            &fhd,
+        ));
+        assert!(!is_fullscreen_capture_region(
+            RectArea {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            &qhd,
+        ));
     }
 }

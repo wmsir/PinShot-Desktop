@@ -1112,6 +1112,35 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
     }
   }
 
+  // 10. v1.3.4 Windows DWM alpha-black-screen regression guard
+  // Never call Win32 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) on .transparent(true) WebView2 windows.
+  const tauriWindowsPath = path.join(ROOT, 'src-tauri/src/windows.rs');
+  if (!fs.existsSync(tauriWindowsPath)) {
+    addError(tauriWindowsPath, 1, 'tauri-windows-missing', 'src-tauri/src/windows.rs is missing');
+  } else {
+    const winRsRaw = stripRustComments(readUtf8(tauriWindowsPath));
+    if (!/\bpub\s+fn\s+is_transparent_webview_window\b/.test(winRsRaw)) {
+      addError(
+        tauriWindowsPath,
+        1,
+        'transparent-webview-classifier-missing',
+        'src-tauri/src/windows.rs must define pub fn is_transparent_webview_window(...) to protect Windows DWM alpha composition'
+      );
+    }
+    const exclusionFnMatch =
+      /\bpub\s+fn\s+apply_window_capture_exclusion\b[\s\S]{0,600}set_window_excluded_from_capture/.exec(
+        winRsRaw
+      );
+    if (!exclusionFnMatch || !exclusionFnMatch[0].includes('is_transparent_webview_window')) {
+      addError(
+        tauriWindowsPath,
+        1,
+        'windows-transparent-wda-unguarded',
+        'apply_window_capture_exclusion() must guard set_window_excluded_from_capture with is_transparent_webview_window(...) on Windows'
+      );
+    }
+  }
+
   // 4. Ban <a ... download> / .download = blob download anti-pattern (broken in macOS WKWebView)
   // 5. Ban unfiltered onmousedown={() => startWindowDragging()} swallowing interactive child <button> clicks
   const blobDownloadRe = /<a\b[^>]*\bdownload\b|\b\.download\s*=|setAttribute\s*\(\s*['"]download['"]/g;

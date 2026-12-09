@@ -73,11 +73,6 @@ fn resolve_display_and_all(display_id: Option<u32>) -> (DisplayTargetInfo, Vec<D
     (matched, displays)
 }
 
-fn resolve_display_origin_and_scale(display_id: Option<u32>) -> (i32, i32, f64) {
-    let (matched, _) = resolve_display_and_all(display_id);
-    (matched.x, matched.y, matched.scale_factor)
-}
-
 fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
     state.stop_recording_vu_emitter();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -203,14 +198,18 @@ pub async fn start_scroll_capture(
     if let Some(prev) = prev_session {
         tauri::async_runtime::spawn_blocking(move || prev.cancel());
     }
-    let _ = windows::show_recording_border(
-        &app,
-        target_display.x,
-        target_display.y,
-        region,
-        target_display.scale_factor,
-        "scroll",
-    );
+    if windows::is_fullscreen_capture_region(region, &target_display) {
+        windows::hide_recording_border(&app);
+    } else {
+        let _ = windows::show_recording_border(
+            &app,
+            target_display.x,
+            target_display.y,
+            region,
+            target_display.scale_factor,
+            "scroll",
+        );
+    }
     if let Err(err) =
         windows::open_scroll_hud_for_region(&app, region, &target_display, &all_displays)
     {
@@ -444,7 +443,16 @@ pub async fn start_gif_recording(
             .start_gif_recording(display_id, region, cfg, output_path)
             .map_err(|e| e.to_string())?;
         let border_geom = if show_border {
-            Some(resolve_display_origin_and_scale(display_id))
+            let (matched_display, _) = resolve_display_and_all(display_id);
+            if windows::is_fullscreen_capture_region(region, &matched_display) {
+                None
+            } else {
+                Some((
+                    matched_display.x,
+                    matched_display.y,
+                    matched_display.scale_factor,
+                ))
+            }
         } else {
             None
         };
@@ -486,6 +494,8 @@ pub async fn start_gif_recording(
     }
     if let Some((dx, dy, scale)) = border_geom {
         let _ = windows::show_recording_border(&app, dx, dy, region, scale, "gif");
+    } else {
+        windows::hide_recording_border(&app);
     }
     if let Err(err) = windows::open_gif_bar(&app) {
         let taken = state
@@ -694,6 +704,7 @@ pub async fn start_screen_recording(
             && cfg_bg.show_recording_border
             && cfg_bg.region.width >= 32
             && cfg_bg.region.height >= 32
+            && !windows::is_fullscreen_capture_region(cfg_bg.region, &matched_display)
         {
             Some((
                 matched_display.x,
@@ -741,6 +752,8 @@ pub async fn start_screen_recording(
     }
     if let Some((dx, dy, scale)) = border_geom {
         let _ = windows::show_recording_border(&app, dx, dy, cfg.region, scale, "mp4");
+    } else {
+        windows::hide_recording_border(&app);
     }
     spawn_recording_vu_emitter(&app, &state);
     if let Err(err) = windows::open_recorder_bar_on_display(&app, target_display.as_ref()) {

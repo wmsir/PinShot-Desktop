@@ -101,9 +101,9 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-> **v1.3.3 补丁说明**：修复文字标注点击后焦点丢失无法输入的问题——移除 `blur` 误提交、修复 WebView2/WebKit `textarea` 文本选择与中文输入法（IME `isComposing`）兼容、支持输入中实时切换颜色/字号不失焦、自动高对比底衬、视口边界防裁切、`✓ 确认 / ✕ 取消` 按钮、单击/双击原地二次编辑既有文字标注及 `T` 快捷键。授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
+> **v1.3.4 补丁说明**：修复 Windows 全屏滚动长截图及透明录制边框出现整屏黑屏的 DWM DirectComposition 透明通道回归——Windows 下严禁对透明 WebView2 窗口（`recording-border`、`overlay`、`toast`、`pin-*`）调用 `WDA_EXCLUDEFROMCAPTURE`（仅对不透明窗口启用，并在录制期间自动暂隐/恢复已显示贴图与提示窗）；同时在全屏长截图/GIF/录屏场景下跳过多余的外置 `recording-border` 窗口。授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
 
-- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.3`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
+- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.4`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。

@@ -533,6 +533,8 @@ pub struct AppState {
     pub video_recorder: Mutex<Option<ActiveVideoRecorder>>,
     pub recording_vu_stop: Mutex<Option<Arc<AtomicBool>>>,
     pub exclude_self_active: AtomicBool,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub hidden_pins_for_recording: Mutex<Vec<String>>,
     pub gif_state: Mutex<GifRecordingState>,
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
@@ -627,6 +629,7 @@ impl AppState {
             video_recorder: Mutex::new(None),
             recording_vu_stop: Mutex::new(None),
             exclude_self_active: AtomicBool::new(false),
+            hidden_pins_for_recording: Mutex::new(Vec::new()),
             gif_state: Mutex::new(GifRecordingState::default()),
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
