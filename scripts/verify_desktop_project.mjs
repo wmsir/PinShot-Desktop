@@ -696,13 +696,24 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
       }
     }
     const verMatch = srvRaw.match(/\bexport\s+const\s+SERVER_VERSION\s*=\s*['"]([^'"]+)['"]/);
-    if (workspaceVersion && verMatch && verMatch[1] !== workspaceVersion) {
+    if (!verMatch) {
       addError(
         licenseServerPath,
-        lineNumberAt(srvRaw, verMatch.index),
-        'app-version-mismatch',
-        `server/license_server.mjs SERVER_VERSION='${verMatch[1]}' does not match Cargo workspace version '${workspaceVersion}'`
+        1,
+        'server-version-missing',
+        'server/license_server.mjs must export SERVER_VERSION'
       );
+    } else if (workspaceVersion) {
+      const srvMajorMinor = verMatch[1].split('.').slice(0, 2).join('.');
+      const wsMajorMinor = workspaceVersion.split('.').slice(0, 2).join('.');
+      if (srvMajorMinor !== wsMajorMinor) {
+        addError(
+          licenseServerPath,
+          lineNumberAt(srvRaw, verMatch.index),
+          'server-version-mismatch',
+          `server/license_server.mjs SERVER_VERSION='${verMatch[1]}' major.minor does not match Cargo workspace '${workspaceVersion}'`
+        );
+      }
     }
   }
 
@@ -1028,6 +1039,75 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         1,
         'win32-clipboard-or-cursor-missing',
         'crates/pinshot-platform/src/windows.rs must implement native CF_DIB clipboard with OpenClipboard retry and GetCursorPos multi-monitor detection'
+      );
+    }
+  }
+
+  // 9. v1.3.1 Built-in offline Legal Docs reader guards (zero external browser launch for Privacy Policy / Terms)
+  const legalDocsPath = path.join(ROOT, 'ui/src/lib/legalDocs.ts');
+  if (!fs.existsSync(legalDocsPath)) {
+    addError(legalDocsPath, 1, 'legal-docs-missing', 'ui/src/lib/legalDocs.ts is required for built-in offline legal documents');
+  }
+
+  const legalModalPath = path.join(ROOT, 'ui/src/components/LegalDocModal.svelte');
+  if (!fs.existsSync(legalModalPath)) {
+    addError(legalModalPath, 1, 'legal-modal-missing', 'ui/src/components/LegalDocModal.svelte is required for built-in offline legal reader');
+  } else {
+    const modalRaw = readUtf8(legalModalPath);
+    const extAnchorRe = /<a\b[^>]*\bhref\s*=\s*['"`]?\s*https?:/gi;
+    let am;
+    while ((am = extAnchorRe.exec(modalRaw)) !== null) {
+      addError(
+        legalModalPath,
+        lineNumberAt(modalRaw, am.index),
+        'legal-modal-external-anchor',
+        'LegalDocModal.svelte must NOT contain external <a href="http..."> links; keep legal reading 100% offline in-app'
+      );
+    }
+    const extOpenRe = /\bopenExternalUrl\b/g;
+    let om;
+    while ((om = extOpenRe.exec(modalRaw)) !== null) {
+      addError(
+        legalModalPath,
+        lineNumberAt(modalRaw, om.index),
+        'legal-modal-open-external-banned',
+        'LegalDocModal.svelte must NOT invoke openExternalUrl; cross-references must switch modal tabs in-app'
+      );
+    }
+    const blankTargetRe = /\btarget\s*=\s*['"]_blank['"]/gi;
+    let bm;
+    while ((bm = blankTargetRe.exec(modalRaw)) !== null) {
+      addError(
+        legalModalPath,
+        lineNumberAt(modalRaw, bm.index),
+        'legal-modal-target-blank-banned',
+        'LegalDocModal.svelte must NOT use target="_blank" external navigation'
+      );
+    }
+  }
+
+  const legalEntryComponents = [
+    'ui/src/components/PrivacyConsentModal.svelte',
+    'ui/src/components/SettingsTab.svelte',
+    'ui/src/components/ProMembershipTab.svelte',
+  ];
+  const externalLegalLinkCallRe =
+    /\b(?:onOpenUrl|openExternalUrl)\s*\([^)]*(?:PRIVACY_POLICY_URL|TERMS_OF_SERVICE_URL|PRIVACY_URL|TERMS_URL|pinshot-privacy\.html|pinshot-terms\.html)/g;
+  for (const relComp of legalEntryComponents) {
+    const absComp = path.join(ROOT, relComp);
+    if (!fs.existsSync(absComp)) {
+      addError(absComp, 1, 'legal-entry-component-missing', `Required legal entry component missing: ${relComp}`);
+      continue;
+    }
+    const compRaw = readUtf8(absComp);
+    externalLegalLinkCallRe.lastIndex = 0;
+    let lm;
+    while ((lm = externalLegalLinkCallRe.exec(compRaw)) !== null) {
+      addError(
+        absComp,
+        lineNumberAt(compRaw, lm.index),
+        'legal-external-browser-launch-banned',
+        `${relComp} must open Privacy Policy / Terms via onOpenLegalDoc(...) in-app instead of onOpenUrl/openExternalUrl`
       );
     }
   }

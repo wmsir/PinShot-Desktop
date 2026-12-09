@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.0）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.1）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
@@ -104,4 +104,5 @@ pinshot-desktop/
   - **硬件指纹 + 30 天滚动离线有效期 + 防共享隔离 + 每日滚动备份**：基于操作系统硬件标识计算单向加盐 SHA-256（`hw2-<32hex>`），在线激活签发 30 天滚动离线凭证（启动联网 6 秒后静默心跳续期）；`/api/v1/license/issue` 仅在显式提供 `deviceId` 时签发设备绑定 `offlineToken`，账本写入自动维护 30 天每日滚动备份（`<storeDir>/backups/licenses-YYYY-MM-DD.json`）。
   - **4 档商业方案与 v2 升级承诺**：支持桌面按年（¥18/年 · 3 台）、桌面 v1.x 永久（¥48 · 3 台，v2 大版本 5 折升级）、全平台按年（¥28/年 · 5 台）、全平台 v1.x 永久（¥68 · 5 台，v2 大版本 5 折升级），Webhook 自动发卡与退款即刻撤销，零明文密钥落盘。
 - **真实 Minisign 签名应用内自动更新（`check_for_updates` + `install_app_update`）**：设置页支持主动检测 `https://fwpt.cn/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），并集成 `tauri-plugin-updater`（公钥 `629CC0F0254C48E0`，`createUpdaterArtifacts: true`）实现一键下载验签、安装并重启。
+- **内置离线隐私政策与服务协议阅读器（`v1.3.1`）**：完整《隐私政策（v2.2.0）与双清单》（含 1,000 条本地 OCR 历史检索、默认关闭的个人图床直传与 OS Keyring 凭据保护、7 天全功能免费试用）及《用户服务协议（v1.3）》内嵌于 `ui/src/lib/legalDocs.ts` 与 `ui/src/components/LegalDocModal.svelte`，首次授权弹窗、设置页及专业版页一律应用内离线打开，零外部浏览器跳转。
 - **零遥测与本地诊断**：所有截图、标注、历史、OCR 与转化漏斗计数仅存本地；CrashGuard 仅在本地记录经路径/邮箱/密钥脱敏的异常摘要，供用户主动复制反馈至 `admin@fwpt.cn`。

@@ -148,8 +148,10 @@
   import SettingsTab from '../components/SettingsTab.svelte';
   import ProMembershipTab from '../components/ProMembershipTab.svelte';
   import PrivacyConsentModal from '../components/PrivacyConsentModal.svelte';
+  import LegalDocModal from '../components/LegalDocModal.svelte';
   import OnboardingModal from '../components/OnboardingModal.svelte';
   import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
+  import type { LegalDocTab } from '../lib/legalDocs';
 
   type NavTab = 'launchpad' | 'pins' | 'history' | 'settings' | 'pro';
 
@@ -196,6 +198,7 @@
   let dropActive = $state(false);
   let showShortcutSheet = $state(false);
   let showOnboarding = $state(false);
+  let activeLegalDoc = $state<LegalDocTab | null>(null);
   let stitching = $state(false);
   let exportingPdf = $state(false);
   let indexingOcr = $state(false);
@@ -1854,6 +1857,7 @@
           await withdrawPrivacyConsent();
           consent = await getPrivacyConsent();
         }}
+        onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
         onOpenUrl={openExternalUrl}
       />
     {:else}
@@ -1884,6 +1888,7 @@
           funnelMetrics = await getLocalFunnelMetrics();
           notify('🎉 支付已确认，专业版已自动解锁！');
         }}
+        onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
         onOpenUrl={openExternalUrl}
       />
     {/if}
@@ -1925,7 +1930,14 @@
       showOnboarding = !settings.onboardingCompleted;
     }}
     onDecline={exitApplication}
-    onOpenUrl={openExternalUrl}
+    onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
+  />
+{/if}
+
+{#if activeLegalDoc}
+  <LegalDocModal
+    initialTab={activeLegalDoc}
+    onClose={() => (activeLegalDoc = null)}
   />
 {/if}
 

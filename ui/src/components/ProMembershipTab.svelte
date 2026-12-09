@@ -1,11 +1,10 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import type { LegalDocTab } from '../lib/legalDocs';
   import {
     COMMERCIAL_PLANS,
     FEATURE_TIER_MATRIX,
-    PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
-    TERMS_OF_SERVICE_URL,
     TRIAL_DURATION_DAYS,
     buildPlanCheckoutUrl,
     formatEpochDate,
@@ -50,6 +49,7 @@
     onCopyText?: (text: string) => Promise<void> | void;
     onOrderPaidUnlocked?: (res: InAppOrderStatusResult) => void;
     onPaidDone?: (res: InAppOrderStatusResult) => void;
+    onOpenLegalDoc: (tab: LegalDocTab) => void;
     onOpenUrl: (url: string) => void;
   }
 
@@ -77,6 +77,7 @@
     onCopyText,
     onOrderPaidUnlocked,
     onPaidDone,
+    onOpenLegalDoc,
     onOpenUrl,
   }: Props = $props();
 
@@ -531,18 +532,18 @@
       <button
         type="button"
         class="btn btn-sm btn-secondary"
-        aria-label="查看用户服务协议"
-        onclick={() => onOpenUrl(TERMS_OF_SERVICE_URL)}
+        aria-label="在软件内查看用户服务协议"
+        onclick={() => onOpenLegalDoc('terms')}
       >
-        用户协议 ↗
+        用户协议
       </button>
       <button
         type="button"
         class="btn btn-sm btn-secondary"
-        aria-label="查看隐私政策"
-        onclick={() => onOpenUrl(PRIVACY_POLICY_URL)}
+        aria-label="在软件内查看隐私政策与双清单"
+        onclick={() => onOpenLegalDoc('privacy')}
       >
-        隐私政策 ↗
+        隐私政策
       </button>
     </div>
   </section>

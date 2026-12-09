@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
+  import type { LegalDocTab } from '../lib/legalDocs';
   import { formatUpdateSummary } from '../lib/studioHelpers';
   import {
     APP_DISPLAY_NAME,
@@ -7,9 +8,7 @@
     APP_VERSION,
     DEVELOPER_ENTITY_ICP,
     LANDING_PAGE_URL,
-    PRIVACY_POLICY_URL,
     SUPPORT_EMAIL,
-    TERMS_OF_SERVICE_URL,
     createDefaultImageUploadConfig,
     previewFilenameTemplate,
     type AppSettings,
@@ -67,6 +66,7 @@
     onCopyDiagnostics: () => void;
     onDiagnosticEmailFeedback?: () => void;
     onWithdrawConsent: () => void;
+    onOpenLegalDoc: (tab: LegalDocTab) => void;
     onOpenUrl: (url: string) => void;
   }
 
@@ -102,6 +102,7 @@
     onCopyDiagnostics,
     onDiagnosticEmailFeedback,
     onWithdrawConsent,
+    onOpenLegalDoc,
     onOpenUrl,
   }: Props = $props();
 
@@ -1192,18 +1193,18 @@
       <button
         type="button"
         class="btn btn-secondary"
-        aria-label="查看瞬贴 PinShot 用户服务协议"
-        onclick={() => onOpenUrl(TERMS_OF_SERVICE_URL)}
+        aria-label="在软件内查看瞬贴 PinShot 用户服务协议"
+        onclick={() => onOpenLegalDoc('terms')}
       >
-        用户服务协议 ↗
+        用户服务协议
       </button>
       <button
         type="button"
         class="btn btn-secondary"
-        aria-label="查看隐私政策与双清单"
-        onclick={() => onOpenUrl(PRIVACY_POLICY_URL)}
+        aria-label="在软件内查看隐私政策与双清单"
+        onclick={() => onOpenLegalDoc('privacy')}
       >
-        隐私政策与双清单 ↗
+        隐私政策与双清单
       </button>
       <button
         type="button"

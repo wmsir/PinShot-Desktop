@@ -34,6 +34,8 @@
     type ProFeatureKey,
   } from '../lib/types';
   import ProMembershipTab from '../components/ProMembershipTab.svelte';
+  import LegalDocModal from '../components/LegalDocModal.svelte';
+  import type { LegalDocTab } from '../lib/legalDocs';
 
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
   let metrics = $state<LocalFunnelMetrics>({
@@ -52,6 +54,7 @@
   let syncingAccount = $state(false);
   let refreshingLease = $state(false);
   let notice = $state('');
+  let activeLegalDoc = $state<LegalDocTab | null>(null);
   let autoCloseTimer: ReturnType<typeof setTimeout> | null = null;
 
   function scheduleAutoClose(delayMs: number = 450): void {
@@ -140,7 +143,7 @@
   });
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !activeLegalDoc) {
       e.stopPropagation();
       void closePaywall();
     }
@@ -363,10 +366,18 @@
           void closePaywall();
         }
       }}
+      onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
       onOpenUrl={openExternalUrl}
     />
   </div>
 </div>
+
+{#if activeLegalDoc}
+  <LegalDocModal
+    initialTab={activeLegalDoc}
+    onClose={() => (activeLegalDoc = null)}
+  />
+{/if}
 
 <style>
   .paywall-page {

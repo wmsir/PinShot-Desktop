@@ -101,7 +101,9 @@ npx @tauri-apps/cli@2 signer generate -w ~/.tauri/pinshot-updater.key
 
 ## 5. 发版前 Checklist
 
-- [ ] `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 与 `server/license_server.mjs` 版本号（`1.3.0`）完全一致，`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
+> **v1.3.1 补丁说明**：内置应用内离线《隐私政策（v2.2.0）与双清单》及《用户服务协议（v1.3）》阅读器（`LegalDocModal.svelte` + `legalDocs.ts`），首次弹窗/设置页/专业版页不再跳转外部浏览器，同步对齐官网条款文案；授权服务端 `server/license_server.mjs` 保持 `1.3.0` 无需重发容器。
+
+- [ ] 桌面端 `Cargo.toml`（workspace version）、`src-tauri/tauri.conf.json`、`ui/package.json`、`ui/src/lib/types.ts`、`crates/pinshot-core/src/types.rs` 版本号（`1.3.1`）完全一致，`server/license_server.mjs` 位于同 `1.3.x` 兼容主次版本（`1.3.0`），`DEFAULT_LICENSE_PUBLIC_KEY` 为正式公钥 `59f374e3...`，`plugins.updater.pubkey` 为正式 Minisign 公钥 `629CC0F0254C48E0` 且 `createUpdaterArtifacts: true`。
 - [ ] `node scripts/verify_desktop_project.mjs` 返回 **0 errors, 0 warnings**。
 - [ ] `node --test server/license_server.test.mjs` 100% PASS。
 - [ ] `ci.yml` 全部 4 个任务（前端 + 授权服务端测试 + Ubuntu/Windows/macOS Rust 测试与 Clippy）100% GREEN。

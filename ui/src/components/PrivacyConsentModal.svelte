@@ -1,14 +1,13 @@
 <script lang="ts">
+  import type { LegalDocTab } from '../lib/legalDocs';
+
   interface Props {
     onAccept: () => void;
     onDecline: () => void;
-    onOpenUrl: (url: string) => void;
+    onOpenLegalDoc: (tab: LegalDocTab) => void;
   }
 
-  let { onAccept, onDecline, onOpenUrl }: Props = $props();
-
-  const PRIVACY_URL = 'https://fwpt.cn/pinshot-privacy.html';
-  const TERMS_URL = 'https://fwpt.cn/pinshot-terms.html';
+  let { onAccept, onDecline, onOpenLegalDoc }: Props = $props();
 </script>
 
 <div class="scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 隐私与使用协议确认">
@@ -34,7 +33,7 @@
           <strong>零第三方统计 SDK：</strong>不接入广告、画像或遥测 SDK；基础使用计数仅保存在本地配置文件中，可随时清除。
         </li>
         <li>
-          <strong>按需系统权限：</strong>仅在您主动触发对应功能时使用录屏/辅助功能/麦克风权限，下载目录自动保存开关默认关闭，支持随时撤回同意。
+          <strong>按需系统权限与自动 7 天体验：</strong>仅在您主动触发对应功能时使用录屏/辅助功能/麦克风权限，可选自带图床默认关闭；同意后自动开启 7 天全功能免费体验（免绑卡、绝不自动扣费），支持随时在软件内查阅协议或撤回同意。
         </li>
       </ul>
 
@@ -42,18 +41,18 @@
         <button
           type="button"
           class="link-btn"
-          aria-label="在浏览器中查看完整隐私政策与双清单"
-          onclick={() => onOpenUrl(PRIVACY_URL)}
+          aria-label="在软件内查看完整隐私政策与双清单"
+          onclick={() => onOpenLegalDoc('privacy')}
         >
-          《瞬贴 PinShot 隐私政策与信息清单》 ↗
+          《瞬贴 PinShot 隐私政策与双清单》
         </button>
         <button
           type="button"
           class="link-btn"
-          aria-label="在浏览器中查看瞬贴 PinShot 用户服务协议"
-          onclick={() => onOpenUrl(TERMS_URL)}
+          aria-label="在软件内查看瞬贴 PinShot 用户服务协议"
+          onclick={() => onOpenLegalDoc('terms')}
         >
-          《用户服务协议》 ↗
+          《用户服务协议》
         </button>
       </div>
     </div>

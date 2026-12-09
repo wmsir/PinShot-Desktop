@@ -1,4 +1,4 @@
-# 瞬贴 PinShot 桌面版 (`v1.3.0`) — Windows / macOS 原生截图、置顶贴图、全文搜字、图床直传、操作手册与高清录屏工具
+# 瞬贴 PinShot 桌面版 (`v1.3.1`) — Windows / macOS 原生截图、置顶贴图、全文搜字、图床直传、操作手册与高清录屏工具
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具，采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **FWPT.CN** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，用户协议：[fwpt.cn/pinshot-terms.html](https://fwpt.cn/pinshot-terms.html)，客服与退款协助：`admin@fwpt.cn`）。
 
@@ -36,6 +36,7 @@
   - **全平台通享 · 按年订阅（`¥28 / 年` · 最多 5 台设备）**：Windows / macOS / 鸿蒙多端通享。
   - **全平台通享 · v1.x 永久买断（`¥68` · 最多 5 台设备）**：Windows / macOS / 鸿蒙全平台 v1.x 永久通享，未来 v2 大版本老用户享 5 折优惠升级。
 - **30 天离线可用 + 应用内一键更新**：激活后支持最长 30 天离线使用，联网自动静默续期，并支持设置页一键检测、下载校验与安装新版本。
+- **内置离线隐私政策与服务协议阅读器（`v1.3.1`）**：首次隐私授权弹窗、设置页「关于与合规」及专业版页可直接离线阅读完整《隐私政策（v2.2.0）与双清单》和《用户服务协议（v1.3）》，无需跳转外部浏览器。
 
 ## 工程结构
 
