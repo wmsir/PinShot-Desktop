@@ -14,8 +14,9 @@ pub const DEFAULT_LICENSE_SERVER_URL: &str = "https://fwpt.cn/pinshot-api";
 pub const DEFAULT_FWPT_AUTH_ISSUER: &str = "https://fwpt.cn/auth";
 pub const DEFAULT_FWPT_CLIENT_ID: &str = "pinshot-desktop";
 
-pub const DEFAULT_LIFETIME_PRICE_LABEL: &str = "¥48";
-pub const DEFAULT_YEARLY_PRICE_LABEL: &str = "¥18 / 年";
+pub const DEFAULT_LIFETIME_PRICE_LABEL: &str = "¥30";
+pub const DEFAULT_YEARLY_PRICE_LABEL: &str = "¥11 / 年";
+pub const AUTO_UPGRADE_LIFETIME_YEARS: u32 = 3;
 pub const TRIAL_DURATION_DAYS: u32 = 7;
 pub const TRIAL_DURATION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const DEFAULT_FREE_PIN_LIMIT: u32 = 5;
@@ -873,6 +874,10 @@ pub struct EntitlementStatus {
     pub license_id: String,
     pub free_pin_limit: u32,
     pub verified_by_signature: bool,
+    pub duration_years: u32,
+    pub cumulative_years: u32,
+    pub auto_upgraded_to_lifetime: bool,
+    pub auto_upgrade_threshold_years: u32,
     pub trial: TrialStatus,
 }
 
@@ -897,6 +902,10 @@ impl Default for EntitlementStatus {
             license_id: String::new(),
             free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
             verified_by_signature: false,
+            duration_years: 0,
+            cumulative_years: 0,
+            auto_upgraded_to_lifetime: false,
+            auto_upgrade_threshold_years: AUTO_UPGRADE_LIFETIME_YEARS,
             trial: TrialStatus::default(),
         }
     }
@@ -940,6 +949,13 @@ pub struct AccountLicenseSummary {
     pub active_devices_count: u32,
     pub remaining_unbinds_30d: u32,
     pub max_unbinds_30d: u32,
+    pub duration_years: u32,
+    pub duration_days: u32,
+    pub cumulative_years: u32,
+    pub auto_upgraded_to_lifetime: bool,
+    pub first_activated_at: u64,
+    pub start_on_first_activation: bool,
+    pub merged_into_license_id: String,
     pub devices: Vec<AccountDeviceBinding>,
 }
 
@@ -1645,7 +1661,10 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.3.6");
+        assert_eq!(APP_VERSION, "1.4.0");
+        assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
+        assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
+        assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
@@ -1978,6 +1997,13 @@ mod tests {
             active_devices_count: 1,
             remaining_unbinds_30d: 2,
             max_unbinds_30d: 2,
+            duration_years: 0,
+            duration_days: 0,
+            cumulative_years: 3,
+            auto_upgraded_to_lifetime: true,
+            first_activated_at: 1_765_000_000_000,
+            start_on_first_activation: false,
+            merged_into_license_id: String::new(),
             devices: vec![AccountDeviceBinding {
                 device_id_hash: "a".repeat(64),
                 device_id_masked: "***beef".to_string(),
@@ -2035,9 +2061,9 @@ mod tests {
 
         let order = InAppOrderSnapshot {
             order_id: "ORD-20261208-AB12CD".to_string(),
-            plan_id: "desktop_lifetime".to_string(),
-            plan_name: "桌面版 · v1.x 永久买断".to_string(),
-            amount_yuan: "48".to_string(),
+            plan_id: "pro_lifetime".to_string(),
+            plan_name: "专业版 · 永久买断".to_string(),
+            amount_yuan: "30".to_string(),
             pay_channel: "wechat".to_string(),
             status: "pending".to_string(),
             guest_access_token: "tok_guest_123".to_string(),
@@ -2047,7 +2073,8 @@ mod tests {
         };
         let order_json = serde_json::to_string(&order).expect("serialize InAppOrderSnapshot");
         assert!(order_json.contains("\"guestAccessToken\":\"tok_guest_123\""));
-        assert!(order_json.contains("\"amountYuan\":\"48\""));
+        assert!(order_json.contains("\"planId\":\"pro_lifetime\""));
+        assert!(order_json.contains("\"amountYuan\":\"30\""));
         let order_dec: InAppOrderSnapshot =
             serde_json::from_str(&order_json).expect("deserialize InAppOrderSnapshot");
         assert_eq!(order_dec, order);
@@ -2208,6 +2235,83 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ProFeatureKey::GuideExport).unwrap(),
             "\"guide_export\""
+        );
+    }
+
+    #[test]
+    fn v140_multi_year_and_auto_upgrade_entitlement_dtos_roundtrip_and_backcompat() {
+        // Legacy v1.3 JSON missing v1.4 fields deserializes with safe defaults
+        let legacy_ent: EntitlementStatus =
+            serde_json::from_str("{\"isPro\":true,\"tier\":\"pro_yearly\"}")
+                .expect("legacy EntitlementStatus");
+        assert!(legacy_ent.is_pro);
+        assert_eq!(legacy_ent.tier, EntitlementTier::ProYearly);
+        assert_eq!(legacy_ent.duration_years, 0);
+        assert_eq!(legacy_ent.cumulative_years, 0);
+        assert!(!legacy_ent.auto_upgraded_to_lifetime);
+        assert_eq!(
+            legacy_ent.auto_upgrade_threshold_years,
+            AUTO_UPGRADE_LIFETIME_YEARS
+        );
+
+        let legacy_lic: AccountLicenseSummary =
+            serde_json::from_str("{\"licenseId\":\"LIC-OLD-1\",\"status\":\"active\"}")
+                .expect("legacy AccountLicenseSummary");
+        assert_eq!(legacy_lic.license_id, "LIC-OLD-1");
+        assert_eq!(legacy_lic.duration_years, 0);
+        assert_eq!(legacy_lic.duration_days, 0);
+        assert_eq!(legacy_lic.cumulative_years, 0);
+        assert!(!legacy_lic.auto_upgraded_to_lifetime);
+        assert_eq!(legacy_lic.first_activated_at, 0);
+        assert!(!legacy_lic.start_on_first_activation);
+        assert!(legacy_lic.merged_into_license_id.is_empty());
+
+        // v1.4 camelCase serialization & roundtrip
+        let ent = EntitlementStatus {
+            is_pro: true,
+            tier: EntitlementTier::ProLifetime,
+            duration_years: 3,
+            cumulative_years: 3,
+            auto_upgraded_to_lifetime: true,
+            auto_upgrade_threshold_years: AUTO_UPGRADE_LIFETIME_YEARS,
+            ..EntitlementStatus::default()
+        };
+        let ent_json = serde_json::to_string(&ent).expect("serialize v1.4 EntitlementStatus");
+        assert!(ent_json.contains("\"durationYears\":3"));
+        assert!(ent_json.contains("\"cumulativeYears\":3"));
+        assert!(ent_json.contains("\"autoUpgradedToLifetime\":true"));
+        assert!(ent_json.contains("\"autoUpgradeThresholdYears\":3"));
+        assert_eq!(
+            serde_json::from_str::<EntitlementStatus>(&ent_json)
+                .expect("roundtrip EntitlementStatus"),
+            ent
+        );
+
+        let lic = AccountLicenseSummary {
+            license_id: "LIC-2026-MULTI".to_string(),
+            tier: EntitlementTier::ProYearly,
+            status: "unactivated".to_string(),
+            duration_years: 2,
+            duration_days: 730,
+            cumulative_years: 2,
+            auto_upgraded_to_lifetime: false,
+            first_activated_at: 1_766_000_000_000,
+            start_on_first_activation: true,
+            merged_into_license_id: "LIC-2026-PRIMARY".to_string(),
+            ..AccountLicenseSummary::default()
+        };
+        let lic_json = serde_json::to_string(&lic).expect("serialize v1.4 AccountLicenseSummary");
+        assert!(lic_json.contains("\"durationYears\":2"));
+        assert!(lic_json.contains("\"durationDays\":730"));
+        assert!(lic_json.contains("\"cumulativeYears\":2"));
+        assert!(lic_json.contains("\"autoUpgradedToLifetime\":false"));
+        assert!(lic_json.contains("\"firstActivatedAt\":1766000000000"));
+        assert!(lic_json.contains("\"startOnFirstActivation\":true"));
+        assert!(lic_json.contains("\"mergedIntoLicenseId\":\"LIC-2026-PRIMARY\""));
+        assert_eq!(
+            serde_json::from_str::<AccountLicenseSummary>(&lic_json)
+                .expect("roundtrip AccountLicenseSummary"),
+            lic
         );
     }
 }

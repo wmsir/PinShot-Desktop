@@ -13,8 +13,8 @@ describe('Built-in Offline Legal Docs Reader (v1.3.1)', () => {
     expect(PRIVACY_POLICY_VERSION).toBe('2.0.0');
     expect(LEGAL_DOCS.privacy.version).toBe('v2.2.0');
     expect(LEGAL_DOCS.privacy.effectiveDate).toBe('2026年12月9日');
-    expect(LEGAL_DOCS.terms.version).toBe('v1.3');
-    expect(LEGAL_DOCS.terms.effectiveDate).toBe('2026年12月9日');
+    expect(LEGAL_DOCS.terms.version).toBe('v1.4');
+    expect(LEGAL_DOCS.terms.effectiveDate).toBe('2026年12月10日');
 
     const collectedSec = PRIVACY_POLICY_DOC.sections.find((s) => s.id === 'privacy-collected');
     expect(collectedSec?.table?.headers).toHaveLength(7);
@@ -26,7 +26,7 @@ describe('Built-in Offline Legal Docs Reader (v1.3.1)', () => {
 
     const plansSec = TERMS_OF_SERVICE_DOC.sections.find((s) => s.id === 'terms-plans');
     expect(plansSec?.table?.headers).toHaveLength(4);
-    expect(plansSec?.table?.rows).toHaveLength(4);
+    expect(plansSec?.table?.rows).toHaveLength(2);
 
     const privacyText = serializeDoc(PRIVACY_POLICY_DOC);
     expect(privacyText).toContain('1,000 条');
@@ -38,6 +38,10 @@ describe('Built-in Offline Legal Docs Reader (v1.3.1)', () => {
 
     const termsText = serializeDoc(TERMS_OF_SERVICE_DOC);
     expect(termsText).toContain('同时 5 张');
+    expect(termsText).toContain('¥30');
+    expect(termsText).toContain('¥11 / 年');
+    expect(termsText).toContain('买满 3 年自动升级永久');
+    expect(termsText).toContain('首次激活起算');
     expect(termsText).toContain('7 天无理由退款');
     expect(termsText).toContain('24 小时内');
     expect(termsText).toContain('5 折优惠升级');

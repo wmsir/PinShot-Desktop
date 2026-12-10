@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.3.6';
+export const APP_VERSION = '1.4.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -18,8 +18,9 @@ export const DEFAULT_LICENSE_SERVER_URL = 'https://fwpt.cn/pinshot-api';
 export const DEFAULT_FWPT_AUTH_ISSUER = 'https://fwpt.cn/auth';
 export const DEFAULT_FWPT_CLIENT_ID = 'pinshot-desktop';
 
-export const DEFAULT_LIFETIME_PRICE_LABEL = '¥48';
-export const DEFAULT_YEARLY_PRICE_LABEL = '¥18 / 年';
+export const DEFAULT_LIFETIME_PRICE_LABEL = '¥30';
+export const DEFAULT_YEARLY_PRICE_LABEL = '¥11 / 年';
+export const AUTO_UPGRADE_LIFETIME_YEARS = 3;
 export const TRIAL_DURATION_DAYS = 7;
 export const DEFAULT_FREE_PIN_LIMIT = 5;
 export const DEFAULT_MAX_SCROLL_HEIGHT_PX = 16000;
@@ -459,6 +460,10 @@ export interface EntitlementStatus {
   accountEmail: string;
   boundDevicesCount: number;
   maxDevices: number;
+  durationYears: number;
+  cumulativeYears: number;
+  autoUpgradedToLifetime: boolean;
+  autoUpgradeThresholdYears: number;
 }
 
 export interface FwptAccountProfile {
@@ -493,6 +498,13 @@ export interface AccountLicenseSummary {
   activeDevicesCount: number;
   remainingUnbinds30d: number;
   maxUnbinds30d: number;
+  durationYears?: number;
+  durationDays?: number;
+  cumulativeYears?: number;
+  autoUpgradedToLifetime?: boolean;
+  firstActivatedAt?: number;
+  startOnFirstActivation?: boolean;
+  mergedIntoLicenseId?: string;
   devices: AccountDeviceBinding[];
 }
 
@@ -536,13 +548,15 @@ export interface InAppOrderStatusResult {
 }
 
 export interface CommercialPlanSpec {
-  id: 'desktop_yearly' | 'desktop_lifetime' | 'all_yearly' | 'all_lifetime';
+  id: 'pro_yearly' | 'pro_lifetime';
   name: string;
   priceLabel: string;
   priceFen: number;
   tier: 'pro_yearly' | 'pro_lifetime';
   planScope: 'desktop' | 'all_platforms';
   maxDevices: number;
+  durationYears?: number;
+  autoUpgradeThresholdYears?: number;
   badge?: string;
   featured?: boolean;
   v2UpgradePolicy?: string;
@@ -551,49 +565,31 @@ export interface CommercialPlanSpec {
 
 export const COMMERCIAL_PLANS: readonly CommercialPlanSpec[] = [
   {
-    id: 'desktop_yearly',
-    name: '桌面版 · 按年订阅',
-    priceLabel: '¥18 / 年',
-    priceFen: 1800,
-    tier: 'pro_yearly',
-    planScope: 'desktop',
-    maxDevices: 3,
-    desc: '支持最多 3 台 Windows / macOS 电脑，解锁全部专业功能，到期自动回退免费版。',
-  },
-  {
-    id: 'desktop_lifetime',
+    id: 'pro_lifetime',
     name: '永久买断版',
-    priceLabel: '¥48',
-    priceFen: 4800,
+    priceLabel: '¥30',
+    priceFen: 3000,
     tier: 'pro_lifetime',
     planScope: 'desktop',
     maxDevices: 3,
-    badge: '最受欢迎',
+    durationYears: 0,
+    badge: '推荐 · 最划算',
     featured: true,
-    v2UpgradePolicy: 'v1.x 永久使用 · 未来 v2 大版本老用户享 5 折升级',
-    desc: '一次买断，覆盖 v1.x 全系列更新，支持最多 3 台 Windows / macOS 电脑，断网可用 30 天。',
+    v2UpgradePolicy: 'v1.x 永久免费更新 · 未来 v2 大版本老用户享 5 折优惠升级',
+    desc: '一次买断永久使用（比连买 3 年立省 ¥3），最多支持 3 台电脑，断网可用 30 天。',
   },
   {
-    id: 'all_yearly',
-    name: '全平台 · 按年订阅',
-    priceLabel: '¥28 / 年',
-    priceFen: 2800,
+    id: 'pro_yearly',
+    name: '按年订阅版',
+    priceLabel: '¥11 / 年',
+    priceFen: 1100,
     tier: 'pro_yearly',
-    planScope: 'all_platforms',
-    maxDevices: 5,
-    desc: '覆盖 Windows / macOS + 鸿蒙 PC，最多绑定 5 台个人设备，支持自助远程换机。',
-  },
-  {
-    id: 'all_lifetime',
-    name: '全平台 · 永久买断版',
-    priceLabel: '¥68',
-    priceFen: 6800,
-    tier: 'pro_lifetime',
-    planScope: 'all_platforms',
-    maxDevices: 5,
-    badge: '跨端 5 台',
-    v2UpgradePolicy: 'v1.x 永久使用 · 未来 v2 大版本老用户享 5 折升级',
-    desc: '一次买断覆盖 Windows / macOS + 鸿蒙 PC 最多 5 台设备，含 v1.x 全部更新与自助换机。',
+    planScope: 'desktop',
+    maxDevices: 3,
+    durationYears: 1,
+    autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
+    badge: '满 3 年自动永久',
+    desc: '每年仅需 ¥11，最多支持 3 台电脑；续费或叠加 1 年/2 年/3 年激活码累计满 3 年自动升级为永久专业版，绝不自动续扣。',
   },
 ];
 
@@ -1043,6 +1039,10 @@ export function createDefaultEntitlementStatus(): EntitlementStatus {
     accountEmail: '',
     boundDevicesCount: 0,
     maxDevices: 0,
+    durationYears: 0,
+    cumulativeYears: 0,
+    autoUpgradedToLifetime: false,
+    autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
   };
 }
 

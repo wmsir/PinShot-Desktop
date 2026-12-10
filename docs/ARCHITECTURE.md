@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.3.6）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.4.0）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
@@ -102,7 +102,7 @@ pinshot-desktop/
 - **Ed25519 离线授权、免登录访客下单与 FWPT 账号绑定（`server/license_server.mjs`，`https://fwpt.cn/pinshot-api`）**：
   - **免登录应用内下单与自动轮询激活**：支持 `create_in_app_order` + `poll_in_app_order_status` 在应用内零登录创建微信/支付宝订单，凭一次性 `guestAccessToken`（`X-Order-Token`）轮询确认并在支付完成后自动激活本机；也支持本机回环回调完成 FWPT 账号登录、归集独立授权码与远程解绑旧设备。
   - **硬件指纹 + 30 天滚动离线有效期 + 防共享隔离 + 每日滚动备份**：基于操作系统硬件标识计算单向加盐 SHA-256（`hw2-<32hex>`），在线激活签发 30 天滚动离线凭证（启动联网 6 秒后静默心跳续期）；`/api/v1/license/issue` 仅在显式提供 `deviceId` 时签发设备绑定 `offlineToken`，账本写入自动维护 30 天每日滚动备份（`<storeDir>/backups/licenses-YYYY-MM-DD.json`）。
-  - **4 档商业方案与 v2 升级承诺**：支持桌面按年（¥18/年 · 3 台）、桌面 v1.x 永久（¥48 · 3 台，v2 大版本 5 折升级）、全平台按年（¥28/年 · 5 台）、全平台 v1.x 永久（¥68 · 5 台，v2 大版本 5 折升级），Webhook 自动发卡与退款即刻撤销，零明文密钥落盘。
+  - **统一 2 档商业方案 + 满 3 年自动升级永久**：支持专业版按年订阅（`¥11 / 年` · 3 台电脑，续费或叠加 1/2/3 年激活码累计满 **3 年**自动升级永久，绝不自动续扣）与专业版永久买断（`¥30` · 3 台电脑，含全部 v1.x 更新，未来 v2 大版本 5 折升级），向下兼容旧版客户端历史方案 ID，支持管理后台 1/2/3 年/永久/自定义时长及 1–50 枚批量激活码生成（默认首次激活起算），Webhook 自动发卡与退款精准回退，零明文密钥落盘。
 - **真实 Minisign 签名应用内自动更新（`check_for_updates` + `install_app_update`）**：设置页支持主动检测 `https://fwpt.cn/downloads/pinshot-desktop/latest.json`（严格 SemVer 比较），并集成 `tauri-plugin-updater`（公钥 `629CC0F0254C48E0`，`createUpdaterArtifacts: true`）实现一键下载验签、安装并重启。
-- **内置离线隐私政策与服务协议阅读器（`v1.3.1`）**：完整《隐私政策（v2.2.0）与双清单》（含 1,000 条本地 OCR 历史检索、默认关闭的个人图床直传与 OS Keyring 凭据保护、7 天全功能免费试用）及《用户服务协议（v1.3）》内嵌于 `ui/src/lib/legalDocs.ts` 与 `ui/src/components/LegalDocModal.svelte`，首次授权弹窗、设置页及专业版页一律应用内离线打开，零外部浏览器跳转。
+- **内置离线隐私政策与服务协议阅读器**：完整《隐私政策（v2.2.0）与双清单》（含 1,000 条本地 OCR 历史检索、默认关闭的个人图床直传与 OS Keyring 凭据保护、7 天全功能免费试用）及《用户服务协议（v1.4）》内嵌于 `ui/src/lib/legalDocs.ts` 与 `ui/src/components/LegalDocModal.svelte`，首次授权弹窗、设置页及专业版页一律应用内离线打开，零外部浏览器跳转。
 - **零遥测与本地诊断**：所有截图、标注、历史、OCR 与转化漏斗计数仅存本地；CrashGuard 仅在本地记录经路径/邮箱/密钥脱敏的异常摘要，供用户主动复制反馈至 `admin@fwpt.cn`。

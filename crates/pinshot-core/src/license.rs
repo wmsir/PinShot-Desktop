@@ -3,8 +3,8 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    EntitlementStatus, EntitlementTier, ProFeatureKey, TrialStatus, DEFAULT_FREE_PIN_LIMIT,
-    TRIAL_DURATION_MS,
+    EntitlementStatus, EntitlementTier, ProFeatureKey, TrialStatus, AUTO_UPGRADE_LIFETIME_YEARS,
+    DEFAULT_FREE_PIN_LIMIT, TRIAL_DURATION_MS,
 };
 
 pub const LICENSE_PREFIX: &str = "PINSHOT1";
@@ -37,6 +37,12 @@ pub struct LicensePayload {
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub licensee_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_years: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_years: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_upgraded_to_lifetime: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +277,25 @@ pub fn resolve_entitlement(
                 } else {
                     lic.payload.expires_at
                 };
+                let (duration_years, cumulative_years, auto_upgraded_to_lifetime) =
+                    match lic.payload.tier {
+                        EntitlementTier::ProYearly => {
+                            let dur = lic.payload.duration_years.unwrap_or(1);
+                            let cum = lic.payload.cumulative_years.unwrap_or(dur.max(1));
+                            (dur, cum, false)
+                        }
+                        EntitlementTier::ProLifetime => {
+                            let upgraded = lic.payload.auto_upgraded_to_lifetime.unwrap_or(false);
+                            let cum = lic.payload.cumulative_years.unwrap_or(if upgraded {
+                                AUTO_UPGRADE_LIFETIME_YEARS
+                            } else {
+                                0
+                            });
+                            let dur = lic.payload.duration_years.unwrap_or(0);
+                            (dur, cum, upgraded)
+                        }
+                        EntitlementTier::Free | EntitlementTier::ProTrial => (0, 0, false),
+                    };
                 return EntitlementStatus {
                     is_pro: true,
                     tier: lic.payload.tier,
@@ -290,6 +315,10 @@ pub fn resolve_entitlement(
                     license_id: lic.payload.license_id.clone(),
                     free_pin_limit: DEFAULT_FREE_PIN_LIMIT,
                     verified_by_signature: true,
+                    duration_years,
+                    cumulative_years,
+                    auto_upgraded_to_lifetime,
+                    auto_upgrade_threshold_years: AUTO_UPGRADE_LIFETIME_YEARS,
                     trial,
                     ..EntitlementStatus::default()
                 };
@@ -377,6 +406,9 @@ mod tests {
             max_devices: None,
             device_id: Some("dev-abc".to_string()),
             licensee_hint: None,
+            duration_years: None,
+            cumulative_years: None,
+            auto_upgraded_to_lifetime: None,
         };
         let token = sign_test_token(&signing_key, &lifetime_payload);
         let verified = verify_license_token(&token, &pubkey, "dev-abc", now).expect("valid");
@@ -403,6 +435,9 @@ mod tests {
             max_devices: None,
             device_id: None,
             licensee_hint: None,
+            duration_years: None,
+            cumulative_years: None,
+            auto_upgraded_to_lifetime: None,
         };
         let bad_token = sign_test_token(&signing_key, &bad_yearly);
         assert!(verify_license_token(&bad_token, &pubkey, "dev-abc", now).is_err());
@@ -446,6 +481,9 @@ mod tests {
             max_devices: None,
             device_id: None,
             licensee_hint: None,
+            duration_years: None,
+            cumulative_years: None,
+            auto_upgraded_to_lifetime: None,
         };
         let yr_token = sign_test_token(&signing_key, &yearly_payload);
         let yr_verified = verify_license_token(&yr_token, &pubkey, "dev-1", t0 + 1000).unwrap();
@@ -471,6 +509,9 @@ mod tests {
             max_devices: None,
             device_id: None,
             licensee_hint: None,
+            duration_years: None,
+            cumulative_years: None,
+            auto_upgraded_to_lifetime: None,
         };
         let lt_verified = verify_license_token(
             &sign_test_token(&signing_key, &lt_payload),
@@ -509,6 +550,9 @@ mod tests {
             max_devices: Some(5),
             device_id: Some("hw2-0123456789abcdef0123456789abcdef".to_string()),
             licensee_hint: None,
+            duration_years: None,
+            cumulative_years: None,
+            auto_upgraded_to_lifetime: None,
         };
         let tok = sign_test_token(&signing_key, &leased_lifetime);
 
@@ -554,5 +598,126 @@ mod tests {
         .expect_err("expired lease must fail");
         assert!(expired_err.contains("30 天"));
         assert!(!expired_err.contains("租约"));
+    }
+
+    #[test]
+    fn multi_year_yearly_progress_3yr_auto_lifetime_and_legacy_token_backcompat() {
+        let signing_key = SigningKey::from_bytes(&[88u8; 32]);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        let now = 1_766_000_000_000u64;
+
+        // 1) 1-year and 2-year ProYearly tokens propagate durationYears & cumulativeYears
+        let yr1_payload = LicensePayload {
+            license_id: "LIC-YR-1Y".to_string(),
+            product_id: "cn.fwpt.pinshot.pro.yearly".to_string(),
+            tier: EntitlementTier::ProYearly,
+            issued_at: now,
+            expires_at: now + 365 * 86_400_000,
+            lease_expires_at: now + 30 * 86_400_000,
+            plan_scope: Some("desktop".to_string()),
+            account_id: None,
+            max_devices: Some(3),
+            device_id: Some("dev-1".to_string()),
+            licensee_hint: None,
+            duration_years: Some(1),
+            cumulative_years: Some(1),
+            auto_upgraded_to_lifetime: None,
+        };
+        let yr1_ver = verify_license_token(
+            &sign_test_token(&signing_key, &yr1_payload),
+            &pubkey,
+            "dev-1",
+            now + 1000,
+        )
+        .expect("1y token");
+        let yr1_ent = resolve_entitlement(Some(&yr1_ver), 0, TrialStatus::default(), now + 1000);
+        assert!(yr1_ent.is_pro);
+        assert_eq!(yr1_ent.tier, EntitlementTier::ProYearly);
+        assert_eq!(yr1_ent.duration_years, 1);
+        assert_eq!(yr1_ent.cumulative_years, 1);
+        assert!(!yr1_ent.auto_upgraded_to_lifetime);
+        assert_eq!(yr1_ent.auto_upgrade_threshold_years, AUTO_UPGRADE_LIFETIME_YEARS);
+
+        let yr2_payload = LicensePayload {
+            license_id: "LIC-YR-2Y".to_string(),
+            expires_at: now + 730 * 86_400_000,
+            duration_years: Some(2),
+            cumulative_years: Some(2),
+            ..yr1_payload
+        };
+        let yr2_ver = verify_license_token(
+            &sign_test_token(&signing_key, &yr2_payload),
+            &pubkey,
+            "dev-1",
+            now + 1000,
+        )
+        .expect("2y token");
+        let yr2_ent = resolve_entitlement(Some(&yr2_ver), 0, TrialStatus::default(), now + 1000);
+        assert_eq!(yr2_ent.duration_years, 2);
+        assert_eq!(yr2_ent.cumulative_years, 2);
+        assert!(!yr2_ent.auto_upgraded_to_lifetime);
+
+        // 2) 3-year auto-upgraded ProLifetime token verifies and surfaces autoUpgradedToLifetime
+        let upgraded_payload = LicensePayload {
+            license_id: "LIC-AUTO-LT".to_string(),
+            product_id: "cn.fwpt.pinshot.pro.lifetime".to_string(),
+            tier: EntitlementTier::ProLifetime,
+            issued_at: now,
+            expires_at: 0,
+            lease_expires_at: now + 30 * 86_400_000,
+            plan_scope: Some("desktop".to_string()),
+            account_id: Some("usr_99".to_string()),
+            max_devices: Some(3),
+            device_id: Some("dev-1".to_string()),
+            licensee_hint: None,
+            duration_years: None,
+            cumulative_years: Some(3),
+            auto_upgraded_to_lifetime: Some(true),
+        };
+        let up_ver = verify_license_token(
+            &sign_test_token(&signing_key, &upgraded_payload),
+            &pubkey,
+            "dev-1",
+            now + 1000,
+        )
+        .expect("auto-upgraded lifetime token");
+        let up_ent = resolve_entitlement(Some(&up_ver), 0, TrialStatus::default(), now + 1000);
+        assert!(up_ent.is_pro);
+        assert_eq!(up_ent.tier, EntitlementTier::ProLifetime);
+        assert_eq!(up_ent.expires_at, 0);
+        assert!(up_ent.auto_upgraded_to_lifetime);
+        assert_eq!(up_ent.cumulative_years, 3);
+        assert_eq!(up_ent.auto_upgrade_threshold_years, AUTO_UPGRADE_LIFETIME_YEARS);
+
+        // 3) Legacy v1.3 token JSON without the 3 new optional fields deserializes & defaults 1/3 yr
+        let legacy_json = serde_json::json!({
+            "licenseId": "LIC-LEGACY-YR",
+            "productId": "cn.fwpt.pinshot.pro.yearly",
+            "tier": "pro_yearly",
+            "issuedAt": now,
+            "expiresAt": now + 365 * 86_400_000,
+            "leaseExpiresAt": 0,
+            "deviceId": "dev-1"
+        });
+        let legacy_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&legacy_json).unwrap());
+        let sig = signing_key.sign(format!("{LICENSE_PREFIX}.{legacy_b64}").as_bytes());
+        let legacy_tok = format!(
+            "{LICENSE_PREFIX}.{legacy_b64}.{}",
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        );
+        let legacy_ver =
+            verify_license_token(&legacy_tok, &pubkey, "dev-1", now + 1000).expect("legacy token");
+        assert_eq!(legacy_ver.payload.duration_years, None);
+        assert_eq!(legacy_ver.payload.cumulative_years, None);
+        assert_eq!(legacy_ver.payload.auto_upgraded_to_lifetime, None);
+        let legacy_ent =
+            resolve_entitlement(Some(&legacy_ver), 0, TrialStatus::default(), now + 1000);
+        assert_eq!(legacy_ent.duration_years, 1);
+        assert_eq!(legacy_ent.cumulative_years, 1);
+        assert!(!legacy_ent.auto_upgraded_to_lifetime);
+        assert_eq!(
+            legacy_ent.auto_upgrade_threshold_years,
+            AUTO_UPGRADE_LIFETIME_YEARS
+        );
     }
 }

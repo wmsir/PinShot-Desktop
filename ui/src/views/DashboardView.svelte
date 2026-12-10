@@ -905,7 +905,16 @@
     try {
       entitlement = await activateLicenseOnline(code);
       funnelMetrics = await getLocalFunnelMetrics();
-      notify('专业版授权验证并绑定成功！');
+      if (entitlement.autoUpgradedToLifetime) {
+        notify('🎉 累计满 3 年，已自动升级为永久专业版！');
+      } else if (entitlement.tier === 'pro_yearly' && entitlement.cumulativeYears > 0) {
+        const threshold = entitlement.autoUpgradeThresholdYears || 3;
+        notify(
+          `专业版授权激活成功（累计 ${entitlement.cumulativeYears}/${threshold} 年，满 ${threshold} 年自动永久）！`
+        );
+      } else {
+        notify('专业版授权验证并绑定成功！');
+      }
     } catch (err) {
       notify(`授权激活失败：${errText(err)}`);
     } finally {

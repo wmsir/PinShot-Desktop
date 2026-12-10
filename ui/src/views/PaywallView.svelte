@@ -227,7 +227,14 @@
         try {
           entitlement = await activateLicenseOnline(code);
           metrics = await getLocalFunnelMetrics();
-          notice = '专业版授权激活成功！正在自动返回继续刚才的操作…';
+          if (entitlement.autoUpgradedToLifetime) {
+            notice = '🎉 累计满 3 年，已自动升级为永久专业版！正在自动返回继续刚才的操作…';
+          } else if (entitlement.tier === 'pro_yearly' && entitlement.cumulativeYears > 0) {
+            const threshold = entitlement.autoUpgradeThresholdYears || 3;
+            notice = `专业版授权激活成功（累计 ${entitlement.cumulativeYears}/${threshold} 年，满 ${threshold} 年自动永久）！正在自动返回继续刚才的操作…`;
+          } else {
+            notice = '专业版授权激活成功！正在自动返回继续刚才的操作…';
+          }
           if (entitlement.isPro) scheduleAutoClose(450);
         } catch (err) {
           notice = `激活失败：${String(err)}`;

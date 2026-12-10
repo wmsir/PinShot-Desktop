@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
   import {
+    AUTO_UPGRADE_LIFETIME_YEARS,
     COMMERCIAL_PLANS,
     FEATURE_TIER_MATRIX,
     SUPPORT_EMAIL,
@@ -95,7 +96,7 @@
   // In-App Quick Purchase Modal State (guest-friendly, zero login wall)
   let checkoutOpen = $state(false);
   let checkoutPlan = $state<CommercialPlanSpec>(
-    COMMERCIAL_PLANS.find((p) => p.id === 'desktop_lifetime') ?? COMMERCIAL_PLANS[0]
+    COMMERCIAL_PLANS.find((p) => p.id === 'pro_lifetime') ?? COMMERCIAL_PLANS[0]
   );
   let checkoutChannel = $state<'wechat' | 'alipay'>('wechat');
   let checkoutOrder = $state<InAppOrderSnapshot | null>(null);
@@ -108,11 +109,23 @@
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
 
-  const heroPlan = $derived(
-    COMMERCIAL_PLANS.find((p) => p.id === 'desktop_lifetime') ?? COMMERCIAL_PLANS[0]
+  const lifetimePlan = $derived(
+    COMMERCIAL_PLANS.find((p) => p.id === 'pro_lifetime') ?? COMMERCIAL_PLANS[0]
   );
-  const secondaryPlans = $derived(
-    COMMERCIAL_PLANS.filter((p) => p.id !== 'desktop_lifetime')
+  const yearlyPlan = $derived(
+    COMMERCIAL_PLANS.find((p) => p.id === 'pro_yearly') ?? COMMERCIAL_PLANS[1] ?? COMMERCIAL_PLANS[0]
+  );
+  const upgradeThreshold = $derived(
+    Math.max(1, entitlement.autoUpgradeThresholdYears || AUTO_UPGRADE_LIFETIME_YEARS)
+  );
+  const cumYears = $derived(
+    entitlement.tier === 'pro_yearly'
+      ? Math.max(1, entitlement.cumulativeYears || entitlement.durationYears || 1)
+      : entitlement.cumulativeYears || 0
+  );
+  const remainingUpgradeYears = $derived(Math.max(0, upgradeThreshold - cumYears));
+  const upgradeProgressPct = $derived(
+    Math.min(100, Math.round((cumYears / upgradeThreshold) * 100))
   );
 
   const isAccountLoggedIn = $derived(
@@ -395,6 +408,9 @@
             {entitlement.planScope === 'all_platforms' ? '全平台' : '桌面版'} · 已绑定 {entitlement.boundDevicesCount}/{entitlement.maxDevices} 台电脑
           </span>
         {/if}
+        {#if entitlement.tier === 'pro_lifetime' && entitlement.autoUpgradedToLifetime}
+          <span class="gold-upgrade-pill">🎉 累计满 {upgradeThreshold} 年 · 已自动升级永久专业版</span>
+        {/if}
       </div>
       <h2>{tierTitle}</h2>
       <p>
@@ -409,6 +425,25 @@
           基础截图、手动马赛克与模糊、多图导出 PDF、取色扫码与同时 5 张置顶贴图永久免费；专业版支持 {TRIAL_DURATION_DAYS} 天零门槛免费体验。
         {/if}
       </p>
+
+      {#if entitlement.tier === 'pro_yearly'}
+        <div class="upgrade-progress-box" aria-label="满 3 年自动升级永久专业版进度">
+          <div class="up-head">
+            <strong>✨ 满 {upgradeThreshold} 年自动升级永久进度</strong>
+            <span class="mono up-count">已累计 {cumYears} / {upgradeThreshold} 年</span>
+          </div>
+          <div class="up-track" role="progressbar" aria-valuenow={cumYears} aria-valuemin={0} aria-valuemax={upgradeThreshold}>
+            <div class="up-fill" style:width={`${upgradeProgressPct}%`}></div>
+          </div>
+          <div class="up-note">
+            {#if remainingUpgradeYears > 0}
+              再续费或叠加 <strong>{remainingUpgradeYears} 年</strong> 激活码即自动升级为永久专业版（无需补差价）
+            {:else}
+              已达到 {upgradeThreshold} 年升级门槛，联网刷新即可同步永久专业版状态
+            {/if}
+          </div>
+        </div>
+      {/if}
 
       {#if entitlement.isPro && entitlement.tier !== 'pro_trial' && entitlement.leaseExpiresAt > 0}
         <div class="offline-strip">
@@ -448,110 +483,127 @@
     {/if}
   </section>
 
-  <!-- 2. Hero Recommended Plan — Single-Focus ¥48 Lifetime Card -->
-  <section class="card hero-plan" aria-label="推荐购买方案：永久买断版">
-    <div class="hp-top">
-      <div>
+  <!-- 2. Clean Unified 2-Card Pricing Grid (¥30 Lifetime & ¥11/yr with 3-Year Auto-Lifetime) -->
+  <section class="pricing-grid-two" aria-label="专业版统一授权方案">
+    <!-- Card 1 (Featured): ¥30 Lifetime -->
+    <div class="card plan-card featured-plan">
+      <div class="pc-head">
         <div class="hp-badges">
-          <span class="badge-pro">🔥 推荐 · 最受欢迎</span>
-          <span class="hp-sub-badge">免登录直接购码 · 自动解锁本机</span>
+          <span class="badge-pro">🔥 推荐 · 最划算</span>
+          <span class="hp-sub-badge">比连买 3 年立省 ¥3</span>
         </div>
-        <h3>{heroPlan.name}</h3>
-        <p class="hp-desc">{heroPlan.desc}</p>
+        <div class="pc-title-row">
+          <div>
+            <h3>{lifetimePlan.name}</h3>
+            <p class="hp-desc">{lifetimePlan.desc}</p>
+          </div>
+          <div class="hp-price-box">
+            <div class="hp-price">{lifetimePlan.priceLabel}</div>
+            <span class="hp-price-note">一次买断 · 永久使用</span>
+          </div>
+        </div>
       </div>
-      <div class="hp-price-box">
-        <div class="hp-price">{heroPlan.priceLabel}</div>
-        <span class="hp-price-note">一次买断 · 无自动续费</span>
+
+      <div class="hp-bullets">
+        <div class="hp-bullet">✓ <strong>最多支持 {lifetimePlan.maxDevices} 台 Windows / macOS 电脑</strong>（支持换机解绑）</div>
+        <div class="hp-bullet">✓ <strong>{lifetimePlan.v2UpgradePolicy}</strong></div>
+        <div class="hp-bullet">✓ 解锁全部专业功能：无限贴图、长截图、录屏 GIF、离线识字、图床上传与截图美化</div>
+      </div>
+
+      <div class="hp-actions">
+        <button
+          type="button"
+          class="btn btn-primary hp-cta"
+          aria-label="免登录立即买断永久版 30 元并自动解锁"
+          onclick={() => triggerBuyPlan(lifetimePlan)}
+        >
+          ⚡ 立即买断 ¥30（免登录，扫码自动解锁）
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label="在官网浏览器页面查看并购买永久买断版"
+          onclick={() => onOpenUrl(buildPlanCheckoutUrl(lifetimePlan.id))}
+        >
+          去官网购买 ↗
+        </button>
       </div>
     </div>
 
-    <div class="hp-bullets">
-      <div class="hp-bullet">✓ <strong>最多支持 {heroPlan.maxDevices} 台 Windows / macOS 电脑</strong>（支持换机解绑）</div>
-      <div class="hp-bullet">✓ <strong>{heroPlan.v2UpgradePolicy}</strong></div>
-      <div class="hp-bullet">✓ 解锁无限置顶贴图、高清录屏、滚动长截图、离线识字与智能打码、截图美化与多图拼图</div>
-    </div>
+    <!-- Card 2: ¥11/year with 3-Year Auto-Upgrade to Permanent -->
+    <div class="card plan-card yearly-plan">
+      <div class="pc-head">
+        <div class="hp-badges">
+          <span class="badge-soft">✨ 满 3 年自动升级永久</span>
+          <span class="hp-sub-badge">绝不自动续扣</span>
+        </div>
+        <div class="pc-title-row">
+          <div>
+            <h3>{yearlyPlan.name}</h3>
+            <p class="hp-desc">{yearlyPlan.desc}</p>
+          </div>
+          <div class="hp-price-box">
+            <div class="hp-price">{yearlyPlan.priceLabel}</div>
+            <span class="hp-price-note">365 天 · 可逐年叠加</span>
+          </div>
+        </div>
+      </div>
 
-    <div class="hp-actions">
-      <button
-        type="button"
-        class="btn btn-primary hp-cta"
-        aria-label="免登录立即购买永久买断版 48 元并自动解锁"
-        onclick={() => triggerBuyPlan(heroPlan)}
-      >
-        ⚡ 立即购买 ¥48（免登录，扫码自动解锁）
-      </button>
-      <button
-        type="button"
-        class="btn btn-secondary"
-        aria-label="在官网浏览器页面查看并购买永久买断版"
-        onclick={() => onOpenUrl(buildPlanCheckoutUrl(heroPlan.id))}
-      >
-        去官网购买 ↗
-      </button>
+      <div class="auto-upgrade-steps">
+        <span>第 1 年 ¥11</span>
+        <span class="arrow">→</span>
+        <span>第 2 年 ¥11</span>
+        <span class="arrow">→</span>
+        <span class="step-final">第 3 年满 3 年即刻自动升级永久</span>
+      </div>
+
+      <div class="hp-bullets">
+        <div class="hp-bullet">✓ <strong>最多支持 {yearlyPlan.maxDevices} 台 Windows / macOS 电脑</strong>（断网可用 30 天）</div>
+        <div class="hp-bullet">✓ 支持续费或叠加 1 年 / 2 年 / 3 年激活码，累计满 3 年即自动转为永久版</div>
+        <div class="hp-bullet">✓ 到期平滑回退免费版，绝不静默扣费，所有本地截图与历史零丢失</div>
+      </div>
+
+      <div class="hp-actions">
+        <button
+          type="button"
+          class="btn btn-soft hp-cta"
+          aria-label="免登录立即购买按年订阅版 11 元每年"
+          onclick={() => triggerBuyPlan(yearlyPlan)}
+        >
+          立即购买 ¥11 / 年（免登录）
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label="在官网浏览器页面查看并购买按年订阅版"
+          onclick={() => onOpenUrl(buildPlanCheckoutUrl(yearlyPlan.id))}
+        >
+          去官网购买 ↗
+        </button>
+      </div>
     </div>
   </section>
 
-  <!-- 3. Collapsible Secondary Plans & Enterprise Licensing -->
-  <details class="card fold-card">
-    <summary class="fold-summary">
-      <span>展开其他方案（按年 ¥18/年 · 全平台 5 台 ¥68 · 企业批量与开票）</span>
-      <span class="fold-hint">按需灵活选择 ▾</span>
-    </summary>
-    <div class="fold-body">
-      <div class="secondary-grid">
-        {#each secondaryPlans as plan (plan.id)}
-          <div class="sec-plan">
-            <div class="sec-head">
-              <strong>{plan.name}</strong>
-              {#if plan.badge}
-                <span class="badge-soft">{plan.badge}</span>
-              {/if}
-            </div>
-            <div class="sec-price">{plan.priceLabel}</div>
-            <div class="sec-quota mono">
-              {plan.planScope === 'all_platforms' ? 'Windows / macOS + 鸿蒙 PC' : 'Windows / macOS'} · 最多 {plan.maxDevices} 台
-            </div>
-            <p class="sec-desc">{plan.desc}</p>
-            {#if plan.v2UpgradePolicy}
-              <div class="sec-v2">{plan.v2UpgradePolicy}</div>
-            {/if}
-            <button
-              type="button"
-              class="btn btn-sm btn-primary full"
-              aria-label={`免登录立即购买 ${plan.name} ${plan.priceLabel}`}
-              onclick={() => triggerBuyPlan(plan)}
-            >
-              立即购买（免登录）
-            </button>
-          </div>
-        {/each}
-
-        <div class="sec-plan enterprise-plan">
-          <div class="sec-head">
-            <strong>🏢 企业 / 团队批量授权</strong>
-            <span class="badge-soft">支持对公开票</span>
-          </div>
-          <div class="sec-price">按席位优惠</div>
-          <div class="sec-quota">10 台起订 · 专属内网离线方案</div>
-          <p class="sec-desc">
-            支持企业采购合同、正规收据/发票协助、多席位统一管理与专网无网环境设备绑定激活。
-          </p>
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary full"
-            aria-label="发送邮件咨询企业团队批量授权与开票"
-            onclick={() => onOpenUrl(enterpriseMailtoUrl)}
-          >
-            邮件咨询企业采购 ↗
-          </button>
-        </div>
+  <!-- 3. Compact Enterprise / Team & HarmonyOS IAP Info Strip -->
+  <section class="card enterprise-strip" aria-label="企业团队批量授权与鸿蒙电脑版说明">
+    <div class="ent-copy">
+      <div>
+        <strong>🏢 企业 / 团队批量授权（10 台起订）</strong>
+        <span class="muted">支持按年/永久阶梯报价、批量签发 1/2/3 年或永久激活码、正规收据/对公开票及内网离线授权。</span>
       </div>
-
-      <div class="iap-note">
-        <strong>鸿蒙电脑版说明：</strong>鸿蒙 PC 版通过华为应用市场原生内购结算，桌面版（Windows / macOS）通过本页直接激活；按实际使用的设备平台选购即可，避免重复购买。
+      <div class="iap-inline muted">
+        <strong>鸿蒙电脑版说明：</strong>HarmonyOS PC 版通过华为应用市场原生内购结算，Windows / macOS 桌面版通过本页统一方案激活，请按需选购避免重复购买。
       </div>
     </div>
-  </details>
+    <button
+      type="button"
+      class="btn btn-sm btn-secondary"
+      aria-label="发送邮件咨询企业团队批量授权与开票"
+      onclick={() => onOpenUrl(enterpriseMailtoUrl)}
+    >
+      邮件咨询企业采购 ↗
+    </button>
+  </section>
 
   <!-- 4. Trust & 7-Day Refund Guarantee Strip -->
   <section class="card trust-strip" aria-label="退款保障与服务承诺">
@@ -587,7 +639,7 @@
     </summary>
     <div class="fold-body">
       <p class="muted">
-        已有 <code class="mono">PS-XXXX-XXXX-XXXX-XXXX</code> 授权码？直接粘贴下方即可激活本机专业版（如已购码但换了电脑，可点下方解绑释放名额）。
+        支持 <strong>1 年 / 2 年 / 3 年或永久激活码</strong>（<code class="mono">PS-XXXX-XXXX-XXXX-XXXX</code>）：有效期激活码从<strong>客户端首次激活起算</strong>；在本机继续输入新的按年激活码将自动累加顺延有效期，<strong>累计满 3 年即自动升级为永久专业版</strong>（换机可点下方解绑释放名额）。
       </p>
       <div class="license-row">
         <input
@@ -778,15 +830,37 @@
                   <div class="lic-title">
                     <strong>{formatLicenseTierName(lic.tier, lic.planScope)}</strong>
                     <span class="mono code-chip">{lic.codeMasked || lic.licenseId}</span>
-                    <span class="status-chip" class:revoked={lic.status !== 'active'}>
+                    <span
+                      class="status-chip"
+                      class:revoked={lic.status === 'revoked' || lic.status === 'expired'}
+                      class:pending={lic.status === 'unactivated'}
+                      class:merged={lic.status === 'merged'}
+                    >
                       {lic.status === 'active'
                         ? '生效中'
-                        : lic.status === 'expired'
-                          ? '已过期'
-                          : lic.status === 'revoked'
-                            ? '已退款失效'
-                            : lic.status}
+                        : lic.status === 'unactivated'
+                          ? `待首次激活（激活起算 ${(lic.durationYears ?? 0) > 0 ? `${lic.durationYears} 年` : `${lic.durationDays || 365} 天`}）`
+                          : lic.status === 'merged'
+                            ? '已合并叠加'
+                            : lic.status === 'expired'
+                              ? '已过期'
+                              : lic.status === 'revoked'
+                                ? '已退款失效'
+                                : lic.status}
                     </span>
+                    {#if lic.autoUpgradedToLifetime}
+                      <span class="gold-chip">★ 满 3 年自动永久</span>
+                    {:else if lic.tier === 'pro_yearly' && lic.status !== 'merged' && lic.status !== 'revoked'}
+                      {#if (lic.cumulativeYears ?? 0) > 0 || (lic.durationYears ?? 0) > 0}
+                        <span class="cum-chip mono">
+                          累计 {lic.cumulativeYears || lic.durationYears}/{AUTO_UPGRADE_LIFETIME_YEARS} 年
+                        </span>
+                      {:else if (lic.durationDays ?? 0) > 0}
+                        <span class="cum-chip mono">
+                          自定义 {lic.durationDays} 天
+                        </span>
+                      {/if}
+                    {/if}
                   </div>
                   <div class="lic-quotas mono">
                     <span>已绑 {lic.activeDevicesCount}/{lic.maxDevices} 台</span>
@@ -797,7 +871,15 @@
                 </div>
 
                 {#if lic.devices.length === 0}
-                  <p class="no-dev">尚未绑定任何电脑，点击上方「同步云端授权」即可自动绑定本机。</p>
+                  <p class="no-dev">
+                    {#if lic.status === 'merged'}
+                      该激活码已合并叠加至主授权{lic.mergedIntoLicenseId ? `（${lic.mergedIntoLicenseId}）` : ''}，无需单独绑定设备。
+                    {:else if lic.status === 'unactivated'}
+                      尚未激活计时，点击上方「同步云端授权」即可激活本机并开始计算有效期。
+                    {:else}
+                      尚未绑定任何电脑，点击上方「同步云端授权」即可自动绑定本机。
+                    {/if}
+                  </p>
                 {:else}
                   <div class="device-table">
                     {#each lic.devices as dev (dev.deviceIdHash)}
@@ -1190,21 +1272,93 @@
     color: var(--status-warning);
   }
 
-  /* Hero Recommended Plan Card */
-  .hero-plan {
+  .gold-upgrade-pill {
+    padding: 2px 10px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 800;
+    background: rgba(245, 158, 11, 0.18);
+    color: #d97706;
+    border: 1px solid rgba(245, 158, 11, 0.36);
+  }
+
+  .upgrade-progress-box {
+    margin-top: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .up-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+
+  .up-count {
+    font-weight: 800;
+    color: var(--brand-text);
+  }
+
+  .up-track {
+    height: 7px;
+    border-radius: 99px;
+    background: var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .up-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: linear-gradient(90deg, var(--brand-primary), #f59e0b);
+    transition: width 0.25s ease;
+  }
+
+  .up-note {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  /* Unified 2-Card Pricing Grid */
+  .pricing-grid-two {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 12px;
+  }
+
+  .plan-card {
     padding: 18px 20px;
     display: flex;
     flex-direction: column;
-    gap: 13px;
+    gap: 12px;
+  }
+
+  .featured-plan {
     border: 2px solid var(--brand-primary);
     background: var(--brand-soft);
   }
 
-  .hp-top {
+  .yearly-plan {
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pc-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pc-title-row {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 16px;
+    gap: 12px;
     flex-wrap: wrap;
   }
 
@@ -1213,7 +1367,7 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
   }
 
   .hp-sub-badge {
@@ -1226,31 +1380,56 @@
     border: 1px solid var(--border-subtle);
   }
 
-  .hp-top h3 {
-    font-size: 18px;
+  .pc-title-row h3 {
+    font-size: 17px;
     font-weight: 800;
   }
 
   .hp-desc {
     margin: 4px 0 0;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-secondary);
+    line-height: 1.5;
   }
 
   .hp-price-box {
     text-align: right;
+    flex-shrink: 0;
   }
 
   .hp-price {
-    font-size: 32px;
+    font-size: 28px;
     font-weight: 800;
     color: var(--brand-text);
-    line-height: 1.05;
+    line-height: 1.08;
   }
 
   .hp-price-note {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .auto-upgrade-steps {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px dashed rgba(245, 158, 11, 0.4);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .auto-upgrade-steps .arrow {
+    color: var(--text-muted);
+  }
+
+  .auto-upgrade-steps .step-final {
+    color: #d97706;
+    font-weight: 800;
   }
 
   .hp-bullets {
@@ -1261,22 +1440,50 @@
     border-radius: var(--radius-md);
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-primary);
+    flex: 1;
   }
 
   .hp-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
 
   .hp-cta {
-    min-height: 40px;
-    padding: 0 20px;
-    font-size: 13.5px;
+    min-height: 38px;
+    padding: 0 16px;
+    font-size: 13px;
     font-weight: 700;
+  }
+
+  .enterprise-strip {
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    border-style: dashed;
+  }
+
+  .ent-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+    min-width: 260px;
+    font-size: 12.5px;
+  }
+
+  .ent-copy strong {
+    margin-right: 6px;
+  }
+
+  .iap-inline {
+    font-size: 11.5px;
   }
 
   /* Trust & Refund Strip */
@@ -1359,79 +1566,13 @@
     padding-top: 13px;
   }
 
-  .secondary-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 10px;
-  }
-
-  .sec-plan {
-    padding: 13px;
-    border-radius: var(--radius-md);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .enterprise-plan {
-    border-style: dashed;
-  }
-
-  .sec-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 13px;
-  }
-
   .badge-soft {
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 700;
-    padding: 1px 6px;
+    padding: 2px 8px;
     border-radius: 99px;
     background: var(--brand-soft);
     color: var(--brand-text);
-  }
-
-  .sec-price {
-    font-size: 20px;
-    font-weight: 800;
-    color: var(--brand-text);
-  }
-
-  .sec-quota {
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .sec-desc {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.45;
-    flex: 1;
-  }
-
-  .sec-v2 {
-    font-size: 11px;
-    color: var(--status-success);
-    font-weight: 600;
-  }
-
-  .full {
-    width: 100%;
-  }
-
-  .iap-note {
-    padding: 9px 11px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    line-height: 1.5;
   }
 
   .muted {
@@ -1596,6 +1737,35 @@
   .status-chip.revoked {
     background: var(--status-danger-bg);
     color: var(--status-danger);
+  }
+
+  .status-chip.pending {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .status-chip.merged {
+    background: var(--bg-card);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .gold-chip {
+    font-size: 10.5px;
+    font-weight: 800;
+    padding: 1px 8px;
+    border-radius: 99px;
+    background: rgba(245, 158, 11, 0.18);
+    color: #d97706;
+  }
+
+  .cum-chip {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .lic-quotas {

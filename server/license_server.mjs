@@ -8,7 +8,7 @@
  *
  * Endpoints:
  *   GET  /healthz                       - Service liveness, public key, ledger & order counts
- *   GET  /api/v1/plans                  - Commercial pricing catalog (4 desktop & all-platforms plans)
+ *   GET  /api/v1/plans                  - Unified commercial pricing catalog (¥11/年 & ¥30 永久 + 满3年自动永久)
  *   POST /api/v1/orders/create          - (Optional OneID Bearer or Guest) Create WeChat/Alipay checkout order
  *   GET  /api/v1/orders/:orderId        - (OneID owner, Guest X-Order-Token, or Admin) Query order & license code
  *   POST /api/v1/orders/confirm         - (Admin Bearer) Idempotently confirm order & auto-mint license
@@ -42,12 +42,17 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.3.0';
+export const SERVER_VERSION = '1.4.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
 export const PRODUCT_ID_ALL_LIFETIME = 'cn.fwpt.pinshot.pro.all.lifetime';
 export const PRODUCT_ID_ALL_YEARLY = 'cn.fwpt.pinshot.pro.all.yearly';
+export const AUTO_UPGRADE_LIFETIME_YEARS = 3;
+export const YEAR_DURATION_DAYS = 365;
+export const YEARLY_PRICE_YUAN = 11;
+export const LIFETIME_PRICE_YUAN = 30;
+export const MAX_BATCH_ISSUE_QUANTITY = 50;
 export const DEFAULT_MAX_DEVICES = 3;
 export const MAX_DEVICES_CAP = 50;
 export const MAX_BODY_BYTES = 128 * 1024;
@@ -68,62 +73,206 @@ const CHINA_TZ_OFFSET_MS = 8 * 60 * 60 * 1000;
 
 export const COMMERCIAL_PLANS = Object.freeze([
   Object.freeze({
-    planId: 'desktop_yearly',
-    name: '桌面版 · 按年订阅',
-    priceFen: 1800,
-    priceYuan: 18,
-    priceLabel: '¥18 / 年',
+    planId: 'pro_yearly',
+    name: '专业版 · 按年订阅',
+    priceFen: 1100,
+    priceYuan: YEARLY_PRICE_YUAN,
+    priceLabel: '¥11 / 年',
     tier: 'pro_yearly',
     planScope: 'desktop',
     maxDevices: 3,
-    durationDays: 365,
+    durationDays: YEAR_DURATION_DAYS,
+    durationYears: 1,
+    autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
     productId: PRODUCT_ID_YEARLY,
-    description: 'Windows & macOS 桌面全功能，最多绑定 3 台设备，支持最长 30 天离线使用',
+    description: 'Windows & macOS 桌面全功能，最多绑定 3 台电脑，累计满 3 年自动升级为永久专业版',
   }),
   Object.freeze({
-    planId: 'desktop_lifetime',
-    name: '桌面版 · v1.x 永久买断',
-    priceFen: 4800,
-    priceYuan: 48,
-    priceLabel: '¥48',
+    planId: 'pro_lifetime',
+    name: '专业版 · 永久买断',
+    priceFen: 3000,
+    priceYuan: LIFETIME_PRICE_YUAN,
+    priceLabel: '¥30',
     tier: 'pro_lifetime',
     planScope: 'desktop',
     maxDevices: 3,
     durationDays: 0,
+    durationYears: 0,
     productId: PRODUCT_ID_LIFETIME,
-    description: 'Windows & macOS v1.x 一次买断，最多绑定 3 台设备，含全部 v1.x 更新',
-    v2UpgradePolicy: 'v1.x 永久免费更新，未来 v2 大版本享 5 折优惠升级',
-  }),
-  Object.freeze({
-    planId: 'all_yearly',
-    name: '全平台通享 · 按年订阅',
-    priceFen: 2800,
-    priceYuan: 28,
-    priceLabel: '¥28 / 年',
-    tier: 'pro_yearly',
-    planScope: 'all_platforms',
-    maxDevices: 5,
-    durationDays: 365,
-    productId: PRODUCT_ID_ALL_YEARLY,
-    description: 'Windows / macOS / 鸿蒙多端通享，最多绑定 5 台设备，支持最长 30 天离线使用',
-  }),
-  Object.freeze({
-    planId: 'all_lifetime',
-    name: '全平台通享 · v1.x 永久买断',
-    priceFen: 6800,
-    priceYuan: 68,
-    priceLabel: '¥68',
-    tier: 'pro_lifetime',
-    planScope: 'all_platforms',
-    maxDevices: 5,
-    durationDays: 0,
-    productId: PRODUCT_ID_ALL_LIFETIME,
-    description: 'Windows / macOS / 鸿蒙全平台 v1.x 永久通享，最多绑定 5 台设备',
-    v2UpgradePolicy: 'v1.x 永久免费更新，未来 v2 大版本享 5 折优惠升级',
+    badge: '推荐 · 最划算',
+    description: '一次买断永久使用，比连买 3 年立省 ¥3，最多绑定 3 台电脑，含全部 v1.x 更新',
+    v2UpgradePolicy: 'v1.x 永久免费更新，未来 v2 大版本老用户享 5 折优惠升级',
   }),
 ]);
 
 export const COMMERCIAL_PLANS_BY_ID = new Map(COMMERCIAL_PLANS.map((p) => [p.planId, p]));
+
+const PLAN_ALIAS_MAP = new Map([
+  ['pro_yearly', 'pro_yearly'],
+  ['desktop_yearly', 'pro_yearly'],
+  ['all_yearly', 'pro_yearly'],
+  ['yearly', 'pro_yearly'],
+  ['yearly_1y', 'pro_yearly'],
+  ['pro_lifetime', 'pro_lifetime'],
+  ['desktop_lifetime', 'pro_lifetime'],
+  ['all_lifetime', 'pro_lifetime'],
+  ['lifetime', 'pro_lifetime'],
+]);
+
+/**
+ * Resolves canonical (`pro_yearly` / `pro_lifetime`) and legacy v1.1–v1.3.6 plan IDs
+ * so older desktop clients seamlessly inherit the unified ¥11/年 & ¥30 永久 pricing.
+ */
+export function resolveCommercialPlan(planId) {
+  const key = String(planId || '').trim().toLowerCase();
+  if (!key) return null;
+  const canonicalId = PLAN_ALIAS_MAP.get(key);
+  return canonicalId ? COMMERCIAL_PLANS_BY_ID.get(canonicalId) || null : null;
+}
+
+function roundYears(val) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const rounded = Math.round(n * 100) / 100;
+  return Math.abs(rounded - Math.round(rounded)) < 1e-9 ? Math.round(rounded) : rounded;
+}
+
+function isUnactivatedYearlyRecord(record) {
+  return (
+    record?.status === 'active' &&
+    record?.tier === 'pro_yearly' &&
+    Number(record.expiresAt || 0) <= 0 &&
+    Number(record.durationDays || 0) > 0 &&
+    Number(record.firstActivatedAt || 0) <= 0
+  );
+}
+
+function activateCountdownIfUnactivated(record, nowMs) {
+  if (isUnactivatedYearlyRecord(record)) {
+    record.firstActivatedAt = nowMs;
+    record.expiresAt = nowMs + Math.trunc(Number(record.durationDays)) * MS_PER_DAY;
+    return true;
+  }
+  return false;
+}
+
+function computeRecordContributionStats(record) {
+  const days =
+    Number(record.durationDays || 0) > 0
+      ? Math.trunc(Number(record.durationDays))
+      : record.expiresAt > record.issuedAt
+        ? Math.max(1, Math.round((record.expiresAt - record.issuedAt) / MS_PER_DAY))
+        : YEAR_DURATION_DAYS;
+  const years =
+    Number(record.cumulativeYears || 0) > 0
+      ? roundYears(record.cumulativeYears)
+      : Number(record.durationYears || 0) > 0
+        ? roundYears(record.durationYears)
+        : roundYears(days / YEAR_DURATION_DAYS) || 1;
+  return { years, days };
+}
+
+/**
+ * Stacks a yearly order or activation code onto `targetRecord` and automatically upgrades it
+ * to `pro_lifetime` once cumulative active years reach `AUTO_UPGRADE_LIFETIME_YEARS` (3 years).
+ */
+export function applyYearlyStack(
+  targetRecord,
+  { id, kind = 'manual', years, days, nowMs = Date.now(), allowAutoUpgrade = true }
+) {
+  if (!Array.isArray(targetRecord.contributions)) {
+    targetRecord.contributions = [];
+  }
+  if (targetRecord.contributions.length === 0 && targetRecord.tier === 'pro_yearly') {
+    const init = computeRecordContributionStats(targetRecord);
+    targetRecord.contributions.push({
+      id: targetRecord.orderId || targetRecord.licenseId,
+      kind: targetRecord.source === 'order' ? 'order' : 'manual',
+      years: init.years,
+      days: init.days,
+      addedAt: Number(targetRecord.issuedAt || nowMs),
+      status: 'active',
+    });
+  }
+
+  const addDays = Math.max(
+    1,
+    Math.trunc(Number(days || 0)) || Math.round(Number(years || 1) * YEAR_DURATION_DAYS)
+  );
+  const addYears =
+    Number(years || 0) > 0 ? roundYears(years) : roundYears(addDays / YEAR_DURATION_DAYS);
+
+  targetRecord.contributions.push({
+    id: String(id || generateLicenseId(nowMs)),
+    kind: ['order', 'code', 'manual'].includes(kind) ? kind : 'manual',
+    years: addYears,
+    days: addDays,
+    addedAt: nowMs,
+    status: 'active',
+  });
+
+  const activeContribs = targetRecord.contributions.filter((c) => c.status === 'active');
+  const cumulativeYears = roundYears(
+    activeContribs.reduce((sum, c) => sum + Number(c.years || 0), 0)
+  );
+  const totalActiveDays = activeContribs.reduce(
+    (sum, c) => sum + Math.trunc(Number(c.days || 0)),
+    0
+  );
+
+  targetRecord.cumulativeYears = cumulativeYears;
+
+  if (targetRecord.tier === 'pro_lifetime') {
+    targetRecord.updatedAt = nowMs;
+    return {
+      upgraded: false,
+      alreadyLifetime: true,
+      cumulativeYears,
+      expiresAt: 0,
+    };
+  }
+
+  const shouldUpgrade =
+    allowAutoUpgrade &&
+    targetRecord.autoUpgradeOnThreeYears !== false &&
+    (cumulativeYears >= AUTO_UPGRADE_LIFETIME_YEARS ||
+      totalActiveDays >= AUTO_UPGRADE_LIFETIME_YEARS * YEAR_DURATION_DAYS);
+
+  if (shouldUpgrade) {
+    targetRecord.tier = 'pro_lifetime';
+    targetRecord.productId = productIdForTier('pro_lifetime', targetRecord.planScope || 'desktop');
+    targetRecord.expiresAt = 0;
+    targetRecord.autoUpgradedToLifetime = true;
+    targetRecord.upgradedAt = nowMs;
+    targetRecord.durationYears = cumulativeYears;
+    targetRecord.durationDays = 0;
+    targetRecord.startOnFirstActivation = false;
+    targetRecord.updatedAt = nowMs;
+    return {
+      upgraded: true,
+      alreadyLifetime: false,
+      cumulativeYears,
+      expiresAt: 0,
+    };
+  }
+
+  if (Number(targetRecord.expiresAt || 0) <= 0 && Number(targetRecord.firstActivatedAt || 0) <= 0) {
+    targetRecord.durationDays = Math.trunc(Number(targetRecord.durationDays || 0)) + addDays;
+    targetRecord.durationYears = cumulativeYears;
+  } else {
+    const baseMs = Math.max(nowMs, Number(targetRecord.expiresAt || 0));
+    targetRecord.expiresAt = baseMs + addDays * MS_PER_DAY;
+    targetRecord.durationDays = Math.trunc(Number(targetRecord.durationDays || 0)) + addDays;
+    targetRecord.durationYears = cumulativeYears;
+  }
+  targetRecord.updatedAt = nowMs;
+  return {
+    upgraded: false,
+    alreadyLifetime: false,
+    cumulativeYears,
+    expiresAt: targetRecord.expiresAt,
+  };
+}
 
 // RFC 8410 DER wrappers for raw 32-byte Ed25519 keys
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
@@ -382,6 +531,17 @@ export function signLicenseToken(payload, privateKey) {
   }
   if (payload?.licenseeHint && String(payload.licenseeHint).trim()) {
     canonical.licenseeHint = String(payload.licenseeHint).trim();
+  }
+  const durationYearsInt = Math.trunc(Number(payload?.durationYears || 0));
+  if (Number.isInteger(durationYearsInt) && durationYearsInt > 0) {
+    canonical.durationYears = durationYearsInt;
+  }
+  const cumulativeYearsInt = Math.trunc(Number(payload?.cumulativeYears || 0));
+  if (Number.isInteger(cumulativeYearsInt) && cumulativeYearsInt > 0) {
+    canonical.cumulativeYears = cumulativeYearsInt;
+  }
+  if (payload?.autoUpgradedToLifetime === true) {
+    canonical.autoUpgradedToLifetime = true;
   }
 
   const payloadB64 = Buffer.from(JSON.stringify(canonical), 'utf8').toString('base64url');
@@ -879,6 +1039,41 @@ export class LicenseLedgerStore {
       const planScope = normalizePlanScope(
         rec.planScope || (String(rec.productId || '').includes('.all.') ? 'all_platforms' : 'desktop')
       );
+      const issuedAt = Number(rec.issuedAt || 0);
+      const expiresAt = Number(rec.expiresAt || 0);
+      const defaultDurationDays =
+        tier === 'pro_yearly'
+          ? expiresAt > issuedAt
+            ? Math.max(1, Math.round((expiresAt - issuedAt) / MS_PER_DAY))
+            : YEAR_DURATION_DAYS
+          : 0;
+      const durationDays =
+        rec.durationDays !== undefined && rec.durationDays !== null
+          ? Math.max(0, Math.trunc(Number(rec.durationDays) || 0))
+          : defaultDurationDays;
+      const defaultDurationYears = tier === 'pro_yearly' ? 1 : 0;
+      const durationYears =
+        rec.durationYears !== undefined && rec.durationYears !== null
+          ? Math.max(0, roundYears(rec.durationYears))
+          : defaultDurationYears;
+      const cumulativeYears =
+        rec.cumulativeYears !== undefined && rec.cumulativeYears !== null
+          ? Math.max(0, roundYears(rec.cumulativeYears))
+          : tier === 'pro_yearly'
+            ? Math.max(1, durationYears)
+            : 0;
+      const contributions = Array.isArray(rec.contributions)
+        ? rec.contributions
+            .filter((c) => c && typeof c === 'object')
+            .map((c) => ({
+              id: String(c.id || ''),
+              kind: ['order', 'code', 'manual'].includes(c.kind) ? c.kind : 'manual',
+              years: Math.max(0, roundYears(c.years)),
+              days: Math.max(0, Math.trunc(Number(c.days || 0))),
+              addedAt: Number(c.addedAt || 0),
+              status: c.status === 'refunded' ? 'refunded' : 'active',
+            }))
+        : [];
       const normalized = {
         licenseId: String(rec.licenseId),
         codeHash: String(rec.codeHash || ''),
@@ -888,8 +1083,18 @@ export class LicenseLedgerStore {
         planScope,
         accountId: String(rec.accountId || '').trim(),
         source: ['manual', 'order', 'huawei_iap'].includes(rec.source) ? rec.source : 'manual',
-        issuedAt: Number(rec.issuedAt || 0),
-        expiresAt: Number(rec.expiresAt || 0),
+        issuedAt,
+        expiresAt,
+        durationYears,
+        durationDays,
+        cumulativeYears,
+        autoUpgradedToLifetime: Boolean(rec.autoUpgradedToLifetime),
+        upgradedAt: Number(rec.upgradedAt || 0),
+        autoUpgradeOnThreeYears: rec.autoUpgradeOnThreeYears !== false,
+        startOnFirstActivation: Boolean(rec.startOnFirstActivation),
+        firstActivatedAt: Number(rec.firstActivatedAt || 0),
+        mergedIntoLicenseId: String(rec.mergedIntoLicenseId || '').trim(),
+        contributions,
         maxDevices: Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(rec.maxDevices || DEFAULT_MAX_DEVICES)))),
         activeDevices: Array.isArray(rec.activeDevices)
           ? rec.activeDevices
@@ -906,14 +1111,14 @@ export class LicenseLedgerStore {
         unbindHistory: Array.isArray(rec.unbindHistory)
           ? rec.unbindHistory.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
           : [],
-        status: rec.status === 'revoked' ? 'revoked' : 'active',
+        status: ['revoked', 'merged'].includes(rec.status) ? rec.status : 'active',
         revokedAt: Number(rec.revokedAt || 0),
         revokedReason: String(rec.revokedReason || ''),
         licenseeHint: String(rec.licenseeHint || ''),
         orderRefMasked: String(rec.orderRefMasked || ''),
         orderId: String(rec.orderId || ''),
         huaweiPurchaseHash: String(rec.huaweiPurchaseHash || ''),
-        updatedAt: Number(rec.updatedAt || rec.issuedAt || 0),
+        updatedAt: Number(rec.updatedAt || issuedAt || 0),
       };
       this.records.set(normalized.licenseId, normalized);
       if (normalized.codeHash) {
@@ -941,6 +1146,7 @@ export class LicenseLedgerStore {
         planScope: normalizePlanScope(ord.planScope),
         maxDevices: Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(ord.maxDevices || DEFAULT_MAX_DEVICES)))),
         durationDays: Math.max(0, Math.trunc(Number(ord.durationDays || 0))),
+        durationYears: Math.max(0, roundYears(ord.durationYears || (ord.tier === 'pro_yearly' ? 1 : 0))),
         amountFen: Math.max(0, Math.trunc(Number(ord.amountFen || 0))),
         amountYuan: Number(ord.amountYuan || 0),
         currency: String(ord.currency || 'CNY'),
@@ -953,6 +1159,8 @@ export class LicenseLedgerStore {
         externalTxnIdMasked: String(ord.externalTxnIdMasked || ''),
         licenseId: String(ord.licenseId || ''),
         codeMasked: String(ord.codeMasked || ''),
+        upgradedToLifetime: Boolean(ord.upgradedToLifetime),
+        cumulativeYearsAfter: Math.max(0, roundYears(ord.cumulativeYearsAfter || 0)),
         issuedLicenseCodeEnc: String(ord.issuedLicenseCodeEnc || ''),
         updatedAt: Number(ord.updatedAt || ord.createdAt || 0),
       };
@@ -1125,6 +1333,15 @@ export function inferDevicePlatform(device) {
 
 export function computeEffectiveStatus(record, nowMs = Date.now()) {
   if (record?.status === 'revoked') return 'revoked';
+  if (record?.status === 'merged') return 'merged';
+  if (
+    record?.tier === 'pro_yearly' &&
+    Number(record.expiresAt || 0) <= 0 &&
+    Number(record.durationDays || 0) > 0 &&
+    Number(record.firstActivatedAt || 0) <= 0
+  ) {
+    return 'unactivated';
+  }
   if (record?.tier === 'pro_yearly' && (Number(record.expiresAt || 0) <= 0 || nowMs > Number(record.expiresAt))) {
     return 'expired';
   }
@@ -1159,6 +1376,25 @@ export function looksLikeUnexpiredJwt(token, nowMs = Date.now()) {
   }
 }
 
+function recomputeExpiresAtFromContributions(remainingActive, record, nowMs) {
+  if (!Array.isArray(remainingActive) || remainingActive.length === 0) return 0;
+  const ordered = [...remainingActive].sort((a, b) => Number(a.addedAt || 0) - Number(b.addedAt || 0));
+  let exp = 0;
+  for (const c of ordered) {
+    const days = Math.max(
+      1,
+      Math.trunc(Number(c.days || 0)) || Math.round(Number(c.years || 1) * YEAR_DURATION_DAYS)
+    );
+    const addedAt = Number(c.addedAt || record.issuedAt || nowMs);
+    const start =
+      exp > 0
+        ? Math.max(exp, addedAt)
+        : Math.max(Number(record.firstActivatedAt || 0), addedAt);
+    exp = start + days * MS_PER_DAY;
+  }
+  return Math.max(0, exp);
+}
+
 function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
   const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
   const status = computeEffectiveStatus(record, nowMs);
@@ -1171,6 +1407,15 @@ function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
     status,
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
+    durationYears: Math.max(0, Math.floor(Number(record.durationYears || 0))),
+    durationDays: Math.max(0, Math.trunc(Number(record.durationDays || 0))),
+    cumulativeYears: Math.max(0, Math.floor(Number(record.cumulativeYears || 0))),
+    autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
+    upgradedAt: Number(record.upgradedAt || 0),
+    firstActivatedAt: Number(record.firstActivatedAt || 0),
+    startOnFirstActivation: Boolean(record.startOnFirstActivation),
+    mergedIntoLicenseId: String(record.mergedIntoLicenseId || ''),
+    autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
     maxDevices: record.maxDevices,
     activeDevicesCount: record.activeDevices.length,
     remainingUnbinds30d: quota.remaining30d,
@@ -1205,6 +1450,15 @@ function summarizeLicenseForAdmin(record, nowMs) {
     orderRefMasked: record.orderRefMasked || '',
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
+    durationYears: Number(record.durationYears || 0),
+    durationDays: Number(record.durationDays || 0),
+    cumulativeYears: Number(record.cumulativeYears || 0),
+    autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
+    upgradedAt: Number(record.upgradedAt || 0),
+    firstActivatedAt: Number(record.firstActivatedAt || 0),
+    startOnFirstActivation: Boolean(record.startOnFirstActivation),
+    mergedIntoLicenseId: String(record.mergedIntoLicenseId || ''),
+    autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
     updatedAt: record.updatedAt || record.issuedAt,
     revokedAt: record.revokedAt || 0,
     revokedReason: record.revokedReason || '',
@@ -1225,25 +1479,55 @@ function summarizeLicenseForAdmin(record, nowMs) {
   };
 }
 
-function rankLicenseForAutoActivate(record) {
-  const tierScore = record.tier === 'pro_lifetime' ? 200 : 100;
+function rankLicenseForAutoActivate(record, effStatus) {
   const scopeScore = record.planScope === 'all_platforms' ? 20 : 10;
-  return tierScore + scopeScore;
+  if (record.tier === 'pro_lifetime') return 300 + scopeScore;
+  if (effStatus === 'active') return 200 + scopeScore;
+  return 100 + scopeScore;
 }
 
 function selectBestActiveLicense(records, nowMs) {
-  const eligible = records.filter((rec) => {
-    if (rec.status !== 'active') return false;
-    if (rec.tier === 'pro_yearly' && (rec.expiresAt <= 0 || nowMs > rec.expiresAt)) return false;
-    return true;
-  });
+  const eligible = [];
+  for (const rec of records) {
+    const eff = computeEffectiveStatus(rec, nowMs);
+    if (eff === 'active' || eff === 'unactivated') {
+      eligible.push({ rec, eff });
+    }
+  }
   eligible.sort((a, b) => {
-    const rankDiff = rankLicenseForAutoActivate(b) - rankLicenseForAutoActivate(a);
+    const rankDiff =
+      rankLicenseForAutoActivate(b.rec, b.eff) - rankLicenseForAutoActivate(a.rec, a.eff);
     if (rankDiff !== 0) return rankDiff;
+    if (b.rec.expiresAt !== a.rec.expiresAt) return b.rec.expiresAt - a.rec.expiresAt;
+    if ((b.rec.durationDays || 0) !== (a.rec.durationDays || 0)) {
+      return (b.rec.durationDays || 0) - (a.rec.durationDays || 0);
+    }
+    return b.rec.issuedAt - a.rec.issuedAt;
+  });
+  return eligible[0]?.rec || null;
+}
+
+function findStackableAccountYearlyLicense(records, nowMs, excludeLicenseId = '') {
+  const candidates = records.filter(
+    (rec) =>
+      rec.licenseId !== excludeLicenseId &&
+      rec.status === 'active' &&
+      rec.tier === 'pro_yearly'
+  );
+  if (candidates.length === 0) return null;
+  const statusRank = (rec) => {
+    const eff = computeEffectiveStatus(rec, nowMs);
+    if (eff === 'active') return 3;
+    if (eff === 'unactivated') return 2;
+    return 1; // expired yearly can still be stacked/renewed
+  };
+  candidates.sort((a, b) => {
+    const sr = statusRank(b) - statusRank(a);
+    if (sr !== 0) return sr;
     if (b.expiresAt !== a.expiresAt) return b.expiresAt - a.expiresAt;
     return b.issuedAt - a.issuedAt;
   });
-  return eligible[0] || null;
+  return candidates[0];
 }
 
 function readRawBody(req) {
@@ -1643,6 +1927,8 @@ export function createLicenseServer(options = {}) {
         body: {
           ok: true,
           idempotent: true,
+          upgradedToLifetime: Boolean(order.upgradedToLifetime),
+          cumulativeYears: Number(existing?.cumulativeYears ?? order.cumulativeYearsAfter ?? 0),
           order: safeOrder,
           license: existing ? summarizeLicenseForAccount(existing, '', nowMs) : null,
           ...(safeOrder.licenseCode ? { licenseCode: safeOrder.licenseCode } : {}),
@@ -1650,12 +1936,74 @@ export function createLicenseServer(options = {}) {
       };
     }
 
+    // Path 1: Account yearly order stacking (+ 3-year auto-upgrade to pro_lifetime)
+    if (order.tier === 'pro_yearly' && order.accountId) {
+      const existingYearly = findStackableAccountYearlyLicense(
+        store.listByAccountId(order.accountId),
+        nowMs
+      );
+      if (existingYearly) {
+        const orderDays =
+          Math.trunc(Number(order.durationDays || 0)) > 0
+            ? Math.trunc(Number(order.durationDays))
+            : YEAR_DURATION_DAYS;
+        const orderYears =
+          Number(order.durationYears || 0) > 0
+            ? roundYears(order.durationYears)
+            : roundYears(orderDays / YEAR_DURATION_DAYS) || 1;
+
+        applyYearlyStack(existingYearly, {
+          id: order.orderId,
+          kind: 'order',
+          years: orderYears,
+          days: orderDays,
+          nowMs,
+          allowAutoUpgrade: true,
+        });
+
+        order.status = 'paid';
+        order.paidAt = nowMs;
+        order.externalTxnIdMasked = externalTxnId
+          ? maskSensitiveId(externalTxnId)
+          : order.externalTxnIdMasked;
+        order.licenseId = existingYearly.licenseId;
+        order.codeMasked = existingYearly.codeMasked;
+        order.upgradedToLifetime = Boolean(existingYearly.autoUpgradedToLifetime);
+        order.cumulativeYearsAfter = existingYearly.cumulativeYears;
+        order.updatedAt = nowMs;
+
+        store.records.set(existingYearly.licenseId, existingYearly);
+        store.orders.set(order.orderId, order);
+        store.saveAtomic();
+
+        const safeOrder = sanitizeOrderForResponse(order, { includeLicenseCode: true });
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            idempotent: false,
+            stacked: true,
+            upgradedToLifetime: Boolean(existingYearly.autoUpgradedToLifetime),
+            cumulativeYears: existingYearly.cumulativeYears,
+            order: safeOrder,
+            license: summarizeLicenseForAccount(existingYearly, '', nowMs),
+          },
+        };
+      }
+    }
+
     const licenseId = generateLicenseId(nowMs);
     const normCode = generateLicenseCode();
-    const expiresAt =
-      order.tier === 'pro_yearly' && order.durationDays > 0
-        ? nowMs + order.durationDays * MS_PER_DAY
-        : 0;
+    const isYearly = order.tier === 'pro_yearly';
+    const orderDays = isYearly
+      ? Math.trunc(Number(order.durationDays || 0)) || YEAR_DURATION_DAYS
+      : 0;
+    const orderYears = isYearly
+      ? Number(order.durationYears || 0) > 0
+        ? roundYears(order.durationYears)
+        : roundYears(orderDays / YEAR_DURATION_DAYS) || 1
+      : 0;
+    const expiresAt = isYearly ? nowMs + orderDays * MS_PER_DAY : 0;
 
     const record = {
       licenseId,
@@ -1668,6 +2016,27 @@ export function createLicenseServer(options = {}) {
       source: 'order',
       issuedAt: nowMs,
       expiresAt,
+      durationYears: orderYears,
+      durationDays: orderDays,
+      cumulativeYears: isYearly ? orderYears : 0,
+      autoUpgradedToLifetime: false,
+      upgradedAt: 0,
+      autoUpgradeOnThreeYears: true,
+      startOnFirstActivation: false,
+      firstActivatedAt: isYearly ? nowMs : 0,
+      mergedIntoLicenseId: '',
+      contributions: isYearly
+        ? [
+            {
+              id: order.orderId,
+              kind: 'order',
+              years: orderYears,
+              days: orderDays,
+              addedAt: nowMs,
+              status: 'active',
+            },
+          ]
+        : [],
       maxDevices: order.maxDevices,
       activeDevices: [],
       unbindHistory: [],
@@ -1686,6 +2055,8 @@ export function createLicenseServer(options = {}) {
     order.externalTxnIdMasked = externalTxnId ? maskSensitiveId(externalTxnId) : order.externalTxnIdMasked;
     order.licenseId = record.licenseId;
     order.codeMasked = record.codeMasked;
+    order.upgradedToLifetime = false;
+    order.cumulativeYearsAfter = record.cumulativeYears;
     order.issuedLicenseCodeEnc = encryptOrderLicenseCode(normCode);
     order.updatedAt = nowMs;
 
@@ -1700,6 +2071,9 @@ export function createLicenseServer(options = {}) {
       body: {
         ok: true,
         idempotent: false,
+        stacked: false,
+        upgradedToLifetime: false,
+        cumulativeYears: record.cumulativeYears,
         order: safeOrder,
         license: summarizeLicenseForAccount(record, '', nowMs),
         licenseCode: normCode,
@@ -1708,22 +2082,97 @@ export function createLicenseServer(options = {}) {
   }
 
   function refundOrderAndRevokeLicense(order, reason, nowMs) {
+    if (order.status === 'refunded') {
+      const existingRec = order.licenseId ? store.getById(order.licenseId) : null;
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          refunded: true,
+          idempotent: true,
+          order: sanitizeOrderForResponse(order),
+          revokedLicenseId: existingRec?.status === 'revoked' ? existingRec.licenseId : '',
+          ...(existingRec ? { license: summarizeLicenseForAccount(existingRec, '', nowMs) } : {}),
+        },
+      };
+    }
+
     order.status = 'refunded';
     order.refundedAt = nowMs;
     order.issuedLicenseCodeEnc = '';
     order.updatedAt = nowMs;
 
     let revokedLicenseId = '';
+    let downgradedFromLifetime = false;
+    let updatedRecord = null;
     if (order.licenseId) {
       const record = store.getById(order.licenseId);
       if (record) {
-        record.status = 'revoked';
-        record.revokedAt = nowMs;
-        record.revokedReason = reason || 'payment_refund';
-        record.activeDevices = [];
-        record.updatedAt = nowMs;
-        store.records.set(record.licenseId, record);
-        revokedLicenseId = record.licenseId;
+        const contribs = Array.isArray(record.contributions) ? record.contributions : [];
+        const matchedContrib = contribs.find(
+          (c) => c.id === order.orderId && c.status === 'active'
+        );
+        if (matchedContrib && contribs.filter((c) => c.status === 'active').length > 1) {
+          matchedContrib.status = 'refunded';
+          const remainingActive = contribs.filter((c) => c.status === 'active');
+          const remainingYears = roundYears(
+            remainingActive.reduce((sum, c) => sum + Number(c.years || 0), 0)
+          );
+          const remainingDays = remainingActive.reduce(
+            (sum, c) => sum + Math.trunc(Number(c.days || 0)),
+            0
+          );
+
+          if (remainingActive.length === 0) {
+            record.status = 'revoked';
+            record.revokedAt = nowMs;
+            record.revokedReason = reason || 'payment_refund';
+            record.activeDevices = [];
+            revokedLicenseId = record.licenseId;
+          } else if (
+            record.autoUpgradedToLifetime === true &&
+            remainingYears < AUTO_UPGRADE_LIFETIME_YEARS &&
+            remainingDays < AUTO_UPGRADE_LIFETIME_YEARS * YEAR_DURATION_DAYS
+          ) {
+            // Revert 3-year auto-upgrade cleanly back to pro_yearly by chronologically replaying
+            // remaining active contributions (preserves non-contiguous gap renewals!).
+            record.tier = 'pro_yearly';
+            record.productId = productIdForTier('pro_yearly', record.planScope || 'desktop');
+            record.autoUpgradedToLifetime = false;
+            record.upgradedAt = 0;
+            record.cumulativeYears = remainingYears;
+            record.durationYears = remainingYears;
+            record.durationDays = remainingDays;
+            record.expiresAt = recomputeExpiresAtFromContributions(remainingActive, record, nowMs);
+            downgradedFromLifetime = true;
+          } else if (record.tier === 'pro_yearly') {
+            record.cumulativeYears = remainingYears;
+            record.durationYears = remainingYears;
+            record.durationDays = remainingDays;
+            if (Number(record.expiresAt || 0) > 0) {
+              record.expiresAt = recomputeExpiresAtFromContributions(remainingActive, record, nowMs);
+            }
+          } else {
+            // Still permanent (e.g. remaining active years >= 3)
+            record.cumulativeYears = remainingYears;
+            record.durationYears = remainingYears;
+          }
+          record.updatedAt = nowMs;
+          store.records.set(record.licenseId, record);
+          updatedRecord = record;
+        } else {
+          if (matchedContrib) {
+            matchedContrib.status = 'refunded';
+          }
+          record.status = 'revoked';
+          record.revokedAt = nowMs;
+          record.revokedReason = reason || 'payment_refund';
+          record.activeDevices = [];
+          record.updatedAt = nowMs;
+          store.records.set(record.licenseId, record);
+          revokedLicenseId = record.licenseId;
+          updatedRecord = record;
+        }
       }
     }
     store.orders.set(order.orderId, order);
@@ -1734,8 +2183,10 @@ export function createLicenseServer(options = {}) {
       body: {
         ok: true,
         refunded: true,
+        downgradedFromLifetime,
         order: sanitizeOrderForResponse(order),
         revokedLicenseId,
+        ...(updatedRecord ? { license: summarizeLicenseForAccount(updatedRecord, '', nowMs) } : {}),
       },
     };
   }
@@ -1833,6 +2284,9 @@ export function createLicenseServer(options = {}) {
         leaseDays: LEASE_DURATION_DAYS,
         unbindLimit30d: UNBIND_LIMIT_30D,
         unbindLimit365d: UNBIND_LIMIT_365D,
+        autoUpgradeYears: AUTO_UPGRADE_LIFETIME_YEARS,
+        yearlyPriceYuan: YEARLY_PRICE_YUAN,
+        lifetimePriceYuan: LIFETIME_PRICE_YUAN,
         plans: COMMERCIAL_PLANS,
       });
       return;
@@ -1896,9 +2350,12 @@ export function createLicenseServer(options = {}) {
 
       let totalLicenses = 0;
       let activeLicenses = 0;
+      let unactivatedLicenses = 0;
+      let mergedLicenses = 0;
       let expiredLicenses = 0;
       let revokedLicenses = 0;
       let lifetimeLicenses = 0;
+      let autoUpgradedLifetimeLicenses = 0;
       let yearlyLicenses = 0;
       let desktopLicenses = 0;
       let allPlatformLicenses = 0;
@@ -1930,8 +2387,20 @@ export function createLicenseServer(options = {}) {
           revokedLicenses++;
           continue;
         }
+        if (effStatus === 'merged') {
+          mergedLicenses++;
+          continue;
+        }
 
         const acct = String(rec.accountId || '').trim();
+        if (effStatus === 'unactivated') {
+          unactivatedLicenses++;
+          if (acct) {
+            paidAccountIds.add(acct);
+          }
+          continue;
+        }
+
         if (acct) {
           paidAccountIds.add(acct);
         } else {
@@ -1952,6 +2421,9 @@ export function createLicenseServer(options = {}) {
         }
         if (rec.tier === 'pro_lifetime') {
           lifetimeLicenses++;
+          if (rec.autoUpgradedToLifetime === true) {
+            autoUpgradedLifetimeLicenses++;
+          }
         } else if (rec.tier === 'pro_yearly') {
           yearlyLicenses++;
         }
@@ -2018,9 +2490,12 @@ export function createLicenseServer(options = {}) {
           activePaidCustomerCount: activeAccountIds.size + activeStandaloneCount,
           totalLicenses,
           activeLicenses,
+          unactivatedLicenses,
+          mergedLicenses,
           expiredLicenses,
           revokedLicenses,
           lifetimeLicenses,
+          autoUpgradedLifetimeLicenses,
           yearlyLicenses,
           desktopLicenses,
           allPlatformLicenses,
@@ -2074,6 +2549,7 @@ export function createLicenseServer(options = {}) {
               lic.accountId,
               lic.licenseeHint,
               lic.orderRefMasked,
+              lic.mergedIntoLicenseId,
             ];
             for (const dev of lic.devices) {
               fields.push(dev.deviceLabel, dev.deviceIdMasked, dev.platform);
@@ -2302,6 +2778,13 @@ export function createLicenseServer(options = {}) {
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
         const record = store.getById(licenseId);
+        // Follow merge pointer if caller deactivated using a merged licenseCode without licenseToken
+        let mergeHops = 0;
+        while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
+          record = store.getById(record.mergedIntoLicenseId);
+          mergeHops++;
+        }
+
         if (!record) {
           return {
             statusCode: 404,
@@ -2360,7 +2843,7 @@ export function createLicenseServer(options = {}) {
       const planId = String(body.planId || '').trim();
       const payChannel = String(body.payChannel || '').trim().toLowerCase();
       const contactEmail = String(body.contactEmail || '').trim().slice(0, 120);
-      const plan = COMMERCIAL_PLANS_BY_ID.get(planId);
+      const plan = resolveCommercialPlan(planId);
       if (!plan) {
         sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_PLAN', error: '请选择有效的订阅或买断方案' });
         return;
@@ -2394,6 +2877,7 @@ export function createLicenseServer(options = {}) {
           planScope: plan.planScope,
           maxDevices: plan.maxDevices,
           durationDays: plan.durationDays,
+          durationYears: plan.durationYears || 0,
           amountFen: plan.priceFen,
           amountYuan: plan.priceYuan,
           currency: 'CNY',
@@ -2406,6 +2890,8 @@ export function createLicenseServer(options = {}) {
           externalTxnIdMasked: '',
           licenseId: '',
           codeMasked: '',
+          upgradedToLifetime: false,
+          cumulativeYearsAfter: 0,
           issuedLicenseCodeEnc: '',
           updatedAt: nowMs,
         };
@@ -2587,6 +3073,16 @@ export function createLicenseServer(options = {}) {
           source: 'huawei_iap',
           issuedAt: nowMs,
           expiresAt,
+          durationYears: tier === 'pro_yearly' ? 1 : 0,
+          durationDays: tier === 'pro_yearly' ? YEAR_DURATION_DAYS : 0,
+          cumulativeYears: tier === 'pro_yearly' ? 1 : 0,
+          autoUpgradedToLifetime: false,
+          upgradedAt: 0,
+          autoUpgradeOnThreeYears: true,
+          startOnFirstActivation: false,
+          firstActivatedAt: tier === 'pro_yearly' ? nowMs : 0,
+          mergedIntoLicenseId: '',
+          contributions: [],
           maxDevices: 5,
           activeDevices: [],
           unbindHistory: [],
@@ -2643,6 +3139,17 @@ export function createLicenseServer(options = {}) {
             body: { ok: false, errorCode: 'LICENSE_REVOKED', error: '该授权码已退款撤销，无法归集' },
           };
         }
+        if (record.status === 'merged') {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              errorCode: 'LICENSE_ALREADY_MERGED',
+              error: '该激活码已合并累加至您的主授权，无需重复归集',
+              mergedIntoLicenseId: record.mergedIntoLicenseId || '',
+            },
+          };
+        }
         if (record.accountId && record.accountId !== user.sub) {
           return {
             statusCode: 409,
@@ -2653,6 +3160,94 @@ export function createLicenseServer(options = {}) {
             },
           };
         }
+
+        // Idempotent claim when already owned by this account
+        if (record.accountId === user.sub) {
+          const licenses = store
+            .listByAccountId(user.sub)
+            .map((r) => summarizeLicenseForAccount(r, '', nowMs));
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              claimed: true,
+              merged: false,
+              idempotent: true,
+              autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
+              cumulativeYears: Number(record.cumulativeYears || 0),
+              license: summarizeLicenseForAccount(record, '', nowMs),
+              licenses,
+              syncedAt: nowMs,
+            },
+          };
+        }
+
+        // Path 2: Claiming a valid (active or unactivated) pro_yearly code into an account that already owns a pro_yearly license -> stack & merge!
+        const incomingStatus = computeEffectiveStatus(record, nowMs);
+        if (record.tier === 'pro_yearly' && (incomingStatus === 'active' || incomingStatus === 'unactivated')) {
+          const primary = findStackableAccountYearlyLicense(
+            store.listByAccountId(user.sub),
+            nowMs,
+            record.licenseId
+          );
+          if (primary) {
+            const incoming = computeRecordContributionStats(record);
+            applyYearlyStack(primary, {
+              id: record.licenseId,
+              kind: 'code',
+              years: incoming.years,
+              days: incoming.days,
+              nowMs,
+              allowAutoUpgrade: record.autoUpgradeOnThreeYears !== false,
+            });
+
+            // Carry over any non-duplicate bound devices from claimed code up to primary.maxDevices
+            const existingHashes = new Set(primary.activeDevices.map((d) => d.deviceIdHash));
+            for (const dev of Array.isArray(record.activeDevices) ? record.activeDevices : []) {
+              if (
+                !existingHashes.has(dev.deviceIdHash) &&
+                primary.activeDevices.length < primary.maxDevices
+              ) {
+                primary.activeDevices.push({ ...dev });
+                existingHashes.add(dev.deviceIdHash);
+              }
+            }
+
+            record.status = 'merged';
+            record.mergedIntoLicenseId = primary.licenseId;
+            record.accountId = user.sub;
+            record.activeDevices = [];
+            record.updatedAt = nowMs;
+
+            store.records.set(primary.licenseId, primary);
+            store.records.set(record.licenseId, record);
+            store.saveAtomic();
+
+            const licenses = store
+              .listByAccountId(user.sub)
+              .map((r) => summarizeLicenseForAccount(r, '', nowMs));
+            const message = primary.autoUpgradedToLifetime
+              ? `🎉 激活码已叠加，累计满 ${AUTO_UPGRADE_LIFETIME_YEARS} 年，已自动升级为永久专业版！`
+              : `已将激活码累加至您的主授权，当前已累计 ${primary.cumulativeYears} / ${AUTO_UPGRADE_LIFETIME_YEARS} 年，满 ${AUTO_UPGRADE_LIFETIME_YEARS} 年自动升级永久专业版`;
+
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                claimed: true,
+                merged: true,
+                autoUpgradedToLifetime: Boolean(primary.autoUpgradedToLifetime),
+                cumulativeYears: primary.cumulativeYears,
+                mergedFromLicenseId: record.licenseId,
+                license: summarizeLicenseForAccount(primary, '', nowMs),
+                licenses,
+                message,
+                syncedAt: nowMs,
+              },
+            };
+          }
+        }
+
         record.accountId = user.sub;
         record.updatedAt = nowMs;
         store.upsert(record);
@@ -2664,6 +3259,9 @@ export function createLicenseServer(options = {}) {
           body: {
             ok: true,
             claimed: true,
+            merged: false,
+            autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
+            cumulativeYears: Number(record.cumulativeYears || 0),
             license: summarizeLicenseForAccount(record, '', nowMs),
             licenses,
             syncedAt: nowMs,
@@ -2709,7 +3307,22 @@ export function createLicenseServer(options = {}) {
               body: { ok: false, errorCode: 'LICENSE_REVOKED', error: '该授权已撤销' },
             };
           }
-          if (target.tier === 'pro_yearly' && (target.expiresAt <= 0 || nowMs > target.expiresAt)) {
+          if (target.status === 'merged') {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                errorCode: 'LICENSE_ALREADY_MERGED',
+                error: '该授权码已合并累加至主授权，请使用主授权激活',
+                mergedIntoLicenseId: target.mergedIntoLicenseId || '',
+              },
+            };
+          }
+          if (
+            !isUnactivatedYearlyRecord(target) &&
+            target.tier === 'pro_yearly' &&
+            (target.expiresAt <= 0 || nowMs > target.expiresAt)
+          ) {
             return {
               statusCode: 403,
               body: { ok: false, errorCode: 'LICENSE_EXPIRED', error: '该按年订阅授权已过期' },
@@ -2763,6 +3376,7 @@ export function createLicenseServer(options = {}) {
           });
         }
 
+        activateCountdownIfUnactivated(target, nowMs);
         target.updatedAt = nowMs;
         store.upsert(target);
 
@@ -2780,6 +3394,9 @@ export function createLicenseServer(options = {}) {
             maxDevices: target.maxDevices,
             deviceId,
             licenseeHint: target.licenseeHint || undefined,
+            durationYears: target.durationYears > 0 ? Math.floor(target.durationYears) : undefined,
+            cumulativeYears: target.cumulativeYears > 0 ? Math.floor(target.cumulativeYears) : undefined,
+            autoUpgradedToLifetime: target.autoUpgradedToLifetime === true ? true : undefined,
           },
           keypair.privateKey
         );
@@ -2800,6 +3417,10 @@ export function createLicenseServer(options = {}) {
             planScope: target.planScope,
             issuedAt: target.issuedAt,
             expiresAt: target.expiresAt,
+            durationYears: Number(target.durationYears || 0),
+            cumulativeYears: Number(target.cumulativeYears || 0),
+            autoUpgradedToLifetime: Boolean(target.autoUpgradedToLifetime),
+            firstActivatedAt: Number(target.firstActivatedAt || 0),
             leaseExpiresAt,
             activeDeviceCount: target.activeDevices.length,
             maxDevices: target.maxDevices,
@@ -2927,14 +3548,37 @@ export function createLicenseServer(options = {}) {
 
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
-        // Allow expired 30-day lease tokens to reconnect and renew if still active & bound
+        // Allow expired 30-day lease tokens (and expired yearly tokens whose ledger record was renewed/upgraded) to refresh
         const verified = verifyLicenseToken(rawToken, keypair.publicKey, {
           deviceId,
           nowMs,
           ignoreLeaseExpiry: true,
         });
+        let payload = verified.payload || null;
         if (!verified.valid) {
-          if (verified.errorCode === 'LICENSE_EXPIRED') {
+          if (verified.errorCode === 'LICENSE_EXPIRED' && payload?.licenseId) {
+            const candidate = store.getById(payload.licenseId);
+            const renewedInLedger =
+              candidate &&
+              (candidate.status === 'merged' ||
+                (candidate.status === 'active' &&
+                  (candidate.tier === 'pro_lifetime' || Number(candidate.expiresAt || 0) > nowMs)));
+            if (!renewedInLedger) {
+              return {
+                statusCode: 200,
+                body: {
+                  ok: true,
+                  action: 'revoke',
+                  errorCode: candidate?.status === 'revoked' ? 'LICENSE_REVOKED' : 'LICENSE_EXPIRED',
+                  reason:
+                    candidate?.status === 'revoked'
+                      ? candidate.revokedReason || '该授权已因退款或合规原因撤销'
+                      : '按年订阅授权已过期，请续费后继续使用',
+                  ...(candidate ? { licenseId: candidate.licenseId } : {}),
+                },
+              };
+            }
+          } else if (verified.errorCode === 'LICENSE_EXPIRED') {
             return {
               statusCode: 200,
               body: {
@@ -2944,19 +3588,25 @@ export function createLicenseServer(options = {}) {
                 reason: '按年订阅授权已过期，请续费后继续使用',
               },
             };
+          } else {
+            return {
+              statusCode: 401,
+              body: {
+                ok: false,
+                errorCode: verified.errorCode || 'INVALID_TOKEN',
+                error: verified.reason || '授权状态校验未通过，请重新激活',
+              },
+            };
           }
-          return {
-            statusCode: 401,
-            body: {
-              ok: false,
-              errorCode: verified.errorCode || 'INVALID_TOKEN',
-              error: verified.reason || '授权状态校验未通过，请重新激活',
-            },
-          };
         }
 
-        const payload = verified.payload;
-        const record = store.getById(payload.licenseId);
+        let record = store.getById(payload.licenseId);
+        // Follow merge pointer if this license was merged into a primary license via account stacking
+        let mergeHops = 0;
+        while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
+          record = store.getById(record.mergedIntoLicenseId);
+          mergeHops++;
+        }
         if (!record) {
           // Pure legacy offline token not tracked in online ledger: keep intact without revoking
           return {
@@ -3031,6 +3681,9 @@ export function createLicenseServer(options = {}) {
             maxDevices: record.maxDevices,
             deviceId,
             licenseeHint: record.licenseeHint || undefined,
+            durationYears: record.durationYears > 0 ? Math.floor(record.durationYears) : undefined,
+            cumulativeYears: record.cumulativeYears > 0 ? Math.floor(record.cumulativeYears) : undefined,
+            autoUpgradedToLifetime: record.autoUpgradedToLifetime === true ? true : undefined,
           },
           keypair.privateKey
         );
@@ -3043,6 +3696,10 @@ export function createLicenseServer(options = {}) {
             licenseId: record.licenseId,
             tier: record.tier,
             planScope: record.planScope,
+            expiresAt: record.expiresAt,
+            durationYears: Number(record.durationYears || 0),
+            cumulativeYears: Number(record.cumulativeYears || 0),
+            autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
             leaseExpiresAt,
             activeDeviceCount: record.activeDevices.length,
             maxDevices: record.maxDevices,
@@ -3056,23 +3713,102 @@ export function createLicenseServer(options = {}) {
     }
 
     // ------------------------------------------------------------------------
-    // POST /api/v1/license/issue (Admin Auth protected)
+    // POST /api/v1/license/issue (Admin Auth protected — single or batch 1..=50)
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/license/issue') {
       if (!(await requireAdminAuth(req, res))) return;
 
-      const plan = body.planId ? COMMERCIAL_PLANS_BY_ID.get(String(body.planId).trim()) : null;
-      const tier = plan ? plan.tier : normalizeTier(body.tier);
-      if (!tier) {
+      const rawPlanId = String(body.planId || '').trim();
+      const plan = rawPlanId ? resolveCommercialPlan(rawPlanId) : null;
+      if (rawPlanId && !plan) {
         sendJson(req, res, 400, {
           ok: false,
-          errorCode: 'INVALID_TIER',
-          error: 'tier 必须为 pro_lifetime（ProLifetime）或 pro_yearly（ProYearly）',
+          errorCode: 'INVALID_PLAN',
+          error: '无效的方案标识 planId',
         });
         return;
       }
 
-      const planScope = plan ? plan.planScope : normalizePlanScope(body.planScope);
+      const quantityRaw =
+        body.quantity === undefined || body.quantity === null || body.quantity === ''
+          ? 1
+          : Number(body.quantity);
+      if (!Number.isInteger(quantityRaw) || quantityRaw < 1 || quantityRaw > MAX_BATCH_ISSUE_QUANTITY) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_QUANTITY',
+          error: `quantity 必须为 1..=${MAX_BATCH_ISSUE_QUANTITY} 的整数`,
+        });
+        return;
+      }
+
+      const customLicenseId = String(body.licenseId || '').trim();
+      const customLicenseCode = String(body.licenseCode || '').trim();
+      const bindDeviceId = String(body.deviceId || '').trim();
+      if (quantityRaw > 1 && (customLicenseId || customLicenseCode || bindDeviceId)) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_BATCH_OPTIONS',
+          error: '批量生成激活码（quantity > 1）时不可指定 licenseId、licenseCode 或 deviceId',
+        });
+        return;
+      }
+
+      const hasDurationYears =
+        body.durationYears !== undefined && body.durationYears !== null && body.durationYears !== '';
+      let parsedDurationYears = 0;
+      if (hasDurationYears) {
+        parsedDurationYears = Number(body.durationYears);
+        if (!Number.isInteger(parsedDurationYears) || parsedDurationYears < 0 || parsedDurationYears > 10) {
+          sendJson(req, res, 400, {
+            ok: false,
+            errorCode: 'INVALID_DURATION',
+            error: 'durationYears 必须为 0（永久）或 1..=10 的整数',
+          });
+          return;
+        }
+      }
+
+      const hasDurationDays =
+        body.durationDays !== undefined && body.durationDays !== null && body.durationDays !== '';
+      let parsedDurationDays = 0;
+      if (hasDurationDays) {
+        parsedDurationDays = Number(body.durationDays);
+        if (!Number.isFinite(parsedDurationDays) || parsedDurationDays < 1 || parsedDurationDays > 3650) {
+          sendJson(req, res, 400, {
+            ok: false,
+            errorCode: 'INVALID_DURATION',
+            error: 'durationDays 必须在 1..=3650 之间',
+          });
+          return;
+        }
+      }
+
+      const hasExplicitExpiresAt =
+        body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '';
+      const explicitTier = normalizeTier(body.tier);
+      let tier = plan ? plan.tier : explicitTier;
+      if (hasDurationYears && parsedDurationYears === 0 && !explicitTier) {
+        tier = 'pro_lifetime';
+      } else if (!tier && hasDurationYears) {
+        tier = parsedDurationYears === 0 ? 'pro_lifetime' : 'pro_yearly';
+      } else if (!tier && hasDurationDays) {
+        tier = 'pro_yearly';
+      }
+      if (!tier) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_TIER',
+          error: 'tier 必须为 pro_lifetime（ProLifetime）或 pro_yearly（ProYearly），或提供有效 durationYears',
+        });
+        return;
+      }
+
+      const planScope = body.planScope
+        ? normalizePlanScope(body.planScope)
+        : plan
+          ? plan.planScope
+          : 'desktop';
       const defaultDevices = plan ? plan.maxDevices : planScope === 'all_platforms' ? 5 : DEFAULT_MAX_DEVICES;
       const maxDevicesRaw = body.maxDevices === undefined ? defaultDevices : Number(body.maxDevices);
       if (!Number.isInteger(maxDevicesRaw) || maxDevicesRaw < 1 || maxDevicesRaw > MAX_DEVICES_CAP) {
@@ -3084,64 +3820,112 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      const autoUpgradeOnThreeYears = body.autoUpgradeOnThreeYears !== false;
+
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
-        let expiresAt = 0;
+        let finalTier = tier;
+        let finalProductId = plan ? plan.productId : productIdForTier(tier, planScope);
+        let finalExpiresAt = 0;
+        let finalDurationYears = 0;
+        let finalDurationDays = 0;
+        let finalCumulativeYears = 0;
+        let autoUpgradedToLifetime = false;
+        let upgradedAt = 0;
+        let finalStartOnFirstActivation = false;
+        let finalFirstActivatedAt = bindDeviceId ? nowMs : 0;
+
         if (tier === 'pro_yearly') {
-          if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
-            expiresAt = Math.trunc(Number(body.expiresAt));
-          } else if (body.durationDays !== undefined) {
-            const days = Number(body.durationDays);
-            if (!Number.isFinite(days) || days <= 0 || days > 3650) {
+          let resolvedDays = 0;
+          let resolvedYears = 0;
+          let explicitExpiresAt = 0;
+
+          if (hasExplicitExpiresAt) {
+            explicitExpiresAt = Math.trunc(Number(body.expiresAt));
+            if (!Number.isSafeInteger(explicitExpiresAt) || explicitExpiresAt <= nowMs) {
               return {
                 statusCode: 400,
-                body: { ok: false, errorCode: 'INVALID_DURATION', error: 'durationDays 必须在 1..=3650 之间' },
+                body: {
+                  ok: false,
+                  errorCode: 'MISSING_YEARLY_EXPIRY',
+                  error: '按年订阅授权必须提供大于当前时间的 expiresAt（毫秒时间戳）或 durationYears / durationDays',
+                },
               };
             }
-            expiresAt = nowMs + Math.trunc(days * MS_PER_DAY);
+            resolvedDays = Math.max(1, Math.round((explicitExpiresAt - nowMs) / MS_PER_DAY));
+            resolvedYears =
+              hasDurationYears && parsedDurationYears > 0
+                ? parsedDurationYears
+                : roundYears(resolvedDays / YEAR_DURATION_DAYS);
+          } else if (hasDurationYears && parsedDurationYears >= 1) {
+            resolvedYears = parsedDurationYears;
+            resolvedDays = hasDurationDays
+              ? Math.trunc(parsedDurationDays)
+              : parsedDurationYears * YEAR_DURATION_DAYS;
+          } else if (hasDurationDays) {
+            resolvedDays = Math.trunc(parsedDurationDays);
+            resolvedYears = roundYears(resolvedDays / YEAR_DURATION_DAYS);
           } else if (plan && plan.durationDays > 0) {
-            expiresAt = nowMs + plan.durationDays * MS_PER_DAY;
-          }
-          if (!Number.isSafeInteger(expiresAt) || expiresAt <= nowMs) {
+            resolvedDays = plan.durationDays;
+            resolvedYears = plan.durationYears || 1;
+          } else {
             return {
               statusCode: 400,
               body: {
                 ok: false,
                 errorCode: 'MISSING_YEARLY_EXPIRY',
-                error: '按年订阅授权必须提供大于当前时间的 expiresAt（毫秒时间戳）或 durationDays',
+                error: '按年订阅授权必须提供大于当前时间的 expiresAt（毫秒时间戳）或 durationYears / durationDays',
               },
             };
           }
+
+          if (
+            autoUpgradeOnThreeYears &&
+            (resolvedYears >= AUTO_UPGRADE_LIFETIME_YEARS ||
+              resolvedDays >= AUTO_UPGRADE_LIFETIME_YEARS * YEAR_DURATION_DAYS)
+          ) {
+            // 3-year auto-upgrade on issue -> mint directly as permanent ProLifetime
+            finalTier = 'pro_lifetime';
+            finalProductId = productIdForTier('pro_lifetime', planScope);
+            finalExpiresAt = 0;
+            finalDurationYears = Math.max(AUTO_UPGRADE_LIFETIME_YEARS, Math.round(resolvedYears));
+            finalDurationDays = 0;
+            finalCumulativeYears = finalDurationYears;
+            autoUpgradedToLifetime = true;
+            upgradedAt = nowMs;
+            finalStartOnFirstActivation = false;
+            finalFirstActivatedAt = bindDeviceId ? nowMs : 0;
+          } else {
+            finalTier = 'pro_yearly';
+            finalProductId = productIdForTier('pro_yearly', planScope);
+            const defaultStartOnFirst = !bindDeviceId && !hasExplicitExpiresAt;
+            finalStartOnFirstActivation =
+              bindDeviceId || hasExplicitExpiresAt
+                ? false
+                : body.startOnFirstActivation === undefined || body.startOnFirstActivation === null
+                  ? defaultStartOnFirst
+                  : Boolean(body.startOnFirstActivation);
+            finalDurationDays = resolvedDays;
+            finalDurationYears = resolvedYears;
+            finalCumulativeYears = resolvedYears;
+            if (finalStartOnFirstActivation) {
+              finalExpiresAt = 0;
+              finalFirstActivatedAt = 0;
+            } else {
+              finalExpiresAt = hasExplicitExpiresAt
+                ? explicitExpiresAt
+                : nowMs + resolvedDays * MS_PER_DAY;
+              finalFirstActivatedAt = nowMs;
+            }
+          }
+        } else {
+          finalTier = 'pro_lifetime';
+          finalProductId = productIdForTier('pro_lifetime', planScope);
         }
 
-        const licenseId = String(body.licenseId || '').trim() || generateLicenseId(nowMs);
-        if (store.getById(licenseId)) {
-          return {
-            statusCode: 409,
-            body: { ok: false, errorCode: 'DUPLICATE_LICENSE_ID', error: 'licenseId 已存在' },
-          };
-        }
-
-        const rawCode = String(body.licenseCode || '').trim() || generateLicenseCode();
-        const normCode = normalizeLicenseCode(rawCode);
-        if (normCode.length < 8) {
-          return {
-            statusCode: 400,
-            body: { ok: false, errorCode: 'INVALID_LICENSE_CODE', error: 'licenseCode 长度不得少于 8 位' },
-          };
-        }
-        if (store.getByLicenseCode(normCode)) {
-          return {
-            statusCode: 409,
-            body: { ok: false, errorCode: 'DUPLICATE_LICENSE_CODE', error: 'licenseCode 已存在' },
-          };
-        }
-
-        const productId = plan ? plan.productId : productIdForTier(tier, planScope);
         const licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
         const orderRefMasked = body.orderRef ? maskSensitiveId(body.orderRef) : '';
         const accountId = String(body.accountId || '').trim();
-        const bindDeviceId = String(body.deviceId || '').trim();
         const bindDeviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
         const bindPlatform = String(body.platform || '').trim().slice(0, 32);
         const allowUnboundedOffline = body.allowUnboundedOffline === true;
@@ -3162,84 +3946,195 @@ export function createLicenseServer(options = {}) {
           offlineLeaseDays = Math.trunc(parsedDays);
         }
 
-        const activeDevices = [];
-        let offlineToken = null;
-        let leaseExpiresAt = 0;
-
-        if (bindDeviceId) {
-          activeDevices.push({
-            deviceIdHash: sha256Hex(bindDeviceId),
-            deviceIdMasked: maskSensitiveId(bindDeviceId),
-            deviceLabel: bindDeviceLabel || '离线授权设备',
-            platform: bindPlatform,
-            activatedAt: nowMs,
-            lastSeenAt: nowMs,
-          });
-          if (!allowUnboundedOffline) {
-            leaseExpiresAt = nowMs + offlineLeaseDays * MS_PER_DAY;
-            if (tier === 'pro_yearly' && expiresAt > 0) {
-              leaseExpiresAt = Math.min(leaseExpiresAt, expiresAt);
-            }
+        if (customLicenseId && store.getById(customLicenseId)) {
+          return {
+            statusCode: 409,
+            body: { ok: false, errorCode: 'DUPLICATE_LICENSE_ID', error: 'licenseId 已存在' },
+          };
+        }
+        if (customLicenseCode) {
+          const normCustomCode = normalizeLicenseCode(customLicenseCode);
+          if (normCustomCode.length < 8) {
+            return {
+              statusCode: 400,
+              body: { ok: false, errorCode: 'INVALID_LICENSE_CODE', error: 'licenseCode 长度不得少于 8 位' },
+            };
           }
-          offlineToken = signLicenseToken(
-            {
-              licenseId,
-              productId,
-              tier,
-              issuedAt: nowMs,
-              expiresAt,
-              leaseExpiresAt,
-              planScope,
-              accountId: accountId || undefined,
-              maxDevices: maxDevicesRaw,
-              deviceId: bindDeviceId,
-              licenseeHint: licenseeHint || undefined,
-            },
-            keypair.privateKey
-          );
+          if (store.getByLicenseCode(normCustomCode)) {
+            return {
+              statusCode: 409,
+              body: { ok: false, errorCode: 'DUPLICATE_LICENSE_CODE', error: 'licenseCode 已存在' },
+            };
+          }
         }
 
-        const record = {
-          licenseId,
-          codeHash: sha256Hex(normCode),
-          codeMasked: maskSensitiveId(normCode),
-          productId,
-          tier,
-          planScope,
-          accountId,
-          source: 'manual',
-          issuedAt: nowMs,
-          expiresAt,
-          maxDevices: maxDevicesRaw,
-          activeDevices,
-          unbindHistory: [],
-          status: 'active',
-          revokedAt: 0,
-          revokedReason: '',
-          licenseeHint,
-          orderRefMasked,
-          orderId: '',
-          huaweiPurchaseHash: '',
-          updatedAt: nowMs,
-        };
-        store.upsert(record);
+        const createdRecords = [];
+        const createdCodes = [];
+        const batchIds = new Set();
+        const batchCodeHashes = new Set();
+        let firstOfflineToken = null;
+        let firstLeaseExpiresAt = 0;
+
+        for (let i = 0; i < quantityRaw; i++) {
+          let licenseId = i === 0 && customLicenseId ? customLicenseId : generateLicenseId(nowMs);
+          while (batchIds.has(licenseId) || store.getById(licenseId)) {
+            licenseId = generateLicenseId(nowMs);
+          }
+          batchIds.add(licenseId);
+
+          let normCode =
+            i === 0 && customLicenseCode
+              ? normalizeLicenseCode(customLicenseCode)
+              : generateLicenseCode();
+          let codeHash = sha256Hex(normCode);
+          while (batchCodeHashes.has(codeHash) || store.codeHashIndex.has(codeHash)) {
+            normCode = generateLicenseCode();
+            codeHash = sha256Hex(normCode);
+          }
+          batchCodeHashes.add(codeHash);
+
+          const activeDevices = [];
+          let offlineToken = null;
+          let leaseExpiresAt = 0;
+
+          if (i === 0 && bindDeviceId) {
+            activeDevices.push({
+              deviceIdHash: sha256Hex(bindDeviceId),
+              deviceIdMasked: maskSensitiveId(bindDeviceId),
+              deviceLabel: bindDeviceLabel || '离线授权设备',
+              platform: bindPlatform,
+              activatedAt: nowMs,
+              lastSeenAt: nowMs,
+            });
+            if (!allowUnboundedOffline) {
+              leaseExpiresAt = nowMs + offlineLeaseDays * MS_PER_DAY;
+              if (finalTier === 'pro_yearly' && finalExpiresAt > 0) {
+                leaseExpiresAt = Math.min(leaseExpiresAt, finalExpiresAt);
+              }
+            }
+            offlineToken = signLicenseToken(
+              {
+                licenseId,
+                productId: finalProductId,
+                tier: finalTier,
+                issuedAt: nowMs,
+                expiresAt: finalExpiresAt,
+                leaseExpiresAt,
+                planScope,
+                accountId: accountId || undefined,
+                maxDevices: maxDevicesRaw,
+                deviceId: bindDeviceId,
+                licenseeHint: licenseeHint || undefined,
+                durationYears: finalDurationYears > 0 ? Math.floor(finalDurationYears) : undefined,
+                cumulativeYears: finalCumulativeYears > 0 ? Math.floor(finalCumulativeYears) : undefined,
+                autoUpgradedToLifetime: autoUpgradedToLifetime ? true : undefined,
+              },
+              keypair.privateKey
+            );
+            firstOfflineToken = offlineToken;
+            firstLeaseExpiresAt = leaseExpiresAt;
+          }
+
+          const contributions =
+            finalTier === 'pro_yearly' || autoUpgradedToLifetime
+              ? [
+                  {
+                    id: licenseId,
+                    kind: 'manual',
+                    years: finalCumulativeYears,
+                    days: finalDurationDays,
+                    addedAt: nowMs,
+                    status: 'active',
+                  },
+                ]
+              : [];
+
+          const record = {
+            licenseId,
+            codeHash,
+            codeMasked: maskSensitiveId(normCode),
+            productId: finalProductId,
+            tier: finalTier,
+            planScope,
+            accountId,
+            source: 'manual',
+            issuedAt: nowMs,
+            expiresAt: finalExpiresAt,
+            durationYears: finalDurationYears,
+            durationDays: finalDurationDays,
+            cumulativeYears: finalCumulativeYears,
+            autoUpgradedToLifetime,
+            upgradedAt,
+            autoUpgradeOnThreeYears,
+            startOnFirstActivation: finalStartOnFirstActivation,
+            firstActivatedAt: finalFirstActivatedAt,
+            mergedIntoLicenseId: '',
+            contributions,
+            maxDevices: maxDevicesRaw,
+            activeDevices,
+            unbindHistory: [],
+            status: 'active',
+            revokedAt: 0,
+            revokedReason: '',
+            licenseeHint,
+            orderRefMasked,
+            orderId: '',
+            huaweiPurchaseHash: '',
+            updatedAt: nowMs,
+          };
+          createdRecords.push(record);
+          createdCodes.push({
+            licenseId,
+            licenseCode: normCode,
+            codeMasked: record.codeMasked,
+            productId: finalProductId,
+            tier: finalTier,
+            planScope,
+            status: computeEffectiveStatus(record, nowMs),
+            issuedAt: nowMs,
+            expiresAt: finalExpiresAt,
+            durationYears: finalDurationYears,
+            durationDays: finalDurationDays,
+            cumulativeYears: finalCumulativeYears,
+            autoUpgradedToLifetime,
+            startOnFirstActivation: finalStartOnFirstActivation,
+            maxDevices: maxDevicesRaw,
+          });
+        }
+
+        for (const rec of createdRecords) {
+          store.records.set(rec.licenseId, rec);
+          store.codeHashIndex.set(rec.codeHash, rec.licenseId);
+        }
+        store.saveAtomic();
+
+        const first = createdCodes[0];
+        const firstRec = createdRecords[0];
 
         return {
           statusCode: 201,
           body: {
             ok: true,
-            licenseId,
-            licenseCode: normCode,
-            productId,
-            tier,
+            quantity: quantityRaw,
+            licenseId: first.licenseId,
+            licenseCode: first.licenseCode,
+            productId: finalProductId,
+            tier: finalTier,
             planScope,
+            status: first.status,
             issuedAt: nowMs,
-            expiresAt,
-            leaseExpiresAt,
-            activeDeviceCount: record.activeDevices.length,
+            expiresAt: finalExpiresAt,
+            durationYears: finalDurationYears,
+            durationDays: finalDurationDays,
+            cumulativeYears: finalCumulativeYears,
+            autoUpgradedToLifetime,
+            startOnFirstActivation: finalStartOnFirstActivation,
+            leaseExpiresAt: firstLeaseExpiresAt,
+            activeDeviceCount: firstRec.activeDevices.length,
             maxDevices: maxDevicesRaw,
-            offlineToken,
+            offlineToken: firstOfflineToken,
             publicKeyHex: keypair.publicKeyHex,
+            codes: createdCodes,
           },
         };
       });
@@ -3255,6 +4150,7 @@ export function createLicenseServer(options = {}) {
       const deviceId = String(body.deviceId || '').trim();
       const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
       const platform = String(body.platform || '').trim().slice(0, 32);
+      const rawExistingToken = String(body.existingLicenseToken || '').trim();
 
       if (!rawCode || !deviceId) {
         sendJson(req, res, 400, {
@@ -3285,7 +4181,21 @@ export function createLicenseServer(options = {}) {
             },
           };
         }
-        if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
+        if (record.status === 'merged') {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              errorCode: 'LICENSE_ALREADY_MERGED',
+              error: '该激活码已合并累加至您的主授权，无需重复激活',
+              licenseId: record.licenseId,
+              mergedIntoLicenseId: record.mergedIntoLicenseId || '',
+            },
+          };
+        }
+
+        const isUnactivated = isUnactivatedYearlyRecord(record);
+        if (!isUnactivated && record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
           return {
             statusCode: 403,
             body: {
@@ -3299,6 +4209,117 @@ export function createLicenseServer(options = {}) {
         }
 
         const devHash = sha256Hex(deviceId);
+
+        // Path 3: Guest / direct multi-code stacking via existingLicenseToken on this device
+        if (
+          rawExistingToken &&
+          record.tier === 'pro_yearly' &&
+          record.activeDevices.length === 0 &&
+          !record.accountId
+        ) {
+          const verifiedExisting = verifyLicenseToken(rawExistingToken, keypair.publicKey, {
+            deviceId,
+            nowMs,
+            ignoreLeaseExpiry: true,
+          });
+          const sigAndDeviceOk =
+            verifiedExisting.valid || verifiedExisting.errorCode === 'LICENSE_EXPIRED';
+          const existingId = String(verifiedExisting.payload?.licenseId || '').trim();
+          if (sigAndDeviceOk && existingId && existingId !== record.licenseId) {
+            const existingRecord = store.getById(existingId);
+            if (
+              existingRecord &&
+              existingRecord.status === 'active' &&
+              existingRecord.tier === 'pro_yearly' &&
+              existingRecord.activeDevices.some((d) => d.deviceIdHash === devHash)
+            ) {
+              const incoming = computeRecordContributionStats(record);
+              applyYearlyStack(existingRecord, {
+                id: record.licenseId,
+                kind: 'code',
+                years: incoming.years,
+                days: incoming.days,
+                nowMs,
+                allowAutoUpgrade: record.autoUpgradeOnThreeYears !== false,
+              });
+
+              record.status = 'merged';
+              record.mergedIntoLicenseId = existingRecord.licenseId;
+              record.activeDevices = [];
+              record.updatedAt = nowMs;
+
+              const boundDev = existingRecord.activeDevices.find((d) => d.deviceIdHash === devHash);
+              if (boundDev) {
+                boundDev.lastSeenAt = nowMs;
+                if (deviceLabel) boundDev.deviceLabel = deviceLabel;
+                if (platform) boundDev.platform = platform;
+              }
+
+              store.records.set(existingRecord.licenseId, existingRecord);
+              store.records.set(record.licenseId, record);
+              store.saveAtomic();
+
+              const leaseExpiresAt = computeLeaseExpiresAt(existingRecord, nowMs);
+              const signedToken = signLicenseToken(
+                {
+                  licenseId: existingRecord.licenseId,
+                  productId: existingRecord.productId,
+                  tier: existingRecord.tier,
+                  issuedAt: existingRecord.issuedAt,
+                  expiresAt: existingRecord.expiresAt,
+                  leaseExpiresAt,
+                  planScope: existingRecord.planScope,
+                  accountId: existingRecord.accountId || undefined,
+                  maxDevices: existingRecord.maxDevices,
+                  deviceId,
+                  licenseeHint: existingRecord.licenseeHint || undefined,
+                  durationYears:
+                    existingRecord.durationYears > 0
+                      ? Math.floor(existingRecord.durationYears)
+                      : undefined,
+                  cumulativeYears:
+                    existingRecord.cumulativeYears > 0
+                      ? Math.floor(existingRecord.cumulativeYears)
+                      : undefined,
+                  autoUpgradedToLifetime:
+                    existingRecord.autoUpgradedToLifetime === true ? true : undefined,
+                },
+                keypair.privateKey
+              );
+
+              const message = existingRecord.autoUpgradedToLifetime
+                ? `🎉 激活码叠加成功！累计满 ${AUTO_UPGRADE_LIFETIME_YEARS} 年，已自动升级为永久专业版！`
+                : `激活码叠加成功！当前已累计 ${existingRecord.cumulativeYears} / ${AUTO_UPGRADE_LIFETIME_YEARS} 年，有效期已自动顺延`;
+
+              return {
+                statusCode: 200,
+                body: {
+                  ok: true,
+                  activated: true,
+                  stacked: true,
+                  autoUpgradedToLifetime: Boolean(existingRecord.autoUpgradedToLifetime),
+                  cumulativeYears: existingRecord.cumulativeYears,
+                  durationYears: existingRecord.durationYears,
+                  mergedFromLicenseId: record.licenseId,
+                  message,
+                  licenseId: existingRecord.licenseId,
+                  productId: existingRecord.productId,
+                  tier: existingRecord.tier,
+                  planScope: existingRecord.planScope,
+                  issuedAt: existingRecord.issuedAt,
+                  expiresAt: existingRecord.expiresAt,
+                  leaseExpiresAt,
+                  activeDeviceCount: existingRecord.activeDevices.length,
+                  maxDevices: existingRecord.maxDevices,
+                  licenseToken: signedToken,
+                  token: signedToken,
+                  offlineToken: signedToken,
+                },
+              };
+            }
+          }
+        }
+
         const existing = record.activeDevices.find((d) => d.deviceIdHash === devHash);
         if (existing) {
           existing.lastSeenAt = nowMs;
@@ -3328,6 +4349,8 @@ export function createLicenseServer(options = {}) {
           });
         }
 
+        // Start countdown on first activation for unactivated time-limited codes
+        activateCountdownIfUnactivated(record, nowMs);
         record.updatedAt = nowMs;
         store.upsert(record);
 
@@ -3345,6 +4368,9 @@ export function createLicenseServer(options = {}) {
             maxDevices: record.maxDevices,
             deviceId,
             licenseeHint: record.licenseeHint || undefined,
+            durationYears: record.durationYears > 0 ? Math.floor(record.durationYears) : undefined,
+            cumulativeYears: record.cumulativeYears > 0 ? Math.floor(record.cumulativeYears) : undefined,
+            autoUpgradedToLifetime: record.autoUpgradedToLifetime === true ? true : undefined,
           },
           keypair.privateKey
         );
@@ -3354,6 +4380,11 @@ export function createLicenseServer(options = {}) {
           body: {
             ok: true,
             activated: true,
+            stacked: false,
+            durationYears: Number(record.durationYears || 0),
+            cumulativeYears: Number(record.cumulativeYears || 0),
+            autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
+            firstActivatedAt: Number(record.firstActivatedAt || 0),
             licenseId: record.licenseId,
             productId: record.productId,
             tier: record.tier,
@@ -3440,6 +4471,13 @@ export function createLicenseServer(options = {}) {
             statusCode: 400,
             body: { ok: false, errorCode: 'INVALID_REQUEST', error: '请提供 licenseCode 或已签发的 licenseToken' },
           };
+        }
+
+        // Follow merge pointer if caller deactivated using a merged licenseCode without licenseToken
+        let mergeHops = 0;
+        while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
+          record = store.getById(record.mergedIntoLicenseId);
+          mergeHops++;
         }
 
         if (!record) {
@@ -3533,6 +4571,13 @@ export function createLicenseServer(options = {}) {
           };
         }
 
+        // Follow merge pointer if caller deactivated using a merged licenseCode without licenseToken
+        let mergeHops = 0;
+        while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
+          record = store.getById(record.mergedIntoLicenseId);
+          mergeHops++;
+        }
+
         if (!record) {
           return {
             statusCode: 404,
@@ -3610,6 +4655,23 @@ export function createLicenseServer(options = {}) {
             });
             return;
           }
+          if (record.status === 'merged') {
+            sendJson(req, res, 200, {
+              ok: true,
+              valid: false,
+              verifiedBySignature: true,
+              revoked: false,
+              expired: false,
+              merged: true,
+              status: 'merged',
+              errorCode: 'LICENSE_MERGED',
+              reason: '该授权已合并累加至主授权，请联网同步刷新最新授权',
+              licenseId: record.licenseId,
+              mergedIntoLicenseId: record.mergedIntoLicenseId || '',
+              tier: record.tier,
+            });
+            return;
+          }
           if (record.tier === 'pro_yearly' && (record.expiresAt <= 0 || nowMs > record.expiresAt)) {
             sendJson(req, res, 200, {
               ok: true,
@@ -3650,6 +4712,7 @@ export function createLicenseServer(options = {}) {
         sendJson(req, res, 200, {
           ok: true,
           valid: true,
+          status: record ? computeEffectiveStatus(record, nowMs) : 'active',
           verifiedBySignature: true,
           revoked: false,
           expired: false,
@@ -3658,6 +4721,11 @@ export function createLicenseServer(options = {}) {
           productId: payload.productId,
           tier: payload.tier,
           planScope: payload.planScope || record?.planScope || 'desktop',
+          durationYears: Number(payload.durationYears ?? record?.durationYears ?? 0),
+          cumulativeYears: Number(payload.cumulativeYears ?? record?.cumulativeYears ?? 0),
+          autoUpgradedToLifetime: Boolean(
+            payload.autoUpgradedToLifetime ?? record?.autoUpgradedToLifetime ?? false
+          ),
           issuedAt: payload.issuedAt,
           expiresAt: payload.expiresAt,
           leaseExpiresAt: Number(payload.leaseExpiresAt || 0),
@@ -3695,10 +4763,55 @@ export function createLicenseServer(options = {}) {
           valid: false,
           revoked: true,
           expired: false,
+          status: 'revoked',
           errorCode: 'LICENSE_REVOKED',
           reason: record.revokedReason || '该授权已退款撤销',
           licenseId: record.licenseId,
           tier: record.tier,
+        });
+        return;
+      }
+
+      if (record.status === 'merged') {
+        sendJson(req, res, 200, {
+          ok: true,
+          valid: false,
+          revoked: false,
+          expired: false,
+          merged: true,
+          status: 'merged',
+          errorCode: 'LICENSE_MERGED',
+          reason: '该激活码已合并累加至主授权，无需重复使用',
+          licenseId: record.licenseId,
+          mergedIntoLicenseId: record.mergedIntoLicenseId || '',
+          tier: record.tier,
+        });
+        return;
+      }
+
+      if (isUnactivatedYearlyRecord(record)) {
+        sendJson(req, res, 200, {
+          ok: true,
+          valid: true,
+          unactivated: true,
+          status: 'unactivated',
+          revoked: false,
+          expired: false,
+          deviceBound: false,
+          reason: '该激活码尚未首次激活，有效期将自首次激活时起算',
+          licenseId: record.licenseId,
+          productId: record.productId,
+          tier: record.tier,
+          planScope: record.planScope || 'desktop',
+          durationYears: Number(record.durationYears || 0),
+          durationDays: Number(record.durationDays || 0),
+          cumulativeYears: Number(record.cumulativeYears || 0),
+          autoUpgradedToLifetime: false,
+          startOnFirstActivation: true,
+          issuedAt: record.issuedAt,
+          expiresAt: 0,
+          activeDeviceCount: 0,
+          maxDevices: record.maxDevices,
         });
         return;
       }
@@ -3710,6 +4823,7 @@ export function createLicenseServer(options = {}) {
           valid: false,
           revoked: false,
           expired: true,
+          status: 'expired',
           errorCode: 'LICENSE_EXPIRED',
           reason: '按年订阅授权已过期',
           licenseId: record.licenseId,
@@ -3728,6 +4842,7 @@ export function createLicenseServer(options = {}) {
       sendJson(req, res, 200, {
         ok: true,
         valid: deviceBound,
+        status: computeEffectiveStatus(record, nowMs),
         revoked: false,
         expired: false,
         deviceBound,
@@ -3737,6 +4852,10 @@ export function createLicenseServer(options = {}) {
         productId: record.productId,
         tier: record.tier,
         planScope: record.planScope || 'desktop',
+        durationYears: Number(record.durationYears || 0),
+        durationDays: Number(record.durationDays || 0),
+        cumulativeYears: Number(record.cumulativeYears || 0),
+        autoUpgradedToLifetime: Boolean(record.autoUpgradedToLifetime),
         issuedAt: record.issuedAt,
         expiresAt: record.expiresAt,
         activeDeviceCount: record.activeDevices.length,

@@ -1,4 +1,4 @@
-# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.3.0`)
+# 瞬贴 PinShot Desktop — 商业授权、账号绑定与在线订单服务端 (`v1.4.0`)
 
 > **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS + AES-256-GCM）的生产级桌面端授权签发、FWPT 账号绑定、访客/账号在线订单核验、30 天滚动离线授权、每日自动备份与防滥用换机限频后端。  
 > **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议。  
@@ -6,14 +6,16 @@
 
 ---
 
-## 1. 4 档商业方案（`GET /api/v1/plans`）
+## 1. 统一 2 档商业方案与「满 3 年自动升级永久」规则（`GET /api/v1/plans`）
 
-| `planId` | 方案名称 | 价格 | 等级 | 覆盖范围 | 最大绑定设备数 |
-| :--- | :--- | :---: | :--- | :--- | :---: |
-| `desktop_yearly` | 桌面版 · 按年订阅 | ¥18 / 年 | `pro_yearly` | `desktop` | 3 台 |
-| `desktop_lifetime` | 桌面版 · v1.x 永久买断 | ¥48 | `pro_lifetime` | `desktop` | 3 台 |
-| `all_yearly` | 全平台通享 · 按年订阅 | ¥28 / 年 | `pro_yearly` | `all_platforms` | 5 台 |
-| `all_lifetime` | 全平台通享 · v1.x 永久买断 | ¥68 | `pro_lifetime` | `all_platforms` | 5 台 |
+| `planId` | 方案名称 | 价格 | 等级 | 覆盖范围 | 最大绑定设备数 | 权益说明 |
+| :--- | :--- | :---: | :--- | :--- | :---: | :--- |
+| `pro_yearly` | 专业版 · 按年订阅 | ¥11 / 年 | `pro_yearly` | `desktop` | 3 台 | 累计满 **3 年**自动升级为永久专业版，绝不自动续扣 |
+| `pro_lifetime` | 专业版 · 永久买断 | ¥30 | `pro_lifetime` | `desktop` | 3 台 | 一次买断立省 ¥3，含全部 v1.x 更新，未来 v2 享 5 折升级 |
+
+- **旧版客户端平滑兼容**：`resolveCommercialPlan()` 自动将历史方案标识（`desktop_yearly` / `all_yearly` / `yearly` / `yearly_1y` → `pro_yearly` `¥11`；`desktop_lifetime` / `all_lifetime` / `lifetime` → `pro_lifetime` `¥30`）映射至统一最新价格。
+- **全路径满 3 年自动升级永久**：账号在线续费（`confirmOrderAndMintLicense`，含退款精准回退）、账号归集多枚年度激活码（`/api/v1/account/claim-code`）及免登录设备叠加激活码（`/api/v1/license/activate` + `existingLicenseToken`）均统一累加年限，累计满 **3 年**即刻自动升级为 `pro_lifetime`（`expiresAt = 0`、`autoUpgradedToLifetime = true`），心跳接口可从已过期的旧年度令牌直接无感刷新为永久令牌。
+- **后台多时长与批量制码（`POST /api/v1/license/issue`）**：支持配置 `durationYears`（`0` 永久 / `1..=10` 年，默认满 3 年自动签发为永久，可按需关闭 `autoUpgradeOnThreeYears`）、自定义 `durationDays`（`1..=3650`）、`startOnFirstActivation`（未绑定设备且未指定到期时间时默认从首次客户端激活起算有效期，未激活库存码状态为 `unactivated`）及 `quantity`（`1..=50` 枚单次原子批量生成）。
 
 ---
 
@@ -46,7 +48,7 @@
 ### 构建轻量 Alpine 容器
 
 ```bash
-docker build -t pinshot-license-server:1.3.0 -f server/Dockerfile server/
+docker build -t pinshot-license-server:1.4.0 -f server/Dockerfile server/
 ```
 
 ---
@@ -54,9 +56,9 @@ docker build -t pinshot-license-server:1.3.0 -f server/Dockerfile server/
 ## 4. API 契约总览
 
 - `GET /healthz` — 健康检查、版本号、公钥指纹、记录数与订单数
-- `GET /api/v1/plans` — 4 档商业方案（含买断方案 `v2UpgradePolicy`）与防滥用策略元数据
-- `GET /api/v1/admin/overview`（超级管理员：静态 Token / OneID 管理员 JWT / FWPT 门户超级管理员 JWT）— 付费客户数、已绑机器与平台分布、实收金额（含 UTC+8 今日统计）、待确认订单与换机风控总览
-- `GET /api/v1/admin/licenses?status=&tier=&scope=&q=`（超级管理员）— 按状态/类型/范围/关键词（含绑定机器名）检索付费授权及绑定机器明细
+- `GET /api/v1/plans` — 统一 2 档商业方案（`¥11 / 年`、`¥30` 永久买断 + `autoUpgradeYears: 3`）与防滥用策略元数据
+- `GET /api/v1/admin/overview`（超级管理员：静态 Token / OneID 管理员 JWT / FWPT 门户超级管理员 JWT）— 付费客户数（排除已合并记录零重复统计）、待激活库存码、已合并记录、满 3 年自动永久数、已绑机器与平台分布、实收金额（含 UTC+8 今日统计）、待确认订单与换机风控总览
+- `GET /api/v1/admin/licenses?status=&tier=&scope=&q=`（超级管理员）— 按状态（含 `active` / `unactivated` / `merged` / `expired` / `revoked`）/类型/范围/关键词检索付费授权及绑定机器明细
 - `GET /api/v1/admin/orders?status=&q=`（超级管理员）— 按状态与关键词检索在线订单（含访客与账号订单，列表不泄露明文授权码与令牌哈希）
 - `POST /api/v1/admin/devices/unbind`（超级管理员）— 管理员强制解绑指定设备（默认不扣除客户 30 天换机额度）
 - `POST /api/v1/orders/create`（可选 OneID Bearer 或免登录访客）— 创建微信/支付宝待支付订单（`ORD-YYYYMMDD-XXXXXX`，访客模式一次性返回 `guestAccessToken`）

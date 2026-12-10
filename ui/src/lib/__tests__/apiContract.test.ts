@@ -5,13 +5,17 @@ import { frameUrl, mediaUrl, packBinaryCommandPayload } from '../api';
 import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
+  AUTO_UPGRADE_LIFETIME_YEARS,
   COMMERCIAL_PLANS,
   DEFAULT_FREE_PIN_LIMIT,
   DEFAULT_HOTKEYS,
   DEFAULT_LICENSE_SERVER_URL,
+  DEFAULT_LIFETIME_PRICE_LABEL,
+  DEFAULT_YEARLY_PRICE_LABEL,
   TRIAL_DURATION_DAYS,
   buildPlanCheckoutUrl,
   createDefaultAppSettings,
+  createDefaultEntitlementStatus,
   formatDurationMmSs,
   formatEpochDate,
   formatFileSize,
@@ -161,9 +165,10 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.3.6');
+    expect(APP_VERSION).toBe('1.4.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
+    expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy ¥15 pricing across ui/src', () => {
@@ -182,6 +187,10 @@ describe('api.ts contract & UI compliance', () => {
       'AI\\s*' + '脱敏',
       'AI\\s*智能' + '脱敏',
       '¥' + '15',
+      '¥' + '48',
+      '¥' + '18',
+      '¥' + '28',
+      '¥' + '68',
       '包头市青山区' + '精诚科创网络科技工作室',
       'Baotou\\s+' + 'Qingshan',
       '92150204' + 'MA7N301753',
@@ -227,23 +236,29 @@ describe('api.ts contract & UI compliance', () => {
     expect(mediaUrl('', true)).toBe('');
   });
 
-  it('exposes v1.1.0 commercial plans, default live license API URL, and lease date formatting', () => {
+  it('exposes v1.4.0 unified commercial plans (¥30 lifetime & ¥11/yr auto-lifetime), live API URL, and lease date formatting', () => {
     expect(DEFAULT_LICENSE_SERVER_URL).toBe('https://fwpt.cn/pinshot-api');
     expect(createDefaultAppSettings().licenseServerUrl).toBe('https://fwpt.cn/pinshot-api');
+    expect(DEFAULT_LIFETIME_PRICE_LABEL).toBe('¥30');
+    expect(DEFAULT_YEARLY_PRICE_LABEL).toBe('¥11 / 年');
 
-    expect(COMMERCIAL_PLANS).toHaveLength(4);
+    expect(COMMERCIAL_PLANS).toHaveLength(2);
     expect(COMMERCIAL_PLANS.map((p) => [p.id, p.priceLabel, p.maxDevices])).toEqual([
-      ['desktop_yearly', '¥18 / 年', 3],
-      ['desktop_lifetime', '¥48', 3],
-      ['all_yearly', '¥28 / 年', 5],
-      ['all_lifetime', '¥68', 5],
+      ['pro_lifetime', '¥30', 3],
+      ['pro_yearly', '¥11 / 年', 3],
     ]);
-    expect(buildPlanCheckoutUrl('desktop_lifetime')).toBe(
-      'https://fwpt.cn/pinshot.html?plan=desktop_lifetime#pricing'
+    expect(buildPlanCheckoutUrl('pro_lifetime')).toBe(
+      'https://fwpt.cn/pinshot.html?plan=pro_lifetime#pricing'
     );
-    expect(buildPlanCheckoutUrl('all_yearly')).toBe(
-      'https://fwpt.cn/pinshot.html?plan=all_yearly#pricing'
+    expect(buildPlanCheckoutUrl('pro_yearly')).toBe(
+      'https://fwpt.cn/pinshot.html?plan=pro_yearly#pricing'
     );
+
+    const defEnt = createDefaultEntitlementStatus();
+    expect(defEnt.durationYears).toBe(0);
+    expect(defEnt.cumulativeYears).toBe(0);
+    expect(defEnt.autoUpgradedToLifetime).toBe(false);
+    expect(defEnt.autoUpgradeThresholdYears).toBe(3);
 
     expect(formatEpochDate(0)).toBe('—');
     expect(formatEpochDate(-10)).toBe('—');

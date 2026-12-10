@@ -7,12 +7,15 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  AUTO_UPGRADE_LIFETIME_YEARS,
   BACKUP_RETENTION_DAYS,
   COMMERCIAL_PLANS,
   DEFAULT_MAX_DEVICES,
   DEFAULT_OFFLINE_LEASE_DAYS,
   LEASE_DURATION_MS,
   LICENSE_PREFIX,
+  LIFETIME_PRICE_YUAN,
+  MAX_BATCH_ISSUE_QUANTITY,
   MS_PER_DAY,
   ORDER_EXPIRY_MS,
   PRODUCT_ID_ALL_LIFETIME,
@@ -20,6 +23,8 @@ import {
   PRODUCT_ID_YEARLY,
   SERVER_VERSION,
   UNBIND_LIMIT_30D,
+  YEARLY_PRICE_YUAN,
+  YEAR_DURATION_DAYS,
   computeEffectiveStatus,
   createLicenseServer,
   ed25519KeysFromSeed,
@@ -28,6 +33,7 @@ import {
   inferDevicePlatform,
   looksLikeUnexpiredJwt,
   maskSensitiveId,
+  resolveCommercialPlan,
   signLicenseToken,
   verifyLicenseToken,
 } from './license_server.mjs';
@@ -228,27 +234,28 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.3.0');
+    assert.equal(health.json.version, '1.4.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
 
-    // 4 Commercial Plans catalog (plain language, no Linux/租约 jargon, explicit v2 policy on lifetime)
+    // 2 Unified Commercial Plans catalog (¥11/年 + ¥30 永久 + 满 3 年自动永久; legacy aliases supported)
     const plansRes = await srv.requestJson('GET', '/api/v1/plans', undefined, { Origin: 'https://fwpt.cn' });
     assert.equal(plansRes.status, 200);
     assert.equal(plansRes.headers.get('access-control-allow-origin'), 'https://fwpt.cn');
     assert.match(plansRes.headers.get('access-control-allow-headers') || '', /X-Order-Token/);
-    assert.equal(plansRes.json.plans.length, 4);
+    assert.equal(plansRes.json.autoUpgradeYears, AUTO_UPGRADE_LIFETIME_YEARS);
+    assert.equal(plansRes.json.yearlyPriceYuan, YEARLY_PRICE_YUAN);
+    assert.equal(plansRes.json.lifetimePriceYuan, LIFETIME_PRICE_YUAN);
+    assert.equal(plansRes.json.plans.length, 2);
     assert.deepEqual(
       plansRes.json.plans.map((p) => [p.planId, p.priceFen, p.maxDevices, p.planScope]),
       [
-        ['desktop_yearly', 1800, 3, 'desktop'],
-        ['desktop_lifetime', 4800, 3, 'desktop'],
-        ['all_yearly', 2800, 5, 'all_platforms'],
-        ['all_lifetime', 6800, 5, 'all_platforms'],
+        ['pro_yearly', 1100, 3, 'desktop'],
+        ['pro_lifetime', 3000, 3, 'desktop'],
       ]
     );
-    assert.equal(COMMERCIAL_PLANS.length, 4);
+    assert.equal(COMMERCIAL_PLANS.length, 2);
     for (const p of plansRes.json.plans) {
       assert.equal(p.description.includes('租约'), false);
       assert.equal(p.description.includes('Linux'), false);
@@ -256,6 +263,16 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
         assert.match(p.v2UpgradePolicy, /5 折/);
       }
     }
+    // Legacy v1.1-v1.3.6 plan aliases resolve seamlessly to unified ¥11/¥30 plans
+    for (const alias of ['pro_yearly', 'desktop_yearly', 'all_yearly', 'yearly', 'yearly_1y']) {
+      assert.equal(resolveCommercialPlan(alias)?.planId, 'pro_yearly');
+      assert.equal(resolveCommercialPlan(alias)?.priceYuan, 11);
+    }
+    for (const alias of ['pro_lifetime', 'desktop_lifetime', 'all_lifetime', 'lifetime']) {
+      assert.equal(resolveCommercialPlan(alias)?.planId, 'pro_lifetime');
+      assert.equal(resolveCommercialPlan(alias)?.priceYuan, 30);
+    }
+    assert.equal(resolveCommercialPlan('unknown_plan'), null);
 
     // CORS preflight allowed for tauri://localhost, omitted for evil origin
     const preflightOk = await srv.requestJson('OPTIONS', '/api/v1/account/entitlements', undefined, {
@@ -494,7 +511,7 @@ test('RS256 JWKS auth, order checkout -> admin confirm -> auto-activate -> heart
     assert.equal(freeAct.json.activated, false);
     assert.equal(freeAct.json.hasActiveLicense, false);
 
-    // 3. Alice creates checkout order for all_lifetime (¥68, 5 devices)
+    // 3. Alice creates checkout order using legacy alias `all_lifetime` -> resolves to unified `pro_lifetime` (¥30, 3 devices)
     const ordCreate = await srv.requestJson(
       'POST',
       '/api/v1/orders/create',
@@ -502,9 +519,9 @@ test('RS256 JWKS auth, order checkout -> admin confirm -> auto-activate -> heart
       { Authorization: `Bearer ${aliceJwt()}` }
     );
     assert.equal(ordCreate.status, 201);
-    assert.equal(ordCreate.json.order.planId, 'all_lifetime');
-    assert.equal(ordCreate.json.order.amountFen, 6800);
-    assert.equal(ordCreate.json.order.maxDevices, 5);
+    assert.equal(ordCreate.json.order.planId, 'pro_lifetime');
+    assert.equal(ordCreate.json.order.amountFen, 3000);
+    assert.equal(ordCreate.json.order.maxDevices, 3);
     assert.equal(ordCreate.json.order.status, 'pending');
     assert.match(ordCreate.json.order.orderId, /^ORD-\d{8}-[A-F0-9]{6}$/);
     const { orderId } = ordCreate.json.order;
@@ -531,8 +548,8 @@ test('RS256 JWKS auth, order checkout -> admin confirm -> auto-activate -> heart
     assert.equal(confirm1.status, 200);
     assert.equal(confirm1.json.idempotent, false);
     assert.equal(confirm1.json.order.status, 'paid');
-    assert.equal(confirm1.json.license.planScope, 'all_platforms');
-    assert.equal(confirm1.json.license.maxDevices, 5);
+    assert.equal(confirm1.json.license.planScope, 'desktop');
+    assert.equal(confirm1.json.license.maxDevices, 3);
     const mintedLicenseId = confirm1.json.license.licenseId;
 
     const confirm2 = await srv.requestJson(
@@ -558,8 +575,8 @@ test('RS256 JWKS auth, order checkout -> admin confirm -> auto-activate -> heart
     assert.equal(actDev1.status, 200);
     assert.ok(jwksFetchCount > beforeCount, 'unknown kid must trigger JWKS refresh');
     assert.equal(actDev1.json.activated, true);
-    assert.equal(actDev1.json.planScope, 'all_platforms');
-    assert.equal(actDev1.json.maxDevices, 5);
+    assert.equal(actDev1.json.planScope, 'desktop');
+    assert.equal(actDev1.json.maxDevices, 3);
     assert.equal(actDev1.json.activeDeviceCount, 1);
     const dev1Token = actDev1.json.licenseToken;
 
@@ -833,7 +850,7 @@ test('ProYearly expiry enforcement, sliding-window rate limiter, and atomic ledg
     const issued = await srv1.requestJson(
       'POST',
       '/api/v1/license/issue',
-      { tier: 'ProYearly', durationDays: 30, maxDevices: 2 },
+      { tier: 'ProYearly', durationDays: 30, maxDevices: 2, startOnFirstActivation: false },
       authHeaders
     );
     assert.equal(issued.status, 201);
@@ -986,7 +1003,7 @@ test('v1.2.0 anti-sharing /license/issue device-bound offlineToken, guest order 
     assert.ok(unbounded.json.offlineToken.startsWith('PINSHOT1.'));
     assert.equal(unbounded.json.leaseExpiresAt, 0);
 
-    // 3. Guest checkout (#2 / #3): POST /api/v1/orders/create without Authorization
+    // 3. Guest checkout (#2 / #3): POST /api/v1/orders/create without Authorization (legacy alias -> ¥30 unified)
     const guestCreate = await srv1.requestJson('POST', '/api/v1/orders/create', {
       planId: 'desktop_lifetime',
       payChannel: 'wechat',
@@ -998,7 +1015,8 @@ test('v1.2.0 anti-sharing /license/issue device-bound offlineToken, guest order 
     assert.equal(guestCreate.json.order.guestAccessToken, guestCreate.json.guestAccessToken);
     assert.equal(guestCreate.json.order.isGuest, true);
     assert.equal(guestCreate.json.order.status, 'pending');
-    assert.equal(guestCreate.json.order.amountYuan, 48);
+    assert.equal(guestCreate.json.order.planId, 'pro_lifetime');
+    assert.equal(guestCreate.json.order.amountYuan, 30);
     assert.equal(guestCreate.json.order.contactEmailMasked, 'b***@example.com');
     assert.equal(guestCreate.json.order.expiresAt, startMs + ORDER_EXPIRY_MS);
     assert.equal('guestTokenHash' in guestCreate.json.order, false);
@@ -1204,7 +1222,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.3.0');
+    assert.equal(okOneId.json.serverVersion, '1.4.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -1243,21 +1261,21 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     });
     assert.equal(guestAct.status, 200);
 
-    // (b) Expired standalone yearly license (duration 5 days -> expired by day0)
+    // (b) Expired standalone yearly license (duration 5 days, immediate start -> expired by day0)
     const expIssued = await srv.requestJson(
       'POST',
       '/api/v1/license/issue',
-      { tier: 'pro_yearly', durationDays: 5, licenseeHint: 'expired@example.com' },
+      { tier: 'pro_yearly', durationDays: 5, startOnFirstActivation: false, licenseeHint: 'expired@example.com' },
       staticAdminHeaders
     );
     assert.equal(expIssued.status, 201);
 
-    // (c) Yesterday (UTC+8) paid order for Alice (all_yearly, ¥28, 5 seats)
+    // (c) Yesterday (UTC+8) paid order for Alice (pro_yearly, ¥11, 3 seats)
     clockMs = day0Ms - 1 * MS_PER_DAY;
     const ordAlice1 = await srv.requestJson(
       'POST',
       '/api/v1/orders/create',
-      { planId: 'all_yearly', payChannel: 'wechat' },
+      { planId: 'pro_yearly', payChannel: 'wechat' },
       { Authorization: `Bearer ${oneIdUserJwt()}` }
     );
     assert.equal(ordAlice1.status, 201);
@@ -1270,7 +1288,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     assert.equal(confAlice1.status, 200);
     const aliceAllLicId = confAlice1.json.license.licenseId;
 
-    // Bind 1 HarmonyOS device to Alice's all_yearly license
+    // Bind 1 HarmonyOS device to Alice's yearly license
     const actAliceHarmony = await srv.requestJson(
       'POST',
       '/api/v1/account/activate-device',
@@ -1284,12 +1302,12 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     );
     assert.equal(actAliceHarmony.status, 200);
 
-    // (d) Today (UTC+8) paid order for Alice (desktop_lifetime, ¥48, 3 seats) — SAME accountId!
+    // (d) Today (UTC+8) paid order for Alice (pro_lifetime, ¥30, 3 seats) — SAME accountId!
     clockMs = day0Ms;
     const ordAlice2 = await srv.requestJson(
       'POST',
       '/api/v1/orders/create',
-      { planId: 'desktop_lifetime', payChannel: 'alipay' },
+      { planId: 'pro_lifetime', payChannel: 'alipay' },
       { Authorization: `Bearer ${oneIdUserJwt()}` }
     );
     assert.equal(ordAlice2.status, 201);
@@ -1302,7 +1320,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     assert.equal(confAlice2.status, 200);
     const aliceDeskLicId = confAlice2.json.license.licenseId;
 
-    // Bind 2 devices (Windows + macOS) to Alice's desktop_lifetime license
+    // Bind 2 devices (Windows + macOS) to Alice's pro_lifetime license
     const actAliceWin = await srv.requestJson(
       'POST',
       '/api/v1/account/activate-device',
@@ -1329,9 +1347,9 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     );
     assert.equal(actAliceMac.status, 200);
 
-    // (e) Refunded order (desktop_yearly, ¥18 -> creates revoked license)
+    // (e) Refunded order (pro_yearly, ¥11 -> creates revoked license)
     const ordRefund = await srv.requestJson('POST', '/api/v1/orders/create', {
-      planId: 'desktop_yearly',
+      planId: 'pro_yearly',
       payChannel: 'wechat',
       contactEmail: 'refund@example.com',
     });
@@ -1351,9 +1369,9 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     );
     assert.equal(doRefund.status, 200);
 
-    // (f) Pending guest order (all_lifetime, ¥68)
+    // (f) Pending guest order (pro_lifetime, ¥30)
     const ordPending = await srv.requestJson('POST', '/api/v1/orders/create', {
-      planId: 'all_lifetime',
+      planId: 'pro_lifetime',
       payChannel: 'wechat',
       contactEmail: 'pending.buyer@example.com',
     });
@@ -1368,15 +1386,18 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     assert.equal(s.activePaidCustomerCount, 2, 'Alice (1) + guest active (1)');
     assert.equal(s.totalLicenses, 5);
     assert.equal(s.activeLicenses, 3);
+    assert.equal(s.unactivatedLicenses, 0);
+    assert.equal(s.mergedLicenses, 0);
     assert.equal(s.expiredLicenses, 1);
     assert.equal(s.revokedLicenses, 1);
     assert.equal(s.lifetimeLicenses, 2);
+    assert.equal(s.autoUpgradedLifetimeLicenses, 0);
     assert.equal(s.yearlyLicenses, 1);
-    assert.equal(s.desktopLicenses, 2);
-    assert.equal(s.allPlatformLicenses, 1);
+    assert.equal(s.desktopLicenses, 3);
+    assert.equal(s.allPlatformLicenses, 0);
     assert.equal(s.totalBoundDevices, 4);
-    assert.equal(s.totalDeviceSeats, 11);
-    assert.equal(s.seatUtilizationPct, 36.4);
+    assert.equal(s.totalDeviceSeats, 9);
+    assert.equal(s.seatUtilizationPct, 44.4);
     assert.equal(s.activeDevices7d, 3);
     assert.equal(s.activeDevices30d, 4);
     assert.deepEqual(s.platformBreakdown, {
@@ -1390,10 +1411,10 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
     assert.equal(s.pendingOrders, 1);
     assert.equal(s.paidOrders, 2);
     assert.equal(s.refundedOrders, 1);
-    assert.equal(s.paidRevenueFen, 7600);
-    assert.equal(s.paidRevenueYuan, 76);
+    assert.equal(s.paidRevenueFen, 4100);
+    assert.equal(s.paidRevenueYuan, 41);
     assert.equal(s.todayPaidOrders, 1);
-    assert.equal(s.todayRevenueYuan, 48);
+    assert.equal(s.todayRevenueYuan, 30);
     assert.equal(s.totalUnbinds30d, 0);
     assert.equal(s.licensesAtUnbindCap, 0);
 
@@ -1617,5 +1638,621 @@ test('Portal JWT pre-check blocks upstream fetch amplification & admin routes en
     await rlSrv.close();
     await srv.close();
     await new Promise((resolve) => mockPortal.close(resolve));
+  }
+});
+
+test('v1.4.0 Multi-year & batch code issuance (1y/2y/3y-auto-lifetime/strict-3y/batch-5) & first-activation countdown', async () => {
+  const startMs = Date.UTC(2026, 6, 1, 0, 0, 0);
+  let clockMs = startMs;
+  const srv = await startTestServer({ now: () => clockMs });
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+
+  try {
+    // 1. 1-year code defaults to startOnFirstActivation=true (unactivated, expiresAt=0)
+    const y1 = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 1 }, adminHeaders);
+    assert.equal(y1.status, 201);
+    assert.equal(y1.json.quantity, 1);
+    assert.equal(y1.json.tier, 'pro_yearly');
+    assert.equal(y1.json.status, 'unactivated');
+    assert.equal(y1.json.durationYears, 1);
+    assert.equal(y1.json.durationDays, YEAR_DURATION_DAYS);
+    assert.equal(y1.json.cumulativeYears, 1);
+    assert.equal(y1.json.autoUpgradedToLifetime, false);
+    assert.equal(y1.json.startOnFirstActivation, true);
+    assert.equal(y1.json.expiresAt, 0);
+    assert.equal(y1.json.codes.length, 1);
+
+    // /license/verify clearly reports unactivated stock code
+    const verUnact = await srv.requestJson('POST', '/api/v1/license/verify', { licenseCode: y1.json.licenseCode });
+    assert.equal(verUnact.status, 200);
+    assert.equal(verUnact.json.valid, true);
+    assert.equal(verUnact.json.unactivated, true);
+    assert.equal(verUnact.json.status, 'unactivated');
+    assert.equal(verUnact.json.expiresAt, 0);
+
+    // Advance 40 days BEFORE first activation -> countdown starts on Day 40, NOT Day 0!
+    clockMs = startMs + 40 * MS_PER_DAY;
+    const act1 = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: y1.json.licenseCode,
+      deviceId: 'hw2-countdown-dev-1',
+    });
+    assert.equal(act1.status, 200);
+    assert.equal(act1.json.activated, true);
+    assert.equal(act1.json.firstActivatedAt, clockMs);
+    const anchoredExpiry = clockMs + YEAR_DURATION_DAYS * MS_PER_DAY;
+    assert.equal(act1.json.expiresAt, anchoredExpiry);
+    const tok1 = verifyLicenseToken(act1.json.licenseToken, srv.app.publicKeyRaw, {
+      deviceId: 'hw2-countdown-dev-1',
+      nowMs: clockMs,
+    });
+    assert.equal(tok1.valid, true);
+    assert.equal(tok1.payload.durationYears, 1);
+    assert.equal(tok1.payload.cumulativeYears, 1);
+
+    // Advance 20 more days -> 2nd device activating same code does NOT reset anchored expiry!
+    clockMs = startMs + 60 * MS_PER_DAY;
+    const act2 = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: y1.json.licenseCode,
+      deviceId: 'hw2-countdown-dev-2',
+    });
+    assert.equal(act2.status, 200);
+    assert.equal(act2.json.expiresAt, anchoredExpiry);
+    assert.equal(act2.json.activeDeviceCount, 2);
+
+    // 2. 2-year code (730d unactivated)
+    const y2 = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 2 }, adminHeaders);
+    assert.equal(y2.status, 201);
+    assert.equal(y2.json.tier, 'pro_yearly');
+    assert.equal(y2.json.durationYears, 2);
+    assert.equal(y2.json.durationDays, 730);
+    assert.equal(y2.json.status, 'unactivated');
+
+    // 3. 3-year code with default autoUpgradeOnThreeYears=true -> minted directly as pro_lifetime!
+    const y3Auto = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 3 }, adminHeaders);
+    assert.equal(y3Auto.status, 201);
+    assert.equal(y3Auto.json.tier, 'pro_lifetime');
+    assert.equal(y3Auto.json.productId, PRODUCT_ID_LIFETIME);
+    assert.equal(y3Auto.json.expiresAt, 0);
+    assert.equal(y3Auto.json.durationYears, 3);
+    assert.equal(y3Auto.json.cumulativeYears, 3);
+    assert.equal(y3Auto.json.autoUpgradedToLifetime, true);
+    assert.equal(y3Auto.json.startOnFirstActivation, false);
+    assert.equal(y3Auto.json.status, 'active');
+
+    // 4. Strict 3-year code with autoUpgradeOnThreeYears=false -> stays pro_yearly (1095d)!
+    const y3Strict = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { durationYears: 3, autoUpgradeOnThreeYears: false },
+      adminHeaders
+    );
+    assert.equal(y3Strict.status, 201);
+    assert.equal(y3Strict.json.tier, 'pro_yearly');
+    assert.equal(y3Strict.json.durationYears, 3);
+    assert.equal(y3Strict.json.durationDays, 1095);
+    assert.equal(y3Strict.json.autoUpgradedToLifetime, false);
+    assert.equal(y3Strict.json.status, 'unactivated');
+
+    // 5. Batch generation (quantity = 5) & validation rejections
+    const badBatchDev = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { durationYears: 1, quantity: 3, deviceId: 'hw2-not-allowed' },
+      adminHeaders
+    );
+    assert.equal(badBatchDev.status, 400);
+    assert.equal(badBatchDev.json.errorCode, 'INVALID_BATCH_OPTIONS');
+
+    const badBatchCap = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { durationYears: 1, quantity: MAX_BATCH_ISSUE_QUANTITY + 1 },
+      adminHeaders
+    );
+    assert.equal(badBatchCap.status, 400);
+    assert.equal(badBatchCap.json.errorCode, 'INVALID_QUANTITY');
+
+    const batch5 = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { durationYears: 1, quantity: 5, licenseeHint: 'batch-promo' },
+      adminHeaders
+    );
+    assert.equal(batch5.status, 201);
+    assert.equal(batch5.json.quantity, 5);
+    assert.equal(batch5.json.codes.length, 5);
+    const uniqueCodes = new Set(batch5.json.codes.map((c) => c.licenseCode));
+    const uniqueIds = new Set(batch5.json.codes.map((c) => c.licenseId));
+    assert.equal(uniqueCodes.size, 5);
+    assert.equal(uniqueIds.size, 5);
+    assert.equal(batch5.json.licenseCode, batch5.json.codes[0].licenseCode);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('v1.4.0 Path 1 Account order stacking (1y+1y+1y -> auto-permanent) + expired-token heartbeat refresh + refund rollback', async () => {
+  const startMs = Date.UTC(2026, 7, 1, 0, 0, 0);
+  let clockMs = startMs;
+  const rsaKey = createTestRsaKey('fwpt-stack-1');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+  });
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const aliceJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_stack_alice', email: 'stack@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // Year 1 order
+    const o1 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(o1.status, 201);
+    assert.equal(o1.json.order.amountFen, 1100);
+    const c1 = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: o1.json.order.orderId }, adminHeaders);
+    assert.equal(c1.status, 200);
+    assert.equal(c1.json.stacked, false);
+    assert.equal(c1.json.license.tier, 'pro_yearly');
+    assert.equal(c1.json.license.cumulativeYears, 1);
+    const primaryLicId = c1.json.license.licenseId;
+    const year1Expiry = c1.json.license.expiresAt;
+
+    // Bind Alice's laptop -> receives 1-year token
+    const devAct = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-stack-laptop-1', deviceLabel: 'Alice Laptop', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(devAct.status, 200);
+    const oldYear1Token = devAct.json.licenseToken;
+
+    // Year 2 order (10 days later) -> stacks onto SAME licenseId, extends to 2 years!
+    clockMs = startMs + 10 * MS_PER_DAY;
+    const o2 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'alipay' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    const c2 = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: o2.json.order.orderId }, adminHeaders);
+    assert.equal(c2.status, 200);
+    assert.equal(c2.json.stacked, true);
+    assert.equal(c2.json.upgradedToLifetime, false);
+    assert.equal(c2.json.license.licenseId, primaryLicId);
+    assert.equal(c2.json.license.tier, 'pro_yearly');
+    assert.equal(c2.json.license.cumulativeYears, 2);
+    assert.equal(c2.json.license.expiresAt, year1Expiry + YEAR_DURATION_DAYS * MS_PER_DAY);
+
+    // Year 3 order (400 days later — AFTER oldYear1Token's expiresAt!) -> AUTO-UPGRADES to pro_lifetime!
+    clockMs = startMs + 400 * MS_PER_DAY;
+    const o3 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    const c3 = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: o3.json.order.orderId }, adminHeaders);
+    assert.equal(c3.status, 200);
+    assert.equal(c3.json.stacked, true);
+    assert.equal(c3.json.upgradedToLifetime, true);
+    assert.equal(c3.json.order.upgradedToLifetime, true);
+    assert.equal(c3.json.order.cumulativeYearsAfter, 3);
+    assert.equal(c3.json.license.licenseId, primaryLicId);
+    assert.equal(c3.json.license.tier, 'pro_lifetime');
+    assert.equal(c3.json.license.expiresAt, 0);
+    assert.equal(c3.json.license.autoUpgradedToLifetime, true);
+    assert.equal(c3.json.license.cumulativeYears, 3);
+
+    // Heartbeat using EXPIRED oldYear1Token refreshes seamlessly into pro_lifetime instead of revoking!
+    const hbUpgraded = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: oldYear1Token,
+      deviceId: 'hw2-stack-laptop-1',
+    });
+    assert.equal(hbUpgraded.status, 200);
+    assert.equal(hbUpgraded.json.action, 'refresh');
+    assert.equal(hbUpgraded.json.tier, 'pro_lifetime');
+    assert.equal(hbUpgraded.json.autoUpgradedToLifetime, true);
+    assert.equal(hbUpgraded.json.cumulativeYears, 3);
+    const verUpgraded = verifyLicenseToken(hbUpgraded.json.licenseToken, srv.app.publicKeyRaw, {
+      deviceId: 'hw2-stack-laptop-1',
+      nowMs: clockMs,
+    });
+    assert.equal(verUpgraded.valid, true);
+    assert.equal(verUpgraded.payload.tier, 'pro_lifetime');
+    assert.equal(verUpgraded.payload.autoUpgradedToLifetime, true);
+    assert.equal(verUpgraded.payload.cumulativeYears, 3);
+
+    // Refund 3rd order -> cleanly reverts from pro_lifetime back to 2-year pro_yearly (keeps device bound)!
+    const ref3 = await srv.requestJson(
+      'POST',
+      '/api/v1/webhooks/payment',
+      { event: 'refund', orderId: o3.json.order.orderId, reason: 'user_refund_3rd' },
+      adminHeaders
+    );
+    assert.equal(ref3.status, 200);
+    assert.equal(ref3.json.downgradedFromLifetime, true);
+    assert.equal(ref3.json.revokedLicenseId, '');
+    assert.equal(ref3.json.license.tier, 'pro_yearly');
+    assert.equal(ref3.json.license.autoUpgradedToLifetime, false);
+    assert.equal(ref3.json.license.cumulativeYears, 2);
+    assert.equal(ref3.json.license.expiresAt, startMs + 730 * MS_PER_DAY);
+    assert.equal(ref3.json.license.activeDevicesCount, 1);
+
+    // Next heartbeat reflects reverted 2y pro_yearly cleanly
+    const hbReverted = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: hbUpgraded.json.licenseToken,
+      deviceId: 'hw2-stack-laptop-1',
+    });
+    assert.equal(hbReverted.status, 200);
+    assert.equal(hbReverted.json.action, 'refresh');
+    assert.equal(hbReverted.json.tier, 'pro_yearly');
+    assert.equal(hbReverted.json.cumulativeYears, 2);
+
+    // Refund 2nd and 1st orders -> full revoke once 0 active contributions remain
+    const ref2 = await srv.requestJson(
+      'POST',
+      '/api/v1/webhooks/payment',
+      { event: 'refund', orderId: o2.json.order.orderId },
+      adminHeaders
+    );
+    assert.equal(ref2.status, 200);
+    assert.equal(ref2.json.license.cumulativeYears, 1);
+    assert.equal(ref2.json.revokedLicenseId, '');
+
+    const ref1 = await srv.requestJson(
+      'POST',
+      '/api/v1/webhooks/payment',
+      { event: 'refund', orderId: o1.json.order.orderId },
+      adminHeaders
+    );
+    assert.equal(ref1.status, 200);
+    assert.equal(ref1.json.revokedLicenseId, primaryLicId);
+    assert.equal(ref1.json.license.status, 'revoked');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('v1.4.0 Path 2 Account claim-code stacking (1y + 2y -> auto-permanent) & Path 3 Guest existingLicenseToken stacking + Admin telemetry', async () => {
+  const startMs = Date.UTC(2026, 8, 1, 0, 0, 0);
+  let clockMs = startMs;
+  const rsaKey = createTestRsaKey('fwpt-stack-2');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+  });
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const bobJwt = () =>
+    signTestOneIdJwt(rsaKey, { sub: 'usr_stack_bob', email: 'bob@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // --- Path 2: Account claim-code stacking (1y + 2y = 3y -> pro_lifetime) ---
+    const code1y = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 1 }, adminHeaders);
+    const code2y = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 2 }, adminHeaders);
+
+    // Activate code2y on a laptop first to verify device carry-over during merge
+    const act2y = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: code2y.json.licenseCode,
+      deviceId: 'hw2-bob-carried-dev',
+      deviceLabel: 'Bob Studio Mac',
+      platform: 'macos',
+    });
+    assert.equal(act2y.status, 200);
+    const carriedToken = act2y.json.licenseToken;
+
+    // Claim 1y code into Bob's account (stays unactivated until activated or upgraded)
+    const claim1 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: code1y.json.licenseCode },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(claim1.status, 200);
+    assert.equal(claim1.json.merged, false);
+    assert.equal(claim1.json.license.status, 'unactivated');
+
+    // Claim 2y code into Bob's account -> merges into primary 1y, reaches 3y -> AUTO-UPGRADES to pro_lifetime!
+    const claim2 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: code2y.json.licenseCode },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(claim2.status, 200);
+    assert.equal(claim2.json.merged, true);
+    assert.equal(claim2.json.autoUpgradedToLifetime, true);
+    assert.equal(claim2.json.cumulativeYears, 3);
+    assert.equal(claim2.json.license.tier, 'pro_lifetime');
+    assert.equal(claim2.json.license.activeDevicesCount, 1, 'bound device must carry over on merge');
+    assert.match(claim2.json.message, /自动升级为永久专业版/);
+
+    // Merged code cannot be reclaimed or reactivated (409 LICENSE_ALREADY_MERGED)
+    const reclaimMerged = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: code2y.json.licenseCode },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(reclaimMerged.status, 409);
+    assert.equal(reclaimMerged.json.errorCode, 'LICENSE_ALREADY_MERGED');
+
+    const reactivateMerged = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: code2y.json.licenseCode,
+      deviceId: 'hw2-random-pc',
+    });
+    assert.equal(reactivateMerged.status, 409);
+    assert.equal(reactivateMerged.json.errorCode, 'LICENSE_ALREADY_MERGED');
+
+    // /license/verify clearly reports merged code
+    const verMerged = await srv.requestJson('POST', '/api/v1/license/verify', {
+      licenseCode: code2y.json.licenseCode,
+    });
+    assert.equal(verMerged.status, 200);
+    assert.equal(verMerged.json.valid, false);
+    assert.equal(verMerged.json.merged, true);
+    assert.equal(verMerged.json.status, 'merged');
+    assert.equal(verMerged.json.mergedIntoLicenseId, code1y.json.licenseId);
+
+    // Heartbeat from carried-over device follows mergedIntoLicenseId and refreshes as pro_lifetime!
+    const hbCarried = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: carriedToken,
+      deviceId: 'hw2-bob-carried-dev',
+    });
+    assert.equal(hbCarried.status, 200);
+    assert.equal(hbCarried.json.action, 'refresh');
+    assert.equal(hbCarried.json.licenseId, code1y.json.licenseId);
+    assert.equal(hbCarried.json.tier, 'pro_lifetime');
+
+    // --- Path 3: Guest device stacking via existingLicenseToken (1y + 1y + 1y -> pro_lifetime) ---
+    const gBatch = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { durationYears: 1, quantity: 3 },
+      adminHeaders
+    );
+    const [gCode1, gCode2, gCode3] = gBatch.json.codes.map((c) => c.licenseCode);
+    const guestDev = 'hw2-guest-stack-pc-1';
+
+    const gAct1 = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: gCode1,
+      deviceId: guestDev,
+    });
+    assert.equal(gAct1.status, 200);
+    assert.equal(gAct1.json.stacked, false);
+    assert.equal(gAct1.json.cumulativeYears, 1);
+
+    // Idempotent re-entry of SAME code with existingLicenseToken must NEVER double-stack!
+    const gAct1Replay = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: gCode1,
+      deviceId: guestDev,
+      existingLicenseToken: gAct1.json.licenseToken,
+    });
+    assert.equal(gAct1Replay.status, 200);
+    assert.equal(gAct1Replay.json.stacked, false);
+    assert.equal(gAct1Replay.json.cumulativeYears, 1);
+
+    // Enter 2nd 1y code with existingLicenseToken -> stacks to 2y!
+    const gAct2 = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: gCode2,
+      deviceId: guestDev,
+      existingLicenseToken: gAct1.json.licenseToken,
+    });
+    assert.equal(gAct2.status, 200);
+    assert.equal(gAct2.json.stacked, true);
+    assert.equal(gAct2.json.autoUpgradedToLifetime, false);
+    assert.equal(gAct2.json.cumulativeYears, 2);
+    assert.equal(gAct2.json.licenseId, gAct1.json.licenseId);
+
+    // Enter 3rd 1y code with existingLicenseToken -> AUTO-UPGRADES to pro_lifetime!
+    const gAct3 = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: gCode3,
+      deviceId: guestDev,
+      existingLicenseToken: gAct2.json.licenseToken,
+    });
+    assert.equal(gAct3.status, 200);
+    assert.equal(gAct3.json.stacked, true);
+    assert.equal(gAct3.json.autoUpgradedToLifetime, true);
+    assert.equal(gAct3.json.cumulativeYears, 3);
+    assert.equal(gAct3.json.tier, 'pro_lifetime');
+    assert.equal(gAct3.json.expiresAt, 0);
+    assert.match(gAct3.json.message, /自动升级为永久专业版/);
+
+    // Also mint 2 unactivated stock codes to verify Admin Overview & status filters
+    await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 1, quantity: 2 }, adminHeaders);
+
+    const ov = await srv.requestJson('GET', '/api/v1/admin/overview', undefined, adminHeaders);
+    assert.equal(ov.status, 200);
+    const s = ov.json.summary;
+    assert.equal(s.totalLicenses, 7);
+    assert.equal(s.activeLicenses, 2);
+    assert.equal(s.unactivatedLicenses, 2);
+    assert.equal(s.mergedLicenses, 3);
+    assert.equal(s.autoUpgradedLifetimeLicenses, 2);
+    assert.equal(s.paidCustomerCount, 2, 'merged & unactivated stock codes must not double-count paid customers');
+    assert.equal(s.activePaidCustomerCount, 2);
+
+    const unactList = await srv.requestJson('GET', '/api/v1/admin/licenses?status=unactivated', undefined, adminHeaders);
+    assert.equal(unactList.status, 200);
+    assert.equal(unactList.json.filtered, 2);
+
+    const mergedList = await srv.requestJson('GET', '/api/v1/admin/licenses?status=merged', undefined, adminHeaders);
+    assert.equal(mergedList.status, 200);
+    assert.equal(mergedList.json.filtered, 3);
+
+    // Account activate-device on an unactivated claimed yearly code starts countdown from activation time
+    const charlieJwt = signTestOneIdJwt(rsaKey, { sub: 'usr_charlie', email: 'c@fwpt.cn', _nowMs: clockMs });
+    const unactForCharlie = await srv.requestJson('POST', '/api/v1/license/issue', { durationYears: 1 }, adminHeaders);
+    assert.equal(unactForCharlie.json.status, 'unactivated');
+    await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: unactForCharlie.json.licenseCode },
+      { Authorization: `Bearer ${charlieJwt}` }
+    );
+    clockMs = startMs + 15 * MS_PER_DAY;
+    const charlieJwtLater = signTestOneIdJwt(rsaKey, { sub: 'usr_charlie', email: 'c@fwpt.cn', _nowMs: clockMs });
+    const charlieAct = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'hw2-charlie-pc-1', deviceLabel: 'Charlie PC', platform: 'windows' },
+      { Authorization: `Bearer ${charlieJwtLater}` }
+    );
+    assert.equal(charlieAct.status, 200);
+    assert.equal(charlieAct.json.activated, true);
+    assert.equal(charlieAct.json.firstActivatedAt, clockMs);
+    assert.equal(charlieAct.json.expiresAt, clockMs + YEAR_DURATION_DAYS * MS_PER_DAY);
+
+    // Regression #1 (P1): Custom-days code (180d) claimed to account emits integer u32 durationYears/cumulativeYears for Rust serde
+    const custom180 = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { tier: 'pro_yearly', durationDays: 180 },
+      adminHeaders
+    );
+    assert.equal(custom180.status, 201);
+    const danaJwt = signTestOneIdJwt(rsaKey, { sub: 'usr_dana', email: 'dana@fwpt.cn', _nowMs: clockMs });
+    const claim180 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: custom180.json.licenseCode },
+      { Authorization: `Bearer ${danaJwt}` }
+    );
+    assert.equal(claim180.status, 200);
+    assert.equal(Number.isInteger(claim180.json.license.durationYears), true);
+    assert.equal(Number.isInteger(claim180.json.license.cumulativeYears), true);
+    assert.equal(claim180.json.license.durationYears, 0);
+    assert.equal(claim180.json.license.cumulativeYears, 0);
+    assert.equal(claim180.json.license.durationDays, 180);
+
+    // Regression #2 (P1): Non-contiguous gap renewal (Year 1 in 2026 -> gap -> Year 2 in 2028 -> Year 3 in 2028 -> refund Year 3)
+    // must keep paid 2028->2029 Year 2 active instead of anchoring to 2026 + 730d!
+    const gapJwt = () =>
+      signTestOneIdJwt(rsaKey, { sub: 'usr_gap_renew', email: 'gap@fwpt.cn', _nowMs: clockMs });
+    const gapStart = Date.UTC(2026, 0, 1, 0, 0, 0);
+    clockMs = gapStart;
+    const go1 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${gapJwt()}` }
+    );
+    await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: go1.json.order.orderId }, adminHeaders);
+
+    // Skip 2027 (Year 1 expired at gapStart + 365d), renew Year 2 at gapStart + 730d (valid until gapStart + 1095d)
+    const gapRenewMs = gapStart + 730 * MS_PER_DAY;
+    clockMs = gapRenewMs;
+    const go2 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${gapJwt()}` }
+    );
+    const gc2 = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: go2.json.order.orderId }, adminHeaders);
+    assert.equal(gc2.json.license.expiresAt, gapRenewMs + YEAR_DURATION_DAYS * MS_PER_DAY);
+
+    // Buy Year 3 ten days later -> auto-upgrades to permanent, then refund Year 3
+    clockMs = gapRenewMs + 10 * MS_PER_DAY;
+    const go3 = await srv.requestJson(
+      'POST',
+      '/api/v1/orders/create',
+      { planId: 'pro_yearly', payChannel: 'wechat' },
+      { Authorization: `Bearer ${gapJwt()}` }
+    );
+    const gc3 = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: go3.json.order.orderId }, adminHeaders);
+    assert.equal(gc3.json.upgradedToLifetime, true);
+
+    const gRef3 = await srv.requestJson(
+      'POST',
+      '/api/v1/webhooks/payment',
+      { event: 'refund', orderId: go3.json.order.orderId, reason: 'gap_refund_3rd' },
+      adminHeaders
+    );
+    assert.equal(gRef3.status, 200);
+    assert.equal(gRef3.json.downgradedFromLifetime, true);
+    assert.equal(gRef3.json.license.tier, 'pro_yearly');
+    assert.equal(gRef3.json.license.status, 'active');
+    assert.equal(
+      gRef3.json.license.expiresAt,
+      gapRenewMs + YEAR_DURATION_DAYS * MS_PER_DAY,
+      'gap renewal refund must preserve paid 2028->2029 Year 2 expiry'
+    );
+
+    // Regression #3 (P2): /api/v1/license/deactivate with ONLY a merged licenseCode follows mergedIntoLicenseId to unbind primary!
+    const deactViaMergedCode = await srv.requestJson('POST', '/api/v1/license/deactivate', {
+      licenseCode: gCode3,
+      deviceId: guestDev,
+    });
+    assert.equal(deactViaMergedCode.status, 200);
+    assert.equal(deactViaMergedCode.json.removed, true);
+    assert.equal(deactViaMergedCode.json.licenseId, gAct1.json.licenseId);
+    assert.equal(deactViaMergedCode.json.activeDeviceCount, 0);
+  } finally {
+    await srv.close();
+  }
+
+  // Backward compatibility: loading a legacy v1.3 licenses.json lacking v1.4.0 fields populates safe defaults
+  const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinshot-legacy-v13-'));
+  const legacyPath = path.join(legacyDir, 'licenses.json');
+  const legacyStart = Date.UTC(2026, 5, 1, 0, 0, 0);
+  const legacyCode = 'PS-LEGC-1234-ABCD-5678';
+  const legacyCodeHash = crypto.createHash('sha256').update(legacyCode).digest('hex');
+  fs.writeFileSync(
+    legacyPath,
+    JSON.stringify({
+      schemaVersion: 2,
+      serverVersion: '1.3.0',
+      updatedAt: legacyStart,
+      records: [
+        {
+          licenseId: 'LIC-2026-LEGACY01',
+          codeHash: legacyCodeHash,
+          codeMasked: '***5678',
+          productId: PRODUCT_ID_YEARLY,
+          tier: 'pro_yearly',
+          planScope: 'desktop',
+          accountId: 'usr_legacy',
+          source: 'order',
+          issuedAt: legacyStart,
+          expiresAt: legacyStart + 365 * MS_PER_DAY,
+          maxDevices: 3,
+          activeDevices: [],
+          unbindHistory: [],
+          status: 'active',
+          revokedAt: 0,
+          revokedReason: '',
+          licenseeHint: 'legacy@fwpt.cn',
+          orderRefMasked: '***0001',
+          orderId: 'ORD-20260601-LEG001',
+          huaweiPurchaseHash: '',
+          updatedAt: legacyStart,
+        },
+      ],
+      orders: [],
+    }),
+    'utf8'
+  );
+  const legacySrv = await startTestServer({
+    tmpDir: legacyDir,
+    storePath: legacyPath,
+    now: () => legacyStart + 10 * MS_PER_DAY,
+  });
+  try {
+    const rec = legacySrv.app.store.getById('LIC-2026-LEGACY01');
+    assert.ok(rec);
+    assert.equal(rec.durationYears, 1);
+    assert.equal(rec.durationDays, 365);
+    assert.equal(rec.cumulativeYears, 1);
+    assert.equal(rec.autoUpgradedToLifetime, false);
+    assert.equal(rec.autoUpgradeOnThreeYears, true);
+    assert.equal(rec.startOnFirstActivation, false);
+    assert.equal(rec.mergedIntoLicenseId, '');
+    assert.deepEqual(rec.contributions, []);
+  } finally {
+    await legacySrv.close();
   }
 });

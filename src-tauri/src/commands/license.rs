@@ -29,6 +29,8 @@ struct OnlineActivateRequest<'a> {
     device_id: &'a str,
     device_label: String,
     platform: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_license_token: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +38,8 @@ struct OnlineActivateRequest<'a> {
 struct OnlineActivateResponse {
     #[serde(default)]
     ok: bool,
+    #[serde(default)]
+    stacked: bool,
     license_token: Option<String>,
     token: Option<String>,
     offline_token: Option<String>,
@@ -135,6 +139,7 @@ struct AccountClaimCodeRequest<'a> {
 #[serde(rename_all = "camelCase", default)]
 struct AccountClaimCodeResponse {
     ok: bool,
+    message: Option<String>,
     error: Option<String>,
 }
 
@@ -840,9 +845,13 @@ async fn activate_license_online_internal(
     }
 
     let app_ctx = app.clone();
-    let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
+    let (server_url, device_id, existing_token) = tauri::async_runtime::spawn_blocking(move || {
         let st = app_ctx.state::<AppState>();
-        (st.effective_license_server_url(), st.get_or_init_device_id())
+        (
+            st.effective_license_server_url(),
+            st.get_or_init_device_id(),
+            st.load_stored_license_token(),
+        )
     })
     .await
     .map_err(|e| format!("获取本机识别信息异常: {e}"))?;
@@ -860,6 +869,7 @@ async fn activate_license_online_internal(
         device_id: &device_id,
         device_label,
         platform: std::env::consts::OS,
+        existing_license_token: existing_token.as_deref(),
     };
     let resp = client
         .post(endpoint)
@@ -881,6 +891,7 @@ async fn activate_license_online_internal(
             .unwrap_or_else(|| format!("在线激活失败 (HTTP {http_status})")));
     }
 
+    let stacked = body.stacked;
     let signed_token = body
         .license_token
         .or(body.token)
@@ -894,7 +905,10 @@ async fn activate_license_online_internal(
     let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
         let st = app_bg.state::<AppState>();
         let status = st.activate_license(&signed_token)?;
-        st.save_online_license_code(&trimmed);
+        // Preserve the primary license code in keyring when a guest stacks a secondary code onto it.
+        if !stacked {
+            st.save_online_license_code(&trimmed);
+        }
         Ok(status)
     })
     .await
@@ -1085,13 +1099,18 @@ pub async fn poll_in_app_order_status(
         if maybe_session.is_some() {
             match sync_account_and_auto_activate(&app).await {
                 Ok(snap) if snap.entitlement.is_pro => {
+                    let msg = if snap.entitlement.auto_upgraded_to_lifetime {
+                        "🎉 支付已确认，累计满 3 年已自动升级为永久专业版！".to_string()
+                    } else {
+                        "支付已确认，已自动为您解锁专业版！".to_string()
+                    };
                     return Ok(InAppOrderStatusResult {
                         order_id: resolved_order_id,
                         status: order_status,
                         paid: true,
                         auto_activated: true,
                         license_code,
-                        message: "支付已确认，已自动为您解锁专业版！".to_string(),
+                        message: msg,
                         entitlement: snap.entitlement,
                     });
                 }
@@ -1102,13 +1121,18 @@ pub async fn poll_in_app_order_status(
         if !license_code.trim().is_empty() {
             match activate_license_online_internal(&app, &license_code).await {
                 Ok(ent) if ent.is_pro => {
+                    let msg = if ent.auto_upgraded_to_lifetime {
+                        "🎉 支付已确认，累计满 3 年已自动升级为永久专业版！".to_string()
+                    } else {
+                        "支付已确认，本机已自动解锁专业版！请妥善保存授权码。".to_string()
+                    };
                     return Ok(InAppOrderStatusResult {
                         order_id: resolved_order_id,
                         status: order_status,
                         paid: true,
                         auto_activated: true,
                         license_code,
-                        message: "支付已确认，本机已自动解锁专业版！请妥善保存授权码。".to_string(),
+                        message: msg,
                         entitlement: ent,
                     });
                 }
@@ -1460,7 +1484,12 @@ pub async fn claim_license_code_to_account(
             .unwrap_or_else(|| format!("归集授权码失败 (HTTP {status})")));
     }
 
-    sync_account_and_auto_activate(&app).await
+    let claim_msg = body.message.filter(|s| !s.trim().is_empty());
+    let mut snap = sync_account_and_auto_activate(&app).await?;
+    if claim_msg.is_some() && snap.message.is_none() {
+        snap.message = claim_msg;
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1856,9 +1885,42 @@ mod tests {
 
     #[test]
     fn format_amount_yuan_handles_numbers_and_strings() {
-        assert_eq!(format_amount_yuan(Some(&serde_json::json!(48))), "48.00");
-        assert_eq!(format_amount_yuan(Some(&serde_json::json!(18.5))), "18.50");
-        assert_eq!(format_amount_yuan(Some(&serde_json::json!(" 68.00 "))), "68.00");
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(30))), "30.00");
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(11.5))), "11.50");
+        assert_eq!(format_amount_yuan(Some(&serde_json::json!(" 30.00 "))), "30.00");
         assert_eq!(format_amount_yuan(None), "");
+    }
+
+    #[test]
+    fn online_activate_request_serializes_optional_existing_token_in_camel_case() {
+        let fresh = OnlineActivateRequest {
+            license_code: "PS-AAAA-BBBB-CCCC-DDDD",
+            device_id: "hw2-test",
+            device_label: "Windows x64 (PC)".to_string(),
+            platform: "windows",
+            existing_license_token: None,
+        };
+        let fresh_json = serde_json::to_string(&fresh).expect("serialize fresh req");
+        assert!(!fresh_json.contains("existingLicenseToken"));
+
+        let stacked = OnlineActivateRequest {
+            existing_license_token: Some("PINSHOT1.abc.def"),
+            ..fresh
+        };
+        let stacked_json = serde_json::to_string(&stacked).expect("serialize stacked req");
+        assert!(stacked_json.contains("\"existingLicenseToken\":\"PINSHOT1.abc.def\""));
+
+        let legacy_resp: OnlineActivateResponse =
+            serde_json::from_str("{\"ok\":true,\"licenseToken\":\"PINSHOT1.a.b\"}")
+                .expect("legacy OnlineActivateResponse");
+        assert!(legacy_resp.ok);
+        assert!(!legacy_resp.stacked);
+
+        let stacked_resp: OnlineActivateResponse = serde_json::from_str(
+            "{\"ok\":true,\"stacked\":true,\"licenseToken\":\"PINSHOT1.a.b\"}",
+        )
+        .expect("stacked OnlineActivateResponse");
+        assert!(stacked_resp.ok);
+        assert!(stacked_resp.stacked);
     }
 }
