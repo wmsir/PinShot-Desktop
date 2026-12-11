@@ -10,13 +10,13 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::{
     decode_qr_from_rgba, detect_pii_in_ocr_blocks, encode_rgba_frames_to_pdf,
     format_export_file_name, is_safe_http_url, match_history_item, render_beautified_rgba,
-    render_operation_guide_html, render_operation_guide_markdown, sanitize_filename_segment,
-    stitch_rgba_frames, BatchOcrIndexResult, BeautifyConfig, CaptureHistoryItem,
-    CaptureHistoryKind, CaptureSessionData, GuideStepRenderInput, HistorySearchHit,
-    ImageUploadProvider, MultiStitchOptions, OcrEngineDownloadProgress, OcrEngineMode,
-    OcrEngineStatus, OcrResultData, OperationGuideFormat,
-    OperationGuideRequest, OperationGuideResult, PdfExportOptions, PdfPageSizeMode, PiiMatchItem,
-    PinWindowMeta, ProFeatureKey, QrScanResultData, RectArea, APP_VERSION, MAX_PDF_PAGES,
+    render_operation_guide_html, render_operation_guide_markdown, render_sop_steps_long_rgba,
+    sanitize_filename_segment, stitch_rgba_frames, BatchOcrIndexResult, BeautifyConfig,
+    CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, GuideStepRenderInput,
+    HistorySearchHit, ImageUploadProvider, MultiStitchOptions, OcrEngineDownloadProgress,
+    OcrEngineMode, OcrEngineStatus, OcrResultData, OperationGuideFormat, OperationGuideRequest,
+    OperationGuideResult, PdfExportOptions, PdfPageSizeMode, PiiMatchItem, PinWindowMeta,
+    ProFeatureKey, QrScanResultData, RectArea, SopLongImageStep, APP_VERSION, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
     check_permissions, copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text,
@@ -1583,6 +1583,7 @@ pub async fn export_operation_guide(
                 OperationGuideFormat::Html => "html",
                 OperationGuideFormat::Markdown => "md",
                 OperationGuideFormat::Pdf => "pdf",
+                OperationGuideFormat::LongImage => "png",
             };
             let output_path = if let Some(explicit) = req_target_path
                 .as_deref()
@@ -1761,6 +1762,29 @@ pub async fn export_operation_guide(
             })
             .await
             .map_err(|e| format!("导出 PDF 操作手册线程异常: {e}"))??
+        }
+        OperationGuideFormat::LongImage => {
+            let out_path = output_path.clone();
+            tauri::async_runtime::spawn_blocking(move || -> Result<u64, String> {
+                let inputs: Vec<SopLongImageStep<'_>> = loaded_steps
+                    .iter()
+                    .map(|s| SopLongImageStep {
+                        step_number: s.step_number,
+                        width: s.frame.width,
+                        height: s.frame.height,
+                        rgba: &s.frame.rgba,
+                    })
+                    .collect();
+                let (rgba, w, h) = render_sop_steps_long_rgba(&inputs)?;
+                let composed = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
+                let png_bytes = encode_rgba_png_fast(&composed)
+                    .map_err(|e| format!("编码竖版长图 SOP 失败: {e}"))?;
+                fs::write(&out_path, &png_bytes)
+                    .map_err(|e| format!("写入竖版长图 SOP 失败: {e}"))?;
+                Ok(png_bytes.len() as u64)
+            })
+            .await
+            .map_err(|e| format!("导出竖版长图 SOP 线程异常: {e}"))??
         }
     };
 

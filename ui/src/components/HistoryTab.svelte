@@ -39,6 +39,8 @@
     ) => Promise<HistorySearchHit[]>;
     onBatchIndexOcr?: () => void;
     onExportGuide?: (request: OperationGuideRequest) => Promise<boolean> | void;
+    onStartSopRecording?: () => void;
+    pendingSopGuide?: { title: string; historyIds: string[]; nonce: number } | null;
     onOpenProTab?: () => void;
     frameUrl: (frameId: string) => string;
   }
@@ -67,6 +69,8 @@
     onSearchHistory,
     onBatchIndexOcr,
     onExportGuide,
+    onStartSopRecording,
+    pendingSopGuide = null,
     onOpenProTab,
     frameUrl,
   }: Props = $props();
@@ -100,6 +104,7 @@
     { id: 'html', label: '🌐 单文件高清 HTML', hint: '离线自包含高清图片与目录，微信 / 飞书直接发给同事打开' },
     { id: 'markdown', label: '📝 Markdown 文档', hint: '标准步骤文档，适配飞书 / 语雀 / Notion / GitHub' },
     { id: 'pdf', label: '📄 分页 PDF', hint: 'A4 纵向分页排版，适合正式汇报、打印与归档' },
+    { id: 'long_image', label: '🖼️ 竖版长图 PNG', hint: '自动排版步骤卡片与连接箭头，适合微信群 / 飞书 / 工单直接发长图' },
   ];
 
   let activeFilter = $state<FilterKind>('all');
@@ -122,6 +127,35 @@
   let guideFormat = $state<OperationGuideFormat>('html');
   let guideUploadImages = $state(false);
   let guideSteps = $state<GuideStepDraft[]>([]);
+  let lastHandledSopNonce = 0;
+
+  $effect(() => {
+    const req = pendingSopGuide;
+    if (!req || req.nonce === lastHandledSopNonce || req.historyIds.length === 0) return;
+    const byId = new Map(items.map((it) => [it.id, it]));
+    const drafts: GuideStepDraft[] = [];
+    req.historyIds.forEach((id, idx) => {
+      const it = byId.get(id);
+      if (!it || !isImageKind(it.kind)) return;
+      drafts.push({
+        historyId: it.id,
+        frameId: it.frameId,
+        width: it.width,
+        height: it.height,
+        title: it.title?.trim() || `步骤 ${idx + 1}`,
+        note: (it.ocrPreview || '').trim().slice(0, 180),
+      });
+    });
+    if (drafts.length > 0) {
+      lastHandledSopNonce = req.nonce;
+      guideTitle = req.title || '操作步骤手册';
+      guideSubtitle = '由 瞬贴 PinShot 点击自动录制生成';
+      guideFormat = 'long_image';
+      guideUploadImages = false;
+      guideSteps = drafts;
+      guideModalOpen = true;
+    }
+  });
 
   const totalImageCount = $derived(items.filter((it) => isImageKind(it.kind)).length);
   const indexedImageCount = $derived(
@@ -386,6 +420,19 @@
           {:else}
             ⚡ 批量建立文字索引 ({unindexedImageCount})
           {/if}
+          {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+        </button>
+      {/if}
+
+      {#if onStartSopRecording}
+        <button
+          type="button"
+          class="btn btn-primary"
+          title="正常点一遍操作流程，自动抓图画红框并生成图文 SOP 手册"
+          aria-label="开启鼠标点击自动录制 SOP 步骤手册"
+          onclick={onStartSopRecording}
+        >
+          ● 点击自动录制 SOP
           {#if !isPro}<span class="badge-pro">PRO</span>{/if}
         </button>
       {/if}

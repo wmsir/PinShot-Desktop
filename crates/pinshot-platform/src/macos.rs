@@ -17,6 +17,7 @@ extern "C" {
     fn pinshot_macos_request_screen_capture_permission() -> bool;
     fn pinshot_macos_has_accessibility_permission() -> bool;
     fn pinshot_macos_get_cursor_location(out_x: *mut f64, out_y: *mut f64) -> bool;
+    fn pinshot_macos_is_primary_mouse_down() -> bool;
     fn pinshot_macos_activate_app() -> bool;
     fn pinshot_macos_clipboard_change_count() -> i64;
     fn pinshot_macos_frontmost_app_name() -> *mut c_char;
@@ -65,6 +66,11 @@ pub fn activate_app_foreground() -> bool {
 pub fn clipboard_change_token() -> Option<u64> {
     let count = unsafe { pinshot_macos_clipboard_change_count() };
     u64::try_from(count).ok()
+}
+
+/// Polls whether the primary mouse button is currently depressed via CoreGraphics without an event tap.
+pub fn is_primary_mouse_button_down() -> bool {
+    unsafe { pinshot_macos_is_primary_mouse_down() }
 }
 
 /// Returns `(app_name, "")` of the current macOS frontmost application for clipboard provenance

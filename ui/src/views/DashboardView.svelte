@@ -95,6 +95,7 @@
     runOcrOnFrame,
     saveAppSettings,
     saveImageUploadConfig,
+    saveTranslationConfig,
     searchHistory,
     setAutostartEnabled,
     setClipboardPaused,
@@ -103,10 +104,12 @@
     startCapture,
     startDelayedCapture,
     startFreeTrial,
+    startSopRecording,
     stitchHistoryItems,
     subscribeEvent,
     syncFwptAccountLicense,
     testImageUploadConfig,
+    testTranslationConfig,
     toggleAllPinsVisibility,
     toggleClipboardEntryPinned,
     togglePinGroupVisibility,
@@ -179,7 +182,9 @@
     type PinWindowMeta,
     type PrivacyConsentState,
     type QrScanResultData,
+    type SopRecorderState,
     type StagingShelfItem,
+    type TranslationConfig,
     type UpdateCheckResult,
   } from '../lib/types';
 
@@ -266,6 +271,9 @@
   let uploadingHistoryId = $state<string | null>(null);
   let savingUploadConfig = $state(false);
   let testingUploadConfig = $state(false);
+  let savingTranslationConfig = $state(false);
+  let testingTranslationConfig = $state(false);
+  let pendingSopGuide = $state<{ title: string; historyIds: string[]; nonce: number } | null>(null);
   let installingFfmpeg = $state(false);
   let detectingFfmpeg = $state(false);
   let hotkeyReports = $state<HotkeyRegistrationReport[]>([]);
@@ -507,6 +515,22 @@
             ocrDownloadProgress = prog;
           }
         }),
+        subscribeEvent<SopRecorderState>('sop-recording-finished', async (sopRes) => {
+          if (disposed || !sopRes) return;
+          history = await listHistory();
+          if (disposed) return;
+          if (sopRes.capturedHistoryIds && sopRes.capturedHistoryIds.length > 0) {
+            activeTab = 'history';
+            pendingSopGuide = {
+              title: sopRes.title || '操作步骤手册',
+              historyIds: sopRes.capturedHistoryIds,
+              nonce: Date.now(),
+            };
+            notify(`已捕获 ${sopRes.capturedHistoryIds.length} 个点击步骤，请确认后一键导出 SOP 手册`);
+          } else {
+            notify('本次 SOP 录制未捕获到步骤截图');
+          }
+        }),
       ]);
       for (const fn of subs) register(fn);
 
@@ -596,6 +620,8 @@
         await startCapture('eyedropper', disp);
       } else if (actionId === 'qr') {
         await startCapture('qr_scan', disp);
+      } else if (actionId === 'sop_record') {
+        await handleStartSopRecording();
       }
     } catch (err) {
       notify(errText(err));
@@ -826,13 +852,20 @@
         await exportOperationGuide(request);
         return false;
       }
-      const ext = request.format === 'markdown' ? 'md' : request.format;
+      const ext =
+        request.format === 'markdown'
+          ? 'md'
+          : request.format === 'long_image'
+            ? 'png'
+            : request.format;
       const filterName =
         request.format === 'html'
           ? 'HTML 操作手册'
           : request.format === 'markdown'
             ? 'Markdown 操作手册'
-            : 'PDF 操作手册';
+            : request.format === 'long_image'
+              ? '竖版长图 SOP 手册'
+              : 'PDF 操作手册';
       const baseName = previewFilenameTemplate(settings.filenameTemplate, 'guide');
       const targetPath = await resolveSaveTargetPath(
         settings.autoSaveToDownloadDir,
@@ -889,6 +922,48 @@
       notify(`图床测试失败：${errText(err)}`);
     } finally {
       testingUploadConfig = false;
+    }
+  }
+
+  async function handleSaveTranslationConfig(
+    config: TranslationConfig,
+    secret?: string | null,
+    clearSecret?: boolean
+  ): Promise<boolean> {
+    savingTranslationConfig = true;
+    try {
+      const saved = await saveTranslationConfig(config, secret, clearSecret);
+      settings = { ...settings, translationConfig: saved };
+      notify(clearSecret ? '已清除翻译密钥并保存配置' : '屏幕原位翻译配置已安全保存');
+      return true;
+    } catch (err) {
+      notify(`保存翻译配置失败：${errText(err)}`);
+      return false;
+    } finally {
+      savingTranslationConfig = false;
+    }
+  }
+
+  async function handleTestTranslationConfig(
+    config: TranslationConfig,
+    secretOverride?: string | null
+  ): Promise<void> {
+    testingTranslationConfig = true;
+    try {
+      const msg = await testTranslationConfig(config, secretOverride);
+      notify(`✓ ${msg}`);
+    } catch (err) {
+      notify(`翻译连接测试失败：${errText(err)}`);
+    } finally {
+      testingTranslationConfig = false;
+    }
+  }
+
+  async function handleStartSopRecording(): Promise<void> {
+    try {
+      await startSopRecording({ captureActiveWindow: true });
+    } catch (err) {
+      notify(errText(err));
     }
   }
 
@@ -1486,9 +1561,17 @@
     {
       id: 'ocr',
       icon: 'scan-text',
-      title: '系统离线识字',
-      desc: '系统原生离线识字 + 智能敏感信息打码',
+      title: '离线识字与表格/翻译',
+      desc: '双引擎离线识字 · 智能直转 Excel/JSON · 屏幕原位气泡翻译',
       kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
+      pro: true,
+    },
+    {
+      id: 'sop_record',
+      icon: 'book-open',
+      title: '点击自动 SOP 手册',
+      desc: '正常点一遍操作流程自动抓图画红框，一键生成 Markdown / 长图',
+      kbd: '自动跟拍',
       pro: true,
     },
   ]);
@@ -2416,6 +2499,8 @@
         onSearchHistory={handleSearchHistory}
         onBatchIndexOcr={handleBatchIndexOcr}
         onExportGuide={handleExportOperationGuide}
+        onStartSopRecording={handleStartSopRecording}
+        {pendingSopGuide}
         onOpenProTab={() => (activeTab = 'pro')}
       />
     {:else if activeTab === 'settings'}
@@ -2435,6 +2520,8 @@
         {installingUpdate}
         {savingUploadConfig}
         {testingUploadConfig}
+        {savingTranslationConfig}
+        {testingTranslationConfig}
         {updateResult}
         onUpdateSettings={handleUpdateSettings}
         onUpdateHotkey={handleUpdateHotkey}
@@ -2451,6 +2538,8 @@
         onUninstallPpocr={handleUninstallPpocr}
         onSaveUploadConfig={handleSaveUploadConfig}
         onTestUploadConfig={handleTestUploadConfig}
+        onSaveTranslationConfig={handleSaveTranslationConfig}
+        onTestTranslationConfig={handleTestTranslationConfig}
         onCheckUpdate={handleCheckUpdate}
         onInstallUpdate={handleInstallUpdate}
         onReplayOnboarding={() => (showOnboarding = true)}

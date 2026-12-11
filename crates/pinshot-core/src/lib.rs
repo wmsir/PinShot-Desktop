@@ -11,8 +11,10 @@ pub mod pdf_export;
 pub mod pii_redact;
 pub mod pin_transform;
 pub mod pinyin_initials;
+pub mod privacy_vault;
 pub mod qr_scan;
 pub mod smart_snap;
+pub mod sop_stamp;
 pub mod stitch;
 pub mod types;
 pub mod upload;
@@ -58,11 +60,13 @@ pub use pinyin_initials::{
     cjk_pinyin_initial, extract_pinyin_initials, extract_pinyin_initials_alt,
     pinyin_initials_contain,
 };
+pub use privacy_vault::PrivacyVaultSession;
 pub use qr_scan::{
     decode_qr_from_rgba, deduplicate_qr_items, is_safe_http_url, parse_qr_payload,
     parse_wifi_qr_payload, WifiQrInfo,
 };
 pub use smart_snap::detect_smart_snap_regions;
+pub use sop_stamp::{render_sop_steps_long_rgba, stamp_sop_click_callout, SopLongImageStep};
 pub use stitch::{
     analyze_scroll_frame, compose_scroll_rgba, ScrollMatchResult, SCROLL_STATUS_BLANK,
     SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,

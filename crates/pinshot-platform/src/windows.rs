@@ -213,6 +213,17 @@ pub fn clipboard_change_token() -> Option<u64> {
     Some(u64::from(seq))
 }
 
+/// Polls whether the primary mouse button (`VK_LBUTTON`) is currently depressed without
+/// installing a global WH_MOUSE_LL hook.
+pub fn is_primary_mouse_button_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    const VK_LBUTTON: i32 = 0x01;
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+}
+
 /// Returns `(process_basename, window_title)` of the current Windows foreground window for
 /// clipboard source provenance and password-manager auto-exemption.
 pub fn active_foreground_app_info() -> Option<(String, String)> {

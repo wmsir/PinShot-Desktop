@@ -15,7 +15,8 @@
     "toast",
     "recording-border",
     "clipboard-popup",
-    "teleprompter"
+    "teleprompter",
+    "sop-bar"
   ],
   "permissions": [
     "core:default",

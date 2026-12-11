@@ -7,7 +7,8 @@ use pinshot_core::{
     detect_sensitive_clipboard_text, expand_snippet_variables, filter_clipboard_entries,
     is_ignored_clipboard_source, make_clipboard_preview, mask_sensitive_clipboard_preview,
     transform_clipboard_text, CaptureSessionData, ClipboardEntry, ClipboardItemKind,
-    ClipboardMonitorStatus, ClipboardTextTransform, PinWindowMeta, ProFeatureKey, StagingShelfItem,
+    ClipboardMonitorStatus, ClipboardTextTransform, PinWindowMeta, PrivacyVaultStatus,
+    ProFeatureKey, StagingShelfItem, VaultAnonymizeResult, VaultRestoreResult,
     CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
 };
 use pinshot_platform::{
@@ -973,4 +974,180 @@ pub fn clear_staging_shelf(
     };
     let _ = app.emit("staging-shelf-updated", true);
     Ok(snapshot)
+}
+
+// ---------- Local In-Memory Bidirectional Privacy Redaction Vault ----------
+
+#[tauri::command]
+pub fn get_privacy_vault_status(
+    state: State<'_, AppState>,
+) -> Result<PrivacyVaultStatus, String> {
+    let guard = state
+        .privacy_vault
+        .lock()
+        .map_err(|_| "privacy_vault lock poisoned".to_string())?;
+    Ok(guard.status())
+}
+
+#[tauri::command]
+pub fn set_privacy_vault_custom_terms(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    terms: Vec<String>,
+) -> Result<PrivacyVaultStatus, String> {
+    let status = {
+        let mut guard = state
+            .privacy_vault
+            .lock()
+            .map_err(|_| "privacy_vault lock poisoned".to_string())?;
+        guard.set_custom_terms(terms);
+        guard.status()
+    };
+    let _ = app.emit("privacy-vault-updated", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn clear_privacy_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clear_custom_terms: Option<bool>,
+) -> Result<PrivacyVaultStatus, String> {
+    let status = {
+        let mut guard = state
+            .privacy_vault
+            .lock()
+            .map_err(|_| "privacy_vault lock poisoned".to_string())?;
+        if clear_custom_terms.unwrap_or(false) {
+            guard.clear_all();
+        } else {
+            guard.clear_mappings();
+        }
+        guard.status()
+    };
+    let _ = app.emit("privacy-vault-updated", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn anonymize_text_with_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: Option<String>,
+    copy_to_clipboard: Option<bool>,
+) -> Result<VaultAnonymizeResult, String> {
+    let source_text = match text {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => tauri::async_runtime::spawn_blocking(read_clipboard_payload)
+            .await
+            .map_err(|e| format!("读取剪贴板线程异常: {e}"))?
+            .map_err(|e| format!("读取剪贴板失败: {e}"))
+            .and_then(|payload| match payload {
+                ClipboardPayload::Text(t) if !t.trim().is_empty() => Ok(t),
+                _ => Err("当前剪贴板中没有可脱敏的文本内容".to_string()),
+            })?,
+    };
+
+    let result = {
+        let mut guard = state
+            .privacy_vault
+            .lock()
+            .map_err(|_| "privacy_vault lock poisoned".to_string())?;
+        guard.anonymize(&source_text)
+    };
+
+    if copy_to_clipboard.unwrap_or(true) && !result.masked_text.is_empty() {
+        let clipped: String = result
+            .masked_text
+            .chars()
+            .take(MAX_CLIPBOARD_TEXT_CHARS)
+            .collect();
+        let hash = compute_clipboard_text_hash(&clipped);
+        if let Ok(mut last) = state.clipboard_last_hash.lock() {
+            *last = Some(hash);
+        }
+        let to_copy = result.masked_text.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            copy_text_to_clipboard(&to_copy).map_err(|e| format!("复制脱敏文本失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("复制脱敏文本线程异常: {e}"))??;
+    }
+
+    let _ = app.emit("privacy-vault-updated", &result.status);
+    if result.replacement_count > 0 {
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "已离线替换为占位符",
+            &format!(
+                "替换 {} 处敏感信息（映射仅存内存，可一键还原）",
+                result.replacement_count
+            ),
+            "success",
+        );
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn restore_text_with_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: Option<String>,
+    copy_to_clipboard: Option<bool>,
+) -> Result<VaultRestoreResult, String> {
+    let source_text = match text {
+        Some(raw) if !raw.trim().is_empty() => raw,
+        _ => tauri::async_runtime::spawn_blocking(read_clipboard_payload)
+            .await
+            .map_err(|e| format!("读取剪贴板线程异常: {e}"))?
+            .map_err(|e| format!("读取剪贴板失败: {e}"))
+            .and_then(|payload| match payload {
+                ClipboardPayload::Text(t) if !t.trim().is_empty() => Ok(t),
+                _ => Err("当前剪贴板中没有可还原的文本内容".to_string()),
+            })?,
+    };
+
+    let result = {
+        let guard = state
+            .privacy_vault
+            .lock()
+            .map_err(|_| "privacy_vault lock poisoned".to_string())?;
+        guard.restore(&source_text)
+    };
+
+    if copy_to_clipboard.unwrap_or(true) && !result.restored_text.is_empty() {
+        // Set clipboard_last_hash BEFORE writing raw restored secrets so the background watcher
+        // never records restored confidential data into clipboard.json on disk.
+        let clipped: String = result
+            .restored_text
+            .chars()
+            .take(MAX_CLIPBOARD_TEXT_CHARS)
+            .collect();
+        let hash = compute_clipboard_text_hash(&clipped);
+        if let Ok(mut last) = state.clipboard_last_hash.lock() {
+            *last = Some(hash);
+        }
+        let to_copy = result.restored_text.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            copy_text_to_clipboard(&to_copy).map_err(|e| format!("复制还原文本失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("复制还原文本线程异常: {e}"))??;
+    }
+
+    if result.restored_count > 0 {
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "已本地还原真实信息",
+            &format!(
+                "已还原 {} 处占位符并写入剪贴板（不落盘留痕）",
+                result.restored_count
+            ),
+            "success",
+        );
+    }
+    Ok(result)
 }

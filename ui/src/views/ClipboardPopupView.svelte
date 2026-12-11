@@ -1,15 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    anonymizeTextWithVault,
     closeClipboardPopup,
     copyClipboardEntry,
     deleteClipboardEntry,
     enqueueClipboardEntries,
     getClipboardStatus,
+    getPrivacyVaultStatus,
     listClipboardEntries,
     openTeleprompterWithText,
     pinClipboardEntry,
     popPasteStackNext,
+    restoreTextWithVault,
     setClipboardPaused,
     setClipboardQueueMode,
     showMainWindow,
@@ -19,7 +22,12 @@
     toggleClipboardEntryPinned,
     transformAndCopyClipboardEntry,
   } from '../lib/api';
-  import type { ClipboardEntry, ClipboardItemKind, ClipboardMonitorStatus } from '../lib/types';
+  import type {
+    ClipboardEntry,
+    ClipboardItemKind,
+    ClipboardMonitorStatus,
+    PrivacyVaultStatus,
+  } from '../lib/types';
 
   let entries = $state<ClipboardEntry[]>([]);
   let status = $state<ClipboardMonitorStatus>({
@@ -38,6 +46,7 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let toastText = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let vaultCount = $state(0);
 
   const FILTERS: Array<{ id: ClipboardItemKind | 'all' | 'pinned'; label: string }> = [
     { id: 'all', label: '全部' },
@@ -67,16 +76,18 @@
 
   async function refreshData(): Promise<void> {
     try {
-      const [list, st] = await Promise.all([
+      const [list, st, vst] = await Promise.all([
         listClipboardEntries({
           query: searchQuery,
           kind: kindFilter === 'all' || kindFilter === 'pinned' ? null : kindFilter,
           pinnedOnly: kindFilter === 'pinned',
         }),
         getClipboardStatus(),
+        getPrivacyVaultStatus(),
       ]);
       entries = list;
       status = st;
+      vaultCount = vst.activeMappingCount;
       if (activeIndex >= entries.length) {
         activeIndex = Math.max(0, entries.length - 1);
       }
@@ -115,6 +126,11 @@
             activeIndex = 0;
             void refreshData();
             focusSearch();
+          }
+        }),
+        subscribeEvent<PrivacyVaultStatus>('privacy-vault-updated', (vst) => {
+          if (!disposed && vst) {
+            vaultCount = vst.activeMappingCount;
           }
         }),
       ]);
@@ -193,6 +209,34 @@
     }
   }
 
+  async function handleQuickVaultAnonymize(): Promise<void> {
+    try {
+      const res = await anonymizeTextWithVault(null, true);
+      vaultCount = res.status.activeMappingCount;
+      flash(
+        res.replacementCount > 0
+          ? `已离线脱敏 ${res.replacementCount} 处并写入剪贴板`
+          : '当前剪贴板未命中敏感词'
+      );
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
+  async function handleQuickVaultRestore(): Promise<void> {
+    try {
+      const res = await restoreTextWithVault(null, true);
+      vaultCount = res.status.activeMappingCount;
+      flash(
+        res.restoredCount > 0
+          ? `已本地还原 ${res.restoredCount} 处并写入剪贴板`
+          : '未匹配到待还原占位符'
+      );
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
@@ -245,6 +289,26 @@
       <span class="head-count mono">{status.totalItems}</span>
     </div>
     <div class="head-btns">
+      <button
+        type="button"
+        class="mini-btn"
+        title="离线将当前剪贴板中的敏感字段替换为占位符"
+        aria-label="离线脱敏当前剪贴板文本"
+        onclick={handleQuickVaultAnonymize}
+      >
+        🛡️脱敏
+      </button>
+      {#if vaultCount > 0}
+        <button
+          type="button"
+          class="mini-btn pop-btn"
+          title="将剪贴板中的占位符还原为真实信息（零落盘）"
+          aria-label="还原剪贴板中的脱敏占位符"
+          onclick={handleQuickVaultRestore}
+        >
+          🔓还原({vaultCount})
+        </button>
+      {/if}
       <button
         type="button"
         class="mini-btn"

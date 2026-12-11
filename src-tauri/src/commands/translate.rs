@@ -1,0 +1,580 @@
+//! BYO-endpoint in-place screen translation (Local Ollama / OpenAI-compatible / DeepL)
+//! and rendered translated-image Pin/Clipboard helpers.
+
+use crate::commands::capture::extract_raw_ipc_bytes;
+use crate::state::AppState;
+use crate::windows;
+use pinshot_core::{
+    OcrTextBlock, ProFeatureKey, ScreenTranslationResult, TranslatedBlockItem, TranslationConfig,
+    TranslationProvider, APP_VERSION,
+};
+use pinshot_platform::{copy_rgba_to_clipboard, decode_image_bytes};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const MAX_TRANSLATE_BLOCKS: usize = 80;
+
+/// Allows HTTPS endpoints anywhere and plain HTTP strictly on local loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`) for local Ollama / LM Studio / vLLM servers.
+pub fn is_safe_translation_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        return rest.starts_with("127.0.0.1")
+            || rest.starts_with("localhost")
+            || rest.starts_with("[::1]");
+    }
+    false
+}
+
+fn is_loopback_http(endpoint: &str) -> bool {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+fn build_openai_chat_url(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+fn map_deepl_target_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-hans" => "ZH-HANS",
+        "zh-tw" | "zh-hk" | "zh-hant" => "ZH-HANT",
+        "en" | "en-us" => "EN-US",
+        "en-gb" => "EN-GB",
+        "ja" | "jp" => "JA",
+        "ko" | "kr" => "KO",
+        "de" => "DE",
+        "fr" => "FR",
+        "es" => "ES",
+        _ => "ZH-HANS",
+    }
+}
+
+fn target_lang_human_label(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-hans" => "Simplified Chinese (简体中文)",
+        "zh-tw" | "zh-hk" | "zh-hant" => "Traditional Chinese (繁體中文)",
+        "en" | "en-us" | "en-gb" => "English",
+        "ja" | "jp" => "Japanese (日本語)",
+        "ko" | "kr" => "Korean (한국어)",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        _ => "Simplified Chinese (简体中文)",
+    }
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .find('\n')
+            .map(|idx| &rest[(idx + 1)..])
+            .unwrap_or(rest);
+        return after_lang.trim_end().trim_end_matches("```").trim();
+    }
+    trimmed
+}
+
+fn parse_openai_translation_payload(
+    content: &str,
+    inputs: &[(String, String)],
+) -> Vec<TranslatedBlockItem> {
+    let cleaned = strip_code_fences(content);
+    let mut by_id: HashMap<String, String> = HashMap::new();
+
+    // Try extracting a JSON object or JSON array even if the model added short preamble prose
+    let json_slice = if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if e > s {
+            &cleaned[s..=e]
+        } else {
+            cleaned
+        }
+    } else if let (Some(s), Some(e)) = (cleaned.find('['), cleaned.rfind(']')) {
+        if e > s {
+            &cleaned[s..=e]
+        } else {
+            cleaned
+        }
+    } else {
+        cleaned
+    };
+
+    if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+        let arr = val
+            .as_array()
+            .or_else(|| val.get("items").and_then(Value::as_array))
+            .or_else(|| val.get("translations").and_then(Value::as_array));
+        if let Some(list) = arr {
+            for (idx, item) in list.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| inputs.get(idx).map(|(k, _)| k.clone()));
+                    let tr = obj
+                        .get("translation")
+                        .or_else(|| obj.get("translatedText"))
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim);
+                    if let (Some(id), Some(tr)) = (id, tr) {
+                        if !tr.is_empty() {
+                            by_id.insert(id, tr.to_string());
+                        }
+                    }
+                } else if let Some(text) = item.as_str() {
+                    if let Some((id, _)) = inputs.get(idx) {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            by_id.insert(id.clone(), trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Line-by-line fallback if a tiny local model ignored JSON formatting
+    if by_id.is_empty() {
+        let lines: Vec<&str> = cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() == inputs.len() {
+            for ((id, _), line) in inputs.iter().zip(lines.iter()) {
+                by_id.insert(id.clone(), (*line).to_string());
+            }
+        } else if inputs.len() == 1 && !cleaned.is_empty() {
+            by_id.insert(inputs[0].0.clone(), cleaned.to_string());
+        }
+    }
+
+    inputs
+        .iter()
+        .map(|(id, src)| TranslatedBlockItem {
+            id: id.clone(),
+            source_text: src.clone(),
+            translated_text: by_id.remove(id).unwrap_or_else(|| src.clone()),
+        })
+        .collect()
+}
+
+async fn call_translation_provider(
+    cfg: &TranslationConfig,
+    secret: &str,
+    inputs: &[(String, String)],
+    target_lang: &str,
+) -> Result<(Vec<TranslatedBlockItem>, String), String> {
+    if cfg.provider == TranslationProvider::None {
+        return Err(
+            "尚未配置屏幕翻译服务，请先在「设置 → 屏幕原位翻译」中选择本地 Ollama 或兼容接口"
+                .to_string(),
+        );
+    }
+    let endpoint = cfg.endpoint.trim();
+    if !is_safe_translation_endpoint(endpoint) {
+        return Err(
+            "翻译服务地址必须使用 https://，或本地回环地址 http://127.0.0.1 / http://localhost"
+                .to_string(),
+        );
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化翻译网络客户端失败: {e}"))?;
+
+    match cfg.provider {
+        TranslationProvider::None => unreachable!(),
+        TranslationProvider::OpenaiCompatible => {
+            if !is_loopback_http(endpoint) && secret.trim().is_empty() {
+                return Err("远程兼容接口需要填写 API Key（本地 Ollama 无需密钥）".to_string());
+            }
+            let model = if cfg.model.trim().is_empty() {
+                "qwen2.5:7b"
+            } else {
+                cfg.model.trim()
+            };
+            let url = build_openai_chat_url(endpoint);
+            let target_label = target_lang_human_label(target_lang);
+            let payload_items: Vec<Value> = inputs
+                .iter()
+                .map(|(id, text)| json!({ "id": id, "text": text }))
+                .collect();
+            let user_json = serde_json::to_string(&json!({ "items": payload_items }))
+                .unwrap_or_else(|_| "{}".to_string());
+
+            let sys_prompt = format!(
+                "You are a concise, accurate UI and technical document translator. \
+                 Translate each item's `text` into {target_label}. \
+                 Keep technical identifiers, shortcuts, numbers, and code tokens intact. \
+                 Keep translations compact so they fit cleanly over the original UI layout. \
+                 Return ONLY valid JSON with the exact schema {{\"items\":[{{\"id\":\"...\",\"translation\":\"...\"}}]}} and no extra commentary."
+            );
+
+            let body = json!({
+                "model": model,
+                "temperature": 0.1,
+                "messages": [
+                    { "role": "system", "content": sys_prompt },
+                    { "role": "user", "content": user_json }
+                ]
+            });
+
+            let mut req = client.post(&url).json(&body);
+            if !secret.trim().is_empty() {
+                req = req.bearer_auth(secret.trim());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("连接翻译接口失败，请确认服务已启动且网络畅通 ({e})"))?;
+            let status = resp.status();
+            let text_body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let snippet: String = text_body.chars().take(180).collect();
+                return Err(format!("翻译接口返回 HTTP {status}: {snippet}"));
+            }
+            let parsed: Value = serde_json::from_str(&text_body)
+                .map_err(|e| format!("解析翻译接口响应失败: {e}"))?;
+            let content = parsed
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "翻译接口响应缺少 choices[0].message.content 字段".to_string())?;
+            let items = parse_openai_translation_payload(content, inputs);
+            let provider_label = if is_loopback_http(endpoint) {
+                format!("本地接口 · {model}")
+            } else {
+                format!("OpenAI 兼容 · {model}")
+            };
+            Ok((items, provider_label))
+        }
+        TranslationProvider::Deepl => {
+            if secret.trim().is_empty() {
+                return Err("DeepL 翻译需要填写 API Auth Key".to_string());
+            }
+            let texts: Vec<&str> = inputs.iter().map(|(_, s)| s.as_str()).collect();
+            let deepl_lang = map_deepl_target_lang(target_lang);
+            let body = json!({
+                "text": texts,
+                "target_lang": deepl_lang
+            });
+            let resp = client
+                .post(endpoint)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("DeepL-Auth-Key {}", secret.trim()),
+                )
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("连接 DeepL 服务失败: {e}"))?;
+            let status = resp.status();
+            let text_body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let snippet: String = text_body.chars().take(180).collect();
+                return Err(format!("DeepL 返回 HTTP {status}: {snippet}"));
+            }
+            let parsed: Value = serde_json::from_str(&text_body)
+                .map_err(|e| format!("解析 DeepL 响应失败: {e}"))?;
+            let list = parsed
+                .get("translations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "DeepL 响应缺少 translations 字段".to_string())?;
+            let items = inputs
+                .iter()
+                .enumerate()
+                .map(|(idx, (id, src))| {
+                    let tr = list
+                        .get(idx)
+                        .and_then(|v| v.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(src.as_str());
+                    TranslatedBlockItem {
+                        id: id.clone(),
+                        source_text: src.clone(),
+                        translated_text: tr.to_string(),
+                    }
+                })
+                .collect();
+            Ok((items, "DeepL".to_string()))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn save_translation_config(
+    app: AppHandle,
+    mut config: TranslationConfig,
+    secret: Option<String>,
+    clear_secret: Option<bool>,
+) -> Result<TranslationConfig, String> {
+    config.endpoint = config.endpoint.trim().to_string();
+    config.model = config.model.trim().to_string();
+    if config.target_lang.trim().is_empty() {
+        config.target_lang = "zh-CN".to_string();
+    } else {
+        config.target_lang = config.target_lang.trim().to_string();
+    }
+
+    if (config.enabled || config.provider != TranslationProvider::None)
+        && !config.endpoint.is_empty()
+        && !is_safe_translation_endpoint(&config.endpoint)
+    {
+        return Err(
+            "翻译服务地址必须以 https:// 开头，或使用本地地址 http://127.0.0.1 / http://localhost"
+                .to_string(),
+        );
+    }
+
+    let app_bg = app.clone();
+    let (saved_cfg, updated_settings) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        if clear_secret.unwrap_or(false) {
+            st.clear_translation_secret();
+        } else if let Some(raw_secret) = secret {
+            if !raw_secret.trim().is_empty() {
+                st.save_translation_secret(&raw_secret)?;
+            }
+        }
+        config.has_secret = st.has_translation_secret();
+        let mut guard = st
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        guard.translation_config = config.clone();
+        st.persist_settings(&guard);
+        Ok::<(TranslationConfig, pinshot_core::AppSettings), String>((config, guard.clone()))
+    })
+    .await
+    .map_err(|e| format!("保存翻译配置线程异常: {e}"))??;
+
+    let _ = app.emit("settings-updated", &updated_settings);
+    Ok(saved_cfg)
+}
+
+#[tauri::command]
+pub async fn test_translation_config(
+    app: AppHandle,
+    config: TranslationConfig,
+    secret_override: Option<String>,
+) -> Result<String, String> {
+    let app_bg = app.clone();
+    let stored_secret = tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .load_translation_secret()
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("读取翻译密钥线程异常: {e}"))?;
+
+    let effective_secret = secret_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stored_secret.as_str())
+        .to_string();
+
+    let started = Instant::now();
+    let sample = vec![("probe_1".to_string(), "Capture screen and translate in place.".to_string())];
+    let target = if config.target_lang.trim().is_empty() {
+        "zh-CN"
+    } else {
+        config.target_lang.trim()
+    };
+    let (items, label) = call_translation_provider(&config, &effective_secret, &sample, target).await?;
+    let elapsed = started.elapsed().as_millis();
+    let translated = items
+        .first()
+        .map(|it| it.translated_text.as_str())
+        .unwrap_or("");
+    Ok(format!("连接成功（{label} · {elapsed} ms）：{translated}"))
+}
+
+#[tauri::command]
+pub async fn translate_ocr_blocks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    blocks: Vec<OcrTextBlock>,
+    target_lang: Option<String>,
+) -> Result<ScreenTranslationResult, String> {
+    let app_chk = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_chk
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+    })
+    .await
+    .map_err(|e| format!("校验授权状态失败: {e}"))?;
+    if !unlocked {
+        let app_pw = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            app_pw
+                .state::<AppState>()
+                .track_paywall_view(Some(ProFeatureKey::OfflineOcr));
+        })
+        .await;
+        if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+            *trig = Some(ProFeatureKey::OfflineOcr);
+        }
+        let _ = windows::open_paywall_window(&app);
+        return Err("屏幕原位覆盖翻译为 Pro 专业版功能".to_string());
+    }
+
+    let app_ctx = app.clone();
+    let (cfg, secret) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let cfg = st
+            .settings
+            .lock()
+            .map(|s| s.translation_config.clone())
+            .unwrap_or_default();
+        let secret = st.load_translation_secret().unwrap_or_default();
+        (cfg, secret)
+    })
+    .await
+    .map_err(|e| format!("读取翻译配置异常: {e}"))?;
+
+    let inputs: Vec<(String, String)> = blocks
+        .into_iter()
+        .filter_map(|b| {
+            let trimmed = b.text.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((b.id, trimmed))
+            }
+        })
+        .take(MAX_TRANSLATE_BLOCKS)
+        .collect();
+
+    if inputs.is_empty() {
+        return Err("当前画面没有可翻译的识别文本块".to_string());
+    }
+
+    let effective_lang = target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg.target_lang.trim().is_empty() {
+                "zh-CN"
+            } else {
+                cfg.target_lang.trim()
+            }
+        })
+        .to_string();
+
+    let started = Instant::now();
+    let (items, provider_label) =
+        call_translation_provider(&cfg, &secret, &inputs, &effective_lang).await?;
+
+    Ok(ScreenTranslationResult {
+        target_lang: effective_lang,
+        provider_label,
+        items,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[tauri::command]
+pub async fn store_rendered_png_frame(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let png_bytes = extract_raw_ipc_bytes(request)?;
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        decode_image_bytes(&png_bytes).map_err(|e| format!("解码渲染图像失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("解码渲染图像线程异常: {e}"))??;
+
+    let (frame_id, entry) = {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frames lock poisoned".to_string())?;
+        let (fid, ent) = store.insert_and_get_entry(frame, "tr_pin");
+        store.mark_pinned(&fid);
+        (fid, ent)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+    Ok(frame_id)
+}
+
+#[tauri::command]
+pub async fn copy_rendered_png(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    let png_bytes = extract_raw_ipc_bytes(request)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let frame = decode_image_bytes(&png_bytes).map_err(|e| format!("解码译文图像失败: {e}"))?;
+        copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制译文图片失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("复制译文图片线程异常: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translation_endpoint_policy_allows_https_and_loopback_only() {
+        assert!(is_safe_translation_endpoint("https://api.openai.com/v1"));
+        assert!(is_safe_translation_endpoint("https://api-free.deepl.com/v2/translate"));
+        assert!(is_safe_translation_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_safe_translation_endpoint("http://localhost:1234/v1"));
+        assert!(is_safe_translation_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_safe_translation_endpoint("http://example.com/v1"));
+        assert!(!is_safe_translation_endpoint("file:///etc/passwd"));
+        assert!(!is_safe_translation_endpoint(""));
+    }
+
+    #[test]
+    fn openai_translation_parser_handles_fenced_json_and_fallback_lines() {
+        let inputs = vec![
+            ("b1".to_string(), "Save File".to_string()),
+            ("b2".to_string(), "Cancel".to_string()),
+        ];
+        let fenced = "```json\n{\"items\":[{\"id\":\"b1\",\"translation\":\"保存文件\"},{\"id\":\"b2\",\"translation\":\"取消\"}]}\n```";
+        let out = parse_openai_translation_payload(fenced, &inputs);
+        assert_eq!(out[0].translated_text, "保存文件");
+        assert_eq!(out[1].translated_text, "取消");
+
+        let plain = "保存文件\n取消";
+        let out2 = parse_openai_translation_payload(plain, &inputs);
+        assert_eq!(out2[0].translated_text, "保存文件");
+        assert_eq!(out2[1].translated_text, "取消");
+
+        assert_eq!(
+            build_openai_chat_url("http://127.0.0.1:11434/v1/"),
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(map_deepl_target_lang("zh-CN"), "ZH-HANS");
+        assert_eq!(map_deepl_target_lang("ja"), "JA");
+    }
+}

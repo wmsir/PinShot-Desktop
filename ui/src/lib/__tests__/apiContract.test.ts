@@ -157,6 +157,23 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('download_ppocr_engine');
     expect(invoked).toContain('install_ppocr_engine_from_zip');
     expect(invoked).toContain('uninstall_ppocr_engine');
+    // v1.7.0 Smart Table Workbench, In-Place Screen Translation, Bidirectional Privacy Vault & Click-Driven SOP
+    expect(invoked).toContain('get_privacy_vault_status');
+    expect(invoked).toContain('set_privacy_vault_custom_terms');
+    expect(invoked).toContain('clear_privacy_vault');
+    expect(invoked).toContain('anonymize_text_with_vault');
+    expect(invoked).toContain('restore_text_with_vault');
+    expect(invoked).toContain('save_translation_config');
+    expect(invoked).toContain('test_translation_config');
+    expect(invoked).toContain('translate_ocr_blocks');
+    expect(invoked).toContain('store_rendered_png_frame');
+    expect(invoked).toContain('copy_rendered_png');
+    expect(invoked).toContain('start_sop_recording');
+    expect(invoked).toContain('get_sop_recording_state');
+    expect(invoked).toContain('pause_or_resume_sop_recording');
+    expect(invoked).toContain('capture_sop_manual_step');
+    expect(invoked).toContain('finish_sop_recording');
+    expect(invoked).toContain('cancel_sop_recording');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -214,7 +231,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.6.1');
+    expect(APP_VERSION).toBe('1.7.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

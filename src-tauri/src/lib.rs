@@ -1006,6 +1006,11 @@ pub fn run() {
             commands::clipboard::add_to_staging_shelf,
             commands::clipboard::remove_from_staging_shelf,
             commands::clipboard::clear_staging_shelf,
+            commands::clipboard::get_privacy_vault_status,
+            commands::clipboard::set_privacy_vault_custom_terms,
+            commands::clipboard::clear_privacy_vault,
+            commands::clipboard::anonymize_text_with_vault,
+            commands::clipboard::restore_text_with_vault,
             // Media (Scroll, GIF, Native Hardware Recording, Video Studio, Optional FFmpeg Plugin)
             commands::media::start_scroll_capture,
             commands::media::get_scroll_progress,
@@ -1073,6 +1078,19 @@ pub fn run() {
             commands::tools::search_history,
             commands::tools::index_history_ocr_batch,
             commands::tools::export_operation_guide,
+            // BYO In-Place Screen Translation & Rendered PNG Helpers
+            commands::translate::save_translation_config,
+            commands::translate::test_translation_config,
+            commands::translate::translate_ocr_blocks,
+            commands::translate::store_rendered_png_frame,
+            commands::translate::copy_rendered_png,
+            // Click-Driven Auto SOP Recorder
+            commands::sop::start_sop_recording,
+            commands::sop::get_sop_recording_state,
+            commands::sop::pause_or_resume_sop_recording,
+            commands::sop::capture_sop_manual_step,
+            commands::sop::finish_sop_recording,
+            commands::sop::cancel_sop_recording,
             // Cloud Image Upload (BYO WebDAV / S3-Compatible / Custom HTTP)
             commands::upload::save_image_upload_config,
             commands::upload::test_image_upload_config,

@@ -8,7 +8,7 @@ use pinshot_core::{
     ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
     FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
     ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
-    PinWindowMeta, PrivacyConsentState,
+    PinWindowMeta, PrivacyConsentState, PrivacyVaultSession,
     ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
     ScrollStitchStatus, StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession,
     CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
@@ -47,6 +47,7 @@ const KEYRING_YEARLY_LAST_SEEN: &str = "pro_yearly_last_seen_v1";
 const KEYRING_FWPT_ACCOUNT_SESSION: &str = "fwpt_account_session_v1";
 const KEYRING_ACCOUNT_SYNC_META: &str = "fwpt_account_sync_meta_v1";
 const KEYRING_UPLOAD_SECRET: &str = "image_upload_secret_v1";
+const KEYRING_TRANSLATE_SECRET: &str = "translation_api_secret_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -667,6 +668,7 @@ pub struct AppState {
     pub clipboard_queue_mode: AtomicBool,
     pub clipboard_queue: Mutex<Vec<String>>,
     pub clipboard_last_hash: Mutex<Option<String>>,
+    pub privacy_vault: Mutex<PrivacyVaultSession>,
     pub staging_shelf: Mutex<Vec<StagingShelfItem>>,
     pub teleprompter_text: Mutex<String>,
     pub color_swatches: Mutex<Vec<ColorSwatchItem>>,
@@ -685,6 +687,7 @@ pub struct AppState {
     pub gif_state: Mutex<GifRecordingState>,
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
+    pub sop_recorder: Mutex<Option<crate::commands::sop::ActiveSopRecorder>>,
     pub cached_yearly_last_seen: Mutex<u64>,
     pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub ppocr_downloading: AtomicBool,
@@ -758,9 +761,14 @@ impl AppState {
                 keyring_get_secret(KEYRING_UPLOAD_SECRET, Some(&app_data_dir))
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
+            settings.translation_config.has_secret =
+                keyring_get_secret(KEYRING_TRANSLATE_SECRET, Some(&app_data_dir))
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
             (Some(dev_id), last_seen)
         } else {
             settings.image_upload.has_secret = false;
+            settings.translation_config.has_secret = false;
             (None, 0)
         };
 
@@ -789,6 +797,7 @@ impl AppState {
             clipboard_queue_mode: AtomicBool::new(false),
             clipboard_queue: Mutex::new(Vec::new()),
             clipboard_last_hash: Mutex::new(None),
+            privacy_vault: Mutex::new(PrivacyVaultSession::new()),
             staging_shelf: Mutex::new(Vec::new()),
             teleprompter_text: Mutex::new(
                 "欢迎使用 瞬贴 PinShot 录屏隐形提词器\n\n• 本窗口在 Windows / macOS 录屏与截图中完全隐形，仅您自己可见\n• 可拖动窗口至摄像头下方，边看提纲边自然讲解\n• 支持从剪贴板历史一键送入提词器，调节滚动速度与字号".to_string(),
@@ -808,6 +817,7 @@ impl AppState {
             gif_state: Mutex::new(GifRecordingState::default()),
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
+            sop_recorder: Mutex::new(None),
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
             fwpt_login_cancel: Mutex::new(None),
             ppocr_downloading: AtomicBool::new(false),
@@ -1264,6 +1274,16 @@ impl AppState {
         if !auto_save {
             return None;
         }
+        self.save_capture_to_history_always(frame, title, kind, ocr_preview)
+    }
+
+    pub fn save_capture_to_history_always(
+        &self,
+        frame: &RgbaFrame,
+        title: &str,
+        kind: CaptureHistoryKind,
+        ocr_preview: &str,
+    ) -> Option<CaptureHistoryItem> {
         let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
         let path = self.app_data_dir.join("captures").join(format!("{id}.png"));
         let png = encode_rgba_png_fast(frame).ok()?;
@@ -1984,6 +2004,46 @@ impl AppState {
 
     pub fn clear_upload_secret(&self) {
         keyring_delete_secret(KEYRING_UPLOAD_SECRET, Some(&self.app_data_dir));
+    }
+
+    pub fn save_translation_secret(&self, secret: &str) -> Result<(), String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return Err("请先同意隐私声明后再保存翻译接口密钥".to_string());
+        }
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            self.clear_translation_secret();
+            return Ok(());
+        }
+        keyring_set_secret(KEYRING_TRANSLATE_SECRET, trimmed, Some(&self.app_data_dir))
+            .map_err(|e| format!("无法将翻译接口密钥安全写入系统凭据库: {e}"))
+    }
+
+    pub fn load_translation_secret(&self) -> Option<String> {
+        let consented = self
+            .privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false);
+        if !consented {
+            return None;
+        }
+        keyring_get_secret(KEYRING_TRANSLATE_SECRET, Some(&self.app_data_dir))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_translation_secret(&self) -> bool {
+        self.load_translation_secret().is_some()
+    }
+
+    pub fn clear_translation_secret(&self) {
+        keyring_delete_secret(KEYRING_TRANSLATE_SECRET, Some(&self.app_data_dir));
     }
 
     pub fn track_funnel<F: FnOnce(&mut LocalFunnelMetrics)>(&self, updater: F) {

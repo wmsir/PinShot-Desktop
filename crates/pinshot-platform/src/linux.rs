@@ -15,6 +15,10 @@ pub fn request_screen_capture_permission() -> bool {
     true
 }
 
+pub fn is_primary_mouse_button_down() -> bool {
+    false
+}
+
 /// Reads the Linux machine identifier from `/etc/machine-id` (fallback `/var/lib/dbus/machine-id`).
 /// Raw machine IDs are never stored or transmitted; callers hash them via `hash_hardware_fingerprint`.
 pub fn raw_os_machine_id() -> Option<String> {

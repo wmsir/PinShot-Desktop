@@ -74,6 +74,10 @@ bool pinshot_macos_get_cursor_location(double *out_x, double *out_y) {
     return true;
 }
 
+bool pinshot_macos_is_primary_mouse_down(void) {
+    return CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft);
+}
+
 bool pinshot_macos_activate_app(void) {
     @autoreleasepool {
         if ([NSThread isMainThread]) {

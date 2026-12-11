@@ -1,11 +1,21 @@
 <script lang="ts">
-  import { thumbUrl } from '../lib/api';
+  import { onMount } from 'svelte';
+  import {
+    anonymizeTextWithVault,
+    clearPrivacyVault,
+    getPrivacyVaultStatus,
+    restoreTextWithVault,
+    setPrivacyVaultCustomTerms,
+    subscribeEvent,
+    thumbUrl,
+  } from '../lib/api';
   import {
     formatFileSize,
     type ClipboardEntry,
     type ClipboardItemKind,
     type ClipboardMonitorStatus,
     type ClipboardTextTransform,
+    type PrivacyVaultStatus,
   } from '../lib/types';
 
   interface Props {
@@ -84,6 +94,109 @@
   let revealedIds = $state<Record<string, boolean>>({});
   let remoteFiltered = $state<ClipboardEntry[] | null>(null);
   let searchSeq = 0;
+
+  // Local RAM-only Bidirectional Privacy Redaction Vault state
+  let vaultStatus = $state<PrivacyVaultStatus>({
+    activeMappingCount: 0,
+    customTerms: [],
+    previews: [],
+  });
+  let vaultCustomInput = $state('');
+  let vaultBusy = $state(false);
+  let vaultNotice = $state('');
+  let vaultExpanded = $state(false);
+
+  function showVaultNotice(msg: string): void {
+    vaultNotice = msg;
+    setTimeout(() => {
+      if (vaultNotice === msg) vaultNotice = '';
+    }, 3200);
+  }
+
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const st = await getPrivacyVaultStatus();
+        if (!disposed) {
+          vaultStatus = st;
+          vaultCustomInput = st.customTerms.join('，');
+        }
+      } catch {
+        // Ignore preview error
+      }
+      const fn = await subscribeEvent<PrivacyVaultStatus>('privacy-vault-updated', (st) => {
+        if (!disposed && st) {
+          vaultStatus = st;
+        }
+      });
+      if (disposed) fn();
+      else unlisten = fn;
+    })();
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  });
+
+  async function handleSaveVaultTerms(): Promise<void> {
+    const terms = vaultCustomInput
+      .split(/[,，;\n；]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 2);
+    try {
+      vaultStatus = await setPrivacyVaultCustomTerms(terms);
+      showVaultNotice(`已保存 ${vaultStatus.customTerms.length} 个自定义脱敏词（仅存内存）`);
+    } catch (err) {
+      showVaultNotice(`保存失败：${String(err)}`);
+    }
+  }
+
+  async function handleVaultAnonymize(rawText?: string | null): Promise<void> {
+    if (vaultBusy) return;
+    vaultBusy = true;
+    try {
+      const res = await anonymizeTextWithVault(rawText ?? null, true);
+      vaultStatus = res.status;
+      if (res.replacementCount > 0) {
+        showVaultNotice(`已替换 ${res.replacementCount} 处敏感信息为占位符并写入剪贴板`);
+      } else {
+        showVaultNotice('未检测到匹配的敏感字段（可添加自定义人名/公司名）');
+      }
+    } catch (err) {
+      showVaultNotice(String(err));
+    } finally {
+      vaultBusy = false;
+    }
+  }
+
+  async function handleVaultRestore(): Promise<void> {
+    if (vaultBusy) return;
+    vaultBusy = true;
+    try {
+      const res = await restoreTextWithVault(null, true);
+      vaultStatus = res.status;
+      if (res.restoredCount > 0) {
+        showVaultNotice(`已本地还原 ${res.restoredCount} 处占位符并写入剪贴板（零落盘留痕）`);
+      } else {
+        showVaultNotice('当前剪贴板中未匹配到可还原的占位符');
+      }
+    } catch (err) {
+      showVaultNotice(String(err));
+    } finally {
+      vaultBusy = false;
+    }
+  }
+
+  async function handleVaultClear(): Promise<void> {
+    try {
+      vaultStatus = await clearPrivacyVault(false);
+      showVaultNotice('已清空本次会话的内存映射表');
+    } catch (err) {
+      showVaultNotice(String(err));
+    }
+  }
 
   const TEXT_TRANSFORMS: Array<{ id: ClipboardTextTransform; label: string }> = [
     { id: 'pdf_merge_lines', label: 'PDF 去断行' },
@@ -361,6 +474,93 @@
             {/if}
           </span>
         {/each}
+      </div>
+    {/if}
+  </div>
+
+  <!-- Local Bidirectional Privacy Redaction Vault (In-Memory Only) -->
+  <div class="vault-strip card">
+    <div class="queue-top">
+      <div class="queue-left">
+        <strong>🛡️ 双向隐私脱敏保险箱（纯内存 · 零落盘）</strong>
+        <span class="queue-desc">
+          发送合同、财报或代码给外部工具前，纯离线把手机号/身份证/金额/密钥/自定义人名替换为 [PHONE_1] 占位符；拿到回复后一键还原真实信息。
+        </span>
+      </div>
+      <div class="queue-btns">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={vaultBusy}
+          aria-label="离线将当前系统剪贴板文本中的敏感信息替换为占位符"
+          onclick={() => handleVaultAnonymize(null)}
+        >
+          🔒 脱敏当前剪贴板
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-soft"
+          disabled={vaultBusy || vaultStatus.activeMappingCount === 0}
+          aria-label="将当前系统剪贴板中的占位符一键还原为真实信息"
+          onclick={handleVaultRestore}
+        >
+          🔓 一键还原 ({vaultStatus.activeMappingCount})
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label={vaultExpanded ? '收起脱敏自定义词与映射预览' : '展开配置自定义脱敏词与映射预览'}
+          onclick={() => (vaultExpanded = !vaultExpanded)}
+        >
+          {vaultExpanded ? '收起配置' : '自定义词 / 映射'}
+        </button>
+        {#if vaultStatus.activeMappingCount > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="清空内存中的脱敏映射记录"
+            onclick={handleVaultClear}
+          >
+            清空映射
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if vaultNotice}
+      <div class="vault-notice" role="status">{vaultNotice}</div>
+    {/if}
+
+    {#if vaultExpanded}
+      <div class="vault-body">
+        <div class="vault-terms-row">
+          <input
+            type="text"
+            class="note-input"
+            bind:value={vaultCustomInput}
+            placeholder="输入需替换的人名、公司名、项目代号（用逗号分隔，如：星辰科技，张三，ProjectX）"
+            aria-label="输入双向隐私脱敏的自定义词列表"
+          />
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="保存自定义隐私脱敏词列表"
+            onclick={handleSaveVaultTerms}
+          >
+            应用词表
+          </button>
+        </div>
+        {#if vaultStatus.previews.length > 0}
+          <div class="vault-pills">
+            {#each vaultStatus.previews as item (item.placeholder)}
+              <span class="v-pill mono" title={`${item.category}（原值已脱敏遮罩）`}>
+                <span class="v-tag">{item.placeholder}</span>
+                <span class="v-arrow">→</span>
+                <span>{item.maskedOriginal}</span>
+              </span>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -690,6 +890,15 @@
                 onclick={() => onCopy(entry, true)}
               >
                 纯文本
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                title="离线替换其中敏感字段为占位符并写入剪贴板，稍后可一键还原"
+                aria-label="双向隐私脱敏并复制此条目"
+                onclick={() => handleVaultAnonymize(entry.textContent)}
+              >
+                🛡️ 脱敏复制
               </button>
               {#if entry.isSensitive}
                 <button
@@ -1345,5 +1554,67 @@
     background: rgba(239, 68, 68, 0.14);
     color: #dc2626;
     font-weight: 600;
+  }
+
+  .vault-strip {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-left: 3px solid var(--brand-primary);
+  }
+
+  .vault-notice {
+    font-size: 12px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .vault-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .vault-terms-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .vault-terms-row .note-input {
+    flex: 1;
+  }
+
+  .vault-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .v-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .v-tag {
+    color: var(--brand-text);
+    font-weight: 700;
+  }
+
+  .v-arrow {
+    color: var(--text-muted);
   }
 </style>

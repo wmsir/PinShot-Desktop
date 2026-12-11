@@ -1,0 +1,332 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import {
+    cancelSopRecording,
+    captureSopManualStep,
+    finishSopRecording,
+    getSopRecordingState,
+    pauseOrResumeSopRecording,
+    startWindowDragFromEvent,
+    subscribeEvent,
+  } from '../lib/api';
+  import { formatDurationMmSs, type SopRecorderState } from '../lib/types';
+
+  let sopState = $state<SopRecorderState>({
+    status: 'recording',
+    sessionId: '',
+    title: '操作步骤手册',
+    stepCount: 0,
+    elapsedMs: 0,
+    captureActiveWindow: true,
+    capturedHistoryIds: [],
+    lastStepTitle: '',
+    statusMessage: '点击任意界面自动捕获步骤',
+  });
+
+  let busy = $state(false);
+  let errorTip = $state('');
+
+  const isPaused = $derived(sopState.status === 'paused');
+
+  onMount(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const unlisteners: Array<() => void> = [];
+
+    const refresh = async (): Promise<void> => {
+      if (disposed) return;
+      try {
+        const next = await getSopRecordingState();
+        if (!disposed && next.status !== 'idle') {
+          sopState = next;
+        }
+      } catch {
+        // Non-fatal poll skip
+      }
+    };
+
+    void (async () => {
+      await refresh();
+      if (disposed) return;
+      const subs = await Promise.all([
+        subscribeEvent<SopRecorderState>('sop-recorder-updated', (payload) => {
+          if (!disposed && payload && typeof payload === 'object') {
+            sopState = payload;
+          }
+        }),
+        subscribeEvent('sop-bar-updated', () => {
+          if (!disposed) void refresh();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }
+      if (!disposed) {
+        timer = setInterval(refresh, 1000);
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (timer) clearInterval(timer);
+      for (const fn of unlisteners) fn();
+    };
+  });
+
+  async function handlePauseToggle(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      sopState = await pauseOrResumeSopRecording();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleManualStep(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      sopState = await captureSopManualStep();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleFinish(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      await finishSopRecording();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleCancel(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      await cancelSopRecording();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+
+<div class="hud-root" role="region" aria-label="SOP 点击自动录制悬浮条">
+  <div class="pill" title="正常操作目标软件，每次鼠标左键点击将自动截图并高亮步骤序号">
+    <div
+      class="drag-handle"
+      role="presentation"
+      onmousedown={startWindowDragFromEvent}
+    >
+      <span class="rec-dot" class:paused={isPaused}></span>
+      <span class="mono step-count">已录 {sopState.stepCount} 步</span>
+      <span class="mono timer">{formatDurationMmSs(Math.floor(sopState.elapsedMs / 1000))}</span>
+    </div>
+
+    <span class="meta-badge" title={sopState.lastStepTitle || sopState.statusMessage}>
+      {isPaused ? '已暂停' : '自动监听点击'}
+    </span>
+
+    <button
+      type="button"
+      class="hud-btn"
+      disabled={busy}
+      title="手动补录当前屏幕画面为一个新步骤"
+      aria-label="手动补录当前画面为 SOP 步骤"
+      onclick={handleManualStep}
+    >
+      + 补录
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      disabled={busy}
+      aria-label={isPaused ? '继续 SOP 点击自动捕获' : '暂停 SOP 点击自动捕获'}
+      onclick={handlePauseToggle}
+    >
+      {isPaused ? '继续' : '暂停'}
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn finish"
+      disabled={busy}
+      aria-label="完成 SOP 录制并自动打开图文手册编排窗口"
+      onclick={handleFinish}
+    >
+      完成生成手册
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn cancel"
+      disabled={busy}
+      aria-label="取消并退出本次 SOP 步骤录制"
+      onclick={handleCancel}
+    >
+      ✕
+    </button>
+  </div>
+  {#if errorTip}
+    <div class="err-tip" role="alert" title={errorTip}>{errorTip}</div>
+  {/if}
+</div>
+
+<style>
+  :global(html),
+  :global(body) {
+    width: 100%;
+    height: 100%;
+    background: #0f172a;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .hud-root {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: #0f172a;
+    display: flex;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
+  .pill {
+    width: 100%;
+    height: 100%;
+    min-height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 0 12px;
+    background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    box-sizing: border-box;
+    white-space: nowrap;
+  }
+
+  .drag-handle {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    cursor: grab;
+    flex-shrink: 0;
+  }
+
+  .rec-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 99px;
+    background: #ef4444;
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28);
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+
+  .rec-dot.paused {
+    background: #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+    animation: none;
+  }
+
+  @keyframes pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  .step-count {
+    font-size: 13px;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  .timer {
+    font-size: 12px;
+    color: #94a3b8;
+  }
+
+  .meta-badge {
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.12);
+    color: #e2e8f0;
+    flex-shrink: 0;
+  }
+
+  .hud-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 99px;
+    border: none;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.14);
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .hud-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .hud-btn.finish {
+    background: #2563eb;
+    color: #ffffff;
+  }
+
+  .hud-btn.finish:hover:not(:disabled) {
+    background: #1d4ed8;
+  }
+
+  .hud-btn.cancel {
+    width: 28px;
+    padding: 0;
+    color: #fca5a5;
+  }
+
+  .err-tip {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 2px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    text-align: center;
+    background: rgba(200, 30, 30, 0.94);
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+</style>

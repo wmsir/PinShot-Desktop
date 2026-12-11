@@ -12,6 +12,7 @@
     SUPPORT_EMAIL,
     createDefaultImageUploadConfig,
     createDefaultOcrEngineStatus,
+    createDefaultTranslationConfig,
     formatFileSize,
     previewFilenameTemplate,
     type AppSettings,
@@ -29,6 +30,8 @@
     type OcrEngineStatus,
     type RecordingMode,
     type ThemeMode,
+    type TranslationConfig,
+    type TranslationProvider,
     type TrayLeftClickAction,
     type UpdateCheckResult,
     type UploadLinkFormat,
@@ -52,6 +55,8 @@
     installingUpdate?: boolean;
     savingUploadConfig?: boolean;
     testingUploadConfig?: boolean;
+    savingTranslationConfig?: boolean;
+    testingTranslationConfig?: boolean;
     updateResult?: UpdateCheckResult | null;
     onUpdateSettings: (next: AppSettings) => void;
     onUpdateHotkey: (action: HotkeyAction, shortcut: string, enabled: boolean) => void;
@@ -72,6 +77,15 @@
       clearSecret?: boolean
     ) => Promise<boolean> | void;
     onTestUploadConfig?: () => Promise<void> | void;
+    onSaveTranslationConfig?: (
+      config: TranslationConfig,
+      secret?: string | null,
+      clearSecret?: boolean
+    ) => Promise<boolean> | void;
+    onTestTranslationConfig?: (
+      config: TranslationConfig,
+      secretOverride?: string | null
+    ) => Promise<void> | void;
     onCheckUpdate: () => void;
     onInstallUpdate?: () => void;
     onReplayOnboarding: () => void;
@@ -98,6 +112,8 @@
     installingUpdate = false,
     savingUploadConfig = false,
     testingUploadConfig = false,
+    savingTranslationConfig = false,
+    testingTranslationConfig = false,
     updateResult = null,
     onUpdateSettings,
     onUpdateHotkey,
@@ -114,6 +130,8 @@
     onUninstallPpocr,
     onSaveUploadConfig,
     onTestUploadConfig,
+    onSaveTranslationConfig,
+    onTestTranslationConfig,
     onCheckUpdate,
     onInstallUpdate,
     onReplayOnboarding,
@@ -196,6 +214,103 @@
       if (!savedOk) return;
     }
     await onTestUploadConfig();
+  }
+
+  // BYO Screen In-Place Translation local draft (API key stored strictly in OS Keyring)
+  let translationDraft = $state<TranslationConfig>(createDefaultTranslationConfig());
+  let translationSecretInput = $state('');
+  let lastSyncedTranslationRef: TranslationConfig | null = null;
+
+  $effect(() => {
+    const incoming = settings.translationConfig ?? createDefaultTranslationConfig();
+    if (incoming !== lastSyncedTranslationRef) {
+      lastSyncedTranslationRef = incoming;
+      translationDraft = { ...incoming };
+    }
+  });
+
+  const TRANSLATION_PROVIDERS: Array<{ id: TranslationProvider; label: string }> = [
+    { id: 'openai_compatible', label: '本地 Ollama / OpenAI 兼容接口' },
+    { id: 'deepl', label: 'DeepL API' },
+  ];
+
+  const TRANSLATION_PRESETS: Array<{
+    id: string;
+    label: string;
+    provider: TranslationProvider;
+    endpoint: string;
+    model: string;
+  }> = [
+    {
+      id: 'ollama',
+      label: '本地 Ollama (零费用免 Key)',
+      provider: 'openai_compatible',
+      endpoint: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5:7b',
+    },
+    {
+      id: 'deepseek',
+      label: 'DeepSeek',
+      provider: 'openai_compatible',
+      endpoint: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+    },
+    {
+      id: 'qwen',
+      label: '通义千问 DashScope',
+      provider: 'openai_compatible',
+      endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+    },
+    {
+      id: 'openai',
+      label: 'OpenAI',
+      provider: 'openai_compatible',
+      endpoint: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+    },
+    {
+      id: 'deepl',
+      label: 'DeepL Free',
+      provider: 'deepl',
+      endpoint: 'https://api-free.deepl.com/v2/translate',
+      model: '',
+    },
+  ];
+
+  function applyTranslationPreset(preset: (typeof TRANSLATION_PRESETS)[number]): void {
+    translationDraft = {
+      ...translationDraft,
+      enabled: true,
+      provider: preset.provider,
+      endpoint: preset.endpoint,
+      model: preset.model,
+    };
+  }
+
+  async function handleSaveTranslation(clearSecret = false): Promise<boolean> {
+    if (!onSaveTranslationConfig) return false;
+    const provider =
+      translationDraft.enabled && translationDraft.provider === 'none'
+        ? 'openai_compatible'
+        : translationDraft.provider;
+    const nextCfg: TranslationConfig = { ...translationDraft, provider };
+    translationDraft = nextCfg;
+    const trimmedSecret = clearSecret ? null : translationSecretInput.trim() || null;
+    const ok = await onSaveTranslationConfig(nextCfg, trimmedSecret, clearSecret);
+    if (ok !== false) {
+      translationSecretInput = '';
+      return true;
+    }
+    return false;
+  }
+
+  async function handleTestTranslation(): Promise<void> {
+    if (!onTestTranslationConfig) return;
+    const provider =
+      translationDraft.provider === 'none' ? 'openai_compatible' : translationDraft.provider;
+    const cfg: TranslationConfig = { ...translationDraft, provider };
+    await onTestTranslationConfig(cfg, translationSecretInput.trim() || null);
   }
 
   const UPLOAD_PROVIDERS: Array<{ id: ImageUploadProvider; label: string }> = [
@@ -1172,6 +1287,174 @@
             onclick={handleTestUpload}
           >
             {testingUploadConfig ? '测试连接中…' : '🧪 测试连接'}
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </section>
+
+  <!-- BYO Screen In-Place Translation Settings -->
+  <section class="card block">
+    <div class="block-head-row">
+      <div>
+        <h3>屏幕外语原位覆盖翻译（自带本地模型 / 接口密钥）</h3>
+        <p class="hint-line">
+          在 OCR 识字工作台中一键将外文界面、报错弹窗或文档原地替换为排版一致的中文译文；支持本地 Ollama 零费用离线翻译，密钥仅安全保存在系统凭据库中。
+        </p>
+      </div>
+      {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>启用屏幕原位翻译</strong>
+        <p>默认关闭不联网；仅在您主动点击「原位覆盖翻译」时请求下方配置的本地或自有接口</p>
+      </div>
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          bind:checked={translationDraft.enabled}
+          aria-label="开启屏幕外语原位覆盖翻译"
+          onchange={() => {
+            if (translationDraft.enabled && translationDraft.provider === 'none') {
+              translationDraft = { ...translationDraft, provider: 'openai_compatible' };
+            }
+          }}
+        />
+        <span>{translationDraft.enabled ? '已开启' : '未开启'}</span>
+      </label>
+    </div>
+
+    {#if translationDraft.enabled}
+      <div class="setting-row">
+        <div>
+          <strong>常用接口一键预设</strong>
+          <p>点击预设自动填充服务地址与默认模型名，再按需填入 API Key</p>
+        </div>
+        <div class="inline-controls">
+          {#each TRANSLATION_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label={`应用 ${preset.label} 翻译接口预设`}
+              onclick={() => applyTranslationPreset(preset)}
+            >
+              {preset.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>接口协议类型</strong>
+          <p>支持所有兼容 OpenAI Chat Completions 协议的本地/云端模型与 DeepL</p>
+        </div>
+        <div class="seg">
+          {#each TRANSLATION_PROVIDERS as tp (tp.id)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={translationDraft.provider === tp.id}
+              aria-label={`选择翻译接口协议：${tp.label}`}
+              onclick={() => (translationDraft = { ...translationDraft, provider: tp.id })}
+            >
+              {tp.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="upload-grid">
+        <label class="field-item">
+          <span>接口地址（支持 https:// 或本地 http://127.0.0.1）</span>
+          <input
+            type="text"
+            class="text-input mono"
+            bind:value={translationDraft.endpoint}
+            placeholder="http://127.0.0.1:11434/v1"
+            aria-label="输入翻译服务接口地址"
+          />
+        </label>
+
+        {#if translationDraft.provider === 'openai_compatible'}
+          <label class="field-item">
+            <span>模型名称</span>
+            <input
+              type="text"
+              class="text-input mono"
+              bind:value={translationDraft.model}
+              placeholder="qwen2.5:7b / deepseek-chat / gpt-4o-mini"
+              aria-label="输入翻译模型名称"
+            />
+          </label>
+        {/if}
+
+        <label class="field-item">
+          <span>默认目标语言</span>
+          <select
+            class="select-input"
+            bind:value={translationDraft.targetLang}
+            aria-label="选择屏幕原位翻译默认目标语言"
+          >
+            <option value="zh-CN">简体中文 (zh-CN)</option>
+            <option value="zh-TW">繁體中文 (zh-TW)</option>
+            <option value="en">English (en)</option>
+            <option value="ja">日本語 (ja)</option>
+            <option value="ko">한국어 (ko)</option>
+          </select>
+        </label>
+
+        <label class="field-item">
+          <span>
+            API Key（本地 Ollama 可留空 · {translationDraft.hasSecret ? '已加密保存' : '未保存'}）
+          </span>
+          <div class="inline-controls">
+            <input
+              type="password"
+              class="text-input mono"
+              bind:value={translationSecretInput}
+              placeholder={translationDraft.hasSecret
+                ? '已保存至系统凭据库（留空保持不变）'
+                : '输入 API Key / DeepL Auth Key'}
+              aria-label="输入翻译接口 API Key"
+            />
+            {#if translationDraft.hasSecret}
+              <button
+                type="button"
+                class="btn btn-sm btn-danger"
+                disabled={savingTranslationConfig}
+                aria-label="从系统凭据库清除已保存的翻译 API Key"
+                onclick={() => handleSaveTranslation(true)}
+              >
+                清除密钥
+              </button>
+            {/if}
+          </div>
+        </label>
+      </div>
+
+      <div class="upload-actions">
+        {#if onSaveTranslationConfig}
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={savingTranslationConfig || testingTranslationConfig}
+            aria-label="保存屏幕原位翻译配置与密钥"
+            onclick={() => handleSaveTranslation(false)}
+          >
+            {savingTranslationConfig ? '正在保存…' : '💾 保存翻译配置'}
+          </button>
+        {/if}
+        {#if onTestTranslationConfig}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={testingTranslationConfig || savingTranslationConfig || !translationDraft.endpoint.trim()}
+            aria-label="发送示例英文短句测试翻译接口连接"
+            onclick={handleTestTranslation}
+          >
+            {testingTranslationConfig ? '测试连接中…' : '🧪 测试翻译连接'}
           </button>
         {/if}
       </div>

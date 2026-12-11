@@ -107,6 +107,26 @@ pub fn get_cursor_position_physical() -> Option<(i32, i32)> {
     }
 }
 
+/// Polls whether the OS primary mouse button is currently depressed without installing a global hook.
+pub fn is_primary_mouse_button_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_primary_mouse_button_down()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_primary_mouse_button_down()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::is_primary_mouse_button_down()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Excludes (or re-includes) a native window from OS screen capture APIs when supported.
 /// On Windows this applies `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)`.
 pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool {
@@ -788,6 +808,7 @@ mod tests {
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 录屏控制栏"));
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 滚动长截图"));
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot GIF 录制栏"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot SOP 录制栏"));
         assert!(!is_pinshot_internal_chrome_title("Visual Studio Code"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot · pin_abc123"));

@@ -376,6 +376,8 @@ pub fn is_pinshot_internal_chrome_title(title: &str) -> bool {
         || title.contains("录制区域边框")
         || title.contains("录屏控制栏")
         || title.contains("滚动长截图")
+        || title.contains("SOP 录制栏")
+        || lower.contains("sop-bar")
         || title.contains("剪贴板")
         || title.contains("提词器")
 }

@@ -1232,9 +1232,9 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
         },
         FeatureTierSpec {
             feature_id: "operation_guide".to_string(),
-            label: "多张截图一键生成图文操作手册".to_string(),
+            label: "多张截图与点击录制一键生成图文 SOP 手册".to_string(),
             free_text: "—".to_string(),
-            pro_text: "支持网页 / Markdown / 分页 PDF".to_string(),
+            pro_text: "支持网页 / Markdown / 分页 PDF / 竖版长图".to_string(),
             is_free: false,
             pro_feature_key: Some(ProFeatureKey::GuideExport),
         },
@@ -1625,6 +1625,89 @@ impl Default for ImageUploadConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationProvider {
+    #[default]
+    None,
+    OpenaiCompatible,
+    Deepl,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TranslationConfig {
+    pub enabled: bool,
+    pub provider: TranslationProvider,
+    pub endpoint: String,
+    pub model: String,
+    pub target_lang: String,
+    pub has_secret: bool,
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: TranslationProvider::None,
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen2.5:7b".to_string(),
+            target_lang: "zh-CN".to_string(),
+            has_secret: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TranslatedBlockItem {
+    pub id: String,
+    pub source_text: String,
+    pub translated_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScreenTranslationResult {
+    pub target_lang: String,
+    pub provider_label: String,
+    pub items: Vec<TranslatedBlockItem>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultMappingPreview {
+    pub placeholder: String,
+    pub category: String,
+    pub masked_original: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrivacyVaultStatus {
+    pub active_mapping_count: usize,
+    pub custom_terms: Vec<String>,
+    pub previews: Vec<VaultMappingPreview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultAnonymizeResult {
+    pub masked_text: String,
+    pub replacement_count: usize,
+    pub new_mapping_count: usize,
+    pub status: PrivacyVaultStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultRestoreResult {
+    pub restored_text: String,
+    pub restored_count: usize,
+    pub status: PrivacyVaultStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -1700,6 +1783,8 @@ pub struct AppSettings {
     pub ocr_preferred_language: String,
     #[serde(default = "default_true")]
     pub ocr_enhance_preprocessing: bool,
+    #[serde(default)]
+    pub translation_config: TranslationConfig,
 }
 
 fn default_ocr_language() -> String {
@@ -1764,6 +1849,7 @@ impl Default for AppSettings {
             ocr_engine_mode: OcrEngineMode::Auto,
             ocr_preferred_language: default_ocr_language(),
             ocr_enhance_preprocessing: true,
+            translation_config: TranslationConfig::default(),
         }
     }
 }
@@ -1838,6 +1924,31 @@ pub enum OperationGuideFormat {
     Html,
     Markdown,
     Pdf,
+    LongImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SopRecordingStatus {
+    #[default]
+    Idle,
+    Recording,
+    Paused,
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SopRecorderState {
+    pub status: SopRecordingStatus,
+    pub session_id: String,
+    pub title: String,
+    pub step_count: u32,
+    pub elapsed_ms: u64,
+    pub capture_active_window: bool,
+    pub captured_history_ids: Vec<String>,
+    pub last_step_title: String,
+    pub status_message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1955,7 +2066,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.6.1");
+        assert_eq!(APP_VERSION, "1.7.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2659,5 +2770,50 @@ mod tests {
         assert_eq!(legacy.clipboard_sensitive_auto_burn_secs, 300);
         assert!(!legacy.clipboard_ignored_apps.is_empty());
         assert!(!legacy.hdr_tone_mapping_enabled);
+    }
+
+    #[test]
+    fn v170_translation_vault_and_sop_dtos_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.7");
+        assert!(!legacy.translation_config.enabled);
+        assert_eq!(legacy.translation_config.provider, TranslationProvider::None);
+        assert_eq!(legacy.translation_config.target_lang, "zh-CN");
+        assert!(!legacy.translation_config.has_secret);
+
+        assert_eq!(
+            serde_json::to_string(&TranslationProvider::OpenaiCompatible).unwrap(),
+            "\"openai_compatible\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TranslationProvider::Deepl).unwrap(),
+            "\"deepl\""
+        );
+        assert_eq!(
+            serde_json::to_string(&OperationGuideFormat::LongImage).unwrap(),
+            "\"long_image\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SopRecordingStatus::Recording).unwrap(),
+            "\"recording\""
+        );
+
+        let sop = SopRecorderState {
+            status: SopRecordingStatus::Recording,
+            session_id: "sop_1".to_string(),
+            title: "客户开票 SOP".to_string(),
+            step_count: 3,
+            elapsed_ms: 4200,
+            capture_active_window: true,
+            captured_history_ids: vec!["h1".to_string(), "h2".to_string()],
+            last_step_title: "点击提交".to_string(),
+            status_message: "录制中".to_string(),
+        };
+        let sop_json = serde_json::to_string(&sop).expect("serialize SopRecorderState");
+        assert!(sop_json.contains("\"captureActiveWindow\":true"));
+        assert!(sop_json.contains("\"capturedHistoryIds\":[\"h1\",\"h2\"]"));
+        assert_eq!(
+            serde_json::from_str::<SopRecorderState>(&sop_json).unwrap(),
+            sop
+        );
     }
 }

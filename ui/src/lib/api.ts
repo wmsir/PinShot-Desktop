@@ -56,6 +56,7 @@ import {
   type OcrEngineMode,
   type OcrEngineStatus,
   type OcrResultData,
+  type OcrTextBlock,
   type OperationGuideRequest,
   type OperationGuideResult,
   type PdfPageSizeMode,
@@ -64,14 +65,20 @@ import {
   type PinWindowMeta,
   type PixelColorSample,
   type PrivacyConsentState,
+  type PrivacyVaultStatus,
   type ProFeatureKey,
   type QrScanResultData,
   type RecordingConfig,
   type RecordingState,
   type RectArea,
+  type ScreenTranslationResult,
   type ScrollStitchProgress,
+  type SopRecorderState,
   type StagingShelfItem,
+  type TranslationConfig,
   type UpdateCheckResult,
+  type VaultAnonymizeResult,
+  type VaultRestoreResult,
   type VideoExportSession,
   type VideoSegmentRequest,
   type VideoTranscodeProfile,
@@ -1699,4 +1706,137 @@ export async function removeFromStagingShelf(itemId: string): Promise<StagingShe
 export async function clearStagingShelf(): Promise<StagingShelfItem[]> {
   if (!isTauriRuntime()) return [];
   return invoke<StagingShelfItem[]>('clear_staging_shelf');
+}
+
+// ---------- Local In-Memory Bidirectional Privacy Redaction Vault ----------
+
+export async function getPrivacyVaultStatus(): Promise<PrivacyVaultStatus> {
+  if (!isTauriRuntime()) {
+    return { activeMappingCount: 0, customTerms: [], previews: [] };
+  }
+  return invoke<PrivacyVaultStatus>('get_privacy_vault_status');
+}
+
+export async function setPrivacyVaultCustomTerms(terms: string[]): Promise<PrivacyVaultStatus> {
+  if (!isTauriRuntime()) {
+    return { activeMappingCount: 0, customTerms: terms, previews: [] };
+  }
+  return invoke<PrivacyVaultStatus>('set_privacy_vault_custom_terms', { terms });
+}
+
+export async function clearPrivacyVault(clearCustomTerms?: boolean): Promise<PrivacyVaultStatus> {
+  if (!isTauriRuntime()) {
+    return { activeMappingCount: 0, customTerms: [], previews: [] };
+  }
+  return invoke<PrivacyVaultStatus>('clear_privacy_vault', {
+    clearCustomTerms: clearCustomTerms ?? false,
+  });
+}
+
+export async function anonymizeTextWithVault(
+  text?: string | null,
+  copyToClipboard?: boolean
+): Promise<VaultAnonymizeResult> {
+  return invoke<VaultAnonymizeResult>('anonymize_text_with_vault', {
+    text: text ?? null,
+    copyToClipboard: copyToClipboard ?? true,
+  });
+}
+
+export async function restoreTextWithVault(
+  text?: string | null,
+  copyToClipboard?: boolean
+): Promise<VaultRestoreResult> {
+  return invoke<VaultRestoreResult>('restore_text_with_vault', {
+    text: text ?? null,
+    copyToClipboard: copyToClipboard ?? true,
+  });
+}
+
+// ---------- BYO In-Place Screen Translation & Rendered PNG Actions ----------
+
+export async function saveTranslationConfig(
+  config: TranslationConfig,
+  secret?: string | null,
+  clearSecret?: boolean
+): Promise<TranslationConfig> {
+  return invoke<TranslationConfig>('save_translation_config', {
+    config,
+    secret: secret ?? null,
+    clearSecret: clearSecret ?? false,
+  });
+}
+
+export async function testTranslationConfig(
+  config: TranslationConfig,
+  secretOverride?: string | null
+): Promise<string> {
+  return invoke<string>('test_translation_config', {
+    config,
+    secretOverride: secretOverride ?? null,
+  });
+}
+
+export async function translateOcrBlocks(
+  blocks: OcrTextBlock[],
+  targetLang?: string | null
+): Promise<ScreenTranslationResult> {
+  return invoke<ScreenTranslationResult>('translate_ocr_blocks', {
+    blocks,
+    targetLang: targetLang ?? null,
+  });
+}
+
+export async function storeRenderedPngFrame(pngBytes: Uint8Array): Promise<string> {
+  return invoke<string>('store_rendered_png_frame', pngBytes);
+}
+
+export async function copyRenderedPng(pngBytes: Uint8Array): Promise<void> {
+  await invoke<void>('copy_rendered_png', pngBytes);
+}
+
+// ---------- Click-Driven Auto SOP Recorder ----------
+
+export async function startSopRecording(params?: {
+  title?: string | null;
+  captureActiveWindow?: boolean;
+}): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('start_sop_recording', {
+    title: params?.title ?? null,
+    captureActiveWindow: params?.captureActiveWindow ?? true,
+  });
+}
+
+export async function getSopRecordingState(): Promise<SopRecorderState> {
+  if (!isTauriRuntime()) {
+    return {
+      status: 'idle',
+      sessionId: '',
+      title: '',
+      stepCount: 0,
+      elapsedMs: 0,
+      captureActiveWindow: true,
+      capturedHistoryIds: [],
+      lastStepTitle: '',
+      statusMessage: '',
+    };
+  }
+  return invoke<SopRecorderState>('get_sop_recording_state');
+}
+
+export async function pauseOrResumeSopRecording(): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('pause_or_resume_sop_recording');
+}
+
+export async function captureSopManualStep(): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('capture_sop_manual_step');
+}
+
+export async function finishSopRecording(): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('finish_sop_recording');
+}
+
+export async function cancelSopRecording(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('cancel_sop_recording');
 }

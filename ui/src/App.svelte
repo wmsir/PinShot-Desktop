@@ -17,6 +17,7 @@
   import RecordingBorderView from './views/RecordingBorderView.svelte';
   import ClipboardPopupView from './views/ClipboardPopupView.svelte';
   import TeleprompterView from './views/TeleprompterView.svelte';
+  import SopBarView from './views/SopBarView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -86,6 +87,8 @@
   <ClipboardPopupView />
 {:else if activeView === 'teleprompter'}
   <TeleprompterView />
+{:else if activeView === 'sop'}
+  <SopBarView />
 {:else}
   <DashboardView />
 {/if}

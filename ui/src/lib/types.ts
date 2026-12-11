@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.6.1';
+export const APP_VERSION = '1.7.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -817,7 +817,7 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   },
   {
     featureId: 'operation_guide',
-    label: '多图一键生成图文操作手册（HTML / Markdown / PDF）',
+    label: '多图与点击录制一键生成图文 SOP 手册（HTML / Markdown / PDF / 长图）',
     freeText: '—',
     proText: '完整支持',
     isFree: false,
@@ -900,7 +900,70 @@ export interface ImageUploadResult {
   byteSize: number;
 }
 
-export type OperationGuideFormat = 'html' | 'markdown' | 'pdf';
+export type OperationGuideFormat = 'html' | 'markdown' | 'pdf' | 'long_image';
+
+export type TranslationProvider = 'none' | 'openai_compatible' | 'deepl';
+
+export interface TranslationConfig {
+  enabled: boolean;
+  provider: TranslationProvider;
+  endpoint: string;
+  model: string;
+  targetLang: string;
+  hasSecret: boolean;
+}
+
+export interface TranslatedBlockItem {
+  id: string;
+  sourceText: string;
+  translatedText: string;
+}
+
+export interface ScreenTranslationResult {
+  targetLang: string;
+  providerLabel: string;
+  items: TranslatedBlockItem[];
+  elapsedMs: number;
+}
+
+export interface VaultMappingPreview {
+  placeholder: string;
+  category: string;
+  maskedOriginal: string;
+}
+
+export interface PrivacyVaultStatus {
+  activeMappingCount: number;
+  customTerms: string[];
+  previews: VaultMappingPreview[];
+}
+
+export interface VaultAnonymizeResult {
+  maskedText: string;
+  replacementCount: number;
+  newMappingCount: number;
+  status: PrivacyVaultStatus;
+}
+
+export interface VaultRestoreResult {
+  restoredText: string;
+  restoredCount: number;
+  status: PrivacyVaultStatus;
+}
+
+export type SopRecordingStatus = 'idle' | 'recording' | 'paused' | 'completed';
+
+export interface SopRecorderState {
+  status: SopRecordingStatus;
+  sessionId: string;
+  title: string;
+  stepCount: number;
+  elapsedMs: number;
+  captureActiveWindow: boolean;
+  capturedHistoryIds: string[];
+  lastStepTitle: string;
+  statusMessage: string;
+}
 
 export interface OperationGuideStepInput {
   historyId: string;
@@ -980,6 +1043,7 @@ export interface AppSettings {
   ocrEngineMode?: OcrEngineMode;
   ocrPreferredLanguage?: string;
   ocrEnhancePreprocessing?: boolean;
+  translationConfig?: TranslationConfig;
 }
 
 export type CaptureHistoryKind =
@@ -1032,6 +1096,17 @@ export interface PrivacyConsentState {
   accepted: boolean;
   version: string;
   acceptedAt: number;
+}
+
+export function createDefaultTranslationConfig(): TranslationConfig {
+  return {
+    enabled: false,
+    provider: 'none',
+    endpoint: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5:7b',
+    targetLang: 'zh-CN',
+    hasSecret: false,
+  };
 }
 
 export function createDefaultImageUploadConfig(): ImageUploadConfig {
@@ -1165,6 +1240,7 @@ export function createDefaultAppSettings(): AppSettings {
     ocrEngineMode: 'auto',
     ocrPreferredLanguage: 'auto',
     ocrEnhancePreprocessing: true,
+    translationConfig: createDefaultTranslationConfig(),
   };
 }
 

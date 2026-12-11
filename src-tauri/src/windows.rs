@@ -26,6 +26,7 @@ pub const WINDOW_TOAST: &str = "toast";
 pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
 pub const WINDOW_CLIPBOARD_POPUP: &str = "clipboard-popup";
 pub const WINDOW_TELEPROMPTER: &str = "teleprompter";
+pub const WINDOW_SOP_BAR: &str = "sop-bar";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -38,6 +39,8 @@ pub const CLIPBOARD_POPUP_LOGICAL_WIDTH: f64 = 440.0;
 pub const CLIPBOARD_POPUP_LOGICAL_HEIGHT: f64 = 540.0;
 pub const TELEPROMPTER_LOGICAL_WIDTH: f64 = 520.0;
 pub const TELEPROMPTER_LOGICAL_HEIGHT: f64 = 240.0;
+pub const SOP_BAR_LOGICAL_WIDTH: f64 = 480.0;
+pub const SOP_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 
 /// Returns `true` for floating recording/capture chrome windows that should always stay
 /// invisible in captured MP4/GIF frames while remaining interactive on screen.
@@ -50,6 +53,7 @@ pub fn is_capture_chrome_window(label: &str) -> bool {
             | WINDOW_RECORDING_BORDER
             | WINDOW_TOAST
             | WINDOW_TELEPROMPTER
+            | WINDOW_SOP_BAR
     )
 }
 
@@ -1001,6 +1005,84 @@ pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
     )
 }
 
+/// Opens or repositions the capture-excluded dark SOP auto-recording control bar at top-center.
+pub fn open_sop_bar_window(
+    app: &AppHandle,
+    display: Option<&DisplayTargetInfo>,
+) -> Result<(), String> {
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_SOP_BAR) {
+        existing
+    } else {
+        let created = WebviewWindowBuilder::new(
+            app,
+            WINDOW_SOP_BAR,
+            WebviewUrl::App("index.html?view=sop".into()),
+        )
+        .title("瞬贴 PinShot SOP 录制栏")
+        .inner_size(SOP_BAR_LOGICAL_WIDTH, SOP_BAR_LOGICAL_HEIGHT)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to open SOP recorder bar window: {e}"))?;
+        apply_window_capture_exclusion(&created, true);
+        created
+    };
+
+    if let Some(disp) = display {
+        let scale = if disp.scale_factor.is_finite() {
+            disp.scale_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let bar_w_px = (SOP_BAR_LOGICAL_WIDTH * scale).round().max(240.0) as u32;
+        let (rx, ry) = compute_recorder_bar_top_center(disp, bar_w_px);
+        let pos = PhysicalPosition::new(rx, ry);
+        let _ = win.set_position(pos);
+        let _ = win.set_size(LogicalSize::new(
+            SOP_BAR_LOGICAL_WIDTH,
+            SOP_BAR_LOGICAL_HEIGHT,
+        ));
+        let _ = win.set_position(pos);
+    } else {
+        let _ = win.center();
+    }
+    let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
+    let _ = win.show();
+    let _ = app.emit(&format!("{WINDOW_SOP_BAR}-updated"), true);
+    Ok(())
+}
+
+pub fn close_sop_bar_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_SOP_BAR) {
+        let _ = win.hide();
+    }
+}
+
+/// Returns the physical screen bounding box `(left, top, right, bottom)` of the SOP control bar
+/// when visible so clicks directly on the HUD toolbar are never captured as SOP workflow steps.
+pub fn sop_bar_outer_bounds(app: &AppHandle) -> Option<(i32, i32, i32, i32)> {
+    let win = app.get_webview_window(WINDOW_SOP_BAR)?;
+    if !win.is_visible().unwrap_or(false) {
+        return None;
+    }
+    let pos = win.outer_position().ok()?;
+    let size = win.outer_size().ok()?;
+    Some((
+        pos.x,
+        pos.y,
+        pos.x.saturating_add(size.width as i32),
+        pos.y.saturating_add(size.height as i32),
+    ))
+}
+
 pub fn open_scroll_hud(app: &AppHandle) -> Result<(), String> {
     let fallback = DisplayTargetInfo {
         display_id: 0,
@@ -1536,6 +1618,7 @@ mod tests {
             WINDOW_PAYWALL,
             WINDOW_CLIPBOARD_POPUP,
             WINDOW_TELEPROMPTER,
+            WINDOW_SOP_BAR,
             "",
         ] {
             assert!(
