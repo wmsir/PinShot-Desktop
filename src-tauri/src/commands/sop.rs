@@ -370,7 +370,7 @@ pub fn pause_or_resume_sop_recording(
         };
         let now_paused = !rec.paused_flag.load(Ordering::SeqCst);
         rec.paused_flag.store(now_paused, Ordering::SeqCst);
-        if let Ok(mut g) = rec.snapshot.lock() {
+        let updated = if let Ok(mut g) = rec.snapshot.lock() {
             g.status = if now_paused {
                 SopRecordingStatus::Paused
             } else {
@@ -385,7 +385,8 @@ pub fn pause_or_resume_sop_recording(
             g.clone()
         } else {
             rec.current_state()
-        }
+        };
+        updated
     };
     let _ = app.emit("sop-recorder-updated", &next);
     Ok(next)
