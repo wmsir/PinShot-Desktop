@@ -149,6 +149,8 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('remove_from_staging_shelf');
     expect(invoked).toContain('clear_staging_shelf');
     expect(invoked).toContain('extract_video_sop_frames');
+    // v1.5.1 Cancellable FWPT OAuth Login & Studio UI Polish
+    expect(invoked).toContain('cancel_fwpt_account_login');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -206,7 +208,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.5.0');
+    expect(APP_VERSION).toBe('1.5.1');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

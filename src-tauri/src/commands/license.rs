@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -383,18 +384,28 @@ fn escape_html(raw: &str) -> String {
 }
 
 fn callback_result_html(title: &str, message: &str, ok: bool) -> String {
-    let accent = if ok { "#0850E0" } else { "#DC2626" };
-    let badge = if ok { "✓" } else { "!" };
+    let accent = if ok { "#1D5CE0" } else { "#DC2626" };
+    let icon_svg = if ok {
+        "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><polyline points=\"20 6 9 17 4 12\"/></svg>"
+    } else {
+        "<svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><line x1=\"12\" y1=\"8\" x2=\"12\" y2=\"13\"/><circle cx=\"12\" cy=\"17\" r=\"0.8\" fill=\"currentColor\"/></svg>"
+    };
     let safe_title = escape_html(title);
     let safe_message = escape_html(message);
+    let auto_close = if ok {
+        "<script>setTimeout(function(){try{window.close();}catch(e){}},1800);</script>"
+    } else {
+        ""
+    };
     format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>{safe_title} - 瞬贴 PinShot</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;background:#F8FAFC;color:#0F172A;}}.card{{max-width:420px;padding:32px;border-radius:16px;background:#FFFFFF;box-shadow:0 12px 32px rgba(15,23,42,.08);text-align:center;}}.icon{{width:48px;height:48px;margin:0 auto 16px;border-radius:999px;background:{accent};color:#FFF;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;}}h1{{margin:0 0 10px;font-size:20px;}}p{{margin:0;font-size:14px;line-height:1.6;color:#475569;}}.foot{{margin-top:18px;font-size:12px;color:#94A3B8;}}</style></head><body><div class=\"card\"><div class=\"icon\">{badge}</div><h1>{safe_title}</h1><p>{safe_message}</p><div class=\"foot\">瞬贴 PinShot · FWPT.CN</div></div></body></html>"
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>{safe_title} - 瞬贴 PinShot</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI Variable','Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;background:#F5F6F8;color:#0F172A;}}.card{{max-width:420px;width:calc(100% - 32px);padding:34px 30px;border-radius:18px;border:1px solid rgba(15,23,42,.08);background:#FFFFFF;box-shadow:0 1px 2px rgba(15,23,42,.04),0 18px 40px rgba(15,23,42,.08);text-align:center;}}.icon{{width:52px;height:52px;margin:0 auto 18px;border-radius:999px;background:{accent};color:#FFF;display:flex;align-items:center;justify-content:center;box-shadow:0 8px 20px rgba(29,92,224,.22);}}h1{{margin:0 0 10px;font-size:20px;font-weight:700;letter-spacing:-0.01em;}}p{{margin:0;font-size:14px;line-height:1.65;color:#475569;}}.foot{{margin-top:20px;font-size:12px;color:#94A3B8;}}</style></head><body><div class=\"card\"><div class=\"icon\">{icon_svg}</div><h1>{safe_title}</h1><p>{safe_message}</p><div class=\"foot\">瞬贴 PinShot · FWPT.CN</div></div>{auto_close}</body></html>"
     )
 }
 
 async fn wait_for_loopback_auth_code(
     listener: TcpListener,
     expected_state: &str,
+    cancel: Arc<tokio::sync::Notify>,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(PKCE_CALLBACK_TIMEOUT_SECS);
     loop {
@@ -403,11 +414,18 @@ async fn wait_for_loopback_auth_code(
             return Err("等待浏览器完成 FWPT 账号登录超时（180 秒），请重试".to_string());
         }
         let remaining = deadline.saturating_duration_since(now);
-        let (mut socket, _) = match tokio::time::timeout(remaining, listener.accept()).await {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return Err(format!("本地登录回调监听异常: {e}")),
-            Err(_) => {
-                return Err("等待浏览器完成 FWPT 账号登录超时（180 秒），请重试".to_string());
+        let (mut socket, _) = tokio::select! {
+            _ = cancel.notified() => {
+                return Err("已取消本次 FWPT 账号登录".to_string());
+            }
+            accepted = tokio::time::timeout(remaining, listener.accept()) => {
+                match accepted {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => return Err(format!("本地登录回调监听异常: {e}")),
+                    Err(_) => {
+                        return Err("等待浏览器完成 FWPT 账号登录超时（180 秒），请重试".to_string());
+                    }
+                }
             }
         };
 
@@ -1325,11 +1343,19 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
         percent_encode_query_component(&state_nonce),
     );
 
-    app.opener()
-        .open_url(auth_url, None::<&str>)
-        .map_err(|e| format!("无法拉起系统浏览器完成 FWPT 账号登录: {e}"))?;
+    let cancel_token = app.state::<AppState>().begin_fwpt_login_cancel_token();
 
-    let auth_code = wait_for_loopback_auth_code(listener, &state_nonce).await?;
+    if let Err(e) = app.opener().open_url(auth_url, None::<&str>) {
+        app.state::<AppState>()
+            .finish_fwpt_login_cancel_token(&cancel_token);
+        return Err(format!("无法拉起系统浏览器完成 FWPT 账号登录: {e}"));
+    }
+
+    let auth_code_res =
+        wait_for_loopback_auth_code(listener, &state_nonce, Arc::clone(&cancel_token)).await;
+    app.state::<AppState>()
+        .finish_fwpt_login_cancel_token(&cancel_token);
+    let auth_code = auth_code_res?;
 
     let client = build_http_client(12)?;
     let token_url = format!("{DEFAULT_FWPT_AUTH_ISSUER}/token");
@@ -1386,18 +1412,40 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
         refresh_token,
         expires_at,
     };
+    let public_profile = session.to_public_profile();
 
     let app_save = app.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        app_save
-            .state::<AppState>()
-            .save_fwpt_account_session(&session)
-    })
+    let saved_entitlement = tauri::async_runtime::spawn_blocking(
+        move || -> Result<EntitlementStatus, String> {
+            let st = app_save.state::<AppState>();
+            st.save_fwpt_account_session(&session)?;
+            Ok(st.resolve_entitlement_status())
+        },
+    )
     .await
     .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
 
+    let _ = app.emit("entitlement-updated", &saved_entitlement);
     windows::show_main_window(&app);
-    sync_account_and_auto_activate(&app).await
+
+    match sync_account_and_auto_activate(&app).await {
+        Ok(snap) => Ok(snap),
+        Err(sync_err) => Ok(AccountEntitlementsSnapshot {
+            profile: public_profile,
+            licenses: Vec::new(),
+            entitlement: saved_entitlement,
+            synced_at: now_epoch_ms(),
+            message: Some(format!(
+                "已登录 FWPT 账号，云端授权同步暂未完成（{sync_err}），可稍后点击「同步云端授权」"
+            )),
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_fwpt_account_login(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>().cancel_active_fwpt_login();
+    Ok(())
 }
 
 #[tauri::command]

@@ -8,6 +8,7 @@
     addManualClipboardSnippet,
     addToStagingShelf,
     assignPinToGroup,
+    cancelFwptAccountLogin,
     checkForUpdates,
     claimLicenseCodeToAccount,
     clearAllHistory,
@@ -175,6 +176,7 @@
   } from '../lib/types';
 
   import HistoryTab from '../components/HistoryTab.svelte';
+  import Icon, { type IconName } from '../components/Icon.svelte';
   import ClipboardTab from '../components/ClipboardTab.svelte';
   import PinManagerTab from '../components/PinManagerTab.svelte';
   import SettingsTab from '../components/SettingsTab.svelte';
@@ -265,6 +267,7 @@
   let accountProfile = $state<FwptAccountProfile>(createDefaultFwptAccountProfile());
   let accountSnapshot = $state<AccountEntitlementsSnapshot | null>(null);
   let syncingAccount = $state(false);
+  let loggingInAccount = $state(false);
   let refreshingLease = $state(false);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1044,7 +1047,9 @@
   }
 
   async function handleLoginAccount(): Promise<void> {
+    loggingInAccount = true;
     syncingAccount = true;
+    notify('正在打开系统浏览器，请在浏览器中完成 FWPT 账号登录…');
     try {
       const snap = await loginFwptAccount();
       accountSnapshot = snap;
@@ -1058,9 +1063,33 @@
             : `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权`)
       );
     } catch (err) {
-      notify(`FWPT 账号登录失败：${errText(err)}`);
+      const msg = errText(err);
+      if (msg.includes('已取消')) {
+        notify('已取消本次 FWPT 账号登录');
+      } else {
+        notify(`FWPT 账号登录失败：${msg}`);
+      }
     } finally {
+      loggingInAccount = false;
       syncingAccount = false;
+    }
+  }
+
+  async function handleCancelLoginAccount(): Promise<void> {
+    try {
+      await cancelFwptAccountLogin();
+    } catch {
+      // Non-fatal
+    } finally {
+      loggingInAccount = false;
+      syncingAccount = false;
+    }
+  }
+
+  function handleSidebarAccountClick(): void {
+    activeTab = 'pro';
+    if (!accountProfile.loggedIn && !entitlement.accountLoggedIn && !loggingInAccount) {
+      void handleLoginAccount();
     }
   }
 
@@ -1264,10 +1293,17 @@
     return formatShortcutForDisplay(found.shortcut || fallback);
   }
 
-  const LAUNCHPAD_CARDS = $derived([
+  const LAUNCHPAD_CARDS = $derived<Array<{
+    id: string;
+    icon: IconName;
+    title: string;
+    desc: string;
+    kbd: string;
+    pro: boolean;
+  }>>([
     {
       id: 'capture',
-      icon: '✂',
+      icon: 'scissors',
       title: '区域截图',
       desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺',
       kbd: getShortcutBadge('capture', 'F1'),
@@ -1275,7 +1311,7 @@
     },
     {
       id: 'delay_capture',
-      icon: '⏱',
+      icon: 'timer',
       title: `延时截图 (${settings.defaultDelaySeconds || 3}秒)`,
       desc: '倒计时自动冻结屏幕，轻松截取右键菜单与悬停弹窗',
       kbd: getShortcutBadge('delay_capture', 'Ctrl+F1'),
@@ -1283,7 +1319,7 @@
     },
     {
       id: 'clipboard_popup',
-      icon: '📋',
+      icon: 'clipboard',
       title: '剪贴板历史',
       desc: '拼音首字母与图内文字秒搜 · 敏感阅后即焚 · 队列粘贴',
       kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
@@ -1291,7 +1327,7 @@
     },
     {
       id: 'teleprompter',
-      icon: '🎬',
+      icon: 'teleprompter',
       title: '录屏隐形提词器',
       desc: '悬浮提词滚屏仅自己可见，系统底层过滤绝不录进视频',
       kbd: getShortcutBadge('toggle_teleprompter', 'Ctrl+Shift+P'),
@@ -1299,7 +1335,7 @@
     },
     {
       id: 'paste_stack_next',
-      icon: '⚡',
+      icon: 'layers',
       title: '队列粘贴下一条',
       desc: '多字段连续复制后依次出队填表，告别反复切换窗口',
       kbd: getShortcutBadge('paste_stack_next', 'Ctrl+Alt+V'),
@@ -1307,7 +1343,7 @@
     },
     {
       id: 'repeat_last',
-      icon: '🔁',
+      icon: 'repeat',
       title: '重复上次选区',
       desc: '一键复用上次框选坐标立即截取并复制',
       kbd: getShortcutBadge('repeat_last_capture', 'Ctrl+Alt+R'),
@@ -1315,7 +1351,7 @@
     },
     {
       id: 'open_image',
-      icon: '🖼',
+      icon: 'image',
       title: '打开本地图片',
       desc: '载入 PNG/JPEG/WebP 直接标注与打码',
       kbd: '支持拖放',
@@ -1323,7 +1359,7 @@
     },
     {
       id: 'pin_clipboard',
-      icon: '📌',
+      icon: 'pin',
       title: '剪贴板贴图',
       desc: '图片或文字一键生成桌面置顶悬浮贴图',
       kbd: getShortcutBadge('pin_clipboard', 'F3'),
@@ -1331,7 +1367,7 @@
     },
     {
       id: 'eyedropper',
-      icon: '🎨',
+      icon: 'palette',
       title: '屏幕像素取色',
       desc: '丝滑放大镜取色 · 连续取色 · WCAG 对比度',
       kbd: getShortcutBadge('color_picker', 'Ctrl+Shift+C'),
@@ -1339,7 +1375,7 @@
     },
     {
       id: 'qr',
-      icon: '🔍',
+      icon: 'qr-code',
       title: '离线屏幕扫码',
       desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi',
       kbd: getShortcutBadge('qr_scan', 'Ctrl+Shift+Q'),
@@ -1347,7 +1383,7 @@
     },
     {
       id: 'scroll',
-      icon: '↕',
+      icon: 'scroll-vertical',
       title: '滚动长截图',
       desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏',
       kbd: getShortcutBadge('scroll_capture', 'Ctrl+Shift+L'),
@@ -1355,7 +1391,7 @@
     },
     {
       id: 'record_full',
-      icon: '⏺',
+      icon: 'video',
       title: '全屏录屏',
       desc: '多屏切换 + 一键确认 · 零 FFmpeg 硬件 H.264/H.265 录制',
       kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
@@ -1363,7 +1399,7 @@
     },
     {
       id: 'record_region',
-      icon: '⛶',
+      icon: 'video-region',
       title: '区域录屏',
       desc: '拖拽框选任意区域录制 · 外置穿透边框不入画面',
       kbd: getShortcutBadge('record_region', 'Alt+Shift+R'),
@@ -1371,7 +1407,7 @@
     },
     {
       id: 'gif',
-      icon: '🎞',
+      icon: 'film',
       title: '区域 GIF 动图',
       desc: '高画质自适应 256 色 GIF 动图直接生成',
       kbd: getShortcutBadge('gif_capture', 'Ctrl+Shift+G'),
@@ -1379,7 +1415,7 @@
     },
     {
       id: 'ocr',
-      icon: '文',
+      icon: 'scan-text',
       title: '系统离线识字',
       desc: '系统原生离线识字 + 智能敏感信息打码',
       kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
@@ -1387,13 +1423,13 @@
     },
   ]);
 
-  const NAV_ITEMS: Array<{ id: NavTab; icon: string; label: string }> = [
-    { id: 'launchpad', icon: '⚡', label: '快速开始' },
-    { id: 'pins', icon: '📌', label: '贴图管理' },
-    { id: 'clipboard', icon: '📋', label: '剪贴板管理' },
-    { id: 'history', icon: '🗂', label: '历史记录' },
-    { id: 'settings', icon: '⚙', label: '设置中心' },
-    { id: 'pro', icon: '✦', label: '专业版 Pro' },
+  const NAV_ITEMS: Array<{ id: NavTab; icon: IconName; label: string }> = [
+    { id: 'launchpad', icon: 'zap', label: '快速开始' },
+    { id: 'pins', icon: 'pin', label: '贴图管理' },
+    { id: 'clipboard', icon: 'clipboard', label: '剪贴板管理' },
+    { id: 'history', icon: 'history', label: '历史记录' },
+    { id: 'settings', icon: 'settings', label: '设置中心' },
+    { id: 'pro', icon: 'crown', label: '专业版 Pro' },
   ];
 </script>
 
@@ -1402,10 +1438,17 @@
   <aside class="sidebar" aria-label="主导航栏">
     <div class="brand">
       <div class="brand-mark">瞬</div>
-      <div>
+      <div class="brand-meta">
         <div class="brand-name">{APP_DISPLAY_NAME}</div>
-        <div class="brand-ver mono">
-          v{APP_VERSION} · {entitlement.tier === 'pro_trial' ? `试用中 · 剩余 ${trialRemainingText}` : entitlement.isPro ? 'PRO' : 'FREE'}
+        <div class="brand-sub-row">
+          <span class="brand-ver mono">v{APP_VERSION}</span>
+          <span class="brand-tier" class:pro={entitlement.isPro}>
+            {entitlement.tier === 'pro_trial'
+              ? `试用 · ${trialRemainingText}`
+              : entitlement.isPro
+                ? 'PRO'
+                : 'FREE'}
+          </span>
         </div>
       </div>
     </div>
@@ -1420,8 +1463,10 @@
           aria-current={activeTab === nav.id ? 'page' : undefined}
           onclick={() => (activeTab = nav.id)}
         >
-          <span class="nav-icon">{nav.icon}</span>
-          <span>{nav.label}</span>
+          <span class="nav-icon">
+            <Icon name={nav.icon} size={16} />
+          </span>
+          <span class="nav-label">{nav.label}</span>
           {#if nav.id === 'pins' && pins.length > 0}
             <span class="nav-count mono">{pins.length}</span>
           {:else if nav.id === 'clipboard' && clipboardEntries.length > 0}
@@ -1438,23 +1483,38 @@
         type="button"
         class="account-pill"
         class:logged-in={accountProfile.loggedIn || entitlement.accountLoggedIn}
+        class:logging-in={loggingInAccount}
         aria-label={accountProfile.loggedIn || entitlement.accountLoggedIn
           ? `管理 FWPT 账号 ${accountProfile.name || entitlement.accountName} 与多端授权`
-          : '登录 FWPT 账号以同步专业版多端授权'}
-        onclick={() => (activeTab = 'pro')}
+          : '点击立即登录 FWPT 账号以同步专业版多端授权'}
+        onclick={handleSidebarAccountClick}
       >
         <span
-          class="account-pill-dot"
+          class="account-pill-avatar"
           class:ok={accountProfile.loggedIn || entitlement.accountLoggedIn}
-        ></span>
+        >
+          {#if loggingInAccount}
+            <Icon name="loader" size={14} />
+          {:else if accountProfile.loggedIn || entitlement.accountLoggedIn}
+            {(accountProfile.name || entitlement.accountName || 'F').slice(0, 1).toUpperCase()}
+          {:else}
+            <Icon name="user" size={14} />
+          {/if}
+        </span>
         <div class="account-pill-text">
           <span class="account-pill-name">
-            {accountProfile.loggedIn || entitlement.accountLoggedIn
-              ? accountProfile.name || entitlement.accountName || 'FWPT 账号'
-              : '登录 FWPT 账号'}
+            {#if loggingInAccount}
+              正在等待登录…
+            {:else if accountProfile.loggedIn || entitlement.accountLoggedIn}
+              {accountProfile.name || entitlement.accountName || 'FWPT 账号'}
+            {:else}
+              登录 FWPT 账号
+            {/if}
           </span>
           <span class="account-pill-sub mono">
-            {#if accountProfile.loggedIn || entitlement.accountLoggedIn}
+            {#if loggingInAccount}
+              请在浏览器完成授权
+            {:else if accountProfile.loggedIn || entitlement.accountLoggedIn}
               {entitlement.maxDevices > 0
                 ? `已绑 ${entitlement.boundDevicesCount}/${entitlement.maxDevices} 台`
                 : entitlement.isPro
@@ -1465,25 +1525,32 @@
             {/if}
           </span>
         </div>
+        <Icon name="chevron-right" size={14} class="account-pill-chevron" />
       </button>
 
-      <button
-        type="button"
-        class="btn {stagingShelf.length > 0 ? 'btn-soft' : 'btn-secondary'} full"
-        aria-label="打开或收起跨模块中转暂存篮"
-        onclick={() => (showStagingShelf = !showStagingShelf)}
-      >
-        🧺 中转暂存篮 ({stagingShelf.length})
-      </button>
+      <div class="sidebar-utils">
+        <button
+          type="button"
+          class="util-btn"
+          class:has-items={stagingShelf.length > 0}
+          aria-label="打开或收起跨模块中转暂存篮"
+          onclick={() => (showStagingShelf = !showStagingShelf)}
+        >
+          <Icon name="inbox" size={15} />
+          <span>中转暂存篮</span>
+          <span class="util-count mono">{stagingShelf.length}</span>
+        </button>
 
-      <button
-        type="button"
-        class="btn btn-secondary full"
-        aria-label="打开桌面快捷键速查表"
-        onclick={() => (showShortcutSheet = true)}
-      >
-        ⌨ 快捷键速查表
-      </button>
+        <button
+          type="button"
+          class="util-btn"
+          aria-label="打开桌面快捷键速查表"
+          onclick={() => (showShortcutSheet = true)}
+        >
+          <Icon name="keyboard" size={15} />
+          <span>快捷键速查表</span>
+        </button>
+      </div>
 
       {#if !entitlement.isPro}
         <div class="upgrade-box">
@@ -1497,7 +1564,8 @@
               aria-label={`一键开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验`}
               onclick={handleStartTrial}
             >
-              {activatingLicense ? '开启中…' : `🎁 免费体验 ${TRIAL_DURATION_DAYS} 天`}
+              <Icon name="gift" size={14} />
+              {activatingLicense ? '开启中…' : `免费体验 ${TRIAL_DURATION_DAYS} 天`}
             </button>
           {/if}
           <button
@@ -1511,7 +1579,10 @@
         </div>
       {:else if entitlement.tier === 'pro_trial'}
         <div class="upgrade-box trial-active-box">
-          <div class="upgrade-title">🎁 全功能试用中</div>
+          <div class="upgrade-title">
+            <Icon name="gift" size={14} />
+            全功能试用中
+          </div>
           <p class="mono">剩余 {trialRemainingText}</p>
           <button
             type="button"
@@ -1547,7 +1618,8 @@
             aria-label="立即开始区域截图"
             onclick={() => runQuickAction('capture')}
           >
-            ✂ 立即区域截图 (F1)
+            <Icon name="scissors" size={14} />
+            立即区域截图 (F1)
           </button>
         </div>
 
@@ -1555,7 +1627,7 @@
         {#if trialEligible}
           <div class="card trial-banner">
             <div class="trial-banner-text">
-              <strong>🎁 开启 {TRIAL_DURATION_DAYS} 天全功能免费体验（解锁录屏 / 长截图 / 离线识字 / 无限贴图 / 美化 / 拼图）</strong>
+              <strong>开启 {TRIAL_DURATION_DAYS} 天全功能免费体验（解锁录屏 / 长截图 / 离线识字 / 无限贴图 / 美化 / 拼图）</strong>
               <span>免注册免绑卡一键激活全部专业功能，到期自动恢复免费版，绝不自动扣费。</span>
             </div>
             <button
@@ -1565,6 +1637,7 @@
               aria-label={`一键开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验`}
               onclick={handleStartTrial}
             >
+              <Icon name="gift" size={14} />
               {activatingLicense ? '激活中…' : `立即免费体验 ${TRIAL_DURATION_DAYS} 天`}
             </button>
           </div>
@@ -1625,7 +1698,9 @@
           onclick={handlePickLocalImage}
           onkeydown={(e) => e.key === 'Enter' && handlePickLocalImage()}
         >
-          <span class="drop-icon">📂</span>
+          <span class="drop-icon-tile">
+            <Icon name="upload" size={18} />
+          </span>
           <div class="drop-text">
             <strong>将本地图片拖放到此处，或点击打开 PNG / JPEG / WebP 直接标注与打码</strong>
             <span>无需重新截屏即可使用 13 种高分标注、免费马赛克/模糊、一键美化与离线 OCR</span>
@@ -1636,7 +1711,10 @@
         <!-- Multi-Monitor Selector Bar -->
         {#if displays.length > 0}
           <div class="display-bar card">
-            <span class="bar-label">目标屏幕：</span>
+            <span class="bar-label">
+              <Icon name="monitor" size={13} />
+              目标屏幕
+            </span>
             <div class="display-pills">
               <button
                 type="button"
@@ -1665,7 +1743,8 @@
               aria-label="刷新已连接的显示器列表"
               onclick={handleRefreshDisplays}
             >
-              🔄 刷新屏幕
+              <Icon name="refresh" size={13} />
+              刷新屏幕
             </button>
           </div>
         {/if}
@@ -1684,7 +1763,9 @@
               onclick={() => runQuickAction(card.id)}
             >
               <div class="lc-top">
-                <span class="lc-icon">{card.icon}</span>
+                <span class="lc-icon-tile" class:pro-tile={card.pro}>
+                  <Icon name={card.icon} size={17} />
+                </span>
                 <div class="lc-badges">
                   {#if card.id === 'repeat_last' && lastRegionBadge}
                     <span class="badge-region mono">{lastRegionBadge}</span>
@@ -2321,12 +2402,14 @@
         {accountSnapshot}
         activating={activatingLicense}
         {syncingAccount}
+        {loggingInAccount}
         {refreshingLease}
         onStartTrial={handleStartTrial}
         onActivateLicense={handleActivateLicense}
         onActivateLicenseOnline={handleActivateLicenseOnline}
         onDeactivateLicense={handleDeactivateLicense}
         onLoginAccount={handleLoginAccount}
+        onCancelLoginAccount={handleCancelLoginAccount}
         onLogoutAccount={handleLogoutAccount}
         onSyncAccount={handleSyncAccount}
         onClaimLicenseCode={handleClaimLicenseCode}
@@ -2352,7 +2435,10 @@
   <aside class="shelf-drawer card" aria-label="跨模块中转暂存篮">
     <div class="shelf-head">
       <div>
-        <strong>🧺 跨模块中转暂存篮 ({stagingShelf.length})</strong>
+        <strong class="shelf-heading">
+          <Icon name="inbox" size={15} />
+          跨模块中转暂存篮 ({stagingShelf.length})
+        </strong>
         <span class="shelf-sub">汇集截图、录屏与剪贴板文本，统一批量上传图床、复制路径或生成图文手册</span>
       </div>
       <div class="shelf-head-actions">
@@ -2363,7 +2449,8 @@
           aria-label="合并复制暂存篮中的全部文本"
           onclick={handleShelfCopyAllTexts}
         >
-          📋 合并文本
+          <Icon name="clipboard" size={13} />
+          合并文本
         </button>
         <button
           type="button"
@@ -2372,7 +2459,8 @@
           aria-label="复制暂存篮中全部素材的本地文件路径"
           onclick={handleShelfCopyFilePaths}
         >
-          📁 复制路径
+          <Icon name="folder" size={13} />
+          复制路径
         </button>
         <button
           type="button"
@@ -2381,7 +2469,8 @@
           aria-label="批量上传暂存篮中的截图到图床并复制全部链接"
           onclick={handleShelfBatchUpload}
         >
-          {shelfUploading ? '上传中…' : '☁ 批量上传图床'}
+          <Icon name={shelfUploading ? 'loader' : 'cloud'} size={13} />
+          {shelfUploading ? '上传中…' : '批量上传图床'}
         </button>
         <button
           type="button"
@@ -2390,7 +2479,8 @@
           aria-label="将暂存篮中的截图一键导出为图文操作手册"
           onclick={handleShelfExportSop}
         >
-          📘 一键生成 SOP
+          <Icon name="book-open" size={13} />
+          一键生成 SOP
         </button>
         <button
           type="button"
@@ -2410,14 +2500,14 @@
           aria-label="收起中转暂存篮抽屉"
           onclick={() => (showStagingShelf = false)}
         >
-          ✕
+          <Icon name="x" size={13} />
         </button>
       </div>
     </div>
 
     {#if stagingShelf.length === 0}
       <p class="shelf-empty">
-        暂存篮为空：可在「历史记录」「剪贴板管理」或「视频工作台」点击「🧺 暂存」随时汇集素材。
+        暂存篮为空：可在「历史记录」「剪贴板管理」或「视频工作台」点击「暂存」随时汇集素材。
       </p>
     {:else}
       <div class="shelf-items">
@@ -2426,7 +2516,9 @@
             {#if it.frameId}
               <img src={frameUrl(it.frameId)} alt={it.title} class="shelf-thumb" />
             {:else}
-              <div class="shelf-icon">{it.kind === 'video' ? '🎬' : '📝'}</div>
+              <div class="shelf-icon">
+                <Icon name={it.kind === 'video' ? 'video' : 'clipboard'} size={15} />
+              </div>
             {/if}
             <div class="shelf-meta">
               <div class="shelf-title" title={it.title}>{it.title}</div>
@@ -2440,7 +2532,7 @@
                 stagingShelf = await removeFromStagingShelf(it.id);
               }}
             >
-              ✕
+              <Icon name="x" size={12} />
             </button>
           </div>
         {/each}
@@ -2505,40 +2597,58 @@
   }
 
   .sidebar {
-    width: 222px;
+    width: 228px;
     flex-shrink: 0;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border-subtle);
-    padding: 16px 12px;
+    padding: 18px 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 16px;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 4px 6px;
+    gap: 11px;
+    padding: 2px 6px;
   }
 
   .brand-mark {
-    width: 34px;
-    height: 34px;
-    border-radius: 9px;
-    background: var(--brand-primary);
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: linear-gradient(145deg, var(--brand-primary) 0%, #2563eb 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.25),
+      0 3px 8px rgba(20, 82, 217, 0.22);
     color: #ffffff;
     font-weight: 800;
     font-size: 16px;
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .brand-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .brand-name {
-    font-size: 14.5px;
-    font-weight: 800;
-    letter-spacing: -0.01em;
+    font-size: 14px;
+    font-weight: 750;
+    letter-spacing: -0.015em;
+    line-height: 1.2;
+  }
+
+  .brand-sub-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .brand-ver {
@@ -2546,10 +2656,27 @@
     color: var(--text-muted);
   }
 
+  .brand-tier {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .brand-tier.pro {
+    background: var(--brand-soft);
+    border-color: transparent;
+    color: var(--brand-text);
+  }
+
   .nav {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 3px;
   }
 
   .nav-item {
@@ -2558,83 +2685,124 @@
     border-radius: 9px;
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     font-size: 13px;
     font-weight: 500;
     color: var(--text-secondary);
     text-align: left;
+    border: 1px solid transparent;
   }
 
   .nav-item:hover {
-    background: var(--bg-card-hover);
+    background: color-mix(in srgb, var(--bg-card) 68%, transparent);
     color: var(--text-primary);
   }
 
   .nav-item.active {
-    background: var(--brand-soft);
+    background: var(--bg-card);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+    font-weight: 650;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .nav-item.active .nav-icon {
     color: var(--brand-text);
-    font-weight: 700;
   }
 
   .nav-icon {
     width: 18px;
-    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .nav-item:hover .nav-icon {
+    color: var(--text-primary);
+  }
+
+  .nav-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .nav-count {
     margin-left: auto;
     font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 99px;
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-input);
     color: var(--text-muted);
+  }
+
+  .nav-item.active .nav-count {
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .sidebar-bottom {
     margin-top: auto;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .account-pill {
     width: 100%;
-    padding: 8px 10px;
-    border-radius: 9px;
+    padding: 9px 10px;
+    border-radius: 10px;
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-sm);
     display: flex;
     align-items: center;
     gap: 9px;
     text-align: left;
-    transition: border-color 140ms ease, background-color 140ms ease;
   }
 
   .account-pill:hover {
-    border-color: var(--brand-primary);
+    border-color: var(--border-strong);
     background: var(--bg-card-hover);
   }
 
   .account-pill.logged-in {
+    border-color: color-mix(in srgb, var(--status-success) 32%, var(--border-subtle));
+  }
+
+  .account-pill.logging-in {
     border-color: var(--brand-primary);
     background: var(--brand-soft);
   }
 
-  .account-pill-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 99px;
-    background: var(--text-muted);
+  .account-pill-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-weight: 700;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
-  .account-pill-dot.ok {
-    background: var(--status-success);
+  .account-pill-avatar.ok {
+    background: linear-gradient(135deg, var(--brand-primary), #3b82f6);
+    color: #ffffff;
   }
 
   .account-pill-text {
     min-width: 0;
+    flex: 1;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -2642,7 +2810,7 @@
 
   .account-pill-name {
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 650;
     color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
@@ -2657,6 +2825,55 @@
     text-overflow: ellipsis;
   }
 
+  .account-pill :global(.account-pill-chevron) {
+    color: var(--text-muted);
+  }
+
+  .sidebar-utils {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .util-btn {
+    width: 100%;
+    height: 33px;
+    padding: 0 10px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    text-align: left;
+  }
+
+  .util-btn:hover {
+    background: color-mix(in srgb, var(--bg-card) 72%, transparent);
+    color: var(--text-primary);
+  }
+
+  .util-btn.has-items {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .util-count {
+    margin-left: auto;
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-card);
+    color: var(--text-muted);
+  }
+
+  .util-btn.has-items .util-count {
+    background: var(--brand-primary);
+    color: #ffffff;
+  }
+
   .full {
     width: 100%;
   }
@@ -2666,12 +2883,16 @@
     border-radius: var(--radius-md);
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-sm);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
   }
 
   .upgrade-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     font-size: 12.5px;
     font-weight: 700;
   }
@@ -2687,13 +2908,14 @@
     flex: 1;
     height: 100%;
     overflow-y: auto;
-    padding: 22px 24px;
+    padding: 24px 28px;
   }
 
   .launchpad {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 16px;
+    max-width: 1040px;
   }
 
   .hero-header {
@@ -2796,10 +3018,10 @@
   }
 
   .drop-zone {
-    padding: 13px 16px;
+    padding: 14px 16px;
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     border: 1.5px dashed var(--border-strong);
     cursor: pointer;
     transition: border-color 140ms ease, background-color 140ms ease;
@@ -2811,8 +3033,16 @@
     background: var(--brand-soft);
   }
 
-  .drop-icon {
-    font-size: 22px;
+  .drop-icon-tile {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   .drop-text {
@@ -2824,6 +3054,7 @@
 
   .drop-text strong {
     font-size: 13px;
+    font-weight: 650;
   }
 
   .drop-text span {
@@ -2840,6 +3071,9 @@
   }
 
   .bar-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     font-size: 12px;
     font-weight: 600;
     color: var(--text-muted);
@@ -2852,9 +3086,9 @@
   }
 
   .pill {
-    height: 26px;
-    padding: 0 10px;
-    border-radius: 6px;
+    height: 27px;
+    padding: 0 11px;
+    border-radius: 7px;
     font-size: 12px;
     white-space: nowrap;
     background: var(--bg-input);
@@ -2869,26 +3103,27 @@
 
   .cards-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+    gap: 12px;
   }
 
   .launch-card {
-    padding: 14px;
+    padding: 15px 16px;
     text-align: left;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
   .launch-card:hover:not(:disabled) {
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 42%, var(--border-subtle));
     background: var(--bg-card-hover);
-    transform: translateY(-1px);
+    box-shadow: var(--shadow-md);
+    transform: translateY(-2px);
   }
 
   .launch-card.is-disabled {
-    opacity: 0.58;
+    opacity: 0.56;
     cursor: not-allowed;
   }
 
@@ -2905,10 +3140,24 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
   }
 
-  .lc-icon {
-    font-size: 18px;
+  .lc-icon-tile {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: var(--bg-input);
+    color: var(--brand-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .lc-icon-tile.pro-tile {
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .lc-badges {
@@ -3213,16 +3462,22 @@
 
   .shelf-drawer {
     position: fixed;
-    left: 236px;
-    right: 16px;
-    bottom: 14px;
+    left: 244px;
+    right: 18px;
+    bottom: 16px;
     z-index: 65;
-    padding: 12px 14px;
+    padding: 14px 16px;
     display: flex;
     flex-direction: column;
     gap: 10px;
     box-shadow: var(--shadow-lg);
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 34%, var(--border-subtle));
+  }
+
+  .shelf-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .shelf-head {
@@ -3306,12 +3561,12 @@
 
   .shelf-kind {
     font-size: 10px;
-    color: var(--text-tertiary);
+    color: var(--text-muted);
     text-transform: uppercase;
   }
 
   .shelf-del {
-    color: var(--text-tertiary);
+    color: var(--text-muted);
     font-size: 11px;
     padding: 2px 4px;
   }

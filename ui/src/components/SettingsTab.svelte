@@ -1547,13 +1547,15 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 15px;
+    max-width: 1040px;
   }
 
   h2 {
     margin: 0;
     font-size: 18px;
     font-weight: 700;
+    letter-spacing: -0.015em;
   }
 
   h3 {
@@ -1569,7 +1571,7 @@
   }
 
   .block {
-    padding: 16px 18px;
+    padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 14px;

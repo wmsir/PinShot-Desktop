@@ -1045,6 +1045,7 @@ pub fn run() {
             commands::license::activate_license_online,
             commands::license::deactivate_device_license,
             commands::license::login_fwpt_account,
+            commands::license::cancel_fwpt_account_login,
             commands::license::logout_fwpt_account,
             commands::license::get_fwpt_account_profile,
             commands::license::sync_fwpt_account_license,

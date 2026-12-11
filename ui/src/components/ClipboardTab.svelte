@@ -807,7 +807,8 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 15px;
+    max-width: 1040px;
   }
 
   .head-row {
@@ -820,14 +821,15 @@
 
   h2 {
     margin: 0;
-    font-size: 20px;
+    font-size: 18px;
     font-weight: 700;
+    letter-spacing: -0.015em;
   }
 
   .subtitle {
-    margin: 4px 0 0;
-    font-size: 13px;
-    color: var(--text-secondary);
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
   }
 
   .head-actions {
@@ -944,10 +946,17 @@
     height: 36px;
     padding: 0 12px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
+    border: 1px solid var(--border-subtle);
     background: var(--bg-input);
     color: var(--text-primary);
     font-size: 13px;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .search-input:focus {
+    outline: none;
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 3px var(--brand-soft);
   }
 
   .filter-chips {
@@ -969,7 +978,7 @@
   }
 
   .chip-btn.active {
-    background: var(--brand);
+    background: var(--brand-primary);
     color: #ffffff;
     border-color: transparent;
   }
@@ -1079,7 +1088,7 @@
 
   .entry-meta {
     font-size: 11.5px;
-    color: var(--text-tertiary);
+    color: var(--text-muted);
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -1246,7 +1255,7 @@
   }
 
   .q-del {
-    color: var(--text-tertiary);
+    color: var(--text-muted);
     font-size: 10.5px;
   }
 

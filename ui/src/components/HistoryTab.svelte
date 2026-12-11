@@ -921,6 +921,7 @@
   h2 {
     font-size: 18px;
     font-weight: 700;
+    letter-spacing: -0.015em;
   }
 
   .subtitle {
@@ -937,13 +938,13 @@
   }
 
   .stitch-bar {
-    padding: 12px 14px;
+    padding: 12px 15px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 34%, var(--border-subtle));
   }
 
   .stitch-info {
@@ -1067,7 +1068,7 @@
   }
 
   .pro-search-hint {
-    padding: 9px 13px;
+    padding: 10px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1076,7 +1077,7 @@
     font-size: 12px;
     color: var(--text-secondary);
     background: var(--brand-soft);
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 26%, var(--border-subtle));
   }
 
   .empty {
@@ -1112,11 +1113,13 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    transition: border-color 140ms ease, transform 120ms ease;
+    transition: border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
   }
 
   .hist-card:hover {
     border-color: var(--border-strong);
+    box-shadow: var(--shadow-md);
+    transform: translateY(-1px);
   }
 
   .hist-card.selected {

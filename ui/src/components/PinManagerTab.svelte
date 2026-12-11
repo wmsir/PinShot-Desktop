@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { type PinGroupInfo, type PinWindowMeta } from '../lib/types';
 
   interface Props {
@@ -63,7 +64,8 @@
         aria-label="读取系统剪贴板并一键置顶贴图"
         onclick={onPinClipboard}
       >
-        📌 剪贴板一键贴图 (F3)
+        <Icon name="pin" size={14} />
+        剪贴板一键贴图 (F3)
       </button>
 
       {#if pins.length > 0}
@@ -255,7 +257,8 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 15px;
+    max-width: 1040px;
   }
 
   .top-bar {
@@ -270,6 +273,7 @@
     margin: 0;
     font-size: 18px;
     font-weight: 700;
+    letter-spacing: -0.015em;
   }
 
   h3 {

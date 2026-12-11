@@ -1079,11 +1079,16 @@ pub fn copy_file_to_download_dir(src_path: &Path, file_name: &str) -> PlatformRe
 }
 
 /// Persists a sensitive secret in the OS Keyring (Credential Manager / macOS Keychain / Secret Service)
-/// with an optional fallback file inside the app data directory when running headless.
+/// with an optional fallback file inside the app data directory when running headless or when an
+/// OS keyring rejects large credential blobs (e.g., Windows Credential Manager's 2,560-byte limit).
 pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -> PlatformResult<()> {
     let entry_res = keyring::Entry::new(APP_IDENTIFIER, key)
         .and_then(|entry| entry.set_password(value));
     if entry_res.is_ok() {
+        // Remove any stale fallback file so keyring remains the single authoritative source.
+        if let Some(dir) = fallback_dir {
+            let _ = fs::remove_file(dir.join(format!(".ks_{key}")));
+        }
         return Ok(());
     }
     if let Some(dir) = fallback_dir {
@@ -1092,6 +1097,10 @@ pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -
         let path = dir.join(format!(".ks_{key}"));
         fs::write(&path, value)
             .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
+        // Clear any stale OS keyring entry so `keyring_get_secret` cannot shadow the newer file.
+        if let Ok(entry) = keyring::Entry::new(APP_IDENTIFIER, key) {
+            let _ = entry.delete_credential();
+        }
         return Ok(());
     }
     Err(PlatformError::Storage(

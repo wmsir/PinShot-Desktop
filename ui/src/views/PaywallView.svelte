@@ -3,6 +3,7 @@
   import {
     activateLicenseKey,
     activateLicenseOnline,
+    cancelFwptAccountLogin,
     claimLicenseCodeToAccount,
     closePaywall,
     copyTextToClipboard,
@@ -34,6 +35,7 @@
     type ProFeatureKey,
   } from '../lib/types';
   import ProMembershipTab from '../components/ProMembershipTab.svelte';
+  import Icon from '../components/Icon.svelte';
   import LegalDocModal from '../components/LegalDocModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
@@ -52,6 +54,7 @@
   let accountSnapshot = $state<AccountEntitlementsSnapshot | null>(null);
   let activating = $state(false);
   let syncingAccount = $state(false);
+  let loggingInAccount = $state(false);
   let refreshingLease = $state(false);
   let notice = $state('');
   let activeLegalDoc = $state<LegalDocTab | null>(null);
@@ -160,7 +163,10 @@
       <h1>升级 瞬贴 PinShot 专业版</h1>
       {#if trigger && TRIGGER_DETAILS[trigger]}
         <div class="value-banner">
-          <strong>✦ {TRIGGER_DETAILS[trigger].title}</strong>
+          <strong>
+            <Icon name="sparkles" size={14} />
+            {TRIGGER_DETAILS[trigger].title}
+          </strong>
           <span>{TRIGGER_DETAILS[trigger].value}（解锁或关闭后，您刚才的截图选区与标注将完整保留）</span>
         </div>
       {:else}
@@ -176,7 +182,8 @@
       aria-label="关闭专业版升级窗口并返回"
       onclick={() => closePaywall()}
     >
-      ✕ 返回 (Esc)
+      <Icon name="x" size={14} />
+      返回 (Esc)
     </button>
   </header>
 
@@ -192,6 +199,7 @@
       {accountSnapshot}
       {activating}
       {syncingAccount}
+      {loggingInAccount}
       {refreshingLease}
       onModalStateChange={(st) => {
         proTabModalState = st;
@@ -257,7 +265,9 @@
         }
       }}
       onLoginAccount={async () => {
+        loggingInAccount = true;
         syncingAccount = true;
+        notice = '正在打开系统浏览器，请在浏览器中完成 FWPT 账号登录…';
         try {
           const snap = await loginFwptAccount();
           accountSnapshot = snap;
@@ -273,8 +283,20 @@
               `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权，可直接免登录快速购买或归集授权码。`;
           }
         } catch (err) {
-          notice = `登录失败：${String(err)}`;
+          const msg = String(err);
+          notice = msg.includes('已取消') ? '已取消本次 FWPT 账号登录。' : `登录失败：${msg}`;
         } finally {
+          loggingInAccount = false;
+          syncingAccount = false;
+        }
+      }}
+      onCancelLoginAccount={async () => {
+        try {
+          await cancelFwptAccountLogin();
+        } catch {
+          // Non-fatal
+        } finally {
+          loggingInAccount = false;
           syncingAccount = false;
         }
       }}
@@ -418,18 +440,21 @@
   }
 
   .value-banner {
-    margin-top: 6px;
-    padding: 9px 12px;
+    margin-top: 8px;
+    padding: 10px 14px;
     border-radius: var(--radius-md);
     background: var(--brand-soft);
-    border: 1px solid var(--brand-primary);
+    border: 1px solid color-mix(in srgb, var(--brand-primary) 26%, var(--border-subtle));
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     font-size: 12.5px;
   }
 
   .value-banner strong {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     color: var(--brand-text);
   }
 

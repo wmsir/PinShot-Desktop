@@ -1129,6 +1129,11 @@ export async function loginFwptAccount(): Promise<AccountEntitlementsSnapshot> {
   return invoke<AccountEntitlementsSnapshot>('login_fwpt_account');
 }
 
+export async function cancelFwptAccountLogin(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('cancel_fwpt_account_login');
+}
+
 export async function logoutFwptAccount(): Promise<EntitlementStatus> {
   if (!isTauriRuntime()) return createDefaultEntitlementStatus();
   return invoke<EntitlementStatus>('logout_fwpt_account');

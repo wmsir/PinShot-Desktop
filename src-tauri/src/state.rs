@@ -551,6 +551,7 @@ pub struct AppState {
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
     pub cached_yearly_last_seen: Mutex<u64>,
+    pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl AppState {
@@ -658,6 +659,7 @@ impl AppState {
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
+            fwpt_login_cancel: Mutex::new(None),
         };
         state.prune_orphaned_history_files();
         state
@@ -1485,6 +1487,38 @@ impl AppState {
     pub fn clear_fwpt_account_session(&self) {
         keyring_delete_secret(KEYRING_FWPT_ACCOUNT_SESSION, Some(&self.app_data_dir));
         keyring_delete_secret(KEYRING_ACCOUNT_SYNC_META, Some(&self.app_data_dir));
+    }
+
+    /// Cancels any previous pending FWPT browser login listener and returns a fresh cancellation notifier.
+    pub fn begin_fwpt_login_cancel_token(&self) -> Arc<tokio::sync::Notify> {
+        let next = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut guard) = self.fwpt_login_cancel.lock() {
+            if let Some(prev) = guard.replace(Arc::clone(&next)) {
+                prev.notify_waiters();
+            }
+        }
+        next
+    }
+
+    /// Cancels any active FWPT browser login listener (e.g. when user clicks Cancel).
+    pub fn cancel_active_fwpt_login(&self) {
+        if let Ok(mut guard) = self.fwpt_login_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.notify_waiters();
+            }
+        }
+    }
+
+    /// Clears the stored login cancel token only if it still matches `token`.
+    pub fn finish_fwpt_login_cancel_token(&self, token: &Arc<tokio::sync::Notify>) {
+        if let Ok(mut guard) = self.fwpt_login_cancel.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, token))
+            {
+                *guard = None;
+            }
+        }
     }
 
     pub fn load_account_sync_meta(&self) -> StoredAccountSyncMeta {
