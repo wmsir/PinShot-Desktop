@@ -416,7 +416,7 @@ mod tests {
         let blocks = vec![
             block("手机 13812345678 身份证 11010519491231002X", 10, 10, 500, 30),
             block("卡号 6222021234567890128 邮箱 admin@fwpt.cn", 10, 50, 500, 30),
-            block("IP 192.168.10.25 密钥 sk-live-1234567890abcdef", 10, 90, 500, 30),
+            block("IP 192.168.10.25 密钥 sk-live-1234567890abcdef 金额 ¥12,800.00", 10, 90, 500, 30),
         ];
         let items = detect_pii_in_ocr_blocks(&blocks, 1000, 600);
         assert!(items.iter().any(|m| m.category == PiiCategory::Phone));
@@ -425,14 +425,15 @@ mod tests {
         assert!(items.iter().any(|m| m.category == PiiCategory::Email));
         assert!(items.iter().any(|m| m.category == PiiCategory::Ipv4));
         assert!(items.iter().any(|m| m.category == PiiCategory::ApiToken));
+        assert!(items.iter().any(|m| m.category == PiiCategory::Amount));
     }
 
     #[test]
     fn rejects_invalid_checksums_and_normal_text() {
-        // Invalid ID checksum (last char 0 instead of X), invalid IP octet 300, normal version & price
+        // Invalid ID checksum (last char 0 instead of X), invalid IP octet 300, normal version & count
         let blocks = vec![
             block("错误证件 110105194912310020 坏IP 192.168.300.1", 10, 10, 400, 30),
-            block("瞬贴 PinShot v1.0.0 订单号 20261207001 价格 ¥48.00", 10, 50, 400, 30),
+            block("瞬贴 PinShot v1.5.0 订单号 20261207001 数量 48 件", 10, 50, 400, 30),
         ];
         let items = detect_pii_in_ocr_blocks(&blocks, 800, 400);
         assert!(items.is_empty(), "expected zero false positives, got {items:?}");
