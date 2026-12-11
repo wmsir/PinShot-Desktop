@@ -112,7 +112,7 @@ mod tests {
     }
 
     fn red_channel(buf: &[u8]) -> Vec<u8> {
-        buf.chunks_exact(4).map(|px| px[0]).collect()
+        (0..buf.len()).step_by(4).map(|i| buf[i]).collect()
     }
 
     #[test]
