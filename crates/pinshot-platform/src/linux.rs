@@ -1,6 +1,6 @@
 use crate::common::{PlatformError, PlatformResult, RgbaFrame};
 use crate::PlatformPermissions;
-use pinshot_core::types::OcrResultData;
+use pinshot_core::types::{OcrLanguageOption, OcrRecognizeOptions, OcrResultData};
 
 pub fn check_permissions() -> PlatformPermissions {
     PlatformPermissions {
@@ -29,8 +29,19 @@ pub fn raw_os_machine_id() -> Option<String> {
     None
 }
 
-pub fn recognize_rgba_offline(_frame: &RgbaFrame, _source_frame_id: &str) -> PlatformResult<OcrResultData> {
+pub fn list_native_ocr_languages() -> Vec<OcrLanguageOption> {
+    vec![OcrLanguageOption {
+        code: "auto".to_string(),
+        label: "自动".to_string(),
+    }]
+}
+
+pub fn recognize_rgba_offline_with_options(
+    _frame: &RgbaFrame,
+    _source_frame_id: &str,
+    _opts: &OcrRecognizeOptions,
+) -> PlatformResult<OcrResultData> {
     Err(PlatformError::Ocr(
-        "Linux 离线 OCR 将在 Phase 2 通过可选 ONNX 插件提供；当前 Windows (WinRT) 与 macOS (Vision) 已原生支持 0-MB 离线识字".to_string(),
+        "Linux 离线 OCR 可通过可选高精度 PP-OCRv5 引擎包启用；Windows 与 macOS 同时支持原生 0-MB 离线识字".to_string(),
     ))
 }

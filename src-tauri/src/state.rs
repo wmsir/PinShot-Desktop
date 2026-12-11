@@ -7,7 +7,8 @@ use pinshot_core::{
     verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
     ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
     FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
-    LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState,
+    LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo, PinWindowMeta,
+    PrivacyConsentState,
     ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
     ScrollStitchStatus, StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession,
     CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
@@ -552,6 +553,7 @@ pub struct AppState {
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
     pub cached_yearly_last_seen: Mutex<u64>,
     pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub ppocr_downloading: AtomicBool,
 }
 
 impl AppState {
@@ -660,6 +662,7 @@ impl AppState {
             scroll_session: Mutex::new(None),
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
             fwpt_login_cancel: Mutex::new(None),
+            ppocr_downloading: AtomicBool::new(false),
         };
         state.prune_orphaned_history_files();
         state
@@ -667,6 +670,33 @@ impl AppState {
 
     pub fn persist_settings(&self, settings: &AppSettings) {
         save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
+    }
+
+    pub fn default_ocr_options(&self) -> OcrRecognizeOptions {
+        self.settings
+            .lock()
+            .map(|s| OcrRecognizeOptions {
+                engine_mode: s.ocr_engine_mode,
+                language: s.ocr_preferred_language.clone(),
+                enhance_preprocessing: s.ocr_enhance_preprocessing,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn recognize_frame_ocr(
+        &self,
+        frame: &RgbaFrame,
+        source_frame_id: &str,
+        override_opts: Option<OcrRecognizeOptions>,
+    ) -> Result<OcrResultData, String> {
+        let opts = override_opts.unwrap_or_else(|| self.default_ocr_options());
+        pinshot_platform::recognize_rgba_unified(
+            Some(&self.app_data_dir),
+            frame,
+            source_frame_id,
+            &opts,
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn should_exclude_self_during_recording(&self) -> bool {

@@ -1001,10 +1001,15 @@ pub fn run() {
             commands::media::enable_system_ffmpeg,
             commands::media::install_ffmpeg_plugin,
             commands::media::uninstall_ffmpeg_plugin,
-            // Tools (0-MB OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
+            // Tools (Dual-Engine Offline OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
             commands::tools::run_ocr_on_frame,
             commands::tools::run_ocr_on_png,
             commands::tools::run_ocr_on_binary,
+            commands::tools::rerun_ocr_on_active_frame,
+            commands::tools::get_ocr_engine_status,
+            commands::tools::download_ppocr_engine,
+            commands::tools::install_ppocr_engine_from_zip,
+            commands::tools::uninstall_ppocr_engine,
             commands::tools::get_active_ocr_result,
             commands::tools::close_ocr_result_window,
             commands::tools::run_smart_auto_redact,

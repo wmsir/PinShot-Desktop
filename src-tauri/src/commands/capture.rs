@@ -896,9 +896,7 @@ pub(crate) fn spawn_post_capture_housekeeping(
                     && auto_index
                     && st.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
                 {
-                    if let Ok(ocr) =
-                        pinshot_platform::recognize_rgba_offline(&frame, &saved_item.id)
-                    {
+                    if let Ok(ocr) = st.recognize_frame_ocr(&frame, &saved_item.id, None) {
                         if st.update_history_ocr_text(&saved_item.id, &ocr.full_text) {
                             let _ = app_bg.emit("history-updated", true);
                         }
@@ -1243,9 +1241,11 @@ async fn execute_capture_action(
 
             let frame_ocr = Arc::clone(&frame);
             let fid_ocr = frame_id.clone();
+            let app_ocr = app.clone();
             let ocr = tauri::async_runtime::spawn_blocking(move || {
-                pinshot_platform::recognize_rgba_offline(&frame_ocr, &fid_ocr)
-                    .map_err(|e| e.to_string())
+                app_ocr
+                    .state::<AppState>()
+                    .recognize_frame_ocr(&frame_ocr, &fid_ocr, None)
             })
             .await
             .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
@@ -1259,6 +1259,7 @@ async fn execute_capture_action(
             }
             windows::hide_overlay_window(&app);
             windows::open_ocr_result_window(&app)?;
+            let _ = app.emit("ocr-result-updated", true);
             spawn_post_capture_housekeeping(
                 app,
                 frame,

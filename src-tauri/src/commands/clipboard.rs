@@ -12,8 +12,8 @@ use pinshot_core::{
 };
 use pinshot_platform::{
     active_foreground_app_info, clipboard_change_token, copy_rgba_to_clipboard,
-    copy_text_to_clipboard, now_epoch_ms, read_clipboard_payload, recognize_rgba_offline,
-    render_text_card_rgba, ClipboardPayload,
+    copy_text_to_clipboard, now_epoch_ms, read_clipboard_payload, render_text_card_rgba,
+    ClipboardPayload,
 };
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -175,16 +175,17 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                                 let _ = thread::Builder::new()
                                     .name("pinshot-cb-ocr".to_string())
                                     .spawn(move || {
-                                        if let Ok(ocr) = recognize_rgba_offline(&frame, &entry_id) {
-                                            if !ocr.full_text.trim().is_empty() {
-                                                if let Some(st) = app_ocr.try_state::<AppState>() {
-                                                    if st.update_clipboard_entry_ocr_text(
+                                        if let Some(st) = app_ocr.try_state::<AppState>() {
+                                            if let Ok(ocr) =
+                                                st.recognize_frame_ocr(&frame, &entry_id, None)
+                                            {
+                                                if !ocr.full_text.trim().is_empty()
+                                                    && st.update_clipboard_entry_ocr_text(
                                                         &entry_id,
                                                         &ocr.full_text,
-                                                    ) {
-                                                        let _ =
-                                                            app_ocr.emit("clipboard-updated", true);
-                                                    }
+                                                    )
+                                                {
+                                                    let _ = app_ocr.emit("clipboard-updated", true);
                                                 }
                                             }
                                         }

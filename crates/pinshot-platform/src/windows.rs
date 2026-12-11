@@ -1,16 +1,23 @@
 use crate::common::{
-    build_win32_cf_dib_bytes, compute_ocr_downscale_dims, compute_ocr_vertical_bands,
-    copy_rgba_to_clipboard_arboard, copy_text_to_clipboard_arboard, crop_rgba,
-    encode_rgba_png_fast, merge_tiled_ocr_blocks, now_epoch_ms, rescale_ocr_bounds,
-    resize_rgba_bilinear_platform, PlatformError, PlatformResult, RgbaFrame,
+    build_win32_cf_dib_bytes, copy_rgba_to_clipboard_arboard, copy_text_to_clipboard_arboard,
+    crop_rgba, encode_rgba_png_fast, merge_tiled_ocr_blocks, now_epoch_ms, PlatformError,
+    PlatformResult, RgbaFrame,
+};
+use crate::ocr_preprocess::{
+    build_high_contrast_light_ocr_frame, compute_ocr_2d_tiles, prepare_frame_for_native_ocr,
+    PreparedOcrFrame,
 };
 use crate::PlatformPermissions;
-use pinshot_core::types::{OcrResultData, OcrTextBlock, RectArea};
+use pinshot_core::{
+    clean_cjk_ocr_spaces, score_ocr_blocks_quality,
+    types::{OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock, RectArea},
+};
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::{
-    core::{w, PWSTR},
+    core::{w, HSTRING, PWSTR},
+    Globalization::Language,
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
@@ -348,21 +355,15 @@ pub fn request_screen_capture_permission() -> bool {
     true
 }
 
-fn recognize_single_rgba_band(
+fn run_winrt_ocr_raw(
     engine: &OcrEngine,
-    frame: &RgbaFrame,
-    max_dim: u32,
-    y_offset: u32,
+    ocr_frame: &RgbaFrame,
+    prep: &PreparedOcrFrame,
+    src_w: u32,
+    src_h: u32,
+    x_offset: i32,
+    y_offset: i32,
 ) -> PlatformResult<(Vec<OcrTextBlock>, String)> {
-    let (ocr_w, ocr_h) = compute_ocr_downscale_dims(frame.width, frame.height, max_dim);
-    let owned_scaled;
-    let ocr_frame: &RgbaFrame = if ocr_w != frame.width || ocr_h != frame.height {
-        owned_scaled = resize_rgba_bilinear_platform(frame, ocr_w, ocr_h);
-        &owned_scaled
-    } else {
-        frame
-    };
-
     // Convert RGBA8 -> BGRA8 expected by WinRT SoftwareBitmap::Bgra8
     let mut bgra = vec![0u8; ocr_frame.rgba.len()];
     for (src, dst) in ocr_frame
@@ -403,74 +404,164 @@ fn recognize_single_rgba_band(
         .map_err(|e| PlatformError::Ocr(format!("RecognizeAsync::get failed: {e}")))?;
 
     let mut blocks = Vec::new();
-    let y_off_i32 = i32::try_from(y_offset).unwrap_or(0);
     if let Ok(lines) = ocr_res.Lines() {
         for (idx, line) in lines.into_iter().enumerate() {
-            let text = line.Text().map(|h| h.to_string()).unwrap_or_default();
-            if text.trim().is_empty() {
+            let raw_text = line.Text().map(|h| h.to_string()).unwrap_or_default();
+            let cleaned = clean_cjk_ocr_spaces(&raw_text);
+            if cleaned.trim().is_empty() {
                 continue;
             }
             let raw_bounds = compute_line_bounds(&line, ocr_frame.width, ocr_frame.height);
-            let mut bounds = rescale_ocr_bounds(
-                raw_bounds,
-                ocr_frame.width,
-                ocr_frame.height,
-                frame.width,
-                frame.height,
-            );
-            bounds.y = bounds.y.saturating_add(y_off_i32);
+            let mut bounds = prep.unmap_bounds(raw_bounds, src_w, src_h);
+            bounds.x = bounds.x.saturating_add(x_offset);
+            bounds.y = bounds.y.saturating_add(y_offset);
             blocks.push(OcrTextBlock {
                 id: format!("win_ocr_{idx}"),
-                text,
+                text: cleaned,
                 bounds,
-                confidence: 0.96,
+                confidence: 0.94,
             });
         }
     }
 
-    let fallback_text = ocr_res.Text().map(|h| h.to_string()).unwrap_or_default();
+    let fallback_text = clean_cjk_ocr_spaces(
+        &ocr_res.Text().map(|h| h.to_string()).unwrap_or_default(),
+    );
     Ok((blocks, fallback_text))
 }
 
-/// Runs 0-MB native offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) directly from RGBA pixels.
-/// Automatically initializes COM MTA on worker threads, tiles tall stitched long screenshots into
-/// overlapping bands (`<= MaxImageDimension()`), and downscales oversized frames cleanly.
-pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> PlatformResult<OcrResultData> {
+fn recognize_single_rgba_tile(
+    engine: &OcrEngine,
+    tile: &RgbaFrame,
+    max_dim: u32,
+    x_offset: i32,
+    y_offset: i32,
+    enhance: bool,
+) -> PlatformResult<(Vec<OcrTextBlock>, String, bool)> {
+    let prep = prepare_frame_for_native_ocr(tile, max_dim, enhance);
+    let (primary_blocks, primary_fallback) = run_winrt_ocr_raw(
+        engine,
+        &prep.frame,
+        &prep,
+        tile.width,
+        tile.height,
+        x_offset,
+        y_offset,
+    )?;
+
+    if !enhance {
+        return Ok((primary_blocks, primary_fallback, false));
+    }
+
+    let primary_chars: usize = primary_blocks
+        .iter()
+        .map(|b| b.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    let should_try_contrast_pass = prep.is_dark_background || primary_chars <= 3;
+
+    if should_try_contrast_pass {
+        let alt_frame = build_high_contrast_light_ocr_frame(&prep.frame, prep.is_dark_background);
+        if let Ok((alt_blocks, alt_fallback)) = run_winrt_ocr_raw(
+            engine,
+            &alt_frame,
+            &prep,
+            tile.width,
+            tile.height,
+            x_offset,
+            y_offset,
+        ) {
+            let score_primary = score_ocr_blocks_quality(&primary_blocks);
+            let score_alt = score_ocr_blocks_quality(&alt_blocks);
+            if score_alt > score_primary * 1.04 {
+                return Ok((alt_blocks, alt_fallback, true));
+            }
+        }
+    }
+
+    Ok((primary_blocks, primary_fallback, prep.was_upscaled || prep.pad_px > 0))
+}
+
+/// Lists all Windows OCR recognizer language packs installed on this machine.
+pub fn list_native_ocr_languages() -> Vec<OcrLanguageOption> {
+    let _com = ComMtaGuard::enter();
+    let mut out = vec![OcrLanguageOption {
+        code: "auto".to_string(),
+        label: "自动（系统首选语言）".to_string(),
+    }];
+    if let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() {
+        for lang in langs {
+            let tag = lang.LanguageTag().map(|h| h.to_string()).unwrap_or_default();
+            if tag.trim().is_empty() {
+                continue;
+            }
+            let display = lang
+                .DisplayName()
+                .ok()
+                .map(|h| h.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tag.clone());
+            let suffix = if tag.to_ascii_lowercase().starts_with("en") {
+                " · 纯代码推荐"
+            } else {
+                ""
+            };
+            out.push(OcrLanguageOption {
+                code: tag.clone(),
+                label: format!("{display} ({tag}){suffix}"),
+            });
+        }
+    }
+    out
+}
+
+/// Runs 0-MB native offline Windows OCR (`Windows.Media.Ocr.OcrEngine`) with Stage 1 preprocessing:
+/// adaptive edge padding, 2x/3x CatmullRom upscaling + mild sharpening for small crops, automatic
+/// dark-mode dual-pass inversion, 2D overlapping tiling, and CJK spurious-space cleanup.
+pub fn recognize_rgba_offline_with_options(
+    frame: &RgbaFrame,
+    source_frame_id: &str,
+    opts: &OcrRecognizeOptions,
+) -> PlatformResult<OcrResultData> {
     let _com = ComMtaGuard::enter();
     let started = Instant::now();
     if frame.width == 0 || frame.height == 0 {
-        return Err(PlatformError::Ocr("empty RGBA frame for Windows OCR".to_string()));
+        return Err(PlatformError::Ocr(
+            "empty RGBA frame for Windows OCR".to_string(),
+        ));
     }
 
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
-    let engine = create_windows_ocr_engine()?;
-    let bands = compute_ocr_vertical_bands(frame.width, frame.height, max_dim);
+    let (engine, lang_used) = create_windows_ocr_engine_for_lang(&opts.language)?;
+    let tiles = compute_ocr_2d_tiles(frame.width, frame.height, max_dim);
 
-    let (blocks, fallback_text) = if bands.len() <= 1 {
-        recognize_single_rgba_band(&engine, frame, max_dim, 0)?
+    let (blocks, fallback_text, enhanced_applied) = if tiles.len() <= 1 {
+        recognize_single_rgba_tile(&engine, frame, max_dim, 0, 0, opts.enhance_preprocessing)?
     } else {
         let mut all_blocks = Vec::new();
         let mut fallback_parts = Vec::new();
-        for (band_y, band_h) in bands {
-            let band_frame = crop_rgba(
-                frame,
-                RectArea {
-                    x: 0,
-                    y: i32::try_from(band_y).unwrap_or(0),
-                    width: frame.width,
-                    height: band_h,
-                },
-            )?;
-            if let Ok((mut band_blocks, band_text)) =
-                recognize_single_rgba_band(&engine, &band_frame, max_dim, band_y)
-            {
-                all_blocks.append(&mut band_blocks);
-                if !band_text.trim().is_empty() {
-                    fallback_parts.push(band_text);
+        let mut any_enhanced = false;
+        for tile_rect in tiles {
+            let tile_frame = crop_rgba(frame, tile_rect)?;
+            if let Ok((mut tile_blocks, tile_text, enh)) = recognize_single_rgba_tile(
+                &engine,
+                &tile_frame,
+                max_dim,
+                tile_rect.x,
+                tile_rect.y,
+                opts.enhance_preprocessing,
+            ) {
+                any_enhanced |= enh;
+                all_blocks.append(&mut tile_blocks);
+                if !tile_text.trim().is_empty() {
+                    fallback_parts.push(tile_text);
                 }
             }
         }
-        (merge_tiled_ocr_blocks(all_blocks), fallback_parts.join("\n"))
+        (
+            merge_tiled_ocr_blocks(all_blocks),
+            fallback_parts.join("\n"),
+            any_enhanced,
+        )
     };
 
     let full_text = if blocks.is_empty() {
@@ -484,6 +575,11 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
     };
     let char_count = full_text.chars().filter(|c| !c.is_whitespace()).count();
     let line_count = blocks.len();
+    let engine_label = if enhanced_applied {
+        format!("Windows 原生离线 OCR · 图像增强 ({lang_used})")
+    } else {
+        format!("Windows 原生离线 OCR ({lang_used})")
+    };
 
     Ok(OcrResultData {
         result_id: format!("ocr_{}", uuid::Uuid::new_v4().simple()),
@@ -495,19 +591,47 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
         char_count,
         line_count,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        engine_name: "Windows.Media.Ocr (Native 0-MB)".to_string(),
+        engine_name: engine_label,
+        language_used: lang_used,
+        enhanced_applied,
         created_at: now_epoch_ms(),
     })
 }
 
 fn create_windows_ocr_engine() -> PlatformResult<OcrEngine> {
+    create_windows_ocr_engine_for_lang("auto").map(|(e, _)| e)
+}
+
+fn create_windows_ocr_engine_for_lang(preferred_lang: &str) -> PlatformResult<(OcrEngine, String)> {
+    let trimmed = preferred_lang.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+        if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(trimmed)) {
+            if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                let tag = engine
+                    .RecognizerLanguage()
+                    .and_then(|l| l.LanguageTag())
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|_| trimmed.to_string());
+                return Ok((engine, tag));
+            }
+        }
+    }
     if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
-        return Ok(engine);
+        let tag = engine
+            .RecognizerLanguage()
+            .and_then(|l| l.LanguageTag())
+            .map(|h| h.to_string())
+            .unwrap_or_else(|_| "auto".to_string());
+        return Ok((engine, tag));
     }
     if let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() {
         for lang in langs {
             if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                return Ok(engine);
+                let tag = lang
+                    .LanguageTag()
+                    .map(|h| h.to_string())
+                    .unwrap_or_else(|_| "auto".to_string());
+                return Ok((engine, tag));
             }
         }
     }

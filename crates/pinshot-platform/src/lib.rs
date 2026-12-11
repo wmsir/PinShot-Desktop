@@ -1,4 +1,6 @@
 pub mod common;
+pub mod ocr_preprocess;
+pub mod ppocr_engine;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -9,8 +11,16 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
 
-use pinshot_core::types::OcrResultData;
+use pinshot_core::types::{OcrEngineMode, OcrLanguageOption, OcrRecognizeOptions, OcrResultData};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub use ppocr_engine::{
+    current_ocr_platform_pack_key, default_ppocr_pack_size_label, inspect_ppocr_install,
+    install_ppocr_pack_from_zip_bytes, ppocr_model_dir, recognize_rgba_ppocr, sha256_hex_bytes,
+    uninstall_ppocr_pack, PpOcrInstallInfo, DEFAULT_PPOCR_MANIFEST_URL, DEFAULT_PPOCR_VERSION,
+    ORT_RUNTIME_LIB_NAME,
+};
 
 pub use common::{
     build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
@@ -191,26 +201,100 @@ pub fn compute_hardware_device_id() -> Option<String> {
     hash_hardware_fingerprint(std::env::consts::OS, &raw)
 }
 
+pub fn list_native_ocr_languages() -> Vec<OcrLanguageOption> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_native_ocr_languages()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_native_ocr_languages()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_native_ocr_languages()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn recognize_rgba_offline_with_options(
+    frame: &RgbaFrame,
+    source_frame_id: &str,
+    opts: &OcrRecognizeOptions,
+) -> PlatformResult<OcrResultData> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::recognize_rgba_offline_with_options(frame, source_frame_id, opts)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::recognize_rgba_offline_with_options(frame, source_frame_id, opts)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::recognize_rgba_offline_with_options(frame, source_frame_id, opts)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (frame, source_frame_id, opts);
+        Err(PlatformError::Ocr("unsupported platform".to_string()))
+    }
+}
+
 pub fn recognize_rgba_offline(
     frame: &RgbaFrame,
     source_frame_id: &str,
 ) -> PlatformResult<OcrResultData> {
-    #[cfg(target_os = "windows")]
-    {
-        windows::recognize_rgba_offline(frame, source_frame_id)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::recognize_rgba_offline(frame, source_frame_id)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::recognize_rgba_offline(frame, source_frame_id)
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (frame, source_frame_id);
-        Err(PlatformError::Ocr("unsupported platform".to_string()))
+    recognize_rgba_offline_with_options(frame, source_frame_id, &OcrRecognizeOptions::default())
+}
+
+/// Unified offline OCR dispatcher supporting Stage 1 (enhanced OS-native OCR) and Stage 2
+/// (on-demand in-process PaddleOCR PP-OCRv5 Mobile ONNX engine).
+pub fn recognize_rgba_unified(
+    app_data_dir: Option<&Path>,
+    frame: &RgbaFrame,
+    source_frame_id: &str,
+    opts: &OcrRecognizeOptions,
+) -> PlatformResult<OcrResultData> {
+    match opts.engine_mode {
+        OcrEngineMode::Native => recognize_rgba_offline_with_options(frame, source_frame_id, opts),
+        OcrEngineMode::PpOcrV5 => {
+            let dir = app_data_dir.ok_or_else(|| {
+                PlatformError::Ocr("未配置应用数据目录，无法加载高精度离线 OCR 引擎".to_string())
+            })?;
+            recognize_rgba_ppocr(dir, frame, source_frame_id)
+        }
+        OcrEngineMode::Auto => {
+            if let Some(dir) = app_data_dir {
+                if inspect_ppocr_install(dir).installed {
+                    match recognize_rgba_ppocr(dir, frame, source_frame_id) {
+                        Ok(res) if !res.blocks.is_empty() => return Ok(res),
+                        Ok(empty_res) => {
+                            if let Ok(native_res) =
+                                recognize_rgba_offline_with_options(frame, source_frame_id, opts)
+                            {
+                                if !native_res.blocks.is_empty() {
+                                    return Ok(native_res);
+                                }
+                            }
+                            return Ok(empty_res);
+                        }
+                        Err(_) => {
+                            // Graceful fallback to enhanced Stage-1 OS native OCR
+                            return recognize_rgba_offline_with_options(
+                                frame,
+                                source_frame_id,
+                                opts,
+                            );
+                        }
+                    }
+                }
+            }
+            recognize_rgba_offline_with_options(frame, source_frame_id, opts)
+        }
     }
 }
 

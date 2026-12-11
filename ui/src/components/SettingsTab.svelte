@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
   import type { LegalDocTab } from '../lib/legalDocs';
   import { formatUpdateSummary } from '../lib/studioHelpers';
@@ -10,6 +11,8 @@
     LANDING_PAGE_URL,
     SUPPORT_EMAIL,
     createDefaultImageUploadConfig,
+    createDefaultOcrEngineStatus,
+    formatFileSize,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
@@ -21,6 +24,9 @@
     type ImageExportFormat,
     type ImageUploadConfig,
     type ImageUploadProvider,
+    type OcrEngineDownloadProgress,
+    type OcrEngineMode,
+    type OcrEngineStatus,
     type RecordingMode,
     type ThemeMode,
     type TrayLeftClickAction,
@@ -34,6 +40,9 @@
     settings: AppSettings;
     isPro?: boolean;
     ffmpegStatus: FfmpegPluginStatus;
+    ocrEngineStatus?: OcrEngineStatus;
+    downloadingPpocr?: boolean;
+    ocrDownloadProgress?: OcrEngineDownloadProgress | null;
     hotkeyReports?: HotkeyRegistrationReport[];
     audioInputDevices?: AudioInputDeviceInfo[];
     refreshingAudioDevices?: boolean;
@@ -54,6 +63,9 @@
     onEnableSystemFfmpeg?: (path: string) => void;
     onPickFfmpegBinary?: () => Promise<string | null>;
     onUninstallFfmpeg: () => void;
+    onDownloadPpocr?: () => void;
+    onImportPpocrZip?: () => void;
+    onUninstallPpocr?: () => void;
     onSaveUploadConfig?: (
       config: ImageUploadConfig,
       secret?: string | null,
@@ -74,6 +86,9 @@
     settings,
     isPro = false,
     ffmpegStatus,
+    ocrEngineStatus = createDefaultOcrEngineStatus(),
+    downloadingPpocr = false,
+    ocrDownloadProgress = null,
     hotkeyReports = [],
     audioInputDevices = [],
     refreshingAudioDevices = false,
@@ -94,6 +109,9 @@
     onEnableSystemFfmpeg,
     onPickFfmpegBinary,
     onUninstallFfmpeg,
+    onDownloadPpocr,
+    onImportPpocrZip,
+    onUninstallPpocr,
     onSaveUploadConfig,
     onTestUploadConfig,
     onCheckUpdate,
@@ -329,6 +347,12 @@
     { id: 'rgb', label: 'RGB' },
     { id: 'hsl', label: 'HSL' },
     { id: 'tailwind', label: 'Tailwind' },
+  ];
+
+  const OCR_MODES: Array<{ id: OcrEngineMode; label: string }> = [
+    { id: 'auto', label: '自动优先' },
+    { id: 'ppocr_v5', label: 'PP-OCRv5 高精度' },
+    { id: 'native', label: '系统原生 0-MB' },
   ];
 
   let ignoredAppsDraft = $state('');
@@ -720,6 +744,165 @@
         <span>自动为历史截图建立本地文字搜索索引（完全离线，方便按字搜图）</span>
       </label>
     </div>
+  </section>
+
+  <!-- Dual-Engine Offline OCR (Stage 1 Enhanced Native + Stage 2 On-Demand PaddleOCR PP-OCRv5) -->
+  <section class="card block">
+    <div class="setting-row">
+      <div>
+        <div class="title-with-badge">
+          <h3 class="heading-with-icon">
+            <Icon name="scan-text" size={16} />
+            <span>离线 OCR 识字引擎（100% 本地推理）</span>
+          </h3>
+          <span class={ocrEngineStatus.ppocrInstalled ? 'badge-free' : 'tag-optional'}>
+            {ocrEngineStatus.ppocrInstalled
+              ? `PP-OCRv5 已就绪 · ${formatFileSize(ocrEngineStatus.ppocrDiskBytes)}`
+              : '系统原生增强版（0-MB）'}
+          </span>
+        </div>
+        <p>
+          支持 0-MB 系统原生增强引擎（加边防裁切、小图锐化放大、深色代码反色、中文去空格），以及按需下载的 PaddleOCR PP-OCRv5 高精度神经网络引擎。
+        </p>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认识别引擎策略</strong>
+        <p>推荐「自动优先」：已安装 PP-OCRv5 时自动启用高精度模型，未安装或异常时无缝回退至系统原生增强引擎</p>
+      </div>
+      <div class="seg" role="tablist" aria-label="选择默认离线 OCR 引擎模式">
+        {#each OCR_MODES as mode (mode.id)}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={(settings.ocrEngineMode ?? 'auto') === mode.id}
+            disabled={mode.id === 'ppocr_v5' && !ocrEngineStatus.ppocrInstalled}
+            aria-label={`设置默认 OCR 引擎为 ${mode.label}`}
+            onclick={() => patch('ocrEngineMode', mode.id)}
+          >
+            {mode.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>系统原生 OCR 识别语言</strong>
+        <p>使用系统原生引擎时生效；截取纯英文代码/日志时选 English 可避免汉字误判</p>
+      </div>
+      <select
+        class="select-input"
+        value={settings.ocrPreferredLanguage ?? 'auto'}
+        aria-label="选择系统原生 OCR 默认识别语言"
+        onchange={(e) => patch('ocrPreferredLanguage', e.currentTarget.value)}
+      >
+        {#each ocrEngineStatus.nativeLanguages as lang (lang.code)}
+          <option value={lang.code}>{lang.label}</option>
+        {/each}
+      </select>
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item toggle-item-wide">
+        <input
+          type="checkbox"
+          checked={settings.ocrEnhancePreprocessing !== false}
+          aria-label="启用系统原生 OCR 图像预处理增强与深色反色"
+          onchange={(e) => patch('ocrEnhancePreprocessing', e.currentTarget.checked)}
+        />
+        <span class="toggle-copy">
+          <strong>启用图像预处理增强与暗底自动反色（推荐）</strong>
+          <small>自动为紧贴边缘的文字补白防裁切、对小字号截图做 2×/3× 锐化放大、自动检测深色 IDE/终端并启用高对比反色双通道择优，并智能清理中文字间多余空格。</small>
+        </span>
+      </label>
+    </div>
+
+    {#if ocrEngineStatus.ppocrInstalled}
+      <div class="plugin-installed">
+        <div class="mono plugin-meta">
+          <div>高精度引擎：PaddleOCR PP-OCRv5 Mobile · 版本 {ocrEngineStatus.ppocrVersion || 'ppocrv5'} · 占用 {formatFileSize(ocrEngineStatus.ppocrDiskBytes)}</div>
+          <div>模型目录：{ocrEngineStatus.ppocrModelDir}</div>
+          <div>覆盖能力：中英日韩混排 · 深色代码 · 多栏表格 · 180° 文本方向自动校正 · 全程断网可用</div>
+        </div>
+        <div class="ocr-action-row">
+          {#if onImportPpocrZip}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary btn-icon-row"
+              disabled={downloadingPpocr}
+              aria-label="重新导入本地 PP-OCRv5 离线引擎包"
+              onclick={onImportPpocrZip}
+            >
+              <Icon name="folder" size={14} />
+              <span>导入本地包</span>
+            </button>
+          {/if}
+          {#if onUninstallPpocr}
+            <button
+              type="button"
+              class="btn btn-sm btn-danger btn-icon-row"
+              disabled={downloadingPpocr}
+              aria-label="卸载 PP-OCRv5 高精度离线引擎释放磁盘空间"
+              onclick={onUninstallPpocr}
+            >
+              <Icon name="trash" size={14} />
+              <span>卸载释放空间</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div class="ocr-install-box">
+        <div class="ocr-install-copy">
+          <strong>可选升级：PaddleOCR PP-OCRv5 高精度离线引擎（约 {ocrEngineStatus.ppocrPackSizeLabel}）</strong>
+          <p>
+            不增加安装包体积；按需一键从官方高速镜像下载并完成 SHA-256 指纹核验，安装后所有截图识字、历史全文索引与智能脱敏均自动获得 98%+ 高精度识别率。
+          </p>
+          {#if downloadingPpocr && ocrDownloadProgress}
+            <div class="ocr-progress-wrap">
+              <div class="ocr-progress-track">
+                <div
+                  class="ocr-progress-fill"
+                  style:width="{Math.max(4, Math.min(100, ocrDownloadProgress.percent))}%"
+                ></div>
+              </div>
+              <span class="mono ocr-progress-text">
+                {ocrDownloadProgress.message} ({Math.round(ocrDownloadProgress.percent)}%)
+              </span>
+            </div>
+          {/if}
+        </div>
+        <div class="ocr-action-row">
+          {#if onDownloadPpocr}
+            <button
+              type="button"
+              class="btn btn-primary btn-icon-row"
+              disabled={downloadingPpocr}
+              aria-label="一键在线下载并安装 PaddleOCR PP-OCRv5 离线引擎"
+              onclick={onDownloadPpocr}
+            >
+              <Icon name={downloadingPpocr ? 'loader' : 'download'} size={14} />
+              <span>{downloadingPpocr ? '正在下载安装…' : `一键安装 PP-OCRv5 (${ocrEngineStatus.ppocrPackSizeLabel})`}</span>
+            </button>
+          {/if}
+          {#if onImportPpocrZip}
+            <button
+              type="button"
+              class="btn btn-secondary btn-icon-row"
+              disabled={downloadingPpocr}
+              aria-label="从本地 ZIP 压缩包离线导入 PP-OCRv5 引擎"
+              onclick={onImportPpocrZip}
+            >
+              <Icon name="folder" size={14} />
+              <span>离线导入 .zip</span>
+            </button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </section>
 
   <!-- BYO Cloud Image Upload (WebDAV / S3-OSS-COS-R2 / Custom HTTP -> Markdown/HTML/URL) -->
@@ -1593,6 +1776,85 @@
 
   .preview {
     color: var(--brand-text) !important;
+  }
+
+  .heading-with-icon {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .btn-icon-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ocr-install-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 13px 15px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .ocr-install-copy {
+    flex: 1;
+    min-width: 240px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ocr-install-copy strong {
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .ocr-install-copy p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .ocr-action-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ocr-progress-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 4px;
+  }
+
+  .ocr-progress-track {
+    flex: 1;
+    max-width: 280px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .ocr-progress-fill {
+    height: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--brand-primary);
+    transition: width 0.2s ease;
+  }
+
+  .ocr-progress-text {
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .seg {

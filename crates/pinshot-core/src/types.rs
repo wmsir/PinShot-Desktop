@@ -635,7 +635,74 @@ pub struct OcrResultData {
     pub line_count: usize,
     pub elapsed_ms: u64,
     pub engine_name: String,
+    #[serde(default)]
+    pub language_used: String,
+    #[serde(default)]
+    pub enhanced_applied: bool,
     pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineMode {
+    #[default]
+    Auto,
+    Native,
+    #[serde(rename = "ppocr_v5")]
+    PpOcrV5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrLanguageOption {
+    pub code: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrRecognizeOptions {
+    pub engine_mode: OcrEngineMode,
+    pub language: String,
+    pub enhance_preprocessing: bool,
+}
+
+impl Default for OcrRecognizeOptions {
+    fn default() -> Self {
+        Self {
+            engine_mode: OcrEngineMode::Auto,
+            language: "auto".to_string(),
+            enhance_preprocessing: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrEngineStatus {
+    pub active_mode: OcrEngineMode,
+    pub native_available: bool,
+    pub native_engine_label: String,
+    pub native_languages: Vec<OcrLanguageOption>,
+    pub preferred_language: String,
+    pub enhance_preprocessing: bool,
+    pub ppocr_installed: bool,
+    pub ppocr_version: String,
+    pub ppocr_model_dir: String,
+    pub ppocr_disk_bytes: u64,
+    pub ppocr_pack_size_label: String,
+    pub ppocr_manifest_url: String,
+    pub platform_pack_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OcrEngineDownloadProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1627,6 +1694,16 @@ pub struct AppSettings {
     pub hdr_tone_mapping_enabled: bool,
     #[serde(default = "default_true")]
     pub show_crosshair_guides: bool,
+    #[serde(default)]
+    pub ocr_engine_mode: OcrEngineMode,
+    #[serde(default = "default_ocr_language")]
+    pub ocr_preferred_language: String,
+    #[serde(default = "default_true")]
+    pub ocr_enhance_preprocessing: bool,
+}
+
+fn default_ocr_language() -> String {
+    "auto".to_string()
 }
 
 impl Default for AppSettings {
@@ -1684,6 +1761,9 @@ impl Default for AppSettings {
             clipboard_ignored_apps: default_clipboard_ignored_apps(),
             hdr_tone_mapping_enabled: false,
             show_crosshair_guides: true,
+            ocr_engine_mode: OcrEngineMode::Auto,
+            ocr_preferred_language: default_ocr_language(),
+            ocr_enhance_preprocessing: true,
         }
     }
 }
@@ -1875,7 +1955,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.5.1");
+        assert_eq!(APP_VERSION, "1.6.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

@@ -6,6 +6,7 @@ pub mod guide_export;
 pub mod history_search;
 pub mod http_range;
 pub mod license;
+pub mod ocr_text;
 pub mod pdf_export;
 pub mod pii_redact;
 pub mod pin_transform;
@@ -43,6 +44,7 @@ pub use license::{
     start_new_trial, verify_license_token, LicensePayload, StoredTrialRecord, VerifiedLicense,
     CLOCK_ROLLBACK_TOLERANCE_MS, DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
 };
+pub use ocr_text::{clean_cjk_ocr_spaces, score_ocr_blocks_quality};
 pub use pdf_export::{
     build_pdf_from_jpegs, compute_pdf_page_geometry, encode_rgba_frames_to_pdf, PdfExportOptions,
     PdfPageGeometry, PdfPageInput, PdfPageSizeMode, A4_HEIGHT_PT, A4_WIDTH_PT, MAX_PDF_PAGES,

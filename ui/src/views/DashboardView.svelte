@@ -32,6 +32,7 @@
     deleteHistoryItem,
     detectSystemFfmpeg,
     dismissRatingPrompt,
+    downloadPpocrEngine,
     enableSystemFfmpeg,
     enqueueClipboardEntries,
     exitApplication,
@@ -49,12 +50,14 @@
     getFwptAccountProfile,
     getHotkeyStatuses,
     getLocalFunnelMetrics,
+    getOcrEngineStatus,
     getPlatformPermissions,
     getPrivacyConsent,
     heartbeatRefreshLease,
     indexHistoryOcrBatch,
     installAppUpdate,
     installFfmpegPlugin,
+    installPpocrEngineFromZip,
     isTauriRuntime,
     listAudioInputDevices,
     listClipboardEntries,
@@ -73,6 +76,7 @@
     openVideoExportStudio,
     pickLocalExecutablePath,
     pickLocalImagePath,
+    pickLocalZipPath,
     pinClipboardEntry,
     pinFromClipboard,
     pinHistoryItem,
@@ -109,6 +113,7 @@
     transformAndCopyClipboardEntry,
     unbindAccountDevice,
     uninstallFfmpegPlugin,
+    uninstallPpocrEngine,
     updateClipboardEntryNote,
     updateHotkeyBinding,
     uploadHistoryItem,
@@ -142,6 +147,7 @@
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
     createDefaultFwptAccountProfile,
+    createDefaultOcrEngineStatus,
     formatTrialRemainingText,
     previewFilenameTemplate,
     type AccountEntitlementsSnapshot,
@@ -165,6 +171,8 @@
     type ImageUploadConfig,
     type LocalFunnelMetrics,
     type MultiStitchDirection,
+    type OcrEngineDownloadProgress,
+    type OcrEngineStatus,
     type OperationGuideRequest,
     type PdfPageSizeMode,
     type PinGroupInfo,
@@ -226,6 +234,9 @@
     detectedSystemCandidates: [],
     sourceKind: 'none',
   });
+  let ocrEngineStatus = $state<OcrEngineStatus>(createDefaultOcrEngineStatus());
+  let downloadingPpocr = $state(false);
+  let ocrDownloadProgress = $state<OcrEngineDownloadProgress | null>(null);
   let permissions = $state<PlatformPermissions>({
     screenCaptureGranted: true,
     accessibilityGranted: true,
@@ -337,6 +348,7 @@
       cbStatus,
       cbQueue,
       shelfItems,
+      ocrStatus,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -369,6 +381,7 @@
       ),
       getClipboardQueue().catch(() => [] as ClipboardEntry[]),
       listStagingShelf().catch(() => [] as StagingShelfItem[]),
+      getOcrEngineStatus().catch(() => createDefaultOcrEngineStatus()),
     ]);
 
     settings = st;
@@ -393,6 +406,7 @@
     clipboardStatus = cbStatus;
     clipboardQueue = cbQueue;
     stagingShelf = shelfItems;
+    ocrEngineStatus = ocrStatus;
   }
 
   onMount(() => {
@@ -481,6 +495,16 @@
         subscribeEvent('staging-shelf-updated', async () => {
           if (!disposed) {
             stagingShelf = await listStagingShelf().catch(() => stagingShelf);
+          }
+        }),
+        subscribeEvent<OcrEngineStatus>('ocr-engine-updated', (st) => {
+          if (!disposed && st) {
+            ocrEngineStatus = st;
+          }
+        }),
+        subscribeEvent<OcrEngineDownloadProgress>('ocr-engine-progress', (prog) => {
+          if (!disposed && prog) {
+            ocrDownloadProgress = prog;
           }
         }),
       ]);
@@ -980,6 +1004,52 @@
       notify('已卸载可选 FFmpeg 插件');
     } catch (err) {
       notify(errText(err));
+    }
+  }
+
+  async function handleDownloadPpocr(): Promise<void> {
+    if (downloadingPpocr) return;
+    downloadingPpocr = true;
+    ocrDownloadProgress = {
+      stage: 'manifest',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 2,
+      message: '正在获取高精度离线 OCR 引擎清单...',
+    };
+    try {
+      ocrEngineStatus = await downloadPpocrEngine();
+      notify('PaddleOCR PP-OCRv5 高精度离线引擎已安装完成');
+    } catch (err) {
+      notify(`下载安装失败：${errText(err)}`);
+    } finally {
+      downloadingPpocr = false;
+      ocrDownloadProgress = null;
+    }
+  }
+
+  async function handleImportPpocrZip(): Promise<void> {
+    if (downloadingPpocr) return;
+    try {
+      const zipPath = await pickLocalZipPath('选择 PP-OCRv5 高精度离线引擎压缩包 (.zip)');
+      if (!zipPath) return;
+      downloadingPpocr = true;
+      ocrEngineStatus = await installPpocrEngineFromZip(zipPath);
+      notify('已成功导入本地 PaddleOCR PP-OCRv5 高精度离线引擎');
+    } catch (err) {
+      notify(`导入失败：${errText(err)}`);
+    } finally {
+      downloadingPpocr = false;
+    }
+  }
+
+  async function handleUninstallPpocr(): Promise<void> {
+    try {
+      ocrEngineStatus = await uninstallPpocrEngine();
+      settings = await getAppSettings();
+      notify('已卸载 PP-OCRv5 高精度引擎并释放磁盘空间');
+    } catch (err) {
+      notify(`卸载失败：${errText(err)}`);
     }
   }
 
@@ -2353,6 +2423,9 @@
         {settings}
         isPro={entitlement.isPro}
         {ffmpegStatus}
+        {ocrEngineStatus}
+        {downloadingPpocr}
+        {ocrDownloadProgress}
         {hotkeyReports}
         {audioInputDevices}
         {refreshingAudioDevices}
@@ -2373,6 +2446,9 @@
         onEnableSystemFfmpeg={handleEnableSystemFfmpeg}
         onPickFfmpegBinary={pickLocalExecutablePath}
         onUninstallFfmpeg={handleUninstallFfmpeg}
+        onDownloadPpocr={handleDownloadPpocr}
+        onImportPpocrZip={handleImportPpocrZip}
+        onUninstallPpocr={handleUninstallPpocr}
         onSaveUploadConfig={handleSaveUploadConfig}
         onTestUploadConfig={handleTestUploadConfig}
         onCheckUpdate={handleCheckUpdate}

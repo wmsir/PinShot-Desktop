@@ -151,6 +151,12 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('extract_video_sop_frames');
     // v1.5.1 Cancellable FWPT OAuth Login & Studio UI Polish
     expect(invoked).toContain('cancel_fwpt_account_login');
+    // v1.6.0 Dual-Engine Offline OCR (Stage 1 Enhanced Native + Stage 2 PaddleOCR PP-OCRv5)
+    expect(invoked).toContain('rerun_ocr_on_active_frame');
+    expect(invoked).toContain('get_ocr_engine_status');
+    expect(invoked).toContain('download_ppocr_engine');
+    expect(invoked).toContain('install_ppocr_engine_from_zip');
+    expect(invoked).toContain('uninstall_ppocr_engine');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -208,7 +214,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.5.1');
+    expect(APP_VERSION).toBe('1.6.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

@@ -110,10 +110,11 @@ char *pinshot_macos_frontmost_app_name(void) {
  *   [{"text":"...","x":0.0,"y":0.0,"width":10.0,"height":10.0,"confidence":0.95}, ...]
  * Caller MUST free the returned pointer with `pinshot_macos_free_string`.
  */
-char *pinshot_macos_ocr_rgba(
+char *pinshot_macos_ocr_rgba_lang(
     const uint8_t *rgba_bytes,
     uint32_t width,
     uint32_t height,
+    const char *preferred_lang,
     char *err_buf,
     size_t err_len
 ) {
@@ -159,7 +160,19 @@ char *pinshot_macos_ocr_rgba(
         VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         request.usesLanguageCorrection = YES;
-        request.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
+        NSString *pref = (preferred_lang != NULL && preferred_lang[0] != '\0')
+            ? [NSString stringWithUTF8String:preferred_lang]
+            : nil;
+        if (pref != nil && ![pref isEqualToString:@"auto"]) {
+            if ([pref isEqualToString:@"en-US"]) {
+                request.usesLanguageCorrection = NO;
+                request.recognitionLanguages = @[ @"en-US" ];
+            } else {
+                request.recognitionLanguages = @[ pref, @"en-US" ];
+            }
+        } else {
+            request.recognitionLanguages = @[ @"zh-Hans", @"en-US", @"zh-Hant", @"ja-JP" ];
+        }
 
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cg_image options:@{}];
         NSError *vision_err = nil;
@@ -217,6 +230,16 @@ char *pinshot_macos_ocr_rgba(
         NSString *json_str = [[NSString alloc] initWithData:json_data encoding:NSUTF8StringEncoding];
         return pinshot_dup_nsstring(json_str);
     }
+}
+
+char *pinshot_macos_ocr_rgba(
+    const uint8_t *rgba_bytes,
+    uint32_t width,
+    uint32_t height,
+    char *err_buf,
+    size_t err_len
+) {
+    return pinshot_macos_ocr_rgba_lang(rgba_bytes, width, height, "auto", err_buf, err_len);
 }
 
 void pinshot_macos_free_string(char *ptr) {

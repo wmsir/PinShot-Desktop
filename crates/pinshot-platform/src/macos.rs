@@ -1,10 +1,13 @@
 use crate::common::{
     now_epoch_ms, parse_macos_ioreg_platform_uuid, PlatformError, PlatformResult, RgbaFrame,
 };
+use crate::ocr_preprocess::prepare_frame_for_native_ocr;
 use crate::PlatformPermissions;
-use pinshot_core::types::{OcrResultData, OcrTextBlock, RectArea};
+use pinshot_core::types::{
+    OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock, RectArea,
+};
 use serde::Deserialize;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::process::Command;
 use std::time::Instant;
 use xcap::Monitor;
@@ -17,10 +20,11 @@ extern "C" {
     fn pinshot_macos_activate_app() -> bool;
     fn pinshot_macos_clipboard_change_count() -> i64;
     fn pinshot_macos_frontmost_app_name() -> *mut c_char;
-    fn pinshot_macos_ocr_rgba(
+    fn pinshot_macos_ocr_rgba_lang(
         rgba_bytes: *const u8,
         width: u32,
         height: u32,
+        preferred_lang: *const c_char,
         err_buf: *mut c_char,
         err_len: usize,
     ) -> *mut c_char;
@@ -134,19 +138,64 @@ pub fn raw_os_machine_id() -> Option<String> {
     parse_macos_ioreg_platform_uuid(&stdout)
 }
 
-/// Runs 0-MB native Apple Vision OCR (`VNRecognizeTextRequest`, zh-Hans + en-US) over RGBA pixels.
-pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> PlatformResult<OcrResultData> {
+pub fn list_native_ocr_languages() -> Vec<OcrLanguageOption> {
+    vec![
+        OcrLanguageOption {
+            code: "auto".to_string(),
+            label: "自动（中英日繁混排）".to_string(),
+        },
+        OcrLanguageOption {
+            code: "zh-Hans".to_string(),
+            label: "简体中文 (zh-Hans)".to_string(),
+        },
+        OcrLanguageOption {
+            code: "zh-Hant".to_string(),
+            label: "繁體中文 (zh-Hant)".to_string(),
+        },
+        OcrLanguageOption {
+            code: "en-US".to_string(),
+            label: "English (en-US) · 纯代码推荐".to_string(),
+        },
+        OcrLanguageOption {
+            code: "ja-JP".to_string(),
+            label: "日本語 (ja-JP)".to_string(),
+        },
+        OcrLanguageOption {
+            code: "ko-KR".to_string(),
+            label: "한국어 (ko-KR)".to_string(),
+        },
+    ]
+}
+
+/// Runs 0-MB native Apple Vision OCR (`VNRecognizeTextRequest`) over RGBA pixels with optional
+/// small-crop padding/upscaling and language selection.
+pub fn recognize_rgba_offline_with_options(
+    frame: &RgbaFrame,
+    source_frame_id: &str,
+    opts: &OcrRecognizeOptions,
+) -> PlatformResult<OcrResultData> {
     let started = Instant::now();
     if frame.width == 0 || frame.height == 0 {
-        return Err(PlatformError::Ocr("empty RGBA frame for Apple Vision OCR".to_string()));
+        return Err(PlatformError::Ocr(
+            "empty RGBA frame for Apple Vision OCR".to_string(),
+        ));
     }
+
+    let prep = prepare_frame_for_native_ocr(frame, 4096, opts.enhance_preprocessing);
+    let lang_code = if opts.language.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        opts.language.trim().to_string()
+    };
+    let c_lang = CString::new(lang_code.as_str()).unwrap_or_else(|_| CString::new("auto").unwrap());
 
     let mut err_buf = vec![0 as c_char; 512];
     let raw_ptr = unsafe {
-        pinshot_macos_ocr_rgba(
-            frame.rgba.as_ptr(),
-            frame.width,
-            frame.height,
+        pinshot_macos_ocr_rgba_lang(
+            prep.frame.rgba.as_ptr(),
+            prep.frame.width,
+            prep.frame.height,
+            c_lang.as_ptr(),
             err_buf.as_mut_ptr(),
             err_buf.len(),
         )
@@ -172,7 +221,6 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
     let mut observations: Vec<VisionObservationJson> = serde_json::from_str(&json_str)
         .map_err(|e| PlatformError::Ocr(format!("invalid Vision OCR JSON payload: {e}")))?;
 
-    // Strict total order (12px row-band buckets, then X) for Rust 1.81+ driftsort safety
     observations.sort_by(|a, b| {
         let row_a = (a.y / 12.0).floor() as i64;
         let row_b = (b.y / 12.0).floor() as i64;
@@ -185,16 +233,18 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
         if obs.text.trim().is_empty() {
             continue;
         }
+        let raw_rect = RectArea {
+            x: obs.x.round().max(0.0) as i32,
+            y: obs.y.round().max(0.0) as i32,
+            width: obs.width.round().max(1.0) as u32,
+            height: obs.height.round().max(1.0) as u32,
+        };
+        let bounds = prep.unmap_bounds(raw_rect, frame.width, frame.height);
         lines.push(obs.text.clone());
         blocks.push(OcrTextBlock {
             id: format!("mac_ocr_{idx}"),
             text: obs.text,
-            bounds: RectArea {
-                x: obs.x.round().max(0.0) as i32,
-                y: obs.y.round().max(0.0) as i32,
-                width: obs.width.round().max(1.0) as u32,
-                height: obs.height.round().max(1.0) as u32,
-            },
+            bounds,
             confidence: obs.confidence.clamp(0.0, 1.0),
         });
     }
@@ -202,6 +252,12 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
     let full_text = lines.join("\n");
     let char_count = full_text.chars().filter(|c| !c.is_whitespace()).count();
     let line_count = blocks.len();
+    let enhanced_applied = opts.enhance_preprocessing && (prep.was_upscaled || prep.pad_px > 0);
+    let engine_name = if enhanced_applied {
+        format!("Apple Vision 离线 OCR · 图像增强 ({lang_code})")
+    } else {
+        format!("Apple Vision 离线 OCR ({lang_code})")
+    };
 
     Ok(OcrResultData {
         result_id: format!("ocr_{}", uuid::Uuid::new_v4().simple()),
@@ -213,7 +269,9 @@ pub fn recognize_rgba_offline(frame: &RgbaFrame, source_frame_id: &str) -> Platf
         char_count,
         line_count,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        engine_name: "Apple Vision (Native 0-MB)".to_string(),
+        engine_name,
+        language_used: lang_code,
+        enhanced_applied,
         created_at: now_epoch_ms(),
     })
 }

@@ -18,6 +18,7 @@ import {
   createDefaultAppSettings,
   createDefaultEntitlementStatus,
   createDefaultFwptAccountProfile,
+  createDefaultOcrEngineStatus,
   type AccountEntitlementsSnapshot,
   type AppSettings,
   type AudioInputDeviceInfo,
@@ -52,6 +53,8 @@ import {
   type LeaseHeartbeatResult,
   type LocalFunnelMetrics,
   type MultiStitchOptions,
+  type OcrEngineMode,
+  type OcrEngineStatus,
   type OcrResultData,
   type OperationGuideRequest,
   type OperationGuideResult,
@@ -238,6 +241,20 @@ export async function pickLocalExecutablePath(): Promise<string | null> {
     directory: false,
     title: '选择本机 ffmpeg 可执行文件',
     filters: isWin ? [{ name: '可执行文件', extensions: ['exe'] }] : undefined,
+  });
+  if (typeof selected === 'string' && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
+export async function pickLocalZipPath(title = '选择离线 OCR 引擎压缩包 (.zip)'): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    directory: false,
+    title,
+    filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
   });
   if (typeof selected === 'string' && selected.length > 0) {
     return selected;
@@ -838,6 +855,35 @@ export async function getActiveOcrResult(): Promise<OcrResultData | null> {
 export async function closeOcrResultWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('close_ocr_result_window');
+}
+
+export async function rerunOcrOnActiveFrame(params: {
+  engineMode?: OcrEngineMode;
+  language?: string;
+  enhancePreprocessing?: boolean;
+}): Promise<OcrResultData> {
+  return invoke<OcrResultData>('rerun_ocr_on_active_frame', {
+    engineMode: params.engineMode ?? null,
+    language: params.language ?? null,
+    enhancePreprocessing: params.enhancePreprocessing ?? null,
+  });
+}
+
+export async function getOcrEngineStatus(): Promise<OcrEngineStatus> {
+  if (!isTauriRuntime()) return createDefaultOcrEngineStatus();
+  return invoke<OcrEngineStatus>('get_ocr_engine_status');
+}
+
+export async function downloadPpocrEngine(): Promise<OcrEngineStatus> {
+  return invoke<OcrEngineStatus>('download_ppocr_engine');
+}
+
+export async function installPpocrEngineFromZip(zipPath: string): Promise<OcrEngineStatus> {
+  return invoke<OcrEngineStatus>('install_ppocr_engine_from_zip', { zipPath });
+}
+
+export async function uninstallPpocrEngine(): Promise<OcrEngineStatus> {
+  return invoke<OcrEngineStatus>('uninstall_ppocr_engine');
 }
 
 export async function runSmartAutoRedactRegion(

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.5.1';
+export const APP_VERSION = '1.6.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -391,6 +391,37 @@ export interface FfmpegPluginStatus {
   sourceKind: string;
 }
 
+export type OcrEngineMode = 'auto' | 'ppocr_v5' | 'native';
+
+export interface OcrLanguageOption {
+  code: string;
+  label: string;
+}
+
+export interface OcrEngineStatus {
+  activeMode: OcrEngineMode;
+  nativeAvailable: boolean;
+  nativeEngineLabel: string;
+  nativeLanguages: OcrLanguageOption[];
+  preferredLanguage: string;
+  enhancePreprocessing: boolean;
+  ppocrInstalled: boolean;
+  ppocrVersion: string;
+  ppocrModelDir: string;
+  ppocrDiskBytes: number;
+  ppocrPackSizeLabel: string;
+  ppocrManifestUrl: string;
+  platformPackKey: string;
+}
+
+export interface OcrEngineDownloadProgress {
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface OcrTextBlock {
   id: string;
   text: string;
@@ -409,6 +440,8 @@ export interface OcrResultData {
   lineCount: number;
   elapsedMs: number;
   engineName: string;
+  languageUsed?: string;
+  enhancedApplied?: boolean;
   createdAt: number;
 }
 
@@ -944,6 +977,9 @@ export interface AppSettings {
   clipboardIgnoredApps?: string[];
   hdrToneMappingEnabled?: boolean;
   showCrosshairGuides: boolean;
+  ocrEngineMode?: OcrEngineMode;
+  ocrPreferredLanguage?: string;
+  ocrEnhancePreprocessing?: boolean;
 }
 
 export type CaptureHistoryKind =
@@ -1126,6 +1162,31 @@ export function createDefaultAppSettings(): AppSettings {
     clipboardIgnoredApps: [...DEFAULT_CLIPBOARD_IGNORED_APPS],
     hdrToneMappingEnabled: false,
     showCrosshairGuides: true,
+    ocrEngineMode: 'auto',
+    ocrPreferredLanguage: 'auto',
+    ocrEnhancePreprocessing: true,
+  };
+}
+
+export function createDefaultOcrEngineStatus(): OcrEngineStatus {
+  return {
+    activeMode: 'auto',
+    nativeAvailable: true,
+    nativeEngineLabel: '系统原生离线 OCR（0-MB 增强版）',
+    nativeLanguages: [
+      { code: 'auto', label: '自动（系统首选语言）' },
+      { code: 'zh-Hans', label: '简体中文' },
+      { code: 'en-US', label: 'English (US)' },
+    ],
+    preferredLanguage: 'auto',
+    enhancePreprocessing: true,
+    ppocrInstalled: false,
+    ppocrVersion: '',
+    ppocrModelDir: '',
+    ppocrDiskBytes: 0,
+    ppocrPackSizeLabel: '22.9 MB',
+    ppocrManifestUrl: 'https://fwpt.cn/downloads/pinshot-ocr/manifest.json',
+    platformPackKey: 'windows-x64',
   };
 }
 

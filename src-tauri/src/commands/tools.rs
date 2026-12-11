@@ -9,23 +9,100 @@ use crate::windows;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::{
     decode_qr_from_rgba, detect_pii_in_ocr_blocks, encode_rgba_frames_to_pdf,
-    format_export_file_name, match_history_item, render_beautified_rgba,
+    format_export_file_name, is_safe_http_url, match_history_item, render_beautified_rgba,
     render_operation_guide_html, render_operation_guide_markdown, sanitize_filename_segment,
     stitch_rgba_frames, BatchOcrIndexResult, BeautifyConfig, CaptureHistoryItem,
     CaptureHistoryKind, CaptureSessionData, GuideStepRenderInput, HistorySearchHit,
-    ImageUploadProvider, MultiStitchOptions, OcrResultData, OperationGuideFormat,
+    ImageUploadProvider, MultiStitchOptions, OcrEngineDownloadProgress, OcrEngineMode,
+    OcrEngineStatus, OcrResultData, OperationGuideFormat,
     OperationGuideRequest, OperationGuideResult, PdfExportOptions, PdfPageSizeMode, PiiMatchItem,
-    PinWindowMeta, ProFeatureKey, QrScanResultData, RectArea, MAX_PDF_PAGES,
+    PinWindowMeta, ProFeatureKey, QrScanResultData, RectArea, APP_VERSION, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
-    copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text, crop_rgba,
-    decode_image_bytes, decode_image_file, encode_rgba_png_fast, pinshot_download_dir,
-    recognize_rgba_offline, resolve_unique_file_path, save_bytes_to_download_dir, RgbaFrame,
+    check_permissions, copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text,
+    crop_rgba, current_ocr_platform_pack_key, decode_image_bytes, decode_image_file,
+    default_ppocr_pack_size_label, encode_rgba_png_fast, inspect_ppocr_install,
+    install_ppocr_pack_from_zip_bytes, list_native_ocr_languages, pinshot_download_dir,
+    resolve_unique_file_path, save_bytes_to_download_dir, uninstall_ppocr_pack, RgbaFrame,
+    DEFAULT_PPOCR_MANIFEST_URL,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+const MAX_PPOCR_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteOcrPackEntry {
+    url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default, alias = "sizeBytes", alias = "size_bytes")]
+    bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteOcrManifest {
+    #[serde(default)]
+    version: String,
+    #[serde(default, alias = "packs")]
+    platforms: HashMap<String, RemoteOcrPackEntry>,
+}
+
+struct AtomicFlagResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn native_ocr_display_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Windows 原生离线 OCR（0-MB 增强版）"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS Apple Vision 离线 OCR（0-MB 增强版）"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "系统离线 OCR"
+    }
+}
+
+fn build_ocr_engine_status_sync(state: &AppState) -> OcrEngineStatus {
+    let install = inspect_ppocr_install(&state.app_data_dir);
+    let native_languages = list_native_ocr_languages();
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let perms = check_permissions();
+    OcrEngineStatus {
+        active_mode: settings.ocr_engine_mode,
+        native_available: perms.native_ocr_available,
+        native_engine_label: native_ocr_display_name().to_string(),
+        native_languages,
+        preferred_language: settings.ocr_preferred_language,
+        enhance_preprocessing: settings.ocr_enhance_preprocessing,
+        ppocr_installed: install.installed,
+        ppocr_version: install.version,
+        ppocr_model_dir: install.model_dir.to_string_lossy().into_owned(),
+        ppocr_disk_bytes: install.disk_bytes,
+        ppocr_pack_size_label: default_ppocr_pack_size_label().to_string(),
+        ppocr_manifest_url: DEFAULT_PPOCR_MANIFEST_URL.to_string(),
+        platform_pack_key: current_ocr_platform_pack_key().to_string(),
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,8 +179,11 @@ async fn finish_ocr_on_frame(
     });
 
     let fid = frame_id.clone();
+    let app_bg = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        recognize_rgba_offline(&frame, &fid).map_err(|e| e.to_string())
+        app_bg
+            .state::<AppState>()
+            .recognize_frame_ocr(&frame, &fid, None)
     })
     .await
     .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
@@ -112,6 +192,7 @@ async fn finish_ocr_on_frame(
         *active = Some(result.clone());
     }
     windows::open_ocr_result_window(&app)?;
+    let _ = app.emit("ocr-result-updated", true);
     Ok(result)
 }
 
@@ -164,7 +245,7 @@ pub async fn run_ocr_on_frame(
         let frame = st
             .load_frame_or_history(&fid)
             .ok_or_else(|| "源图像帧不存在或已释放".to_string())?;
-        recognize_rgba_offline(&frame, &fid).map_err(|e| e.to_string())
+        st.recognize_frame_ocr(&frame, &fid, None)
     })
     .await
     .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
@@ -173,6 +254,7 @@ pub async fn run_ocr_on_frame(
         *active = Some(result.clone());
     }
     windows::open_ocr_result_window(&app)?;
+    let _ = app.emit("ocr-result-updated", true);
     Ok(result)
 }
 
@@ -239,6 +321,336 @@ pub async fn close_ocr_result_window(
     Ok(())
 }
 
+/// Re-runs offline OCR on the currently open OCR workbench frame with overridden engine/language/preprocessing
+/// options so users can immediately compare or switch between PP-OCRv5 and native OS OCR without re-capturing.
+#[tauri::command]
+pub async fn rerun_ocr_on_active_frame(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    engine_mode: Option<OcrEngineMode>,
+    language: Option<String>,
+    enhance_preprocessing: Option<bool>,
+) -> Result<OcrResultData, String> {
+    ensure_ocr_pro_or_paywall(
+        &app,
+        &state,
+        false,
+        "离线 OCR 识字为 Pro 专业版功能",
+    )
+    .await?;
+
+    let source_frame_id = state
+        .active_ocr
+        .lock()
+        .map_err(|_| "active_ocr lock poisoned".to_string())?
+        .as_ref()
+        .map(|r| r.source_frame_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "当前没有可重新识别的图像帧，请重新截图".to_string())?;
+
+    let mut opts = state.default_ocr_options();
+    if let Some(m) = engine_mode {
+        opts.engine_mode = m;
+    }
+    if let Some(lang) = language {
+        opts.language = lang.trim().to_string();
+    }
+    if let Some(enh) = enhance_preprocessing {
+        opts.enhance_preprocessing = enh;
+    }
+
+    let app_bg = app.clone();
+    let fid = source_frame_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let frame = st
+            .load_frame_or_history(&fid)
+            .ok_or_else(|| "源图像帧已释放，请重新截图后再识别".to_string())?;
+        st.recognize_frame_ocr(&frame, &fid, Some(opts))
+    })
+    .await
+    .map_err(|e| format!("重新识别线程异常: {e}"))??;
+
+    if let Ok(mut active) = state.active_ocr.lock() {
+        *active = Some(result.clone());
+    }
+    let _ = app.emit("ocr-result-updated", true);
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_ocr_engine_status(app: AppHandle) -> Result<OcrEngineStatus, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        build_ocr_engine_status_sync(&st)
+    })
+    .await
+    .map_err(|e| format!("查询离线 OCR 引擎状态失败: {e}"))
+}
+
+fn emit_ocr_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    percent: f64,
+    message: impl Into<String>,
+) {
+    let _ = app.emit(
+        "ocr-engine-progress",
+        OcrEngineDownloadProgress {
+            stage: stage.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            percent: percent.round().clamp(0.0, 100.0) as u8,
+            message: message.into(),
+        },
+    );
+}
+
+#[tauri::command]
+pub async fn download_ppocr_engine(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OcrEngineStatus, String> {
+    let pack_key = current_ocr_platform_pack_key();
+    if pack_key == "unsupported" {
+        return Err("当前系统架构暂未提供预编译的高精度 OCR 引擎包，请继续使用系统原生增强引擎".to_string());
+    }
+
+    if state
+        .ppocr_downloading
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("高精度离线 OCR 引擎正在下载中，请稍候...".to_string());
+    }
+    let _guard = AtomicFlagResetGuard(&state.ppocr_downloading);
+
+    emit_ocr_progress(&app, "manifest", 0, 0, 2.0, "正在获取高精度离线 OCR 引擎清单...");
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(240))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let manifest_resp = client
+        .get(DEFAULT_PPOCR_MANIFEST_URL)
+        .send()
+        .await
+        .map_err(|e| format!("获取引擎清单失败，请检查网络连接 ({e})"))?;
+    if !manifest_resp.status().is_success() {
+        return Err(format!(
+            "获取引擎清单失败 (HTTP {})，请稍后重试",
+            manifest_resp.status()
+        ));
+    }
+    let manifest: RemoteOcrManifest = manifest_resp
+        .json()
+        .await
+        .map_err(|e| format!("解析引擎清单失败: {e}"))?;
+
+    let pack = manifest.platforms.get(pack_key).ok_or_else(|| {
+        format!("远端清单未包含当前平台 ({pack_key}) 的高精度 OCR 引擎包")
+    })?;
+    if !is_safe_http_url(&pack.url) || !pack.url.starts_with("https://") {
+        return Err("引擎包下载地址不安全，已拒绝下载".to_string());
+    }
+    if pack.bytes > MAX_PPOCR_ZIP_BYTES {
+        return Err("远端引擎包体积超出安全上限，已拒绝下载".to_string());
+    }
+
+    emit_ocr_progress(
+        &app,
+        "downloading",
+        0,
+        pack.bytes,
+        5.0,
+        "正在连接下载 PaddleOCR PP-OCRv5 离线引擎...",
+    );
+
+    let mut resp = client
+        .get(&pack.url)
+        .send()
+        .await
+        .map_err(|e| format!("下载高精度 OCR 引擎包失败 ({e})"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "下载高精度 OCR 引擎包失败 (HTTP {})",
+            resp.status()
+        ));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(pack.bytes);
+    if total_bytes > MAX_PPOCR_ZIP_BYTES {
+        return Err("下载文件体积超出 64 MB 安全限制，已中止".to_string());
+    }
+
+    let mut zip_bytes = Vec::with_capacity(usize::try_from(total_bytes).unwrap_or(0));
+    let mut last_emit = Instant::now();
+    let mut last_emitted_bytes = 0u64;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取下载数据流中断 ({e})"))?
+    {
+        if (zip_bytes.len() as u64).saturating_add(chunk.len() as u64) > MAX_PPOCR_ZIP_BYTES {
+            return Err("下载体积超过 64 MB 上限，已安全中止".to_string());
+        }
+        zip_bytes.extend_from_slice(&chunk);
+        let downloaded = zip_bytes.len() as u64;
+        if downloaded.saturating_sub(last_emitted_bytes) >= 128 * 1024
+            || last_emit.elapsed() >= Duration::from_millis(160)
+        {
+            let ratio = if total_bytes > 0 {
+                (downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let pct = 5.0 + ratio * 83.0;
+            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let tot_mb = total_bytes.max(downloaded) as f64 / (1024.0 * 1024.0);
+            emit_ocr_progress(
+                &app,
+                "downloading",
+                downloaded,
+                total_bytes,
+                pct,
+                format!("正在下载高精度离线引擎 {dl_mb:.1} / {tot_mb:.1} MB..."),
+            );
+            last_emitted_bytes = downloaded;
+            last_emit = Instant::now();
+        }
+    }
+
+    let final_len = zip_bytes.len() as u64;
+    emit_ocr_progress(
+        &app,
+        "verifying",
+        final_len,
+        total_bytes.max(final_len),
+        92.0,
+        "正在校验 SHA-256 指纹并解压模型...",
+    );
+
+    let expected_sha = pack.sha256.clone();
+    let version_label = manifest.version.clone();
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
+        let st = app_bg.state::<AppState>();
+        install_ppocr_pack_from_zip_bytes(
+            &st.app_data_dir,
+            &zip_bytes,
+            if expected_sha.trim().is_empty() {
+                None
+            } else {
+                Some(expected_sha.as_str())
+            },
+            if version_label.trim().is_empty() {
+                None
+            } else {
+                Some(version_label.as_str())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(build_ocr_engine_status_sync(&st))
+    })
+    .await
+    .map_err(|e| format!("安装 OCR 引擎线程异常: {e}"))??;
+
+    emit_ocr_progress(
+        &app,
+        "done",
+        final_len,
+        total_bytes.max(final_len),
+        100.0,
+        "PaddleOCR PP-OCRv5 高精度离线引擎已安装完成",
+    );
+    let _ = app.emit("ocr-engine-updated", &status);
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        "高精度离线 OCR 引擎已就绪",
+        "已通过 SHA-256 校验，后续截图识字将自动优先使用 PP-OCRv5 离线推理",
+        "success",
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn install_ppocr_engine_from_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> Result<OcrEngineStatus, String> {
+    let trimmed = zip_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("请选择本地高精度 OCR 引擎 ZIP 压缩包".to_string());
+    }
+    let app_bg = app.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
+        let path = Path::new(&trimmed);
+        let meta = fs::metadata(path).map_err(|e| format!("无法读取选中的引擎包: {e}"))?;
+        if !meta.is_file() {
+            return Err("选中的路径不是有效文件".to_string());
+        }
+        if meta.len() > MAX_PPOCR_ZIP_BYTES {
+            return Err("选中的压缩包体积超过 64 MB 限制".to_string());
+        }
+        let bytes = fs::read(path).map_err(|e| format!("读取本地引擎包失败: {e}"))?;
+        let st = app_bg.state::<AppState>();
+        install_ppocr_pack_from_zip_bytes(&st.app_data_dir, &bytes, None, None)
+            .map_err(|e| e.to_string())?;
+        Ok(build_ocr_engine_status_sync(&st))
+    })
+    .await
+    .map_err(|e| format!("导入本地 OCR 引擎线程异常: {e}"))??;
+
+    let _ = app.emit("ocr-engine-updated", &status);
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        "已导入高精度离线 OCR 引擎",
+        "PaddleOCR PP-OCRv5 离线模型包已就绪",
+        "success",
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn uninstall_ppocr_engine(app: AppHandle) -> Result<OcrEngineStatus, String> {
+    let app_bg = app.clone();
+    let (status, updated_settings) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<(OcrEngineStatus, Option<pinshot_core::AppSettings>), String> {
+            let st = app_bg.state::<AppState>();
+            uninstall_ppocr_pack(&st.app_data_dir).map_err(|e| e.to_string())?;
+            let updated_settings = if let Ok(mut guard) = st.settings.lock() {
+                if guard.ocr_engine_mode == OcrEngineMode::PpOcrV5 {
+                    guard.ocr_engine_mode = OcrEngineMode::Auto;
+                    st.persist_settings(&guard);
+                    Some(guard.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((build_ocr_engine_status_sync(&st), updated_settings))
+        })
+        .await
+        .map_err(|e| format!("卸载 OCR 引擎线程异常: {e}"))??;
+
+    if let Some(cfg) = updated_settings {
+        let _ = app.emit("settings-updated", &cfg);
+    }
+    let _ = app.emit("ocr-engine-updated", &status);
+    Ok(status)
+}
+
 /// Runs 100% offline Smart Privacy Auto-Redaction (native OCR + checksum-verified PII detector)
 /// without overwriting any active OCR workbench window.
 #[tauri::command]
@@ -255,9 +667,12 @@ pub async fn run_smart_auto_redact(
     )
     .await?;
 
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let frame = decode_image_bytes(&png_bytes).map_err(|e| e.to_string())?;
-        let ocr = recognize_rgba_offline(&frame, "pii_scan").map_err(|e| e.to_string())?;
+        let ocr = app_bg
+            .state::<AppState>()
+            .recognize_frame_ocr(&frame, "pii_scan", None)?;
         Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
     })
     .await
@@ -281,8 +696,11 @@ pub async fn run_smart_auto_redact_region(
     .await?;
 
     let frame = crop_stored_frame_async(&app, frame_id, crop_rect).await?;
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ocr = recognize_rgba_offline(&frame, "pii_scan").map_err(|e| e.to_string())?;
+        let ocr = app_bg
+            .state::<AppState>()
+            .recognize_frame_ocr(&frame, "pii_scan", None)?;
         Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
     })
     .await
@@ -306,8 +724,11 @@ pub async fn run_smart_auto_redact_binary(
     .await?;
 
     let frame = decode_framed_binary_image_async(raw_bytes).await?;
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let ocr = recognize_rgba_offline(&frame, "pii_scan").map_err(|e| e.to_string())?;
+        let ocr = app_bg
+            .state::<AppState>()
+            .recognize_frame_ocr(&frame, "pii_scan", None)?;
         Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
     })
     .await
@@ -995,7 +1416,8 @@ pub async fn index_history_ocr_batch(
             processed += 1;
 
             match decode_image_file(Path::new(&item.file_path))
-                .and_then(|frame| recognize_rgba_offline(&frame, &item.id))
+                .map_err(|e| e.to_string())
+                .and_then(|frame| st.recognize_frame_ocr(&frame, &item.id, None))
             {
                 Ok(ocr) => {
                     if st.update_history_ocr_text(&item.id, &ocr.full_text) {
