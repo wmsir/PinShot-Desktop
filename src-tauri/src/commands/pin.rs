@@ -2,15 +2,61 @@ use crate::commands::capture::{open_frame_in_reannotate_overlay_async, save_fram
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    render_beautified_rgba, BeautifyConfig, CaptureSessionData, PinGroupInfo, PinWindowMeta,
-    ProFeatureKey, RectArea, DEFAULT_PIN_GROUP_ID,
+    normalize_quarter_rotation, render_beautified_rgba, transform_rgba_pixels, BeautifyConfig,
+    CaptureSessionData, PinGroupInfo, PinWindowMeta, ProFeatureKey, RectArea, DEFAULT_PIN_GROUP_ID,
 };
 use pinshot_platform::{
     copy_rgba_to_clipboard, now_epoch_ms, read_clipboard_payload, render_text_card_rgba,
     ClipboardPayload, RgbaFrame,
 };
+use serde::Serialize;
 use std::sync::Arc;
+use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+const PIN_MENU_PREFIX: &str = "pinctx|";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinContextActionEvent {
+    pub pin_id: String,
+    pub action: String,
+}
+
+/// Encodes `(pin_id, action)` into a deterministic native menu item identifier.
+pub fn encode_pin_menu_id(pin_id: &str, action: &str) -> String {
+    format!("{PIN_MENU_PREFIX}{pin_id}|{action}")
+}
+
+/// Decodes a native pin context menu item identifier back into `(pin_id, action)`.
+pub fn decode_pin_menu_id(raw_id: &str) -> Option<(String, String)> {
+    let rest = raw_id.strip_prefix(PIN_MENU_PREFIX)?;
+    let (pin_id, action) = rest.split_once('|')?;
+    if pin_id.is_empty() || action.is_empty() {
+        return None;
+    }
+    Some((pin_id.to_string(), action.to_string()))
+}
+
+/// Dispatches native OS pin context menu clicks to the matching pin window via event bus.
+pub fn handle_pin_context_menu_event(app: &AppHandle, raw_id: &str) {
+    if let Some((pin_id, action)) = decode_pin_menu_id(raw_id) {
+        let _ = app.emit("pin-context-action", PinContextActionEvent { pin_id, action });
+    }
+}
+
+fn apply_pin_frame_transform(frame: &RgbaFrame, meta: &PinWindowMeta) -> Result<RgbaFrame, String> {
+    let (rgba, w, h) = transform_rgba_pixels(
+        &frame.rgba,
+        frame.width,
+        frame.height,
+        meta.rotation_deg,
+        meta.flip_horizontal,
+        meta.flip_vertical,
+        meta.grayscale,
+    )?;
+    RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn create_and_open_pin(
@@ -32,15 +78,15 @@ pub fn create_and_open_pin(
         .unwrap_or(1.0);
 
     let (x, y, target_w, target_h) = if let Some(r) = rect {
-        (r.x, r.y, r.width.max(80), r.height.max(60))
+        (r.x, r.y, r.width.max(44), r.height.max(32))
     } else {
         let count = state.pins.lock().map(|p| p.len() as i32).unwrap_or(0);
         let offset = (count % 6) * 28;
         (
             120 + offset,
             120 + offset,
-            width.clamp(140, 960),
-            height.clamp(80, 720),
+            width.clamp(48, 960),
+            height.clamp(36, 720),
         )
     };
 
@@ -87,14 +133,14 @@ pub fn compute_pin_dimensions(
     rotation_deg: i32,
 ) -> (u32, u32) {
     let clamped = scale.clamp(0.2, 4.0);
-    let quarter = rotation_deg.rem_euclid(360);
+    let quarter = normalize_quarter_rotation(rotation_deg);
     let (bw, bh) = if quarter == 90 || quarter == 270 {
         (original_height, original_width)
     } else {
         (original_width, original_height)
     };
-    let w = ((f64::from(bw) * clamped).round() as u32).max(80);
-    let h = ((f64::from(bh) * clamped).round() as u32).max(60);
+    let w = ((f64::from(bw) * clamped).round() as u32).max(44);
+    let h = ((f64::from(bh) * clamped).round() as u32).max(32);
     (w, h)
 }
 
@@ -131,6 +177,11 @@ pub fn replace_existing_pin_frame(
         let old_id = std::mem::replace(&mut meta.frame_id, new_frame_id);
         meta.original_width = new_w;
         meta.original_height = new_h;
+        // Re-annotation operates on the transformed pixels, so reset visual transforms cleanly.
+        meta.rotation_deg = 0;
+        meta.flip_horizontal = false;
+        meta.flip_vertical = false;
+        meta.grayscale = false;
         let (tw, th) = compute_pin_dimensions(new_w, new_h, meta.scale, meta.rotation_deg);
         meta.width = tw;
         meta.height = th;
@@ -338,7 +389,7 @@ pub async fn update_pin_transform(
         }
         if !meta.locked {
             if let Some(rot) = rotation_deg {
-                meta.rotation_deg = rot.rem_euclid(360);
+                meta.rotation_deg = normalize_quarter_rotation(rot);
             }
             if let Some(s) = scale {
                 meta.scale = s.clamp(0.2, 4.0);
@@ -581,8 +632,9 @@ pub async fn re_annotate_pin(
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
+    let transformed = apply_pin_frame_transform(&frame, &meta)?;
 
-    open_frame_in_reannotate_overlay_async(&app, &state, (*frame).clone(), "reannotate", Some(pin_id))
+    open_frame_in_reannotate_overlay_async(&app, &state, transformed, "reannotate", Some(pin_id))
         .await
 }
 
@@ -616,8 +668,9 @@ pub async fn save_pin_image(
         .unwrap_or_default();
 
     let app_bg = app.clone();
+    let meta_clone = meta.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut frame = (*arc_frame).clone();
+        let mut frame = apply_pin_frame_transform(&arc_frame, &meta_clone)?;
         if let Some(cfg) = beautify {
             if cfg.enabled
                 && app_bg
@@ -651,11 +704,229 @@ pub async fn copy_pin_image(state: State<'_, AppState>, pin_id: String) -> Resul
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
+    let meta_clone = meta.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制贴图失败: {e}"))
+        let transformed = apply_pin_frame_transform(&frame, &meta_clone)?;
+        copy_rgba_to_clipboard(&transformed).map_err(|e| format!("复制贴图失败: {e}"))
     })
     .await
     .map_err(|e| format!("复制贴图线程异常: {e}"))?
+}
+
+/// Opens a true OS-native popup context menu outside the pin window bounds so small screenshots
+/// never clip or obscure menu actions, including full 4-direction rotation (0° / 90° / 180° / 270°).
+#[tauri::command]
+pub fn show_pin_context_menu(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<(), String> {
+    let meta = state
+        .pins
+        .lock()
+        .map_err(|_| "pins lock poisoned".to_string())?
+        .iter()
+        .find(|p| p.pin_id == pin_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标贴图".to_string())?;
+    let win = app
+        .get_webview_window(&meta.window_label)
+        .ok_or_else(|| "贴图窗口已关闭".to_string())?;
+
+    let id = |action: &str| encode_pin_menu_id(&meta.pin_id, action);
+    let rot = normalize_quarter_rotation(meta.rotation_deg);
+    let can_transform = !meta.locked;
+
+    let item_copy_text = if meta.is_text_card && meta.card_text.is_some() {
+        Some(
+            MenuItem::with_id(&app, id("copy_text"), "复制文字内容", true, None::<&str>)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let item_copy = MenuItem::with_id(&app, id("copy"), "复制图片 (Ctrl+C)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_save = MenuItem::with_id(&app, id("save"), "保存文件 (Ctrl+S)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_beautify = MenuItem::with_id(&app, id("save_beautify"), "一键美化保存", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_reannotate =
+        MenuItem::with_id(&app, id("re_annotate"), "重新进入标注画布 (E)", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
+    let item_ocr = MenuItem::with_id(&app, id("ocr"), "离线 OCR 识字 (O)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_qr = MenuItem::with_id(&app, id("qr"), "离线扫码 (Q)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+
+    // 4-direction rotation + flip items
+    let item_rot_cw = MenuItem::with_id(
+        &app,
+        id("rotate_cw"),
+        "顺时针旋转 90° (R)",
+        can_transform,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_rot_ccw = MenuItem::with_id(
+        &app,
+        id("rotate_ccw"),
+        "逆时针旋转 90° (Shift+R)",
+        can_transform,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_rot_180 = MenuItem::with_id(
+        &app,
+        id("rotate_180"),
+        "旋转 180°（上下倒置）",
+        can_transform,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let item_dir_0 = CheckMenuItemBuilder::with_id(id("set_rot_0"), "↑ 朝上 · 0°（原始方向）")
+        .checked(rot == 0)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_dir_90 = CheckMenuItemBuilder::with_id(id("set_rot_90"), "→ 朝右 · 90°（右转）")
+        .checked(rot == 90)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_dir_180 = CheckMenuItemBuilder::with_id(id("set_rot_180"), "↓ 朝下 · 180°（倒置）")
+        .checked(rot == 180)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_dir_270 = CheckMenuItemBuilder::with_id(id("set_rot_270"), "← 朝左 · 270°（左转）")
+        .checked(rot == 270)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_flip_h = CheckMenuItemBuilder::with_id(id("flip_h"), "水平镜像 (H)")
+        .checked(meta.flip_horizontal)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_flip_v = CheckMenuItemBuilder::with_id(id("flip_v"), "垂直翻转 (V)")
+        .checked(meta.flip_vertical)
+        .enabled(can_transform)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+
+    let rotate_submenu = SubmenuBuilder::new(&app, format!("四方向旋转与镜像（当前 {rot}°）"))
+        .item(&item_dir_0)
+        .item(&item_dir_90)
+        .item(&item_dir_180)
+        .item(&item_dir_270)
+        .separator()
+        .item(&item_rot_180)
+        .item(&item_flip_h)
+        .item(&item_flip_v)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let item_zoom_in = MenuItem::with_id(&app, id("zoom_in"), "放大 +10% (+)", can_transform, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_zoom_out = MenuItem::with_id(&app, id("zoom_out"), "缩小 -10% (-)", can_transform, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_op_100 = CheckMenuItemBuilder::with_id(id("opacity_100"), "不透明度 100%")
+        .checked((meta.opacity - 1.0).abs() < 0.05)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_op_80 = CheckMenuItemBuilder::with_id(id("opacity_80"), "不透明度 80%")
+        .checked((meta.opacity - 0.8).abs() < 0.05)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_op_60 = CheckMenuItemBuilder::with_id(id("opacity_60"), "不透明度 60%")
+        .checked((meta.opacity - 0.6).abs() < 0.05)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_op_40 = CheckMenuItemBuilder::with_id(id("opacity_40"), "不透明度 40%")
+        .checked((meta.opacity - 0.4).abs() < 0.05)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+
+    let view_submenu = SubmenuBuilder::new(
+        &app,
+        format!(
+            "缩放与透明度（{}% / {}%）",
+            (meta.scale * 100.0).round() as u32,
+            (meta.opacity * 100.0).round() as u32
+        ),
+    )
+    .item(&item_zoom_in)
+    .item(&item_zoom_out)
+    .separator()
+    .item(&item_op_100)
+    .item(&item_op_80)
+    .item(&item_op_60)
+    .item(&item_op_40)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let item_thumb = CheckMenuItemBuilder::with_id(id("toggle_thumbnail"), "缩略图模式 (M)")
+        .checked(meta.thumbnail_mode)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_lock = CheckMenuItemBuilder::with_id(id("toggle_lock"), "锁定位置与缩放 (L)")
+        .checked(meta.locked)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_gray = CheckMenuItemBuilder::with_id(id("toggle_grayscale"), "灰阶对比 (G)")
+        .checked(meta.grayscale)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_collapse = CheckMenuItemBuilder::with_id(id("toggle_collapse"), "折叠为标题条 (Space)")
+        .checked(meta.collapsed)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let item_ct = MenuItem::with_id(
+        &app,
+        id("enable_click_through"),
+        "开启鼠标穿透 (Ctrl+Shift+T 恢复)",
+        !meta.click_through,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_reset = MenuItem::with_id(&app, id("reset"), "恢复 100% 与原始方向 (0)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    let item_close = MenuItem::with_id(&app, id("close"), "关闭贴图 (Esc)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+
+    let mut builder = MenuBuilder::new(&app);
+    if let Some(ref copy_txt) = item_copy_text {
+        builder = builder.item(copy_txt);
+    }
+    let menu = builder
+        .item(&item_copy)
+        .item(&item_save)
+        .item(&item_beautify)
+        .item(&item_reannotate)
+        .item(&item_ocr)
+        .item(&item_qr)
+        .separator()
+        .item(&item_rot_cw)
+        .item(&item_rot_ccw)
+        .item(&rotate_submenu)
+        .item(&view_submenu)
+        .separator()
+        .item(&item_thumb)
+        .item(&item_lock)
+        .item(&item_gray)
+        .item(&item_collapse)
+        .item(&item_ct)
+        .separator()
+        .item(&item_reset)
+        .item(&item_close)
+        .build()
+        .map_err(|e| format!("构建系统右键菜单失败: {e}"))?;
+
+    win.popup_menu(&menu)
+        .map_err(|e| format!("弹出贴图右键菜单失败: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -804,5 +1075,19 @@ mod tests {
         assert_eq!(compute_pin_dimensions(600, 300, 1.0, 180), (600, 300));
         assert_eq!(compute_pin_dimensions(600, 300, 0.5, 270), (150, 300));
         assert_eq!(compute_pin_dimensions(600, 300, 1.0, -90), (300, 600));
+        // Small screenshots keep compact natural dimensions down to 44x32
+        assert_eq!(compute_pin_dimensions(60, 40, 1.0, 0), (60, 40));
+        assert_eq!(compute_pin_dimensions(60, 40, 1.0, 90), (44, 60));
+    }
+
+    #[test]
+    fn pin_context_menu_ids_round_trip_cleanly() {
+        let encoded = encode_pin_menu_id("pin_abc123", "set_rot_270");
+        assert_eq!(
+            decode_pin_menu_id(&encoded),
+            Some(("pin_abc123".to_string(), "set_rot_270".to_string()))
+        );
+        assert_eq!(decode_pin_menu_id("tray_capture"), None);
+        assert_eq!(decode_pin_menu_id("pinctx|only_one"), None);
     }
 }

@@ -8,6 +8,7 @@ pub mod http_range;
 pub mod license;
 pub mod pdf_export;
 pub mod pii_redact;
+pub mod pin_transform;
 pub mod qr_scan;
 pub mod smart_snap;
 pub mod stitch;
@@ -44,6 +45,9 @@ pub use pdf_export::{
     PdfPageGeometry, PdfPageInput, PdfPageSizeMode, A4_HEIGHT_PT, A4_WIDTH_PT, MAX_PDF_PAGES,
 };
 pub use pii_redact::{detect_pii_in_ocr_blocks, is_valid_cn_id_card, is_valid_luhn_card};
+pub use pin_transform::{
+    normalize_quarter_rotation, step_quarter_rotation, transform_rgba_pixels,
+};
 pub use qr_scan::{
     decode_qr_from_rgba, deduplicate_qr_items, is_safe_http_url, parse_qr_payload,
     parse_wifi_qr_payload, WifiQrInfo,

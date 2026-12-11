@@ -126,6 +126,11 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('clear_clipboard_entries');
     expect(invoked).toContain('open_clipboard_popup');
     expect(invoked).toContain('close_clipboard_popup');
+    // v1.4.2 Native OS Pin Context Menu, Small-Pin Responsive Chrome & 4-Direction Rotation
+    expect(invoked).toContain('show_pin_context_menu');
+    const pinSrc = readFileSync(resolve(__dirname, '../../views/PinWindowView.svelte'), 'utf8');
+    expect(pinSrc).toContain('showPinContextMenu');
+    expect(pinSrc).not.toContain('class="ctx-menu');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -183,7 +188,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.4.1');
+    expect(APP_VERSION).toBe('1.4.2');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

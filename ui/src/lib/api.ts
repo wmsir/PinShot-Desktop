@@ -521,6 +521,11 @@ export async function nudgePinPosition(
   return invoke<PinWindowMeta>('nudge_pin_position', { pinId, dx, dy });
 }
 
+export async function showPinContextMenu(pinId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('show_pin_context_menu', { pinId });
+}
+
 export async function setPinClickThrough(
   pinId: string,
   enabled: boolean

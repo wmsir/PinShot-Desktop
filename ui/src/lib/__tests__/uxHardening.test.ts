@@ -240,13 +240,14 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(proTabSrc).toContain('!e.isComposing && e.keyCode !== 229 && e.key === \'Enter\' && submitClaimCode()');
   });
 
-  it('guards PinWindowView text selection, Ctrl+C selection preservation, and scrollable clamped ctx-menu', () => {
+  it('guards PinWindowView text selection, Ctrl+C selection preservation, native OS context menu & 4-direction rotation', () => {
     const pinSrc = readFileSync(resolve(__dirname, '../../views/PinWindowView.svelte'), 'utf8');
 
     expect(pinSrc).toContain('meta.isTextCard && selectedText');
-    expect(pinSrc).toContain('max-height: calc(100% - 8px);');
-    expect(pinSrc).toContain('overflow-y: auto;');
-    expect(pinSrc).toContain('Math.min(340, Math.max(80, window.innerHeight - 8))');
+    expect(pinSrc).toContain('showPinContextMenu');
+    expect(pinSrc).toContain('computePinChromeMode');
+    expect(pinSrc).toContain('computePinMediaGeometry');
+    expect(pinSrc).not.toContain('class="ctx-menu');
   });
 
   it('guards OcrResultView, PinManagerTab, SettingsTab, and VideoPreviewView against IME, focus, IPC spam, and stale segment bugs', () => {

@@ -784,6 +784,9 @@ pub fn run() {
             app.manage(state);
 
             let _ = setup_system_tray(app.handle());
+            app.on_menu_event(|handle, event| {
+                commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
+            });
             let _ = windows::prewarm_overlay_window(app.handle());
             let _ = windows::prewarm_toast_window(app.handle());
             let _ = windows::prewarm_scroll_hud_window(app.handle());
@@ -896,6 +899,7 @@ pub fn run() {
             commands::pin::pin_frame,
             commands::pin::update_pin_transform,
             commands::pin::nudge_pin_position,
+            commands::pin::show_pin_context_menu,
             commands::pin::set_pin_click_through,
             commands::pin::clear_all_pin_click_through,
             commands::pin::toggle_all_pins_visibility,

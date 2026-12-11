@@ -591,13 +591,48 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
     if exclude_self {
         apply_window_capture_exclusion(&win, true);
     }
-    let _ = win.set_size(PhysicalSize::new(meta.width.max(80), meta.height.max(60)));
+    let _ = win.set_size(PhysicalSize::new(meta.width.max(44), meta.height.max(32)));
     let _ = win.set_position(PhysicalPosition::new(meta.x, meta.y));
     if meta.click_through {
         let _ = win.set_ignore_cursor_events(true);
     }
     show_pin_window_if_allowed(app, &win, &meta.window_label);
     Ok(win)
+}
+
+/// Computes the top-left physical position that preserves a window's center when resizing
+/// (e.g., 90°/270° rotation swapping width and height, or zooming) and optionally clamps it
+/// within the target monitor's physical bounds so rotated pins never jump off-screen.
+pub fn compute_centered_resized_position(
+    old_x: i32,
+    old_y: i32,
+    old_w: u32,
+    old_h: u32,
+    new_w: u32,
+    new_h: u32,
+    monitor_bounds: Option<(i32, i32, u32, u32)>,
+) -> (i32, i32) {
+    let dw = (i64::from(new_w) - i64::from(old_w)) / 2;
+    let dh = (i64::from(new_h) - i64::from(old_h)) / 2;
+    let mut nx = (i64::from(old_x) - dw).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let mut ny = (i64::from(old_y) - dh).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+
+    if let Some((mx, my, mw, mh)) = monitor_bounds {
+        let margin = 8i32;
+        let max_x = mx
+            .saturating_add(mw as i32)
+            .saturating_sub(new_w as i32)
+            .saturating_sub(margin)
+            .max(mx.saturating_add(margin));
+        let max_y = my
+            .saturating_add(mh as i32)
+            .saturating_sub(new_h as i32)
+            .saturating_sub(margin)
+            .max(my.saturating_add(margin));
+        nx = nx.clamp(mx.saturating_add(margin), max_x);
+        ny = ny.clamp(my.saturating_add(margin), max_y);
+    }
+    (nx, ny)
 }
 
 pub fn update_pin_window_geometry(app: &AppHandle, meta: &PinWindowMeta) {
@@ -607,7 +642,30 @@ pub fn update_pin_window_geometry(app: &AppHandle, meta: &PinWindowMeta) {
         } else if meta.thumbnail_mode {
             let _ = win.set_size(LogicalSize::new(96.0, 96.0));
         } else {
-            let _ = win.set_size(PhysicalSize::new(meta.width.max(80), meta.height.max(60)));
+            let target_w = meta.width.max(44);
+            let target_h = meta.height.max(32);
+            let old_pos = win.outer_position().ok();
+            let old_size = win.outer_size().ok();
+            let mon_bounds = win.current_monitor().ok().flatten().map(|m| {
+                let p = m.position();
+                let s = m.size();
+                (p.x, p.y, s.width, s.height)
+            });
+            let _ = win.set_size(PhysicalSize::new(target_w, target_h));
+            if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+                if sz.width != target_w || sz.height != target_h {
+                    let (nx, ny) = compute_centered_resized_position(
+                        pos.x,
+                        pos.y,
+                        sz.width,
+                        sz.height,
+                        target_w,
+                        target_h,
+                        mon_bounds,
+                    );
+                    let _ = win.set_position(PhysicalPosition::new(nx, ny));
+                }
+            }
         }
         let _ = win.set_ignore_cursor_events(meta.click_through);
         let _ = app.emit("pin-updated", meta);
@@ -1486,5 +1544,33 @@ mod tests {
             },
             &qhd,
         ));
+    }
+
+    #[test]
+    fn centered_resized_position_keeps_center_and_clamps_to_monitor() {
+        assert_eq!(
+            compute_centered_resized_position(
+                400,
+                400,
+                600,
+                200,
+                200,
+                600,
+                Some((0, 0, 1920, 1080))
+            ),
+            (600, 200)
+        );
+        assert_eq!(
+            compute_centered_resized_position(
+                400,
+                20,
+                600,
+                200,
+                200,
+                600,
+                Some((0, 0, 1920, 1080))
+            ),
+            (600, 8)
+        );
     }
 }
