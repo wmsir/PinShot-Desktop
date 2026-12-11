@@ -58,8 +58,8 @@ jobs:
             label: Linux x64
           - os: windows-latest
             label: Windows x64
-          - os: macos-latest
-            label: macOS arm64
+          - os: macos-15-intel
+            label: macOS x64
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '12.0'

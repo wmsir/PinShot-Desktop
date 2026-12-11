@@ -213,7 +213,7 @@ jobs:
   build-macos:
     name: Build macOS (arm64 + x64 DMG)
     needs: verify
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
