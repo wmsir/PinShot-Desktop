@@ -63,7 +63,7 @@ pub fn detect_color_hex_from_text(raw: &str) -> Option<String> {
         if (hex_body.len() == 6 || hex_body.len() == 8)
             && hex_body.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            return Some(format!("#{}", &hex_body[..6].to_ascii_uppercase()));
+            return Some(format!("#{}", hex_body[..6].to_ascii_uppercase()));
         }
         return None;
     }
