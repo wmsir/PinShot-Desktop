@@ -14,7 +14,8 @@
     "paywall",
     "toast",
     "recording-border",
-    "clipboard-popup"
+    "clipboard-popup",
+    "teleprompter"
   ],
   "permissions": [
     "core:default",

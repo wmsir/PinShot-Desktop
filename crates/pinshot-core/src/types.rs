@@ -124,6 +124,7 @@ pub enum ColorCopyFormat {
     HexNoHash,
     Rgb,
     Hsl,
+    Tailwind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -156,6 +157,8 @@ pub enum AnnotationTool {
     Blur,
     Spotlight,
     Ruler,
+    Loupe,
+    Eraser,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +288,10 @@ pub enum VideoTranscodeProfile {
     Compact720pH264,
     Hevc1080pH265,
     Balanced1080pH264,
+    #[serde(rename = "target_5mb_h264")]
+    Target5MbH264,
+    #[serde(rename = "target_10mb_h264")]
+    Target10MbH264,
     FfmpegWebmVp9,
     FfmpegAudioMp3,
 }
@@ -640,6 +647,7 @@ pub enum PiiCategory {
     Email,
     Ipv4,
     ApiToken,
+    Amount,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -761,6 +769,21 @@ impl Default for WatermarkConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum BeautifyAspectRatio {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "16:9")]
+    Ratio16x9,
+    #[serde(rename = "4:3")]
+    Ratio4x3,
+    #[serde(rename = "3:4")]
+    Ratio3x4,
+    #[serde(rename = "1:1")]
+    Ratio1x1,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BeautifyConfig {
@@ -773,6 +796,10 @@ pub struct BeautifyConfig {
     pub gradient_start: String,
     pub gradient_end: String,
     pub angle_deg: f32,
+    #[serde(default)]
+    pub aspect_ratio: BeautifyAspectRatio,
+    #[serde(default)]
+    pub auto_edge_gradient: bool,
     pub watermark: WatermarkConfig,
 }
 
@@ -788,6 +815,8 @@ impl Default for BeautifyConfig {
             gradient_start: "#38BDF8".to_string(),
             gradient_end: "#2563EB".to_string(),
             angle_deg: 135.0,
+            aspect_ratio: BeautifyAspectRatio::Auto,
+            auto_edge_gradient: false,
             watermark: WatermarkConfig::default(),
         }
     }
@@ -1171,6 +1200,8 @@ pub enum HotkeyAction {
     PinClipboard,
     ToggleAllPins,
     ClipboardHistory,
+    PasteStackNext,
+    ToggleTeleprompter,
     ScrollCapture,
     OcrCapture,
     RecordScreen,
@@ -1233,6 +1264,20 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::ClipboardHistory,
             label: "剪贴板历史面板".to_string(),
             shortcut: "CommandOrControl+Shift+V".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::PasteStackNext,
+            label: "队列顺序粘贴下一条".to_string(),
+            shortcut: "CommandOrControl+Alt+V".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ToggleTeleprompter,
+            label: "录屏隐形提词器".to_string(),
+            shortcut: "CommandOrControl+Shift+P".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1341,6 +1386,24 @@ fn default_clipboard_max_items_u32() -> u32 {
     200
 }
 
+fn default_clipboard_sensitive_burn_secs() -> u32 {
+    300
+}
+
+pub fn default_clipboard_ignored_apps() -> Vec<String> {
+    vec![
+        "1Password".to_string(),
+        "Bitwarden".to_string(),
+        "KeePass".to_string(),
+        "KeePassXC".to_string(),
+        "LastPass".to_string(),
+        "Dashlane".to_string(),
+        "Enpass".to_string(),
+        "RockVault".to_string(),
+        "Keychain Access".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardItemKind {
@@ -1350,6 +1413,21 @@ pub enum ClipboardItemKind {
     Color,
     Code,
     Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardTextTransform {
+    PlainText,
+    PdfMergeLines,
+    JsonPretty,
+    JsonMinify,
+    RemoveEmptyLines,
+    Uppercase,
+    Lowercase,
+    Base64Decode,
+    Base64Encode,
+    TimestampConvert,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1370,6 +1448,18 @@ pub struct ClipboardEntry {
     pub line_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_hex: Option<String>,
+    #[serde(default)]
+    pub source_app: String,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub ocr_text: String,
+    #[serde(default)]
+    pub is_sensitive: bool,
+    #[serde(default)]
+    pub sensitive_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
     pub pinned: bool,
     pub note: String,
     pub created_at: u64,
@@ -1385,6 +1475,26 @@ pub struct ClipboardMonitorStatus {
     pub total_items: usize,
     pub pinned_items: usize,
     pub max_items: u32,
+    #[serde(default)]
+    pub queue_mode: bool,
+    #[serde(default)]
+    pub queue_length: usize,
+    #[serde(default)]
+    pub auto_burn_seconds: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StagingShelfItem {
+    pub id: String,
+    pub kind: String, // "image" | "video" | "text" | "file"
+    pub title: String,
+    pub subtitle: String,
+    pub frame_id: String,
+    pub file_path: String,
+    pub text_content: String,
+    pub byte_size: u64,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1508,6 +1618,14 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub clipboard_capture_images: bool,
     #[serde(default = "default_true")]
+    pub clipboard_auto_ocr_images: bool,
+    #[serde(default = "default_clipboard_sensitive_burn_secs")]
+    pub clipboard_sensitive_auto_burn_secs: u32,
+    #[serde(default = "default_clipboard_ignored_apps")]
+    pub clipboard_ignored_apps: Vec<String>,
+    #[serde(default)]
+    pub hdr_tone_mapping_enabled: bool,
+    #[serde(default = "default_true")]
     pub show_crosshair_guides: bool,
 }
 
@@ -1561,6 +1679,10 @@ impl Default for AppSettings {
             clipboard_history_enabled: true,
             clipboard_max_items: default_clipboard_max_items_u32(),
             clipboard_capture_images: true,
+            clipboard_auto_ocr_images: true,
+            clipboard_sensitive_auto_burn_secs: default_clipboard_sensitive_burn_secs(),
+            clipboard_ignored_apps: default_clipboard_ignored_apps(),
+            hdr_tone_mapping_enabled: false,
             show_crosshair_guides: true,
         }
     }
@@ -1840,7 +1962,7 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
             "\"record_region\""
         );
-        assert_eq!(default_hotkeys().len(), 14);
+        assert_eq!(default_hotkeys().len(), 16);
         assert!(legacy_v105.clipboard_history_enabled);
         assert_eq!(legacy_v105.clipboard_max_items, 200);
         assert!(legacy_v105.clipboard_capture_images);
@@ -2412,5 +2534,50 @@ mod tests {
                 .expect("roundtrip AccountLicenseSummary"),
             lic
         );
+    }
+
+    #[test]
+    fn v150_clipboard_beautify_media_and_shelf_dtos_roundtrip() {
+        assert_eq!(
+            serde_json::to_string(&ColorCopyFormat::Tailwind).unwrap(),
+            "\"tailwind\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AnnotationTool::Loupe).unwrap(),
+            "\"loupe\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AnnotationTool::Eraser).unwrap(),
+            "\"eraser\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PiiCategory::Amount).unwrap(),
+            "\"amount\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VideoTranscodeProfile::Target5MbH264).unwrap(),
+            "\"target_5mb_h264\""
+        );
+        assert_eq!(
+            serde_json::to_string(&VideoTranscodeProfile::Target10MbH264).unwrap(),
+            "\"target_10mb_h264\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BeautifyAspectRatio::Ratio3x4).unwrap(),
+            "\"3:4\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::PasteStackNext).unwrap(),
+            "\"paste_stack_next\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::ToggleTeleprompter).unwrap(),
+            "\"toggle_teleprompter\""
+        );
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.5");
+        assert!(legacy.clipboard_auto_ocr_images);
+        assert_eq!(legacy.clipboard_sensitive_auto_burn_secs, 300);
+        assert!(!legacy.clipboard_ignored_apps.is_empty());
+        assert!(!legacy.hdr_tone_mapping_enabled);
     }
 }

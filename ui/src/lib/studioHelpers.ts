@@ -86,6 +86,8 @@ export const DEFAULT_TOOL_STYLES: Readonly<Record<string, ToolStyleValue>> = {
   blur: { color: '#111827', strokeWidth: 6 },
   spotlight: { color: '#FFFFFF', strokeWidth: 2 },
   ruler: { color: '#0EA5E9', strokeWidth: 2 },
+  loupe: { color: '#0EA5E9', strokeWidth: 3 },
+  eraser: { color: '#FFFFFF', strokeWidth: 4 },
 };
 
 function clampStrokeWidth(width: number): number {

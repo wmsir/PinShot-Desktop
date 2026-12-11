@@ -256,6 +256,12 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
             HotkeyAction::ClipboardHistory => {
                 let _ = windows::toggle_clipboard_popup_window(&app_owned);
             }
+            HotkeyAction::PasteStackNext => {
+                let _ = commands::clipboard::pop_paste_stack_next(app_owned.clone(), state).await;
+            }
+            HotkeyAction::ToggleTeleprompter => {
+                let _ = windows::toggle_teleprompter_window(&app_owned);
+            }
         }
     });
 }
@@ -317,6 +323,22 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let item_paste_stack = MenuItem::with_id(
+        app,
+        "tray_paste_stack",
+        "队列粘贴下一条 (Ctrl+Alt+V)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_teleprompter = MenuItem::with_id(
+        app,
+        "tray_teleprompter",
+        "录屏隐形提词器 (Ctrl+Shift+P)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_scroll =
         MenuItem::with_id(app, "tray_scroll", "滚动长截图 (Ctrl+Shift+L)", true, None::<&str>)
             .map_err(|e| e.to_string())?;
@@ -368,6 +390,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_pin)
         .item(&item_toggle_pins)
         .item(&item_clipboard)
+        .item(&item_paste_stack)
+        .item(&item_teleprompter)
         .item(&item_scroll)
         .item(&item_ocr)
         .separator()
@@ -408,6 +432,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
             "tray_toggle_pins" => dispatch_hotkey_action(handle, HotkeyAction::ToggleAllPins),
             "tray_clipboard" => dispatch_hotkey_action(handle, HotkeyAction::ClipboardHistory),
+            "tray_paste_stack" => dispatch_hotkey_action(handle, HotkeyAction::PasteStackNext),
+            "tray_teleprompter" => dispatch_hotkey_action(handle, HotkeyAction::ToggleTeleprompter),
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
             "tray_record_full" => dispatch_record_direct(handle, false),
@@ -912,11 +938,19 @@ pub fn run() {
             commands::pin::create_pin_group,
             commands::pin::assign_pin_to_group,
             commands::pin::toggle_pin_group_visibility,
-            // Clipboard Manager
+            // Clipboard Manager, Paste Stack, Teleprompter & Staging Shelf
             commands::clipboard::list_clipboard_entries,
             commands::clipboard::get_clipboard_status,
             commands::clipboard::set_clipboard_paused,
+            commands::clipboard::set_clipboard_queue_mode,
+            commands::clipboard::get_clipboard_queue,
+            commands::clipboard::enqueue_clipboard_entries,
+            commands::clipboard::remove_clipboard_queue_item,
+            commands::clipboard::clear_clipboard_queue,
+            commands::clipboard::pop_paste_stack_next,
             commands::clipboard::copy_clipboard_entry,
+            commands::clipboard::transform_and_copy_clipboard_entry,
+            commands::clipboard::merge_copy_clipboard_entries,
             commands::clipboard::pin_clipboard_entry,
             commands::clipboard::re_annotate_clipboard_entry,
             commands::clipboard::toggle_clipboard_entry_pinned,
@@ -926,6 +960,14 @@ pub fn run() {
             commands::clipboard::clear_clipboard_entries,
             commands::clipboard::open_clipboard_popup,
             commands::clipboard::close_clipboard_popup,
+            commands::clipboard::open_teleprompter_with_text,
+            commands::clipboard::get_teleprompter_text,
+            commands::clipboard::set_teleprompter_text,
+            commands::clipboard::close_teleprompter_window,
+            commands::clipboard::list_staging_shelf,
+            commands::clipboard::add_to_staging_shelf,
+            commands::clipboard::remove_from_staging_shelf,
+            commands::clipboard::clear_staging_shelf,
             // Media (Scroll, GIF, Native Hardware Recording, Video Studio, Optional FFmpeg Plugin)
             commands::media::start_scroll_capture,
             commands::media::get_scroll_progress,
@@ -949,6 +991,7 @@ pub fn run() {
             commands::media::export_active_video_raw,
             commands::media::extract_active_video_cover,
             commands::media::extract_video_cover_at,
+            commands::media::extract_video_sop_frames,
             commands::media::transcode_active_video,
             commands::media::convert_active_video_to_gif,
             commands::media::convert_video_segment_to_gif,

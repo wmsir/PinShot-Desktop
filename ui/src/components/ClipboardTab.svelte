@@ -1,11 +1,33 @@
 <script lang="ts">
-  import { formatFileSize, type ClipboardEntry, type ClipboardItemKind, type ClipboardMonitorStatus } from '../lib/types';
+  import {
+    formatFileSize,
+    type ClipboardEntry,
+    type ClipboardItemKind,
+    type ClipboardMonitorStatus,
+    type ClipboardTextTransform,
+  } from '../lib/types';
 
   interface Props {
     entries: ClipboardEntry[];
+    queueItems?: ClipboardEntry[];
     status: ClipboardMonitorStatus;
     frameUrl: (id: string) => string;
+    onSearch?: (params: {
+      query?: string;
+      kind?: ClipboardItemKind | null;
+      pinnedOnly?: boolean;
+      sourceApp?: string | null;
+    }) => Promise<ClipboardEntry[]>;
     onCopy: (entry: ClipboardEntry, plainText?: boolean) => void;
+    onTransformCopy?: (entry: ClipboardEntry, transform: ClipboardTextTransform) => void;
+    onMergeCopy?: (entryIds: string[], separator: string) => void;
+    onToggleQueueMode?: (enabled: boolean) => void;
+    onEnqueueEntries?: (entryIds: string[]) => void;
+    onRemoveQueueItem?: (entryId: string) => void;
+    onClearQueue?: () => void;
+    onPopQueueNext?: () => void;
+    onSendToTeleprompter?: (entry: ClipboardEntry) => void;
+    onAddToShelf?: (entry: ClipboardEntry) => void;
     onPin: (entry: ClipboardEntry) => void;
     onReAnnotate: (entry: ClipboardEntry) => void;
     onTogglePinned: (entry: ClipboardEntry) => void;
@@ -20,9 +42,20 @@
 
   let {
     entries,
+    queueItems = [],
     status,
     frameUrl,
+    onSearch,
     onCopy,
+    onTransformCopy,
+    onMergeCopy,
+    onToggleQueueMode,
+    onEnqueueEntries,
+    onRemoveQueueItem,
+    onClearQueue,
+    onPopQueueNext,
+    onSendToTeleprompter,
+    onAddToShelf,
     onPin,
     onReAnnotate,
     onTogglePinned,
@@ -37,6 +70,7 @@
 
   let searchQuery = $state('');
   let kindFilter = $state<ClipboardItemKind | 'all'>('all');
+  let sourceAppFilter = $state('');
   let pinnedOnly = $state(false);
   let showAddForm = $state(false);
   let newSnippetText = $state('');
@@ -45,6 +79,78 @@
   let editingId = $state<string | null>(null);
   let editNoteDraft = $state('');
   let editTextDraft = $state('');
+  let selectedIds = $state<string[]>([]);
+  let openCleanerId = $state<string | null>(null);
+  let revealedIds = $state<Record<string, boolean>>({});
+  let remoteFiltered = $state<ClipboardEntry[] | null>(null);
+  let searchSeq = 0;
+
+  const TEXT_TRANSFORMS: Array<{ id: ClipboardTextTransform; label: string }> = [
+    { id: 'pdf_merge_lines', label: 'PDF 去断行' },
+    { id: 'json_pretty', label: 'JSON 美化' },
+    { id: 'json_minify', label: 'JSON 压缩' },
+    { id: 'remove_empty_lines', label: '去除空行' },
+    { id: 'base64_decode', label: 'Base64 解码' },
+    { id: 'base64_encode', label: 'Base64 编码' },
+    { id: 'timestamp_convert', label: '时间戳互转' },
+    { id: 'uppercase', label: '转大写' },
+    { id: 'lowercase', label: '转小写' },
+  ];
+
+  const SNIPPET_VARS = ['{{date}}', '{{time}}', '{{datetime}}', '{{weekday}}'];
+
+  const sourceApps = $derived.by(() => {
+    const set = new Set<string>();
+    for (const item of entries) {
+      if (item.sourceApp && item.sourceApp.trim()) {
+        set.add(item.sourceApp.trim());
+      }
+    }
+    return Array.from(set).sort();
+  });
+
+  $effect(() => {
+    const q = searchQuery.trim();
+    const k = kindFilter;
+    const p = pinnedOnly;
+    const src = sourceAppFilter;
+    void entries.length;
+    if (!onSearch || (!q && !src)) {
+      remoteFiltered = null;
+      return;
+    }
+    const seq = ++searchSeq;
+    const timer = setTimeout(() => {
+      void onSearch({
+        query: q,
+        kind: k === 'all' ? null : k,
+        pinnedOnly: p,
+        sourceApp: src || null,
+      })
+        .then((res) => {
+          if (seq === searchSeq) remoteFiltered = res;
+        })
+        .catch(() => {
+          if (seq === searchSeq) remoteFiltered = null;
+        });
+    }, 100);
+    return () => clearTimeout(timer);
+  });
+
+  function toggleSelected(id: string): void {
+    if (selectedIds.includes(id)) {
+      selectedIds = selectedIds.filter((x) => x !== id);
+    } else {
+      selectedIds = [...selectedIds, id];
+    }
+  }
+
+  function formatRemainingBurn(expiresAt?: number | null): string {
+    if (!expiresAt) return '';
+    const remSec = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    if (remSec < 60) return `${remSec}秒后焚毁`;
+    return `${Math.ceil(remSec / 60)}分钟后焚毁`;
+  }
 
   const KIND_CHIPS: Array<{ id: ClipboardItemKind | 'all'; label: string }> = [
     { id: 'all', label: '全部' },
@@ -64,6 +170,9 @@
   };
 
   const filteredEntries = $derived.by(() => {
+    if (remoteFiltered !== null) {
+      return remoteFiltered;
+    }
     const terms = searchQuery
       .trim()
       .toLowerCase()
@@ -72,8 +181,11 @@
     return entries.filter((item) => {
       if (pinnedOnly && !item.pinned) return false;
       if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
+      if (sourceAppFilter && (item.sourceApp ?? '').toLowerCase() !== sourceAppFilter.toLowerCase()) {
+        return false;
+      }
       if (terms.length === 0) return true;
-      const hay = `${item.textContent} ${item.previewText} ${item.note} ${item.colorHex ?? ''}`.toLowerCase();
+      const hay = `${item.textContent} ${item.previewText} ${item.note} ${item.colorHex ?? ''} ${item.ocrText ?? ''} ${item.sourceApp ?? ''}`.toLowerCase();
       return terms.every((t) => hay.includes(t));
     });
   });
@@ -180,7 +292,77 @@
       <span>共 {status.totalItems} / {status.maxItems} 条</span>
       <span>·</span>
       <span>★ 收藏 {status.pinnedItems} 条</span>
+      {#if (status.autoBurnSeconds ?? 0) > 0}
+        <span>·</span>
+        <span>🔒 敏感 {Math.round((status.autoBurnSeconds ?? 300) / 60)}分焚毁</span>
+      {/if}
     </div>
+  </div>
+
+  <!-- Paste Stack (FIFO Sequential Queue Paste) Bar -->
+  <div class="queue-strip card" class:queue-active={Boolean(status.queueMode)}>
+    <div class="queue-top">
+      <div class="queue-left">
+        <strong>⚡ 队列顺序粘贴（Paste Stack）</strong>
+        <span class="queue-desc">
+          {status.queueMode
+            ? '录制中：每次 Ctrl+C 自动入队，切到目标表格连续按 Ctrl+Alt+V 依次吐出'
+            : '一次性复制多个字段，按 Ctrl+Alt+V 先进先出依次填入表单，告别反复切屏'}
+        </span>
+      </div>
+      <div class="queue-btns">
+        {#if onToggleQueueMode}
+          <button
+            type="button"
+            class="btn btn-sm {status.queueMode ? 'btn-primary' : 'btn-secondary'}"
+            aria-label={status.queueMode ? '关闭队列自动入队模式' : '开启队列顺序粘贴自动入队模式'}
+            onclick={() => onToggleQueueMode(!status.queueMode)}
+          >
+            {status.queueMode ? '● 队列录制中' : '开启队列录制'}
+          </button>
+        {/if}
+        {#if onPopQueueNext && queueItems.length > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            aria-label="弹出队列下一条到剪贴板"
+            onclick={onPopQueueNext}
+          >
+            ⚡ 出队下一条 ({queueItems.length})
+          </button>
+        {/if}
+        {#if onClearQueue && queueItems.length > 0}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="清空当前粘贴队列"
+            onclick={onClearQueue}
+          >
+            清空队列
+          </button>
+        {/if}
+      </div>
+    </div>
+    {#if queueItems.length > 0}
+      <div class="queue-chips">
+        {#each queueItems as qi, idx (qi.id)}
+          <span class="q-chip">
+            <span class="q-idx mono">{idx + 1}</span>
+            <span class="q-txt">{qi.kind === 'image' ? `[图 ${qi.imageWidth}×${qi.imageHeight}]` : qi.previewText.slice(0, 26)}</span>
+            {#if onRemoveQueueItem}
+              <button
+                type="button"
+                class="q-del"
+                aria-label={`从粘贴队列移除第 ${idx + 1} 项`}
+                onclick={() => onRemoveQueueItem(qi.id)}
+              >
+                ✕
+              </button>
+            {/if}
+          </span>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   <!-- Add Manual Snippet Form -->
@@ -201,9 +383,22 @@
         class="snippet-textarea"
         rows={3}
         bind:value={newSnippetText}
-        placeholder="输入常用回复、邮箱、命令、色值或代码模板…"
+        placeholder={'输入常用回复、邮箱、命令、色值或代码模板…支持动态变量如 {{date}} {{time}} {{weekday}}'}
         aria-label="输入常用片段正文内容"
       ></textarea>
+      <div class="var-chips">
+        <span class="var-hint">插入动态变量：</span>
+        {#each SNIPPET_VARS as v (v)}
+          <button
+            type="button"
+            class="var-btn mono"
+            aria-label={`插入动态变量 ${v}`}
+            onclick={() => (newSnippetText = `${newSnippetText}${v}`)}
+          >
+            {v}
+          </button>
+        {/each}
+      </div>
       <div class="add-form-foot">
         <input
           type="text"
@@ -239,7 +434,7 @@
       type="search"
       class="search-input"
       bind:value={searchQuery}
-      placeholder="搜索剪贴板正文、备注标签或色值（支持多关键词空格分词）…"
+      placeholder="搜正文/备注/图片内 OCR 文字，支持中文拼音首字母（如 sfz 身份证、yhk 银行卡）…"
       aria-label="搜索剪贴板历史记录"
     />
     <div class="filter-chips" role="group" aria-label="按类型筛选剪贴板记录">
@@ -265,8 +460,73 @@
       >
         ★ 仅看收藏
       </button>
+      {#if sourceApps.length > 0}
+        <select
+          class="src-select"
+          bind:value={sourceAppFilter}
+          aria-label="按复制来源应用筛选剪贴板记录"
+        >
+          <option value="">全部来源应用</option>
+          {#each sourceApps as appName (appName)}
+            <option value={appName}>来自 {appName}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
   </div>
+
+  {#if selectedIds.length > 0}
+    <div class="bulk-bar card" role="region" aria-label="批量操作选中剪贴板条目">
+      <strong class="mono">已选 {selectedIds.length} 条</strong>
+      <div class="bulk-btns">
+        {#if onMergeCopy}
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            aria-label="将选中文本按换行符合并复制"
+            onclick={() => {
+              onMergeCopy(selectedIds, '\n');
+              selectedIds = [];
+            }}
+          >
+            合并复制 (换行)
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="将选中文本按逗号合并复制"
+            onclick={() => {
+              onMergeCopy(selectedIds, ', ');
+              selectedIds = [];
+            }}
+          >
+            合并复制 (逗号)
+          </button>
+        {/if}
+        {#if onEnqueueEntries}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="将选中条目按顺序加入粘贴队列"
+            onclick={() => {
+              onEnqueueEntries(selectedIds);
+              selectedIds = [];
+            }}
+          >
+            ⚡ 批量入队
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="取消多选状态"
+          onclick={() => (selectedIds = [])}
+        >
+          取消选择
+        </button>
+      </div>
+    </div>
+  {/if}
 
   <!-- Entries List -->
   {#if filteredEntries.length === 0}
@@ -285,9 +545,31 @@
         <article class="card entry-card" class:is-pinned={entry.pinned}>
           <div class="entry-top">
             <div class="entry-badges">
+              <input
+                type="checkbox"
+                checked={selectedIds.includes(entry.id)}
+                aria-label={`多选此剪贴板条目：${entry.previewText.slice(0, 20)}`}
+                onchange={() => toggleSelected(entry.id)}
+              />
               <span class="kind-badge kind-{entry.kind}">{KIND_LABELS[entry.kind]}</span>
               {#if entry.pinned}
                 <span class="pin-badge">★ 收藏</span>
+              {/if}
+              {#if entry.sourceApp}
+                <span class="src-badge" title={entry.sourceTitle || entry.sourceApp}>
+                  来源：{entry.sourceApp}
+                </span>
+              {/if}
+              {#if entry.kind === 'image' && entry.ocrText}
+                <span class="ocr-badge" title={entry.ocrText}>文 OCR 已索引</span>
+              {/if}
+              {#if entry.isSensitive}
+                <span class="sens-badge">
+                  🔒 {entry.sensitiveLabel || '敏感内容'}
+                  {#if entry.expiresAt}
+                    · {formatRemainingBurn(entry.expiresAt)}
+                  {/if}
+                </span>
               {/if}
               {#if entry.note}
                 <span class="note-badge">{entry.note}</span>
@@ -366,10 +648,28 @@
               </div>
             </div>
           {:else if entry.kind === 'code'}
-            <pre class="code-preview mono selectable">{entry.previewText}</pre>
+            <pre class="code-preview mono selectable">{entry.isSensitive && !revealedIds[entry.id] ? entry.previewText : entry.textContent}</pre>
           {:else}
             <div class="text-preview selectable" class:link-preview={entry.kind === 'link'}>
-              {entry.previewText}
+              {entry.isSensitive && !revealedIds[entry.id] ? entry.previewText : entry.textContent}
+            </div>
+          {/if}
+
+          {#if entry.kind !== 'image' && openCleanerId === entry.id && onTransformCopy}
+            <div class="cleaner-drawer">
+              {#each TEXT_TRANSFORMS as tf (tf.id)}
+                <button
+                  type="button"
+                  class="var-btn"
+                  aria-label={`执行 ${tf.label} 并复制到剪贴板`}
+                  onclick={() => {
+                    onTransformCopy(entry, tf.id);
+                    openCleanerId = null;
+                  }}
+                >
+                  {tf.label}
+                </button>
+              {/each}
             </div>
           {/if}
 
@@ -390,6 +690,60 @@
                 onclick={() => onCopy(entry, true)}
               >
                 纯文本
+              </button>
+              {#if entry.isSensitive}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label={revealedIds[entry.id] ? '重新遮罩敏感内容' : '临时明文查看敏感内容'}
+                  onclick={() =>
+                    (revealedIds = { ...revealedIds, [entry.id]: !revealedIds[entry.id] })}
+                >
+                  {revealedIds[entry.id] ? '🙈 遮罩' : '👁 明文'}
+                </button>
+              {/if}
+              {#if onTransformCopy}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="展开文本清洗与格式转换工具"
+                  onclick={() => (openCleanerId = openCleanerId === entry.id ? null : entry.id)}
+                >
+                  🧹 清洗
+                </button>
+              {/if}
+              {#if onSendToTeleprompter}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  title="送入录屏隐形悬浮提词器（仅自己可见，不入视频）"
+                  aria-label="将此文本送入录屏隐形提词器"
+                  onclick={() => onSendToTeleprompter(entry)}
+                >
+                  🎬 提词
+                </button>
+              {/if}
+            {/if}
+            {#if onEnqueueEntries}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                title="加入粘贴队列，按 Ctrl+Alt+V 依次出队"
+                aria-label="将此条目加入顺序粘贴队列"
+                onclick={() => onEnqueueEntries([entry.id])}
+              >
+                +入队
+              </button>
+            {/if}
+            {#if onAddToShelf}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                title="放入中转暂存篮"
+                aria-label="将此条目放入中转暂存篮"
+                onclick={() => onAddToShelf(entry)}
+              >
+                🧺 暂存
               </button>
             {/if}
             <button
@@ -828,5 +1182,159 @@
     flex-wrap: wrap;
     padding-top: 4px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .queue-strip {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .queue-strip.queue-active {
+    border-color: var(--status-success);
+    background: color-mix(in srgb, var(--status-success) 6%, var(--bg-card));
+  }
+
+  .queue-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .queue-left {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.5px;
+  }
+
+  .queue-desc {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .queue-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .queue-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .q-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 99px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+  }
+
+  .q-idx {
+    font-weight: 700;
+    color: var(--brand-text);
+  }
+
+  .q-del {
+    color: var(--text-tertiary);
+    font-size: 10.5px;
+  }
+
+  .q-del:hover {
+    color: var(--status-danger);
+  }
+
+  .var-chips,
+  .cleaner-drawer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .var-hint {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .var-btn {
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .var-btn:hover {
+    border-color: var(--brand-primary);
+    color: var(--brand-text);
+  }
+
+  .src-select {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .bulk-bar {
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    border-color: var(--brand-primary);
+  }
+
+  .bulk-btns {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .src-badge {
+    padding: 1px 7px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ocr-badge {
+    padding: 1px 7px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: rgba(14, 165, 233, 0.14);
+    color: #0284c7;
+    font-weight: 600;
+  }
+
+  .sens-badge {
+    padding: 1px 7px;
+    border-radius: 99px;
+    font-size: 11px;
+    background: rgba(239, 68, 68, 0.14);
+    color: #dc2626;
+    font-weight: 600;
   }
 </style>

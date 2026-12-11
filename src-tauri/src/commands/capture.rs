@@ -1,10 +1,11 @@
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    decode_qr_from_rgba, detect_smart_snap_regions, format_export_file_name,
-    render_beautified_rgba, AppSettings, BeautifyConfig, CaptureHistoryKind, CaptureMode,
-    CaptureSessionData, ColorSwatchItem, CornerToastPayload, DisplayTargetInfo, ImageExportFormat,
-    LastCaptureRegion, PinWindowMeta, PixelColorSample, ProFeatureKey, RectArea,
+    apply_hdr_soft_tone_map_rgba, decode_qr_from_rgba, detect_smart_snap_regions,
+    format_export_file_name, render_beautified_rgba, AppSettings, BeautifyConfig,
+    CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem, CornerToastPayload,
+    DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, PinWindowMeta, PixelColorSample,
+    ProFeatureKey, RectArea,
 };
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
@@ -202,11 +203,15 @@ pub async fn start_capture(
     }
 
     let enable_smart_snap = settings.enable_smart_snap && target_mode != CaptureMode::Eyedropper;
+    let hdr_tone_map = settings.hdr_tone_mapping_enabled;
     let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
         tauri::async_runtime::spawn_blocking(move || {
             let available_displays = platform_list_displays().unwrap_or_default();
-            let (display_info, frame) =
+            let (display_info, mut frame) =
                 capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
+            if hdr_tone_map {
+                apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+            }
             let window_rects = list_visible_window_rects(
                 display_info.x,
                 display_info.y,
@@ -283,20 +288,27 @@ pub async fn switch_capture_display(
         .ok()
         .and_then(|g| g.as_ref().map(|s| s.mode))
         .unwrap_or(CaptureMode::Standard);
-    let enable_smart_snap = state
+    let (enable_smart_snap, hdr_tone_map) = state
         .settings
         .lock()
-        .map(|s| s.enable_smart_snap)
-        .unwrap_or(true)
-        && target_mode != CaptureMode::Eyedropper;
+        .map(|s| {
+            (
+                s.enable_smart_snap && target_mode != CaptureMode::Eyedropper,
+                s.hdr_tone_mapping_enabled,
+            )
+        })
+        .unwrap_or((target_mode != CaptureMode::Eyedropper, false));
 
     windows::hide_overlay_window_silent(&app);
     tokio::time::sleep(Duration::from_millis(45)).await;
 
     let capture_result = tauri::async_runtime::spawn_blocking(move || {
         let available_displays = platform_list_displays().unwrap_or_default();
-        let (display_info, frame) =
+        let (display_info, mut frame) =
             capture_display(Some(display_id)).map_err(|e| format!("切换显示器截屏失败: {e}"))?;
+        if hdr_tone_map {
+            apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+        }
         let window_rects = list_visible_window_rects(
             display_info.x,
             display_info.y,
@@ -656,13 +668,91 @@ pub fn sample_frame_color(
     Ok(sample_rgba_color(&frame, x, y))
 }
 
+fn nearest_tailwind_token_from_hex(hex: &str) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return format!("bg-[{hex}]");
+    }
+    let Ok(r) = u8::from_str_radix(&clean[0..2], 16) else {
+        return format!("bg-[{hex}]");
+    };
+    let Ok(g) = u8::from_str_radix(&clean[2..4], 16) else {
+        return format!("bg-[{hex}]");
+    };
+    let Ok(b) = u8::from_str_radix(&clean[4..6], 16) else {
+        return format!("bg-[{hex}]");
+    };
+    const PALETTE: &[(&str, u8, u8, u8)] = &[
+        ("white", 255, 255, 255),
+        ("black", 0, 0, 0),
+        ("slate-50", 248, 250, 252),
+        ("slate-100", 241, 245, 249),
+        ("slate-200", 226, 232, 240),
+        ("slate-300", 203, 213, 225),
+        ("slate-400", 148, 163, 184),
+        ("slate-500", 100, 116, 139),
+        ("slate-600", 71, 85, 105),
+        ("slate-700", 51, 65, 85),
+        ("slate-800", 30, 41, 59),
+        ("slate-900", 15, 23, 42),
+        ("slate-950", 2, 6, 23),
+        ("gray-200", 229, 231, 235),
+        ("gray-500", 107, 114, 128),
+        ("gray-800", 31, 41, 55),
+        ("red-400", 248, 113, 113),
+        ("red-500", 239, 68, 68),
+        ("red-600", 220, 38, 38),
+        ("orange-400", 251, 146, 60),
+        ("orange-500", 249, 115, 22),
+        ("amber-400", 251, 191, 36),
+        ("amber-500", 245, 158, 11),
+        ("yellow-400", 250, 204, 21),
+        ("lime-500", 132, 204, 22),
+        ("green-500", 34, 197, 94),
+        ("emerald-400", 52, 211, 153),
+        ("emerald-500", 16, 185, 129),
+        ("teal-500", 20, 184, 166),
+        ("cyan-400", 34, 211, 238),
+        ("cyan-500", 6, 182, 212),
+        ("sky-400", 56, 189, 248),
+        ("sky-500", 14, 165, 233),
+        ("blue-500", 59, 130, 246),
+        ("blue-600", 37, 99, 235),
+        ("indigo-500", 99, 102, 241),
+        ("indigo-600", 79, 70, 229),
+        ("violet-500", 139, 92, 246),
+        ("purple-500", 168, 85, 247),
+        ("fuchsia-500", 217, 70, 239),
+        ("pink-500", 236, 72, 153),
+        ("rose-500", 244, 63, 94),
+    ];
+    let mut best_name = "slate-500";
+    let mut best_dist = i64::MAX;
+    for &(name, pr, pg, pb) in PALETTE {
+        let dr = i64::from(r) - i64::from(pr);
+        let dg = i64::from(g) - i64::from(pg);
+        let db = i64::from(b) - i64::from(pb);
+        let dist = dr * dr + dg * dg + db * db;
+        if dist < best_dist {
+            best_dist = dist;
+            best_name = name;
+        }
+    }
+    if best_dist <= 1800 {
+        best_name.to_string()
+    } else {
+        format!("bg-[#{clean}]")
+    }
+}
+
 /// Formats a `ColorSwatchItem` into the requested clipboard representation
-/// (`hex`, `hex_no_hash` / `hexnohash`, `rgb`, `hsl`).
+/// (`hex`, `hex_no_hash` / `hexnohash`, `rgb`, `hsl`, `tailwind`).
 pub fn format_swatch_copy_value(swatch: &ColorSwatchItem, format: &str) -> String {
     match format.trim().to_ascii_lowercase().as_str() {
         "hex_no_hash" | "hexnohash" => swatch.hex.trim_start_matches('#').to_string(),
         "rgb" => swatch.rgb.clone(),
         "hsl" => swatch.hsl.clone(),
+        "tailwind" => nearest_tailwind_token_from_hex(&swatch.hex),
         _ => swatch.hex.clone(),
     }
 }

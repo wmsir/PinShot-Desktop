@@ -1238,6 +1238,73 @@ pub async fn extract_video_cover_at(
     .map_err(|e| format!("保存视频帧线程异常: {e}"))?
 }
 
+/// Extracts multiple key frames from a recorded video into local capture history so users can
+/// convert any screen recording into an illustrated step-by-step SOP guide (HTML / Markdown / PDF).
+#[tauri::command]
+pub async fn extract_video_sop_frames(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+    timestamps_ms: Vec<u64>,
+) -> Result<Vec<CaptureHistoryItem>, String> {
+    let resolved_path = resolve_target_video_path(&state, video_path.as_deref())?;
+    let mut safe_times: Vec<u64> = timestamps_ms.into_iter().take(24).collect();
+    if safe_times.is_empty() {
+        let dur_ms = state
+            .active_video_export
+            .lock()
+            .ok()
+            .and_then(|s| s.as_ref().map(|v| v.duration_ms))
+            .unwrap_or(6000)
+            .max(1000);
+        let steps = 5u64;
+        for i in 0..steps {
+            safe_times.push((dur_ms.saturating_mul(i)) / steps.max(1));
+        }
+    }
+
+    let app_bg = app.clone();
+    let created = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<CaptureHistoryItem>, String> {
+        let st = app_bg.state::<AppState>();
+        let mut items = Vec::with_capacity(safe_times.len());
+        for (idx, ts_ms) in safe_times.into_iter().enumerate() {
+            let frame = st
+                .media_manager
+                .extract_cover_rgba(Path::new(&resolved_path), ts_ms, 1600)
+                .map_err(|e| format!("提取第 {} 步关键帧失败: {e}", idx + 1))?;
+            let sec_label = format!("{:.1}s", (ts_ms as f64) / 1000.0);
+            let title = format!("录屏步骤 {} ({sec_label})", idx + 1);
+            let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
+            let path = st.app_data_dir.join("captures").join(format!("{id}.png"));
+            let png = encode_rgba_png_fast(&frame).map_err(|e| format!("编码关键帧失败: {e}"))?;
+            fs::write(&path, &png).map_err(|e| format!("保存关键帧失败: {e}"))?;
+            let item = CaptureHistoryItem {
+                id: id.clone(),
+                frame_id: id,
+                file_path: path.to_string_lossy().into_owned(),
+                title,
+                kind: CaptureHistoryKind::Screenshot,
+                width: frame.width,
+                height: frame.height,
+                created_at: now_epoch_ms(),
+                file_size_bytes: png.len() as u64,
+                ocr_preview: String::new(),
+                ocr_full_text: String::new(),
+                ocr_indexed: false,
+                thumbnail_path: None,
+            };
+            st.record_history_item(item.clone());
+            items.push(item);
+        }
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("录屏生成 SOP 关键帧线程异常: {e}"))??;
+
+    let _ = app.emit("history-updated", true);
+    Ok(created)
+}
+
 /// Hardware compression & optional FFmpeg WebM/MP3 transcoding are Pro-gated on `ScreenRecord`.
 #[tauri::command]
 pub async fn transcode_active_video(

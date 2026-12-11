@@ -6,6 +6,7 @@ import {
   formatSwatchesAsCss,
   formatSwatchesAsJson,
   generateTintShadeScale,
+  nearestTailwindColor,
   relativeLuminance,
 } from '../colorUtils';
 import type { ColorSwatchItem } from '../types';
@@ -74,5 +75,20 @@ describe('colorUtils — v1.0.5 Eyedropper & Swatch Studio helpers', () => {
       rgb: 'rgb(8, 80, 224)',
       hsl: 'hsl(220, 93%, 45%)',
     });
+  });
+
+  it('maps RGB samples to nearest Tailwind CSS tokens and falls back to arbitrary bg-[#HEX]', () => {
+    const sky = nearestTailwindColor(56, 189, 248);
+    expect(sky.token).toBe('sky-400');
+    expect(sky.exact).toBe(true);
+
+    const slate = nearestTailwindColor(15, 23, 42);
+    expect(slate.token).toBe('slate-900');
+
+    const custom = nearestTailwindColor(123, 45, 67);
+    expect(custom.token).toBe('bg-[#7B2D43]');
+
+    const sample = formatRgbSample(56, 189, 248);
+    expect(formatColorValue(sample, 'tailwind')).toBe('sky-400');
   });
 });

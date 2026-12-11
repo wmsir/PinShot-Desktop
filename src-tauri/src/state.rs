@@ -1,17 +1,18 @@
 use pinshot_core::{
     analyze_scroll_frame, clamp_clipboard_max_items, classify_clipboard_text, compose_scroll_rgba,
     compute_clipboard_rgba_hash, compute_clipboard_text_hash, default_hotkeys,
-    evaluate_trial_record, is_feature_unlocked, make_clipboard_preview, mask_sensitive_id,
-    resolve_entitlement, start_new_trial, upsert_clipboard_entry, verify_license_token,
-    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ClipboardEntry,
-    ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile,
-    GifRecordingState, HotkeyBinding, HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData,
-    PinGroupInfo, PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData,
-    RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord,
-    TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY,
-    DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
-    MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
-    SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
+    detect_sensitive_clipboard_text, evaluate_trial_record, is_feature_unlocked,
+    make_clipboard_preview, mask_sensitive_clipboard_preview, mask_sensitive_id,
+    purge_expired_clipboard_entries, resolve_entitlement, start_new_trial, upsert_clipboard_entry,
+    verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
+    ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
+    FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
+    LocalFunnelMetrics, OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState,
+    ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
+    ScrollStitchStatus, StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession,
+    CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
+    DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS,
+    SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
@@ -528,7 +529,11 @@ pub struct AppState {
     pub history: Mutex<Vec<CaptureHistoryItem>>,
     pub clipboard_entries: Mutex<Vec<ClipboardEntry>>,
     pub clipboard_paused: AtomicBool,
+    pub clipboard_queue_mode: AtomicBool,
+    pub clipboard_queue: Mutex<Vec<String>>,
     pub clipboard_last_hash: Mutex<Option<String>>,
+    pub staging_shelf: Mutex<Vec<StagingShelfItem>>,
+    pub teleprompter_text: Mutex<String>,
     pub color_swatches: Mutex<Vec<ColorSwatchItem>>,
     pub funnel_metrics: Mutex<LocalFunnelMetrics>,
     pub active_ocr: Mutex<Option<OcrResultData>>,
@@ -630,7 +635,13 @@ impl AppState {
             history: Mutex::new(history),
             clipboard_entries: Mutex::new(clipboard_entries),
             clipboard_paused: AtomicBool::new(false),
+            clipboard_queue_mode: AtomicBool::new(false),
+            clipboard_queue: Mutex::new(Vec::new()),
             clipboard_last_hash: Mutex::new(None),
+            staging_shelf: Mutex::new(Vec::new()),
+            teleprompter_text: Mutex::new(
+                "欢迎使用 瞬贴 PinShot 录屏隐形提词器\n\n• 本窗口在 Windows / macOS 录屏与截图中完全隐形，仅您自己可见\n• 可拖动窗口至摄像头下方，边看提纲边自然讲解\n• 支持从剪贴板历史一键送入提词器，调节滚动速度与字号".to_string(),
+            ),
             color_swatches: Mutex::new(color_swatches),
             funnel_metrics: Mutex::new(funnel_metrics),
             active_ocr: Mutex::new(None),
@@ -702,6 +713,17 @@ impl AppState {
         note: String,
         pinned: bool,
     ) -> Option<ClipboardEntry> {
+        self.ingest_clipboard_text_with_source(raw_text, note, pinned, String::new(), String::new())
+    }
+
+    pub fn ingest_clipboard_text_with_source(
+        &self,
+        raw_text: String,
+        note: String,
+        pinned: bool,
+        source_app: String,
+        source_title: String,
+    ) -> Option<ClipboardEntry> {
         if raw_text.trim().is_empty() {
             return None;
         }
@@ -709,11 +731,34 @@ impl AppState {
         let (kind, color_hex) = classify_clipboard_text(&text);
         let hash = compute_clipboard_text_hash(&text);
         let now = now_epoch_ms();
+        let sensitive = detect_sensitive_clipboard_text(&text);
+        let is_sensitive = sensitive.is_some();
+        let sensitive_label = sensitive.unwrap_or("").to_string();
+        let (max_items, burn_secs) = self
+            .settings
+            .lock()
+            .map(|s| {
+                (
+                    clamp_clipboard_max_items(s.clipboard_max_items as usize),
+                    s.clipboard_sensitive_auto_burn_secs,
+                )
+            })
+            .unwrap_or((pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS, 300));
+        let expires_at = if is_sensitive && !pinned && burn_secs > 0 {
+            Some(now.saturating_add(u64::from(burn_secs).saturating_mul(1000)))
+        } else {
+            None
+        };
+        let preview_text = if is_sensitive {
+            mask_sensitive_clipboard_preview(&text)
+        } else {
+            make_clipboard_preview(&text, CLIPBOARD_PREVIEW_CHARS)
+        };
         let incoming = ClipboardEntry {
             id: format!("cb_{}", uuid::Uuid::new_v4().simple()),
             kind,
             content_hash: hash.clone(),
-            preview_text: make_clipboard_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+            preview_text,
             byte_size: text.len() as u64,
             char_count: text.chars().count(),
             line_count: text.lines().count().max(1),
@@ -723,18 +768,18 @@ impl AppState {
             image_width: 0,
             image_height: 0,
             color_hex,
+            source_app: source_app.trim().chars().take(64).collect(),
+            source_title: source_title.trim().chars().take(120).collect(),
+            ocr_text: String::new(),
+            is_sensitive,
+            sensitive_label,
+            expires_at,
             pinned,
             note: note.trim().to_string(),
             created_at: now,
             updated_at: now,
             copy_count: 1,
         };
-
-        let max_items = self
-            .settings
-            .lock()
-            .map(|s| clamp_clipboard_max_items(s.clipboard_max_items as usize))
-            .unwrap_or(pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS);
 
         let (result, evicted) = {
             let mut guard = self
@@ -758,10 +803,28 @@ impl AppState {
         if let Ok(mut last) = self.clipboard_last_hash.lock() {
             *last = Some(hash);
         }
+        if let Some(ref item) = result {
+            if self.clipboard_queue_mode.load(Ordering::SeqCst) {
+                if let Ok(mut q) = self.clipboard_queue.lock() {
+                    if q.len() < 50 && !q.contains(&item.id) {
+                        q.push(item.id.clone());
+                    }
+                }
+            }
+        }
         result
     }
 
     pub fn ingest_clipboard_image(&self, frame: &RgbaFrame) -> Option<ClipboardEntry> {
+        self.ingest_clipboard_image_with_source(frame, String::new(), String::new())
+    }
+
+    pub fn ingest_clipboard_image_with_source(
+        &self,
+        frame: &RgbaFrame,
+        source_app: String,
+        source_title: String,
+    ) -> Option<ClipboardEntry> {
         if frame.width == 0 || frame.height == 0 {
             return None;
         }
@@ -809,6 +872,12 @@ impl AppState {
             char_count: 0,
             line_count: 0,
             color_hex: None,
+            source_app: source_app.trim().chars().take(64).collect(),
+            source_title: source_title.trim().chars().take(120).collect(),
+            ocr_text: String::new(),
+            is_sensitive: false,
+            sensitive_label: String::new(),
+            expires_at: None,
             pinned: false,
             note: String::new(),
             created_at: now,
@@ -844,7 +913,63 @@ impl AppState {
         if let Ok(mut last) = self.clipboard_last_hash.lock() {
             *last = Some(hash);
         }
+        if let Some(ref item) = result {
+            if self.clipboard_queue_mode.load(Ordering::SeqCst) {
+                if let Ok(mut q) = self.clipboard_queue.lock() {
+                    if q.len() < 50 && !q.contains(&item.id) {
+                        q.push(item.id.clone());
+                    }
+                }
+            }
+        }
         result
+    }
+
+    pub fn update_clipboard_entry_ocr_text(&self, entry_id: &str, ocr_text: &str) -> bool {
+        let trimmed: String = ocr_text.trim().chars().take(4000).collect();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .clipboard_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(item) = guard.iter_mut().find(|e| e.id == entry_id) else {
+            return false;
+        };
+        item.ocr_text = trimmed;
+        let snapshot = guard.clone();
+        self.persist_clipboard_entries(&snapshot);
+        true
+    }
+
+    pub fn purge_expired_sensitive_clipboard_entries(&self) -> usize {
+        let now = now_epoch_ms();
+        let removed = {
+            let mut guard = self
+                .clipboard_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = purge_expired_clipboard_entries(&mut guard, now);
+            if !removed.is_empty() {
+                let snapshot = guard.clone();
+                self.persist_clipboard_entries(&snapshot);
+            }
+            removed
+        };
+        if !removed.is_empty() {
+            if let Ok(mut q) = self.clipboard_queue.lock() {
+                q.retain(|id| !removed.iter().any(|r| r.id == *id));
+            }
+            for item in &removed {
+                if let Some(ref path) = item.image_path {
+                    if !path.is_empty() {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        removed.len()
     }
 
     /// Resolves persisted clipboard image bytes on disk for `pinshot://localhost/frame/<cb_id>`.
@@ -1774,11 +1899,13 @@ mod tests {
                         | pinshot_core::HotkeyAction::DelayCapture
                         | pinshot_core::HotkeyAction::ToggleAllPins
                         | pinshot_core::HotkeyAction::ClipboardHistory
+                        | pinshot_core::HotkeyAction::PasteStackNext
+                        | pinshot_core::HotkeyAction::ToggleTeleprompter
                 )
             })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
-        assert_eq!(default_hotkeys().len(), 14);
+        assert_eq!(default_hotkeys().len(), 16);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()

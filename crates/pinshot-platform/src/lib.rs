@@ -147,6 +147,23 @@ pub fn clipboard_change_token() -> Option<u64> {
     }
 }
 
+/// Returns `(app_name, window_title)` of the current OS foreground application for clipboard
+/// source provenance and password-manager auto-exemption.
+pub fn active_foreground_app_info() -> Option<(String, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::active_foreground_app_info()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::active_foreground_app_info()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Reads the OS-native machine identifier (never stored or transmitted raw).
 pub fn raw_os_machine_id() -> Option<String> {
     #[cfg(target_os = "windows")]

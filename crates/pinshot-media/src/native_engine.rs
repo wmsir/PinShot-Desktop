@@ -1,6 +1,6 @@
 use crate::presets::{
-    compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
-    resize_rgba_bilinear, resolve_recording_spec,
+    compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms,
+    compute_transcode_spec_for_duration, resize_rgba_bilinear, resolve_recording_spec,
 };
 use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
@@ -546,7 +546,7 @@ pub fn transcode_mp4_native(
     }
     let probe = probe_video_native(input_path)?;
     let (src_w, src_h) = resolve_transcode_source_dims(probe.width, probe.height);
-    let spec = compute_transcode_spec(src_w, src_h, profile);
+    let spec = compute_transcode_spec_for_duration(src_w, src_h, profile, probe.duration_ms);
 
     #[cfg(target_os = "macos")]
     {
@@ -3377,12 +3377,12 @@ mod tests {
         assert_eq!(resolve_transcode_source_dims(0, 0), (1280, 720));
 
         let portrait_spec =
-            compute_transcode_spec(400, 800, VideoTranscodeProfile::Compact720pH264);
+            crate::presets::compute_transcode_spec(400, 800, VideoTranscodeProfile::Compact720pH264);
         assert_eq!(portrait_spec.width, 400);
         assert_eq!(portrait_spec.height, 800);
 
         let region_spec =
-            compute_transcode_spec(600, 400, VideoTranscodeProfile::Balanced1080pH264);
+            crate::presets::compute_transcode_spec(600, 400, VideoTranscodeProfile::Balanced1080pH264);
         assert_eq!(region_spec.width, 600);
         assert_eq!(region_spec.height, 400);
     }

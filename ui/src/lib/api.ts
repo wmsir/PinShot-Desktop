@@ -30,6 +30,7 @@ import {
   type ClipboardEntry,
   type ClipboardItemKind,
   type ClipboardMonitorStatus,
+  type ClipboardTextTransform,
   type ColorSwatchItem,
   type CornerToastPayload,
   type DisplayTargetInfo,
@@ -66,6 +67,7 @@ import {
   type RecordingState,
   type RectArea,
   type ScrollStitchProgress,
+  type StagingShelfItem,
   type UpdateCheckResult,
   type VideoExportSession,
   type VideoSegmentRequest,
@@ -744,6 +746,17 @@ export async function extractVideoCoverAt(params: {
   });
 }
 
+export async function extractVideoSopFrames(params: {
+  videoPath?: string | null;
+  timestampsMs: number[];
+}): Promise<CaptureHistoryItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CaptureHistoryItem[]>('extract_video_sop_frames', {
+    videoPath: params.videoPath ?? null,
+    timestampsMs: params.timestampsMs.map((t) => Math.max(0, Math.round(t))),
+  });
+}
+
 export async function convertVideoSegmentToGif(
   request: VideoSegmentRequest,
   targetPath?: string
@@ -1399,18 +1412,20 @@ export async function showMainWindow(): Promise<void> {
   await invoke<void>('show_main_window');
 }
 
-// ---------- Clipboard Manager Commands ----------
+// ---------- Clipboard Manager, Paste Stack, Teleprompter & Staging Shelf ----------
 
 export async function listClipboardEntries(params?: {
   query?: string;
   kind?: ClipboardItemKind | null;
   pinnedOnly?: boolean;
+  sourceApp?: string | null;
 }): Promise<ClipboardEntry[]> {
   if (!isTauriRuntime()) return [];
   return invoke<ClipboardEntry[]>('list_clipboard_entries', {
     query: params?.query ?? null,
     kind: params?.kind ?? null,
     pinnedOnly: params?.pinnedOnly ?? null,
+    sourceApp: params?.sourceApp ?? null,
   });
 }
 
@@ -1422,6 +1437,9 @@ export async function getClipboardStatus(): Promise<ClipboardMonitorStatus> {
       totalItems: 0,
       pinnedItems: 0,
       maxItems: 200,
+      queueMode: false,
+      queueLength: 0,
+      autoBurnSeconds: 300,
     };
   }
   return invoke<ClipboardMonitorStatus>('get_clipboard_status');
@@ -1435,9 +1453,59 @@ export async function setClipboardPaused(paused: boolean): Promise<ClipboardMoni
       totalItems: 0,
       pinnedItems: 0,
       maxItems: 200,
+      queueMode: false,
+      queueLength: 0,
+      autoBurnSeconds: 300,
     };
   }
   return invoke<ClipboardMonitorStatus>('set_clipboard_paused', { paused });
+}
+
+export async function setClipboardQueueMode(enabled: boolean): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: true,
+      paused: false,
+      totalItems: 0,
+      pinnedItems: 0,
+      maxItems: 200,
+      queueMode: enabled,
+      queueLength: 0,
+      autoBurnSeconds: 300,
+    };
+  }
+  return invoke<ClipboardMonitorStatus>('set_clipboard_queue_mode', { enabled });
+}
+
+export async function getClipboardQueue(): Promise<ClipboardEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ClipboardEntry[]>('get_clipboard_queue');
+}
+
+export async function enqueueClipboardEntries(entryIds: string[]): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return getClipboardStatus();
+  }
+  return invoke<ClipboardMonitorStatus>('enqueue_clipboard_entries', { entryIds });
+}
+
+export async function removeClipboardQueueItem(entryId: string): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return getClipboardStatus();
+  }
+  return invoke<ClipboardMonitorStatus>('remove_clipboard_queue_item', { entryId });
+}
+
+export async function clearClipboardQueue(): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return getClipboardStatus();
+  }
+  return invoke<ClipboardMonitorStatus>('clear_clipboard_queue');
+}
+
+export async function popPasteStackNext(): Promise<ClipboardEntry | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ClipboardEntry | null>('pop_paste_stack_next');
 }
 
 export async function copyClipboardEntry(
@@ -1447,6 +1515,26 @@ export async function copyClipboardEntry(
   return invoke<ClipboardEntry>('copy_clipboard_entry', {
     entryId,
     plainText: plainText ?? null,
+  });
+}
+
+export async function transformAndCopyClipboardEntry(
+  entryId: string,
+  transform: ClipboardTextTransform
+): Promise<string> {
+  return invoke<string>('transform_and_copy_clipboard_entry', {
+    entryId,
+    transform,
+  });
+}
+
+export async function mergeCopyClipboardEntries(
+  entryIds: string[],
+  separator?: string
+): Promise<string> {
+  return invoke<string>('merge_copy_clipboard_entries', {
+    entryIds,
+    separator: separator ?? null,
   });
 }
 
@@ -1504,4 +1592,44 @@ export async function openClipboardPopup(): Promise<void> {
 export async function closeClipboardPopup(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('close_clipboard_popup');
+}
+
+export async function openTeleprompterWithText(text?: string | null): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_teleprompter_with_text', { text: text ?? null });
+}
+
+export async function getTeleprompterText(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('get_teleprompter_text');
+}
+
+export async function setTeleprompterText(text: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('set_teleprompter_text', { text });
+}
+
+export async function closeTeleprompterWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_teleprompter_window');
+}
+
+export async function listStagingShelf(): Promise<StagingShelfItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<StagingShelfItem[]>('list_staging_shelf');
+}
+
+export async function addToStagingShelf(item: StagingShelfItem): Promise<StagingShelfItem[]> {
+  if (!isTauriRuntime()) return [item];
+  return invoke<StagingShelfItem[]>('add_to_staging_shelf', { item });
+}
+
+export async function removeFromStagingShelf(itemId: string): Promise<StagingShelfItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<StagingShelfItem[]>('remove_from_staging_shelf', { itemId });
+}
+
+export async function clearStagingShelf(): Promise<StagingShelfItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<StagingShelfItem[]>('clear_staging_shelf');
 }

@@ -3,7 +3,11 @@
 //! Kept 100% OS-agnostic inside `pinshot-core` so every rule is exhaustively unit-tested
 //! across Windows, macOS, and Linux CI matrices.
 
-use crate::types::{ClipboardEntry, ClipboardItemKind};
+use crate::pii_redact::{is_valid_cn_id_card, is_valid_luhn_card};
+use crate::pinyin_initials::pinyin_initials_contain;
+use crate::types::{ClipboardEntry, ClipboardItemKind, ClipboardTextTransform};
+use base64::Engine as _;
+use chrono::{Datelike as _, Local, TimeZone as _, Utc};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
@@ -168,12 +172,298 @@ pub fn upsert_clipboard_entry(
             incoming.image_path = existing.image_path;
             incoming.frame_id = existing.frame_id;
         }
+        if incoming.ocr_text.trim().is_empty() && !existing.ocr_text.trim().is_empty() {
+            incoming.ocr_text = existing.ocr_text;
+        }
+        if incoming.source_app.trim().is_empty() && !existing.source_app.trim().is_empty() {
+            incoming.source_app = existing.source_app;
+            incoming.source_title = existing.source_title;
+        }
         incoming.created_at = existing.created_at;
         incoming.copy_count = existing.copy_count.saturating_add(1);
     }
 
     entries.insert(0, incoming);
     prune_clipboard_entries(entries, limit)
+}
+
+/// Checks whether the foreground source app or window title matches any configured password-manager
+/// / privacy-exempt application so sensitive credentials are never recorded.
+pub fn is_ignored_clipboard_source(
+    source_app: &str,
+    source_title: &str,
+    ignored_apps: &[String],
+) -> bool {
+    let app_low = source_app.trim().to_ascii_lowercase();
+    let title_low = source_title.trim().to_ascii_lowercase();
+    if app_low.is_empty() && title_low.is_empty() {
+        return false;
+    }
+    for rule in ignored_apps {
+        let needle = rule.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        if (!app_low.is_empty() && app_low.contains(&needle))
+            || (!title_low.is_empty() && title_low.contains(&needle))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects high-sensitivity secrets (private keys, API tokens, bank cards, CN ID cards,
+/// and 12/24-word seed phrases) in copied text for masked preview and optional auto-burn.
+pub fn detect_sensitive_clipboard_text(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        return Some("私钥凭据");
+    }
+    let token_prefixes = [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "AKIA",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "Bearer ",
+    ];
+    for prefix in token_prefixes {
+        if let Some(pos) = trimmed.find(prefix) {
+            let tail: String = trimmed[pos + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .collect();
+            if tail.len() >= 14 {
+                return Some("API 密钥");
+            }
+        }
+    }
+    // Single-line compact token check for bank card / CN ID card
+    let digits_only: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if trimmed.len() <= 32 {
+        if is_valid_cn_id_card(&digits_only) {
+            return Some("身份证号");
+        }
+        if is_valid_luhn_card(&digits_only) {
+            return Some("银行卡号");
+        }
+    }
+    // 12 or 24 space-separated lowercase English words (crypto recovery phrase pattern)
+    if !trimmed.contains('\n') {
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        if (words.len() == 12 || words.len() == 24)
+            && words
+                .iter()
+                .all(|w| (3..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase()))
+        {
+            return Some("助记词");
+        }
+    }
+    None
+}
+
+/// Produces a star-masked preview string for sensitive clipboard entries (`sk-p••••••3a9f`).
+pub fn mask_sensitive_clipboard_preview(text: &str) -> String {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••••••{tail}")
+}
+
+/// Evicts any unpinned clipboard entries whose `expires_at` auto-burn timestamp has elapsed.
+pub fn purge_expired_clipboard_entries(
+    entries: &mut Vec<ClipboardEntry>,
+    now_ms: u64,
+) -> Vec<ClipboardEntry> {
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(entries.len());
+    for item in entries.drain(..) {
+        if !item.pinned && item.expires_at.is_some_and(|exp| exp <= now_ms) {
+            removed.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    *entries = kept;
+    removed
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+/// Cleans PDF-copied text by merging mid-sentence hard line wraps, healing English hyphenated wraps
+/// (`infor-\nmation` -> `information`), removing stray spaces between Chinese characters, and
+/// preserving true paragraph breaks and bulleted list items.
+pub fn merge_pdf_broken_lines(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for raw_line in normalized.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let is_list_item = line.starts_with("- ")
+            || line.starts_with("• ")
+            || line.starts_with("* ")
+            || (line.len() >= 3
+                && line.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && (line.contains(". ") || line.contains("、")));
+        if is_list_item && !current.is_empty() {
+            paragraphs.push(std::mem::take(&mut current));
+        }
+
+        if current.is_empty() {
+            current.push_str(line);
+        } else if current.ends_with('-')
+            && current
+                .chars()
+                .rev()
+                .nth(1)
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && line.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            current.pop();
+            current.push_str(line);
+        } else {
+            let prev_last = current.chars().last().unwrap_or(' ');
+            let next_first = line.chars().next().unwrap_or(' ');
+            if is_cjk_char(prev_last) && is_cjk_char(next_first) {
+                current.push_str(line);
+            } else {
+                current.push(' ');
+                current.push_str(line);
+            }
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+
+    // Remove stray single spaces inserted between two CJK characters by PDF extractors
+    let joined = paragraphs.join("\n\n");
+    let chars: Vec<char> = joined.chars().collect();
+    let mut cleaned = String::with_capacity(joined.len());
+    for i in 0..chars.len() {
+        if chars[i] == ' '
+            && i > 0
+            && i + 1 < chars.len()
+            && is_cjk_char(chars[i - 1])
+            && is_cjk_char(chars[i + 1])
+        {
+            continue;
+        }
+        cleaned.push(chars[i]);
+    }
+    cleaned
+}
+
+/// Expands dynamic snippet placeholders (`{{date}}`, `{{time}}`, `{{datetime}}`, `{{weekday}}`,
+/// `{{timestamp}}`) using the current local clock so pinned templates stay fresh on every paste.
+pub fn expand_snippet_variables(template: &str) -> String {
+    if !template.contains("{{") {
+        return template.to_string();
+    }
+    let now = Local::now();
+    let weekday = match now.weekday() {
+        chrono::Weekday::Mon => "星期一",
+        chrono::Weekday::Tue => "星期二",
+        chrono::Weekday::Wed => "星期三",
+        chrono::Weekday::Thu => "星期四",
+        chrono::Weekday::Fri => "星期五",
+        chrono::Weekday::Sat => "星期六",
+        chrono::Weekday::Sun => "星期日",
+    };
+    template
+        .replace("{{date}}", &now.format("%Y-%m-%d").to_string())
+        .replace("{{time}}", &now.format("%H:%M:%S").to_string())
+        .replace("{{datetime}}", &now.format("%Y-%m-%d %H:%M:%S").to_string())
+        .replace("{{weekday}}", weekday)
+        .replace("{{timestamp}}", &now.timestamp().to_string())
+}
+
+/// Applies built-in developer & productivity text cleaners / transformers to clipboard text.
+pub fn transform_clipboard_text(
+    text: &str,
+    transform: ClipboardTextTransform,
+) -> Result<String, String> {
+    match transform {
+        ClipboardTextTransform::PlainText => Ok(text.replace("\r\n", "\n").trim().to_string()),
+        ClipboardTextTransform::PdfMergeLines => Ok(merge_pdf_broken_lines(text)),
+        ClipboardTextTransform::JsonPretty => {
+            let val: serde_json::Value =
+                serde_json::from_str(text.trim()).map_err(|e| format!("不是合法 JSON：{e}"))?;
+            serde_json::to_string_pretty(&val).map_err(|e| format!("JSON 格式化失败：{e}"))
+        }
+        ClipboardTextTransform::JsonMinify => {
+            let val: serde_json::Value =
+                serde_json::from_str(text.trim()).map_err(|e| format!("不是合法 JSON：{e}"))?;
+            serde_json::to_string(&val).map_err(|e| format!("JSON 压缩失败：{e}"))
+        }
+        ClipboardTextTransform::RemoveEmptyLines => {
+            let normalized = text.replace("\r\n", "\n");
+            let out: Vec<&str> = normalized
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|s| s.trim_end())
+                .collect();
+            Ok(out.join("\n"))
+        }
+        ClipboardTextTransform::Uppercase => Ok(text.to_uppercase()),
+        ClipboardTextTransform::Lowercase => Ok(text.to_lowercase()),
+        ClipboardTextTransform::Base64Encode => {
+            Ok(base64::engine::general_purpose::STANDARD.encode(text.as_bytes()))
+        }
+        ClipboardTextTransform::Base64Decode => {
+            let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&compact)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact))
+                .map_err(|e| format!("Base64 解码失败：{e}"))?;
+            String::from_utf8(bytes).map_err(|_| "Base64 内容不是有效 UTF-8 文本".to_string())
+        }
+        ClipboardTextTransform::TimestampConvert => {
+            let trimmed = text.trim();
+            if let Ok(num) = trimmed.parse::<i64>() {
+                let dt_utc = if trimmed.len() >= 13 {
+                    Utc.timestamp_millis_opt(num).single()
+                } else {
+                    Utc.timestamp_opt(num, 0).single()
+                }
+                .ok_or_else(|| "时间戳超出有效范围".to_string())?;
+                let local_dt = dt_utc.with_timezone(&Local);
+                return Ok(local_dt.format("%Y-%m-%d %H:%M:%S").to_string());
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                return Ok(dt.timestamp().to_string());
+            }
+            if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+                if let Some(local_dt) = Local.from_local_datetime(&naive).single() {
+                    return Ok(local_dt.timestamp().to_string());
+                }
+            }
+            Err("请输入 10/13 位时间戳或 YYYY-MM-DD HH:MM:SS 日期时间".to_string())
+        }
+    }
 }
 
 /// Evicts oldest unpinned entries so total unpinned + pinned count stays within `max_items`
@@ -194,19 +484,24 @@ pub fn prune_clipboard_entries(
     removed
 }
 
-/// Filters clipboard entries by multi-term query, optional kind, and optional pinned-only flag.
+/// Filters clipboard entries by multi-term query (with Chinese Pinyin initials & image OCR text),
+/// optional kind, optional pinned-only flag, and optional source-app filter.
 /// Pinned items appear first, followed by recency (`updated_at` descending).
 pub fn filter_clipboard_entries(
     entries: &[ClipboardEntry],
     query: &str,
     kind_filter: Option<ClipboardItemKind>,
     pinned_only: bool,
+    source_app_filter: Option<&str>,
 ) -> Vec<ClipboardEntry> {
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    let app_needle = source_app_filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
     let mut out: Vec<ClipboardEntry> = entries
         .iter()
@@ -219,18 +514,28 @@ pub fn filter_clipboard_entries(
                     return false;
                 }
             }
+            if let Some(ref app_f) = app_needle {
+                if !item.source_app.to_ascii_lowercase().contains(app_f) {
+                    return false;
+                }
+            }
             if terms.is_empty() {
                 return true;
             }
-            let hay = format!(
-                "{} {} {} {}",
+            let raw_hay = format!(
+                "{} {} {} {} {} {} {}",
                 item.text_content,
                 item.preview_text,
                 item.note,
+                item.ocr_text,
+                item.source_app,
+                item.source_title,
                 item.color_hex.as_deref().unwrap_or("")
-            )
-            .to_ascii_lowercase();
-            terms.iter().all(|term| hay.contains(term))
+            );
+            let hay_low = raw_hay.to_ascii_lowercase();
+            terms
+                .iter()
+                .all(|term| hay_low.contains(term) || pinyin_initials_contain(&raw_hay, term))
         })
         .cloned()
         .collect();
@@ -264,6 +569,12 @@ mod tests {
             char_count: text.chars().count(),
             line_count: text.lines().count().max(1),
             color_hex,
+            source_app: String::new(),
+            source_title: String::new(),
+            ocr_text: String::new(),
+            is_sensitive: false,
+            sensitive_label: String::new(),
+            expires_at: None,
             pinned,
             note: String::new(),
             created_at: ts,
@@ -339,18 +650,71 @@ mod tests {
         let list = vec![c, b, a];
 
         // Pinned sorts first even when older than c
-        let all = filter_clipboard_entries(&list, "", None, false);
+        let all = filter_clipboard_entries(&list, "", None, false, None);
         assert_eq!(all[0].id, "cb_b");
         assert_eq!(all[1].id, "cb_c");
 
         // Multi-term search matches across text + note
-        let hit = filter_clipboard_entries(&list, "fwpt 文档", Some(ClipboardItemKind::Link), false);
+        let hit = filter_clipboard_entries(&list, "fwpt 文档", Some(ClipboardItemKind::Link), false, None);
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].id, "cb_a");
 
-        let only_pinned = filter_clipboard_entries(&list, "", None, true);
+        // Chinese Pinyin initials search matches `gw` / `wd` -> `官网文档`
+        let py_hit = filter_clipboard_entries(&list, "gwwd", None, false, None);
+        assert_eq!(py_hit.len(), 1);
+        assert_eq!(py_hit[0].id, "cb_a");
+
+        let only_pinned = filter_clipboard_entries(&list, "", None, true, None);
         assert_eq!(only_pinned.len(), 1);
         assert_eq!(only_pinned[0].id, "cb_b");
+    }
+
+    #[test]
+    fn sensitive_detection_ignore_list_auto_burn_and_transforms_work() {
+        let ignored = vec!["1Password".to_string(), "Bitwarden".to_string()];
+        assert!(is_ignored_clipboard_source("1Password.exe", "Vault", &ignored));
+        assert!(!is_ignored_clipboard_source("Code.exe", "main.rs", &ignored));
+
+        assert_eq!(
+            detect_sensitive_clipboard_text("sk-proj-1234567890abcdef123456"),
+            Some("API 密钥")
+        );
+        assert_eq!(
+            detect_sensitive_clipboard_text("-----BEGIN RSA PRIVATE KEY-----\nabc"),
+            Some("私钥凭据")
+        );
+        assert_eq!(
+            mask_sensitive_clipboard_preview("sk-proj-1234567890abcd"),
+            "sk-p••••••••abcd"
+        );
+
+        let pdf = "这 是 一 段 跨 行\n的 PDF 文 本。\n\nEnglish infor-\nmation line.";
+        let merged = merge_pdf_broken_lines(pdf);
+        assert!(merged.contains("这是一段跨行的 PDF 文本。") || merged.contains("这是一段跨行的PDF文本。"));
+        assert!(merged.contains("information line."));
+
+        let pretty = transform_clipboard_text("{\"a\":1}", ClipboardTextTransform::JsonPretty).unwrap();
+        assert!(pretty.contains('\n'));
+        let b64 = transform_clipboard_text("pinshot", ClipboardTextTransform::Base64Encode).unwrap();
+        assert_eq!(
+            transform_clipboard_text(&b64, ClipboardTextTransform::Base64Decode).unwrap(),
+            "pinshot"
+        );
+        let expanded = expand_snippet_variables("日期：{{date}} {{weekday}}");
+        assert!(!expanded.contains("{{date}}"));
+        assert!(expanded.contains("星期"));
+
+        // Auto-burn purges expired unpinned sensitive items while keeping pinned ones
+        let mut e1 = sample_text_entry("exp_1", "secret", 100, false);
+        e1.expires_at = Some(500);
+        let mut e2 = sample_text_entry("pin_2", "kept", 100, true);
+        e2.expires_at = Some(500);
+        let mut list = vec![e1, e2];
+        let purged = purge_expired_clipboard_entries(&mut list, 600);
+        assert_eq!(purged.len(), 1);
+        assert_eq!(purged[0].id, "exp_1");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "pin_2");
     }
 
     #[test]

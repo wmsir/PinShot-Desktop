@@ -93,6 +93,17 @@ int64_t pinshot_macos_clipboard_change_count(void) {
     }
 }
 
+char *pinshot_macos_frontmost_app_name(void) {
+    @autoreleasepool {
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app == nil) {
+            return NULL;
+        }
+        NSString *name = app.localizedName != nil ? app.localizedName : app.bundleIdentifier;
+        return pinshot_dup_nsstring(name);
+    }
+}
+
 /**
  * Runs 100% offline Apple Vision text recognition (zh-Hans + en-US) over an RGBA8 pixel buffer.
  * Returns a heap-allocated UTF-8 JSON array of objects:

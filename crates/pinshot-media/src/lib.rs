@@ -22,8 +22,8 @@ pub use native_engine::{
 };
 pub use presets::{
     compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
-    format_file_size_label, resize_rgba_bilinear, resolve_recording_spec, ResolvedRecordingSpec,
-    TranscodeSpec,
+    compute_transcode_spec_for_duration, format_file_size_label, resize_rgba_bilinear,
+    resolve_recording_spec, ResolvedRecordingSpec, TranscodeSpec,
 };
 
 /// Unified facade dispatching seamlessly between the zero-FFmpeg OS-native hardware engine
@@ -137,7 +137,9 @@ impl MediaEngineManager {
             }
             VideoTranscodeProfile::Compact720pH264
             | VideoTranscodeProfile::Hevc1080pH265
-            | VideoTranscodeProfile::Balanced1080pH264 => {
+            | VideoTranscodeProfile::Balanced1080pH264
+            | VideoTranscodeProfile::Target5MbH264
+            | VideoTranscodeProfile::Target10MbH264 => {
                 match transcode_mp4_native(input_path, output_path, profile) {
                     Ok(info) => Ok(info.path),
                     Err(native_err) => {

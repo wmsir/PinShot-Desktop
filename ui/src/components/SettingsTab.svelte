@@ -328,7 +328,21 @@
     { id: 'hex_no_hash', label: 'HEX 无# (RRGGBB)' },
     { id: 'rgb', label: 'RGB' },
     { id: 'hsl', label: 'HSL' },
+    { id: 'tailwind', label: 'Tailwind' },
   ];
+
+  let ignoredAppsDraft = $state('');
+  $effect(() => {
+    ignoredAppsDraft = (settings.clipboardIgnoredApps ?? []).join(', ');
+  });
+
+  function commitIgnoredApps(): void {
+    const parsed = ignoredAppsDraft
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    patch('clipboardIgnoredApps', parsed);
+  }
 </script>
 
 <div class="tab-wrap">
@@ -481,6 +495,16 @@
         />
         <span>后台操作角标提示（不抢占窗口焦点）</span>
       </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.hdrToneMappingEnabled)}
+          aria-label="启用 HDR 显示器截图高光防过曝色调映射校正"
+          onchange={(e) => patch('hdrToneMappingEnabled', e.currentTarget.checked)}
+        />
+        <span>HDR 显示器截图高光防过曝柔和校正（缓解开启系统 HDR 时画面发白）</span>
+      </label>
     </div>
 
     <div class="setting-row">
@@ -528,6 +552,57 @@
         />
         <span>同时收录剪贴板中的图片与截图（本地 PNG 缓存）</span>
       </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.clipboardAutoOcrImages !== false}
+          aria-label="自动为剪贴板图片静默建立离线 OCR 文字索引"
+          onchange={(e) => patch('clipboardAutoOcrImages', e.currentTarget.checked)}
+        />
+        <span>剪贴板图片静默离线 OCR 建索引（可用图中文字直接搜历史截图）</span>
+      </label>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>敏感凭据阅后即焚时长</strong>
+        <p>自动识别 API Key、私钥、助记词、银行卡与身份证号，遮罩预览并在到期后彻底销毁</p>
+      </div>
+      <div class="seg">
+        {#each [
+          { secs: 0, label: '关闭' },
+          { secs: 60, label: '1 分钟' },
+          { secs: 300, label: '5 分钟' },
+          { secs: 900, label: '15 分钟' },
+        ] as opt (opt.secs)}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={(settings.clipboardSensitiveAutoBurnSecs ?? 300) === opt.secs}
+            aria-label={`设置敏感剪贴板自动销毁时长为 ${opt.label}`}
+            onclick={() => patch('clipboardSensitiveAutoBurnSecs', opt.secs)}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>密码管理器与隐私豁免应用</strong>
+        <p>当以下进程或窗口位于前台时，自动忽略其剪贴板变动（逗号分隔）</p>
+      </div>
+      <input
+        type="text"
+        class="text-input mono"
+        bind:value={ignoredAppsDraft}
+        placeholder="1password, bitwarden, keepassxc, 钥匙串访问"
+        aria-label="配置自动豁免的密码管理器与应用名称列表"
+        onchange={commitIgnoredApps}
+        onblur={commitIgnoredApps}
+      />
     </div>
 
     <div class="setting-row">

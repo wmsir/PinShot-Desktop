@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { DEFAULT_BEAUTIFY_PRESETS, type BeautifyConfig, type BeautifyPreset } from '../lib/types';
+  import {
+    DEFAULT_BEAUTIFY_PRESETS,
+    type BeautifyAspectRatio,
+    type BeautifyConfig,
+    type BeautifyPreset,
+  } from '../lib/types';
 
   interface Props {
     config: BeautifyConfig;
@@ -8,6 +13,14 @@
   }
 
   let { config, onChange, onClose }: Props = $props();
+
+  const ASPECT_RATIOS: Array<{ id: BeautifyAspectRatio; label: string }> = [
+    { id: 'auto', label: '自适应' },
+    { id: '16:9', label: '16:9' },
+    { id: '4:3', label: '4:3' },
+    { id: '3:4', label: '3:4 竖版' },
+    { id: '1:1', label: '1:1' },
+  ];
 
   const WATERMARK_POSITIONS: Array<{ id: string; label: string }> = [
     { id: 'bottom_right', label: '右下角' },
@@ -20,10 +33,28 @@
     onChange({
       ...config,
       enabled: true,
+      autoEdgeGradient: false,
       presetId: preset.id,
       gradientStart: preset.gradientStart,
       gradientEnd: preset.gradientEnd,
       angleDeg: preset.angleDeg,
+    });
+  }
+
+  function applyTimestampProofWatermark(): void {
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    onChange({
+      ...config,
+      enabled: true,
+      watermark: {
+        ...config.watermark,
+        enabled: true,
+        text: `瞬贴 PinShot · ${stamp} 存证`,
+        position: 'bottom_right',
+        opacity: Math.max(0.32, config.watermark.opacity),
+      },
     });
   }
 
@@ -83,6 +114,32 @@
     </div>
   </div>
 
+  <div class="section">
+    <div class="label">画幅比例（社媒 / 汇报适配）</div>
+    <div class="ratio-row">
+      {#each ASPECT_RATIOS as ratio (ratio.id)}
+        <button
+          type="button"
+          class="pos-btn"
+          class:active={(config.aspectRatio ?? 'auto') === ratio.id}
+          aria-label={`设置美化画幅比例 ${ratio.label}`}
+          onclick={() => updateField('aspectRatio', ratio.id)}
+        >
+          {ratio.label}
+        </button>
+      {/each}
+    </div>
+    <label class="toggle-row">
+      <input
+        type="checkbox"
+        checked={Boolean(config.autoEdgeGradient)}
+        aria-label="自动吸取截图边缘主色调生成渐变衬底"
+        onchange={(e) => updateField('autoEdgeGradient', e.currentTarget.checked)}
+      />
+      <span>自动吸取截图边缘主色衬底</span>
+    </label>
+  </div>
+
   <div class="section sliders">
     <label class="slider-row">
       <span>边距</span>
@@ -138,15 +195,26 @@
   </div>
 
   <div class="section wm">
-    <label class="toggle-row">
-      <input
-        type="checkbox"
-        checked={config.watermark.enabled}
-        aria-label="启用自定义文字水印"
-        onchange={(e) => updateWatermark('enabled', e.currentTarget.checked)}
-      />
-      <span>启用自定义文字水印</span>
-    </label>
+    <div class="wm-head-row">
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          checked={config.watermark.enabled}
+          aria-label="启用自定义文字水印"
+          onchange={(e) => updateWatermark('enabled', e.currentTarget.checked)}
+        />
+        <span>启用自定义文字水印</span>
+      </label>
+      <button
+        type="button"
+        class="stamp-btn"
+        title="自动填充当前精确时间生成防伪存证水印"
+        aria-label="一键填入当前时间戳存证水印"
+        onclick={applyTimestampProofWatermark}
+      >
+        🕒 时间戳存证
+      </button>
+    </div>
 
     {#if config.watermark.enabled}
       <input
@@ -323,6 +391,35 @@
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     gap: 4px;
+  }
+
+  .ratio-row {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+  }
+
+  .wm-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .stamp-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #7dd3fc;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    white-space: nowrap;
+  }
+
+  .stamp-btn:hover {
+    background: rgba(56, 189, 248, 0.28);
   }
 
   .pos-btn {

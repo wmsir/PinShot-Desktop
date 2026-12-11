@@ -25,6 +25,7 @@
     onPinItem: (item: CaptureHistoryItem) => void;
     onOcrItem: (item: CaptureHistoryItem) => void;
     onUploadItem?: (item: CaptureHistoryItem) => void;
+    onAddToShelf?: (item: CaptureHistoryItem) => void;
     onOpenVideoStudio: (item: CaptureHistoryItem) => void;
     onReAnnotateItem: (item: CaptureHistoryItem) => void;
     onDeleteItem: (item: CaptureHistoryItem) => void;
@@ -55,6 +56,7 @@
     onPinItem,
     onOcrItem,
     onUploadItem,
+    onAddToShelf,
     onOpenVideoStudio,
     onReAnnotateItem,
     onDeleteItem,
@@ -701,6 +703,18 @@
                     </button>
                   {/if}
                 {/if}
+              {/if}
+
+              {#if onAddToShelf}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  title="放入中转暂存篮，与其他素材统一批量上传或生成手册"
+                  aria-label={`将 ${item.title} 放入中转暂存篮`}
+                  onclick={() => onAddToShelf(item)}
+                >
+                  🧺 暂存
+                </button>
               {/if}
 
               <button

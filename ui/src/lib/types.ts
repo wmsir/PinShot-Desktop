@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.4.2';
+export const APP_VERSION = '1.5.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -94,7 +94,7 @@ export type CaptureMode =
   | 're_annotate';
 
 export type RecordingMode = 'fullscreen' | 'region';
-export type ColorCopyFormat = 'hex' | 'hex_no_hash' | 'rgb' | 'hsl';
+export type ColorCopyFormat = 'hex' | 'hex_no_hash' | 'rgb' | 'hsl' | 'tailwind';
 
 export type AspectRatioPreset = 'free' | '16:9' | '4:3' | '1:1';
 
@@ -151,6 +151,18 @@ export interface PinWindowMeta {
 
 export type ClipboardItemKind = 'text' | 'image' | 'color' | 'link' | 'code';
 
+export type ClipboardTextTransform =
+  | 'plain_text'
+  | 'pdf_merge_lines'
+  | 'json_pretty'
+  | 'json_minify'
+  | 'remove_empty_lines'
+  | 'uppercase'
+  | 'lowercase'
+  | 'base64_decode'
+  | 'base64_encode'
+  | 'timestamp_convert';
+
 export interface ClipboardEntry {
   id: string;
   kind: ClipboardItemKind;
@@ -165,6 +177,12 @@ export interface ClipboardEntry {
   charCount: number;
   lineCount: number;
   colorHex?: string | null;
+  sourceApp?: string;
+  sourceTitle?: string;
+  ocrText?: string;
+  isSensitive?: boolean;
+  sensitiveLabel?: string;
+  expiresAt?: number | null;
   pinned: boolean;
   note: string;
   createdAt: number;
@@ -178,6 +196,22 @@ export interface ClipboardMonitorStatus {
   totalItems: number;
   pinnedItems: number;
   maxItems: number;
+  queueMode?: boolean;
+  queueLength?: number;
+  autoBurnSeconds?: number;
+}
+
+export interface StagingShelfItem {
+  id: string;
+  kind: 'image' | 'video' | 'text' | 'file' | string;
+  title: string;
+  previewText: string;
+  frameId: string;
+  filePath: string;
+  textContent: string;
+  historyId?: string | null;
+  clipboardId?: string | null;
+  createdAt: number;
 }
 
 export type ImageExportFormat = 'png' | 'jpeg' | 'webp';
@@ -187,6 +221,8 @@ export type VideoTranscodeProfile =
   | 'compact720p_h264'
   | 'hevc1080p_h265'
   | 'balanced1080p_h264'
+  | 'target_5mb_h264'
+  | 'target_10mb_h264'
   | 'ffmpeg_webm_vp9'
   | 'ffmpeg_audio_mp3';
 
@@ -376,7 +412,14 @@ export interface OcrResultData {
   createdAt: number;
 }
 
-export type PiiCategory = 'phone' | 'id_card' | 'bank_card' | 'email' | 'ipv4' | 'api_token';
+export type PiiCategory =
+  | 'phone'
+  | 'id_card'
+  | 'bank_card'
+  | 'email'
+  | 'ipv4'
+  | 'api_token'
+  | 'amount';
 
 export interface PiiMatchItem {
   category: PiiCategory;
@@ -428,6 +471,8 @@ export interface WatermarkConfig {
   fontSizePx: number;
 }
 
+export type BeautifyAspectRatio = 'auto' | '16:9' | '4:3' | '3:4' | '1:1';
+
 export interface BeautifyConfig {
   enabled: boolean;
   presetId: string;
@@ -438,6 +483,8 @@ export interface BeautifyConfig {
   gradientStart: string;
   gradientEnd: string;
   angleDeg: number;
+  aspectRatio?: BeautifyAspectRatio;
+  autoEdgeGradient?: boolean;
   watermark: WatermarkConfig;
 }
 
@@ -755,6 +802,8 @@ export type HotkeyAction =
   | 'pin_clipboard'
   | 'toggle_all_pins'
   | 'clipboard_history'
+  | 'paste_stack_next'
+  | 'toggle_teleprompter'
   | 'scroll_capture'
   | 'ocr_capture'
   | 'record_screen'
@@ -890,6 +939,10 @@ export interface AppSettings {
   clipboardHistoryEnabled: boolean;
   clipboardMaxItems: number;
   clipboardCaptureImages: boolean;
+  clipboardAutoOcrImages?: boolean;
+  clipboardSensitiveAutoBurnSecs?: number;
+  clipboardIgnoredApps?: string[];
+  hdrToneMappingEnabled?: boolean;
   showCrosshairGuides: boolean;
 }
 
@@ -976,6 +1029,8 @@ export function createDefaultBeautifyConfig(): BeautifyConfig {
     gradientStart: '#38BDF8',
     gradientEnd: '#2563EB',
     angleDeg: 135,
+    aspectRatio: 'auto',
+    autoEdgeGradient: false,
     watermark: {
       enabled: false,
       text: '瞬贴 PinShot · 内部参考',
@@ -986,6 +1041,18 @@ export function createDefaultBeautifyConfig(): BeautifyConfig {
   };
 }
 
+export const DEFAULT_CLIPBOARD_IGNORED_APPS: readonly string[] = [
+  '1password',
+  'bitwarden',
+  'keepass',
+  'keepassxc',
+  'enpass',
+  'lastpass',
+  'dashlane',
+  'keychain access',
+  '钥匙串访问',
+];
+
 export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
   { action: 'delay_capture', label: '延时截图', shortcut: 'CommandOrControl+F1', enabled: true, conflictMessage: '' },
@@ -993,6 +1060,8 @@ export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
   { action: 'toggle_all_pins', label: '隐藏/显示全部贴图', shortcut: 'Shift+F3', enabled: true, conflictMessage: '' },
   { action: 'clipboard_history', label: '剪贴板历史', shortcut: 'CommandOrControl+Shift+V', enabled: true, conflictMessage: '' },
+  { action: 'paste_stack_next', label: '队列粘贴下一条', shortcut: 'CommandOrControl+Alt+V', enabled: true, conflictMessage: '' },
+  { action: 'toggle_teleprompter', label: '录屏隐形提词器', shortcut: 'CommandOrControl+Shift+P', enabled: true, conflictMessage: '' },
   { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
   { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
   { action: 'record_screen', label: '全屏录屏（开始/停止）', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
@@ -1052,6 +1121,10 @@ export function createDefaultAppSettings(): AppSettings {
     clipboardHistoryEnabled: true,
     clipboardMaxItems: 200,
     clipboardCaptureImages: true,
+    clipboardAutoOcrImages: true,
+    clipboardSensitiveAutoBurnSecs: 300,
+    clipboardIgnoredApps: [...DEFAULT_CLIPBOARD_IGNORED_APPS],
+    hdrToneMappingEnabled: false,
     showCrosshairGuides: true,
   };
 }

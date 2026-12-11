@@ -263,6 +263,7 @@
     { id: 'hex_no_hash', label: '无#' },
     { id: 'rgb', label: 'RGB' },
     { id: 'hsl', label: 'HSL' },
+    { id: 'tailwind', label: 'Tailwind' },
   ];
 
   function cycleEyedropperFormat(): void {
@@ -1390,6 +1391,10 @@
       activeTextBg = normalizeTextBackgroundColor(preset.backgroundColor);
       void focusOverlayWindow();
       showNotice('文字标注模式：在选区内点击即可输入（Enter 确认 · Shift+Enter 换行）');
+    } else if (tool === 'eraser') {
+      showNotice('智能擦除：拖拽框选抹除原文字（自动吸取周围背景色），再按 T 键即可原地改字');
+    } else if (tool === 'loupe') {
+      showNotice('2× 局部放大镜：拖拽绘制圆形细节放大镜（按住 Shift 锁定正圆）');
     }
   }
 
@@ -1707,7 +1712,7 @@
         matches = await runSmartAutoRedactBinary(exported.rgba, 'rgba', exported.width, exported.height);
       }
       if (matches.length === 0) {
-        showNotice('未检测到手机号、身份证、银行卡或密钥等敏感信息');
+        showNotice('未检测到手机号、身份证、银行卡、金额或密钥等敏感信息');
         return;
       }
       const mapping = baseCanvas
@@ -2149,6 +2154,11 @@
         eyedropperFormat = 'hsl';
         return;
       }
+      if (k === '5') {
+        e.preventDefault();
+        eyedropperFormat = 'tailwind';
+        return;
+      }
     }
 
     // Pixel-precision selection adjustment:
@@ -2232,6 +2242,10 @@
       void handleSelectTool('mosaic');
     } else if (k === 'b') {
       void handleSelectTool('blur');
+    } else if (k === 'e') {
+      void handleSelectTool('eraser');
+    } else if (k === 'l') {
+      void handleSelectTool('loupe');
     } else if (k === 's') {
       void handleSelectTool('spotlight');
     }

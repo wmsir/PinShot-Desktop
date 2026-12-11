@@ -78,12 +78,37 @@ pub fn compute_transcode_spec(
     source_height: u32,
     profile: VideoTranscodeProfile,
 ) -> TranscodeSpec {
+    compute_transcode_spec_for_duration(source_width, source_height, profile, 30_000)
+}
+
+/// Duration-aware transcode spec supporting fixed target-size compression (`<= 5 MB` / `<= 10 MB`)
+/// for WeChat, ticket systems, and chat platforms while preserving maximum sharpness.
+pub fn compute_transcode_spec_for_duration(
+    source_width: u32,
+    source_height: u32,
+    profile: VideoTranscodeProfile,
+    duration_ms: u64,
+) -> TranscodeSpec {
     let src_w = source_width.max(16);
     let src_h = source_height.max(16);
+    let dur_secs = (duration_ms.max(1000) as f64) / 1000.0;
     let (max_long_edge, bitrate, use_hevc) = match profile {
         VideoTranscodeProfile::Compact720pH264 => (1280u32, 2_800_000u32, false),
         VideoTranscodeProfile::Hevc1080pH265 => (1920u32, 3_600_000u32, true),
         VideoTranscodeProfile::Balanced1080pH264 => (1920u32, 5_500_000u32, false),
+        VideoTranscodeProfile::Target5MbH264 => {
+            // Reserve 15% container + audio overhead so final MP4 stays reliably under 5 MB
+            let budget_bits = 4.25 * 1024.0 * 1024.0 * 8.0;
+            let v_bps = ((budget_bits / dur_secs) - 96_000.0).clamp(280_000.0, 2_400_000.0) as u32;
+            let edge = if v_bps < 650_000 { 960u32 } else { 1280u32 };
+            (edge, v_bps, false)
+        }
+        VideoTranscodeProfile::Target10MbH264 => {
+            let budget_bits = 8.6 * 1024.0 * 1024.0 * 8.0;
+            let v_bps = ((budget_bits / dur_secs) - 128_000.0).clamp(450_000.0, 4_200_000.0) as u32;
+            let edge = if v_bps < 1_000_000 { 1280u32 } else { 1600u32 };
+            (edge, v_bps, false)
+        }
         VideoTranscodeProfile::FfmpegWebmVp9 => (1920u32, 3_200_000u32, false),
         VideoTranscodeProfile::FfmpegAudioMp3 => (src_w, 192_000u32, false),
     };

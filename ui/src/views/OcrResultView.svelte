@@ -11,6 +11,7 @@
     saveTextFile,
     subscribeEvent,
   } from '../lib/api';
+  import { formatOcrAsCode, formatOcrAsTable } from '../lib/ocrFormatter';
   import { previewFilenameTemplate, type OcrResultData } from '../lib/types';
 
   let result = $state<OcrResultData | null>(null);
@@ -186,6 +187,56 @@
             <button
               type="button"
               class="btn btn-sm btn-secondary"
+              title="保留代码块缩进与行间距复制"
+              aria-label="按代码缩进格式复制识别文本"
+              onclick={async () => {
+                if (!result) return;
+                const code = formatOcrAsCode(result.blocks) || editableText;
+                await copyTextToClipboard(code);
+                showNotice('已保留代码缩进并复制');
+              }}
+            >
+              代码缩进
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              title="识别表格列结构并复制为 Excel / WPS 可直接粘贴的制表符表格"
+              aria-label="复制为 Excel 表格格式"
+              onclick={async () => {
+                if (!result) return;
+                const tbl = formatOcrAsTable(result.blocks);
+                if (!tbl.tsv) {
+                  showNotice('未检测到可还原的表格单元格');
+                  return;
+                }
+                await copyTextToClipboard(tbl.tsv);
+                showNotice(`已还原 ${tbl.rows.length}×${tbl.colCount} 表格（可直接粘贴到 Excel）`);
+              }}
+            >
+              Excel 表格
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              title="复制为 Markdown 表格语法"
+              aria-label="复制为 Markdown 表格"
+              onclick={async () => {
+                if (!result) return;
+                const tbl = formatOcrAsTable(result.blocks);
+                if (!tbl.markdown) {
+                  showNotice('未检测到可还原的表格单元格');
+                  return;
+                }
+                await copyTextToClipboard(tbl.markdown);
+                showNotice(`已复制 ${tbl.rows.length}×${tbl.colCount} Markdown 表格`);
+              }}
+            >
+              MD 表格
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
               aria-label="合并换行并复制全部识别文本"
               onclick={async () => {
                 const merged = mergeWithoutLinebreaks(editableText);
@@ -193,7 +244,7 @@
                 showNotice('已智能合并段落并复制');
               }}
             >
-              合并换行复制
+              合并换行
             </button>
             <button
               type="button"
@@ -288,6 +339,7 @@
   .right-btns {
     display: flex;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .img-stage {

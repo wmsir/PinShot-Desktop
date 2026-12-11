@@ -114,10 +114,12 @@
     { id: 'ruler', icon: '📏', label: '像素标尺', shortcut: '9', isPro: false },
     { id: 'mosaic', icon: '▦', label: '免费马赛克打码', shortcut: 'M', isPro: false },
     { id: 'blur', icon: '◌', label: '免费高斯模糊', shortcut: 'B', isPro: false },
+    { id: 'eraser', icon: '◫', label: '智能擦除改字（自动吸取背景色）', shortcut: 'E', isPro: false },
+    { id: 'loupe', icon: '🔍', label: '2× 局部圆形放大镜', shortcut: 'L', isPro: false },
     { id: 'spotlight', icon: '✦', label: '聚光灯高亮', shortcut: 'S', isPro: true },
   ];
 
-  const ESTIMATED_W = 920;
+  const ESTIMATED_W = 970;
   const ESTIMATED_H = 82;
 
   const placement = $derived(

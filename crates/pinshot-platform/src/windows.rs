@@ -10,12 +10,12 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::{
-    core::w,
+    core::{w, PWSTR},
     Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::OcrEngine,
     Storage::Streams::DataWriter,
     Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT},
+        Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT},
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
             DataExchange::{
@@ -24,12 +24,15 @@ use windows::{
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
-            Threading::{AttachThreadInput, GetCurrentThreadId},
+            Threading::{
+                AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
         UI::WindowsAndMessaging::{
-            BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-            SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-            WDA_NONE,
+            BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowTextW,
+            GetWindowThreadProcessId, SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity,
+            WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         },
     },
 };
@@ -201,6 +204,59 @@ pub fn force_window_foreground(hwnd_raw: isize) -> bool {
 pub fn clipboard_change_token() -> Option<u64> {
     let seq = unsafe { GetClipboardSequenceNumber() };
     Some(u64::from(seq))
+}
+
+/// Returns `(process_basename, window_title)` of the current Windows foreground window for
+/// clipboard source provenance and password-manager auto-exemption.
+pub fn active_foreground_app_info() -> Option<(String, String)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut app_name = String::new();
+        if pid != 0 {
+            if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut path_len = path_buf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc_handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut path_len,
+                )
+                .is_ok()
+                    && path_len > 0
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..path_len as usize]);
+                    app_name = std::path::Path::new(&full)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&full)
+                        .to_string();
+                }
+                let _ = CloseHandle(proc_handle);
+            }
+        }
+
+        if app_name.is_empty() && title.is_empty() {
+            None
+        } else {
+            Some((app_name, title))
+        }
+    }
 }
 
 /// Writes both standard Win32 `CF_DIB` (universal compatibility with WeChat/QQ/Office/Paint/Chrome)

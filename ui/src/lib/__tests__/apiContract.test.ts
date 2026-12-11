@@ -131,6 +131,24 @@ describe('api.ts contract & UI compliance', () => {
     const pinSrc = readFileSync(resolve(__dirname, '../../views/PinWindowView.svelte'), 'utf8');
     expect(pinSrc).toContain('showPinContextMenu');
     expect(pinSrc).not.toContain('class="ctx-menu');
+    // v1.5.0 Paste Stack, Text Cleaners, Teleprompter, Staging Shelf & Video-to-SOP
+    expect(invoked).toContain('set_clipboard_queue_mode');
+    expect(invoked).toContain('get_clipboard_queue');
+    expect(invoked).toContain('enqueue_clipboard_entries');
+    expect(invoked).toContain('remove_clipboard_queue_item');
+    expect(invoked).toContain('clear_clipboard_queue');
+    expect(invoked).toContain('pop_paste_stack_next');
+    expect(invoked).toContain('transform_and_copy_clipboard_entry');
+    expect(invoked).toContain('merge_copy_clipboard_entries');
+    expect(invoked).toContain('open_teleprompter_with_text');
+    expect(invoked).toContain('get_teleprompter_text');
+    expect(invoked).toContain('set_teleprompter_text');
+    expect(invoked).toContain('close_teleprompter_window');
+    expect(invoked).toContain('list_staging_shelf');
+    expect(invoked).toContain('add_to_staging_shelf');
+    expect(invoked).toContain('remove_from_staging_shelf');
+    expect(invoked).toContain('clear_staging_shelf');
+    expect(invoked).toContain('extract_video_sop_frames');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -188,7 +206,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.4.2');
+    expect(APP_VERSION).toBe('1.5.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -288,16 +306,18 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 
-  it('defines all 14 default hotkeys including delayed capture, toggle all pins, and clipboard history', () => {
+  it('defines all 16 default hotkeys including delayed capture, paste stack, teleprompter, and clipboard history', () => {
     const defaults = createDefaultAppSettings().hotkeys;
-    expect(DEFAULT_HOTKEYS).toHaveLength(14);
-    expect(defaults).toHaveLength(14);
+    expect(DEFAULT_HOTKEYS).toHaveLength(16);
+    expect(defaults).toHaveLength(16);
 
     const recordFull = defaults.find((h) => h.action === 'record_screen');
     const recordRegion = defaults.find((h) => h.action === 'record_region');
     const delayCap = defaults.find((h) => h.action === 'delay_capture');
     const togglePins = defaults.find((h) => h.action === 'toggle_all_pins');
     const cbHist = defaults.find((h) => h.action === 'clipboard_history');
+    const pasteStack = defaults.find((h) => h.action === 'paste_stack_next');
+    const teleprompter = defaults.find((h) => h.action === 'toggle_teleprompter');
     expect(recordFull?.shortcut).toBe('CommandOrControl+Shift+R');
     expect(recordFull?.label).toBe('全屏录屏（开始/停止）');
     expect(recordRegion?.shortcut).toBe('Alt+Shift+R');
@@ -305,6 +325,8 @@ describe('api.ts contract & UI compliance', () => {
     expect(delayCap?.shortcut).toBe('CommandOrControl+F1');
     expect(togglePins?.shortcut).toBe('Shift+F3');
     expect(cbHist?.shortcut).toBe('CommandOrControl+Shift+V');
+    expect(pasteStack?.shortcut).toBe('CommandOrControl+Alt+V');
+    expect(teleprompter?.shortcut).toBe('CommandOrControl+Shift+P');
   });
 
   it('keeps consumer purchase & paywall surfaces free of cryptographic/protocol jargon', () => {

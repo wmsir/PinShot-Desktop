@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   AnnotationHistory,
   applyBoxBlurToRgba,
+  applyMagnifierLoupeToRgba,
   applyMosaicToRgba,
+  applySmartEraseToRgba,
   computeExportCropMapping,
   computeRulerMetrics,
   computeSpotlightMaskRects,
@@ -352,5 +354,50 @@ describe('annotationEngine', () => {
         Array.from(fullBlur.subarray(fullOff, fullOff + rw * 4))
       );
     }
+  });
+
+  it('applySmartEraseToRgba samples surrounding background color and wipes inner text pixels cleanly', () => {
+    const w = 16;
+    const h = 12;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 241;
+      rgba[i + 1] = 245;
+      rgba[i + 2] = 249;
+      rgba[i + 3] = 255;
+    }
+    for (let y = 4; y < 8; y++) {
+      for (let x = 5; x < 11; x++) {
+        const off = (y * w + x) * 4;
+        rgba[off] = 15;
+        rgba[off + 1] = 23;
+        rgba[off + 2] = 42;
+      }
+    }
+    const [r, g, b] = applySmartEraseToRgba(rgba, w, h, { x: 4, y: 3, width: 8, height: 6 });
+    expect([r, g, b]).toEqual([241, 245, 249]);
+    const centerOff = (6 * w + 8) * 4;
+    expect([rgba[centerOff], rgba[centerOff + 1], rgba[centerOff + 2]]).toEqual([241, 245, 249]);
+  });
+
+  it('applyMagnifierLoupeToRgba zooms inner circular area 2x while leaving exterior corners untouched', () => {
+    const w = 20;
+    const h = 20;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        const isCenter = x >= 8 && x < 12 && y >= 8 && y < 12;
+        rgba[off] = isCenter ? 255 : 0;
+        rgba[off + 1] = 0;
+        rgba[off + 2] = isCenter ? 0 : 255;
+        rgba[off + 3] = 255;
+      }
+    }
+    applyMagnifierLoupeToRgba(rgba, w, h, 2.0);
+    expect(rgba[0]).toBe(0);
+    expect(rgba[2]).toBe(255);
+    const expandedOff = (10 * w + 7) * 4;
+    expect(rgba[expandedOff]).toBeGreaterThan(200);
   });
 });

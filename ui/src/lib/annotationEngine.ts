@@ -25,7 +25,9 @@ export type AnnotationToolId =
   | 'mosaic'
   | 'blur'
   | 'spotlight'
-  | 'ruler';
+  | 'ruler'
+  | 'loupe'
+  | 'eraser';
 
 export interface Vec2 {
   x: number;
@@ -257,7 +259,9 @@ export function constrainPointWithShift(
     tool === 'ellipse' ||
     tool === 'mosaic' ||
     tool === 'blur' ||
-    tool === 'spotlight'
+    tool === 'spotlight' ||
+    tool === 'loupe' ||
+    tool === 'eraser'
   ) {
     const side = Math.max(Math.abs(dx), Math.abs(dy));
     const sx = dx >= 0 ? 1 : -1;
@@ -647,6 +651,126 @@ export function applyBoxBlurToRgba(
   }
 }
 
+/**
+ * Smart perimeter-color background wipe for in-place text erasure:
+ * samples the outer ring pixels of `region`, picks the median RGB (resistant to stray glyph strokes),
+ * and fills the interior cleanly so the user can type replacement text right over it.
+ */
+export function applySmartEraseToRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  region: BoundsRect
+): [number, number, number] {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return [255, 255, 255];
+  }
+  const x0 = Math.max(0, Math.min(width, Math.floor(region.x)));
+  const y0 = Math.max(0, Math.min(height, Math.floor(region.y)));
+  const x1 = Math.max(x0, Math.min(width, Math.ceil(region.x + region.width)));
+  const y1 = Math.max(y0, Math.min(height, Math.ceil(region.y + region.height)));
+  if (x1 <= x0 || y1 <= y0) {
+    return [255, 255, 255];
+  }
+
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const pushPx = (px: number, py: number): void => {
+    const cx = Math.max(0, Math.min(width - 1, px));
+    const cy = Math.max(0, Math.min(height - 1, py));
+    const off = (cy * width + cx) * 4;
+    rs.push(rgba[off]);
+    gs.push(rgba[off + 1]);
+    bs.push(rgba[off + 2]);
+  };
+
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 32));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 32));
+  const topY = y0 > 0 ? y0 - 1 : y0;
+  const botY = y1 < height ? y1 : y1 - 1;
+  const leftX = x0 > 0 ? x0 - 1 : x0;
+  const rightX = x1 < width ? x1 : x1 - 1;
+
+  for (let x = x0; x < x1; x += stepX) {
+    pushPx(x, topY);
+    pushPx(x, botY);
+  }
+  for (let y = y0; y < y1; y += stepY) {
+    pushPx(leftX, y);
+    pushPx(rightX, y);
+  }
+
+  rs.sort((a, b) => a - b);
+  gs.sort((a, b) => a - b);
+  bs.sort((a, b) => a - b);
+  const mid = Math.floor(rs.length / 2);
+  const fillR = rs.length > 0 ? rs[mid] : 255;
+  const fillG = gs.length > 0 ? gs[mid] : 255;
+  const fillB = bs.length > 0 ? bs[mid] : 255;
+
+  for (let y = y0; y < y1; y++) {
+    let off = (y * width + x0) * 4;
+    for (let x = x0; x < x1; x++) {
+      rgba[off] = fillR;
+      rgba[off + 1] = fillG;
+      rgba[off + 2] = fillB;
+      rgba[off + 3] = 255;
+      off += 4;
+    }
+  }
+  return [fillR, fillG, fillB];
+}
+
+/**
+ * Renders a circular zoom-in magnifier lens in place on an RGBA patch (default 2.0x magnification).
+ */
+export function applyMagnifierLoupeToRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  zoomFactor: number = 2.0
+): void {
+  if (width <= 2 || height <= 2 || rgba.length < width * height * 4) {
+    return;
+  }
+  const zoom = Math.max(1.25, Math.min(4.0, zoomFactor));
+  const src = new Uint8ClampedArray(rgba);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const rx = Math.max(1, width * 0.5);
+  const ry = Math.max(1, height * 0.5);
+
+  for (let y = 0; y < height; y++) {
+    const dy = (y + 0.5 - cy) / ry;
+    for (let x = 0; x < width; x++) {
+      const dx = (x + 0.5 - cx) / rx;
+      if (dx * dx + dy * dy > 1.0) continue;
+
+      const sx = cx + (x + 0.5 - cx) / zoom - 0.5;
+      const sy = cy + (y + 0.5 - cy) / zoom - 0.5;
+      const x0 = Math.max(0, Math.min(width - 1, Math.floor(sx)));
+      const y0 = Math.max(0, Math.min(height - 1, Math.floor(sy)));
+      const x1 = Math.min(width - 1, x0 + 1);
+      const y1 = Math.min(height - 1, y0 + 1);
+      const fx = Math.max(0, Math.min(1, sx - x0));
+      const fy = Math.max(0, Math.min(1, sy - y0));
+
+      const i00 = (y0 * width + x0) * 4;
+      const i10 = (y0 * width + x1) * 4;
+      const i01 = (y1 * width + x0) * 4;
+      const i11 = (y1 * width + x1) * 4;
+      const out = (y * width + x) * 4;
+
+      for (let c = 0; c < 4; c++) {
+        const top = src[i00 + c] * (1 - fx) + src[i10 + c] * fx;
+        const bot = src[i01 + c] * (1 - fx) + src[i11 + c] * fx;
+        rgba[out + c] = Math.round(top * (1 - fy) + bot * fy);
+      }
+    }
+  }
+}
+
 export function getAnnotationBounds(item: AnnotationItem): BoundsRect {
   if (item.tool === 'pen' || item.tool === 'highlight') {
     if (item.points.length === 0) {
@@ -722,7 +846,9 @@ export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
     item.tool === 'ellipse' ||
     item.tool === 'mosaic' ||
     item.tool === 'blur' ||
-    item.tool === 'spotlight'
+    item.tool === 'spotlight' ||
+    item.tool === 'loupe' ||
+    item.tool === 'eraser'
   ) {
     const b = getAnnotationBounds(item);
     return [
@@ -964,30 +1090,50 @@ export function renderAnnotationsToContext(
   const pixelW = Math.max(1, Math.round(canvasCssWidth * scaleX));
   const pixelH = Math.max(1, Math.round(canvasCssHeight * scaleY));
 
-  // Pass 1: Pixel-level redaction tools (Mosaic & Blur) operate strictly on each item's
-  // clamped local bounding box (avoids 33 MB full-screen 4K getImageData GPU stalls!)
-  const redactionItems = items.filter((it) => it.tool === 'mosaic' || it.tool === 'blur');
-  if (redactionItems.length > 0) {
+  // Pass 1: Pixel-level tools (Smart Eraser, Mosaic, Blur, and 2x Circular Loupe) operate strictly
+  // on each item's clamped local bounding box (avoids 33 MB full-screen 4K getImageData GPU stalls!)
+  const pixelItems = items.filter(
+    (it) =>
+      it.tool === 'eraser' || it.tool === 'mosaic' || it.tool === 'blur' || it.tool === 'loupe'
+  );
+  if (pixelItems.length > 0) {
     try {
-      for (const item of redactionItems) {
+      for (const item of pixelItems) {
         const b = getAnnotationBounds(item);
-        const x0 = Math.max(0, Math.min(pixelW, Math.floor(b.x * scaleX)));
-        const y0 = Math.max(0, Math.min(pixelH, Math.floor(b.y * scaleY)));
-        const x1 = Math.max(x0, Math.min(pixelW, Math.ceil((b.x + b.width) * scaleX)));
-        const y1 = Math.max(y0, Math.min(pixelH, Math.ceil((b.y + b.height) * scaleY)));
+        const padPx = item.tool === 'eraser' ? Math.max(2, Math.round(2 * scale)) : 0;
+        const x0 = Math.max(0, Math.min(pixelW, Math.floor(b.x * scaleX) - padPx));
+        const y0 = Math.max(0, Math.min(pixelH, Math.floor(b.y * scaleY) - padPx));
+        const x1 = Math.max(x0, Math.min(pixelW, Math.ceil((b.x + b.width) * scaleX) + padPx));
+        const y1 = Math.max(y0, Math.min(pixelH, Math.ceil((b.y + b.height) * scaleY) + padPx));
         const rw = x1 - x0;
         const rh = y1 - y0;
-        if (rw <= 0 || rh <= 0) {
+        if (rw <= 1 || rh <= 1) {
           continue;
         }
         const patch = ctx.getImageData(x0, y0, rw, rh);
-        const localRegion: BoundsRect = { x: 0, y: 0, width: rw, height: rh };
-        if (item.tool === 'mosaic') {
-          const blockPx = Math.round((item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale);
-          applyMosaicToRgba(patch.data, rw, rh, localRegion, blockPx);
-        } else {
-          const radiusPx = Math.round((item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale);
-          applyBoxBlurToRgba(patch.data, rw, rh, localRegion, radiusPx, 3);
+        if (item.tool === 'eraser') {
+          const innerX = Math.max(0, Math.floor(b.x * scaleX) - x0);
+          const innerY = Math.max(0, Math.floor(b.y * scaleY) - y0);
+          const innerW = Math.max(1, Math.min(rw - innerX, Math.ceil(b.width * scaleX)));
+          const innerH = Math.max(1, Math.min(rh - innerY, Math.ceil(b.height * scaleY)));
+          applySmartEraseToRgba(patch.data, rw, rh, {
+            x: innerX,
+            y: innerY,
+            width: innerW,
+            height: innerH,
+          });
+        } else if (item.tool === 'mosaic') {
+          const blockPx = Math.round(
+            (item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale
+          );
+          applyMosaicToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, blockPx);
+        } else if (item.tool === 'blur') {
+          const radiusPx = Math.round(
+            (item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale
+          );
+          applyBoxBlurToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, radiusPx, 3);
+        } else if (item.tool === 'loupe') {
+          applyMagnifierLoupeToRgba(patch.data, rw, rh, 2.0);
         }
         ctx.putImageData(patch, x0, y0);
       }
@@ -1013,9 +1159,14 @@ export function renderAnnotationsToContext(
     ctx.strokeRect(b.x, b.y, b.width, b.height);
   }
 
-  // Pass 3: Vector, Highlighter, Step Badges, Text & Pixel Ruler
+  // Pass 3: Vector, Highlighter, Step Badges, Text, Loupe Ring & Pixel Ruler
   for (const item of items) {
-    if (item.tool === 'mosaic' || item.tool === 'blur' || item.tool === 'spotlight') {
+    if (
+      item.tool === 'mosaic' ||
+      item.tool === 'blur' ||
+      item.tool === 'spotlight' ||
+      item.tool === 'eraser'
+    ) {
       continue;
     }
 
@@ -1026,7 +1177,42 @@ export function renderAnnotationsToContext(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    if (item.tool === 'rect') {
+    if (item.tool === 'loupe') {
+      const b = getAnnotationBounds(item);
+      const cx = b.x + b.width / 2;
+      const cy = b.y + b.height / 2;
+      const rx = Math.max(2, b.width / 2);
+      const ry = Math.max(2, b.height / 2);
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.45)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 3;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = Math.max(3, item.strokeWidth * 0.9);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.shadowColor = 'transparent';
+      ctx.strokeStyle = item.color || '#0EA5E9';
+      ctx.lineWidth = Math.max(1.5, item.strokeWidth * 0.45);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, Math.max(1, rx - 1.5), Math.max(1, ry - 1.5), 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Subtle 2x badge at bottom-right rim of the magnifier lens
+      if (b.width >= 48 && b.height >= 48) {
+        const badgeX = b.x + b.width - 28;
+        const badgeY = b.y + b.height - 18;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
+        drawRoundedRectPath(ctx, badgeX, badgeY, 26, 16, 5);
+        ctx.fill();
+        ctx.fillStyle = '#F8FAFC';
+        ctx.font = '700 10px "Cascadia Mono", Consolas, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('2×', badgeX + 13, badgeY + 8.5);
+      }
+    } else if (item.tool === 'rect') {
       const b = getAnnotationBounds(item);
       drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, Math.min(6, item.strokeWidth));
       if (item.filled) {

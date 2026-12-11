@@ -30,6 +30,7 @@ pub fn detect_pii_in_ocr_blocks(
         scan_id_cards(&chars, &mut spans);
         scan_bank_cards(&chars, &mut spans);
         scan_cn_phones(&chars, &mut spans);
+        scan_amounts(&chars, &mut spans);
 
         // Prefer longer / higher-priority spans and drop overlapping sub-matches.
         spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0))));
@@ -283,6 +284,61 @@ fn scan_api_tokens(chars: &[char], out: &mut Vec<(usize, usize, PiiCategory, f32
             }
             search_from = byte_pos + prefix.len();
         }
+    }
+}
+
+fn scan_amounts(chars: &[char], out: &mut Vec<(usize, usize, PiiCategory, f32)>) {
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        // Currency symbol prefix: ¥ / ￥ / $ followed by optional spaces and digits
+        if matches!(c, '¥' | '￥' | '$') {
+            let mut j = i + 1;
+            while j < n && chars[j] == ' ' {
+                j += 1;
+            }
+            let num_start = j;
+            let mut has_digit = false;
+            while j < n && (chars[j].is_ascii_digit() || matches!(chars[j], ',' | '.')) {
+                if chars[j].is_ascii_digit() {
+                    has_digit = true;
+                }
+                j += 1;
+            }
+            if has_digit && j > num_start {
+                if j < n && matches!(chars[j], '元' | '万' | '亿') {
+                    j += 1;
+                }
+                out.push((i, j, PiiCategory::Amount, 0.94));
+                i = j;
+                continue;
+            }
+        }
+        // Suffix Chinese currency amount: e.g. 12,345.67元 / 5000万元 (strictly numeric before 元)
+        if c.is_ascii_digit() && (i == 0 || !chars[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            let mut dots = 0u32;
+            while j < n && (chars[j].is_ascii_digit() || matches!(chars[j], ',' | '.')) {
+                if chars[j] == '.' {
+                    dots += 1;
+                }
+                j += 1;
+            }
+            if dots <= 1 && j > i && j < n {
+                if chars[j] == '元' {
+                    out.push((i, j + 1, PiiCategory::Amount, 0.91));
+                    i = j + 1;
+                    continue;
+                }
+                if matches!(chars[j], '万' | '亿') && j + 1 < n && chars[j + 1] == '元' {
+                    out.push((i, j + 2, PiiCategory::Amount, 0.92));
+                    i = j + 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
 }
 

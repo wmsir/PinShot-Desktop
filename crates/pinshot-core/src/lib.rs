@@ -9,6 +9,7 @@ pub mod license;
 pub mod pdf_export;
 pub mod pii_redact;
 pub mod pin_transform;
+pub mod pinyin_initials;
 pub mod qr_scan;
 pub mod smart_snap;
 pub mod stitch;
@@ -16,16 +17,18 @@ pub mod types;
 pub mod upload;
 
 pub use beautifier::{
-    compute_beautify_layout, compute_multi_stitch_layout, render_beautified_rgba,
-    stitch_rgba_frames, BeautifyLayout, MultiStitchLayout, StitchImageSize, StitchPlacement,
-    MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
+    compute_beautify_layout, compute_multi_stitch_layout, extract_edge_dominant_gradient,
+    render_beautified_rgba, stitch_rgba_frames, BeautifyLayout, MultiStitchLayout,
+    StitchImageSize, StitchPlacement, MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
 };
 pub use clipboard_store::{
     clamp_clipboard_max_items, classify_clipboard_text, compute_clipboard_rgba_hash,
-    compute_clipboard_text_hash, detect_color_hex_from_text, filter_clipboard_entries,
-    make_clipboard_preview, prune_clipboard_entries, upsert_clipboard_entry,
-    CLIPBOARD_PREVIEW_CHARS, DEFAULT_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_MAX_ITEMS,
-    MAX_CLIPBOARD_TEXT_CHARS, MIN_CLIPBOARD_MAX_ITEMS,
+    compute_clipboard_text_hash, detect_color_hex_from_text, detect_sensitive_clipboard_text,
+    expand_snippet_variables, filter_clipboard_entries, is_ignored_clipboard_source,
+    make_clipboard_preview, mask_sensitive_clipboard_preview, merge_pdf_broken_lines,
+    prune_clipboard_entries, purge_expired_clipboard_entries, transform_clipboard_text,
+    upsert_clipboard_entry, CLIPBOARD_PREVIEW_CHARS, DEFAULT_CLIPBOARD_MAX_ITEMS,
+    MAX_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_TEXT_CHARS, MIN_CLIPBOARD_MAX_ITEMS,
 };
 pub use filename::{format_export_file_name, sanitize_filename_segment};
 pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};
@@ -46,7 +49,12 @@ pub use pdf_export::{
 };
 pub use pii_redact::{detect_pii_in_ocr_blocks, is_valid_cn_id_card, is_valid_luhn_card};
 pub use pin_transform::{
-    normalize_quarter_rotation, step_quarter_rotation, transform_rgba_pixels,
+    apply_hdr_soft_tone_map_rgba, normalize_quarter_rotation, step_quarter_rotation,
+    transform_rgba_pixels,
+};
+pub use pinyin_initials::{
+    cjk_pinyin_initial, extract_pinyin_initials, extract_pinyin_initials_alt,
+    pinyin_initials_contain,
 };
 pub use qr_scan::{
     decode_qr_from_rgba, deduplicate_qr_items, is_safe_http_url, parse_qr_payload,

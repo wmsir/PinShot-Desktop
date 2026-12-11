@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatColorValue } from '../lib/colorUtils';
+  import { formatColorValue, nearestTailwindColor, parseHexRgb } from '../lib/colorUtils';
   import { computeLoupeBlitRects, computeLoupePosition } from '../lib/toolbarLayout';
   import type { ColorCopyFormat } from '../lib/types';
 
@@ -40,6 +40,10 @@
   }: Props = $props();
 
   const primaryColorText = $derived(formatColorValue({ hex, rgb, hsl }, activeFormat));
+  const tailwindToken = $derived.by(() => {
+    const [r, g, b] = parseHexRgb(hex);
+    return nearestTailwindColor(r, g, b).token;
+  });
 
   const LOUPE_W = 196;
   const LOUPE_H = 224;
@@ -143,9 +147,9 @@
       {/if}
     </div>
 
-    <div class="sub mono">{rgb} · {hsl}</div>
+    <div class="sub mono">{rgb} · {tailwindToken}</div>
     {#if eyedropperMode}
-      <div class="eye-hint">单击复制 · Shift+单击连续取色 · F 切格式 · 方向键微调</div>
+      <div class="eye-hint">单击复制 · Shift+单击连续取色 · F 切格式(含Tailwind) · 方向键微调</div>
     {/if}
   </div>
 </div>

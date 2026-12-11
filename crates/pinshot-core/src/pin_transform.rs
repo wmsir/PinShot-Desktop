@@ -98,6 +98,28 @@ pub fn transform_rgba_pixels(
     Ok((out, out_w, out_h))
 }
 
+/// Applies gentle Reinhard-like highlight roll-off to pull overexposed HDR screen captures back
+/// into natural SDR contrast while keeping shadows and midtones faithful.
+pub fn apply_hdr_soft_tone_map_rgba(rgba: &mut [u8]) {
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let s = (i as f64) / 255.0;
+        // Convert approximate sRGB to linear, gently compress upper highlights, then back to sRGB
+        let lin = s.powf(2.2);
+        let mapped = (lin * 0.86) / (1.0 + lin * 0.22);
+        let out = (mapped * 1.22).clamp(0.0, 1.0).powf(1.0 / 2.2);
+        *slot = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    let len = rgba.len() - (rgba.len() % 4);
+    let mut idx = 0usize;
+    while idx < len {
+        rgba[idx] = lut[usize::from(rgba[idx])];
+        rgba[idx + 1] = lut[usize::from(rgba[idx + 1])];
+        rgba[idx + 2] = lut[usize::from(rgba[idx + 2])];
+        idx += 4;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,4 @@
-use crate::types::{BeautifyConfig, MultiStitchDirection, MultiStitchOptions};
+use crate::types::{BeautifyAspectRatio, BeautifyConfig, MultiStitchDirection, MultiStitchOptions};
 
 pub const MAX_OUTPUT_PIXELS: u64 = 16_777_216; // 16 MP (4096 x 4096)
 pub const MAX_OUTPUT_DIMENSION_PX: u32 = 8192;
@@ -59,8 +59,25 @@ pub fn compute_beautify_layout(
 
     let raw_card_w = sw;
     let raw_card_h = sh.saturating_add(chrome);
-    let raw_canvas_w = raw_card_w.saturating_add(pad.saturating_mul(2));
-    let raw_canvas_h = raw_card_h.saturating_add(pad.saturating_mul(2));
+    let mut raw_canvas_w = raw_card_w.saturating_add(pad.saturating_mul(2));
+    let mut raw_canvas_h = raw_card_h.saturating_add(pad.saturating_mul(2));
+
+    // Apply optional social/presentation aspect ratio by expanding canvas padding smoothly
+    let target_ratio = match config.aspect_ratio {
+        BeautifyAspectRatio::Auto => None,
+        BeautifyAspectRatio::Ratio16x9 => Some(16.0 / 9.0),
+        BeautifyAspectRatio::Ratio4x3 => Some(4.0 / 3.0),
+        BeautifyAspectRatio::Ratio3x4 => Some(3.0 / 4.0),
+        BeautifyAspectRatio::Ratio1x1 => Some(1.0),
+    };
+    if let Some(ratio) = target_ratio {
+        let cur_ratio = f64::from(raw_canvas_w) / f64::from(raw_canvas_h.max(1));
+        if cur_ratio < ratio {
+            raw_canvas_w = (f64::from(raw_canvas_h) * ratio).ceil() as u32;
+        } else if cur_ratio > ratio {
+            raw_canvas_h = (f64::from(raw_canvas_w) / ratio).ceil() as u32;
+        }
+    }
 
     let mut scale = 1.0f64;
     if raw_canvas_w > MAX_OUTPUT_DIMENSION_PX {
@@ -75,7 +92,6 @@ pub fn compute_beautify_layout(
     }
 
     let downscaled = scale < 0.9999;
-    let scaled_pad = ((f64::from(pad) * scale).round() as u32).min(240);
     let scaled_chrome = if chrome > 0 {
         ((f64::from(chrome) * scale).round() as u32).max(16)
     } else {
@@ -85,23 +101,95 @@ pub fn compute_beautify_layout(
     let img_h = ((f64::from(sh) * scale).round() as u32).max(1);
     let card_w = img_w;
     let card_h = img_h + scaled_chrome;
-    let canvas_w = card_w + scaled_pad * 2;
-    let canvas_h = card_h + scaled_pad * 2;
+    let canvas_w = ((f64::from(raw_canvas_w) * scale).round() as u32).max(card_w);
+    let canvas_h = ((f64::from(raw_canvas_h) * scale).round() as u32).max(card_h);
+    let card_x = (canvas_w - card_w) / 2;
+    let card_y = (canvas_h - card_h) / 2;
 
     BeautifyLayout {
         canvas_width: canvas_w,
         canvas_height: canvas_h,
-        card_x: scaled_pad,
-        card_y: scaled_pad,
+        card_x,
+        card_y,
         card_width: card_w,
         card_height: card_h,
         chrome_height: scaled_chrome,
-        image_x: scaled_pad,
-        image_y: scaled_pad + scaled_chrome,
+        image_x: card_x,
+        image_y: card_y + scaled_chrome,
         image_width: img_w,
         image_height: img_h,
         downscaled,
     }
+}
+
+/// Samples perimeter pixels of a screenshot to derive a smooth two-tone backdrop gradient
+/// matching the screenshot's edge tone (auto-backdrop feature for social/report cards).
+pub fn extract_edge_dominant_gradient(
+    src_rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+) -> ([u8; 3], [u8; 3]) {
+    let w = src_width as usize;
+    let h = src_height as usize;
+    if w == 0 || h == 0 || src_rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return ([56, 189, 248], [37, 99, 235]);
+    }
+    let mut sum_tl = [0u64; 3];
+    let mut cnt_tl = 0u64;
+    let mut sum_br = [0u64; 3];
+    let mut cnt_br = 0u64;
+    let step_x = (w / 48).max(1);
+    let step_y = (h / 48).max(1);
+
+    for x in (0..w).step_by(step_x) {
+        let top = x * 4;
+        sum_tl[0] += u64::from(src_rgba[top]);
+        sum_tl[1] += u64::from(src_rgba[top + 1]);
+        sum_tl[2] += u64::from(src_rgba[top + 2]);
+        cnt_tl += 1;
+
+        let bot = ((h - 1) * w + x) * 4;
+        sum_br[0] += u64::from(src_rgba[bot]);
+        sum_br[1] += u64::from(src_rgba[bot + 1]);
+        sum_br[2] += u64::from(src_rgba[bot + 2]);
+        cnt_br += 1;
+    }
+    for y in (0..h).step_by(step_y) {
+        let left = (y * w) * 4;
+        sum_tl[0] += u64::from(src_rgba[left]);
+        sum_tl[1] += u64::from(src_rgba[left + 1]);
+        sum_tl[2] += u64::from(src_rgba[left + 2]);
+        cnt_tl += 1;
+
+        let right = (y * w + (w - 1)) * 4;
+        sum_br[0] += u64::from(src_rgba[right]);
+        sum_br[1] += u64::from(src_rgba[right + 1]);
+        sum_br[2] += u64::from(src_rgba[right + 2]);
+        cnt_br += 1;
+    }
+
+    let avg = |sum: [u64; 3], cnt: u64| -> [u8; 3] {
+        let d = cnt.max(1);
+        [
+            (sum[0] / d).min(255) as u8,
+            (sum[1] / d).min(255) as u8,
+            (sum[2] / d).min(255) as u8,
+        ]
+    };
+    let base1 = avg(sum_tl, cnt_tl);
+    let base2 = avg(sum_br, cnt_br);
+    // Slightly shift tones so flat single-color edges still yield a refined depth gradient
+    let c1 = [
+        base1[0].saturating_add(16).min(242),
+        base1[1].saturating_add(14).min(242),
+        base1[2].saturating_add(22).min(248),
+    ];
+    let c2 = [
+        base2[0].saturating_sub(24).max(16),
+        base2[1].saturating_sub(18).max(20),
+        base2[2].saturating_add(10).min(235),
+    ];
+    (c1, c2)
 }
 
 /// Pure Rust RGBA8888 beautify compositor: renders angled linear gradient backdrop,
@@ -125,9 +213,15 @@ pub fn render_beautified_rgba(
     let ch = layout.canvas_height as usize;
     let mut canvas = vec![0u8; cw * ch * 4];
 
-    // 1. Angled linear gradient background
-    let c1 = parse_hex_rgb(&config.gradient_start, [56, 189, 248]);
-    let c2 = parse_hex_rgb(&config.gradient_end, [37, 99, 235]);
+    // 1. Angled linear gradient background (supports automatic edge dominant backdrop)
+    let (c1, c2) = if config.auto_edge_gradient {
+        extract_edge_dominant_gradient(src_rgba, src_width, src_height)
+    } else {
+        (
+            parse_hex_rgb(&config.gradient_start, [56, 189, 248]),
+            parse_hex_rgb(&config.gradient_end, [37, 99, 235]),
+        )
+    };
     let rad = f64::from(config.angle_deg).to_radians();
     let dx = rad.cos();
     let dy = rad.sin();

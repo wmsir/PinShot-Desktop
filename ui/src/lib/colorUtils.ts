@@ -11,6 +11,92 @@ export interface FormattedColor {
   hex: string;
   rgb: string;
   hsl: string;
+  tailwind: string;
+}
+
+export interface TailwindColorMatch {
+  token: string;
+  className: string;
+  hex: string;
+  exact: boolean;
+}
+
+const TAILWIND_PALETTE: ReadonlyArray<readonly [string, number, number, number]> = [
+  ['white', 255, 255, 255],
+  ['black', 0, 0, 0],
+  ['slate-50', 248, 250, 252],
+  ['slate-100', 241, 245, 249],
+  ['slate-200', 226, 232, 240],
+  ['slate-300', 203, 213, 225],
+  ['slate-400', 148, 163, 184],
+  ['slate-500', 100, 116, 139],
+  ['slate-600', 71, 85, 105],
+  ['slate-700', 51, 65, 85],
+  ['slate-800', 30, 41, 59],
+  ['slate-900', 15, 23, 42],
+  ['slate-950', 2, 6, 23],
+  ['gray-200', 229, 231, 235],
+  ['gray-500', 107, 114, 128],
+  ['gray-800', 31, 41, 55],
+  ['red-400', 248, 113, 113],
+  ['red-500', 239, 68, 68],
+  ['red-600', 220, 38, 38],
+  ['orange-400', 251, 146, 60],
+  ['orange-500', 249, 115, 22],
+  ['amber-400', 251, 191, 36],
+  ['amber-500', 245, 158, 11],
+  ['yellow-400', 250, 204, 21],
+  ['lime-500', 132, 204, 22],
+  ['green-500', 34, 197, 94],
+  ['emerald-400', 52, 211, 153],
+  ['emerald-500', 16, 185, 129],
+  ['teal-500', 20, 184, 166],
+  ['cyan-400', 34, 211, 238],
+  ['cyan-500', 6, 182, 212],
+  ['sky-400', 56, 189, 248],
+  ['sky-500', 14, 165, 233],
+  ['blue-500', 59, 130, 246],
+  ['blue-600', 37, 99, 235],
+  ['indigo-500', 99, 102, 241],
+  ['indigo-600', 79, 70, 229],
+  ['violet-500', 139, 92, 246],
+  ['purple-500', 168, 85, 247],
+  ['fuchsia-500', 217, 70, 239],
+  ['pink-500', 236, 72, 153],
+  ['rose-500', 244, 63, 94],
+];
+
+export function nearestTailwindColor(r: number, g: number, b: number): TailwindColorMatch {
+  const cr = clampByte(r);
+  const cg = clampByte(g);
+  const cb = clampByte(b);
+  let best = TAILWIND_PALETTE[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const item of TAILWIND_PALETTE) {
+    const dr = cr - item[1];
+    const dg = cg - item[2];
+    const db = cb - item[3];
+    const dist = dr * dr + dg * dg + db * db;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = item;
+    }
+  }
+  const hex = rgbToHex(cr, cg, cb);
+  if (bestDist <= 1800) {
+    return {
+      token: best[0],
+      className: `bg-${best[0]}`,
+      hex: rgbToHex(best[1], best[2], best[3]),
+      exact: bestDist === 0,
+    };
+  }
+  return {
+    token: `bg-[${hex}]`,
+    className: `bg-[${hex}]`,
+    hex,
+    exact: false,
+  };
 }
 
 function clampByte(n: number): number {
@@ -61,6 +147,7 @@ export function formatRgbSample(r: number, g: number, b: number): FormattedColor
     hex: rgbToHex(cr, cg, cb),
     rgb: `rgb(${cr}, ${cg}, ${cb})`,
     hsl: rgbToHslString(cr, cg, cb),
+    tailwind: nearestTailwindColor(cr, cg, cb).token,
   };
 }
 
@@ -98,7 +185,7 @@ export function contrastRatio(hexA: string, hexB: string): number {
 }
 
 export function formatColorValue(
-  sample: { hex: string; rgb: string; hsl: string },
+  sample: { hex: string; rgb: string; hsl: string; tailwind?: string },
   format: ColorCopyFormat
 ): string {
   switch (format) {
@@ -108,6 +195,13 @@ export function formatColorValue(
       return sample.rgb;
     case 'hsl':
       return sample.hsl;
+    case 'tailwind': {
+      if (sample.tailwind && sample.tailwind.trim().length > 0) {
+        return sample.tailwind;
+      }
+      const [r, g, b] = parseHexRgb(sample.hex);
+      return nearestTailwindColor(r, g, b).token;
+    }
     case 'hex':
     default:
       return sample.hex;

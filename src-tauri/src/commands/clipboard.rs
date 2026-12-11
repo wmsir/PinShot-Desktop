@@ -4,13 +4,16 @@ use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
     classify_clipboard_text, compute_clipboard_rgba_hash, compute_clipboard_text_hash,
-    filter_clipboard_entries, make_clipboard_preview, CaptureSessionData, ClipboardEntry,
-    ClipboardItemKind, ClipboardMonitorStatus, PinWindowMeta, ProFeatureKey,
+    detect_sensitive_clipboard_text, expand_snippet_variables, filter_clipboard_entries,
+    is_ignored_clipboard_source, make_clipboard_preview, mask_sensitive_clipboard_preview,
+    transform_clipboard_text, CaptureSessionData, ClipboardEntry, ClipboardItemKind,
+    ClipboardMonitorStatus, ClipboardTextTransform, PinWindowMeta, ProFeatureKey, StagingShelfItem,
     CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
 };
 use pinshot_platform::{
-    clipboard_change_token, copy_rgba_to_clipboard, copy_text_to_clipboard, now_epoch_ms,
-    read_clipboard_payload, render_text_card_rgba, ClipboardPayload,
+    active_foreground_app_info, clipboard_change_token, copy_rgba_to_clipboard,
+    copy_text_to_clipboard, now_epoch_ms, read_clipboard_payload, recognize_rgba_offline,
+    render_text_card_rgba, ClipboardPayload,
 };
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -22,8 +25,14 @@ fn build_status(state: &AppState) -> ClipboardMonitorStatus {
     let settings = state
         .settings
         .lock()
-        .map(|s| (s.clipboard_history_enabled, s.clipboard_max_items))
-        .unwrap_or((true, 200));
+        .map(|s| {
+            (
+                s.clipboard_history_enabled,
+                s.clipboard_max_items,
+                s.clipboard_sensitive_auto_burn_secs,
+            )
+        })
+        .unwrap_or((true, 200, 300));
     let (total_items, pinned_items) = state
         .clipboard_entries
         .lock()
@@ -32,23 +41,29 @@ fn build_status(state: &AppState) -> ClipboardMonitorStatus {
             (list.len(), pinned)
         })
         .unwrap_or((0, 0));
+    let queue_length = state.clipboard_queue.lock().map(|q| q.len()).unwrap_or(0);
     ClipboardMonitorStatus {
         enabled: settings.0,
         paused: state.clipboard_paused.load(Ordering::SeqCst),
         total_items,
         pinned_items,
         max_items: settings.1,
+        queue_mode: state.clipboard_queue_mode.load(Ordering::SeqCst),
+        queue_length,
+        auto_burn_seconds: settings.2,
     }
 }
 
 /// Spawns a lightweight lock-free background clipboard watcher thread.
 /// On Windows (`GetClipboardSequenceNumber`) and macOS (`NSPasteboard.changeCount`) it NEVER opens
 /// or locks the OS clipboard until a real change occurs, guaranteeing zero contention with other apps.
+/// Also handles password-manager auto-exemption, sensitive auto-burn expiration, and background offline OCR indexing for images.
 pub fn spawn_clipboard_watcher(app: AppHandle) {
     let _ = thread::Builder::new()
         .name("pinshot-clipboard-watcher".to_string())
         .spawn(move || {
             let mut last_token: Option<u64> = clipboard_change_token();
+            let mut burn_tick: u32 = 0;
             loop {
                 let token_supported = last_token.is_some() || clipboard_change_token().is_some();
                 thread::sleep(Duration::from_millis(if token_supported { 650 } else { 1200 }));
@@ -66,11 +81,26 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                     continue;
                 }
 
-                let (enabled, capture_images) = state
+                // Periodically enforce sensitive auto-burn TTL (~every 5s)
+                burn_tick = burn_tick.wrapping_add(1);
+                if burn_tick.is_multiple_of(8)
+                    && state.purge_expired_sensitive_clipboard_entries() > 0
+                {
+                    let _ = app.emit("clipboard-updated", true);
+                }
+
+                let (enabled, capture_images, auto_ocr_images, ignored_apps) = state
                     .settings
                     .lock()
-                    .map(|s| (s.clipboard_history_enabled, s.clipboard_capture_images))
-                    .unwrap_or((true, true));
+                    .map(|s| {
+                        (
+                            s.clipboard_history_enabled,
+                            s.clipboard_capture_images,
+                            s.clipboard_auto_ocr_images,
+                            s.clipboard_ignored_apps.clone(),
+                        )
+                    })
+                    .unwrap_or((true, true, true, Vec::new()));
                 let paused = state.clipboard_paused.load(Ordering::SeqCst);
                 let current_token = clipboard_change_token();
 
@@ -84,6 +114,11 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         continue;
                     }
                     last_token = Some(tok);
+                }
+
+                let (source_app, source_title) = active_foreground_app_info().unwrap_or_default();
+                if is_ignored_clipboard_source(&source_app, &source_title, &ignored_apps) {
+                    continue;
                 }
 
                 let Ok(payload) = read_clipboard_payload() else {
@@ -107,7 +142,13 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             continue;
                         }
                         if state
-                            .ingest_clipboard_text(clipped, String::new(), false)
+                            .ingest_clipboard_text_with_source(
+                                clipped,
+                                String::new(),
+                                false,
+                                source_app,
+                                source_title,
+                            )
                             .is_some()
                         {
                             let _ = app.emit("clipboard-updated", true);
@@ -122,8 +163,33 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         if last_hash.as_deref() == Some(hash.as_str()) {
                             continue;
                         }
-                        if state.ingest_clipboard_image(&frame).is_some() {
+                        if let Some(entry) = state.ingest_clipboard_image_with_source(
+                            &frame,
+                            source_app,
+                            source_title,
+                        ) {
                             let _ = app.emit("clipboard-updated", true);
+                            if auto_ocr_images && entry.ocr_text.trim().is_empty() {
+                                let app_ocr = app.clone();
+                                let entry_id = entry.id.clone();
+                                let _ = thread::Builder::new()
+                                    .name("pinshot-cb-ocr".to_string())
+                                    .spawn(move || {
+                                        if let Ok(ocr) = recognize_rgba_offline(&frame, &entry_id) {
+                                            if !ocr.full_text.trim().is_empty() {
+                                                if let Some(st) = app_ocr.try_state::<AppState>() {
+                                                    if st.update_clipboard_entry_ocr_text(
+                                                        &entry_id,
+                                                        &ocr.full_text,
+                                                    ) {
+                                                        let _ =
+                                                            app_ocr.emit("clipboard-updated", true);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
                         }
                     }
                     ClipboardPayload::Empty => {}
@@ -138,7 +204,9 @@ pub fn list_clipboard_entries(
     query: Option<String>,
     kind: Option<ClipboardItemKind>,
     pinned_only: Option<bool>,
+    source_app: Option<String>,
 ) -> Result<Vec<ClipboardEntry>, String> {
+    let _ = state.purge_expired_sensitive_clipboard_entries();
     let guard = state
         .clipboard_entries
         .lock()
@@ -148,6 +216,7 @@ pub fn list_clipboard_entries(
         query.as_deref().unwrap_or(""),
         kind,
         pinned_only.unwrap_or(false),
+        source_app.as_deref(),
     ))
 }
 
@@ -166,6 +235,172 @@ pub fn set_clipboard_paused(
     let status = build_status(&state);
     let _ = app.emit("clipboard-updated", true);
     Ok(status)
+}
+
+#[tauri::command]
+pub fn set_clipboard_queue_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ClipboardMonitorStatus, String> {
+    state.clipboard_queue_mode.store(enabled, Ordering::SeqCst);
+    let status = build_status(&state);
+    let _ = app.emit("clipboard-updated", true);
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        if enabled {
+            "队列顺序粘贴已开启"
+        } else {
+            "已关闭队列录制模式"
+        },
+        if enabled {
+            "后续复制内容自动入队，按 Ctrl+Alt+V 依次出队粘贴"
+        } else {
+            "已恢复普通剪贴板记录模式"
+        },
+        "info",
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn get_clipboard_queue(state: State<'_, AppState>) -> Result<Vec<ClipboardEntry>, String> {
+    let queue_ids = state
+        .clipboard_queue
+        .lock()
+        .map_err(|_| "clipboard_queue lock poisoned".to_string())?
+        .clone();
+    let entries = state
+        .clipboard_entries
+        .lock()
+        .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
+    let mut out = Vec::with_capacity(queue_ids.len());
+    for id in queue_ids {
+        if let Some(found) = entries.iter().find(|e| e.id == id) {
+            out.push(found.clone());
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn enqueue_clipboard_entries(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entry_ids: Vec<String>,
+) -> Result<ClipboardMonitorStatus, String> {
+    {
+        let mut q = state
+            .clipboard_queue
+            .lock()
+            .map_err(|_| "clipboard_queue lock poisoned".to_string())?;
+        for id in entry_ids {
+            if !id.is_empty() && q.len() < 50 && !q.contains(&id) {
+                q.push(id);
+            }
+        }
+    }
+    let status = build_status(&state);
+    let _ = app.emit("clipboard-updated", true);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn remove_clipboard_queue_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entry_id: String,
+) -> Result<ClipboardMonitorStatus, String> {
+    if let Ok(mut q) = state.clipboard_queue.lock() {
+        q.retain(|id| id != &entry_id);
+    }
+    let status = build_status(&state);
+    let _ = app.emit("clipboard-updated", true);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn clear_clipboard_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClipboardMonitorStatus, String> {
+    if let Ok(mut q) = state.clipboard_queue.lock() {
+        q.clear();
+    }
+    let status = build_status(&state);
+    let _ = app.emit("clipboard-updated", true);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn pop_paste_stack_next(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<ClipboardEntry>, String> {
+    let (next_entry, remaining) = {
+        let mut q = state
+            .clipboard_queue
+            .lock()
+            .map_err(|_| "clipboard_queue lock poisoned".to_string())?;
+        let entries = state
+            .clipboard_entries
+            .lock()
+            .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
+        let mut popped: Option<ClipboardEntry> = None;
+        while !q.is_empty() {
+            let head_id = q.remove(0);
+            if let Some(found) = entries.iter().find(|e| e.id == head_id) {
+                popped = Some(found.clone());
+                break;
+            }
+        }
+        (popped, q.len())
+    };
+
+    let Some(entry) = next_entry else {
+        windows::maybe_show_tray_toast(
+            &app,
+            &state,
+            "粘贴队列已空",
+            "开启队列模式或将条目加入队列后按 Ctrl+Alt+V 依次出队",
+            "info",
+        );
+        let _ = app.emit("clipboard-updated", true);
+        return Ok(None);
+    };
+
+    if let Ok(mut last) = state.clipboard_last_hash.lock() {
+        *last = Some(entry.content_hash.clone());
+    }
+
+    let app_bg = app.clone();
+    let entry_clone = entry.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        if entry_clone.kind == ClipboardItemKind::Image {
+            let st = app_bg.state::<AppState>();
+            let frame = st
+                .load_clipboard_frame(&entry_clone.id)
+                .ok_or_else(|| "队列图片文件已不存在".to_string())?;
+            copy_rgba_to_clipboard(&frame).map_err(|e| format!("队列写入图片失败: {e}"))?;
+        } else {
+            let expanded = expand_snippet_variables(&entry_clone.text_content);
+            copy_text_to_clipboard(&expanded).map_err(|e| format!("队列写入文本失败: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("队列出队线程异常: {e}"))??;
+
+    let _ = app.emit("clipboard-updated", true);
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        &format!("队列已出队（剩余 {remaining} 条）· 请按 Ctrl+V 粘贴"),
+        &entry.preview_text,
+        "success",
+    );
+    Ok(Some(entry))
 }
 
 #[tauri::command]
@@ -199,14 +434,11 @@ pub async fn copy_clipboard_entry(
                 .ok_or_else(|| "剪贴板图片文件已不存在".to_string())?;
             copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制图片到剪贴板失败: {e}"))?;
         } else {
+            let expanded = expand_snippet_variables(&entry_clone.text_content);
             let text = if strip_format {
-                entry_clone
-                    .text_content
-                    .replace("\r\n", "\n")
-                    .trim()
-                    .to_string()
+                expanded.replace("\r\n", "\n").trim().to_string()
             } else {
-                entry_clone.text_content.clone()
+                expanded
             };
             copy_text_to_clipboard(&text).map_err(|e| format!("复制文本到剪贴板失败: {e}"))?;
         }
@@ -242,6 +474,97 @@ pub async fn copy_clipboard_entry(
         "success",
     );
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn transform_and_copy_clipboard_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entry_id: String,
+    transform: ClipboardTextTransform,
+) -> Result<String, String> {
+    let entry = state
+        .clipboard_entries
+        .lock()
+        .map_err(|_| "clipboard_entries lock poisoned".to_string())?
+        .iter()
+        .find(|e| e.id == entry_id)
+        .cloned()
+        .ok_or_else(|| "剪贴板记录不存在".to_string())?;
+    if entry.kind == ClipboardItemKind::Image {
+        return Err("图片记录不支持文本转换".to_string());
+    }
+    let transformed = transform_clipboard_text(&entry.text_content, transform)?;
+    let hash = compute_clipboard_text_hash(&transformed);
+    if let Ok(mut last) = state.clipboard_last_hash.lock() {
+        *last = Some(hash);
+    }
+    let text_bg = transformed.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_text_to_clipboard(&text_bg).map_err(|e| format!("写入转换文本失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("写入转换文本线程异常: {e}"))??;
+
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        "已清洗转换并复制",
+        &make_clipboard_preview(&transformed, 120),
+        "success",
+    );
+    Ok(transformed)
+}
+
+#[tauri::command]
+pub async fn merge_copy_clipboard_entries(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entry_ids: Vec<String>,
+    separator: Option<String>,
+) -> Result<String, String> {
+    if entry_ids.is_empty() {
+        return Err("请至少选择一条文本记录".to_string());
+    }
+    let sep = separator.unwrap_or_else(|| "\n".to_string());
+    let parts: Vec<String> = {
+        let guard = state
+            .clipboard_entries
+            .lock()
+            .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
+        let mut out = Vec::new();
+        for id in &entry_ids {
+            if let Some(e) = guard.iter().find(|item| item.id == *id) {
+                if e.kind != ClipboardItemKind::Image && !e.text_content.trim().is_empty() {
+                    out.push(expand_snippet_variables(&e.text_content));
+                }
+            }
+        }
+        out
+    };
+    if parts.is_empty() {
+        return Err("所选条目中没有可合并的文本内容".to_string());
+    }
+    let merged = parts.join(&sep);
+    let hash = compute_clipboard_text_hash(&merged);
+    if let Ok(mut last) = state.clipboard_last_hash.lock() {
+        *last = Some(hash);
+    }
+    let merged_bg = merged.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_text_to_clipboard(&merged_bg).map_err(|e| format!("合并复制失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("合并复制线程异常: {e}"))??;
+
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        &format!("已合并复制 {} 条记录", parts.len()),
+        &make_clipboard_preview(&merged, 120),
+        "success",
+    );
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -293,7 +616,7 @@ pub async fn pin_clipboard_entry(
                 .ok_or_else(|| "剪贴板图片文件已不存在".to_string())?;
             Ok::<_, String>((img, false, None))
         } else {
-            let text = entry_clone.text_content.clone();
+            let text = expand_snippet_variables(&entry_clone.text_content);
             let card = render_text_card_rgba(&text);
             Ok::<_, String>((card, true, Some(text)))
         }
@@ -370,6 +693,9 @@ pub fn toggle_clipboard_entry_pinned(
             .find(|e| e.id == entry_id)
             .ok_or_else(|| "剪贴板记录不存在".to_string())?;
         item.pinned = !item.pinned;
+        if item.pinned {
+            item.expires_at = None;
+        }
         let cloned = item.clone();
         state.persist_clipboard_entries(&guard);
         cloned
@@ -402,10 +728,17 @@ pub fn update_clipboard_entry_note(
                     let clipped: String =
                         next_text.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
                     let (next_kind, next_color) = classify_clipboard_text(&clipped);
+                    let sensitive = detect_sensitive_clipboard_text(&clipped);
                     item.kind = next_kind;
                     item.color_hex = next_color;
+                    item.is_sensitive = sensitive.is_some();
+                    item.sensitive_label = sensitive.unwrap_or("").to_string();
                     item.content_hash = compute_clipboard_text_hash(&clipped);
-                    item.preview_text = make_clipboard_preview(&clipped, CLIPBOARD_PREVIEW_CHARS);
+                    item.preview_text = if item.is_sensitive {
+                        mask_sensitive_clipboard_preview(&clipped)
+                    } else {
+                        make_clipboard_preview(&clipped, CLIPBOARD_PREVIEW_CHARS)
+                    };
                     item.byte_size = clipped.len() as u64;
                     item.char_count = clipped.chars().count();
                     item.line_count = clipped.lines().count().max(1);
@@ -458,6 +791,9 @@ pub fn delete_clipboard_entry(
         state.persist_clipboard_entries(&guard);
         removed.and_then(|e| e.image_path)
     };
+    if let Ok(mut q) = state.clipboard_queue.lock() {
+        q.retain(|id| id != &entry_id);
+    }
     if let Some(path) = removed_path {
         if !path.is_empty() {
             let _ = fs::remove_file(path);
@@ -498,6 +834,11 @@ pub fn clear_clipboard_entries(
         state.persist_clipboard_entries(&guard);
         (count, paths)
     };
+    if let Ok(mut q) = state.clipboard_queue.lock() {
+        if let Ok(entries) = state.clipboard_entries.lock() {
+            q.retain(|id| entries.iter().any(|e| e.id == *id));
+        }
+    }
     for p in removed_paths {
         let _ = fs::remove_file(p);
     }
@@ -514,4 +855,134 @@ pub fn open_clipboard_popup(app: AppHandle) -> Result<(), String> {
 pub fn close_clipboard_popup(app: AppHandle) -> Result<(), String> {
     windows::hide_clipboard_popup_window(&app);
     Ok(())
+}
+
+// ---------- Recording-Invisible Floating Teleprompter ----------
+
+#[tauri::command]
+pub fn open_teleprompter_with_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: Option<String>,
+) -> Result<(), String> {
+    if let Some(raw) = text {
+        if !raw.trim().is_empty() {
+            if let Ok(mut guard) = state.teleprompter_text.lock() {
+                *guard = raw;
+            }
+        }
+    }
+    windows::hide_clipboard_popup_window(&app);
+    windows::open_teleprompter_window(&app)
+}
+
+#[tauri::command]
+pub fn get_teleprompter_text(state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state
+        .teleprompter_text
+        .lock()
+        .map_err(|_| "teleprompter_text lock poisoned".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub fn set_teleprompter_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    {
+        let mut guard = state
+            .teleprompter_text
+            .lock()
+            .map_err(|_| "teleprompter_text lock poisoned".to_string())?;
+        *guard = text;
+    }
+    let _ = app.emit("teleprompter-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_teleprompter_window(app: AppHandle) -> Result<(), String> {
+    windows::hide_teleprompter_window(&app);
+    Ok(())
+}
+
+// ---------- Cross-Module Staging Shelf (Dropzone中转暂存篮) ----------
+
+#[tauri::command]
+pub fn list_staging_shelf(state: State<'_, AppState>) -> Result<Vec<StagingShelfItem>, String> {
+    let guard = state
+        .staging_shelf
+        .lock()
+        .map_err(|_| "staging_shelf lock poisoned".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub fn add_to_staging_shelf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut item: StagingShelfItem,
+) -> Result<Vec<StagingShelfItem>, String> {
+    if item.id.trim().is_empty() {
+        item.id = format!("shelf_{}", uuid::Uuid::new_v4().simple());
+    }
+    if item.created_at == 0 {
+        item.created_at = now_epoch_ms();
+    }
+    let snapshot = {
+        let mut guard = state
+            .staging_shelf
+            .lock()
+            .map_err(|_| "staging_shelf lock poisoned".to_string())?;
+        // Avoid exact duplicate frame/path entries
+        let dup = guard.iter().any(|existing| {
+            (!item.frame_id.is_empty() && existing.frame_id == item.frame_id)
+                || (!item.file_path.is_empty() && existing.file_path == item.file_path)
+                || (!item.text_content.is_empty() && existing.text_content == item.text_content)
+        });
+        if !dup {
+            guard.insert(0, item);
+            guard.truncate(40);
+        }
+        guard.clone()
+    };
+    let _ = app.emit("staging-shelf-updated", true);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn remove_from_staging_shelf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<StagingShelfItem>, String> {
+    let snapshot = {
+        let mut guard = state
+            .staging_shelf
+            .lock()
+            .map_err(|_| "staging_shelf lock poisoned".to_string())?;
+        guard.retain(|it| it.id != item_id);
+        guard.clone()
+    };
+    let _ = app.emit("staging-shelf-updated", true);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn clear_staging_shelf(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<StagingShelfItem>, String> {
+    let snapshot = {
+        let mut guard = state
+            .staging_shelf
+            .lock()
+            .map_err(|_| "staging_shelf lock poisoned".to_string())?;
+        guard.clear();
+        guard.clone()
+    };
+    let _ = app.emit("staging-shelf-updated", true);
+    Ok(snapshot)
 }

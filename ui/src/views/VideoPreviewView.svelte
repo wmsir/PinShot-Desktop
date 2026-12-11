@@ -1,10 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    addToStagingShelf,
     closeVideoExportStudio,
     convertVideoSegmentToGif,
     exportActiveVideoRaw,
+    exportOperationGuide,
     extractVideoCoverAt,
+    extractVideoSopFrames,
     frameUrl,
     getActiveVideoExport,
     getAppSettings,
@@ -23,6 +26,7 @@
     previewFilenameTemplate,
     type EntitlementStatus,
     type FfmpegPluginStatus,
+    type OperationGuideFormat,
     type VideoExportSession,
     type VideoTranscodeProfile,
   } from '../lib/types';
@@ -51,7 +55,10 @@
   let durationKnownAtInit = $state(false);
   let segStartSec = $state(0);
   let segEndSec = $state(6);
-  let speedMultiplier = $state<1.0 | 1.5 | 2.0>(1.0);
+  let speedMultiplier = $state<1.0 | 1.5 | 2.0 | 4.0 | 8.0>(1.0);
+  let sopMarksSec = $state<number[]>([]);
+  let sopFormat = $state<OperationGuideFormat>('html');
+  let sopTitle = $state('录屏操作步骤指南');
 
   const isPro = $derived(entitlement.isPro);
   const ffmpegReady = $derived(ffmpegStatus.installed && ffmpegStatus.verified);
@@ -354,6 +361,89 @@
     }
   }
 
+  function addCurrentSopMark(): void {
+    const rounded = Math.round(currentTimeSec * 10) / 10;
+    if (sopMarksSec.some((s) => Math.abs(s - rounded) < 0.25)) {
+      statusMsg = `时间点 ${formatSecondsPrecise(rounded)} 已在步骤列表中`;
+      return;
+    }
+    sopMarksSec = [...sopMarksSec, rounded].sort((a, b) => a - b).slice(0, 16);
+    statusMsg = `已标记第 ${sopMarksSec.length} 步关键帧 (${formatSecondsPrecise(rounded)})`;
+  }
+
+  function removeSopMark(sec: number): void {
+    sopMarksSec = sopMarksSec.filter((s) => s !== sec);
+  }
+
+  async function handleExportVideoToSop(): Promise<void> {
+    if (!session) return;
+    if (!isPro) {
+      await openPaywall('guide_export', false);
+      return;
+    }
+    busyLabel = '正在抽取录屏关键帧并生成图文 SOP 步骤手册…';
+    try {
+      const timestampsMs = sopMarksSec.map((s) => Math.round(s * 1000));
+      const frames = await extractVideoSopFrames({
+        videoPath: session.videoPath,
+        timestampsMs,
+      });
+      if (frames.length === 0) {
+        statusMsg = '未能从视频中抽取到步骤关键帧';
+        return;
+      }
+      const st = await getAppSettings();
+      const ext = sopFormat === 'markdown' ? 'md' : sopFormat;
+      const filterName =
+        sopFormat === 'html' ? 'HTML 图文手册' : sopFormat === 'markdown' ? 'Markdown 手册' : 'PDF 手册';
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'video_sop'),
+        ext,
+        filterName
+      );
+      if (targetPath === null) {
+        return;
+      }
+      const res = await exportOperationGuide({
+        title: sopTitle.trim() || '录屏操作步骤指南',
+        subtitle: `由瞬贴 PinShot 自动抽取 ${frames.length} 步关键画面生成`,
+        format: sopFormat,
+        steps: frames.map((item, idx) => ({
+          historyId: item.id,
+          title: `步骤 ${idx + 1}：${item.title}`,
+          note: '根据录屏关键画面自动生成，可直接用于操作文档或工单复现说明。',
+        })),
+        uploadImages: false,
+        targetPath: targetPath ?? null,
+      });
+      statusMsg = `图文步骤 SOP（共 ${res.stepCount} 步）已生成：${res.outputPath}`;
+    } catch (err) {
+      statusMsg = `生成图文 SOP 失败：${errText(err)}`;
+    } finally {
+      busyLabel = '';
+    }
+  }
+
+  async function handleAddVideoToShelf(): Promise<void> {
+    if (!session) return;
+    try {
+      await addToStagingShelf({
+        id: '',
+        kind: 'video',
+        title: `录屏 ${session.width}×${session.height} (${formatFileSize(session.fileSizeBytes)})`,
+        previewText: session.videoPath,
+        frameId: session.coverFrameId || '',
+        filePath: session.videoPath,
+        textContent: '',
+        createdAt: Date.now(),
+      });
+      statusMsg = '已将当前录屏加入「中转暂存篮」，可在主窗口统一整理分发';
+    } catch (err) {
+      statusMsg = `加入暂存篮失败：${errText(err)}`;
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
@@ -440,6 +530,15 @@
             onclick={() => handleExtractCurrentFrame(true)}
           >
             📌 当前帧贴图
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={Boolean(busyLabel)}
+            aria-label="将当前录屏视频加入中转暂存篮"
+            onclick={handleAddVideoToShelf}
+          >
+            🧺 存入暂存篮
           </button>
         </div>
 
@@ -529,15 +628,15 @@
 
           <div class="trim-bar">
             <div class="speed-seg" role="group" aria-label="选择视频导出倍速">
-              {#each [1.0, 1.5, 2.0] as spd}
+              {#each [1.0, 1.5, 2.0, 4.0, 8.0] as spd}
                 <button
                   type="button"
                   class="spd-btn mono"
                   class:active={speedMultiplier === spd}
-                  aria-label={`导出倍速 ${spd.toFixed(1)} 倍`}
-                  onclick={() => (speedMultiplier = spd as 1.0 | 1.5 | 2.0)}
+                  aria-label={`导出倍速 ${spd} 倍`}
+                  onclick={() => (speedMultiplier = spd as 1.0 | 1.5 | 2.0 | 4.0 | 8.0)}
                 >
-                  {spd.toFixed(1)}×
+                  {spd === 4 || spd === 8 ? `${spd}×` : `${spd.toFixed(1)}×`}
                 </button>
               {/each}
             </div>
@@ -563,6 +662,24 @@
               type="button"
               class="btn btn-soft"
               disabled={Boolean(busyLabel)}
+              aria-label="极限压缩至约 5MB 以内，适配微信与工单附件限制"
+              onclick={() => handleTranscode('target_5mb_h264', '≤5MB 微信/工单极限压缩')}
+            >
+              💬 ≤5MB 微信/工单版
+            </button>
+            <button
+              type="button"
+              class="btn btn-soft"
+              disabled={Boolean(busyLabel)}
+              aria-label="智能压缩至约 10MB 以内，适配飞书与文档直传"
+              onclick={() => handleTranscode('target_10mb_h264', '≤10MB 飞书/文档压缩')}
+            >
+              🚀 ≤10MB 飞书/文档版
+            </button>
+            <button
+              type="button"
+              class="btn btn-soft"
+              disabled={Boolean(busyLabel)}
               aria-label="硬件压缩为 720p H.264 轻量分享版"
               onclick={() => handleTranscode('compact720p_h264', '720p 轻量压缩版')}
             >
@@ -576,6 +693,72 @@
               onclick={() => handleTranscode('hevc1080p_h265', '1080p H.265 省体积')}
             >
               ⚡ 1080p H.265
+            </button>
+          </div>
+        </div>
+
+        <div class="card group">
+          <div class="group-title">
+            <strong>📖 录屏一键转图文步骤 SOP</strong>
+            {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+          </div>
+          <div class="sop-row">
+            <input
+              type="text"
+              class="sop-title-input"
+              bind:value={sopTitle}
+              placeholder="输入 SOP 文档标题…"
+              aria-label="录屏转图文 SOP 文档标题"
+            />
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              disabled={Boolean(busyLabel)}
+              aria-label="标记当前视频播放帧作为 SOP 步骤"
+              onclick={addCurrentSopMark}
+            >
+              ＋ 标记步骤 ({formatSecondsPrecise(currentTimeSec)})
+            </button>
+          </div>
+          {#if sopMarksSec.length > 0}
+            <div class="sop-marks">
+              {#each sopMarksSec as sec, idx (sec)}
+                <button
+                  type="button"
+                  class="mark-chip mono"
+                  title="点击移除该步骤时间点"
+                  aria-label={`移除第 ${idx + 1} 步关键帧时间点 ${formatSecondsPrecise(sec)}`}
+                  onclick={() => removeSopMark(sec)}
+                >
+                  #{idx + 1} {formatSecondsPrecise(sec)} ✕
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <div class="mini-tag">未手动标记时，将自动按时间均匀抽取 5 步关键操作截图生成手册</div>
+          {/if}
+          <div class="sop-export-row">
+            <div class="speed-seg" role="group" aria-label="选择图文 SOP 导出格式">
+              {#each ['html', 'markdown', 'pdf'] as fmt}
+                <button
+                  type="button"
+                  class="spd-btn"
+                  class:active={sopFormat === fmt}
+                  aria-label={`选择导出 ${fmt.toUpperCase()} 格式 SOP 手册`}
+                  onclick={() => (sopFormat = fmt as OperationGuideFormat)}
+                >
+                  {fmt === 'markdown' ? 'MD' : fmt.toUpperCase()}
+                </button>
+              {/each}
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary trim-btn"
+              disabled={Boolean(busyLabel)}
+              aria-label="根据录屏关键帧一键导出图文操作步骤 SOP 文档"
+              onclick={handleExportVideoToSop}
+            >
+              ✨ 一键生成图文 SOP ({sopMarksSec.length || 5} 步)
             </button>
           </div>
         </div>
@@ -821,6 +1004,49 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 7px;
+  }
+
+  .sop-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .sop-title-input {
+    flex: 1;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .sop-marks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .mark-chip {
+    padding: 2px 7px;
+    border-radius: 99px;
+    font-size: 10.5px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .mark-chip:hover {
+    border-color: var(--status-danger);
+    color: var(--status-danger);
+  }
+
+  .sop-export-row {
+    display: flex;
+    gap: 7px;
+    align-items: center;
   }
 
   .progress {

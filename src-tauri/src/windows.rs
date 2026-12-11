@@ -25,6 +25,7 @@ pub const WINDOW_PAYWALL: &str = "paywall";
 pub const WINDOW_TOAST: &str = "toast";
 pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
 pub const WINDOW_CLIPBOARD_POPUP: &str = "clipboard-popup";
+pub const WINDOW_TELEPROMPTER: &str = "teleprompter";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -35,6 +36,8 @@ pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 540.0;
 pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 pub const CLIPBOARD_POPUP_LOGICAL_WIDTH: f64 = 440.0;
 pub const CLIPBOARD_POPUP_LOGICAL_HEIGHT: f64 = 540.0;
+pub const TELEPROMPTER_LOGICAL_WIDTH: f64 = 520.0;
+pub const TELEPROMPTER_LOGICAL_HEIGHT: f64 = 240.0;
 
 /// Returns `true` for floating recording/capture chrome windows that should always stay
 /// invisible in captured MP4/GIF frames while remaining interactive on screen.
@@ -46,6 +49,7 @@ pub fn is_capture_chrome_window(label: &str) -> bool {
             | WINDOW_SCROLL_HUD
             | WINDOW_RECORDING_BORDER
             | WINDOW_TOAST
+            | WINDOW_TELEPROMPTER
     )
 }
 
@@ -790,6 +794,69 @@ pub fn toggle_clipboard_popup_window(app: &AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Opens (or focuses) the opaque always-on-top Recording-Invisible Teleprompter window.
+/// Always applies OS capture exclusion (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone`) so the
+/// speaker can read scrolling talking points right next to the camera while the exported video stays 100% clean.
+pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_TELEPROMPTER) {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            app,
+            WINDOW_TELEPROMPTER,
+            WebviewUrl::App("index.html?view=teleprompter".into()),
+        )
+        .title("瞬贴 PinShot 录屏隐形提词器")
+        .inner_size(TELEPROMPTER_LOGICAL_WIDTH, TELEPROMPTER_LOGICAL_HEIGHT)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(true)
+        .shadow(true)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to create teleprompter window: {e}"))?
+    };
+
+    // Place near top-center of primary/cursor monitor (ideal eye-line near webcam)
+    if let Ok(Some(mon)) = win.current_monitor() {
+        let mp = mon.position();
+        let ms = mon.size();
+        let scale = mon.scale_factor().max(0.5);
+        let pw = (TELEPROMPTER_LOGICAL_WIDTH * scale).round() as i32;
+        let px = mp.x + ((ms.width as i32 - pw) / 2).max(16);
+        let py = mp.y + (36.0 * scale).round() as i32;
+        let _ = win.set_position(PhysicalPosition::new(px, py));
+    }
+
+    // Always exclude teleprompter from screen recordings & screenshots!
+    apply_window_capture_exclusion(&win, true);
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    focus_window_foreground(&win);
+    let _ = app.emit("teleprompter-updated", true);
+    Ok(())
+}
+
+pub fn hide_teleprompter_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_TELEPROMPTER) {
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_teleprompter_window(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(WINDOW_TELEPROMPTER) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            return Ok(false);
+        }
+    }
+    open_teleprompter_window(app)?;
+    Ok(true)
+}
+
 pub fn set_pin_window_click_through(app: &AppHandle, window_label: &str, enabled: bool) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(window_label) {
         win.set_ignore_cursor_events(enabled)
@@ -1421,6 +1488,7 @@ mod tests {
             WINDOW_SCROLL_HUD,
             WINDOW_RECORDING_BORDER,
             WINDOW_TOAST,
+            WINDOW_TELEPROMPTER,
         ] {
             assert!(
                 is_capture_chrome_window(chrome),
@@ -1467,6 +1535,7 @@ mod tests {
             WINDOW_OCR_RESULT,
             WINDOW_PAYWALL,
             WINDOW_CLIPBOARD_POPUP,
+            WINDOW_TELEPROMPTER,
             "",
         ] {
             assert!(

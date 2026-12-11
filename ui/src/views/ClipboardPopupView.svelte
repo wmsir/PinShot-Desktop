@@ -4,15 +4,20 @@
     closeClipboardPopup,
     copyClipboardEntry,
     deleteClipboardEntry,
+    enqueueClipboardEntries,
     frameUrl,
     getClipboardStatus,
     listClipboardEntries,
+    openTeleprompterWithText,
     pinClipboardEntry,
+    popPasteStackNext,
     setClipboardPaused,
+    setClipboardQueueMode,
     showMainWindow,
     startWindowDragFromEvent,
     subscribeEvent,
     toggleClipboardEntryPinned,
+    transformAndCopyClipboardEntry,
   } from '../lib/api';
   import type { ClipboardEntry, ClipboardItemKind, ClipboardMonitorStatus } from '../lib/types';
 
@@ -23,6 +28,9 @@
     totalItems: 0,
     pinnedItems: 0,
     maxItems: 200,
+    queueMode: false,
+    queueLength: 0,
+    autoBurnSeconds: 300,
   });
   let searchQuery = $state('');
   let kindFilter = $state<ClipboardItemKind | 'all' | 'pinned'>('all');
@@ -158,6 +166,33 @@
     }
   }
 
+  async function handleEnqueue(entry: ClipboardEntry): Promise<void> {
+    try {
+      status = await enqueueClipboardEntries([entry.id]);
+      flash(`已加入粘贴队列（当前 ${status.queueLength ?? 0} 条）`);
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
+  async function handlePdfMergeCopy(entry: ClipboardEntry): Promise<void> {
+    try {
+      await transformAndCopyClipboardEntry(entry.id, 'pdf_merge_lines');
+      await closeClipboardPopup();
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
+  async function handleSendToTeleprompter(entry: ClipboardEntry): Promise<void> {
+    if (entry.kind === 'image') return;
+    try {
+      await openTeleprompterWithText(entry.textContent);
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
@@ -213,6 +248,30 @@
       <button
         type="button"
         class="mini-btn"
+        class:queue-on={Boolean(status.queueMode)}
+        title="开启后每次复制自动加入顺序粘贴队列，按 Ctrl+Alt+V 依次出队"
+        aria-label={status.queueMode ? '关闭队列顺序粘贴录制模式' : '开启队列顺序粘贴录制模式'}
+        onclick={() => setClipboardQueueMode(!status.queueMode).then((st) => (status = st))}
+      >
+        {status.queueMode ? `队列中(${status.queueLength ?? 0})` : `队列(${status.queueLength ?? 0})`}
+      </button>
+      {#if (status.queueLength ?? 0) > 0}
+        <button
+          type="button"
+          class="mini-btn pop-btn"
+          title="将队列下一条内容写入系统剪贴板 (Ctrl+Alt+V)"
+          aria-label="出队下一条粘贴队列记录"
+          onclick={async () => {
+            await popPasteStackNext();
+            await closeClipboardPopup();
+          }}
+        >
+          ⚡ 出队
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="mini-btn"
         class:warn={status.paused}
         title={status.paused ? '已暂停监听，点击恢复' : '暂停后台记录（隐私保护）'}
         aria-label={status.paused ? '恢复剪贴板自动记录' : '暂停剪贴板自动记录'}
@@ -250,7 +309,7 @@
       type="search"
       class="popup-search"
       bind:value={searchQuery}
-      placeholder="输入关键词搜索剪贴板（Enter 立即复制）…"
+      placeholder="搜剪贴板（支持拼音首字母 sfz / 图片内 OCR 文字 / 来源应用）…"
       aria-label="快速搜索剪贴板历史"
     />
     <div class="chips" role="group" aria-label="快速类型过滤">
@@ -287,7 +346,13 @@
           aria-selected={idx === activeIndex}
           aria-label={`选择并复制：${entry.previewText || '剪贴板图片'}`}
           onmouseenter={() => (activeIndex = idx)}
-          onclick={() => handleCopyAndHide(entry, false)}
+          onclick={(e) => {
+            if (e.altKey && entry.kind !== 'image') {
+              void handlePdfMergeCopy(entry);
+            } else {
+              void handleCopyAndHide(entry, e.shiftKey);
+            }
+          }}
           onkeydown={(e) => {
             if (e.key === 'Enter') void handleCopyAndHide(entry, e.shiftKey);
           }}
@@ -297,7 +362,12 @@
             {#if entry.kind === 'image'}
               <div class="row-img-wrap">
                 <img src={frameUrl(entry.frameId)} alt="剪贴板图片缩略图" class="row-thumb" />
-                <span class="row-meta mono">{entry.imageWidth}×{entry.imageHeight}</span>
+                <div class="row-img-meta">
+                  <span class="row-meta mono">{entry.imageWidth}×{entry.imageHeight}</span>
+                  {#if entry.ocrText}
+                    <span class="tag-ocr" title={entry.ocrText}>文 OCR 已索引</span>
+                  {/if}
+                </div>
               </div>
             {:else if entry.kind === 'color' && entry.colorHex}
               <div class="row-color">
@@ -307,12 +377,46 @@
             {:else}
               <div class="row-text">{entry.previewText}</div>
             {/if}
-            {#if entry.note}
-              <div class="row-note">{entry.note}</div>
-            {/if}
+            <div class="row-sub-tags">
+              {#if entry.sourceApp}
+                <span class="tag-src">{entry.sourceApp}</span>
+              {/if}
+              {#if entry.isSensitive}
+                <span class="tag-sens">🔒 {entry.sensitiveLabel || '敏感'}</span>
+              {/if}
+              {#if entry.note}
+                <span class="row-note">{entry.note}</span>
+              {/if}
+            </div>
           </div>
 
           <div class="row-actions">
+            <button
+              type="button"
+              class="icon-act"
+              title="加入顺序粘贴队列"
+              aria-label="将此条目加入顺序粘贴队列"
+              onclick={(e) => {
+                e.stopPropagation();
+                void handleEnqueue(entry);
+              }}
+            >
+              +队
+            </button>
+            {#if entry.kind !== 'image'}
+              <button
+                type="button"
+                class="icon-act"
+                title="送入录屏隐形提词器"
+                aria-label="将此文本送入录屏隐形提词器"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void handleSendToTeleprompter(entry);
+                }}
+              >
+                🎬
+              </button>
+            {/if}
             <button
               type="button"
               class="icon-act"
@@ -363,8 +467,9 @@
   <footer class="popup-foot mono">
     <span>↑↓ 选择</span>
     <span>Enter 复制</span>
-    <span>Shift+Enter 纯文本</span>
-    <span>Esc 关闭</span>
+    <span>Shift 纯文本</span>
+    <span>Alt 去断行</span>
+    <span>Ctrl+Alt+V 出队</span>
   </footer>
 </div>
 
@@ -428,6 +533,16 @@
   .mini-btn.warn {
     background: rgba(245, 158, 11, 0.28);
     color: #fde68a;
+  }
+
+  .mini-btn.queue-on {
+    background: rgba(16, 185, 129, 0.28);
+    color: #6ee7b7;
+  }
+
+  .mini-btn.pop-btn {
+    background: #2563eb;
+    color: #ffffff;
   }
 
   .mini-btn.close {
@@ -571,6 +686,44 @@
   .row-note {
     font-size: 10.5px;
     color: #93c5fd;
+  }
+
+  .row-sub-tags {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+
+  .tag-src {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
+  }
+
+  .tag-ocr {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+  }
+
+  .tag-sens {
+    font-size: 9.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(239, 68, 68, 0.25);
+    color: #fca5a5;
+  }
+
+  .row-img-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
   .row-img-wrap {

@@ -6,13 +6,16 @@
     activateLicenseKey,
     activateLicenseOnline,
     addManualClipboardSnippet,
+    addToStagingShelf,
     assignPinToGroup,
     checkForUpdates,
     claimLicenseCodeToAccount,
     clearAllHistory,
     clearAllPinClickThrough,
     clearClipboardEntries,
+    clearClipboardQueue,
     clearColorSwatches,
+    clearStagingShelf,
     closeAllPins,
     closePinWindow,
     completeOnboarding,
@@ -29,12 +32,14 @@
     detectSystemFfmpeg,
     dismissRatingPrompt,
     enableSystemFfmpeg,
+    enqueueClipboardEntries,
     exitApplication,
     exportHistoryToPdf,
     exportOperationGuide,
     frameUrl,
     getActiveQrResult,
     getAppSettings,
+    getClipboardQueue,
     getClipboardStatus,
     getColorSwatches,
     getDeviceRequestCode,
@@ -56,11 +61,14 @@
     listHistory,
     listPinGroups,
     listPins,
+    listStagingShelf,
     loginFwptAccount,
     logoutFwptAccount,
+    mergeCopyClipboardEntries,
     openClipboardPopup,
     openExternalUrl,
     openLocalImageForAnnotation,
+    openTeleprompterWithText,
     openVideoExportStudio,
     pickLocalExecutablePath,
     pickLocalImagePath,
@@ -68,10 +76,13 @@
     pinFromClipboard,
     pinHistoryItem,
     pollInAppOrderStatus,
+    popPasteStackNext,
     reAnnotateClipboardEntry,
     reAnnotatePin,
     reEditHistoryItem,
     rebindHotkeys,
+    removeClipboardQueueItem,
+    removeFromStagingShelf,
     repeatLastCapture,
     requestScreenCapturePermission,
     resetDefaultHotkeys,
@@ -82,6 +93,7 @@
     searchHistory,
     setAutostartEnabled,
     setClipboardPaused,
+    setClipboardQueueMode,
     setPinClickThrough,
     startCapture,
     startDelayedCapture,
@@ -93,6 +105,7 @@
     toggleAllPinsVisibility,
     toggleClipboardEntryPinned,
     togglePinGroupVisibility,
+    transformAndCopyClipboardEntry,
     unbindAccountDevice,
     uninstallFfmpegPlugin,
     updateClipboardEntryNote,
@@ -107,6 +120,7 @@
     formatSwatchesAsCss,
     formatSwatchesAsJson,
     generateTintShadeScale,
+    nearestTailwindColor,
     parseHexRgb,
   } from '../lib/colorUtils';
   import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
@@ -136,6 +150,7 @@
     type CaptureHistoryKind,
     type ClipboardEntry,
     type ClipboardMonitorStatus,
+    type ClipboardTextTransform,
     type ColorCopyFormat,
     type ColorSwatchItem,
     type DisplayTargetInfo,
@@ -155,6 +170,7 @@
     type PinWindowMeta,
     type PrivacyConsentState,
     type QrScanResultData,
+    type StagingShelfItem,
     type UpdateCheckResult,
   } from '../lib/types';
 
@@ -182,12 +198,19 @@
   ]);
   let history = $state<CaptureHistoryItem[]>([]);
   let clipboardEntries = $state<ClipboardEntry[]>([]);
+  let clipboardQueue = $state<ClipboardEntry[]>([]);
+  let stagingShelf = $state<StagingShelfItem[]>([]);
+  let showStagingShelf = $state(false);
+  let shelfUploading = $state(false);
   let clipboardStatus = $state<ClipboardMonitorStatus>({
     enabled: true,
     paused: false,
     totalItems: 0,
     pinnedItems: 0,
     maxItems: 200,
+    queueMode: false,
+    queueLength: 0,
+    autoBurnSeconds: 300,
   });
   let swatches = $state<ColorSwatchItem[]>([]);
   let qrResult = $state<QrScanResultData | null>(null);
@@ -263,6 +286,7 @@
     return {
       wcag: computeWcagContrast(r, g, b),
       scale: generateTintShadeScale(r, g, b),
+      tailwind: nearestTailwindColor(r, g, b).token,
     };
   });
   const SWATCH_FORMAT_OPTS: Array<{ id: ColorCopyFormat; label: string }> = [
@@ -270,6 +294,7 @@
     { id: 'hex_no_hash', label: '无#' },
     { id: 'rgb', label: 'RGB' },
     { id: 'hsl', label: 'HSL' },
+    { id: 'tailwind', label: 'TW' },
   ];
 
   const showRatingBanner = $derived(
@@ -307,6 +332,8 @@
       acctProf,
       cbEntries,
       cbStatus,
+      cbQueue,
+      shelfItems,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -332,8 +359,13 @@
             totalItems: 0,
             pinnedItems: 0,
             maxItems: 200,
+            queueMode: false,
+            queueLength: 0,
+            autoBurnSeconds: 300,
           }) as ClipboardMonitorStatus
       ),
+      getClipboardQueue().catch(() => [] as ClipboardEntry[]),
+      listStagingShelf().catch(() => [] as StagingShelfItem[]),
     ]);
 
     settings = st;
@@ -356,6 +388,8 @@
     accountProfile = acctProf;
     clipboardEntries = cbEntries;
     clipboardStatus = cbStatus;
+    clipboardQueue = cbQueue;
+    stagingShelf = shelfItems;
   }
 
   onMount(() => {
@@ -430,13 +464,20 @@
         }),
         subscribeEvent('clipboard-updated', async () => {
           if (disposed) return;
-          const [entries, st] = await Promise.all([
+          const [entries, st, q] = await Promise.all([
             listClipboardEntries().catch(() => clipboardEntries),
             getClipboardStatus().catch(() => clipboardStatus),
+            getClipboardQueue().catch(() => clipboardQueue),
           ]);
           if (!disposed) {
             clipboardEntries = entries;
             clipboardStatus = st;
+            clipboardQueue = q;
+          }
+        }),
+        subscribeEvent('staging-shelf-updated', async () => {
+          if (!disposed) {
+            stagingShelf = await listStagingShelf().catch(() => stagingShelf);
           }
         }),
       ]);
@@ -486,6 +527,17 @@
         await startDelayedCapture(settings.defaultDelaySeconds, 'standard', disp);
       } else if (actionId === 'clipboard_popup') {
         await openClipboardPopup();
+      } else if (actionId === 'teleprompter') {
+        await openTeleprompterWithText(null);
+      } else if (actionId === 'paste_stack_next') {
+        const popped = await popPasteStackNext();
+        clipboardQueue = await getClipboardQueue();
+        clipboardStatus = await getClipboardStatus();
+        notify(
+          popped
+            ? `已将队列下一条写入剪贴板（剩余 ${clipboardQueue.length} 条）`
+            : '粘贴队列为空，请先在剪贴板管理加入条目'
+        );
       } else if (actionId === 'repeat_last') {
         if (!hasSavedRegion) {
           notify('尚未记录上次截图选区，请先完成一次区域截图');
@@ -1091,6 +1143,120 @@
     }
   }
 
+  async function handleAddHistoryToShelf(item: CaptureHistoryItem): Promise<void> {
+    try {
+      stagingShelf = await addToStagingShelf({
+        id: '',
+        kind: item.kind === 'recording' ? 'video' : 'image',
+        title: item.title,
+        previewText: item.filePath,
+        frameId: item.frameId,
+        filePath: item.filePath,
+        textContent: item.ocrPreview || '',
+        historyId: item.id,
+        createdAt: Date.now(),
+      });
+      showStagingShelf = true;
+      notify(`已将「${item.title}」放入中转暂存篮（共 ${stagingShelf.length} 项）`);
+    } catch (err) {
+      notify(`放入暂存篮失败：${errText(err)}`);
+    }
+  }
+
+  async function handleAddClipboardToShelf(entry: ClipboardEntry): Promise<void> {
+    try {
+      stagingShelf = await addToStagingShelf({
+        id: '',
+        kind: entry.kind === 'image' ? 'image' : 'text',
+        title: entry.note || (entry.kind === 'image' ? `剪贴板图片 ${entry.imageWidth}×${entry.imageHeight}` : entry.previewText.slice(0, 28)),
+        previewText: entry.previewText,
+        frameId: entry.frameId,
+        filePath: entry.imagePath || '',
+        textContent: entry.kind === 'image' ? entry.ocrText || '' : entry.textContent,
+        clipboardId: entry.id,
+        createdAt: Date.now(),
+      });
+      showStagingShelf = true;
+      notify(`已放入中转暂存篮（共 ${stagingShelf.length} 项）`);
+    } catch (err) {
+      notify(`放入暂存篮失败：${errText(err)}`);
+    }
+  }
+
+  async function handleShelfCopyAllTexts(): Promise<void> {
+    const texts = stagingShelf
+      .map((s) => (s.textContent || '').trim())
+      .filter((t) => t.length > 0);
+    if (texts.length === 0) {
+      notify('暂存篮中没有可合并复制的文本内容');
+      return;
+    }
+    await copyTextToClipboard(texts.join('\n\n'));
+    notify(`已合并复制暂存篮中的 ${texts.length} 段文本`);
+  }
+
+  async function handleShelfCopyFilePaths(): Promise<void> {
+    const paths = stagingShelf
+      .map((s) => (s.filePath || '').trim())
+      .filter((p) => p.length > 0);
+    if (paths.length === 0) {
+      notify('暂存篮中没有带本地路径的素材文件');
+      return;
+    }
+    await copyTextToClipboard(paths.join('\n'));
+    notify(`已复制 ${paths.length} 个素材本地路径`);
+  }
+
+  async function handleShelfBatchUpload(): Promise<void> {
+    const uploadable = stagingShelf.filter((s) => Boolean(s.historyId && s.kind === 'image'));
+    if (uploadable.length === 0) {
+      notify('暂存篮中没有可上传的截图历史记录');
+      return;
+    }
+    if (!settings.imageUpload?.enabled || settings.imageUpload.provider === 'none') {
+      notify('请先在「设置中心 → 云端图床」启用并配置您的图床');
+      activeTab = 'settings';
+      return;
+    }
+    shelfUploading = true;
+    try {
+      const links: string[] = [];
+      for (const it of uploadable) {
+        if (!it.historyId) continue;
+        const res = await uploadHistoryItem(it.historyId);
+        links.push(res.formattedLink || res.url);
+      }
+      if (links.length > 0) {
+        await copyTextToClipboard(links.join('\n'));
+        notify(`已批量上传 ${links.length} 张截图并复制全部图床链接！`);
+      }
+    } catch (err) {
+      notify(`暂存篮批量上传失败：${errText(err)}`);
+    } finally {
+      shelfUploading = false;
+    }
+  }
+
+  async function handleShelfExportSop(): Promise<void> {
+    const stepItems = stagingShelf.filter((s) => Boolean(s.historyId && s.kind === 'image'));
+    if (stepItems.length === 0) {
+      notify('请先从历史记录将至少 1 张截图加入暂存篮再导出图文手册');
+      return;
+    }
+    await handleExportOperationGuide({
+      title: '暂存篮素材图文操作手册',
+      subtitle: `由中转暂存篮 ${stepItems.length} 张关键截图自动汇总`,
+      format: 'html',
+      steps: stepItems.map((it, idx) => ({
+        historyId: it.historyId as string,
+        title: `步骤 ${idx + 1}：${it.title}`,
+        note: it.textContent || '',
+      })),
+      uploadImages: false,
+      targetPath: null,
+    });
+  }
+
   function getShortcutBadge(action: HotkeyAction, fallback: string): string {
     const found = settings.hotkeys.find((hk) => hk.action === action);
     if (!found) return fallback;
@@ -1119,8 +1285,24 @@
       id: 'clipboard_popup',
       icon: '📋',
       title: '剪贴板历史',
-      desc: '文本/图片/色值/链接自动收录 · 收藏置顶 · 一键贴图',
+      desc: '拼音首字母与图内文字秒搜 · 敏感阅后即焚 · 队列粘贴',
       kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
+      pro: false,
+    },
+    {
+      id: 'teleprompter',
+      icon: '🎬',
+      title: '录屏隐形提词器',
+      desc: '悬浮提词滚屏仅自己可见，系统底层过滤绝不录进视频',
+      kbd: getShortcutBadge('toggle_teleprompter', 'Ctrl+Shift+P'),
+      pro: false,
+    },
+    {
+      id: 'paste_stack_next',
+      icon: '⚡',
+      title: '队列粘贴下一条',
+      desc: '多字段连续复制后依次出队填表，告别反复切换窗口',
+      kbd: getShortcutBadge('paste_stack_next', 'Ctrl+Alt+V'),
       pro: false,
     },
     {
@@ -1283,6 +1465,15 @@
             {/if}
           </span>
         </div>
+      </button>
+
+      <button
+        type="button"
+        class="btn {stagingShelf.length > 0 ? 'btn-soft' : 'btn-secondary'} full"
+        aria-label="打开或收起跨模块中转暂存篮"
+        onclick={() => (showStagingShelf = !showStagingShelf)}
+      >
+        🧺 中转暂存篮 ({stagingShelf.length})
       </button>
 
       <button
@@ -1692,6 +1883,7 @@
                         ['无#', sw.hex.replace(/^#/, '')],
                         ['RGB', sw.rgb],
                         ['HSL', sw.hsl],
+                        ['Tailwind', selectedSwatchInsights.tailwind],
                         ['CSS 变量', `--color-accent: ${sw.hex};`],
                       ] as [label, val]}
                         <button
@@ -1827,8 +2019,10 @@
     {:else if activeTab === 'clipboard'}
       <ClipboardTab
         entries={clipboardEntries}
+        queueItems={clipboardQueue}
         status={clipboardStatus}
         {frameUrl}
+        onSearch={(params) => listClipboardEntries(params)}
         onCopy={async (entry, plainText = false) => {
           try {
             await copyClipboardEntry(entry.id, plainText);
@@ -1838,6 +2032,84 @@
             notify(errText(err));
           }
         }}
+        onTransformCopy={async (entry, transform: ClipboardTextTransform) => {
+          try {
+            await transformAndCopyClipboardEntry(entry.id, transform);
+            notify('已完成清洗转换并写入系统剪贴板');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onMergeCopy={async (entryIds, separator) => {
+          try {
+            await mergeCopyClipboardEntries(entryIds, separator);
+            notify(`已合并复制 ${entryIds.length} 条记录到剪贴板`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onToggleQueueMode={async (enabled) => {
+          try {
+            clipboardStatus = await setClipboardQueueMode(enabled);
+            clipboardQueue = await getClipboardQueue();
+            notify(
+              enabled
+                ? '已开启队列录制模式（后续复制自动入队，Ctrl+Alt+V 依次出队）'
+                : '已关闭队列录制模式'
+            );
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onEnqueueEntries={async (entryIds) => {
+          try {
+            clipboardStatus = await enqueueClipboardEntries(entryIds);
+            clipboardQueue = await getClipboardQueue();
+            notify(`已将 ${entryIds.length} 条记录加入顺序粘贴队列`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onRemoveQueueItem={async (entryId) => {
+          try {
+            clipboardStatus = await removeClipboardQueueItem(entryId);
+            clipboardQueue = await getClipboardQueue();
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onClearQueue={async () => {
+          try {
+            clipboardStatus = await clearClipboardQueue();
+            clipboardQueue = [];
+            notify('已清空顺序粘贴队列');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onPopQueueNext={async () => {
+          try {
+            const popped = await popPasteStackNext();
+            clipboardQueue = await getClipboardQueue();
+            clipboardStatus = await getClipboardStatus();
+            notify(
+              popped
+                ? `队列已出队（剩余 ${clipboardQueue.length} 条），请直接 Ctrl+V 粘贴`
+                : '粘贴队列已空'
+            );
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onSendToTeleprompter={async (entry) => {
+          try {
+            await openTeleprompterWithText(entry.textContent);
+            notify('已送入录屏隐形悬浮提词器（仅自己可见，不录进视频）');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onAddToShelf={handleAddClipboardToShelf}
         onPin={async (entry) => {
           try {
             await pinClipboardEntry(entry.id);
@@ -1963,6 +2235,7 @@
           }
         }}
         onUploadItem={handleUploadHistoryItem}
+        onAddToShelf={handleAddHistoryToShelf}
         onOpenVideoStudio={async (item) => {
           try {
             await openVideoExportStudio(item.filePath);
@@ -2074,6 +2347,107 @@
     {/if}
   </main>
 </div>
+
+{#if showStagingShelf}
+  <aside class="shelf-drawer card" aria-label="跨模块中转暂存篮">
+    <div class="shelf-head">
+      <div>
+        <strong>🧺 跨模块中转暂存篮 ({stagingShelf.length})</strong>
+        <span class="shelf-sub">汇集截图、录屏与剪贴板文本，统一批量上传图床、复制路径或生成图文手册</span>
+      </div>
+      <div class="shelf-head-actions">
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={stagingShelf.length === 0}
+          aria-label="合并复制暂存篮中的全部文本"
+          onclick={handleShelfCopyAllTexts}
+        >
+          📋 合并文本
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={stagingShelf.length === 0}
+          aria-label="复制暂存篮中全部素材的本地文件路径"
+          onclick={handleShelfCopyFilePaths}
+        >
+          📁 复制路径
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-soft"
+          disabled={shelfUploading || stagingShelf.length === 0}
+          aria-label="批量上传暂存篮中的截图到图床并复制全部链接"
+          onclick={handleShelfBatchUpload}
+        >
+          {shelfUploading ? '上传中…' : '☁ 批量上传图床'}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={exportingGuide || stagingShelf.length === 0}
+          aria-label="将暂存篮中的截图一键导出为图文操作手册"
+          onclick={handleShelfExportSop}
+        >
+          📘 一键生成 SOP
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          disabled={stagingShelf.length === 0}
+          aria-label="清空跨模块中转暂存篮"
+          onclick={async () => {
+            stagingShelf = await clearStagingShelf();
+            notify('已清空跨模块中转暂存篮');
+          }}
+        >
+          清空
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="收起中转暂存篮抽屉"
+          onclick={() => (showStagingShelf = false)}
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+
+    {#if stagingShelf.length === 0}
+      <p class="shelf-empty">
+        暂存篮为空：可在「历史记录」「剪贴板管理」或「视频工作台」点击「🧺 暂存」随时汇集素材。
+      </p>
+    {:else}
+      <div class="shelf-items">
+        {#each stagingShelf as it (it.id)}
+          <div class="shelf-card">
+            {#if it.frameId}
+              <img src={frameUrl(it.frameId)} alt={it.title} class="shelf-thumb" />
+            {:else}
+              <div class="shelf-icon">{it.kind === 'video' ? '🎬' : '📝'}</div>
+            {/if}
+            <div class="shelf-meta">
+              <div class="shelf-title" title={it.title}>{it.title}</div>
+              <div class="shelf-kind mono">{it.kind}</div>
+            </div>
+            <button
+              type="button"
+              class="shelf-del"
+              aria-label={`从暂存篮移除 ${it.title}`}
+              onclick={async () => {
+                stagingShelf = await removeFromStagingShelf(it.id);
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </aside>
+{/if}
 
 {#if toastMessage}
   <div class="toast hud-glass" role="status" aria-live="polite">{toastMessage}</div>
@@ -2835,5 +3209,114 @@
     border-radius: var(--radius-pill);
     font-size: 12.5px;
     font-weight: 600;
+  }
+
+  .shelf-drawer {
+    position: fixed;
+    left: 236px;
+    right: 16px;
+    bottom: 14px;
+    z-index: 65;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: var(--shadow-lg);
+    border-color: var(--brand-primary);
+  }
+
+  .shelf-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .shelf-sub {
+    display: block;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+
+  .shelf-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .shelf-empty {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .shelf-items {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+
+  .shelf-card {
+    flex: 0 0 auto;
+    width: 190px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .shelf-thumb {
+    width: 44px;
+    height: 32px;
+    object-fit: cover;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+
+  .shelf-icon {
+    width: 44px;
+    height: 32px;
+    border-radius: 4px;
+    background: var(--bg-card);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .shelf-meta {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .shelf-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .shelf-kind {
+    font-size: 10px;
+    color: var(--text-tertiary);
+    text-transform: uppercase;
+  }
+
+  .shelf-del {
+    color: var(--text-tertiary);
+    font-size: 11px;
+    padding: 2px 4px;
+  }
+
+  .shelf-del:hover {
+    color: var(--status-danger);
   }
 </style>

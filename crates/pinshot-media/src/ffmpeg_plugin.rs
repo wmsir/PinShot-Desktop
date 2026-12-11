@@ -99,9 +99,9 @@ pub fn parse_ffmpeg_version_output(stdout: &str) -> Option<String> {
     }
 }
 
-/// Builds a valid FFmpeg `atempo` filter chain covering `0.25x..=4.0x` (each filter stage is `0.5..=2.0`).
+/// Builds a valid FFmpeg `atempo` filter chain covering `0.25x..=8.0x` (each filter stage is `0.5..=2.0`).
 pub fn build_atempo_filter_chain(speed_factor: f64) -> String {
-    let mut rem = speed_factor.clamp(0.25, 4.0);
+    let mut rem = speed_factor.clamp(0.25, 8.0);
     let mut stages = Vec::new();
     while rem > 2.0 + 1e-4 {
         stages.push("atempo=2.0".to_string());
@@ -130,7 +130,7 @@ pub fn build_trim_speed_args(
         0.0
     };
     let safe_speed = if speed_factor.is_finite() {
-        speed_factor.clamp(0.25, 4.0)
+        speed_factor.clamp(0.25, 8.0)
     } else {
         1.0
     };
@@ -548,6 +548,50 @@ impl FfmpegPluginManager {
                     "veryfast",
                     "-crf",
                     "24",
+                    "-movflags",
+                    "+faststart",
+                ]);
+            }
+            VideoTranscodeProfile::Target5MbH264 => {
+                cmd.args([
+                    "-vf",
+                    "scale=-2:min(720\\,ih)",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-b:v",
+                    "900k",
+                    "-maxrate",
+                    "1200k",
+                    "-bufsize",
+                    "1800k",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    "-movflags",
+                    "+faststart",
+                ]);
+            }
+            VideoTranscodeProfile::Target10MbH264 => {
+                cmd.args([
+                    "-vf",
+                    "scale=-2:min(900\\,ih)",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-b:v",
+                    "1800k",
+                    "-maxrate",
+                    "2400k",
+                    "-bufsize",
+                    "3600k",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
                     "-movflags",
                     "+faststart",
                 ]);

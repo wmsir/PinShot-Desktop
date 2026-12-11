@@ -16,6 +16,7 @@ extern "C" {
     fn pinshot_macos_get_cursor_location(out_x: *mut f64, out_y: *mut f64) -> bool;
     fn pinshot_macos_activate_app() -> bool;
     fn pinshot_macos_clipboard_change_count() -> i64;
+    fn pinshot_macos_frontmost_app_name() -> *mut c_char;
     fn pinshot_macos_ocr_rgba(
         rgba_bytes: *const u8,
         width: u32,
@@ -60,6 +61,22 @@ pub fn activate_app_foreground() -> bool {
 pub fn clipboard_change_token() -> Option<u64> {
     let count = unsafe { pinshot_macos_clipboard_change_count() };
     u64::try_from(count).ok()
+}
+
+/// Returns `(app_name, "")` of the current macOS frontmost application for clipboard provenance
+/// and password-manager auto-exemption.
+pub fn active_foreground_app_info() -> Option<(String, String)> {
+    let ptr = unsafe { pinshot_macos_frontmost_app_name() };
+    if ptr.is_null() {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(ptr).to_string_lossy().trim().to_string() };
+    unsafe { pinshot_macos_free_string(ptr) };
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, String::new()))
+    }
 }
 
 /// Returns the current macOS cursor coordinates in CoreGraphics global logical point space.
