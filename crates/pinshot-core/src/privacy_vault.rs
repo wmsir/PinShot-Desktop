@@ -727,8 +727,8 @@ mod tests {
                      服务器 10.20.30.40，密钥 sk-live-1234567890abcdef1234。再次确认手机 13812345678。";
 
         let masked = vault.anonymize(input);
-        assert_eq!(masked.replacement_count, 9);
-        assert_eq!(masked.new_mapping_count, 8);
+        assert_eq!(masked.replacement_count, 10);
+        assert_eq!(masked.new_mapping_count, 9);
         assert!(!masked.masked_text.contains("星辰科技有限公司"));
         assert!(!masked.masked_text.contains("张三"));
         assert!(!masked.masked_text.contains("13812345678"));

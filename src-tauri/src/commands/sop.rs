@@ -117,25 +117,27 @@ fn capture_and_record_sop_step(
             disp.height_px,
             disp.scale_factor,
         );
-        if let Some(hit) = windows_on_disp.into_iter().find(|w| {
-            w.rect.width >= 160
-                && w.rect.height >= 120
-                && local_x >= w.rect.x
-                && local_x < w.rect.x.saturating_add(w.rect.width as i32)
-                && local_y >= w.rect.y
-                && local_y < w.rect.y.saturating_add(w.rect.height as i32)
-        }) {
-            if let Ok(cropped) = crop_rgba(&frame, hit.rect) {
-                local_x = (local_x - hit.rect.x).clamp(0, cropped.width.saturating_sub(1) as i32);
-                local_y = (local_y - hit.rect.y).clamp(0, cropped.height.saturating_sub(1) as i32);
-                if fg_app.trim().is_empty() {
-                    fg_app = hit.app_name;
-                }
-                if fg_title.trim().is_empty() {
-                    fg_title = hit.title;
-                }
-                frame = cropped;
+        if let Some((hit, cropped)) = windows_on_disp
+            .into_iter()
+            .find(|w| {
+                w.rect.width >= 160
+                    && w.rect.height >= 120
+                    && local_x >= w.rect.x
+                    && local_x < w.rect.x.saturating_add(w.rect.width as i32)
+                    && local_y >= w.rect.y
+                    && local_y < w.rect.y.saturating_add(w.rect.height as i32)
+            })
+            .and_then(|hit| crop_rgba(&frame, hit.rect).ok().map(|c| (hit, c)))
+        {
+            local_x = (local_x - hit.rect.x).clamp(0, cropped.width.saturating_sub(1) as i32);
+            local_y = (local_y - hit.rect.y).clamp(0, cropped.height.saturating_sub(1) as i32);
+            if fg_app.trim().is_empty() {
+                fg_app = hit.app_name;
             }
+            if fg_title.trim().is_empty() {
+                fg_title = hit.title;
+            }
+            frame = cropped;
         }
     }
 
@@ -271,17 +273,16 @@ pub async fn start_sop_recording(
                 }
 
                 let cursor_xy = get_cursor_position_physical();
-                if let (Some(xy), Some(bar_bounds)) =
-                    (cursor_xy, windows::sop_bar_outer_bounds(&app_bg))
+                if cursor_xy
+                    .zip(windows::sop_bar_outer_bounds(&app_bg))
+                    .is_some_and(|(xy, bar_bounds)| is_cursor_inside_global_rect(xy, bar_bounds))
                 {
-                    if is_cursor_inside_global_rect(xy, bar_bounds) {
-                        continue;
-                    }
+                    continue;
                 }
-                if let Some((_, fg_title)) = active_foreground_app_info() {
-                    if is_pinshot_internal_chrome_title(&fg_title) {
-                        continue;
-                    }
+                if active_foreground_app_info()
+                    .is_some_and(|(_, fg_title)| is_pinshot_internal_chrome_title(&fg_title))
+                {
+                    continue;
                 }
 
                 let next_step = match snap_c.lock() {
@@ -360,7 +361,7 @@ pub fn pause_or_resume_sop_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SopRecorderState, String> {
-    let next = {
+    let (paused_flag, snap_arc, started_at_ms) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -368,26 +369,30 @@ pub fn pause_or_resume_sop_recording(
         let Some(rec) = guard.as_ref() else {
             return Ok(SopRecorderState::default());
         };
-        let now_paused = !rec.paused_flag.load(Ordering::SeqCst);
-        rec.paused_flag.store(now_paused, Ordering::SeqCst);
-        let updated = if let Ok(mut g) = rec.snapshot.lock() {
-            g.status = if now_paused {
-                SopRecordingStatus::Paused
-            } else {
-                SopRecordingStatus::Recording
-            };
-            g.elapsed_ms = now_epoch_ms().saturating_sub(rec.started_at_ms);
-            g.status_message = if now_paused {
-                "已暂停自动捕获，点击「继续」恢复".to_string()
-            } else {
-                "继续监听点击操作中…".to_string()
-            };
-            g.clone()
-        } else {
-            rec.current_state()
-        };
-        updated
+        (
+            Arc::clone(&rec.paused_flag),
+            Arc::clone(&rec.snapshot),
+            rec.started_at_ms,
+        )
     };
+    let now_paused = !paused_flag.load(Ordering::SeqCst);
+    paused_flag.store(now_paused, Ordering::SeqCst);
+    let mut g = snap_arc
+        .lock()
+        .map_err(|_| "sop snapshot lock poisoned".to_string())?;
+    g.status = if now_paused {
+        SopRecordingStatus::Paused
+    } else {
+        SopRecordingStatus::Recording
+    };
+    g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+    g.status_message = if now_paused {
+        "已暂停自动捕获，点击「继续」恢复".to_string()
+    } else {
+        "继续监听点击操作中…".to_string()
+    };
+    let next = g.clone();
+    drop(g);
     let _ = app.emit("sop-recorder-updated", &next);
     Ok(next)
 }

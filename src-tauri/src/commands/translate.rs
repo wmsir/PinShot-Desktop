@@ -134,19 +134,18 @@ fn parse_openai_translation_payload(
                         .or_else(|| obj.get("translatedText"))
                         .or_else(|| obj.get("text"))
                         .and_then(Value::as_str)
-                        .map(str::trim);
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     if let (Some(id), Some(tr)) = (id, tr) {
-                        if !tr.is_empty() {
-                            by_id.insert(id, tr.to_string());
-                        }
+                        by_id.insert(id, tr.to_string());
                     }
-                } else if let Some(text) = item.as_str() {
-                    if let Some((id, _)) = inputs.get(idx) {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            by_id.insert(id.clone(), trimmed.to_string());
-                        }
-                    }
+                } else if let Some((id, trimmed)) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|t| inputs.get(idx).map(|(id, _)| (id, t)))
+                {
+                    by_id.insert(id.clone(), trimmed.to_string());
                 }
             }
         }
@@ -354,10 +353,8 @@ pub async fn save_translation_config(
         let st = app_bg.state::<AppState>();
         if clear_secret.unwrap_or(false) {
             st.clear_translation_secret();
-        } else if let Some(raw_secret) = secret {
-            if !raw_secret.trim().is_empty() {
-                st.save_translation_secret(&raw_secret)?;
-            }
+        } else if let Some(raw_secret) = secret.filter(|s| !s.trim().is_empty()) {
+            st.save_translation_secret(&raw_secret)?;
         }
         config.has_secret = st.has_translation_secret();
         let mut guard = st
