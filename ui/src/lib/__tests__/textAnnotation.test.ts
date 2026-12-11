@@ -115,6 +115,12 @@ describe('v1.3.3 inline text annotation engine & WebView2 regression guards', ()
     expect(overlaySrc).toMatch(/function handleSelectTextBg[\s\S]*?if\s*\(!textDraft\s*&&\s*selectedAnnId\s*&&\s*activeTool\s*===\s*'select'/);
     expect(overlaySrc).toContain("showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}");
     expect(toolbarSrc).toMatch(/class="bg-swatch-btn"[\s\S]*?onmousedown=\{\(e\)\s*=>\s*\{\s*e\.preventDefault\(\);\s*e\.stopPropagation\(\);/);
+    // Regression 10 (v1.4.1): Native OS foreground focus activation, Enter commit (Shift+Enter newline),
+    // WebView2 non-zero-alpha hit-test backing, and misclick guard when activeTool === 'text'
+    expect(overlaySrc).toContain('focusOverlayWindow()');
+    expect(overlaySrc).toContain("e.key === 'Enter' && !e.shiftKey && !e.altKey");
+    expect(overlaySrc).toContain('rgba(15, 23, 42, 0.04)');
+    expect(overlaySrc).toMatch(/if\s*\(!isInsideSelection\(x,\s*y\)\)\s*\{\s*if\s*\(activeTool\s*===\s*'text'\)/);
   });
 
   it('normalizes text background presets with transparent default and renders transparent vs filled text accurately', () => {

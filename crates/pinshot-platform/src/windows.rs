@@ -19,14 +19,17 @@ use windows::{
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
             DataExchange::{
-                CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
-                SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
+            Threading::{AttachThreadInput, GetCurrentThreadId},
         },
         UI::WindowsAndMessaging::{
-            GetCursorPos, SetCursorPos, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+            BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+            SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            WDA_NONE,
         },
     },
 };
@@ -148,6 +151,56 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool
         WDA_NONE
     };
     unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+}
+
+/// Aggressively activates and focuses a Win32 top-level window so keyboard & CJK IME events
+/// reach WebView2 inputs (such as inline text annotation) even when triggered from a global
+/// hotkey or after hiding the dashboard window.
+pub fn force_window_foreground(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() {
+            let _ = BringWindowToTop(hwnd);
+            return true;
+        }
+        let fg_hwnd = GetForegroundWindow();
+        let current_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let fg_tid = if !fg_hwnd.0.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, None)
+        } else {
+            0
+        };
+
+        let mut attached_fg = false;
+        let mut attached_target = false;
+        if fg_tid != 0 && fg_tid != current_tid {
+            attached_fg = AttachThreadInput(current_tid, fg_tid, true).as_bool();
+        }
+        if target_tid != 0 && target_tid != current_tid && target_tid != fg_tid {
+            attached_target = AttachThreadInput(current_tid, target_tid, true).as_bool();
+        }
+
+        let _ = BringWindowToTop(hwnd);
+        let focused = SetForegroundWindow(hwnd).as_bool();
+
+        if attached_target {
+            let _ = AttachThreadInput(current_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(current_tid, fg_tid, false);
+        }
+        focused
+    }
+}
+
+/// Returns Windows's monotonic clipboard sequence number without opening/locking the clipboard.
+pub fn clipboard_change_token() -> Option<u64> {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    Some(u64::from(seq))
 }
 
 /// Writes both standard Win32 `CF_DIB` (universal compatibility with WeChat/QQ/Office/Paint/Chrome)

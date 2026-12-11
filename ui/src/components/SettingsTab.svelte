@@ -435,6 +435,16 @@
       <label class="toggle-item">
         <input
           type="checkbox"
+          checked={settings.showCrosshairGuides}
+          aria-label="截图框选前显示全屏像素对齐十字参考线"
+          onchange={(e) => patch('showCrosshairGuides', e.currentTarget.checked)}
+        />
+        <span>截图框选前显示全屏像素对齐十字参考线</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
           checked={settings.enableSmartSnap}
           aria-label="启用窗口与界面元素智能吸附"
           onchange={(e) => patch('enableSmartSnap', e.currentTarget.checked)}
@@ -471,6 +481,73 @@
         />
         <span>后台操作角标提示（不抢占窗口焦点）</span>
       </label>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>延时截图默认倒计时</strong>
+        <p>按 Ctrl+F1 或点击延时截图卡片后的等待秒数，便于展开右键菜单或悬浮窗</p>
+      </div>
+      <div class="seg">
+        {#each [1, 3, 5, 10] as secs}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.defaultDelaySeconds === secs}
+            aria-label={`设置延时截图倒计时为 ${secs} 秒`}
+            onclick={() => patch('defaultDelaySeconds', secs)}
+          >
+            {secs} 秒
+          </button>
+        {/each}
+      </div>
+    </div>
+  </section>
+
+  <!-- Clipboard Manager Settings -->
+  <section class="card block">
+    <h3>📋 剪贴板历史管理（100% 本地离线）</h3>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.clipboardHistoryEnabled}
+          aria-label="启用后台剪贴板历史自动记录"
+          onchange={(e) => patch('clipboardHistoryEnabled', e.currentTarget.checked)}
+        />
+        <span>启用后台剪贴板历史自动记录（随时按 Ctrl+Shift+V 呼出）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.clipboardCaptureImages}
+          aria-label="剪贴板历史同时收录复制的图片"
+          onchange={(e) => patch('clipboardCaptureImages', e.currentTarget.checked)}
+        />
+        <span>同时收录剪贴板中的图片与截图（本地 PNG 缓存）</span>
+      </label>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>剪贴板历史保留上限</strong>
+        <p>超出上限时自动淘汰最早的未收藏条目，已收藏条目永久保留</p>
+      </div>
+      <div class="seg">
+        {#each [50, 100, 200, 500] as cap}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={settings.clipboardMaxItems === cap}
+            aria-label={`设置剪贴板历史保留上限为 ${cap} 条`}
+            onclick={() => patch('clipboardMaxItems', cap)}
+          >
+            {cap} 条
+          </button>
+        {/each}
+      </div>
     </div>
   </section>
 

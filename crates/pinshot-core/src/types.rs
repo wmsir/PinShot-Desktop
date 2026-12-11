@@ -220,7 +220,13 @@ pub struct PinWindowMeta {
     pub click_through: bool,
     pub rotation_deg: i32,
     pub flip_horizontal: bool,
+    #[serde(default)]
+    pub flip_vertical: bool,
     pub grayscale: bool,
+    #[serde(default)]
+    pub thumbnail_mode: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub is_text_card: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_text: Option<String>,
@@ -1160,8 +1166,11 @@ pub enum TrayLeftClickAction {
 #[serde(rename_all = "snake_case")]
 pub enum HotkeyAction {
     Capture,
+    DelayCapture,
     RepeatLastCapture,
     PinClipboard,
+    ToggleAllPins,
+    ClipboardHistory,
     ScrollCapture,
     OcrCapture,
     RecordScreen,
@@ -1193,6 +1202,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             conflict_message: String::new(),
         },
         HotkeyBinding {
+            action: HotkeyAction::DelayCapture,
+            label: "延时截图（悬浮菜单）".to_string(),
+            shortcut: "CommandOrControl+F1".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
             action: HotkeyAction::RepeatLastCapture,
             label: "重复上次选区".to_string(),
             shortcut: "CommandOrControl+Alt+R".to_string(),
@@ -1203,6 +1219,20 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::PinClipboard,
             label: "剪贴板贴图".to_string(),
             shortcut: "F3".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ToggleAllPins,
+            label: "隐藏 / 显示全部贴图".to_string(),
+            shortcut: "Shift+F3".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ClipboardHistory,
+            label: "剪贴板历史面板".to_string(),
+            shortcut: "CommandOrControl+Shift+V".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1305,6 +1335,56 @@ impl Default for CornerToastPayload {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_clipboard_max_items_u32() -> u32 {
+    200
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardItemKind {
+    #[default]
+    Text,
+    Link,
+    Color,
+    Code,
+    Image,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipboardEntry {
+    pub id: String,
+    pub kind: ClipboardItemKind,
+    pub content_hash: String,
+    pub text_content: String,
+    pub preview_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    pub frame_id: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub byte_size: u64,
+    pub char_count: usize,
+    pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    pub pinned: bool,
+    pub note: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub copy_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipboardMonitorStatus {
+    pub enabled: bool,
+    pub paused: bool,
+    pub total_items: usize,
+    pub pinned_items: usize,
+    pub max_items: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1421,6 +1501,14 @@ pub struct AppSettings {
     pub auto_index_history_ocr: bool,
     #[serde(default)]
     pub image_upload: ImageUploadConfig,
+    #[serde(default = "default_true")]
+    pub clipboard_history_enabled: bool,
+    #[serde(default = "default_clipboard_max_items_u32")]
+    pub clipboard_max_items: u32,
+    #[serde(default = "default_true")]
+    pub clipboard_capture_images: bool,
+    #[serde(default = "default_true")]
+    pub show_crosshair_guides: bool,
 }
 
 impl Default for AppSettings {
@@ -1470,6 +1558,10 @@ impl Default for AppSettings {
             beautify_config: BeautifyConfig::default(),
             auto_index_history_ocr: true,
             image_upload: ImageUploadConfig::default(),
+            clipboard_history_enabled: true,
+            clipboard_max_items: default_clipboard_max_items_u32(),
+            clipboard_capture_images: true,
+            show_crosshair_guides: true,
         }
     }
 }
@@ -1661,7 +1753,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.4.0");
+        assert_eq!(APP_VERSION, "1.4.1");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -1692,7 +1784,10 @@ mod tests {
             click_through: false,
             rotation_deg: 0,
             flip_horizontal: false,
+            flip_vertical: false,
             grayscale: false,
+            thumbnail_mode: false,
+            locked: false,
             is_text_card: true,
             card_text: Some("剪贴板文本卡片".to_string()),
         };
@@ -1745,7 +1840,11 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
             "\"record_region\""
         );
-        assert_eq!(default_hotkeys().len(), 11);
+        assert_eq!(default_hotkeys().len(), 14);
+        assert!(legacy_v105.clipboard_history_enabled);
+        assert_eq!(legacy_v105.clipboard_max_items, 200);
+        assert!(legacy_v105.clipboard_capture_images);
+        assert!(legacy_v105.show_crosshair_guides);
         assert_eq!(
             serde_json::to_string(&RecordingMode::Region).unwrap(),
             "\"region\""

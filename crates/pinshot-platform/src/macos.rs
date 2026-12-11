@@ -14,6 +14,8 @@ extern "C" {
     fn pinshot_macos_request_screen_capture_permission() -> bool;
     fn pinshot_macos_has_accessibility_permission() -> bool;
     fn pinshot_macos_get_cursor_location(out_x: *mut f64, out_y: *mut f64) -> bool;
+    fn pinshot_macos_activate_app() -> bool;
+    fn pinshot_macos_clipboard_change_count() -> i64;
     fn pinshot_macos_ocr_rgba(
         rgba_bytes: *const u8,
         width: u32,
@@ -47,6 +49,17 @@ pub fn check_permissions() -> PlatformPermissions {
 
 pub fn request_screen_capture_permission() -> bool {
     unsafe { pinshot_macos_request_screen_capture_permission() }
+}
+
+/// Brings the macOS app to the foreground so borderless overlay / popup windows receive keyboard & IME input.
+pub fn activate_app_foreground() -> bool {
+    unsafe { pinshot_macos_activate_app() }
+}
+
+/// Returns NSPasteboard's monotonic changeCount without copying clipboard contents.
+pub fn clipboard_change_token() -> Option<u64> {
+    let count = unsafe { pinshot_macos_clipboard_change_count() };
+    u64::try_from(count).ok()
 }
 
 /// Returns the current macOS cursor coordinates in CoreGraphics global logical point space.

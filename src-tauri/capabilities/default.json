@@ -13,7 +13,8 @@
     "ocr-result",
     "paywall",
     "toast",
-    "recording-border"
+    "recording-border",
+    "clipboard-popup"
   ],
   "permissions": [
     "core:default",

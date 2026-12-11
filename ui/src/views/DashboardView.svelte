@@ -5,21 +5,25 @@
     acceptPrivacyConsent,
     activateLicenseKey,
     activateLicenseOnline,
+    addManualClipboardSnippet,
     assignPinToGroup,
     checkForUpdates,
     claimLicenseCodeToAccount,
     clearAllHistory,
     clearAllPinClickThrough,
+    clearClipboardEntries,
     clearColorSwatches,
     closeAllPins,
     closePinWindow,
     completeOnboarding,
+    copyClipboardEntry,
     copyHistoryItem,
     copySupportDiagnostics,
     copyTextToClipboard,
     createInAppOrder,
     createPinGroup,
     deactivateDeviceLicense,
+    deleteClipboardEntry,
     deleteColorSwatch,
     deleteHistoryItem,
     detectSystemFfmpeg,
@@ -31,6 +35,7 @@
     frameUrl,
     getActiveQrResult,
     getAppSettings,
+    getClipboardStatus,
     getColorSwatches,
     getDeviceRequestCode,
     getEntitlementStatus,
@@ -46,20 +51,24 @@
     installFfmpegPlugin,
     isTauriRuntime,
     listAudioInputDevices,
+    listClipboardEntries,
     listDisplays,
     listHistory,
     listPinGroups,
     listPins,
     loginFwptAccount,
     logoutFwptAccount,
+    openClipboardPopup,
     openExternalUrl,
     openLocalImageForAnnotation,
     openVideoExportStudio,
     pickLocalExecutablePath,
     pickLocalImagePath,
+    pinClipboardEntry,
     pinFromClipboard,
     pinHistoryItem,
     pollInAppOrderStatus,
+    reAnnotateClipboardEntry,
     reAnnotatePin,
     reEditHistoryItem,
     rebindHotkeys,
@@ -72,17 +81,21 @@
     saveImageUploadConfig,
     searchHistory,
     setAutostartEnabled,
+    setClipboardPaused,
     setPinClickThrough,
     startCapture,
+    startDelayedCapture,
     startFreeTrial,
     stitchHistoryItems,
     subscribeEvent,
     syncFwptAccountLicense,
     testImageUploadConfig,
     toggleAllPinsVisibility,
+    toggleClipboardEntryPinned,
     togglePinGroupVisibility,
     unbindAccountDevice,
     uninstallFfmpegPlugin,
+    updateClipboardEntryNote,
     updateHotkeyBinding,
     uploadHistoryItem,
     withdrawPrivacyConsent,
@@ -121,6 +134,8 @@
     type AudioInputDeviceInfo,
     type CaptureHistoryItem,
     type CaptureHistoryKind,
+    type ClipboardEntry,
+    type ClipboardMonitorStatus,
     type ColorCopyFormat,
     type ColorSwatchItem,
     type DisplayTargetInfo,
@@ -144,6 +159,7 @@
   } from '../lib/types';
 
   import HistoryTab from '../components/HistoryTab.svelte';
+  import ClipboardTab from '../components/ClipboardTab.svelte';
   import PinManagerTab from '../components/PinManagerTab.svelte';
   import SettingsTab from '../components/SettingsTab.svelte';
   import ProMembershipTab from '../components/ProMembershipTab.svelte';
@@ -153,7 +169,7 @@
   import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
-  type NavTab = 'launchpad' | 'pins' | 'history' | 'settings' | 'pro';
+  type NavTab = 'launchpad' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
   let activeTab = $state<NavTab>('launchpad');
   let settings = $state<AppSettings>(createDefaultAppSettings());
@@ -165,6 +181,14 @@
     { id: DEFAULT_PIN_GROUP_ID, name: '默认分组', visible: true, createdAt: 0 },
   ]);
   let history = $state<CaptureHistoryItem[]>([]);
+  let clipboardEntries = $state<ClipboardEntry[]>([]);
+  let clipboardStatus = $state<ClipboardMonitorStatus>({
+    enabled: true,
+    paused: false,
+    totalItems: 0,
+    pinnedItems: 0,
+    maxItems: 200,
+  });
   let swatches = $state<ColorSwatchItem[]>([]);
   let qrResult = $state<QrScanResultData | null>(null);
   let ffmpegStatus = $state<FfmpegPluginStatus>({
@@ -281,6 +305,8 @@
       hkReports,
       audioDevs,
       acctProf,
+      cbEntries,
+      cbStatus,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -297,6 +323,17 @@
       getHotkeyStatuses(),
       listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
       getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile()),
+      listClipboardEntries().catch(() => [] as ClipboardEntry[]),
+      getClipboardStatus().catch(
+        () =>
+          ({
+            enabled: true,
+            paused: false,
+            totalItems: 0,
+            pinnedItems: 0,
+            maxItems: 200,
+          }) as ClipboardMonitorStatus
+      ),
     ]);
 
     settings = st;
@@ -317,6 +354,8 @@
     hotkeyReports = hkReports;
     audioInputDevices = audioDevs;
     accountProfile = acctProf;
+    clipboardEntries = cbEntries;
+    clipboardStatus = cbStatus;
   }
 
   onMount(() => {
@@ -389,6 +428,17 @@
         subscribeEvent('privacy-consent-updated', async () => {
           if (!disposed) consent = await getPrivacyConsent();
         }),
+        subscribeEvent('clipboard-updated', async () => {
+          if (disposed) return;
+          const [entries, st] = await Promise.all([
+            listClipboardEntries().catch(() => clipboardEntries),
+            getClipboardStatus().catch(() => clipboardStatus),
+          ]);
+          if (!disposed) {
+            clipboardEntries = entries;
+            clipboardStatus = st;
+          }
+        }),
       ]);
       for (const fn of subs) register(fn);
 
@@ -432,6 +482,10 @@
       const disp = selectedDisplayArg();
       if (actionId === 'capture') {
         await startCapture('standard', disp);
+      } else if (actionId === 'delay_capture') {
+        await startDelayedCapture(settings.defaultDelaySeconds, 'standard', disp);
+      } else if (actionId === 'clipboard_popup') {
+        await openClipboardPopup();
       } else if (actionId === 'repeat_last') {
         if (!hasSavedRegion) {
           notify('尚未记录上次截图选区，请先完成一次区域截图');
@@ -1054,6 +1108,22 @@
       pro: false,
     },
     {
+      id: 'delay_capture',
+      icon: '⏱',
+      title: `延时截图 (${settings.defaultDelaySeconds || 3}秒)`,
+      desc: '倒计时自动冻结屏幕，轻松截取右键菜单与悬停弹窗',
+      kbd: getShortcutBadge('delay_capture', 'Ctrl+F1'),
+      pro: false,
+    },
+    {
+      id: 'clipboard_popup',
+      icon: '📋',
+      title: '剪贴板历史',
+      desc: '文本/图片/色值/链接自动收录 · 收藏置顶 · 一键贴图',
+      kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
+      pro: false,
+    },
+    {
       id: 'repeat_last',
       icon: '🔁',
       title: '重复上次选区',
@@ -1138,6 +1208,7 @@
   const NAV_ITEMS: Array<{ id: NavTab; icon: string; label: string }> = [
     { id: 'launchpad', icon: '⚡', label: '快速开始' },
     { id: 'pins', icon: '📌', label: '贴图管理' },
+    { id: 'clipboard', icon: '📋', label: '剪贴板管理' },
     { id: 'history', icon: '🗂', label: '历史记录' },
     { id: 'settings', icon: '⚙', label: '设置中心' },
     { id: 'pro', icon: '✦', label: '专业版 Pro' },
@@ -1171,6 +1242,8 @@
           <span>{nav.label}</span>
           {#if nav.id === 'pins' && pins.length > 0}
             <span class="nav-count mono">{pins.length}</span>
+          {:else if nav.id === 'clipboard' && clipboardEntries.length > 0}
+            <span class="nav-count mono">{clipboardEntries.length}</span>
           {:else if nav.id === 'history' && history.length > 0}
             <span class="nav-count mono">{history.length}</span>
           {/if}
@@ -1750,6 +1823,104 @@
           await closePinWindow(pinId);
           pins = await listPins();
         }}
+      />
+    {:else if activeTab === 'clipboard'}
+      <ClipboardTab
+        entries={clipboardEntries}
+        status={clipboardStatus}
+        {frameUrl}
+        onCopy={async (entry, plainText = false) => {
+          try {
+            await copyClipboardEntry(entry.id, plainText);
+            clipboardEntries = await listClipboardEntries();
+            notify(plainText ? '已按纯文本复制到系统剪贴板' : '已复制到系统剪贴板');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onPin={async (entry) => {
+          try {
+            await pinClipboardEntry(entry.id);
+            pins = await listPins();
+            notify('已将该剪贴板内容置顶贴图');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onReAnnotate={async (entry) => {
+          try {
+            await reAnnotateClipboardEntry(entry.id);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onTogglePinned={async (entry) => {
+          try {
+            const updated = await toggleClipboardEntryPinned(entry.id);
+            clipboardEntries = await listClipboardEntries();
+            clipboardStatus = await getClipboardStatus();
+            notify(updated.pinned ? '已收藏置顶（不会被自动清理）' : '已取消收藏');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onUpdateNote={async (entryId, note, textContent) => {
+          try {
+            await updateClipboardEntryNote(entryId, note, textContent);
+            clipboardEntries = await listClipboardEntries();
+            notify('已更新剪贴板条目');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onAddSnippet={async (text, note, pinned) => {
+          try {
+            await addManualClipboardSnippet(text, note, pinned);
+            clipboardEntries = await listClipboardEntries();
+            clipboardStatus = await getClipboardStatus();
+            notify('已保存常用片段到剪贴板管理');
+            return true;
+          } catch (err) {
+            notify(errText(err));
+            return false;
+          }
+        }}
+        onDelete={async (entry) => {
+          try {
+            await deleteClipboardEntry(entry.id);
+            clipboardEntries = await listClipboardEntries();
+            clipboardStatus = await getClipboardStatus();
+            notify('已删除该条剪贴板记录');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onClearUnpinned={async () => {
+          try {
+            const n = await clearClipboardEntries(true);
+            clipboardEntries = await listClipboardEntries();
+            clipboardStatus = await getClipboardStatus();
+            notify(`已清理 ${n} 条未收藏剪贴板记录`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onTogglePaused={async (paused) => {
+          try {
+            clipboardStatus = await setClipboardPaused(paused);
+            notify(paused ? '已暂停剪贴板后台监听（隐私模式）' : '已恢复剪贴板后台自动记录');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onOpenPopup={async () => {
+          try {
+            await openClipboardPopup();
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onOpenUrl={openExternalUrl}
       />
     {:else if activeTab === 'history'}
       <HistoryTab

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.4.0';
+export const APP_VERSION = '1.4.1';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -141,9 +141,43 @@ export interface PinWindowMeta {
   clickThrough: boolean;
   rotationDeg: number;
   flipHorizontal: boolean;
+  flipVertical?: boolean;
   grayscale: boolean;
+  thumbnailMode?: boolean;
+  locked?: boolean;
   isTextCard: boolean;
   cardText?: string;
+}
+
+export type ClipboardItemKind = 'text' | 'image' | 'color' | 'link' | 'code';
+
+export interface ClipboardEntry {
+  id: string;
+  kind: ClipboardItemKind;
+  contentHash: string;
+  textContent: string;
+  previewText: string;
+  imagePath?: string | null;
+  frameId: string;
+  imageWidth: number;
+  imageHeight: number;
+  byteSize: number;
+  charCount: number;
+  lineCount: number;
+  colorHex?: string | null;
+  pinned: boolean;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
+  copyCount: number;
+}
+
+export interface ClipboardMonitorStatus {
+  enabled: boolean;
+  paused: boolean;
+  totalItems: number;
+  pinnedItems: number;
+  maxItems: number;
 }
 
 export type ImageExportFormat = 'png' | 'jpeg' | 'webp';
@@ -716,8 +750,11 @@ export type TrayLeftClickAction = 'capture' | 'show_main';
 
 export type HotkeyAction =
   | 'capture'
+  | 'delay_capture'
   | 'repeat_last_capture'
   | 'pin_clipboard'
+  | 'toggle_all_pins'
+  | 'clipboard_history'
   | 'scroll_capture'
   | 'ocr_capture'
   | 'record_screen'
@@ -850,6 +887,10 @@ export interface AppSettings {
   beautifyConfig: BeautifyConfig;
   autoIndexHistoryOcr: boolean;
   imageUpload: ImageUploadConfig;
+  clipboardHistoryEnabled: boolean;
+  clipboardMaxItems: number;
+  clipboardCaptureImages: boolean;
+  showCrosshairGuides: boolean;
 }
 
 export type CaptureHistoryKind =
@@ -947,8 +988,11 @@ export function createDefaultBeautifyConfig(): BeautifyConfig {
 
 export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'capture', label: '区域截图', shortcut: 'F1', enabled: true, conflictMessage: '' },
+  { action: 'delay_capture', label: '延时截图', shortcut: 'CommandOrControl+F1', enabled: true, conflictMessage: '' },
   { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
   { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
+  { action: 'toggle_all_pins', label: '隐藏/显示全部贴图', shortcut: 'Shift+F3', enabled: true, conflictMessage: '' },
+  { action: 'clipboard_history', label: '剪贴板历史', shortcut: 'CommandOrControl+Shift+V', enabled: true, conflictMessage: '' },
   { action: 'scroll_capture', label: '滚动长截图', shortcut: 'CommandOrControl+Shift+L', enabled: true, conflictMessage: '' },
   { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
   { action: 'record_screen', label: '全屏录屏（开始/停止）', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
@@ -1005,6 +1049,10 @@ export function createDefaultAppSettings(): AppSettings {
     beautifyConfig: createDefaultBeautifyConfig(),
     autoIndexHistoryOcr: true,
     imageUpload: createDefaultImageUploadConfig(),
+    clipboardHistoryEnabled: true,
+    clipboardMaxItems: 200,
+    clipboardCaptureImages: true,
+    showCrosshairGuides: true,
   };
 }
 

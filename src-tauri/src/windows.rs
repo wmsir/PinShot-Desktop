@@ -24,6 +24,7 @@ pub const WINDOW_OCR_RESULT: &str = "ocr-result";
 pub const WINDOW_PAYWALL: &str = "paywall";
 pub const WINDOW_TOAST: &str = "toast";
 pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
+pub const WINDOW_CLIPBOARD_POPUP: &str = "clipboard-popup";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -32,6 +33,8 @@ pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
 pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 540.0;
 pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
+pub const CLIPBOARD_POPUP_LOGICAL_WIDTH: f64 = 440.0;
+pub const CLIPBOARD_POPUP_LOGICAL_HEIGHT: f64 = 540.0;
 
 /// Returns `true` for floating recording/capture chrome windows that should always stay
 /// invisible in captured MP4/GIF frames while remaining interactive on screen.
@@ -505,9 +508,25 @@ pub fn show_overlay_for_display(
     let _ = win.set_size(target_size);
     let _ = win.set_always_on_top(true);
     let _ = win.show();
-    let _ = win.set_focus();
+    focus_window_foreground(&win);
     let _ = app.emit("capture-session-updated", session);
     Ok(())
+}
+
+/// Forces OS-level keyboard and CJK IME foreground activation for borderless always-on-top windows
+/// (such as the capture overlay or quick clipboard popup) even after global hotkey activation.
+pub fn focus_window_foreground(win: &WebviewWindow) {
+    let _ = win.set_focus();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        let _ = pinshot_platform::force_window_foreground(hwnd.0 as isize);
+        let _ = win.set_focus();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pinshot_platform::force_window_foreground(0);
+        let _ = win.set_focus();
+    }
 }
 
 /// Hides the capture overlay window without emitting `capture-session-cleared`,
@@ -585,12 +604,132 @@ pub fn update_pin_window_geometry(app: &AppHandle, meta: &PinWindowMeta) {
     if let Some(win) = app.get_webview_window(&meta.window_label) {
         if meta.collapsed {
             let _ = win.set_size(LogicalSize::new(220.0, 44.0));
+        } else if meta.thumbnail_mode {
+            let _ = win.set_size(LogicalSize::new(96.0, 96.0));
         } else {
             let _ = win.set_size(PhysicalSize::new(meta.width.max(80), meta.height.max(60)));
         }
         let _ = win.set_ignore_cursor_events(meta.click_through);
         let _ = app.emit("pin-updated", meta);
     }
+}
+
+/// Moves a pin window by `(dx, dy)` physical pixels for pixel-accurate semi-transparent alignment.
+pub fn nudge_pin_window_position(
+    app: &AppHandle,
+    window_label: &str,
+    dx: i32,
+    dy: i32,
+) -> Option<(i32, i32)> {
+    let win = app.get_webview_window(window_label)?;
+    let pos = win.outer_position().ok()?;
+    let nx = pos.x.saturating_add(dx);
+    let ny = pos.y.saturating_add(dy);
+    let _ = win.set_position(PhysicalPosition::new(nx, ny));
+    Some((nx, ny))
+}
+
+/// Opens (or focuses) the frameless always-on-top quick clipboard palette (`Ctrl+Shift+V`).
+pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
+    let exclude_self = app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.should_exclude_self_during_recording());
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_CLIPBOARD_POPUP) {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            app,
+            WINDOW_CLIPBOARD_POPUP,
+            WebviewUrl::App("index.html?view=clipboard".into()),
+        )
+        .title("瞬贴 PinShot 剪贴板")
+        .inner_size(CLIPBOARD_POPUP_LOGICAL_WIDTH, CLIPBOARD_POPUP_LOGICAL_HEIGHT)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(true)
+        .visible(false)
+        .center()
+        .build()
+        .map_err(|e| format!("failed to create clipboard popup window: {e}"))?
+    };
+
+    if exclude_self {
+        apply_window_capture_exclusion(&win, true);
+    }
+
+    let mut positioned = false;
+    if let Some((cx, cy)) = pinshot_platform::get_cursor_position_physical() {
+        if let Ok(monitors) = win.available_monitors() {
+            if let Some(mon) = monitors.into_iter().find(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                cx >= mp.x
+                    && cx < mp.x.saturating_add(ms.width as i32)
+                    && cy >= mp.y
+                    && cy < mp.y.saturating_add(ms.height as i32)
+            }) {
+                let scale = mon.scale_factor().max(0.5);
+                let mp = mon.position();
+                let ms = mon.size();
+                let pw = (CLIPBOARD_POPUP_LOGICAL_WIDTH * scale).round() as i32;
+                let ph = (CLIPBOARD_POPUP_LOGICAL_HEIGHT * scale).round() as i32;
+                let margin = (24.0 * scale).round() as i32;
+                let max_x = mp
+                    .x
+                    .saturating_add(ms.width as i32)
+                    .saturating_sub(pw.saturating_add(margin))
+                    .max(mp.x.saturating_add(margin));
+                let max_y = mp
+                    .y
+                    .saturating_add(ms.height as i32)
+                    .saturating_sub(ph.saturating_add(margin))
+                    .max(mp.y.saturating_add(margin));
+                let px = cx
+                    .saturating_sub(pw / 2)
+                    .clamp(mp.x.saturating_add(margin), max_x);
+                let py = cy
+                    .saturating_sub(ph / 4)
+                    .clamp(mp.y.saturating_add(margin), max_y);
+                let pos = PhysicalPosition::new(px, py);
+                let _ = win.set_position(pos);
+                let _ = win.set_size(LogicalSize::new(
+                    CLIPBOARD_POPUP_LOGICAL_WIDTH,
+                    CLIPBOARD_POPUP_LOGICAL_HEIGHT,
+                ));
+                let _ = win.set_position(pos);
+                positioned = true;
+            }
+        }
+    }
+    if !positioned {
+        let _ = win.center();
+    }
+    let _ = win.set_always_on_top(true);
+    let _ = win.show();
+    focus_window_foreground(&win);
+    let _ = app.emit("clipboard-popup-opened", true);
+    Ok(())
+}
+
+pub fn hide_clipboard_popup_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_CLIPBOARD_POPUP) {
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_clipboard_popup_window(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(WINDOW_CLIPBOARD_POPUP) {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            return Ok(false);
+        }
+    }
+    open_clipboard_popup_window(app)?;
+    Ok(true)
 }
 
 pub fn set_pin_window_click_through(app: &AppHandle, window_label: &str, enabled: bool) -> Result<(), String> {
@@ -1269,6 +1408,7 @@ mod tests {
             WINDOW_VIDEO_PREVIEW,
             WINDOW_OCR_RESULT,
             WINDOW_PAYWALL,
+            WINDOW_CLIPBOARD_POPUP,
             "",
         ] {
             assert!(

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     AnnotationHistory,
     TEXT_BG_PRESETS,
     clampTextEditorPosition,
     computeExportCropMapping,
+    computeOverlayCanvasMetrics,
     computeTextFontSize,
     constrainPointWithShift,
     exportAnnotatedSelectionRgba,
@@ -27,11 +29,15 @@
     completeCaptureRegionAction,
     completeColorPick,
     copyTextToClipboard,
+    focusOverlayWindow,
     frameUrl,
     getActiveCaptureSession,
     getAppSettings,
     getEntitlementStatus,
+    isTauriRuntime,
     listDisplays,
+    listHistory,
+    loadHistoryFrameIntoOverlay,
     openExternalUrl,
     openPaywall,
     resolveSaveTargetPath,
@@ -60,6 +66,7 @@
     type AppSettings,
     type AspectRatioPreset,
     type BeautifyConfig,
+    type CaptureHistoryItem,
     type CaptureSessionData,
     type ColorCopyFormat,
     type DisplayTargetInfo,
@@ -119,7 +126,11 @@
   let activeColor = $state('#EF4444');
   let strokeWidth = $state(4);
   let activeTextBg = $state<string>('transparent');
+  let shapeFilled = $state(false);
   let selectedAnnId = $state<string | null>(null);
+  let historyItems = $state<CaptureHistoryItem[]>([]);
+  let historyCursor = $state(-1);
+  let steppingHistory = $state(false);
   let dragAnnMode = $state<'none' | 'move' | 'handle'>('none');
   let dragAnnHandle = $state<HandleKind | null>(null);
   let dragAnnPrev = $state({ x: 0, y: 0 });
@@ -165,15 +176,31 @@
       : null;
     const el = textAreaEl;
     if (!draftKey || !el) return;
-    const rafId = requestAnimationFrame(() => {
+    const focusNow = (): void => {
       if (textDraft && textAreaEl === el) {
         window.focus();
-        el.focus();
+        el.focus({ preventScroll: true });
         const len = el.value.length;
         el.setSelectionRange(len, len);
       }
-    });
-    return () => cancelAnimationFrame(rafId);
+    };
+    void focusOverlayWindow();
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .setFocus()
+        .catch(() => {});
+    }
+    focusNow();
+    const rafId = requestAnimationFrame(focusNow);
+    const retryTimer = setTimeout(() => {
+      if (textDraft && textAreaEl === el && document.activeElement !== el) {
+        focusNow();
+      }
+    }, 55);
+    return () => {
+      cancelAnimationFrame(rafId);
+      clearTimeout(retryTimer);
+    };
   });
 
   // Panels & feedback
@@ -394,8 +421,25 @@
       viewportW = window.innerWidth;
       viewportH = window.innerHeight;
     }
-    const scale = next.scaleFactor > 0 ? next.scaleFactor : window.devicePixelRatio || 1;
-    dpr = scale;
+    const nativeDpr =
+      typeof window !== 'undefined' && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : next.scaleFactor > 0
+          ? next.scaleFactor
+          : 1;
+    dpr = nativeDpr;
+    if (!next.sessionId.startsWith('hist_nav_')) {
+      historyCursor = -1;
+      void listHistory()
+        .then((list) => {
+          if (!overlayDisposed) {
+            historyItems = list.filter(
+              (item) => item.kind === 'screenshot' || item.kind === 'long_screenshot'
+            );
+          }
+        })
+        .catch(() => {});
+    }
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -423,12 +467,22 @@
       }
       frameLoaded = true;
 
-      // Render local / re-annotate / window-pick images centered at natural aspect without stretching
-      if (next.mode === 're_annotate' || next.mode === 'window_pick') {
-        const fitted = computeCenteredStageRect(img.naturalWidth, img.naturalHeight, scale);
+      // Render local / re-annotate / window-pick images centered at natural aspect without stretching;
+      // Fullscreen captures align DPR strictly to physical bitmap / viewport ratio so preview is 1:1 crisp.
+      const isCenteredStage = next.mode === 're_annotate' || next.mode === 'window_pick';
+      if (isCenteredStage) {
+        const stageScale =
+          typeof window !== 'undefined' && window.devicePixelRatio > 0
+            ? window.devicePixelRatio
+            : next.scaleFactor > 0
+              ? next.scaleFactor
+              : 1;
+        dpr = stageScale;
+        const fitted = computeCenteredStageRect(img.naturalWidth, img.naturalHeight, stageScale);
         imageStageRect = fitted;
         selection = { ...fitted };
       } else {
+        dpr = img.naturalWidth / Math.max(1, viewportW);
         imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
       }
       redrawOverlay();
@@ -452,30 +506,47 @@
 
   function redrawOverlay(): void {
     if (!overlayCanvas || !baseCanvas || !frameLoaded) return;
-    const targetW = Math.max(1, Math.round(viewportW * dpr));
-    const targetH = Math.max(1, Math.round(viewportH * dpr));
-    if (overlayCanvas.width !== targetW || overlayCanvas.height !== targetH) {
-      overlayCanvas.width = targetW;
-      overlayCanvas.height = targetH;
+    const isFullscreenCapture =
+      !session || (session.mode !== 're_annotate' && session.mode !== 'window_pick');
+    const metrics = computeOverlayCanvasMetrics({
+      baseWidth: baseCanvas.width,
+      baseHeight: baseCanvas.height,
+      viewportWidth: viewportW,
+      viewportHeight: viewportH,
+      devicePixelRatio: dpr,
+      stageRect: imageStageRect,
+      isFullscreenCapture,
+    });
+    if (
+      overlayCanvas.width !== metrics.canvasWidth ||
+      overlayCanvas.height !== metrics.canvasHeight
+    ) {
+      overlayCanvas.width = metrics.canvasWidth;
+      overlayCanvas.height = metrics.canvasHeight;
     }
     const ctx = overlayCanvas.getContext('2d');
     if (!ctx) return;
 
     // Dark studio backdrop so centered local/window-pick images never stretch or show white edges
     ctx.fillStyle = '#0B1120';
-    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.fillRect(0, 0, metrics.canvasWidth, metrics.canvasHeight);
 
-    // Draw source bitmap strictly into its aspect-correct stage rectangle
+    // Pixel-exact 1:1 blit with imageSmoothingEnabled=false eliminates fractional-DPI preview blur;
+    // high-quality resampling is used only when genuinely downscaling oversized images in re_annotate.
+    ctx.imageSmoothingEnabled = !metrics.exactOneToOneBlit;
+    if (!metrics.exactOneToOneBlit) {
+      ctx.imageSmoothingQuality = 'high';
+    }
     ctx.drawImage(
       baseCanvas,
       0,
       0,
       baseCanvas.width,
       baseCanvas.height,
-      Math.round(imageStageRect.x * dpr),
-      Math.round(imageStageRect.y * dpr),
-      Math.round(imageStageRect.width * dpr),
-      Math.round(imageStageRect.height * dpr)
+      metrics.dstX,
+      metrics.dstY,
+      metrics.dstW,
+      metrics.dstH
     );
 
     // Draw all annotations + live draft (hide text item currently being re-edited to prevent ghost double text)
@@ -489,15 +560,16 @@
         allItems,
         viewportW,
         viewportH,
-        dpr,
+        metrics.scaleX,
         selectedAnnId,
-        activeTool === 'select'
+        activeTool === 'select',
+        metrics.scaleY
       );
     }
 
     // Dim scrim outside selection (or full dim before selection unless Eyedropper)
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(metrics.scaleX, metrics.scaleY);
 
     if (!isEyedropper) {
       if (selection && selection.width > 1 && selection.height > 1) {
@@ -551,6 +623,21 @@
           ctx.fillRect(hoveredSnapRect.x, hoveredSnapRect.y, hoveredSnapRect.width, hoveredSnapRect.height);
           ctx.strokeRect(hoveredSnapRect.x, hoveredSnapRect.y, hoveredSnapRect.width, hoveredSnapRect.height);
         }
+
+        // Crisp pixel-alignment crosshair guides before selection
+        if (!selecting && settings.showCrosshairGuides && cursorX > 0 && cursorY > 0) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(0, Math.round(cursorY) + 0.5);
+          ctx.lineTo(viewportW, Math.round(cursorY) + 0.5);
+          ctx.moveTo(Math.round(cursorX) + 0.5, 0);
+          ctx.lineTo(Math.round(cursorX) + 0.5, viewportH);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
     }
 
@@ -573,6 +660,9 @@
     void beautifyConfig;
     void isPro;
     void frameLoaded;
+    void cursorX;
+    void cursorY;
+    void settings.showCrosshairGuides;
     scheduleRedraw();
   });
 
@@ -584,8 +674,15 @@
       viewportW = window.innerWidth;
       viewportH = window.innerHeight;
       if (session && (session.mode === 're_annotate' || session.mode === 'window_pick') && baseCanvas && frameLoaded) {
+        dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : session.scaleFactor || 1;
         imageStageRect = computeCenteredStageRect(baseCanvas.width, baseCanvas.height, dpr);
       } else {
+        dpr =
+          baseCanvas && frameLoaded
+            ? baseCanvas.width / Math.max(1, viewportW)
+            : window.devicePixelRatio > 0
+              ? window.devicePixelRatio
+              : dpr;
         imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
       }
       scheduleRedraw();
@@ -910,7 +1007,12 @@
     }
 
     // Left-click outside existing selection starts a fresh selection immediately
+    // (Guard: in text annotation mode, prevent accidental misclick near the edge from wiping annotations!)
     if (!isInsideSelection(x, y)) {
+      if (activeTool === 'text') {
+        showNotice('请在选区内部点击输入文字标注（按 Esc 可退出文字工具）');
+        return;
+      }
       selectedAnnId = null;
       showBeautifyPanel = false;
       qrOverlay = null;
@@ -960,10 +1062,12 @@
           const existing = annotations.find((it) => it.id === hit.itemId);
           if (existing && existing.tool === 'text') {
             openExistingTextForEdit(existing);
+            void focusOverlayWindow();
             return;
           }
         }
         textDraft = { x, y, value: '', editingId: null };
+        void focusOverlayWindow();
         return;
       }
 
@@ -997,6 +1101,7 @@
         endX: x,
         endY: y,
         points: activeTool === 'pen' || activeTool === 'highlight' ? [{ x, y }] : [],
+        filled: activeTool === 'rect' || activeTool === 'ellipse' ? shapeFilled : undefined,
       };
       return;
     }
@@ -1283,6 +1388,64 @@
     strokeWidth = preset.strokeWidth;
     if (tool === 'text') {
       activeTextBg = normalizeTextBackgroundColor(preset.backgroundColor);
+      void focusOverlayWindow();
+      showNotice('文字标注模式：在选区内点击即可输入（Enter 确认 · Shift+Enter 换行）');
+    }
+  }
+
+  function handleToggleShapeFilled(): void {
+    shapeFilled = !shapeFilled;
+    if (!textDraft && selectedAnnId && activeTool === 'select') {
+      commitAnnotations(
+        annotations.map((it) =>
+          it.id === selectedAnnId && (it.tool === 'rect' || it.tool === 'ellipse')
+            ? { ...it, filled: shapeFilled }
+            : it
+        )
+      );
+    }
+    showNotice(shapeFilled ? '图形样式：半透明实心填充' : '图形样式：空心边框');
+  }
+
+  function handleClearAllAnnotations(): void {
+    if (textDraft) cancelTextDraft();
+    if (annotations.length === 0) return;
+    commitAnnotations([]);
+    selectedAnnId = null;
+    showNotice('已清空全部标注（Ctrl+Z 可撤销）');
+  }
+
+  async function stepCaptureHistory(delta: -1 | 1): Promise<void> {
+    if (steppingHistory || actionBusy || historyItems.length === 0) {
+      if (historyItems.length === 0) {
+        showNotice('暂无可回溯的历史截图记录');
+      }
+      return;
+    }
+    const nextIdx =
+      historyCursor < 0
+        ? delta < 0
+          ? 0
+          : -1
+        : historyCursor - delta;
+    if (nextIdx < 0 || nextIdx >= historyItems.length) {
+      showNotice(nextIdx < 0 ? '已是最新一张截图' : '已到达最早一条历史截图');
+      return;
+    }
+    const target = historyItems[nextIdx];
+    if (!target) return;
+    steppingHistory = true;
+    try {
+      const nextSession = await loadHistoryFrameIntoOverlay(target.id);
+      historyCursor = nextIdx;
+      if (nextSession && nextSession.sessionId !== session?.sessionId) {
+        loadSessionFrame(nextSession);
+      }
+      showNotice(`历史回溯 ${nextIdx + 1}/${historyItems.length} · ${target.title}`);
+    } catch (err) {
+      showNotice(`载入历史截图失败：${String(err)}`);
+    } finally {
+      steppingHistory = false;
     }
   }
 
@@ -1396,8 +1559,8 @@
       const pixelRect: RectArea = {
         x: Math.round(selection.x * dpr),
         y: Math.round(selection.y * dpr),
-        width: Math.round(selection.width * dpr),
-        height: Math.round(selection.height * dpr),
+        width: cropRect.width,
+        height: cropRect.height,
       };
       const useBeautify = showBeautifyPanel && isPro;
       const canvasWatermark: WatermarkConfig | undefined =
@@ -1795,7 +1958,10 @@
     if (e.isComposing || e.keyCode === 229) return;
 
     if (textDraft) {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if (
+        ((e.ctrlKey || e.metaKey) && e.key === 'Enter') ||
+        (e.key === 'Enter' && !e.shiftKey && !e.altKey)
+      ) {
         e.preventDefault();
         commitTextDraft();
       } else if (e.key === 'Escape') {
@@ -1918,6 +2084,12 @@
       }
     }
 
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'Delete' || e.key === 'Backspace')) {
+      e.preventDefault();
+      handleClearAllAnnotations();
+      return;
+    }
+
     if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnId) {
       e.preventDefault();
       commitAnnotations(annotations.filter((it) => it.id !== selectedAnnId));
@@ -1925,16 +2097,28 @@
       return;
     }
 
-    // 1px / 10px arrow-key nudge in Eyedropper mode for pixel-exact color picking
-    if (isEyedropper && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    // 1px / 10px keyboard cursor nudge before selection (or in Eyedropper) via Arrows or W/A/S/D
+    if (
+      (isEyedropper || !selection) &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) ||
+        ['w', 'a', 's', 'd'].includes(k))
+    ) {
       e.preventDefault();
       flushPendingMouseMove();
       const step = e.shiftKey ? 10 : 1;
-      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
-      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      const dx =
+        e.key === 'ArrowLeft' || k === 'a' ? -step : e.key === 'ArrowRight' || k === 'd' ? step : 0;
+      const dy =
+        e.key === 'ArrowUp' || k === 'w' ? -step : e.key === 'ArrowDown' || k === 's' ? step : 0;
       cursorX = Math.max(0, Math.min(viewportW - 1, cursorX + dx));
       cursorY = Math.max(0, Math.min(viewportH - 1, cursorY + dy));
       sampleColorAt(cursorX, cursorY);
+      if (!selection && !isEyedropper) {
+        hoveredSnapRect = findSnapCandidate(cursorX, cursorY);
+      }
       return;
     }
 
@@ -1967,21 +2151,43 @@
       }
     }
 
-    // 1px / 10px arrow-key nudge on active selection
+    // Pixel-precision selection adjustment:
+    // - Arrows: move selection (1px / Shift 10px)
+    // - Ctrl+Arrows: expand/shrink right & bottom edge (1px / Shift 10px)
+    // - Alt+Arrows: expand/shrink left & top edge (1px / Shift 10px)
     if (selection && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
       e.preventDefault();
       const step = e.shiftKey ? 10 : 1;
       const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
       const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
-      selection = {
-        ...selection,
-        x: Math.max(0, Math.min(viewportW - selection.width, selection.x + dx)),
-        y: Math.max(0, Math.min(viewportH - selection.height, selection.y + dy)),
-      };
+      if (e.ctrlKey || e.metaKey) {
+        const nextW = Math.max(16, Math.min(viewportW - selection.x, selection.width + dx));
+        const nextH = Math.max(16, Math.min(viewportH - selection.y, selection.height + dy));
+        selection = { ...selection, width: nextW, height: nextH };
+      } else if (e.altKey) {
+        const right = selection.x + selection.width;
+        const bottom = selection.y + selection.height;
+        const nextX = Math.max(0, Math.min(right - 16, selection.x + dx));
+        const nextY = Math.max(0, Math.min(bottom - 16, selection.y + dy));
+        selection = { x: nextX, y: nextY, width: right - nextX, height: bottom - nextY };
+      } else {
+        selection = {
+          ...selection,
+          x: Math.max(0, Math.min(viewportW - selection.width, selection.x + dx)),
+          y: Math.max(0, Math.min(viewportH - selection.height, selection.y + dy)),
+        };
+      }
       return;
     }
 
     if (e.ctrlKey || e.metaKey || e.altKey) {
+      return;
+    }
+
+    // `,` / `.` quick capture history replay inside overlay
+    if ((e.key === ',' || e.key === '.') && !isEyedropper && !isRecordMode) {
+      e.preventDefault();
+      void stepCaptureHistory(e.key === ',' ? -1 : 1);
       return;
     }
 
@@ -1990,6 +2196,14 @@
       sampleColorAt(cursorX, cursorY);
       const val = formatColorValue(cursorSample, eyedropperFormat);
       void copyTextToClipboard(val).then(() => showNotice(`已复制色值 ${val}`));
+    } else if (k === 'f') {
+      if (selection && (activeTool === 'rect' || activeTool === 'ellipse')) {
+        e.preventDefault();
+        handleToggleShapeFilled();
+      } else {
+        e.preventDefault();
+        cycleEyedropperFormat();
+      }
     } else if (isEyedropper || isRecordMode) {
       return;
     } else if (k === 'p' && selection) {
@@ -2043,7 +2257,8 @@
   <canvas
     bind:this={overlayCanvas}
     class="stage-canvas"
-    class:crosshair={!selection || activeTool !== 'select'}
+    class:crosshair={!selection || (activeTool !== 'select' && activeTool !== 'text')}
+    class:text-cursor={Boolean(selection) && activeTool === 'text'}
     onmousedown={handleCanvasMouseDown}
     ondblclick={handleCanvasDoubleClick}
   ></canvas>
@@ -2078,6 +2293,31 @@
           <span class="mon-single mono">
             🖥 当前显示器 · {session.screenWidthPx}×{session.screenHeightPx}
           </span>
+        {/if}
+        {#if historyItems.length > 0 && !isEyedropper && !isRecordMode}
+          <span class="mon-hint mono">|</span>
+          <button
+            type="button"
+            class="mon-btn"
+            disabled={steppingHistory}
+            title="回溯上一张历史截图 (,)"
+            aria-label="回溯上一张历史截图"
+            onclick={() => stepCaptureHistory(-1)}
+          >
+            ◀ 上一张 (,)
+          </button>
+          {#if historyCursor >= 0}
+            <button
+              type="button"
+              class="mon-btn"
+              disabled={steppingHistory}
+              title="切换下一张历史截图 (.)"
+              aria-label="切换下一张历史截图"
+              onclick={() => stepCaptureHistory(1)}
+            >
+              下一张 (.) ▶
+            </button>
+          {/if}
         {/if}
       </div>
 
@@ -2321,6 +2561,9 @@
         {strokeWidth}
         textBgColor={toolbarTextBgColor}
         showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}
+        {shapeFilled}
+        showShapeFillControl={activeTool === 'rect' || activeTool === 'ellipse'}
+        annotationsCount={annotations.length}
         {canUndo}
         {canRedo}
         {isPro}
@@ -2333,6 +2576,8 @@
         onSelectColor={handleSelectColor}
         onSelectStroke={handleSelectStroke}
         onSelectTextBg={handleSelectTextBg}
+        onToggleShapeFilled={handleToggleShapeFilled}
+        onClearAnnotations={handleClearAllAnnotations}
         onUndo={undoAnnotations}
         onRedo={redoAnnotations}
         onSmartRedact={handleSmartRedact}
@@ -2408,16 +2653,19 @@
         class:transparent-mode={textEditorIsTransparent}
         class:light-bg={textEditorLightBg}
         style:color={activeColor}
-        style:background={textEditorIsTransparent ? 'transparent' : activeTextBg}
+        style:background={textEditorIsTransparent ? 'rgba(15, 23, 42, 0.04)' : activeTextBg}
         style:font-size="{textEditorFontSize}px"
         style:text-shadow={textEditorShadow}
         rows={2}
         bind:value={textDraft.value}
-        placeholder="输入标注文字…"
+        placeholder="输入标注文字（Enter 确认 · Shift+Enter 换行）…"
         aria-label="输入截图文字标注内容"
         onkeydown={(e) => {
           if (e.isComposing || e.keyCode === 229) return;
-          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          if (
+            ((e.ctrlKey || e.metaKey) && e.key === 'Enter') ||
+            (e.key === 'Enter' && !e.shiftKey && !e.altKey)
+          ) {
             e.preventDefault();
             e.stopPropagation();
             commitTextDraft();
@@ -2448,6 +2696,7 @@
             ></button>
           {/each}
         </div>
+        <span class="inline-text-hint">Enter 确认 · Shift+Enter 换行</span>
         <div class="inline-text-btns">
           <button
             type="button"
@@ -2465,7 +2714,7 @@
           <button
             type="button"
             class="inline-text-btn confirm"
-            title="确认 (Ctrl+Enter)"
+            title="确认 (Enter / Ctrl+Enter)"
             aria-label="确认添加文字标注"
             onmousedown={(e) => {
               e.preventDefault();
@@ -2569,6 +2818,10 @@
     cursor: crosshair;
   }
 
+  .stage-canvas.text-cursor {
+    cursor: text;
+  }
+
   .dim-pill {
     position: fixed;
     z-index: 45;
@@ -2659,9 +2912,16 @@
   }
 
   .inline-text.transparent-mode {
-    background: transparent;
+    background: rgba(15, 23, 42, 0.04);
     border: 1.5px dashed #38bdf8;
-    box-shadow: none;
+    box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.35);
+    caret-color: #38bdf8;
+  }
+
+  .inline-text-hint {
+    font-size: 10px;
+    color: #94a3b8;
+    white-space: nowrap;
   }
 
   .inline-text.light-bg {

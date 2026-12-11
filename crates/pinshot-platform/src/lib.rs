@@ -111,6 +111,42 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool
     }
 }
 
+/// Activates and brings a native window (or application on macOS) into OS keyboard foreground
+/// so inline text editing and IME work reliably after global hotkey capture.
+pub fn force_window_foreground(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::force_window_foreground(hwnd_raw)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hwnd_raw;
+        macos::activate_app_foreground()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Returns an OS-native monotonic clipboard change counter without opening/locking the clipboard,
+/// or `None` on platforms that do not expose a cheap sequence counter.
+pub fn clipboard_change_token() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::clipboard_change_token()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::clipboard_change_token()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Reads the OS-native machine identifier (never stored or transmitted raw).
 pub fn raw_os_machine_id() -> Option<String> {
     #[cfg(target_os = "windows")]

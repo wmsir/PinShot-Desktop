@@ -376,6 +376,7 @@ pub fn is_pinshot_internal_chrome_title(title: &str) -> bool {
         || title.contains("录制区域边框")
         || title.contains("录屏控制栏")
         || title.contains("滚动长截图")
+        || title.contains("剪贴板")
 }
 
 /// Selects the display ID containing a CoreGraphics logical cursor point `(lx, ly)` by projecting

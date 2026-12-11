@@ -108,6 +108,24 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('upload_history_item');
     expect(invoked).toContain('upload_capture_region');
     expect(invoked).toContain('upload_capture_binary');
+    // v1.4.1 Preview Crispness, Native Text Focus, Delayed Capture, History Replay, Pin Nudge & Clipboard Manager
+    expect(invoked).toContain('focus_overlay_window');
+    expect(invoked).toContain('start_delayed_capture');
+    expect(invoked).toContain('load_history_frame_into_overlay');
+    expect(invoked).toContain('nudge_pin_position');
+    expect(invoked).toContain('list_clipboard_entries');
+    expect(invoked).toContain('get_clipboard_status');
+    expect(invoked).toContain('set_clipboard_paused');
+    expect(invoked).toContain('copy_clipboard_entry');
+    expect(invoked).toContain('pin_clipboard_entry');
+    expect(invoked).toContain('re_annotate_clipboard_entry');
+    expect(invoked).toContain('toggle_clipboard_entry_pinned');
+    expect(invoked).toContain('update_clipboard_entry_note');
+    expect(invoked).toContain('add_manual_clipboard_snippet');
+    expect(invoked).toContain('delete_clipboard_entry');
+    expect(invoked).toContain('clear_clipboard_entries');
+    expect(invoked).toContain('open_clipboard_popup');
+    expect(invoked).toContain('close_clipboard_popup');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -165,7 +183,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.4.0');
+    expect(APP_VERSION).toBe('1.4.1');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -265,17 +283,23 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 
-  it('defines all 11 v1.1.1 default hotkeys including separate fullscreen & region recording shortcuts', () => {
+  it('defines all 14 default hotkeys including delayed capture, toggle all pins, and clipboard history', () => {
     const defaults = createDefaultAppSettings().hotkeys;
-    expect(DEFAULT_HOTKEYS).toHaveLength(11);
-    expect(defaults).toHaveLength(11);
+    expect(DEFAULT_HOTKEYS).toHaveLength(14);
+    expect(defaults).toHaveLength(14);
 
     const recordFull = defaults.find((h) => h.action === 'record_screen');
     const recordRegion = defaults.find((h) => h.action === 'record_region');
+    const delayCap = defaults.find((h) => h.action === 'delay_capture');
+    const togglePins = defaults.find((h) => h.action === 'toggle_all_pins');
+    const cbHist = defaults.find((h) => h.action === 'clipboard_history');
     expect(recordFull?.shortcut).toBe('CommandOrControl+Shift+R');
     expect(recordFull?.label).toBe('全屏录屏（开始/停止）');
     expect(recordRegion?.shortcut).toBe('Alt+Shift+R');
     expect(recordRegion?.label).toBe('区域录屏');
+    expect(delayCap?.shortcut).toBe('CommandOrControl+F1');
+    expect(togglePins?.shortcut).toBe('Shift+F3');
+    expect(cbHist?.shortcut).toBe('CommandOrControl+Shift+V');
   });
 
   it('keeps consumer purchase & paywall surfaces free of cryptographic/protocol jargon', () => {

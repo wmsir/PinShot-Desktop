@@ -1,14 +1,17 @@
 use pinshot_core::{
-    analyze_scroll_frame, compose_scroll_rgba, default_hotkeys, evaluate_trial_record,
-    is_feature_unlocked, mask_sensitive_id, resolve_entitlement, start_new_trial,
-    verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
-    ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile, GifRecordingState,
-    HotkeyBinding, HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData, PinGroupInfo,
-    PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData, RecordingState, RectArea,
-    ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord, TrialStatus, VideoExportSession,
-    DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
-    DEFAULT_PIN_GROUP_ID, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK,
-    SCROLL_STATUS_STATIC,
+    analyze_scroll_frame, clamp_clipboard_max_items, classify_clipboard_text, compose_scroll_rgba,
+    compute_clipboard_rgba_hash, compute_clipboard_text_hash, default_hotkeys,
+    evaluate_trial_record, is_feature_unlocked, make_clipboard_preview, mask_sensitive_id,
+    resolve_entitlement, start_new_trial, upsert_clipboard_entry, verify_license_token,
+    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ClipboardEntry,
+    ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile,
+    GifRecordingState, HotkeyBinding, HotkeyRegistrationReport, LocalFunnelMetrics, OcrResultData,
+    PinGroupInfo, PinWindowMeta, PrivacyConsentState, ProFeatureKey, QrScanResultData,
+    RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus, StoredTrialRecord,
+    TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY,
+    DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
+    MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
+    SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
@@ -523,6 +526,9 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub privacy_consent: Mutex<PrivacyConsentState>,
     pub history: Mutex<Vec<CaptureHistoryItem>>,
+    pub clipboard_entries: Mutex<Vec<ClipboardEntry>>,
+    pub clipboard_paused: AtomicBool,
+    pub clipboard_last_hash: Mutex<Option<String>>,
     pub color_swatches: Mutex<Vec<ColorSwatchItem>>,
     pub funnel_metrics: Mutex<LocalFunnelMetrics>,
     pub active_ocr: Mutex<Option<OcrResultData>>,
@@ -545,7 +551,7 @@ pub struct AppState {
 impl AppState {
     pub fn initialize(app_data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
-        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp"] {
+        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp", "clipboard"] {
             let _ = fs::create_dir_all(app_data_dir.join(sub));
         }
 
@@ -584,6 +590,8 @@ impl AppState {
         }
         let color_swatches: Vec<ColorSwatchItem> =
             load_json_or_default(&app_data_dir.join("swatches.json"));
+        let clipboard_entries: Vec<ClipboardEntry> =
+            load_json_or_default(&app_data_dir.join("clipboard.json"));
         let funnel_metrics: LocalFunnelMetrics =
             load_json_or_default(&app_data_dir.join("funnel.json"));
 
@@ -620,6 +628,9 @@ impl AppState {
             settings: Mutex::new(settings),
             privacy_consent: Mutex::new(privacy_consent),
             history: Mutex::new(history),
+            clipboard_entries: Mutex::new(clipboard_entries),
+            clipboard_paused: AtomicBool::new(false),
+            clipboard_last_hash: Mutex::new(None),
             color_swatches: Mutex::new(color_swatches),
             funnel_metrics: Mutex::new(funnel_metrics),
             active_ocr: Mutex::new(None),
@@ -679,6 +690,191 @@ impl AppState {
 
     pub fn persist_history(&self, items: &[CaptureHistoryItem]) {
         save_json_atomic(&self.app_data_dir.join("history.json"), items);
+    }
+
+    pub fn persist_clipboard_entries(&self, entries: &[ClipboardEntry]) {
+        save_json_atomic(&self.app_data_dir.join("clipboard.json"), entries);
+    }
+
+    pub fn ingest_clipboard_text(
+        &self,
+        raw_text: String,
+        note: String,
+        pinned: bool,
+    ) -> Option<ClipboardEntry> {
+        if raw_text.trim().is_empty() {
+            return None;
+        }
+        let text: String = raw_text.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+        let (kind, color_hex) = classify_clipboard_text(&text);
+        let hash = compute_clipboard_text_hash(&text);
+        let now = now_epoch_ms();
+        let incoming = ClipboardEntry {
+            id: format!("cb_{}", uuid::Uuid::new_v4().simple()),
+            kind,
+            content_hash: hash.clone(),
+            preview_text: make_clipboard_preview(&text, CLIPBOARD_PREVIEW_CHARS),
+            byte_size: text.len() as u64,
+            char_count: text.chars().count(),
+            line_count: text.lines().count().max(1),
+            text_content: text,
+            image_path: None,
+            frame_id: String::new(),
+            image_width: 0,
+            image_height: 0,
+            color_hex,
+            pinned,
+            note: note.trim().to_string(),
+            created_at: now,
+            updated_at: now,
+            copy_count: 1,
+        };
+
+        let max_items = self
+            .settings
+            .lock()
+            .map(|s| clamp_clipboard_max_items(s.clipboard_max_items as usize))
+            .unwrap_or(pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS);
+
+        let (result, evicted) = {
+            let mut guard = self
+                .clipboard_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
+            let snapshot = guard.clone();
+            let top = guard.first().cloned();
+            self.persist_clipboard_entries(&snapshot);
+            (top, evicted)
+        };
+
+        for old in evicted {
+            if let Some(path) = old.image_path {
+                if !path.is_empty() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        if let Ok(mut last) = self.clipboard_last_hash.lock() {
+            *last = Some(hash);
+        }
+        result
+    }
+
+    pub fn ingest_clipboard_image(&self, frame: &RgbaFrame) -> Option<ClipboardEntry> {
+        if frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let hash = compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba);
+        let existing_file: Option<(String, String, u64)> = self
+            .clipboard_entries
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .iter()
+                    .find(|e| e.content_hash == hash)
+                    .and_then(|e| {
+                        let p = e.image_path.as_deref()?;
+                        if Path::new(p).is_file() {
+                            Some((e.id.clone(), p.to_string(), e.byte_size))
+                        } else {
+                            None
+                        }
+                    })
+            });
+
+        let (id, image_path, byte_size) = if let Some((eid, epath, esize)) = existing_file {
+            (eid, epath, esize)
+        } else {
+            let new_id = format!("cb_{}", uuid::Uuid::new_v4().simple());
+            let path = self.app_data_dir.join("clipboard").join(format!("{new_id}.png"));
+            let png = encode_rgba_png_fast(frame).ok()?;
+            fs::write(&path, &png).ok()?;
+            (new_id, path.to_string_lossy().into_owned(), png.len() as u64)
+        };
+
+        let now = now_epoch_ms();
+        let incoming = ClipboardEntry {
+            id: id.clone(),
+            kind: ClipboardItemKind::Image,
+            content_hash: hash.clone(),
+            text_content: String::new(),
+            preview_text: format!("图片 {}×{}", frame.width, frame.height),
+            image_path: Some(image_path),
+            frame_id: id,
+            image_width: frame.width,
+            image_height: frame.height,
+            byte_size,
+            char_count: 0,
+            line_count: 0,
+            color_hex: None,
+            pinned: false,
+            note: String::new(),
+            created_at: now,
+            updated_at: now,
+            copy_count: 1,
+        };
+
+        let max_items = self
+            .settings
+            .lock()
+            .map(|s| clamp_clipboard_max_items(s.clipboard_max_items as usize))
+            .unwrap_or(pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS);
+
+        let (result, evicted) = {
+            let mut guard = self
+                .clipboard_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
+            let snapshot = guard.clone();
+            let top = guard.first().cloned();
+            self.persist_clipboard_entries(&snapshot);
+            (top, evicted)
+        };
+
+        for old in evicted {
+            if let Some(path) = old.image_path {
+                if !path.is_empty() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        if let Ok(mut last) = self.clipboard_last_hash.lock() {
+            *last = Some(hash);
+        }
+        result
+    }
+
+    /// Resolves persisted clipboard image bytes on disk for `pinshot://localhost/frame/<cb_id>`.
+    pub fn resolve_clipboard_media_bytes(&self, frame_id: &str) -> Option<(Vec<u8>, &'static str)> {
+        let image_path = {
+            let guard = self.clipboard_entries.lock().ok()?;
+            let entry = guard
+                .iter()
+                .find(|e| e.frame_id == frame_id || e.id == frame_id)?;
+            entry.image_path.clone()?
+        };
+        if image_path.trim().is_empty() {
+            return None;
+        }
+        let bytes = fs::read(&image_path).ok()?;
+        Some((bytes, "image/png"))
+    }
+
+    pub fn load_clipboard_frame(&self, entry_id: &str) -> Option<RgbaFrame> {
+        let image_path = {
+            let guard = self.clipboard_entries.lock().ok()?;
+            let entry = guard
+                .iter()
+                .find(|e| e.id == entry_id || e.frame_id == entry_id)?;
+            entry.image_path.clone()?
+        };
+        if image_path.trim().is_empty() {
+            return None;
+        }
+        decode_image_file(Path::new(&image_path)).ok()
     }
 
     pub fn persist_pin_groups(&self, groups: &[PinGroupInfo]) {
@@ -893,8 +1089,17 @@ impl AppState {
                 }
             }
         }
+        if let Ok(entries) = self.clipboard_entries.lock() {
+            for item in entries.iter() {
+                if let Some(path) = &item.image_path {
+                    if !path.is_empty() {
+                        live_paths.insert(path.clone());
+                    }
+                }
+            }
+        }
         let mut removed = 0u32;
-        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp"] {
+        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp", "clipboard"] {
             let dir = self.app_data_dir.join(sub);
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -1558,7 +1763,7 @@ mod tests {
         ));
         fs::create_dir_all(&base).expect("mkdir");
 
-        // Legacy v1.0.2 settings.json containing only the original 9 hotkeys (missing RepeatLastCapture & RecordRegion)
+        // Legacy v1.0.2 settings.json containing only the original 9 hotkeys (missing newer defaults)
         let mut legacy_hotkeys: Vec<HotkeyBinding> = default_hotkeys()
             .into_iter()
             .filter(|h| {
@@ -1566,11 +1771,14 @@ mod tests {
                     h.action,
                     pinshot_core::HotkeyAction::RepeatLastCapture
                         | pinshot_core::HotkeyAction::RecordRegion
+                        | pinshot_core::HotkeyAction::DelayCapture
+                        | pinshot_core::HotkeyAction::ToggleAllPins
+                        | pinshot_core::HotkeyAction::ClipboardHistory
                 )
             })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
-        assert_eq!(default_hotkeys().len(), 11);
+        assert_eq!(default_hotkeys().len(), 14);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()
@@ -1661,6 +1869,41 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty(), "must not leave .tmp artifacts");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clipboard_entries_persist_resolve_media_and_survive_orphan_pruning() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_cb_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::initialize(base.clone());
+        let txt = state
+            .ingest_clipboard_text("#2563EB".to_string(), "主色".to_string(), true)
+            .expect("color entry");
+        assert_eq!(txt.kind, ClipboardItemKind::Color);
+        assert_eq!(txt.color_hex.as_deref(), Some("#2563EB"));
+
+        let sample_frame = RgbaFrame::new(4, 3, [20u8, 80, 200, 255].repeat(12)).expect("frame");
+        let img = state.ingest_clipboard_image(&sample_frame).expect("img entry");
+        assert_eq!(img.kind, ClipboardItemKind::Image);
+        assert_eq!(img.image_width, 4);
+        assert_eq!(img.image_height, 3);
+
+        drop(state);
+        let restarted = AppState::initialize(base.clone());
+        let (png_bytes, mime) = restarted
+            .resolve_clipboard_media_bytes(&img.frame_id)
+            .expect("persisted clipboard image bytes");
+        assert_eq!(mime, "image/png");
+        assert!(png_bytes.starts_with(b"\x89PNG"));
+        let decoded = restarted
+            .load_clipboard_frame(&img.id)
+            .expect("decoded clipboard frame");
+        assert_eq!(decoded.width, 4);
+        assert_eq!(decoded.height, 3);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -15,6 +15,7 @@
   import PaywallView from './views/PaywallView.svelte';
   import ToastView from './views/ToastView.svelte';
   import RecordingBorderView from './views/RecordingBorderView.svelte';
+  import ClipboardPopupView from './views/ClipboardPopupView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -80,6 +81,8 @@
   <ToastView />
 {:else if activeView === 'recording-border'}
   <RecordingBorderView />
+{:else if activeView === 'clipboard'}
+  <ClipboardPopupView />
 {:else}
   <DashboardView />
 {/if}

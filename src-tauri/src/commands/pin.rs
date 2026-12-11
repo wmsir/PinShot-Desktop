@@ -63,7 +63,10 @@ pub fn create_and_open_pin(
         click_through: false,
         rotation_deg: 0,
         flip_horizontal: false,
+        flip_vertical: false,
         grayscale: false,
+        thumbnail_mode: false,
+        locked: false,
         is_text_card,
         card_text,
     };
@@ -314,8 +317,11 @@ pub async fn update_pin_transform(
     opacity: Option<f64>,
     rotation_deg: Option<i32>,
     flip_horizontal: Option<bool>,
+    flip_vertical: Option<bool>,
     grayscale: Option<bool>,
     collapsed: Option<bool>,
+    thumbnail_mode: Option<bool>,
+    locked: Option<bool>,
 ) -> Result<PinWindowMeta, String> {
     let updated = {
         let mut pins = state
@@ -327,39 +333,100 @@ pub async fn update_pin_transform(
             .find(|p| p.pin_id == pin_id)
             .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
 
-        if let Some(rot) = rotation_deg {
-            meta.rotation_deg = rot.rem_euclid(360);
+        if let Some(lk) = locked {
+            meta.locked = lk;
         }
-        if let Some(s) = scale {
-            meta.scale = s.clamp(0.2, 4.0);
-        }
-        if scale.is_some() || rotation_deg.is_some() {
-            let (tw, th) = compute_pin_dimensions(
-                meta.original_width,
-                meta.original_height,
-                meta.scale,
-                meta.rotation_deg,
-            );
-            meta.width = tw;
-            meta.height = th;
+        if !meta.locked {
+            if let Some(rot) = rotation_deg {
+                meta.rotation_deg = rot.rem_euclid(360);
+            }
+            if let Some(s) = scale {
+                meta.scale = s.clamp(0.2, 4.0);
+            }
+            if scale.is_some() || rotation_deg.is_some() {
+                let (tw, th) = compute_pin_dimensions(
+                    meta.original_width,
+                    meta.original_height,
+                    meta.scale,
+                    meta.rotation_deg,
+                );
+                meta.width = tw;
+                meta.height = th;
+            }
+            if let Some(flip) = flip_horizontal {
+                meta.flip_horizontal = flip;
+            }
+            if let Some(flip_v) = flip_vertical {
+                meta.flip_vertical = flip_v;
+            }
         }
         if let Some(op) = opacity {
             meta.opacity = op.clamp(0.2, 1.0);
         }
-        if let Some(flip) = flip_horizontal {
-            meta.flip_horizontal = flip;
-        }
         if let Some(gray) = grayscale {
             meta.grayscale = gray;
         }
+        if let Some(thumb) = thumbnail_mode {
+            meta.thumbnail_mode = thumb;
+            if thumb {
+                meta.collapsed = false;
+            }
+        }
         if let Some(col) = collapsed {
             meta.collapsed = col;
+            if col {
+                meta.thumbnail_mode = false;
+            }
         }
         meta.clone()
     };
 
     windows::update_pin_window_geometry(&app, &updated);
     let _ = app.emit("pins-updated", true);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn nudge_pin_position(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+    dx: i32,
+    dy: i32,
+) -> Result<PinWindowMeta, String> {
+    let clamped_dx = dx.clamp(-200, 200);
+    let clamped_dy = dy.clamp(-200, 200);
+    let meta = state
+        .pins
+        .lock()
+        .map_err(|_| "pins lock poisoned".to_string())?
+        .iter()
+        .find(|p| p.pin_id == pin_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
+
+    if meta.locked {
+        return Ok(meta);
+    }
+
+    let next_pos =
+        windows::nudge_pin_window_position(&app, &meta.window_label, clamped_dx, clamped_dy);
+    let updated = {
+        let mut pins = state
+            .pins
+            .lock()
+            .map_err(|_| "pins lock poisoned".to_string())?;
+        let item = pins
+            .iter_mut()
+            .find(|p| p.pin_id == pin_id)
+            .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
+        if let Some((nx, ny)) = next_pos {
+            item.x = nx;
+            item.y = ny;
+        }
+        item.clone()
+    };
+    let _ = app.emit("pin-updated", &updated);
     Ok(updated)
 }
 

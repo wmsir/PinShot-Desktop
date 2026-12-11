@@ -1,4 +1,5 @@
 pub mod beautifier;
+pub mod clipboard_store;
 pub mod filename;
 pub mod gif_encoder;
 pub mod guide_export;
@@ -17,6 +18,13 @@ pub use beautifier::{
     compute_beautify_layout, compute_multi_stitch_layout, render_beautified_rgba,
     stitch_rgba_frames, BeautifyLayout, MultiStitchLayout, StitchImageSize, StitchPlacement,
     MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
+};
+pub use clipboard_store::{
+    clamp_clipboard_max_items, classify_clipboard_text, compute_clipboard_rgba_hash,
+    compute_clipboard_text_hash, detect_color_hex_from_text, filter_clipboard_entries,
+    make_clipboard_preview, prune_clipboard_entries, upsert_clipboard_entry,
+    CLIPBOARD_PREVIEW_CHARS, DEFAULT_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_MAX_ITEMS,
+    MAX_CLIPBOARD_TEXT_CHARS, MIN_CLIPBOARD_MAX_ITEMS,
 };
 pub use filename::{format_export_file_name, sanitize_filename_segment};
 pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};

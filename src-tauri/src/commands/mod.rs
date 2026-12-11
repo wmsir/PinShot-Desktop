@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod clipboard;
 pub mod license;
 pub mod media;
 pub mod pin;

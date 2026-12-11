@@ -53,8 +53,100 @@ export interface AnnotationItem {
   stepNumber?: number;
   fontSize?: number;
   backgroundColor?: string;
+  filled?: boolean;
   mosaicBlockSize?: number;
   blurRadius?: number;
+}
+
+export interface OverlayCanvasMetrics {
+  canvasWidth: number;
+  canvasHeight: number;
+  scaleX: number;
+  scaleY: number;
+  dstX: number;
+  dstY: number;
+  dstW: number;
+  dstH: number;
+  exactOneToOneBlit: boolean;
+}
+
+/**
+ * Computes razor-sharp HiDPI backing canvas dimensions & blit rectangle.
+ * - In fullscreen capture mode, ALWAYS locks the backing canvas to exact native physical pixels
+ *   (`baseWidth × baseHeight`) so fractional Windows DPI (125%/150%/175%) or OS/WebView2 scale
+ *   mismatches NEVER trigger bilinear downscale/upscale blur.
+ * - In centered stage modes (`re_annotate` / `window_pick`), snaps 100%-scale views to exact
+ *   1:1 pixel blitting and uses high-quality resampling only when genuinely shrinking large images.
+ */
+export function computeOverlayCanvasMetrics(params: {
+  baseWidth: number;
+  baseHeight: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  devicePixelRatio: number;
+  stageRect: BoundsRect;
+  isFullscreenCapture: boolean;
+}): OverlayCanvasMetrics {
+  const vw = Math.max(1, params.viewportWidth);
+  const vh = Math.max(1, params.viewportHeight);
+  const bw = Math.max(1, Math.round(params.baseWidth));
+  const bh = Math.max(1, Math.round(params.baseHeight));
+  const safeDpr =
+    Number.isFinite(params.devicePixelRatio) && params.devicePixelRatio > 0
+      ? params.devicePixelRatio
+      : 1;
+
+  if (params.isFullscreenCapture) {
+    return {
+      canvasWidth: bw,
+      canvasHeight: bh,
+      scaleX: bw / vw,
+      scaleY: bh / vh,
+      dstX: 0,
+      dstY: 0,
+      dstW: bw,
+      dstH: bh,
+      exactOneToOneBlit: true,
+    };
+  }
+
+  const canvasWidth = Math.max(1, Math.round(vw * safeDpr));
+  const canvasHeight = Math.max(1, Math.round(vh * safeDpr));
+  const scaleX = canvasWidth / vw;
+  const scaleY = canvasHeight / vh;
+  const rawW = Math.max(1, Math.round(params.stageRect.width * scaleX));
+  const rawH = Math.max(1, Math.round(params.stageRect.height * scaleY));
+  const isNearNative =
+    Math.abs(rawW - bw) <= 2 &&
+    Math.abs(rawH - bh) <= 2 &&
+    bw <= canvasWidth &&
+    bh <= canvasHeight;
+
+  if (isNearNative) {
+    return {
+      canvasWidth,
+      canvasHeight,
+      scaleX,
+      scaleY,
+      dstX: Math.max(0, Math.round((canvasWidth - bw) / 2)),
+      dstY: Math.max(0, Math.round((canvasHeight - bh) / 2)),
+      dstW: bw,
+      dstH: bh,
+      exactOneToOneBlit: true,
+    };
+  }
+
+  return {
+    canvasWidth,
+    canvasHeight,
+    scaleX,
+    scaleY,
+    dstX: Math.round(params.stageRect.x * scaleX),
+    dstY: Math.round(params.stageRect.y * scaleY),
+    dstW: rawW,
+    dstH: rawH,
+    exactOneToOneBlit: rawW === bw && rawH === bh,
+  };
 }
 
 export type HandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'start' | 'end';
@@ -207,6 +299,7 @@ export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     stepNumber: item.stepNumber,
     fontSize: item.fontSize,
     backgroundColor: item.backgroundColor,
+    filled: item.filled,
     mosaicBlockSize: item.mosaicBlockSize,
     blurRadius: item.blurRadius,
   };
@@ -713,6 +806,9 @@ export function hitTestAnnotation(
     if (item.tool === 'rect') {
       const insideOuter =
         px >= b.x - tol && px <= b.x + b.width + tol && py >= b.y - tol && py <= b.y + b.height + tol;
+      if (item.filled && insideOuter) {
+        return { itemId: item.id, handle: null };
+      }
       const insideInner =
         b.width > tol * 2 &&
         b.height > tol * 2 &&
@@ -733,7 +829,7 @@ export function hitTestAnnotation(
       const cy = b.y + ry;
       const norm = Math.hypot((px - cx) / rx, (py - cy) / ry);
       const edgeBand = tol / Math.min(rx, ry);
-      if (Math.abs(norm - 1) <= Math.max(0.18, edgeBand)) {
+      if (item.filled ? norm <= 1 + Math.max(0.18, edgeBand) : Math.abs(norm - 1) <= Math.max(0.18, edgeBand)) {
         return { itemId: item.id, handle: null };
       }
       continue;
@@ -859,11 +955,14 @@ export function renderAnnotationsToContext(
   canvasCssHeight: number,
   dpr: number = 1,
   selectedId: string | null = null,
-  showSelectionChrome: boolean = false
+  showSelectionChrome: boolean = false,
+  dprY?: number
 ): void {
-  const scale = dpr > 0 ? dpr : 1;
-  const pixelW = Math.max(1, Math.round(canvasCssWidth * scale));
-  const pixelH = Math.max(1, Math.round(canvasCssHeight * scale));
+  const scaleX = dpr > 0 ? dpr : 1;
+  const scaleY = dprY && dprY > 0 ? dprY : scaleX;
+  const scale = (scaleX + scaleY) / 2;
+  const pixelW = Math.max(1, Math.round(canvasCssWidth * scaleX));
+  const pixelH = Math.max(1, Math.round(canvasCssHeight * scaleY));
 
   // Pass 1: Pixel-level redaction tools (Mosaic & Blur) operate strictly on each item's
   // clamped local bounding box (avoids 33 MB full-screen 4K getImageData GPU stalls!)
@@ -872,10 +971,10 @@ export function renderAnnotationsToContext(
     try {
       for (const item of redactionItems) {
         const b = getAnnotationBounds(item);
-        const x0 = Math.max(0, Math.min(pixelW, Math.floor(b.x * scale)));
-        const y0 = Math.max(0, Math.min(pixelH, Math.floor(b.y * scale)));
-        const x1 = Math.max(x0, Math.min(pixelW, Math.ceil((b.x + b.width) * scale)));
-        const y1 = Math.max(y0, Math.min(pixelH, Math.ceil((b.y + b.height) * scale)));
+        const x0 = Math.max(0, Math.min(pixelW, Math.floor(b.x * scaleX)));
+        const y0 = Math.max(0, Math.min(pixelH, Math.floor(b.y * scaleY)));
+        const x1 = Math.max(x0, Math.min(pixelW, Math.ceil((b.x + b.width) * scaleX)));
+        const y1 = Math.max(y0, Math.min(pixelH, Math.ceil((b.y + b.height) * scaleY)));
         const rw = x1 - x0;
         const rh = y1 - y0;
         if (rw <= 0 || rh <= 0) {
@@ -898,7 +997,7 @@ export function renderAnnotationsToContext(
   }
 
   ctx.save();
-  ctx.scale(scale, scale);
+  ctx.scale(scaleX, scaleY);
 
   // Pass 2: Spotlight masks (dim outside highlighted region)
   const spotlights = items.filter((it) => it.tool === 'spotlight');
@@ -930,6 +1029,10 @@ export function renderAnnotationsToContext(
     if (item.tool === 'rect') {
       const b = getAnnotationBounds(item);
       drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, Math.min(6, item.strokeWidth));
+      if (item.filled) {
+        ctx.fillStyle = hexToRgba(item.color, 0.28);
+        ctx.fill();
+      }
       ctx.stroke();
     } else if (item.tool === 'ellipse') {
       const b = getAnnotationBounds(item);
@@ -943,6 +1046,10 @@ export function renderAnnotationsToContext(
         0,
         Math.PI * 2
       );
+      if (item.filled) {
+        ctx.fillStyle = hexToRgba(item.color, 0.28);
+        ctx.fill();
+      }
       ctx.stroke();
     } else if (item.tool === 'line') {
       ctx.beginPath();

@@ -27,6 +27,9 @@ import {
   type CaptureHistoryKind,
   type CaptureMode,
   type CaptureSessionData,
+  type ClipboardEntry,
+  type ClipboardItemKind,
+  type ClipboardMonitorStatus,
   type ColorSwatchItem,
   type CornerToastPayload,
   type DisplayTargetInfo,
@@ -306,6 +309,33 @@ export async function startCapture(
   });
 }
 
+export async function startDelayedCapture(
+  delaySeconds?: number,
+  mode?: CaptureMode,
+  displayId?: number
+): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('start_delayed_capture', {
+    delaySeconds: delaySeconds ?? null,
+    mode: mode ?? null,
+    displayId: displayId ?? null,
+  });
+}
+
+export async function loadHistoryFrameIntoOverlay(
+  historyId: string
+): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('load_history_frame_into_overlay', { historyId });
+}
+
+export async function focusOverlayWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('focus_overlay_window');
+  } catch {
+    // Non-fatal focus helper
+  }
+}
+
 export async function switchCaptureDisplay(displayId: number): Promise<CaptureSessionData> {
   return invoke<CaptureSessionData>('switch_capture_display', { displayId });
 }
@@ -463,8 +493,11 @@ export async function updatePinTransform(params: {
   opacity?: number;
   rotationDeg?: number;
   flipHorizontal?: boolean;
+  flipVertical?: boolean;
   grayscale?: boolean;
   collapsed?: boolean;
+  thumbnailMode?: boolean;
+  locked?: boolean;
 }): Promise<PinWindowMeta> {
   return invoke<PinWindowMeta>('update_pin_transform', {
     pinId: params.pinId,
@@ -472,9 +505,20 @@ export async function updatePinTransform(params: {
     opacity: params.opacity ?? null,
     rotationDeg: params.rotationDeg ?? null,
     flipHorizontal: params.flipHorizontal ?? null,
+    flipVertical: params.flipVertical ?? null,
     grayscale: params.grayscale ?? null,
     collapsed: params.collapsed ?? null,
+    thumbnailMode: params.thumbnailMode ?? null,
+    locked: params.locked ?? null,
   });
+}
+
+export async function nudgePinPosition(
+  pinId: string,
+  dx: number,
+  dy: number
+): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('nudge_pin_position', { pinId, dx, dy });
 }
 
 export async function setPinClickThrough(
@@ -1348,4 +1392,111 @@ export async function installAppUpdate(): Promise<string> {
 export async function showMainWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('show_main_window');
+}
+
+// ---------- Clipboard Manager Commands ----------
+
+export async function listClipboardEntries(params?: {
+  query?: string;
+  kind?: ClipboardItemKind | null;
+  pinnedOnly?: boolean;
+}): Promise<ClipboardEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ClipboardEntry[]>('list_clipboard_entries', {
+    query: params?.query ?? null,
+    kind: params?.kind ?? null,
+    pinnedOnly: params?.pinnedOnly ?? null,
+  });
+}
+
+export async function getClipboardStatus(): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: true,
+      paused: false,
+      totalItems: 0,
+      pinnedItems: 0,
+      maxItems: 200,
+    };
+  }
+  return invoke<ClipboardMonitorStatus>('get_clipboard_status');
+}
+
+export async function setClipboardPaused(paused: boolean): Promise<ClipboardMonitorStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      enabled: true,
+      paused,
+      totalItems: 0,
+      pinnedItems: 0,
+      maxItems: 200,
+    };
+  }
+  return invoke<ClipboardMonitorStatus>('set_clipboard_paused', { paused });
+}
+
+export async function copyClipboardEntry(
+  entryId: string,
+  plainText?: boolean
+): Promise<ClipboardEntry> {
+  return invoke<ClipboardEntry>('copy_clipboard_entry', {
+    entryId,
+    plainText: plainText ?? null,
+  });
+}
+
+export async function pinClipboardEntry(entryId: string): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('pin_clipboard_entry', { entryId });
+}
+
+export async function reAnnotateClipboardEntry(entryId: string): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('re_annotate_clipboard_entry', { entryId });
+}
+
+export async function toggleClipboardEntryPinned(entryId: string): Promise<ClipboardEntry> {
+  return invoke<ClipboardEntry>('toggle_clipboard_entry_pinned', { entryId });
+}
+
+export async function updateClipboardEntryNote(
+  entryId: string,
+  note: string,
+  textContent?: string | null
+): Promise<ClipboardEntry> {
+  return invoke<ClipboardEntry>('update_clipboard_entry_note', {
+    entryId,
+    note,
+    textContent: textContent ?? null,
+  });
+}
+
+export async function addManualClipboardSnippet(
+  text: string,
+  note?: string,
+  pinned?: boolean
+): Promise<ClipboardEntry> {
+  return invoke<ClipboardEntry>('add_manual_clipboard_snippet', {
+    text,
+    note: note ?? null,
+    pinned: pinned ?? null,
+  });
+}
+
+export async function deleteClipboardEntry(entryId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('delete_clipboard_entry', { entryId });
+}
+
+export async function clearClipboardEntries(keepPinned: boolean = true): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>('clear_clipboard_entries', { keepPinned });
+}
+
+export async function openClipboardPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_clipboard_popup');
+}
+
+export async function closeClipboardPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_clipboard_popup');
 }

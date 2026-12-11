@@ -3,6 +3,7 @@
     ANNOTATION_COLORS,
     STROKE_WIDTH_PRESETS,
     TEXT_BG_PRESETS,
+    computeTextFontSize,
     normalizeTextBackgroundColor,
     type AnnotationToolId,
   } from '../lib/annotationEngine';
@@ -25,6 +26,9 @@
     strokeWidth: number;
     textBgColor?: string;
     showTextBgControl?: boolean;
+    shapeFilled?: boolean;
+    showShapeFillControl?: boolean;
+    annotationsCount?: number;
     canUndo: boolean;
     canRedo: boolean;
     isPro: boolean;
@@ -37,6 +41,8 @@
     onSelectColor: (color: string) => void;
     onSelectStroke: (width: number) => void;
     onSelectTextBg?: (bg: string) => void;
+    onToggleShapeFilled?: () => void;
+    onClearAnnotations?: () => void;
     onUndo: () => void;
     onRedo: () => void;
     onSmartRedact: () => void;
@@ -62,6 +68,9 @@
     strokeWidth,
     textBgColor = 'transparent',
     showTextBgControl = false,
+    shapeFilled = false,
+    showShapeFillControl = false,
+    annotationsCount = 0,
     canUndo,
     canRedo,
     isPro,
@@ -74,6 +83,8 @@
     onSelectColor,
     onSelectStroke,
     onSelectTextBg,
+    onToggleShapeFilled,
+    onClearAnnotations,
     onUndo,
     onRedo,
     onSmartRedact,
@@ -175,6 +186,18 @@
       >
         ↷
       </button>
+      {#if onClearAnnotations}
+        <button
+          type="button"
+          class="tool-btn clear-btn"
+          disabled={annotationsCount === 0}
+          title="清空全部标注 (Ctrl+Shift+Delete，可撤销)"
+          aria-label="清空全部标注"
+          onclick={onClearAnnotations}
+        >
+          ⌫
+        </button>
+      {/if}
     </div>
 
     <div class="divider"></div>
@@ -287,23 +310,48 @@
 
     <div class="divider"></div>
 
-    <div class="group" role="group" aria-label="线条粗细选择">
+    <div class="group" role="group" aria-label={activeTool === 'text' ? '文字字号选择' : '线条粗细选择'}>
       {#each STROKE_WIDTH_PRESETS as w}
         <button
           type="button"
           class="stroke-btn"
           class:active={strokeWidth === w}
-          aria-label={`线条粗细 ${w} 像素`}
+          class:text-size-btn={activeTool === 'text'}
+          title={activeTool === 'text' ? `字号 ${computeTextFontSize(w)}px` : `线条粗细 ${w}px`}
+          aria-label={activeTool === 'text' ? `文字字号 ${computeTextFontSize(w)} 像素` : `线条粗细 ${w} 像素`}
           onmousedown={(e) => {
             e.preventDefault();
             e.stopPropagation();
           }}
           onclick={() => onSelectStroke(w)}
         >
-          <span class="stroke-dot" style:width="{Math.min(12, w + 3)}px" style:height="{Math.min(12, w + 3)}px"></span>
+          {#if activeTool === 'text'}
+            <span class="size-label">{computeTextFontSize(w)}</span>
+          {:else}
+            <span class="stroke-dot" style:width="{Math.min(12, w + 3)}px" style:height="{Math.min(12, w + 3)}px"></span>
+          {/if}
         </button>
       {/each}
     </div>
+
+    {#if showShapeFillControl && onToggleShapeFilled}
+      <div class="divider"></div>
+      <button
+        type="button"
+        class="pill-btn"
+        class:active={shapeFilled}
+        title="切换空心边框 / 半透明实心填充 (F)"
+        aria-label="切换图形实心填充模式"
+        aria-pressed={shapeFilled}
+        onmousedown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onclick={onToggleShapeFilled}
+      >
+        {shapeFilled ? '■ 实心' : '□ 空心'}
+      </button>
+    {/if}
 
     {#if showTextBgControl && onSelectTextBg}
       <div class="divider"></div>
@@ -529,6 +577,23 @@
 
   .stroke-btn.active {
     background: rgba(56, 189, 248, 0.28);
+  }
+
+  .stroke-btn.text-size-btn {
+    width: auto;
+    min-width: 26px;
+    padding: 0 5px;
+  }
+
+  .size-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tool-btn.clear-btn {
+    color: #fca5a5;
   }
 
   .stroke-dot {

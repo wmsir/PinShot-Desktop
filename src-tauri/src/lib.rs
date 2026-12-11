@@ -240,6 +240,22 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                     commands::capture::repeat_last_capture(app_owned.clone(), state, Some(true))
                         .await;
             }
+            HotkeyAction::DelayCapture => {
+                let _ = commands::capture::start_delayed_capture(
+                    app_owned.clone(),
+                    state,
+                    None,
+                    Some(CaptureMode::Standard),
+                    None,
+                )
+                .await;
+            }
+            HotkeyAction::ToggleAllPins => {
+                let _ = commands::pin::toggle_all_pins_visibility(app_owned.clone(), state).await;
+            }
+            HotkeyAction::ClipboardHistory => {
+                let _ = windows::toggle_clipboard_popup_window(&app_owned);
+            }
         }
     });
 }
@@ -278,10 +294,29 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let item_capture = MenuItem::with_id(app, "tray_capture", "区域截图 (F1)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let item_delay =
+        MenuItem::with_id(app, "tray_delay", "延时截图 (Ctrl+F1)", true, None::<&str>)
+            .map_err(|e| e.to_string())?;
     let item_repeat = MenuItem::with_id(app, "tray_repeat", "重复上次选区", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_pin = MenuItem::with_id(app, "tray_pin", "剪贴板置顶贴图 (F3)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let item_toggle_pins = MenuItem::with_id(
+        app,
+        "tray_toggle_pins",
+        "隐藏/显示全部贴图 (Shift+F3)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_clipboard = MenuItem::with_id(
+        app,
+        "tray_clipboard",
+        "剪贴板历史 (Ctrl+Shift+V)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_scroll =
         MenuItem::with_id(app, "tray_scroll", "滚动长截图 (Ctrl+Shift+L)", true, None::<&str>)
             .map_err(|e| e.to_string())?;
@@ -328,8 +363,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
 
     let menu = MenuBuilder::new(app)
         .item(&item_capture)
+        .item(&item_delay)
         .item(&item_repeat)
         .item(&item_pin)
+        .item(&item_toggle_pins)
+        .item(&item_clipboard)
         .item(&item_scroll)
         .item(&item_ocr)
         .separator()
@@ -365,8 +403,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id().as_ref() {
             "tray_capture" => dispatch_hotkey_action(handle, HotkeyAction::Capture),
+            "tray_delay" => dispatch_hotkey_action(handle, HotkeyAction::DelayCapture),
             "tray_repeat" => dispatch_hotkey_action(handle, HotkeyAction::RepeatLastCapture),
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
+            "tray_toggle_pins" => dispatch_hotkey_action(handle, HotkeyAction::ToggleAllPins),
+            "tray_clipboard" => dispatch_hotkey_action(handle, HotkeyAction::ClipboardHistory),
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
             "tray_record_full" => dispatch_record_direct(handle, false),
@@ -650,6 +691,16 @@ fn build_pinshot_protocol_response(
                     .body(if head_only { Vec::new() } else { disk_bytes })
                     .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
             }
+            if let Some((disk_bytes, mime)) = st.resolve_clipboard_media_bytes(&frame_id) {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Content-Length", disk_bytes.len().to_string())
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only { Vec::new() } else { disk_bytes })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
         }
     }
 
@@ -737,6 +788,7 @@ pub fn run() {
             let _ = windows::prewarm_toast_window(app.handle());
             let _ = windows::prewarm_scroll_hud_window(app.handle());
             let _ = windows::prewarm_recording_border_window(app.handle());
+            commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
 
             if consented {
                 let managed = app.state::<AppState>();
@@ -820,11 +872,14 @@ pub fn run() {
             // Capture
             commands::capture::list_displays,
             commands::capture::start_capture,
+            commands::capture::start_delayed_capture,
             commands::capture::switch_capture_display,
             commands::capture::start_window_pick_capture,
             commands::capture::open_local_image_for_annotation,
+            commands::capture::load_history_frame_into_overlay,
             commands::capture::get_active_capture_session,
             commands::capture::cancel_capture,
+            commands::capture::focus_overlay_window,
             commands::capture::sample_frame_color,
             commands::capture::complete_color_pick,
             commands::capture::complete_capture_action,
@@ -840,6 +895,7 @@ pub fn run() {
             commands::pin::pin_from_clipboard,
             commands::pin::pin_frame,
             commands::pin::update_pin_transform,
+            commands::pin::nudge_pin_position,
             commands::pin::set_pin_click_through,
             commands::pin::clear_all_pin_click_through,
             commands::pin::toggle_all_pins_visibility,
@@ -852,6 +908,20 @@ pub fn run() {
             commands::pin::create_pin_group,
             commands::pin::assign_pin_to_group,
             commands::pin::toggle_pin_group_visibility,
+            // Clipboard Manager
+            commands::clipboard::list_clipboard_entries,
+            commands::clipboard::get_clipboard_status,
+            commands::clipboard::set_clipboard_paused,
+            commands::clipboard::copy_clipboard_entry,
+            commands::clipboard::pin_clipboard_entry,
+            commands::clipboard::re_annotate_clipboard_entry,
+            commands::clipboard::toggle_clipboard_entry_pinned,
+            commands::clipboard::update_clipboard_entry_note,
+            commands::clipboard::add_manual_clipboard_snippet,
+            commands::clipboard::delete_clipboard_entry,
+            commands::clipboard::clear_clipboard_entries,
+            commands::clipboard::open_clipboard_popup,
+            commands::clipboard::close_clipboard_popup,
             // Media (Scroll, GIF, Native Hardware Recording, Video Studio, Optional FFmpeg Plugin)
             commands::media::start_scroll_capture,
             commands::media::get_scroll_progress,

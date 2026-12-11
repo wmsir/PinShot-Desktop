@@ -3,8 +3,8 @@ use crate::windows;
 use pinshot_core::{
     decode_qr_from_rgba, detect_smart_snap_regions, format_export_file_name,
     render_beautified_rgba, AppSettings, BeautifyConfig, CaptureHistoryKind, CaptureMode,
-    CaptureSessionData, ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, LastCaptureRegion,
-    PinWindowMeta, PixelColorSample, ProFeatureKey, RectArea,
+    CaptureSessionData, ColorSwatchItem, CornerToastPayload, DisplayTargetInfo, ImageExportFormat,
+    LastCaptureRegion, PinWindowMeta, PixelColorSample, ProFeatureKey, RectArea,
 };
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
@@ -327,7 +327,7 @@ pub async fn switch_capture_display(
                 if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
                     let _ = win.set_always_on_top(true);
                     let _ = win.show();
-                    let _ = win.set_focus();
+                    windows::focus_window_foreground(&win);
                 }
                 return Err(err);
             }
@@ -335,7 +335,7 @@ pub async fn switch_capture_display(
                 if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
                     let _ = win.set_always_on_top(true);
                     let _ = win.show();
-                    let _ = win.set_focus();
+                    windows::focus_window_foreground(&win);
                 }
                 return Err(format!("切换显示器截屏线程异常: {err}"));
             }
@@ -567,6 +567,77 @@ pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     }
     windows::hide_overlay_window(&app);
     Ok(())
+}
+
+/// Explicitly activates OS keyboard & CJK IME foreground focus on the capture overlay window
+/// (called when opening inline text annotation so typing works reliably even after global hotkey activation).
+#[tauri::command]
+pub fn focus_overlay_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
+        windows::focus_window_foreground(&win);
+    }
+    Ok(())
+}
+
+/// Starts a delayed screenshot after a visible non-focus-stealing corner countdown so users can
+/// open hover menus, tooltips, or context popups before the screen freezes.
+#[tauri::command]
+pub async fn start_delayed_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    delay_seconds: Option<u32>,
+    mode: Option<CaptureMode>,
+    display_id: Option<u32>,
+) -> Result<CaptureSessionData, String> {
+    let default_secs = state
+        .settings
+        .lock()
+        .map(|s| s.default_delay_seconds)
+        .unwrap_or(3);
+    let secs = delay_seconds.unwrap_or(default_secs).clamp(1, 30);
+
+    windows::hide_main_window(&app);
+    windows::hide_overlay_window_silent(&app);
+    windows::hide_clipboard_popup_window(&app);
+
+    for remaining in (1..=secs).rev() {
+        let payload = CornerToastPayload {
+            title: format!("延时截图倒计时 · {remaining} 秒"),
+            subtitle: "请展开目标菜单、弹窗或悬停界面".to_string(),
+            kind: "info".to_string(),
+        };
+        let _ = windows::show_corner_toast(&app, Arc::clone(&state.toast_generation), &payload);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    if let Some(toast_win) = app.get_webview_window(windows::WINDOW_TOAST) {
+        let _ = toast_win.hide();
+        tokio::time::sleep(Duration::from_millis(65)).await;
+    }
+
+    start_capture(app, state, mode, display_id).await
+}
+
+/// Loads a previously saved screenshot from local history directly into the active overlay
+/// for quick `,` / `.` history stepping during capture review.
+#[tauri::command]
+pub async fn load_history_frame_into_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    history_id: String,
+) -> Result<CaptureSessionData, String> {
+    let app_bg = app.clone();
+    let hid = history_id.clone();
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .load_frame_or_history(&hid)
+            .ok_or_else(|| "历史截图原图不存在或已被清理".to_string())
+    })
+    .await
+    .map_err(|e| format!("读取历史截图线程异常: {e}"))??;
+
+    open_frame_in_reannotate_overlay_async(&app, &state, (*frame).clone(), "hist_nav", None).await
 }
 
 #[tauri::command]

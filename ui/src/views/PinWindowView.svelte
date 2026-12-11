@@ -7,6 +7,7 @@
     frameUrl,
     getAppSettings,
     getPinMeta,
+    nudgePinPosition,
     openExternalUrl,
     reAnnotatePin,
     resolveSaveTargetPath,
@@ -92,7 +93,11 @@
       const nextOpacity = Math.max(0.2, Math.min(1.0, Number((meta.opacity + step * 0.08).toFixed(2))));
       meta = await updatePinTransform({ pinId: meta.pinId, opacity: nextOpacity });
       flashHud(`透明度 ${Math.round(nextOpacity * 100)}%`);
-    } else {
+    } else if (!meta.thumbnailMode) {
+      if (meta.locked) {
+        flashHud('贴图已锁定 (按 L 解锁)');
+        return;
+      }
       const nextScale = Math.max(0.3, Math.min(3.0, Number((meta.scale + step * 0.1).toFixed(2))));
       meta = await updatePinTransform({ pinId: meta.pinId, scale: nextScale });
       flashHud(`${Math.round(nextScale * 100)}%`);
@@ -101,6 +106,10 @@
 
   async function handleRotate90(): Promise<void> {
     if (!meta) return;
+    if (meta.locked) {
+      flashHud('贴图已锁定 (按 L 解锁)');
+      return;
+    }
     const nextDeg = (meta.rotationDeg + 90) % 360;
     meta = await updatePinTransform({ pinId: meta.pinId, rotationDeg: nextDeg });
     flashHud(`旋转 ${nextDeg}°`);
@@ -108,8 +117,41 @@
 
   async function handleFlipH(): Promise<void> {
     if (!meta) return;
+    if (meta.locked) {
+      flashHud('贴图已锁定 (按 L 解锁)');
+      return;
+    }
     meta = await updatePinTransform({ pinId: meta.pinId, flipHorizontal: !meta.flipHorizontal });
-    flashHud(meta.flipHorizontal ? '已水平镜像' : '已取消镜像');
+    flashHud(meta.flipHorizontal ? '已水平镜像' : '已取消水平镜像');
+  }
+
+  async function handleFlipV(): Promise<void> {
+    if (!meta) return;
+    if (meta.locked) {
+      flashHud('贴图已锁定 (按 L 解锁)');
+      return;
+    }
+    meta = await updatePinTransform({ pinId: meta.pinId, flipVertical: !meta.flipVertical });
+    flashHud(meta.flipVertical ? '已垂直翻转' : '已取消垂直翻转');
+  }
+
+  async function handleToggleThumbnail(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({ pinId: meta.pinId, thumbnailMode: !meta.thumbnailMode });
+    flashHud(meta.thumbnailMode ? '缩略图模式 (M 还原)' : '已还原贴图尺寸');
+  }
+
+  async function handleToggleLock(): Promise<void> {
+    if (!meta) return;
+    meta = await updatePinTransform({ pinId: meta.pinId, locked: !meta.locked });
+    flashHud(meta.locked ? '已锁定位置与缩放 (L 解锁)' : '已解除锁定');
+  }
+
+  async function adjustOpacityBy(delta: number): Promise<void> {
+    if (!meta) return;
+    const nextOpacity = Math.max(0.2, Math.min(1.0, Number((meta.opacity + delta).toFixed(2))));
+    meta = await updatePinTransform({ pinId: meta.pinId, opacity: nextOpacity });
+    flashHud(`透明度 ${Math.round(nextOpacity * 100)}%`);
   }
 
   async function handleGrayscale(): Promise<void> {
@@ -122,11 +164,14 @@
     if (!meta) return;
     meta = await updatePinTransform({
       pinId: meta.pinId,
+      locked: false,
       scale: 1.0,
       opacity: 1.0,
       rotationDeg: 0,
       flipHorizontal: false,
+      flipVertical: false,
       grayscale: false,
+      thumbnailMode: false,
     });
     flashHud('已恢复 100%');
   }
@@ -255,11 +300,35 @@
     } else if (e.key === '-' || e.key === '_' || e.key === 'Subtract') {
       e.preventDefault();
       void adjustZoomBy(-0.1);
+    } else if (e.key === '[' || ((e.ctrlKey || e.metaKey) && e.key === 'ArrowDown')) {
+      e.preventDefault();
+      void adjustOpacityBy(-0.08);
+    } else if (e.key === ']' || ((e.ctrlKey || e.metaKey) && e.key === 'ArrowUp')) {
+      e.preventDefault();
+      void adjustOpacityBy(0.08);
+    } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key) && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      if (meta.locked) {
+        flashHud('贴图已锁定 (按 L 解锁)');
+        return;
+      }
+      const step = e.shiftKey ? 10 : 1;
+      const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+      const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+      void nudgePinPosition(meta.pinId, dx, dy).then((next) => {
+        meta = next;
+      });
     } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
       if (lower === 'r') {
         void handleRotate90();
       } else if (lower === 'h') {
         void handleFlipH();
+      } else if (lower === 'v') {
+        void handleFlipV();
+      } else if (lower === 'm') {
+        void handleToggleThumbnail();
+      } else if (lower === 'l') {
+        void handleToggleLock();
       } else if (lower === 'g') {
         void handleGrayscale();
       } else if (lower === 'o') {
@@ -289,6 +358,8 @@
     class="pin-shell"
     class:hovered
     class:click-through={meta.clickThrough}
+    class:thumbnail-mode={Boolean(meta.thumbnailMode)}
+    class:locked={Boolean(meta.locked)}
     role="region"
     aria-label="桌面置顶贴图窗口"
     onmouseenter={() => (hovered = true)}
@@ -334,18 +405,27 @@
       <!-- Edge-to-Edge Pinned Image or Native-Font Text Card (Drag Anywhere) -->
       <div
         class="img-stage"
+        class:locked={Boolean(meta.locked)}
         role="presentation"
         onmousedown={(e) => {
           menuOpen = false;
-          startWindowDragFromEvent(e);
+          if (!meta?.locked) {
+            startWindowDragFromEvent(e);
+          }
         }}
-        ondblclick={handleToggleCollapse}
+        ondblclick={() => {
+          if (meta?.thumbnailMode) {
+            void handleToggleThumbnail();
+          } else {
+            void handleToggleCollapse();
+          }
+        }}
       >
         {#if meta.isTextCard && meta.cardText}
           <div
             class="text-pin-card"
             style:opacity={meta.opacity}
-            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
+            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1}) scaleY(${meta.flipVertical ? -1 : 1})`}
             style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
           >
             <div class="text-pin-head">📝 剪贴板文字贴图</div>
@@ -359,13 +439,30 @@
             src={frameUrl(meta.frameId)}
             alt="桌面置顶贴图内容"
             class="pin-img"
+            class:thumb-cover={Boolean(meta.thumbnailMode)}
             draggable="false"
             style:opacity={meta.opacity}
-            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1})`}
+            style:transform={`rotate(${meta.rotationDeg}deg) scaleX(${meta.flipHorizontal ? -1 : 1}) scaleY(${meta.flipVertical ? -1 : 1})`}
             style:filter={meta.grayscale ? 'grayscale(1)' : 'none'}
           />
         {/if}
       </div>
+
+      {#if meta.locked && !meta.clickThrough}
+        <div class="lock-badge">🔒 已锁定 (L)</div>
+      {/if}
+
+      {#if meta.thumbnailMode && !meta.clickThrough}
+        <button
+          type="button"
+          class="thumb-restore-badge"
+          title="点击还原完整贴图 (M)"
+          aria-label="从缩略图还原贴图原始尺寸"
+          onclick={handleToggleThumbnail}
+        >
+          ⤢
+        </button>
+      {/if}
 
       {#if meta.clickThrough}
         <div class="ct-badge">穿透中 · Ctrl+Shift+T 恢复</div>
@@ -375,7 +472,7 @@
         <div class="center-hud hud-glass">{hudBadge}</div>
       {/if}
 
-      {#if hovered && !meta.clickThrough}
+      {#if hovered && !meta.clickThrough && !meta.thumbnailMode}
         <div class="hover-bar hud-glass" role="toolbar" aria-label="贴图快捷操作栏">
           {#if meta.isTextCard && meta.cardText}
             <button type="button" class="micro-btn primary" aria-label="复制文字贴图内容" onclick={handleCopyTextOnly}>复制文字</button>
@@ -388,6 +485,9 @@
           <button type="button" class="micro-btn" aria-label="离线扫描贴图二维码" onclick={handleQrScan}>扫码</button>
           <button type="button" class="micro-btn" aria-label="顺时针旋转 90 度" onclick={handleRotate90}>↻</button>
           <button type="button" class="micro-btn" aria-label="水平镜像翻转" onclick={handleFlipH}>⇄</button>
+          <button type="button" class="micro-btn" aria-label="垂直翻转" onclick={handleFlipV}>⇅</button>
+          <button type="button" class="micro-btn" aria-label="切换缩略图模式" onclick={handleToggleThumbnail}>缩略</button>
+          <button type="button" class="micro-btn" class:primary={Boolean(meta.locked)} aria-label="锁定或解锁贴图位置与缩放" onclick={handleToggleLock}>{meta.locked ? '解锁' : '锁定'}</button>
           <button type="button" class="micro-btn" aria-label="切换灰阶显示" onclick={handleGrayscale}>灰</button>
           <button type="button" class="micro-btn" aria-label="开启鼠标穿透" onclick={handleEnableClickThrough}>穿透</button>
           <button type="button" class="micro-btn danger" aria-label="关闭贴图窗口" onclick={() => meta && closePinWindow(meta.pinId)}>✕</button>
@@ -442,6 +542,9 @@
           <hr />
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleRotate90(); }}>旋转 90° (R)</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleFlipH(); }}>水平镜像 (H)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleFlipV(); }}>垂直翻转 (V)</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleToggleThumbnail(); }}>{meta.thumbnailMode ? '还原原始尺寸 (M)' : '缩略图模式 (M)'}</button>
+          <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleToggleLock(); }}>{meta.locked ? '解除位置/缩放锁定 (L)' : '锁定位置与缩放 (L)'}</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleGrayscale(); }}>灰阶对比 (G)</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleResetScale(); }}>恢复 100% (0)</button>
           <button type="button" role="menuitem" onclick={() => { menuOpen = false; void handleToggleCollapse(); }}>折叠为标题条 (Space)</button>
@@ -455,22 +558,42 @@
 {/if}
 
 <style>
+  /* Border drawn as a non-layout inset overlay so pinned images keep exact 1:1 physical pixels without border-box squeeze blur */
   .pin-shell {
     position: relative;
     width: 100%;
     height: 100%;
     border-radius: 5px;
-    border: 1px solid rgba(0, 0, 0, 0.25);
+    border: none;
     overflow: hidden;
     background: transparent;
   }
 
-  .pin-shell.hovered {
-    border: 2px solid #0850e0;
+  .pin-shell::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+    z-index: 20;
   }
 
-  .pin-shell.click-through {
+  .pin-shell.hovered::after {
+    box-shadow: inset 0 0 0 2px #0850e0;
+  }
+
+  .pin-shell.locked::after {
+    box-shadow: inset 0 0 0 2px rgba(14, 165, 233, 0.78);
+  }
+
+  .pin-shell.click-through::after {
     border: 1.5px dashed rgba(245, 158, 11, 0.78);
+    box-shadow: none;
+  }
+
+  .pin-shell.thumbnail-mode {
+    border-radius: 10px;
   }
 
   .img-stage {
@@ -482,12 +605,55 @@
     justify-content: center;
   }
 
+  .img-stage.locked {
+    cursor: default;
+  }
+
   .pin-img {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
     user-select: none;
+  }
+
+  .pin-img.thumb-cover {
+    object-fit: cover;
+  }
+
+  .lock-badge {
+    position: absolute;
+    bottom: 6px;
+    left: 6px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(15, 23, 42, 0.84);
+    color: #38bdf8;
+    pointer-events: none;
+    z-index: 22;
+  }
+
+  .thumb-restore-badge {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 700;
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 25;
+  }
+
+  .thumb-restore-badge:hover {
+    background: #0850e0;
   }
 
   .text-pin-card {

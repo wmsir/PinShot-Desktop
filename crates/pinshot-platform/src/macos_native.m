@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Vision/Vision.h>
@@ -71,6 +72,25 @@ bool pinshot_macos_get_cursor_location(double *out_x, double *out_y) {
     *out_x = (double)pt.x;
     *out_y = (double)pt.y;
     return true;
+}
+
+bool pinshot_macos_activate_app(void) {
+    @autoreleasepool {
+        if ([NSThread isMainThread]) {
+            [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+            });
+        }
+        return true;
+    }
+}
+
+int64_t pinshot_macos_clipboard_change_count(void) {
+    @autoreleasepool {
+        return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+    }
 }
 
 /**
