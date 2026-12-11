@@ -481,6 +481,12 @@ fn extract_frame_id_from_uri(uri: &str) -> Option<String> {
     extract_segment_after(uri, "/frame/")
 }
 
+/// Extracts `<thumb_id>` cleanly from both `pinshot://localhost/thumb/<id>` (macOS/Linux)
+/// and `http://pinshot.localhost/thumb/<id>` (Windows WebView2).
+fn extract_thumb_id_from_uri(uri: &str) -> Option<String> {
+    extract_segment_after(uri, "/thumb/")
+}
+
 /// Extracts `<media_id>` cleanly from both `pinshot://localhost/media/<id>` (macOS/Linux)
 /// and `http://pinshot.localhost/media/<id>` (Windows WebView2).
 fn extract_media_id_from_uri(uri: &str) -> Option<String> {
@@ -687,7 +693,25 @@ fn build_pinshot_protocol_response(
             .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
     }
 
-    if let Some(frame_id) = extract_frame_id_from_uri(uri) {
+    let fallback_frame_id = if let Some(thumb_id) = extract_thumb_id_from_uri(uri) {
+        if let Some(st) = app.try_state::<AppState>() {
+            if let Some((thumb_bytes, mime)) = st.resolve_thumbnail_bytes(&thumb_id) {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Content-Length", thumb_bytes.len().to_string())
+                    .header("Cache-Control", "max-age=86400")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only { Vec::new() } else { thumb_bytes })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+        }
+        Some(thumb_id)
+    } else {
+        extract_frame_id_from_uri(uri)
+    };
+
+    if let Some(frame_id) = fallback_frame_id {
         if let Some(st) = app.try_state::<AppState>() {
             // Grab Arc<StoredFrame> and drop the MutexGuard immediately BEFORE fast-PNG encoding!
             let entry = st.frames.lock().ok().and_then(|fs| fs.get_entry(&frame_id));
@@ -814,9 +838,23 @@ pub fn run() {
                 commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
             });
             let _ = windows::prewarm_overlay_window(app.handle());
-            let _ = windows::prewarm_toast_window(app.handle());
-            let _ = windows::prewarm_scroll_hud_window(app.handle());
-            let _ = windows::prewarm_recording_border_window(app.handle());
+            let prewarm_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                let h = prewarm_handle.clone();
+                let _ = prewarm_handle.run_on_main_thread(move || {
+                    let _ = windows::prewarm_toast_window(&h);
+                    let _ = windows::prewarm_scroll_hud_window(&h);
+                    let _ = windows::prewarm_recording_border_window(&h);
+                });
+            });
+            commands::tools::spawn_background_ocr_worker(app.handle().clone());
+            let _ = std::thread::Builder::new()
+                .name("pinshot-ocr-reaper".to_string())
+                .spawn(|| loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let _ = pinshot_platform::unload_ppocr_sessions_if_idle(10 * 60 * 1000);
+                });
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
 
             if consented {
@@ -1087,8 +1125,15 @@ pub fn run() {
             commands::settings::check_for_updates,
             commands::settings::install_app_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running 瞬贴 PinShot Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building 瞬贴 PinShot Desktop")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.flush_pending_persistence();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -1110,6 +1155,16 @@ mod tests {
             Some("pin_abc99".to_string())
         );
         assert_eq!(extract_frame_id_from_uri("pinshot://other/foo"), None);
+
+        assert_eq!(
+            extract_thumb_id_from_uri("pinshot://localhost/thumb/hist_12345?t=1"),
+            Some("hist_12345".to_string())
+        );
+        assert_eq!(
+            extract_thumb_id_from_uri("http://pinshot.localhost/thumb/cb_abc99"),
+            Some("cb_abc99".to_string())
+        );
+        assert_eq!(extract_thumb_id_from_uri("pinshot://localhost/frame/cap_1"), None);
     }
 
     #[test]

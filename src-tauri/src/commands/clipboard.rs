@@ -170,26 +170,12 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         ) {
                             let _ = app.emit("clipboard-updated", true);
                             if auto_ocr_images && entry.ocr_text.trim().is_empty() {
-                                let app_ocr = app.clone();
-                                let entry_id = entry.id.clone();
-                                let _ = thread::Builder::new()
-                                    .name("pinshot-cb-ocr".to_string())
-                                    .spawn(move || {
-                                        if let Some(st) = app_ocr.try_state::<AppState>() {
-                                            if let Ok(ocr) =
-                                                st.recognize_frame_ocr(&frame, &entry_id, None)
-                                            {
-                                                if !ocr.full_text.trim().is_empty()
-                                                    && st.update_clipboard_entry_ocr_text(
-                                                        &entry_id,
-                                                        &ocr.full_text,
-                                                    )
-                                                {
-                                                    let _ = app_ocr.emit("clipboard-updated", true);
-                                                }
-                                            }
-                                        }
-                                    });
+                                let _ = state.enqueue_background_ocr(
+                                    crate::state::BgOcrJob::Clipboard {
+                                        entry_id: entry.id.clone(),
+                                        frame,
+                                    },
+                                );
                             }
                         }
                     }
@@ -800,6 +786,7 @@ pub fn delete_clipboard_entry(
             let _ = fs::remove_file(path);
         }
     }
+    state.remove_cached_thumbnail(&entry_id);
     let _ = app.emit("clipboard-updated", true);
     Ok(())
 }

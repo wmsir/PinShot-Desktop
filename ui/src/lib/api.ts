@@ -139,6 +139,22 @@ export function frameUrl(frameId: string, forceWindows?: boolean): string {
 }
 
 /**
+ * Lightweight 480px JPEG thumbnail URI served by Rust `pinshot://` protocol (`/thumb/<id>`),
+ * transparently falling back to full frame bytes when no thumbnail cache applies (e.g. GIF).
+ */
+export function thumbUrl(frameId: string, forceWindows?: boolean): string {
+  if (!frameId) return '';
+  const isWin =
+    forceWindows !== undefined
+      ? forceWindows
+      : typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const encoded = encodeURIComponent(frameId);
+  return isWin
+    ? `http://pinshot.localhost/thumb/${encoded}`
+    : `pinshot://localhost/thumb/${encoded}`;
+}
+
+/**
  * Zero-copy HTTP 206 Byte-Range media URI served by Rust `pinshot://` protocol (`/media/<id>`).
  * Uses `http://pinshot.localhost/media/<id>` on Windows WebView2 and
  * `pinshot://localhost/media/<id>` on macOS WKWebView / Linux WebKitGTK.

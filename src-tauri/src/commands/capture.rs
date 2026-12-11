@@ -4,14 +4,14 @@ use pinshot_core::{
     apply_hdr_soft_tone_map_rgba, decode_qr_from_rgba, detect_smart_snap_regions,
     format_export_file_name, render_beautified_rgba, AppSettings, BeautifyConfig,
     CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem, CornerToastPayload,
-    DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, PinWindowMeta, PixelColorSample,
-    ProFeatureKey, RectArea,
+    DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, OcrEngineMode, PinWindowMeta,
+    PixelColorSample, ProFeatureKey, RectArea,
 };
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
     create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
-    list_displays as platform_list_displays, list_visible_window_rects, now_epoch_ms,
-    sample_rgba_color, save_rgba_to_download_dir, RgbaFrame,
+    inspect_ppocr_install, list_displays as platform_list_displays, list_visible_window_rects,
+    now_epoch_ms, sample_rgba_color, save_rgba_to_download_dir, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -188,6 +188,16 @@ pub async fn start_capture(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+
+    // Warm up PP-OCRv5 ONNX sessions in the background while the user drags the OCR selection box
+    if target_mode == CaptureMode::Ocr && settings.ocr_engine_mode != OcrEngineMode::Native {
+        let app_data_dir = state.app_data_dir.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if inspect_ppocr_install(&app_data_dir).installed {
+                let _ = warmup_ppocr_sessions(&app_data_dir);
+            }
+        });
+    }
     let chosen_display = display_id.or(if settings.selected_display_id >= 0 {
         Some(settings.selected_display_id as u32)
     } else {
@@ -896,11 +906,10 @@ pub(crate) fn spawn_post_capture_housekeeping(
                     && auto_index
                     && st.is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
                 {
-                    if let Ok(ocr) = st.recognize_frame_ocr(&frame, &saved_item.id, None) {
-                        if st.update_history_ocr_text(&saved_item.id, &ocr.full_text) {
-                            let _ = app_bg.emit("history-updated", true);
-                        }
-                    }
+                    let _ = st.enqueue_background_ocr(crate::state::BgOcrJob::History {
+                        history_id: saved_item.id.clone(),
+                        frame: (*frame).clone(),
+                    });
                 }
             }
 

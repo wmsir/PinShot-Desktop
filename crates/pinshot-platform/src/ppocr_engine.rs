@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use zip::ZipArchive;
@@ -96,9 +97,56 @@ struct LoadedPpOcrSessions {
 
 static GLOBAL_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 static CACHED_SESSIONS: OnceLock<Mutex<Option<LoadedPpOcrSessions>>> = OnceLock::new();
+static LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
+
+const REC_BATCH_SIZE: usize = 6;
 
 fn session_cache() -> &'static Mutex<Option<LoadedPpOcrSessions>> {
     CACHED_SESSIONS.get_or_init(|| Mutex::new(None))
+}
+
+/// Pre-loads PP-OCRv5 ONNX sessions into the process cache so the first capture OCR runs
+/// without model-load latency. No-op when the optional PP-OCRv5 pack is not installed.
+pub fn warmup_ppocr_sessions(app_data_dir: &Path) -> PlatformResult<()> {
+    if !inspect_ppocr_install(app_data_dir).installed {
+        return Ok(());
+    }
+    let model_dir = ppocr_model_dir(app_data_dir);
+    let mut cache_guard = session_cache()
+        .lock()
+        .map_err(|_| PlatformError::Ocr("PP-OCRv5 会话锁异常".to_string()))?;
+    let _ = load_or_get_sessions(&mut cache_guard, &model_dir)?;
+    LAST_USED_MS.store(now_epoch_ms(), Ordering::SeqCst);
+    Ok(())
+}
+
+/// Releases cached PP-OCRv5 ONNX sessions after `idle_ms` of inactivity to reclaim ~150-220 MB RAM.
+/// Uses `try_lock()` so it never blocks an active recognition request.
+pub fn unload_ppocr_sessions_if_idle(idle_ms: u64) -> bool {
+    let Ok(mut guard) = session_cache().try_lock() else {
+        return false;
+    };
+    if guard.is_none() {
+        return false;
+    }
+    let last = LAST_USED_MS.load(Ordering::SeqCst);
+    if last > 0 && now_epoch_ms().saturating_sub(last) >= idle_ms {
+        *guard = None;
+        return true;
+    }
+    false
+}
+
+/// Groups crop indices sorted by ascending scaled width into fixed-size batches to minimize
+/// right-padding waste during batched CRNN recognition.
+pub fn plan_rec_batches(widths: &[u32], batch_size: usize) -> Vec<Vec<usize>> {
+    if widths.is_empty() {
+        return Vec::new();
+    }
+    let step = batch_size.max(1);
+    let mut order: Vec<usize> = (0..widths.len()).collect();
+    order.sort_by_key(|&i| widths[i]);
+    order.chunks(step).map(|c| c.to_vec()).collect()
 }
 
 fn ensure_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
@@ -731,10 +779,18 @@ fn recognize_ppocr_single_tile(
         )
     };
 
-    let mut blocks = Vec::with_capacity(detected_boxes.len());
     let pad_i32 = pad_px as i32;
+    let rec_h = 48u32;
 
-    for (idx, box_rect) in detected_boxes.into_iter().enumerate() {
+    struct PreparedCrop {
+        orig_idx: usize,
+        box_rect: RectArea,
+        crop: RgbaFrame,
+        scaled_w: u32,
+    }
+
+    let mut prepared: Vec<PreparedCrop> = Vec::with_capacity(detected_boxes.len());
+    for (orig_idx, box_rect) in detected_boxes.into_iter().enumerate() {
         let Ok(mut crop) = crop_rgba(&padded, box_rect) else {
             continue;
         };
@@ -762,59 +818,110 @@ fn recognize_ppocr_single_tile(
             }
         }
 
-        // Text recognition via PP-OCRv5 rec_mobile (height = 48, dynamic width)
-        let rec_h = 48u32;
         let rec_ratio = f64::from(crop.width) / f64::from(crop.height.max(1));
         let scaled_w = ((f64::from(rec_h) * rec_ratio).ceil() as u32).clamp(8, 2048);
-        let tensor_w = scaled_w.max(320);
-        let rec_img = resize_rgba_bicubic(&crop, scaled_w, rec_h);
-        let (rec_shape, rec_data) = rgba_to_bgr_chw_norm(&rec_img, Some(tensor_w));
-        let rec_tensor = match Tensor::from_array((rec_shape, rec_data)) {
+        prepared.push(PreparedCrop {
+            orig_idx,
+            box_rect,
+            crop,
+            scaled_w,
+        });
+    }
+
+    // Batched text recognition via PP-OCRv5 rec_mobile sorted by width to minimize padding waste
+    let widths: Vec<u32> = prepared.iter().map(|p| p.scaled_w).collect();
+    let batches = plan_rec_batches(&widths, REC_BATCH_SIZE);
+    let mut indexed_blocks: Vec<(usize, OcrTextBlock)> = Vec::with_capacity(prepared.len());
+
+    for batch in batches {
+        let batch_len = batch.len();
+        let tensor_w = batch
+            .iter()
+            .map(|&i| prepared[i].scaled_w)
+            .max()
+            .unwrap_or(320)
+            .max(320);
+
+        let per_sample = 3 * (rec_h as usize) * (tensor_w as usize);
+        let mut batch_data = Vec::with_capacity(batch_len * per_sample);
+        for &crop_idx in &batch {
+            let item = &prepared[crop_idx];
+            let rec_img = resize_rgba_bicubic(&item.crop, item.scaled_w, rec_h);
+            let (_, sample_data) = rgba_to_bgr_chw_norm(&rec_img, Some(tensor_w));
+            batch_data.extend_from_slice(&sample_data);
+        }
+
+        let rec_tensor = match Tensor::from_array((
+            vec![batch_len, 3, rec_h as usize, tensor_w as usize],
+            batch_data,
+        )) {
             Ok(t) => t,
             Err(_) => continue,
         };
 
-        let (text, conf) = {
-            let outputs = match sessions.rec.run(ort::inputs![rec_tensor]) {
-                Ok(o) => o,
-                Err(_) => continue,
-            };
-            let Ok((out_shape, out_slice)) = outputs[0].try_extract_tensor::<f32>() else {
-                continue;
-            };
-            let dims: &[i64] = out_shape;
-            if dims.len() < 3 {
-                continue;
-            }
-            let timesteps = dims[1].max(0) as usize;
-            let classes = dims[2].max(0) as usize;
-            ctc_greedy_decode(out_slice, timesteps, classes, &sessions.charset)
+        let outputs = match sessions.rec.run(ort::inputs![rec_tensor]) {
+            Ok(o) => o,
+            Err(_) => continue,
         };
-
-        let trimmed = text.trim();
-        if trimmed.is_empty() || conf < 0.42 {
+        let Ok((out_shape, out_slice)) = outputs[0].try_extract_tensor::<f32>() else {
+            continue;
+        };
+        let dims: &[i64] = out_shape;
+        if dims.len() < 3 {
+            continue;
+        }
+        let out_b = dims[0].max(0) as usize;
+        let timesteps = dims[1].max(0) as usize;
+        let classes = dims[2].max(0) as usize;
+        let stride = timesteps.saturating_mul(classes);
+        if stride == 0 {
             continue;
         }
 
-        // Unpad back into original tile coordinates + global tile offset
-        let ux0 = (box_rect.x - pad_i32).clamp(0, tile.width.saturating_sub(1) as i32);
-        let uy0 = (box_rect.y - pad_i32).clamp(0, tile.height.saturating_sub(1) as i32);
-        let ux1 = (box_rect.x + box_rect.width as i32 - pad_i32).clamp(ux0 + 1, tile.width as i32);
-        let uy1 = (box_rect.y + box_rect.height as i32 - pad_i32).clamp(uy0 + 1, tile.height as i32);
+        for (bi, &crop_idx) in batch.iter().enumerate() {
+            if bi >= out_b {
+                break;
+            }
+            let start = bi * stride;
+            let end = start + stride;
+            if end > out_slice.len() {
+                break;
+            }
+            let (text, conf) =
+                ctc_greedy_decode(&out_slice[start..end], timesteps, classes, &sessions.charset);
+            let trimmed = text.trim();
+            if trimmed.is_empty() || conf < 0.42 {
+                continue;
+            }
 
-        blocks.push(OcrTextBlock {
-            id: format!("ppocr_{idx}"),
-            text: trimmed.to_string(),
-            bounds: RectArea {
-                x: ux0.saturating_add(x_offset),
-                y: uy0.saturating_add(y_offset),
-                width: (ux1 - ux0).max(1) as u32,
-                height: (uy1 - uy0).max(1) as u32,
-            },
-            confidence: conf,
-        });
+            let item = &prepared[crop_idx];
+            // Unpad back into original tile coordinates + global tile offset
+            let ux0 = (item.box_rect.x - pad_i32).clamp(0, tile.width.saturating_sub(1) as i32);
+            let uy0 = (item.box_rect.y - pad_i32).clamp(0, tile.height.saturating_sub(1) as i32);
+            let ux1 = (item.box_rect.x + item.box_rect.width as i32 - pad_i32)
+                .clamp(ux0 + 1, tile.width as i32);
+            let uy1 = (item.box_rect.y + item.box_rect.height as i32 - pad_i32)
+                .clamp(uy0 + 1, tile.height as i32);
+
+            indexed_blocks.push((
+                item.orig_idx,
+                OcrTextBlock {
+                    id: format!("ppocr_{}", item.orig_idx),
+                    text: trimmed.to_string(),
+                    bounds: RectArea {
+                        x: ux0.saturating_add(x_offset),
+                        y: uy0.saturating_add(y_offset),
+                        width: (ux1 - ux0).max(1) as u32,
+                        height: (uy1 - uy0).max(1) as u32,
+                    },
+                    confidence: conf,
+                },
+            ));
+        }
     }
 
+    indexed_blocks.sort_by_key(|(orig_idx, _)| *orig_idx);
+    let blocks: Vec<OcrTextBlock> = indexed_blocks.into_iter().map(|(_, blk)| blk).collect();
     Ok(blocks)
 }
 
@@ -834,6 +941,7 @@ pub fn recognize_rgba_ppocr(
         .lock()
         .map_err(|_| PlatformError::Ocr("PP-OCRv5 会话锁异常".to_string()))?;
     let sessions = load_or_get_sessions(&mut cache_guard, &model_dir)?;
+    LAST_USED_MS.store(now_epoch_ms(), Ordering::SeqCst);
 
     let tiles = compute_ocr_2d_tiles(frame.width, frame.height, 1800);
     let mut blocks = if tiles.len() <= 1 {
@@ -851,6 +959,7 @@ pub fn recognize_rgba_ppocr(
         }
         merge_tiled_ocr_blocks(all)
     };
+    LAST_USED_MS.store(now_epoch_ms(), Ordering::SeqCst);
 
     for (idx, blk) in blocks.iter_mut().enumerate() {
         blk.id = format!("ppocr_{idx}");
@@ -938,5 +1047,26 @@ mod tests {
             assert!((32..=1920).contains(&rw));
             assert!((32..=1920).contains(&rh));
         }
+    }
+
+    #[test]
+    fn plan_rec_batches_sorts_by_width_and_covers_all_indices_exactly_once() {
+        assert!(plan_rec_batches(&[], 6).is_empty());
+        let widths = [420u32, 80, 960, 140, 310, 600, 95, 500];
+        let batches = plan_rec_batches(&widths, 3);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 3);
+        assert_eq!(batches[1].len(), 3);
+        assert_eq!(batches[2].len(), 2);
+
+        let flat: Vec<usize> = batches.iter().flatten().copied().collect();
+        assert_eq!(flat.len(), widths.len());
+        // Sorted non-decreasing by width
+        for pair in flat.windows(2) {
+            assert!(widths[pair[0]] <= widths[pair[1]]);
+        }
+        let mut sorted_ids = flat;
+        sorted_ids.sort_unstable();
+        assert_eq!(sorted_ids, (0..widths.len()).collect::<Vec<_>>());
     }
 }

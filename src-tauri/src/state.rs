@@ -7,8 +7,8 @@ use pinshot_core::{
     verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
     ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
     FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
-    LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo, PinWindowMeta,
-    PrivacyConsentState,
+    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
+    PinWindowMeta, PrivacyConsentState,
     ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
     ScrollStitchStatus, StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession,
     CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
@@ -18,21 +18,24 @@ use pinshot_core::{
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
     capture_display_region, compute_global_region_bounds, compute_global_region_center,
-    decode_image_file, encode_rgba_png_fast, get_cursor_position_physical,
+    decode_image_file, encode_rgba_image, encode_rgba_png_fast, get_cursor_position_physical,
     get_or_create_device_id, is_cursor_inside_global_rect, keyring_delete_secret,
-    keyring_get_secret, keyring_set_secret, move_cursor_physical, now_epoch_ms, scroll_wheel_down,
-    RgbaFrame,
+    keyring_get_secret, keyring_set_secret, move_cursor_physical, now_epoch_ms,
+    resize_rgba_bilinear_platform, scroll_wheel_down, RgbaFrame,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_IN_MEMORY_FRAMES: usize = 48;
+const MAX_IN_MEMORY_FRAME_BYTES: usize = 640 * 1024 * 1024;
+const THUMBNAIL_MAX_SIDE_PX: u32 = 480;
 const MAX_HISTORY_ITEMS: usize = 1000;
 const MAX_COLOR_SWATCHES: usize = 16;
 const MAX_CRASH_ENTRIES: usize = 10;
@@ -101,10 +104,14 @@ impl StoredFrame {
 }
 
 /// Bounded in-memory RGBA frame store served via `pinshot://localhost/frame/<id>` with zero Base64 IPC bloat.
+/// Enforces both an entry count cap and a byte budget so 4K/HiDPI captures never cause unbounded RAM growth.
 pub struct PixelFrameStore {
     frames: HashMap<String, Arc<StoredFrame>>,
     order: VecDeque<String>,
     pinned_ids: HashSet<String>,
+    total_bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
 }
 
 impl PixelFrameStore {
@@ -113,6 +120,21 @@ impl PixelFrameStore {
             frames: HashMap::new(),
             order: VecDeque::new(),
             pinned_ids: HashSet::new(),
+            total_bytes: 0,
+            max_frames: MAX_IN_MEMORY_FRAMES,
+            max_bytes: MAX_IN_MEMORY_FRAME_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_budget(max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            frames: HashMap::new(),
+            order: VecDeque::new(),
+            pinned_ids: HashSet::new(),
+            total_bytes: 0,
+            max_frames,
+            max_bytes,
         }
     }
 
@@ -127,10 +149,12 @@ impl PixelFrameStore {
         prefix: &str,
     ) -> (String, Arc<StoredFrame>) {
         let id = format!("{}_{}", prefix, uuid::Uuid::new_v4().simple());
+        let frame_bytes = frame.rgba.len();
         let entry = Arc::new(StoredFrame::new(frame));
+        self.total_bytes = self.total_bytes.saturating_add(frame_bytes);
         self.frames.insert(id.clone(), Arc::clone(&entry));
         self.order.push_back(id.clone());
-        self.evict_if_needed();
+        self.evict_if_needed(&id);
         (id, entry)
     }
 
@@ -156,7 +180,9 @@ impl PixelFrameStore {
 
     pub fn remove(&mut self, frame_id: &str) {
         self.pinned_ids.remove(frame_id);
-        self.frames.remove(frame_id);
+        if let Some(removed) = self.frames.remove(frame_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.frame.rgba.len());
+        }
         self.order.retain(|item| item != frame_id);
     }
 
@@ -167,11 +193,19 @@ impl PixelFrameStore {
             .map(ToOwned::to_owned)
     }
 
-    fn evict_if_needed(&mut self) {
-        while self.frames.len() > MAX_IN_MEMORY_FRAMES {
-            if let Some(pos) = self.order.iter().position(|id| !self.pinned_ids.contains(id)) {
+    fn evict_if_needed(&mut self, protected_id: &str) {
+        while self.frames.len() > self.max_frames || self.total_bytes > self.max_bytes {
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|id| id != protected_id && !self.pinned_ids.contains(id))
+            {
                 if let Some(evicted) = self.order.remove(pos) {
-                    self.frames.remove(&evicted);
+                    if let Some(removed) = self.frames.remove(&evicted) {
+                        self.total_bytes = self
+                            .total_bytes
+                            .saturating_sub(removed.frame.rgba.len());
+                    }
                     continue;
                 }
             }
@@ -511,6 +545,106 @@ impl ActiveScrollSession {
     }
 }
 
+/// Background offline OCR job routed through a single bounded worker thread.
+pub enum BgOcrJob {
+    Clipboard { entry_id: String, frame: RgbaFrame },
+    History { history_id: String, frame: RgbaFrame },
+}
+
+struct DebouncedWriterInner {
+    path: PathBuf,
+    pending: Mutex<Option<Vec<u8>>>,
+    write_lock: Mutex<()>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+/// Coalesces rapid JSON file rewrites (such as clipboard/history bursts) into a single atomic write
+/// after a 350ms quiet window, while supporting synchronous flush on exit or in tests.
+struct DebouncedJsonWriter {
+    inner: Arc<DebouncedWriterInner>,
+    started: AtomicBool,
+}
+
+impl DebouncedJsonWriter {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(DebouncedWriterInner {
+                path,
+                pending: Mutex::new(None),
+                write_lock: Mutex::new(()),
+                cv: Condvar::new(),
+                closed: AtomicBool::new(false),
+            }),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let inner = Arc::clone(&self.inner);
+            let _ = thread::Builder::new()
+                .name("pinshot-json-writer".to_string())
+                .spawn(move || loop {
+                    {
+                        let mut guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_none() && !inner.closed.load(Ordering::SeqCst) {
+                            guard = inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.is_none() && inner.closed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    if !inner.closed.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(350));
+                    }
+                    let _write_guard = inner.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let payload = {
+                        let mut guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.take()
+                    };
+                    if let Some(bytes) = payload {
+                        write_bytes_atomic(&inner.path, &bytes);
+                    }
+                });
+        }
+    }
+
+    fn schedule(&self, bytes: Vec<u8>) {
+        self.ensure_worker_started();
+        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(bytes);
+        self.inner.cv.notify_one();
+    }
+
+    fn flush_now(&self) {
+        let _write_guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let payload = {
+            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(bytes) = payload {
+            write_bytes_atomic(&self.inner.path, &bytes);
+        }
+    }
+}
+
+impl Drop for DebouncedJsonWriter {
+    fn drop(&mut self) {
+        self.flush_now();
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.cv.notify_all();
+    }
+}
+
 pub struct AppState {
     pub app_data_dir: PathBuf,
     pub crash_log_path: PathBuf,
@@ -554,12 +688,23 @@ pub struct AppState {
     pub cached_yearly_last_seen: Mutex<u64>,
     pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub ppocr_downloading: AtomicBool,
+    bg_ocr_tx: OnceLock<SyncSender<BgOcrJob>>,
+    history_writer: DebouncedJsonWriter,
+    clipboard_writer: DebouncedJsonWriter,
 }
 
 impl AppState {
     pub fn initialize(app_data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
-        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp", "clipboard"] {
+        for sub in [
+            "captures",
+            "recordings",
+            "gifs",
+            "covers",
+            "transcode_tmp",
+            "clipboard",
+            "thumbs",
+        ] {
             let _ = fs::create_dir_all(app_data_dir.join(sub));
         }
 
@@ -619,6 +764,9 @@ impl AppState {
             (None, 0)
         };
 
+        let history_writer = DebouncedJsonWriter::new(app_data_dir.join("history.json"));
+        let clipboard_writer = DebouncedJsonWriter::new(app_data_dir.join("clipboard.json"));
+
         let state = Self {
             app_data_dir,
             crash_log_path,
@@ -663,6 +811,9 @@ impl AppState {
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
             fwpt_login_cancel: Mutex::new(None),
             ppocr_downloading: AtomicBool::new(false),
+            bg_ocr_tx: OnceLock::new(),
+            history_writer,
+            clipboard_writer,
         };
         state.prune_orphaned_history_files();
         state
@@ -732,11 +883,30 @@ impl AppState {
     }
 
     pub fn persist_history(&self, items: &[CaptureHistoryItem]) {
-        save_json_atomic(&self.app_data_dir.join("history.json"), items);
+        if let Ok(bytes) = serde_json::to_vec(items) {
+            self.history_writer.schedule(bytes);
+        }
     }
 
     pub fn persist_clipboard_entries(&self, entries: &[ClipboardEntry]) {
-        save_json_atomic(&self.app_data_dir.join("clipboard.json"), entries);
+        if let Ok(bytes) = serde_json::to_vec(entries) {
+            self.clipboard_writer.schedule(bytes);
+        }
+    }
+
+    pub fn flush_pending_persistence(&self) {
+        self.history_writer.flush_now();
+        self.clipboard_writer.flush_now();
+    }
+
+    pub fn set_background_ocr_sender(&self, tx: SyncSender<BgOcrJob>) {
+        let _ = self.bg_ocr_tx.set(tx);
+    }
+
+    pub fn enqueue_background_ocr(&self, job: BgOcrJob) -> bool {
+        self.bg_ocr_tx
+            .get()
+            .is_some_and(|tx| tx.try_send(job).is_ok())
     }
 
     pub fn ingest_clipboard_text(
@@ -1232,10 +1402,127 @@ impl AppState {
         decode_image_file(Path::new(&file_path)).ok().map(Arc::new)
     }
 
+    pub fn remove_cached_thumbnail(&self, id: &str) {
+        if is_valid_thumb_id(id) {
+            let _ = fs::remove_file(self.app_data_dir.join("thumbs").join(format!("{id}.jpg")));
+        }
+    }
+
+    /// Resolves (or lazily generates & disk-caches) a lightweight JPEG thumbnail (max 480px)
+    /// for History & Clipboard list views so lists never decode full-resolution 4K PNGs.
+    pub fn resolve_thumbnail_bytes(&self, id: &str) -> Option<(Vec<u8>, &'static str)> {
+        if !is_valid_thumb_id(id) {
+            return None;
+        }
+        let thumb_dir = self.app_data_dir.join("thumbs");
+        let cache_path = thumb_dir.join(format!("{id}.jpg"));
+        if let Ok(cached) = fs::read(&cache_path) {
+            if !cached.is_empty() {
+                return Some((cached, "image/jpeg"));
+            }
+        }
+
+        // 1. Check persisted History items first
+        enum ThumbSource {
+            PrebuiltFile(String),
+            DecodeFile(String),
+            InMemory(Arc<RgbaFrame>),
+        }
+
+        let source = {
+            let hist_lookup = self.history.lock().ok().and_then(|guard| {
+                let item = guard
+                    .iter()
+                    .find(|h| h.frame_id == id || h.id == id)?;
+                if let Some(t) = item
+                    .thumbnail_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    return Some(Some(ThumbSource::PrebuiltFile(t.to_string())));
+                }
+                if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
+                    return Some(None);
+                }
+                if !item.file_path.is_empty() {
+                    return Some(Some(ThumbSource::DecodeFile(item.file_path.clone())));
+                }
+                Some(None)
+            });
+
+            match hist_lookup {
+                Some(Some(src)) => Some(src),
+                Some(None) => return None,
+                None => {
+                    let cb_path = self.clipboard_entries.lock().ok().and_then(|guard| {
+                        guard
+                            .iter()
+                            .find(|e| e.frame_id == id || e.id == id)
+                            .and_then(|e| e.image_path.clone())
+                            .filter(|p| !p.trim().is_empty())
+                    });
+                    if let Some(p) = cb_path {
+                        Some(ThumbSource::DecodeFile(p))
+                    } else {
+                        self.frames
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.get(id))
+                            .map(ThumbSource::InMemory)
+                    }
+                }
+            }
+        }?;
+
+        let frame = match source {
+            ThumbSource::PrebuiltFile(path) => {
+                let bytes = fs::read(&path).ok()?;
+                let lower = path.to_ascii_lowercase();
+                let mime = if lower.ends_with(".gif") {
+                    "image/gif"
+                } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                    "image/jpeg"
+                } else if lower.ends_with(".webp") {
+                    "image/webp"
+                } else {
+                    "image/png"
+                };
+                return Some((bytes, mime));
+            }
+            ThumbSource::DecodeFile(path) => decode_image_file(Path::new(&path)).ok()?,
+            ThumbSource::InMemory(arc_frame) => (*arc_frame).clone(),
+        };
+
+        if frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let max_side = frame.width.max(frame.height);
+        let thumb_frame = if max_side > THUMBNAIL_MAX_SIDE_PX {
+            let scale = f64::from(THUMBNAIL_MAX_SIDE_PX) / f64::from(max_side);
+            let tw = ((f64::from(frame.width) * scale).round() as u32).max(1);
+            let th = ((f64::from(frame.height) * scale).round() as u32).max(1);
+            resize_rgba_bilinear_platform(&frame, tw, th)
+        } else {
+            frame
+        };
+
+        let jpeg = encode_rgba_image(&thumb_frame, ImageExportFormat::Jpeg, 82).ok()?;
+        let _ = fs::create_dir_all(&thumb_dir);
+        write_bytes_atomic(&cache_path, &jpeg);
+        Some((jpeg, "image/jpeg"))
+    }
+
     pub fn prune_orphaned_history_files(&self) -> u32 {
         let mut live_paths: HashSet<String> = HashSet::new();
+        let mut live_ids: HashSet<String> = HashSet::new();
         if let Ok(items) = self.history.lock() {
             for item in items.iter() {
+                if !item.id.is_empty() {
+                    live_ids.insert(item.id.clone());
+                }
+                if !item.frame_id.is_empty() {
+                    live_ids.insert(item.frame_id.clone());
+                }
                 if !item.file_path.is_empty() {
                     live_paths.insert(item.file_path.clone());
                 }
@@ -1248,6 +1535,12 @@ impl AppState {
         }
         if let Ok(entries) = self.clipboard_entries.lock() {
             for item in entries.iter() {
+                if !item.id.is_empty() {
+                    live_ids.insert(item.id.clone());
+                }
+                if !item.frame_id.is_empty() {
+                    live_ids.insert(item.frame_id.clone());
+                }
                 if let Some(path) = &item.image_path {
                     if !path.is_empty() {
                         live_paths.insert(path.clone());
@@ -1268,6 +1561,21 @@ impl AppState {
                         {
                             removed = removed.saturating_add(1);
                         }
+                    }
+                }
+            }
+        }
+        let thumbs_dir = self.app_data_dir.join("thumbs");
+        if let Ok(entries) = fs::read_dir(thumbs_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let keep = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| live_ids.contains(stem));
+                    if !keep && fs::remove_file(&p).is_ok() {
+                        removed = removed.saturating_add(1);
                     }
                 }
             }
@@ -1839,21 +2147,33 @@ fn should_persist_yearly_last_seen(prev_seen: u64, now: u64) -> bool {
         && (prev_seen == 0 || now.saturating_sub(prev_seen) >= YEARLY_LAST_SEEN_WRITE_INTERVAL_MS)
 }
 
-fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) {
-    let Ok(json) = serde_json::to_string_pretty(value) else {
-        return;
-    };
+fn is_valid_thumb_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("data.json");
+        .unwrap_or("data.bin");
     let tmp = path.with_file_name(format!(
         "{file_name}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    if fs::write(&tmp, json).is_err() || fs::rename(&tmp, path).is_err() {
+    if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) {
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    write_bytes_atomic(path, json.as_bytes());
 }
 
 #[cfg(test)]
@@ -1890,6 +2210,32 @@ mod tests {
     }
 
     #[test]
+    fn pixel_frame_store_enforces_byte_budget_keeping_pinned_and_newest() {
+        let mut store = PixelFrameStore::with_budget(48, 40);
+        let small = RgbaFrame::new(2, 2, vec![255u8; 16]).expect("16B frame");
+        let pinned = store.insert_pinned(small.clone(), "pin");
+        let u1 = store.insert(small.clone(), "cap");
+        assert!(store.get(&pinned).is_some());
+        assert!(store.get(&u1).is_some());
+        assert_eq!(store.total_bytes, 32);
+
+        // Inserting u2 pushes total_bytes to 48 > 40 -> evicts oldest unpinned u1, retains pinned & u2
+        let u2 = store.insert(small.clone(), "cap");
+        assert!(store.get(&pinned).is_some());
+        assert!(store.get(&u1).is_none());
+        assert!(store.get(&u2).is_some());
+        assert_eq!(store.total_bytes, 32);
+
+        // Inserting an oversized frame (64B > 40B budget) evicts u2, keeps pinned AND the newly inserted frame
+        let big = RgbaFrame::new(4, 4, vec![128u8; 64]).expect("64B frame");
+        let big_id = store.insert(big, "cap");
+        assert!(store.get(&pinned).is_some());
+        assert!(store.get(&u2).is_none());
+        assert!(store.get(&big_id).is_some());
+        assert_eq!(store.total_bytes, 80);
+    }
+
+    #[test]
     fn history_media_and_ocr_fallback_survive_empty_frame_store_restart() {
         let base = std::env::temp_dir().join(format!(
             "pinshot_state_hist_{}",
@@ -1907,9 +2253,21 @@ mod tests {
             .expect("saved history");
         assert_eq!(saved.frame_id, saved.id);
 
+        // Generate & cache JPEG thumbnail, then flush debounced JSON before simulated restart
+        let (thumb_bytes, thumb_mime) = state
+            .resolve_thumbnail_bytes(&saved.frame_id)
+            .expect("generated jpeg thumbnail");
+        assert_eq!(thumb_mime, "image/jpeg");
+        assert!(thumb_bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(base.join("thumbs").join(format!("{}.jpg", saved.frame_id)).is_file());
+        state.flush_pending_persistence();
+
         // Simulate app restart with fresh AppState and empty in-memory PixelFrameStore
         drop(state);
         let restarted = AppState::initialize(base.clone());
+        // Cached thumbnail must survive startup orphan pruning!
+        assert!(base.join("thumbs").join(format!("{}.jpg", saved.frame_id)).is_file());
+        assert!(restarted.resolve_thumbnail_bytes("../escape").is_none());
         let (bytes, mime) = restarted
             .resolve_history_media_bytes(&saved.frame_id)
             .expect("disk fallback thumbnail bytes");
@@ -2082,6 +2440,7 @@ mod tests {
         assert_eq!(img.kind, ClipboardItemKind::Image);
         assert_eq!(img.image_width, 4);
         assert_eq!(img.image_height, 3);
+        state.flush_pending_persistence();
 
         drop(state);
         let restarted = AppState::initialize(base.clone());

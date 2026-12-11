@@ -18,8 +18,8 @@ use std::path::Path;
 pub use ppocr_engine::{
     current_ocr_platform_pack_key, default_ppocr_pack_size_label, inspect_ppocr_install,
     install_ppocr_pack_from_zip_bytes, ppocr_model_dir, recognize_rgba_ppocr, sha256_hex_bytes,
-    uninstall_ppocr_pack, PpOcrInstallInfo, DEFAULT_PPOCR_MANIFEST_URL, DEFAULT_PPOCR_VERSION,
-    ORT_RUNTIME_LIB_NAME,
+    uninstall_ppocr_pack, unload_ppocr_sessions_if_idle, warmup_ppocr_sessions, PpOcrInstallInfo,
+    DEFAULT_PPOCR_MANIFEST_URL, DEFAULT_PPOCR_VERSION, ORT_RUNTIME_LIB_NAME,
 };
 
 pub use common::{

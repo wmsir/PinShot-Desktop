@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { thumbUrl } from '../lib/api';
   import {
     formatFileSize,
     type ClipboardEntry,
@@ -11,7 +12,7 @@
     entries: ClipboardEntry[];
     queueItems?: ClipboardEntry[];
     status: ClipboardMonitorStatus;
-    frameUrl: (id: string) => string;
+    frameUrl?: (id: string) => string;
     onSearch?: (params: {
       query?: string;
       kind?: ClipboardItemKind | null;
@@ -44,7 +45,6 @@
     entries,
     queueItems = [],
     status,
-    frameUrl,
     onSearch,
     onCopy,
     onTransformCopy,
@@ -633,7 +633,7 @@
           {:else if entry.kind === 'image'}
             <div class="image-preview-wrap">
               <img
-                src={frameUrl(entry.frameId)}
+                src={thumbUrl(entry.frameId)}
                 alt="剪贴板图片预览"
                 class="entry-thumb"
                 loading="lazy"

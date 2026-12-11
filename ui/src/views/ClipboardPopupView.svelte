@@ -5,7 +5,6 @@
     copyClipboardEntry,
     deleteClipboardEntry,
     enqueueClipboardEntries,
-    frameUrl,
     getClipboardStatus,
     listClipboardEntries,
     openTeleprompterWithText,
@@ -16,6 +15,7 @@
     showMainWindow,
     startWindowDragFromEvent,
     subscribeEvent,
+    thumbUrl,
     toggleClipboardEntryPinned,
     transformAndCopyClipboardEntry,
   } from '../lib/api';
@@ -361,7 +361,7 @@
           <div class="row-main">
             {#if entry.kind === 'image'}
               <div class="row-img-wrap">
-                <img src={frameUrl(entry.frameId)} alt="剪贴板图片缩略图" class="row-thumb" />
+                <img src={thumbUrl(entry.frameId)} alt="剪贴板图片缩略图" class="row-thumb" />
                 <div class="row-img-meta">
                   <span class="row-meta mono">{entry.imageWidth}×{entry.imageHeight}</span>
                   {#if entry.ocrText}

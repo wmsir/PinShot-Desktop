@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { frameUrl, mediaUrl, packBinaryCommandPayload } from '../api';
+import { frameUrl, mediaUrl, packBinaryCommandPayload, thumbUrl } from '../api';
 import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
@@ -214,7 +214,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.6.0');
+    expect(APP_VERSION).toBe('1.6.1');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -276,6 +276,10 @@ describe('api.ts contract & UI compliance', () => {
     expect(frameUrl('f_123', false)).toBe('pinshot://localhost/frame/f_123');
     expect(frameUrl('f_123', true)).toBe('http://pinshot.localhost/frame/f_123');
     expect(frameUrl('', false)).toBe('');
+
+    expect(thumbUrl('f_123', false)).toBe('pinshot://localhost/thumb/f_123');
+    expect(thumbUrl('f_123', true)).toBe('http://pinshot.localhost/thumb/f_123');
+    expect(thumbUrl('', false)).toBe('');
   });
 
   it('routes mediaUrl cleanly across Windows WebView2 and macOS/Linux WKWebView with URI encoding', () => {

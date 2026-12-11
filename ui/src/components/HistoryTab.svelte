@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { thumbUrl } from '../lib/api';
   import {
     formatFileSize,
     type CaptureHistoryItem,
@@ -595,7 +596,7 @@
               onclick={() => toggleSelect(item)}
             >
               {#if item.frameId}
-                <img src={frameUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
+                <img src={thumbUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
               {:else}
                 <div class="thumb-placeholder">
                   <span>{item.kind === 'recording' ? '🎬' : item.kind === 'gif' ? '🎞' : '🖼'}</span>
@@ -611,7 +612,7 @@
           {:else}
             <div class="thumb-wrap">
               {#if item.frameId}
-                <img src={frameUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
+                <img src={thumbUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
               {:else}
                 <div class="thumb-placeholder">
                   <span>{item.kind === 'recording' ? '🎬' : item.kind === 'gif' ? '🎞' : '🖼'}</span>

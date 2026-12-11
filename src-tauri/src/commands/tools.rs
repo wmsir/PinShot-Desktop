@@ -378,6 +378,44 @@ pub async fn rerun_ocr_on_active_frame(
     Ok(result)
 }
 
+/// Spawns a single bounded background OCR worker thread (`pinshot-bg-ocr`) handling both
+/// silent clipboard image indexing and post-capture history indexing without spawning unbounded threads.
+pub fn spawn_background_ocr_worker(app: AppHandle) {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::state::BgOcrJob>(16);
+    if let Some(st) = app.try_state::<AppState>() {
+        st.set_background_ocr_sender(tx);
+    } else {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("pinshot-bg-ocr".to_string())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let Some(st) = app.try_state::<AppState>() else {
+                    continue;
+                };
+                match job {
+                    crate::state::BgOcrJob::Clipboard { entry_id, frame } => {
+                        if let Ok(ocr) = st.recognize_frame_ocr(&frame, &entry_id, None) {
+                            if !ocr.full_text.trim().is_empty()
+                                && st.update_clipboard_entry_ocr_text(&entry_id, &ocr.full_text)
+                            {
+                                let _ = app.emit("clipboard-updated", true);
+                            }
+                        }
+                    }
+                    crate::state::BgOcrJob::History { history_id, frame } => {
+                        if let Ok(ocr) = st.recognize_frame_ocr(&frame, &history_id, None) {
+                            if st.update_history_ocr_text(&history_id, &ocr.full_text) {
+                                let _ = app.emit("history-updated", true);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
+
 #[tauri::command]
 pub async fn get_ocr_engine_status(app: AppHandle) -> Result<OcrEngineStatus, String> {
     let app_bg = app.clone();
@@ -965,6 +1003,10 @@ pub async fn delete_history_item(app: AppHandle, history_id: String) -> Result<(
             }
             if let Some(thumb) = &removed.thumbnail_path {
                 let _ = fs::remove_file(thumb);
+            }
+            st.remove_cached_thumbnail(&removed.id);
+            if removed.frame_id != removed.id {
+                st.remove_cached_thumbnail(&removed.frame_id);
             }
             st.persist_history(&guard);
         }
