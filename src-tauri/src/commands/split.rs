@@ -488,6 +488,7 @@ pub async fn set_split_dock_collapsed(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_split_dock_layout(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1021,6 +1022,7 @@ pub fn get_split_compare_session(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn open_split_compare(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1167,9 +1169,10 @@ pub fn swap_split_compare_slots(
             .split_compare
             .lock()
             .map_err(|_| "split_compare lock poisoned".to_string())?;
-        std::mem::swap(&mut guard.left, &mut guard.right);
-        guard.updated_at = now_epoch_ms();
-        guard.clone()
+        let session = &mut *guard;
+        std::mem::swap(&mut session.left, &mut session.right);
+        session.updated_at = now_epoch_ms();
+        session.clone()
     };
     let _ = app.emit("split-compare-updated", &updated);
     Ok(updated)
