@@ -113,7 +113,9 @@ async fn ensure_webdav_collections(
     let Ok(mkcol_method) = reqwest::Method::from_bytes(b"MKCOL") else {
         return;
     };
-    let urls = build_webdav_mkcol_urls(endpoint, effective_prefix, file_name);
+    let Ok(urls) = build_webdav_mkcol_urls(endpoint, effective_prefix, file_name) else {
+        return;
+    };
     for url in urls {
         let mut req = client.request(mkcol_method.clone(), url);
         if !user.is_empty() {
@@ -616,6 +618,7 @@ pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String
     let Some((cfg, secret, id, path, root)) = prep else {
         return;
     };
+    let id_for_name = id.clone();
     let read_res = tauri::async_runtime::spawn_blocking(move || -> Option<(String, Vec<u8>)> {
         let meta = fs::metadata(&path).ok()?;
         if meta.len() == 0 || meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
@@ -626,7 +629,7 @@ pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String
             .file_name()
             .and_then(|s| s.to_str())
             .map(ToString::to_string)
-            .unwrap_or_else(|| format!("{id}.mp4"));
+            .unwrap_or_else(|| format!("{id_for_name}.mp4"));
         Some((fname, bytes))
     })
     .await
