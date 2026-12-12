@@ -254,10 +254,20 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.2');
+    expect(APP_VERSION).toBe('1.8.3');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
+
+    const videoPreviewSrc = readFileSync(resolve(__dirname, '../../views/VideoPreviewView.svelte'), 'utf8');
+    expect(videoPreviewSrc).toContain('transport-bar');
+    expect(videoPreviewSrc).toContain('setFullscreen');
+    expect(videoPreviewSrc).toContain('is-fullscreen');
+    expect(videoPreviewSrc).not.toContain('max-height: 52vh');
+    expect(videoPreviewSrc).not.toMatch(/<video[\s\S]*?\bcontrols\b/);
+
+    const typesSrc = readFileSync(resolve(__dirname, '../types.ts'), 'utf8');
+    expect(typesSrc).toContain('recordCountdownSeconds: 0');
   });
 
   it('contains zero third-party brand names, zero hype redaction labels, and zero legacy ¥15 pricing across ui/src', () => {

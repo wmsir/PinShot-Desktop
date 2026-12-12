@@ -719,7 +719,13 @@ impl AppState {
 
         let settings_path = app_data_dir.join("settings.json");
         let mut settings: AppSettings = load_json_or_default(&settings_path);
-        if backfill_missing_hotkeys(&mut settings.hotkeys) && settings_path.is_file() {
+        let mut settings_dirty = backfill_missing_hotkeys(&mut settings.hotkeys);
+        if !settings.record_countdown_explicit {
+            settings.record_countdown_seconds = 0;
+            settings.record_countdown_explicit = true;
+            settings_dirty = true;
+        }
+        if settings_dirty && settings_path.is_file() {
             save_json_atomic(&settings_path, &settings);
         }
         let privacy_consent: PrivacyConsentState =

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.8.2';
+export const APP_VERSION = '1.8.3';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -1069,6 +1069,7 @@ export interface AppSettings {
   videoCodecPreset: VideoCodecPreset;
   videoQualityPreset: VideoQualityPreset;
   recordCountdownSeconds: number;
+  recordCountdownExplicit?: boolean;
   filenameTemplate: string;
   defaultPinOpacity: number;
   defaultDelaySeconds: number;
@@ -1292,7 +1293,8 @@ export function createDefaultAppSettings(): AppSettings {
     licenseServerUrl: DEFAULT_LICENSE_SERVER_URL,
     videoCodecPreset: 'h264_mp4',
     videoQualityPreset: '1080p',
-    recordCountdownSeconds: 3,
+    recordCountdownSeconds: 0,
+    recordCountdownExplicit: true,
     filenameTemplate: FILENAME_TEMPLATE_DEFAULT,
     defaultPinOpacity: 1.0,
     defaultDelaySeconds: 3,

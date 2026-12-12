@@ -122,7 +122,9 @@ fn resolve_split_dock_capture_excluded(app: &AppHandle) -> bool {
 /// - Transparent windows (`recording-border`, `overlay`, `toast`, `pin-*`) use `set_content_protected`
 ///   on macOS, and on Windows avoid `WDA_EXCLUDEFROMCAPTURE` (instead temporarily hiding visible
 ///   `pin-*` and `toast` windows during recording and restoring hidden pins afterward).
-pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) {
+pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) -> bool {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut any_transparent_hidden = false;
     for (label, win) in app.webview_windows() {
         if !is_transparent_webview_window(&label) {
             let should_exclude = if label == WINDOW_SPLIT_DOCK {
@@ -144,8 +146,12 @@ pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) 
         {
             if excluded {
                 if label == WINDOW_TOAST {
+                    if win.is_visible().unwrap_or(false) {
+                        any_transparent_hidden = true;
+                    }
                     let _ = win.hide();
                 } else if label.starts_with("pin-") && win.is_visible().unwrap_or(false) {
+                    any_transparent_hidden = true;
                     let _ = win.hide();
                     if let Some(st) = app.try_state::<AppState>() {
                         if let Ok(mut hidden) = st.hidden_pins_for_recording.lock() {
@@ -184,6 +190,8 @@ pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) 
             }
         }
     }
+
+    any_transparent_hidden
 }
 
 /// Shows a pin window unless scroll capture or Windows recording self-exclusion is currently
@@ -950,35 +958,52 @@ pub fn open_or_focus_tool_window(
     Ok(())
 }
 
+/// Pre-warms a hidden opaque dark recording control bar at startup so starting screen recording
+/// never suffers a 600–1200ms Windows WebView2 cold-boot lag.
+pub fn prewarm_recorder_bar_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_RECORDER_BAR).is_some() {
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
+        app,
+        WINDOW_RECORDER_BAR,
+        WebviewUrl::App("index.html?view=recorder".into()),
+    )
+    .title("瞬贴 PinShot 录屏控制栏")
+    .inner_size(RECORDER_BAR_LOGICAL_WIDTH, RECORDER_BAR_LOGICAL_HEIGHT)
+    .decorations(false)
+    .transparent(false)
+    .background_color(HUD_DARK_BG)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to pre-warm recorder bar window: {e}"))?;
+    apply_window_capture_exclusion(&win, true);
+    Ok(())
+}
+
+/// Hides the recording control bar without destroying its pre-warmed WebView2 instance.
+pub fn hide_recorder_bar_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_RECORDER_BAR) {
+        let _ = win.hide();
+    }
+}
+
 /// Opens or repositions the opaque dark recording control bar cleanly at top-center of `display`.
 pub fn open_recorder_bar_on_display(
     app: &AppHandle,
     display: Option<&DisplayTargetInfo>,
 ) -> Result<(), String> {
-    let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDER_BAR) {
-        existing
-    } else {
-        let created = WebviewWindowBuilder::new(
-            app,
-            WINDOW_RECORDER_BAR,
-            WebviewUrl::App("index.html?view=recorder".into()),
-        )
-        .title("瞬贴 PinShot 录屏控制栏")
-        .inner_size(RECORDER_BAR_LOGICAL_WIDTH, RECORDER_BAR_LOGICAL_HEIGHT)
-        .decorations(false)
-        .transparent(false)
-        .background_color(HUD_DARK_BG)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .shadow(false)
-        .focused(false)
-        .visible(false)
-        .build()
-        .map_err(|e| format!("failed to open recorder bar window: {e}"))?;
-        apply_window_capture_exclusion(&created, true);
-        created
-    };
+    if app.get_webview_window(WINDOW_RECORDER_BAR).is_none() {
+        prewarm_recorder_bar_window(app)?;
+    }
+    let win = app
+        .get_webview_window(WINDOW_RECORDER_BAR)
+        .ok_or_else(|| "recorder bar window unavailable".to_string())?;
 
     if let Some(disp) = display {
         let scale = if disp.scale_factor.is_finite() {

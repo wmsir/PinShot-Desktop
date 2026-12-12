@@ -107,6 +107,7 @@
     startCapture,
     startDelayedCapture,
     startFreeTrial,
+    startScreenRecording,
     startSopRecording,
     stitchHistoryItems,
     subscribeEvent,
@@ -612,7 +613,7 @@
       } else if (actionId === 'scroll') {
         await startCapture('scroll', disp);
       } else if (actionId === 'record_full' || actionId === 'record') {
-        await startCapture('record_fullscreen', disp);
+        await startScreenRecording();
       } else if (actionId === 'record_region') {
         await startCapture('record_region', disp);
       } else if (actionId === 'gif') {

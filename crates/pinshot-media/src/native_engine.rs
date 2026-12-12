@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::presets::resize_rgba_cow;
 use crate::presets::{
     compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms,
     compute_transcode_spec_for_duration, resize_rgba_bilinear, resolve_recording_spec,
@@ -6,10 +8,14 @@ use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
     AudioInputDeviceInfo, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
 };
-use pinshot_platform::{capture_display, capture_display_region, crop_rgba, RgbaFrame};
+use pinshot_platform::{
+    capture_display, capture_display_region, crop_rgba, get_cursor_position_physical,
+    list_displays, select_display_for_cursor, RgbaFrame,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -116,6 +122,8 @@ pub struct ActiveVideoRecorder {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
+    recording_active: Arc<AtomicBool>,
+    countdown_rem: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU64>,
     mic_level_bits: Arc<AtomicU32>,
     system_level_bits: Arc<AtomicU32>,
@@ -132,6 +140,14 @@ impl ActiveVideoRecorder {
 
     pub fn is_paused(&self) -> bool {
         self.paused_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn is_recording_active(&self) -> bool {
+        self.recording_active.load(Ordering::Relaxed)
+    }
+
+    pub fn countdown_remaining(&self) -> u32 {
+        self.countdown_rem.load(Ordering::Relaxed)
     }
 
     pub fn set_mic_muted(&self, muted: bool) {
@@ -270,6 +286,53 @@ pub fn compute_effective_gif_fps(frame_count: usize, span_ms: u64, requested_fps
     (actual as u32).clamp(1, max_fps)
 }
 
+/// Resolves recording source dimensions in <0.5ms using OS monitor metadata (zero wasted BitBlt
+/// screen grab before recording starts), falling back to a probe capture only if display metadata
+/// is unavailable.
+fn resolve_recording_source_dimensions(
+    display_opt: Option<u32>,
+    is_region: bool,
+    region: RectArea,
+) -> MediaResult<(u32, u32)> {
+    if let Ok(displays) = list_displays() {
+        let matched = display_opt
+            .and_then(|id| displays.iter().find(|d| d.display_id == id))
+            .or_else(|| {
+                let cursor_id = select_display_for_cursor(&displays, get_cursor_position_physical());
+                cursor_id.and_then(|id| displays.iter().find(|d| d.display_id == id))
+            })
+            .or_else(|| displays.iter().find(|d| d.is_default))
+            .or_else(|| displays.first());
+
+        if let Some(disp) = matched {
+            if disp.width_px >= 16 && disp.height_px >= 16 {
+                if is_region && region.width >= 16 && region.height >= 16 {
+                    let max_x = disp.width_px.saturating_sub(1) as i32;
+                    let max_y = disp.height_px.saturating_sub(1) as i32;
+                    let start_x = region.x.clamp(0, max_x) as u32;
+                    let start_y = region.y.clamp(0, max_y) as u32;
+                    let max_w = disp.width_px.saturating_sub(start_x);
+                    let max_h = disp.height_px.saturating_sub(start_y);
+                    let crop_w = region.width.clamp(1, max_w.max(1));
+                    let crop_h = region.height.clamp(1, max_h.max(1));
+                    return Ok((crop_w, crop_h));
+                }
+                return Ok((disp.width_px, disp.height_px));
+            }
+        }
+    }
+
+    let probe_frame = if is_region && region.width >= 16 && region.height >= 16 {
+        capture_display_region(display_opt, region)
+            .map_err(|e| MediaError::Recording(e.to_string()))?
+    } else {
+        capture_display(display_opt)
+            .map_err(|e| MediaError::Recording(e.to_string()))?
+            .1
+    };
+    Ok((probe_frame.width, probe_frame.height))
+}
+
 /// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
 pub fn start_native_video_recording(
     config: RecordingConfig,
@@ -281,18 +344,12 @@ pub fn start_native_video_recording(
     }
 
     let display_opt = normalize_recording_display_id(config.display_id);
-    let probe_frame = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
-        capture_display_region(display_opt, config.region)
-            .map_err(|e| MediaError::Recording(e.to_string()))?
-    } else {
-        capture_display(display_opt)
-            .map_err(|e| MediaError::Recording(e.to_string()))?
-            .1
-    };
+    let (src_w, src_h) =
+        resolve_recording_source_dimensions(display_opt, config.is_region, config.region)?;
 
     let spec = resolve_recording_spec(
-        probe_frame.width,
-        probe_frame.height,
+        src_w,
+        src_h,
         config.quality_preset,
         config.codec_preset,
         config.frame_rate,
@@ -301,6 +358,8 @@ pub fn start_native_video_recording(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
     let mic_muted = Arc::new(AtomicBool::new(!config.record_microphone));
+    let recording_active = Arc::new(AtomicBool::new(false));
+    let countdown_rem = Arc::new(AtomicU32::new(config.countdown_seconds.min(10)));
     let elapsed_ms = Arc::new(AtomicU64::new(0));
     let mic_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
     let system_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
@@ -308,10 +367,13 @@ pub fn start_native_video_recording(
     let stop_c = Arc::clone(&stop_flag);
     let paused_c = Arc::clone(&paused_flag);
     let muted_c = Arc::clone(&mic_muted);
+    let active_c = Arc::clone(&recording_active);
+    let countdown_c = Arc::clone(&countdown_rem);
     let elapsed_c = Arc::clone(&elapsed_ms);
     let mic_lvl_c = Arc::clone(&mic_level_bits);
     let sys_lvl_c = Arc::clone(&system_level_bits);
     let out_c = output_path.clone();
+    let (init_tx, init_rx) = mpsc::sync_channel::<()>(1);
 
     let handle = thread::spawn(move || {
         run_native_recording_loop(
@@ -325,16 +387,33 @@ pub fn start_native_video_recording(
             stop_c,
             paused_c,
             muted_c,
+            active_c,
+            countdown_c,
             elapsed_c,
             mic_lvl_c,
             sys_lvl_c,
+            init_tx,
         )
     });
+
+    if init_rx.recv().is_err() {
+        return match handle.join() {
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(_)) => Err(MediaError::Recording(
+                "录屏引擎初始化提前结束".to_string(),
+            )),
+            Err(_) => Err(MediaError::Recording(
+                "录屏初始化线程异常终止".to_string(),
+            )),
+        };
+    }
 
     Ok(ActiveVideoRecorder {
         stop_flag,
         paused_flag,
         mic_muted,
+        recording_active,
+        countdown_rem,
         elapsed_ms,
         mic_level_bits,
         system_level_bits,
@@ -446,9 +525,12 @@ fn run_native_recording_loop(
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     mic_muted: Arc<AtomicBool>,
+    recording_active: Arc<AtomicBool>,
+    countdown_rem: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU64>,
     mic_level_bits: Arc<AtomicU32>,
     system_level_bits: Arc<AtomicU32>,
+    init_tx: mpsc::SyncSender<()>,
 ) -> MediaResult<VideoProbeInfo> {
     #[cfg(target_os = "macos")]
     {
@@ -463,9 +545,12 @@ fn run_native_recording_loop(
             stop_flag,
             paused_flag,
             mic_muted,
+            recording_active,
+            countdown_rem,
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            init_tx,
         )
     }
     #[cfg(target_os = "windows")]
@@ -481,9 +566,12 @@ fn run_native_recording_loop(
             stop_flag,
             paused_flag,
             mic_muted,
+            recording_active,
+            countdown_rem,
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            init_tx,
         )
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -499,9 +587,12 @@ fn run_native_recording_loop(
             stop_flag,
             paused_flag,
             mic_muted,
+            recording_active,
+            countdown_rem,
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            init_tx,
         );
         Err(MediaError::Recording(
             "Linux 原生录屏需安装可选 FFmpeg 插件，当前 Windows (Media Foundation) 与 macOS (AVFoundation) 已原生开箱支持".to_string(),
@@ -1491,10 +1582,14 @@ mod macos_impl {
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
         mic_muted: Arc<AtomicBool>,
+        recording_active: Arc<AtomicBool>,
+        countdown_rem: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU64>,
         mic_level_bits: Arc<AtomicU32>,
         system_level_bits: Arc<AtomicU32>,
+        init_tx: mpsc::SyncSender<()>,
     ) -> MediaResult<VideoProbeInfo> {
+        let launch_instant = Instant::now();
         let c_out = CString::new(output_path.to_string_lossy().as_ref())
             .map_err(|_| MediaError::Recording("invalid output path".to_string()))?;
         let c_mic_id = config
@@ -1529,10 +1624,43 @@ mod macos_impl {
             )));
         }
 
+        let countdown_secs = config.countdown_seconds.min(10);
+        if countdown_secs > 0 {
+            unsafe { pinshot_macos_recorder_set_paused(handle, true) };
+        }
+        let _ = init_tx.send(());
+
+        if countdown_secs > 0 {
+            let total_cd = Duration::from_secs(u64::from(countdown_secs));
+            while !stop_flag.load(Ordering::SeqCst) {
+                let elapsed_cd = launch_instant.elapsed();
+                if elapsed_cd >= total_cd {
+                    break;
+                }
+                let rem_ms = total_cd.saturating_sub(elapsed_cd).as_millis() as u64;
+                countdown_rem.store(rem_ms.div_ceil(1000).max(1) as u32, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(40));
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                unsafe { pinshot_macos_recorder_cancel(handle) };
+                let _ = fs::remove_file(&output_path);
+                return Err(MediaError::Recording("已取消录屏".to_string()));
+            }
+        }
+
+        countdown_rem.store(0, Ordering::Relaxed);
+        recording_active.store(true, Ordering::SeqCst);
+        let initial_audio_paused = paused_flag.load(Ordering::SeqCst) || mic_muted.load(Ordering::SeqCst);
+        unsafe { pinshot_macos_recorder_set_paused(handle, initial_audio_paused) };
+
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
+        let record_started = Instant::now();
+        let mut paused_accum = Duration::ZERO;
+        let mut pause_started: Option<Instant> = None;
         let mut active_pts_ms: i64 = 0;
-        let mut last_tick = Instant::now();
-        let mut last_paused = false;
+        let mut last_pts_ms: i64 = -1;
+        let mut frames_written: u64 = 0;
+        let mut last_paused = initial_audio_paused;
         let display_opt = normalize_recording_display_id(config.display_id);
         system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
@@ -1546,10 +1674,15 @@ mod macos_impl {
                 last_paused = audio_paused;
             }
             if now_paused {
+                if pause_started.is_none() {
+                    pause_started = Some(Instant::now());
+                }
                 mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                last_tick = Instant::now();
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(40));
                 continue;
+            }
+            if let Some(ps) = pause_started.take() {
+                paused_accum = paused_accum.saturating_add(ps.elapsed());
             }
 
             let level = if now_muted {
@@ -1559,9 +1692,16 @@ mod macos_impl {
             };
             mic_level_bits.store(level.to_bits(), Ordering::Relaxed);
 
-            let delta_ms = last_tick.elapsed().as_millis() as i64;
-            last_tick = Instant::now();
-            active_pts_ms += delta_ms.max(1);
+            active_pts_ms = if frames_written == 0 {
+                0
+            } else {
+                let raw_ms = record_started
+                    .elapsed()
+                    .saturating_sub(paused_accum)
+                    .as_millis() as i64;
+                raw_ms.max(last_pts_ms + 1)
+            };
+            last_pts_ms = active_pts_ms;
             elapsed_ms.store(active_pts_ms as u64, Ordering::Relaxed);
 
             let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
@@ -1571,13 +1711,14 @@ mod macos_impl {
             };
 
             if let Ok(raw) = captured {
-                let scaled = resize_rgba_bilinear(&raw, out_w, out_h);
+                let scaled = resize_rgba_cow(&raw, out_w, out_h);
+                let frame_ref = scaled.as_ref();
                 let rc = unsafe {
                     pinshot_macos_recorder_append_rgba(
                         handle,
-                        scaled.rgba.as_ptr(),
-                        scaled.width,
-                        scaled.height,
+                        frame_ref.rgba.as_ptr(),
+                        frame_ref.width,
+                        frame_ref.height,
                         active_pts_ms,
                         err_buf.as_mut_ptr(),
                         err_buf.len(),
@@ -1590,6 +1731,7 @@ mod macos_impl {
                         "AVAssetWriter append frame failed",
                     )));
                 }
+                frames_written = frames_written.saturating_add(1);
             }
 
             let spent = frame_start.elapsed();
@@ -2406,10 +2548,14 @@ mod windows_impl {
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
         mic_muted: Arc<AtomicBool>,
+        recording_active: Arc<AtomicBool>,
+        countdown_rem: Arc<AtomicU32>,
         elapsed_ms: Arc<AtomicU64>,
         mic_level_bits: Arc<AtomicU32>,
         system_level_bits: Arc<AtomicU32>,
+        init_tx: mpsc::SyncSender<()>,
     ) -> MediaResult<VideoProbeInfo> {
+        let launch_instant = Instant::now();
         let _mf = MfSessionGuard::start()?;
         let loopback_cap = if config.record_system_audio {
             unsafe { WasapiPcmCapture::try_open(true, None) }
@@ -2435,7 +2581,36 @@ mod windows_impl {
             )?
         };
 
-        // Discard any pre-recording audio packets buffered while SinkWriter initialized.
+        let _ = init_tx.send(());
+
+        let countdown_secs = config.countdown_seconds.min(10);
+        if countdown_secs > 0 {
+            let total_cd = Duration::from_secs(u64::from(countdown_secs));
+            while !stop_flag.load(Ordering::SeqCst) {
+                let elapsed_cd = launch_instant.elapsed();
+                if elapsed_cd >= total_cd {
+                    break;
+                }
+                let rem_ms = total_cd.saturating_sub(elapsed_cd).as_millis() as u64;
+                countdown_rem.store(rem_ms.div_ceil(1000).max(1) as u32, Ordering::Relaxed);
+                if let Some(cap) = loopback_cap.as_ref() {
+                    let _ = unsafe { cap.drain_pcm_bytes() };
+                }
+                if let Some(cap) = mic_cap.as_ref() {
+                    let _ = unsafe { cap.drain_pcm_bytes() };
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            if stop_flag.load(Ordering::SeqCst) {
+                drop(loopback_cap);
+                drop(mic_cap);
+                drop(writer);
+                let _ = fs::remove_file(&output_path);
+                return Err(MediaError::Recording("已取消录屏".to_string()));
+            }
+        }
+
+        // Discard any pre-recording audio packets buffered while SinkWriter / countdown ran.
         if let Some(cap) = loopback_cap.as_ref() {
             let _ = unsafe { cap.drain_pcm_bytes() };
         }
@@ -2443,20 +2618,29 @@ mod windows_impl {
             let _ = unsafe { cap.drain_pcm_bytes() };
         }
 
+        countdown_rem.store(0, Ordering::Relaxed);
+        recording_active.store(true, Ordering::SeqCst);
+
         let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(16));
         let frame_dur_hns: i64 = 10_000_000 / i64::from(fps.max(1));
+        let record_started = Instant::now();
+        let mut paused_accum = Duration::ZERO;
+        let mut pause_started: Option<Instant> = None;
         let mut active_ms: i64 = 0;
+        let mut last_pts_ms: i64 = -1;
         let mut frames_written: u64 = 0;
         let mut audio_samples_written: u64 = 0;
         let mut audio_pts_hns: i64 = 0;
         let mut smooth_mic: f32 = 0.0;
         let mut smooth_sys: f32 = 0.0;
-        let mut last_tick = Instant::now();
         let display_opt = normalize_recording_display_id(config.display_id);
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
             if paused_flag.load(Ordering::SeqCst) {
+                if pause_started.is_none() {
+                    pause_started = Some(Instant::now());
+                }
                 // Drain and discard WASAPI buffers during pause so audio stays synced on resume
                 if let Some(cap) = loopback_cap.as_ref() {
                     let _ = unsafe { cap.drain_pcm_bytes() };
@@ -2468,14 +2652,23 @@ mod windows_impl {
                 smooth_sys = 0.0;
                 mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
-                last_tick = Instant::now();
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(40));
                 continue;
             }
+            if let Some(ps) = pause_started.take() {
+                paused_accum = paused_accum.saturating_add(ps.elapsed());
+            }
 
-            let delta_ms = last_tick.elapsed().as_millis() as i64;
-            last_tick = Instant::now();
-            active_ms += delta_ms.max(1);
+            active_ms = if frames_written == 0 {
+                0
+            } else {
+                let raw_ms = record_started
+                    .elapsed()
+                    .saturating_sub(paused_accum)
+                    .as_millis() as i64;
+                raw_ms.max(last_pts_ms + 1)
+            };
+            last_pts_ms = active_ms;
             elapsed_ms.store(active_ms as u64, Ordering::Relaxed);
 
             let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
@@ -2485,10 +2678,10 @@ mod windows_impl {
             };
 
             if let Ok(raw) = captured {
-                let scaled = resize_rgba_bilinear(&raw, out_w, out_h);
+                let scaled = resize_rgba_cow(&raw, out_w, out_h);
                 let pts_hns = active_ms * 10_000;
                 unsafe {
-                    write_rgba_sample(&writer, stream_index, &scaled, pts_hns, frame_dur_hns)?;
+                    write_rgba_sample(&writer, stream_index, scaled.as_ref(), pts_hns, frame_dur_hns)?;
                 }
                 frames_written = frames_written.saturating_add(1);
             }

@@ -336,7 +336,7 @@ impl Default for RecordingConfig {
             display_id: 0,
             codec_preset: VideoCodecPreset::H264Mp4,
             quality_preset: VideoQualityPreset::Hd1080p,
-            countdown_seconds: 3,
+            countdown_seconds: 0,
         }
     }
 }
@@ -1753,6 +1753,8 @@ pub struct AppSettings {
     pub video_codec_preset: VideoCodecPreset,
     pub video_quality_preset: VideoQualityPreset,
     pub record_countdown_seconds: u32,
+    #[serde(default)]
+    pub record_countdown_explicit: bool,
     pub filename_template: String,
     pub default_pin_opacity: f64,
     pub default_delay_seconds: u32,
@@ -1833,7 +1835,8 @@ impl Default for AppSettings {
             license_server_url: DEFAULT_LICENSE_SERVER_URL.to_string(),
             video_codec_preset: VideoCodecPreset::H264Mp4,
             video_quality_preset: VideoQualityPreset::Hd1080p,
-            record_countdown_seconds: 3,
+            record_countdown_seconds: 0,
+            record_countdown_explicit: false,
             filename_template: FILENAME_TEMPLATE_DEFAULT.to_string(),
             default_pin_opacity: 1.0,
             default_delay_seconds: 3,
@@ -2072,13 +2075,14 @@ mod tests {
         let partial: AppSettings =
             serde_json::from_str("{\"exportFormat\":\"webp\"}").expect("partial AppSettings");
         assert_eq!(partial.export_format, ImageExportFormat::Webp);
-        assert_eq!(partial.record_countdown_seconds, 3);
+        assert_eq!(partial.record_countdown_seconds, 0);
+        assert!(!partial.record_countdown_explicit);
         assert_eq!(partial.filename_template, FILENAME_TEMPLATE_DEFAULT);
     }
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.8.2");
+        assert_eq!(APP_VERSION, "1.8.3");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

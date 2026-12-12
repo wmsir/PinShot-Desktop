@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     addToStagingShelf,
     closeVideoExportStudio,
@@ -13,6 +14,7 @@
     getAppSettings,
     getEntitlementStatus,
     getFfmpegPluginStatus,
+    isTauriRuntime,
     mediaUrl,
     openPaywall,
     resolveSaveTargetPath,
@@ -47,9 +49,15 @@
   let busyLabel = $state('');
   let statusMsg = $state('');
 
-  // Interactive HTML5 video playback & segment selection
+  // Interactive HTML5 video playback, non-occluding transport controls & native OS fullscreen
   let videoEl = $state<HTMLVideoElement | null>(null);
   let videoFallbackToCover = $state(false);
+  let isPlaying = $state(false);
+  let isMuted = $state(false);
+  let isPlayerFullscreen = $state(false);
+  let immersiveFill = $state(false);
+  let wasWinFullscreen = false;
+  let wasWinMaximized = false;
   let currentTimeSec = $state(0);
   let detectedDurationSec = $state(0);
   let durationKnownAtInit = $state(false);
@@ -73,6 +81,8 @@
 
   function syncSegmentDefaults(next: VideoExportSession | null): void {
     videoFallbackToCover = false;
+    isPlaying = false;
+    isMuted = false;
     currentTimeSec = 0;
     const rawDurSec = (next?.durationMs ?? 0) / 1000;
     durationKnownAtInit = Number.isFinite(rawDurSec) && rawDurSec > 0;
@@ -126,8 +136,91 @@
     return () => {
       disposed = true;
       for (const fn of unlisteners) fn();
+      if (isPlayerFullscreen && isTauriRuntime() && !wasWinFullscreen) {
+        void getCurrentWindow()
+          .setFullscreen(false)
+          .catch(() => {});
+      }
     };
   });
+
+  function togglePlayPause(): void {
+    if (!videoEl) return;
+    if (videoEl.paused || videoEl.ended) {
+      void videoEl.play().catch(() => {});
+    } else {
+      videoEl.pause();
+    }
+  }
+
+  function handleSeekInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    const rawVal = Number(e.currentTarget.value);
+    const nextSec = Number.isFinite(rawVal)
+      ? Math.max(0, Math.min(totalDurationSec, rawVal))
+      : 0;
+    currentTimeSec = nextSec;
+    if (videoEl) {
+      videoEl.currentTime = nextSec;
+    }
+  }
+
+  function toggleMute(): void {
+    if (!videoEl) return;
+    videoEl.muted = !videoEl.muted;
+    isMuted = videoEl.muted;
+  }
+
+  async function enterPlayerFullscreen(): Promise<void> {
+    if (isPlayerFullscreen) return;
+    isPlayerFullscreen = true;
+    immersiveFill = false;
+    if (isTauriRuntime()) {
+      try {
+        const win = getCurrentWindow();
+        wasWinFullscreen = await win.isFullscreen().catch(() => false);
+        wasWinMaximized = await win.isMaximized().catch(() => false);
+        if (!wasWinFullscreen) {
+          await win.setFullscreen(true);
+        }
+      } catch {
+        // Keep in-window fullscreen stage cleanly if OS call fails
+      }
+    }
+  }
+
+  async function exitPlayerFullscreen(): Promise<void> {
+    if (!isPlayerFullscreen) return;
+    isPlayerFullscreen = false;
+    immersiveFill = false;
+    if (isTauriRuntime()) {
+      try {
+        const win = getCurrentWindow();
+        if (!wasWinFullscreen) {
+          await win.setFullscreen(false);
+          if (wasWinMaximized) {
+            await win.maximize().catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore window restore errors
+      }
+    }
+  }
+
+  async function togglePlayerFullscreen(): Promise<void> {
+    if (isPlayerFullscreen) {
+      await exitPlayerFullscreen();
+    } else {
+      await enterPlayerFullscreen();
+    }
+  }
+
+  async function handleCloseStudio(): Promise<void> {
+    if (isPlayerFullscreen) {
+      await exitPlayerFullscreen();
+    }
+    await closeVideoExportStudio();
+  }
 
   function errText(err: unknown): string {
     return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
@@ -447,9 +540,28 @@
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
+      if (isPlayerFullscreen) {
+        e.preventDefault();
+        void exitPlayerFullscreen();
+        return;
+      }
       if (typeof document !== 'undefined' && document.fullscreenElement) return;
       if (busyLabel) return;
-      void closeVideoExportStudio();
+      void handleCloseStudio();
+      return;
+    }
+    const target = e.target;
+    const isEditable =
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement;
+    if (isEditable || !videoEl || !videoStreamSrc || videoFallbackToCover) return;
+    if (e.key === ' ') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      void togglePlayerFullscreen();
     }
   }
 </script>
@@ -466,7 +578,7 @@
       type="button"
       class="btn btn-secondary"
       aria-label="关闭视频工作台窗口"
-      onclick={() => closeVideoExportStudio()}
+      onclick={() => void handleCloseStudio()}
     >
       ✕ 关闭
     </button>
@@ -476,8 +588,12 @@
     <div class="empty card">未检测到活动录屏会话，请从历史记录或新录屏打开。</div>
   {:else}
     <div class="workspace">
-      <!-- Left: Real HTML5 <video controls> Player Streaming HTTP 206 Media Protocol -->
-      <section class="preview-pane card">
+      <!-- Left: Unobstructed HTML5 Video Stage + Dedicated Non-Occluding Transport Bar + True Native Fullscreen -->
+      <section
+        class="preview-pane card"
+        class:is-fullscreen={isPlayerFullscreen}
+        class:immersive-fill={isPlayerFullscreen && immersiveFill}
+      >
         <div class="cover-box">
           {#if videoStreamSrc && !videoFallbackToCover}
             <video
@@ -485,22 +601,105 @@
               class="video-player"
               src={videoStreamSrc}
               poster={session.coverFrameId ? frameUrl(session.coverFrameId) : undefined}
-              controls
               playsinline
               preload="metadata"
               aria-label="录制视频交互预览播放器"
+              onclick={togglePlayPause}
+              ondblclick={() => void togglePlayerFullscreen()}
+              onplay={() => (isPlaying = true)}
+              onpause={() => (isPlaying = false)}
+              onended={() => (isPlaying = false)}
+              onvolumechange={() => {
+                if (videoEl) isMuted = videoEl.muted;
+              }}
               ontimeupdate={handleVideoTimeUpdate}
               onloadedmetadata={handleVideoMetadata}
               onerror={() => (videoFallbackToCover = true)}
             >
               <track kind="captions" />
             </video>
+            {#if isPlayerFullscreen && immersiveFill}
+              <div class="fs-floating-pill">
+                <button
+                  type="button"
+                  class="transport-btn"
+                  aria-label="恢复显示底部播放控制栏"
+                  onclick={() => (immersiveFill = false)}
+                >
+                  显示控制栏
+                </button>
+                <button
+                  type="button"
+                  class="transport-btn"
+                  aria-label="退出全屏视频预览"
+                  onclick={() => void exitPlayerFullscreen()}
+                >
+                  ✕ 退出全屏 (Esc)
+                </button>
+              </div>
+            {/if}
           {:else if session.coverFrameId}
             <img src={frameUrl(session.coverFrameId)} alt="录屏视频封面预览" class="cover-img" />
           {:else}
             <div class="cover-placeholder">🎬 {session.width}×{session.height}</div>
           {/if}
         </div>
+
+        {#if videoStreamSrc && !videoFallbackToCover && !(isPlayerFullscreen && immersiveFill)}
+          <div class="transport-bar" role="toolbar" aria-label="录屏视频播放控制栏">
+            <button
+              type="button"
+              class="transport-btn play-btn"
+              aria-label={isPlaying ? '暂停视频播放' : '开始播放视频'}
+              title={isPlaying ? '暂停 (Space)' : '播放 (Space)'}
+              onclick={togglePlayPause}
+            >
+              {isPlaying ? '⏸' : '▶'}
+            </button>
+            <input
+              type="range"
+              class="transport-seek"
+              min="0"
+              max={totalDurationSec}
+              step="0.05"
+              value={Math.min(currentTimeSec, totalDurationSec)}
+              aria-label="拖动调整录屏回放进度"
+              oninput={handleSeekInput}
+            />
+            <span class="transport-time mono">
+              {formatSecondsPrecise(currentTimeSec)} / {formatSecondsPrecise(totalDurationSec)}
+            </span>
+            <button
+              type="button"
+              class="transport-btn"
+              aria-label={isMuted ? '取消视频静音' : '视频静音'}
+              title={isMuted ? '取消静音' : '静音'}
+              onclick={toggleMute}
+            >
+              {isMuted ? '🔇' : '🔊'}
+            </button>
+            {#if isPlayerFullscreen}
+              <button
+                type="button"
+                class="transport-btn"
+                aria-label="隐藏底部控制栏并铺满全屏画面"
+                title="隐藏底部控制栏铺满屏幕"
+                onclick={() => (immersiveFill = true)}
+              >
+                铺满
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="transport-btn fs-btn"
+              aria-label={isPlayerFullscreen ? '退出全屏视频预览' : '全屏预览录制视频'}
+              title={isPlayerFullscreen ? '退出全屏 (Esc / F)' : '全屏播放 (F / 双击画面)'}
+              onclick={() => void togglePlayerFullscreen()}
+            >
+              {isPlayerFullscreen ? '✕ 退出全屏' : '⛶ 全屏'}
+            </button>
+          </div>
+        {/if}
 
         <div class="meta-chips mono">
           <span class="chip">{session.codecPreset === 'h265_mp4' ? 'H.265 / HEVC' : 'H.264 / AVC'}</span>
@@ -817,17 +1016,18 @@
     height: 100%;
     background: var(--bg-canvas);
     color: var(--text-primary);
-    padding: 16px 18px;
+    padding: 14px 18px;
     display: flex;
     flex-direction: column;
     gap: 12px;
-    overflow-y: auto;
+    overflow: hidden;
   }
 
   .head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-shrink: 0;
   }
 
   h1 {
@@ -844,37 +1044,153 @@
 
   .workspace {
     display: grid;
-    grid-template-columns: 1.18fr 1fr;
+    grid-template-columns: minmax(0, 1.22fr) minmax(320px, 1fr);
     gap: 12px;
     flex: 1;
     min-height: 0;
+    align-items: stretch;
   }
 
   .preview-pane {
     padding: 12px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 8px;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .preview-pane.is-fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    width: 100vw;
+    height: 100vh;
+    padding: 0;
+    gap: 0;
+    border-radius: 0;
+    border: none;
+    background: #000000;
   }
 
   .cover-box {
     flex: 1;
-    min-height: 220px;
+    min-height: 160px;
     border-radius: 10px;
     background: #0b0f17;
     overflow: hidden;
     display: flex;
     align-items: center;
     justify-content: center;
+    position: relative;
+  }
+
+  .preview-pane.is-fullscreen .cover-box {
+    min-height: 0;
+    width: 100%;
+    border-radius: 0;
+    background: #000000;
   }
 
   .video-player,
   .cover-img {
+    display: block;
     width: 100%;
     height: 100%;
-    max-height: 52vh;
+    max-width: 100%;
+    max-height: 100%;
     object-fit: contain;
     background: #0b0f17;
+    cursor: pointer;
+  }
+
+  .preview-pane.is-fullscreen .video-player,
+  .preview-pane.is-fullscreen .cover-img {
+    background: #000000;
+  }
+
+  .transport-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: #0f172a;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    color: #f8fafc;
+    flex-shrink: 0;
+  }
+
+  .preview-pane.is-fullscreen .transport-bar {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 8px 16px;
+    background: #0b1120;
+  }
+
+  .transport-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.12);
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .transport-btn:hover {
+    background: rgba(255, 255, 255, 0.22);
+  }
+
+  .transport-btn.play-btn {
+    min-width: 32px;
+    background: var(--brand-primary);
+    color: #ffffff;
+  }
+
+  .transport-btn.play-btn:hover {
+    background: var(--brand-hover);
+  }
+
+  .transport-seek {
+    flex: 1;
+    min-width: 60px;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+
+  .transport-time {
+    font-size: 11px;
+    color: #cbd5e1;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .fs-floating-pill {
+    position: absolute;
+    top: 14px;
+    right: 16px;
+    display: flex;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    backdrop-filter: blur(8px);
+  }
+
+  .preview-pane.is-fullscreen .meta-chips,
+  .preview-pane.is-fullscreen .frame-strip,
+  .preview-pane.is-fullscreen .path-box {
+    display: none;
   }
 
   .cover-placeholder {
@@ -920,6 +1236,10 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
   }
 
   .group {
@@ -1070,5 +1390,29 @@
     padding: 40px;
     text-align: center;
     color: var(--text-muted);
+  }
+
+  @media (max-width: 760px) {
+    .studio {
+      overflow-y: auto;
+    }
+
+    .workspace {
+      grid-template-columns: 1fr;
+      flex: none;
+    }
+
+    .preview-pane {
+      height: auto;
+    }
+
+    .cover-box {
+      height: 46vh;
+    }
+
+    .actions-pane {
+      height: auto;
+      overflow-y: visible;
+    }
   }
 </style>

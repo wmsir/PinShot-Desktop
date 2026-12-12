@@ -212,7 +212,11 @@ pub async fn start_capture(
         tokio::time::sleep(Duration::from_millis(45)).await;
     }
 
-    let enable_smart_snap = settings.enable_smart_snap && target_mode != CaptureMode::Eyedropper;
+    let enable_smart_snap = settings.enable_smart_snap
+        && !matches!(
+            target_mode,
+            CaptureMode::Eyedropper | CaptureMode::RecordFullscreen
+        );
     let hdr_tone_map = settings.hdr_tone_mapping_enabled;
     let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
         tauri::async_runtime::spawn_blocking(move || {

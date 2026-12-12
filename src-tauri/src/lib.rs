@@ -4,7 +4,7 @@ pub mod windows;
 
 use pinshot_core::{
     parse_byte_range_capped, CaptureMode, HotkeyAction, HotkeyBinding, HotkeyRegistrationReport,
-    RangeParseError, TrayLeftClickAction,
+    RangeParseError, RecordingMode, TrayLeftClickAction,
 };
 use state::{install_crash_guard_hook, AppState};
 use std::fs::File;
@@ -172,13 +172,30 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 if is_recording {
                     let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
                 } else {
-                    let _ = commands::capture::start_capture(
-                        app_owned.clone(),
-                        state,
-                        Some(CaptureMode::RecordFullscreen),
-                        None,
-                    )
-                    .await;
+                    let rec_mode = state
+                        .settings
+                        .lock()
+                        .map(|s| s.recording_mode)
+                        .unwrap_or_default();
+                    match rec_mode {
+                        RecordingMode::Fullscreen => {
+                            let _ = commands::media::start_screen_recording(
+                                app_owned.clone(),
+                                state,
+                                None,
+                            )
+                            .await;
+                        }
+                        RecordingMode::Region => {
+                            let _ = commands::capture::start_capture(
+                                app_owned.clone(),
+                                state,
+                                Some(CaptureMode::RecordRegion),
+                                None,
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             HotkeyAction::RecordRegion => {
@@ -297,12 +314,17 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
             let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
             return;
         }
-        let mode = if region {
-            CaptureMode::RecordRegion
+        if region {
+            let _ = commands::capture::start_capture(
+                app_owned.clone(),
+                state,
+                Some(CaptureMode::RecordRegion),
+                None,
+            )
+            .await;
         } else {
-            CaptureMode::RecordFullscreen
-        };
-        let _ = commands::capture::start_capture(app_owned.clone(), state, Some(mode), None).await;
+            let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+        }
     });
 }
 
@@ -924,6 +946,7 @@ pub fn run() {
                     let _ = windows::prewarm_toast_window(&h);
                     let _ = windows::prewarm_scroll_hud_window(&h);
                     let _ = windows::prewarm_recording_border_window(&h);
+                    let _ = windows::prewarm_recorder_bar_window(&h);
                 });
             });
             commands::tools::spawn_background_ocr_worker(app.handle().clone());
@@ -1020,6 +1043,18 @@ pub fn run() {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
                         commands::sop::abort_sop_recorder_nonblocking(window.app_handle(), &state);
                     }
+                } else if label == windows::WINDOW_RECORDER_BAR {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app_owned = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_owned.state::<AppState>();
+                        let active = st.video_recorder.lock().is_ok_and(|g| g.is_some());
+                        if active {
+                            let _ = commands::media::cancel_screen_recording(app_owned.clone(), st)
+                                .await;
+                        }
+                    });
                 }
             }
             WindowEvent::Destroyed => {
@@ -1079,7 +1114,7 @@ pub fn run() {
                     }
                 } else if label == windows::WINDOW_SOP_BAR {
                     if let Some(state) = app.try_state::<AppState>() {
-                        commands::sop::abort_sop_recorder_nonblocking(&app, &state);
+                        commands::sop::abort_sop_recorder_nonblocking(app, &state);
                     }
                 }
             }

@@ -451,7 +451,7 @@ fn restore_self_window_exclusion_if_idle(app: &AppHandle, state: &AppState) {
         .is_some_and(|g| g.is_some());
     if !video_active && !gif_active {
         state.exclude_self_active.store(false, Ordering::SeqCst);
-        windows::set_self_windows_excluded_for_recording(app, false);
+        let _ = windows::set_self_windows_excluded_for_recording(app, false);
     }
 }
 
@@ -464,6 +464,8 @@ pub async fn start_gif_recording(
     config: Option<GifRecordingConfig>,
 ) -> Result<GifRecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "区域 GIF 录制").await?;
+    let was_ui_visible =
+        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
     windows::hide_main_window(&app);
     windows::hide_overlay_window(&app);
 
@@ -480,8 +482,10 @@ pub async fn start_gif_recording(
 
     if settings.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
-        windows::set_self_windows_excluded_for_recording(&app, true);
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
+        if was_ui_visible || hid_transparent {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     let app_bg = app.clone();
@@ -678,6 +682,8 @@ pub async fn start_screen_recording(
     config: Option<RecordingConfig>,
 ) -> Result<RecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "高清录屏").await?;
+    let was_ui_visible =
+        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
     windows::hide_main_window(&app);
     windows::hide_overlay_window(&app);
 
@@ -728,21 +734,19 @@ pub async fn start_screen_recording(
 
     if cfg.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
-        windows::set_self_windows_excluded_for_recording(&app, true);
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
+        if was_ui_visible || hid_transparent {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
-    let app_bg = app.clone();
-    let (recorder, border_geom, target_display) = match tauri::async_runtime::spawn_blocking(move || {
-        let recorder = app_bg
-            .state::<AppState>()
-            .media_manager
-            .start_video_recording(cfg_bg.clone(), output_path)
-            .map_err(|e| e.to_string())?;
-        let display_opt = if cfg_bg.display_id == 0 {
+    // Resolve target monitor & border geometry (<1ms, zero BitBlt) and reveal pre-warmed HUD immediately
+    let cfg_disp = cfg.clone();
+    let (border_geom, target_display) = tauri::async_runtime::spawn_blocking(move || {
+        let display_opt = if cfg_disp.display_id == 0 {
             None
         } else {
-            Some(cfg_bg.display_id)
+            Some(cfg_disp.display_id)
         };
         let (matched_display, displays) = resolve_display_and_all(display_opt);
         let target_display = if displays.is_empty() {
@@ -750,11 +754,11 @@ pub async fn start_screen_recording(
         } else {
             Some(matched_display.clone())
         };
-        let border_geom = if cfg_bg.is_region
-            && cfg_bg.show_recording_border
-            && cfg_bg.region.width >= 32
-            && cfg_bg.region.height >= 32
-            && !windows::is_fullscreen_capture_region(cfg_bg.region, &matched_display)
+        let border_geom = if cfg_disp.is_region
+            && cfg_disp.show_recording_border
+            && cfg_disp.region.width >= 32
+            && cfg_disp.region.height >= 32
+            && !windows::is_fullscreen_capture_region(cfg_disp.region, &matched_display)
         {
             Some((
                 matched_display.x,
@@ -764,30 +768,97 @@ pub async fn start_screen_recording(
         } else {
             None
         };
-        Ok::<_, String>((recorder, border_geom, target_display))
+        (border_geom, target_display)
     })
     .await
-    {
-        Ok(Ok(triple)) => triple,
-        Ok(Err(err)) => {
-            restore_self_window_exclusion_if_idle(&app, &state);
-            return Err(err);
-        }
-        Err(err) => {
-            restore_self_window_exclusion_if_idle(&app, &state);
-            return Err(format!("启动高清录屏线程异常: {err}"));
-        }
-    };
+    .map_err(|err| format!("查询目标显示器信息失败: {err}"))?;
 
-    let st = RecordingState {
-        status: RecordingStatus::Recording,
+    let initial_countdown = cfg.countdown_seconds.min(10);
+    let initial_status = if initial_countdown > 0 {
+        RecordingStatus::Countdown
+    } else {
+        RecordingStatus::Preparing
+    };
+    let mut st = RecordingState {
+        status: initial_status,
         elapsed_sec: 0,
-        countdown_sec: 0,
+        countdown_sec: initial_countdown,
         config: cfg.clone(),
         output_file_path: output_path_str,
         error_message: String::new(),
         started_at: now_epoch_ms(),
     };
+    if let Ok(mut rs) = state.recording_state.lock() {
+        *rs = st.clone();
+    }
+    if let Some((dx, dy, scale)) = border_geom {
+        let _ = windows::show_recording_border(&app, dx, dy, cfg.region, scale, "mp4");
+    } else {
+        windows::hide_recording_border(&app);
+    }
+    if let Err(err) = windows::open_recorder_bar_on_display(&app, target_display.as_ref()) {
+        if let Ok(mut rs) = state.recording_state.lock() {
+            *rs = RecordingState::default();
+        }
+        windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
+        return Err(err);
+    }
+
+    let app_bg = app.clone();
+    let recorder = match tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .start_video_recording(cfg_bg, output_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(rec)) => rec,
+        Ok(Err(err)) => {
+            windows::hide_recorder_bar_window(&app);
+            windows::hide_recording_border(&app);
+            if let Ok(mut rs) = state.recording_state.lock() {
+                *rs = RecordingState::default();
+            }
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(err);
+        }
+        Err(err) => {
+            windows::hide_recorder_bar_window(&app);
+            windows::hide_recording_border(&app);
+            if let Ok(mut rs) = state.recording_state.lock() {
+                *rs = RecordingState::default();
+            }
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(format!("启动高清录屏线程异常: {err}"));
+        }
+    };
+
+    // If the user canceled during encoder warmup, abort cleanly instead of starting an orphan session.
+    let canceled_during_init = state
+        .recording_state
+        .lock()
+        .is_ok_and(|rs| rs.status == RecordingStatus::Idle);
+    if canceled_during_init {
+        tauri::async_runtime::spawn_blocking(move || recorder.cancel());
+        windows::hide_recorder_bar_window(&app);
+        windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
+        return Ok(RecordingState::default());
+    }
+
+    let cd_rem = recorder.countdown_remaining();
+    st.countdown_sec = cd_rem;
+    st.status = if recorder.is_recording_active() {
+        RecordingStatus::Recording
+    } else if cd_rem > 0 {
+        RecordingStatus::Countdown
+    } else {
+        RecordingStatus::Preparing
+    };
+    st.started_at = now_epoch_ms();
 
     let prev_rec = state
         .video_recorder
@@ -800,29 +871,8 @@ pub async fn start_screen_recording(
     if let Ok(mut rs) = state.recording_state.lock() {
         *rs = st.clone();
     }
-    if let Some((dx, dy, scale)) = border_geom {
-        let _ = windows::show_recording_border(&app, dx, dy, cfg.region, scale, "mp4");
-    } else {
-        windows::hide_recording_border(&app);
-    }
     spawn_recording_vu_emitter(&app, &state);
-    if let Err(err) = windows::open_recorder_bar_on_display(&app, target_display.as_ref()) {
-        state.stop_recording_vu_emitter();
-        let taken = state
-            .video_recorder
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(rec) = taken {
-            let _ = tauri::async_runtime::spawn_blocking(move || rec.cancel()).await;
-        }
-        if let Ok(mut rs) = state.recording_state.lock() {
-            *rs = RecordingState::default();
-        }
-        windows::hide_recording_border(&app);
-        restore_self_window_exclusion_if_idle(&app, &state);
-        return Err(err);
-    }
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     Ok(st)
 }
 
@@ -862,10 +912,16 @@ pub fn get_recording_state(state: State<'_, AppState>) -> Result<RecordingState,
     if let Ok(guard) = state.video_recorder.lock() {
         if let Some(rec) = guard.as_ref() {
             rs.elapsed_sec = rec.elapsed_ms() / 1000;
+            let cd_rem = rec.countdown_remaining();
+            rs.countdown_sec = cd_rem;
             rs.status = if rec.is_paused() {
                 RecordingStatus::Paused
-            } else {
+            } else if rec.is_recording_active() {
                 RecordingStatus::Recording
+            } else if cd_rem > 0 {
+                RecordingStatus::Countdown
+            } else {
+                RecordingStatus::Preparing
             };
         }
     }
@@ -891,7 +947,7 @@ pub async fn stop_screen_recording(
         .unwrap_or_default();
 
     state.stop_recording_vu_emitter();
-    windows::close_window_if_open(&app, windows::WINDOW_RECORDER_BAR);
+    windows::hide_recorder_bar_window(&app);
     windows::hide_recording_border(&app);
     let _ = app.emit(
         "recording-audio-level",
@@ -1008,7 +1064,7 @@ pub async fn cancel_screen_recording(
     if let Ok(mut rs) = state.recording_state.lock() {
         *rs = RecordingState::default();
     }
-    windows::close_window_if_open(&app, windows::WINDOW_RECORDER_BAR);
+    windows::hide_recorder_bar_window(&app);
     windows::hide_recording_border(&app);
     restore_self_window_exclusion_if_idle(&app, &state);
     let _ = app.emit(

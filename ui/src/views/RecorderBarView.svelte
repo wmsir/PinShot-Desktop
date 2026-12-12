@@ -37,7 +37,7 @@
       displayId: 0,
       codecPreset: 'h264_mp4',
       qualityPreset: '1080p',
-      countdownSeconds: 3,
+      countdownSeconds: 0,
     },
     outputFilePath: '',
     errorMessage: '',
@@ -118,7 +118,7 @@
         else unlisteners.push(fn);
       }
       if (!disposed) {
-        timer = setInterval(refresh, 500);
+        timer = setInterval(refresh, 200);
       }
     })();
 
@@ -192,9 +192,11 @@
       role="presentation"
       onmousedown={startWindowDragFromEvent}
     >
-      <span class="rec-dot" class:paused={isPaused}></span>
+      <span class="rec-dot" class:paused={isPaused || stateData.status === 'preparing' || stateData.status === 'countdown'}></span>
       {#if stateData.status === 'countdown'}
         <span class="mono timer">准备 {stateData.countdownSec}s</span>
+      {:else if stateData.status === 'preparing'}
+        <span class="mono timer">准备中…</span>
       {:else}
         <span class="mono timer">{formatDurationMmSs(stateData.elapsedSec)}</span>
       {/if}
@@ -237,7 +239,7 @@
     <button
       type="button"
       class="hud-btn"
-      disabled={busy || stateData.status === 'countdown'}
+      disabled={busy || stateData.status === 'countdown' || stateData.status === 'preparing'}
       aria-label={isPaused ? '恢复屏幕录制' : '暂停屏幕录制'}
       onclick={togglePause}
     >

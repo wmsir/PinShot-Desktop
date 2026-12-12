@@ -23,7 +23,7 @@ pub use native_engine::{
 pub use presets::{
     compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
     compute_transcode_spec_for_duration, format_file_size_label, resize_rgba_bilinear,
-    resolve_recording_spec, ResolvedRecordingSpec, TranscodeSpec,
+    resize_rgba_cow, resolve_recording_spec, ResolvedRecordingSpec, TranscodeSpec,
 };
 
 /// Unified facade dispatching seamlessly between the zero-FFmpeg OS-native hardware engine
