@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod fwpt_telemetry;
 pub mod state;
 pub mod windows;
 
@@ -1002,6 +1003,12 @@ pub fn run() {
                 if should_run {
                     let _ = commands::license::heartbeat_refresh_lease(heartbeat_app).await;
                 }
+            });
+
+            // Unified FWPT platform fleet telemetry (strictly post-consent, non-blocking)
+            let telemetry_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                fwpt_telemetry::run_background_reporter(telemetry_app).await;
             });
             Ok(())
         })
