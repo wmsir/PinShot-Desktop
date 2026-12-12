@@ -8,13 +8,13 @@
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    stamp_sop_click_callout, CaptureHistoryKind, ProFeatureKey, SopRecorderState,
-    SopRecordingStatus, MAX_PDF_PAGES,
+    stamp_sop_click_callout, stamp_sop_step_badge_only, CaptureHistoryKind, ProFeatureKey,
+    SopRecorderState, SopRecordingStatus, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
     active_foreground_app_info, capture_display, crop_rgba, get_cursor_position_physical,
-    is_cursor_inside_global_rect, is_pinshot_internal_chrome_title, is_primary_mouse_button_down,
-    list_displays, list_visible_window_rects, now_epoch_ms, select_display_for_cursor,
+    is_pinshot_internal_chrome_title, is_primary_mouse_button_down, list_displays,
+    list_visible_window_rects, now_epoch_ms, select_display_for_cursor,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ pub struct ActiveSopRecorder {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SopRecorderState>>,
-    capture_active_window: bool,
+    capture_active_window: Arc<AtomicBool>,
     started_at_ms: u64,
     handle: Option<JoinHandle<()>>,
 }
@@ -92,6 +92,7 @@ fn capture_and_record_sop_step(
     step_number: u32,
     capture_active_window: bool,
 ) -> Result<(String, String), String> {
+    let manual_mode = click_xy.is_none();
     let cursor = click_xy.or_else(get_cursor_position_physical);
     let displays = list_displays().unwrap_or_default();
     let target_display_id = select_display_for_cursor(&displays, cursor);
@@ -99,17 +100,13 @@ fn capture_and_record_sop_step(
         capture_display(target_display_id).map_err(|e| format!("捕获步骤画面失败: {e}"))?;
 
     let (mut fg_app, mut fg_title) = active_foreground_app_info().unwrap_or_default();
-    let mut local_x = cursor
-        .map(|(cx, _)| cx.saturating_sub(disp.x))
-        .unwrap_or((full_frame.width / 2) as i32)
-        .clamp(0, full_frame.width.saturating_sub(1) as i32);
-    let mut local_y = cursor
-        .map(|(_, cy)| cy.saturating_sub(disp.y))
-        .unwrap_or((full_frame.height / 2) as i32)
-        .clamp(0, full_frame.height.saturating_sub(1) as i32);
+    if is_pinshot_internal_chrome_title(&fg_title) {
+        fg_app.clear();
+        fg_title.clear();
+    }
 
     let mut frame = full_frame;
-    if capture_active_window {
+    if manual_mode {
         let windows_on_disp = list_visible_window_rects(
             disp.x,
             disp.y,
@@ -117,38 +114,77 @@ fn capture_and_record_sop_step(
             disp.height_px,
             disp.scale_factor,
         );
-        if let Some((hit, cropped)) = windows_on_disp
-            .into_iter()
-            .find(|w| {
-                w.rect.width >= 160
-                    && w.rect.height >= 120
-                    && local_x >= w.rect.x
-                    && local_x < w.rect.x.saturating_add(w.rect.width as i32)
-                    && local_y >= w.rect.y
-                    && local_y < w.rect.y.saturating_add(w.rect.height as i32)
-            })
-            .and_then(|hit| crop_rgba(&frame, hit.rect).ok().map(|c| (hit, c)))
-        {
-            local_x = (local_x - hit.rect.x).clamp(0, cropped.width.saturating_sub(1) as i32);
-            local_y = (local_y - hit.rect.y).clamp(0, cropped.height.saturating_sub(1) as i32);
+        if let Some(top_ext) = windows_on_disp.into_iter().find(|w| {
+            w.rect.width >= 160
+                && w.rect.height >= 120
+                && !is_pinshot_internal_chrome_title(&w.title)
+        }) {
             if fg_app.trim().is_empty() {
-                fg_app = hit.app_name;
+                fg_app = top_ext.app_name;
             }
             if fg_title.trim().is_empty() {
-                fg_title = hit.title;
+                fg_title = top_ext.title;
             }
-            frame = cropped;
+            if let Some(cropped) = capture_active_window
+                .then(|| crop_rgba(&frame, top_ext.rect).ok())
+                .flatten()
+            {
+                frame = cropped;
+            }
         }
-    }
+        stamp_sop_step_badge_only(&mut frame.rgba, frame.width, frame.height, step_number);
+    } else {
+        let mut local_x = cursor
+            .map(|(cx, _)| cx.saturating_sub(disp.x))
+            .unwrap_or((frame.width / 2) as i32)
+            .clamp(0, frame.width.saturating_sub(1) as i32);
+        let mut local_y = cursor
+            .map(|(_, cy)| cy.saturating_sub(disp.y))
+            .unwrap_or((frame.height / 2) as i32)
+            .clamp(0, frame.height.saturating_sub(1) as i32);
 
-    stamp_sop_click_callout(
-        &mut frame.rgba,
-        frame.width,
-        frame.height,
-        local_x,
-        local_y,
-        step_number,
-    );
+        if capture_active_window {
+            let windows_on_disp = list_visible_window_rects(
+                disp.x,
+                disp.y,
+                disp.width_px,
+                disp.height_px,
+                disp.scale_factor,
+            );
+            if let Some((hit, cropped)) = windows_on_disp
+                .into_iter()
+                .find(|w| {
+                    w.rect.width >= 160
+                        && w.rect.height >= 120
+                        && !is_pinshot_internal_chrome_title(&w.title)
+                        && local_x >= w.rect.x
+                        && local_x < w.rect.x.saturating_add(w.rect.width as i32)
+                        && local_y >= w.rect.y
+                        && local_y < w.rect.y.saturating_add(w.rect.height as i32)
+                })
+                .and_then(|hit| crop_rgba(&frame, hit.rect).ok().map(|c| (hit, c)))
+            {
+                local_x = (local_x - hit.rect.x).clamp(0, cropped.width.saturating_sub(1) as i32);
+                local_y = (local_y - hit.rect.y).clamp(0, cropped.height.saturating_sub(1) as i32);
+                if fg_app.trim().is_empty() {
+                    fg_app = hit.app_name;
+                }
+                if fg_title.trim().is_empty() {
+                    fg_title = hit.title;
+                }
+                frame = cropped;
+            }
+        }
+
+        stamp_sop_click_callout(
+            &mut frame.rgba,
+            frame.width,
+            frame.height,
+            local_x,
+            local_y,
+            step_number,
+        );
+    }
 
     let step_title = format_sop_step_title(step_number, &fg_app, &fg_title);
     let st = app.state::<AppState>();
@@ -157,6 +193,15 @@ fn capture_and_record_sop_step(
         .ok_or_else(|| "写入 SOP 步骤截图失败".to_string())?;
     let _ = app.emit("history-updated", true);
     Ok((saved.id, step_title))
+}
+
+/// Immediately signals any running SOP click-watcher thread to stop without blocking the UI thread.
+pub fn abort_sop_recorder_nonblocking(app: &AppHandle, state: &AppState) {
+    let taken = state.sop_recorder.lock().ok().and_then(|mut g| g.take());
+    if let Some(rec) = taken {
+        rec.stop_flag.store(true, Ordering::SeqCst);
+    }
+    let _ = app.emit("sop-recorder-updated", &SopRecorderState::default());
 }
 
 #[tauri::command]
@@ -227,6 +272,7 @@ pub async fn start_sop_recording(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let paused_flag = Arc::new(AtomicBool::new(false));
+    let active_win_flag = Arc::new(AtomicBool::new(active_win_mode));
     let snapshot = Arc::new(Mutex::new(init_state.clone()));
 
     let displays = list_displays().unwrap_or_default();
@@ -242,6 +288,7 @@ pub async fn start_sop_recording(
     let app_bg = app.clone();
     let stop_c = Arc::clone(&stop_flag);
     let paused_c = Arc::clone(&paused_flag);
+    let active_win_c = Arc::clone(&active_win_flag);
     let snap_c = Arc::clone(&snapshot);
 
     let handle = thread::Builder::new()
@@ -273,14 +320,7 @@ pub async fn start_sop_recording(
                 }
 
                 let cursor_xy = get_cursor_position_physical();
-                if cursor_xy
-                    .zip(windows::sop_bar_outer_bounds(&app_bg))
-                    .is_some_and(|(xy, bar_bounds)| is_cursor_inside_global_rect(xy, bar_bounds))
-                {
-                    continue;
-                }
-                if active_foreground_app_info()
-                    .is_some_and(|(_, fg_title)| is_pinshot_internal_chrome_title(&fg_title))
+                if cursor_xy.is_some_and(|xy| windows::is_cursor_on_visible_pinshot_window(&app_bg, xy))
                 {
                     continue;
                 }
@@ -295,14 +335,15 @@ pub async fn start_sop_recording(
                     Err(_) => continue,
                 };
 
-                // Brief settle window so button active feedback renders before grabbing pixels
+                // Brief settle window so button active feedback & OS window activation finish before grabbing pixels
                 thread::sleep(Duration::from_millis(45));
                 if stop_c.load(Ordering::SeqCst) {
                     break;
                 }
 
+                let crop_win = active_win_c.load(Ordering::SeqCst);
                 if let Ok((hist_id, step_title)) =
-                    capture_and_record_sop_step(&app_bg, cursor_xy, next_step, active_win_mode)
+                    capture_and_record_sop_step(&app_bg, cursor_xy, next_step, crop_win)
                 {
                     last_capture = Some(Instant::now());
                     let updated_opt = if let Ok(mut g) = snap_c.lock() {
@@ -327,7 +368,7 @@ pub async fn start_sop_recording(
         stop_flag,
         paused_flag,
         snapshot,
-        capture_active_window: active_win_mode,
+        capture_active_window: active_win_flag,
         started_at_ms,
         handle: Some(handle),
     };
@@ -426,7 +467,7 @@ pub async fn capture_sop_manual_step(
         }
         (
             step_num,
-            rec.capture_active_window,
+            rec.capture_active_window.load(Ordering::SeqCst),
             Arc::clone(&rec.snapshot),
             rec.started_at_ms,
         )
@@ -453,6 +494,91 @@ pub async fn capture_sop_manual_step(
 
     let _ = app.emit("sop-recorder-updated", &updated);
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn undo_last_sop_step(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SopRecorderState, String> {
+    let (snap_arc, started_at_ms) = {
+        let guard = state
+            .sop_recorder
+            .lock()
+            .map_err(|_| "sop_recorder lock poisoned".to_string())?;
+        let Some(rec) = guard.as_ref() else {
+            return Err("当前没有进行中的 SOP 步骤录制".to_string());
+        };
+        (Arc::clone(&rec.snapshot), rec.started_at_ms)
+    };
+
+    let (popped_id, updated) = {
+        let mut g = snap_arc
+            .lock()
+            .map_err(|_| "sop snapshot lock poisoned".to_string())?;
+        let Some(last_id) = g.captured_history_ids.pop() else {
+            return Err("当前还没有可撤回的步骤".to_string());
+        };
+        g.step_count = g.captured_history_ids.len() as u32;
+        g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+        g.last_step_title = if g.step_count == 0 {
+            String::new()
+        } else {
+            format!("已回退至第 {} 步", g.step_count)
+        };
+        g.status_message = format!("已撤回上一步，当前共 {} 步", g.step_count);
+        (last_id, g.clone())
+    };
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = app_bg
+            .state::<AppState>()
+            .remove_history_item_and_files(&popped_id);
+    })
+    .await
+    .map_err(|e| format!("清理已撤回 SOP 步骤文件异常: {e}"))?;
+
+    let _ = app.emit("history-updated", true);
+    let _ = app.emit("sop-recorder-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn set_sop_capture_active_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    capture_active_window: bool,
+) -> Result<SopRecorderState, String> {
+    let (active_win_flag, snap_arc, started_at_ms) = {
+        let guard = state
+            .sop_recorder
+            .lock()
+            .map_err(|_| "sop_recorder lock poisoned".to_string())?;
+        let Some(rec) = guard.as_ref() else {
+            return Ok(SopRecorderState::default());
+        };
+        (
+            Arc::clone(&rec.capture_active_window),
+            Arc::clone(&rec.snapshot),
+            rec.started_at_ms,
+        )
+    };
+    active_win_flag.store(capture_active_window, Ordering::SeqCst);
+    let mut g = snap_arc
+        .lock()
+        .map_err(|_| "sop snapshot lock poisoned".to_string())?;
+    g.capture_active_window = capture_active_window;
+    g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+    g.status_message = if capture_active_window {
+        "已切换为「仅捕获目标窗口」模式".to_string()
+    } else {
+        "已切换为「捕获完整屏幕」模式".to_string()
+    };
+    let next = g.clone();
+    drop(g);
+    let _ = app.emit("sop-recorder-updated", &next);
+    Ok(next)
 }
 
 #[tauri::command]

@@ -139,6 +139,43 @@ pub fn stamp_sop_click_callout(
     );
 }
 
+/// Stamps a clean top-left numbered step badge and subtle crimson border onto an RGBA buffer
+/// without drawing a cursor click ring (ideal for manual SOP step snapshots where the mouse
+/// clicked the SOP toolbar rather than a target button).
+pub fn stamp_sop_step_badge_only(rgba: &mut [u8], width: u32, height: u32, step_number: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if rgba.len() < expected {
+        return;
+    }
+
+    let w = width as i32;
+    let h = height as i32;
+    let min_side = width.min(height) as f32;
+    let scale = (min_side / 900.0).clamp(0.85, 1.85);
+    let badge_r = (16.0 * scale).clamp(13.0, 26.0);
+
+    if w >= 8 && h >= 8 {
+        stroke_rect_blend(rgba, width, height, 1, 1, w - 2, h - 2, 2, [220, 38, 38, 190]);
+    }
+
+    let margin = (badge_r + 14.0).min((min_side * 0.5).max(badge_r));
+    draw_step_badge(
+        rgba,
+        width,
+        height,
+        margin,
+        margin,
+        badge_r,
+        step_number.max(1),
+        [220, 38, 38, 255],
+    );
+}
+
 /// Composes multi-step SOP screenshots into a clean vertical studio long image,
 /// automatically scaling down if needed to respect `MAX_OUTPUT_DIMENSION_PX` and
 /// `MAX_OUTPUT_PIXELS`.
@@ -699,6 +736,16 @@ mod tests {
         // Edge / out-of-bounds clicks must never panic
         stamp_sop_click_callout(&mut img, 320, 200, -40, -10, 12);
         stamp_sop_click_callout(&mut img, 320, 200, 9999, 9999, 99);
+
+        // Manual step badge-only mode stamps top-left without touching center
+        let mut manual_img = vec![240u8; 320 * 200 * 4];
+        for px in manual_img.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        stamp_sop_step_badge_only(&mut manual_img, 320, 200, 3);
+        let manual_center = (100 * 320 + 160) * 4;
+        assert_eq!(manual_img[manual_center], 240);
+        assert_eq!(manual_img[manual_center + 1], 240);
     }
 
     #[test]

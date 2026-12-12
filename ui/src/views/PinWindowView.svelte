@@ -574,6 +574,14 @@
         void handleQrScan();
       } else if (lower === 'e') {
         void reAnnotatePin(meta.pinId);
+      } else if (lower === 'd') {
+        void addItemToSplitDock({ sourceKind: 'pin', sourceId: meta.pinId });
+      } else if (lower === 'c') {
+        void openSplitCompare({
+          leftSourceKind: 'pin',
+          leftSourceId: meta.pinId,
+          mode: 'curtain',
+        });
       } else if (lower === 't') {
         if (meta.clickThrough) {
           void setPinClickThrough(meta.pinId, false).then((next) => {

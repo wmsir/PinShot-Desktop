@@ -370,6 +370,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let item_ocr =
         MenuItem::with_id(app, "tray_ocr", "离线 OCR 识字 (Ctrl+Shift+O)", true, None::<&str>)
             .map_err(|e| e.to_string())?;
+    let item_sop = MenuItem::with_id(app, "tray_sop", "自动录制 SOP 手册", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
     let item_record_full = MenuItem::with_id(
         app,
         "tray_record_full",
@@ -421,6 +423,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_teleprompter)
         .item(&item_scroll)
         .item(&item_ocr)
+        .item(&item_sop)
         .separator()
         .item(&item_record_full)
         .item(&item_record_region)
@@ -463,6 +466,15 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                 let app_owned = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = app_owned.state::<AppState>();
+                    let consented = st
+                        .privacy_consent
+                        .lock()
+                        .map(|c| c.accepted)
+                        .unwrap_or(false);
+                    if !consented {
+                        windows::show_main_window(&app_owned);
+                        return;
+                    }
                     let _ = commands::split::open_split_compare(
                         app_owned.clone(),
                         st,
@@ -471,6 +483,28 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                         None,
                         None,
                         None,
+                    )
+                    .await;
+                });
+            }
+            "tray_sop" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_owned.state::<AppState>();
+                    let consented = st
+                        .privacy_consent
+                        .lock()
+                        .map(|c| c.accepted)
+                        .unwrap_or(false);
+                    if !consented {
+                        windows::show_main_window(&app_owned);
+                        return;
+                    }
+                    let _ = commands::sop::start_sop_recording(
+                        app_owned.clone(),
+                        st,
+                        None,
+                        Some(true),
                     )
                     .await;
                 });
@@ -975,6 +1009,17 @@ pub fn run() {
                     if let Some(dock_state) = updated {
                         let _ = app.emit("split-dock-updated", &dock_state);
                     }
+                } else if label == windows::WINDOW_CLIPBOARD_POPUP
+                    || label == windows::WINDOW_TELEPROMPTER
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if label == windows::WINDOW_SOP_BAR {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        commands::sop::abort_sop_recorder_nonblocking(window.app_handle(), &state);
+                    }
                 }
             }
             WindowEvent::Destroyed => {
@@ -1031,6 +1076,10 @@ pub fn run() {
                         if let Some(fid) = prev {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
+                    }
+                } else if label == windows::WINDOW_SOP_BAR {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        commands::sop::abort_sop_recorder_nonblocking(&app, &state);
                     }
                 }
             }
@@ -1191,6 +1240,8 @@ pub fn run() {
             commands::sop::get_sop_recording_state,
             commands::sop::pause_or_resume_sop_recording,
             commands::sop::capture_sop_manual_step,
+            commands::sop::undo_last_sop_step,
+            commands::sop::set_sop_capture_active_window,
             commands::sop::finish_sop_recording,
             commands::sop::cancel_sop_recording,
             // Single-Monitor Split-Screen Reference Dock & Dual-Image Split/Curtain Compare

@@ -997,28 +997,10 @@ pub async fn delete_history_item(app: AppHandle, history_id: String) -> Result<(
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut guard = st
-            .history
-            .lock()
-            .map_err(|_| "history lock poisoned".to_string())?;
-        if let Some(pos) = guard.iter().position(|h| h.id == history_id) {
-            let removed = guard.remove(pos);
-            if !removed.file_path.is_empty() {
-                let _ = fs::remove_file(&removed.file_path);
-            }
-            if let Some(thumb) = &removed.thumbnail_path {
-                let _ = fs::remove_file(thumb);
-            }
-            st.remove_cached_thumbnail(&removed.id);
-            if removed.frame_id != removed.id {
-                st.remove_cached_thumbnail(&removed.frame_id);
-            }
-            st.persist_history(&guard);
-        }
-        Ok::<(), String>(())
+        let _ = st.remove_history_item_and_files(&history_id);
     })
     .await
-    .map_err(|e| format!("删除历史记录线程异常: {e}"))??;
+    .map_err(|e| format!("删除历史记录线程异常: {e}"))?;
 
     let _ = app.emit("history-updated", true);
     Ok(())

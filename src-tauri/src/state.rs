@@ -961,6 +961,34 @@ impl AppState {
         }
     }
 
+    /// Removes a history entry by ID, persists the updated list, deletes its disk image and
+    /// thumbnail files, and releases its in-memory frame if no other module references it.
+    pub fn remove_history_item_and_files(&self, history_id: &str) -> bool {
+        let removed = {
+            let Ok(mut guard) = self.history.lock() else {
+                return false;
+            };
+            let Some(pos) = guard.iter().position(|h| h.id == history_id) else {
+                return false;
+            };
+            let item = guard.remove(pos);
+            self.persist_history(&guard);
+            item
+        };
+        if !removed.file_path.is_empty() {
+            let _ = fs::remove_file(&removed.file_path);
+        }
+        if let Some(thumb) = &removed.thumbnail_path {
+            let _ = fs::remove_file(thumb);
+        }
+        self.remove_cached_thumbnail(&removed.id);
+        if removed.frame_id != removed.id {
+            self.remove_cached_thumbnail(&removed.frame_id);
+        }
+        let _ = self.release_frame_if_unreferenced(&removed.frame_id);
+        true
+    }
+
     pub fn persist_clipboard_entries(&self, entries: &[ClipboardEntry]) {
         if let Ok(bytes) = serde_json::to_vec(entries) {
             self.clipboard_writer.schedule(bytes);

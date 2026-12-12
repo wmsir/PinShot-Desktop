@@ -194,6 +194,9 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('copy_split_dock_item');
     expect(invoked).toContain('save_split_dock_item');
     expect(invoked).toContain('save_rendered_png');
+    // v1.8.2 SOP Undo & Live Window/Screen Mode Toggle
+    expect(invoked).toContain('undo_last_sop_step');
+    expect(invoked).toContain('set_sop_capture_active_window');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -251,7 +254,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.1');
+    expect(APP_VERSION).toBe('1.8.2');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

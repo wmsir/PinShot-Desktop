@@ -2055,6 +2055,11 @@
       void finalizeAction('save');
       return;
     }
+    if ((e.ctrlKey || e.metaKey) && k === 'd' && selection && !isRecordMode && !isEyedropper) {
+      e.preventDefault();
+      void finalizeAction('dock');
+      return;
+    }
 
     if (e.key === 'Enter') {
       if (isEyedropper) {

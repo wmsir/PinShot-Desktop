@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    addItemToSplitDock,
     anonymizeTextWithVault,
     closeClipboardPopup,
     copyClipboardEntry,
@@ -9,6 +10,7 @@
     getClipboardStatus,
     getPrivacyVaultStatus,
     listClipboardEntries,
+    openSplitCompare,
     openTeleprompterWithText,
     pinClipboardEntry,
     popPasteStackNext,
@@ -209,6 +211,29 @@
     }
   }
 
+  async function handleSendToSplitDock(entry: ClipboardEntry): Promise<void> {
+    try {
+      await addItemToSplitDock({ sourceKind: 'clipboard', sourceId: entry.id });
+      flash('已加入侧边分屏停靠栏');
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
+  async function handleCompareEntry(entry: ClipboardEntry): Promise<void> {
+    if (entry.kind !== 'image') return;
+    try {
+      await openSplitCompare({
+        leftSourceKind: 'clipboard',
+        leftSourceId: entry.id,
+        mode: 'curtain',
+      });
+      await closeClipboardPopup();
+    } catch (err) {
+      flash(String(err));
+    }
+  }
+
   async function handleQuickVaultAnonymize(): Promise<void> {
     try {
       const res = await anonymizeTextWithVault(null, true);
@@ -271,6 +296,9 @@
       if (k === 'p') {
         e.preventDefault();
         void handlePinEntry(active);
+      } else if (k === 'd') {
+        e.preventDefault();
+        void handleSendToSplitDock(active);
       } else if (k === 's') {
         e.preventDefault();
         void handleToggleStar(active);
@@ -479,6 +507,32 @@
                 }}
               >
                 🎬
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="icon-act"
+              title="移入侧边分屏停靠栏 (D)"
+              aria-label="将此条目加入侧边分屏停靠栏"
+              onclick={(e) => {
+                e.stopPropagation();
+                void handleSendToSplitDock(entry);
+              }}
+            >
+              ◫
+            </button>
+            {#if entry.kind === 'image'}
+              <button
+                type="button"
+                class="icon-act"
+                title="双图分屏 / 卷帘对比"
+                aria-label="以此剪贴板图片发起双图分屏对比"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void handleCompareEntry(entry);
+                }}
+              >
+                ⇄
               </button>
             {/if}
             <button

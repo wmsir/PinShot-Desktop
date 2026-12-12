@@ -423,7 +423,7 @@
           type="button"
           class="act-btn"
           disabled={busy}
-          title="将选区放入单显示器侧边分屏停靠栏"
+          title="将选区放入单显示器侧边分屏停靠栏 (Ctrl+D)"
           aria-label="将选区加入侧边分屏停靠栏"
           onclick={onDock}
         >

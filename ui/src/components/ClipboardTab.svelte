@@ -39,6 +39,8 @@
     onPopQueueNext?: () => void;
     onSendToTeleprompter?: (entry: ClipboardEntry) => void;
     onSendToSplitDock?: (entry: ClipboardEntry) => void;
+    onCompareEntry?: (entry: ClipboardEntry) => void;
+    onBulkSendToSplitDock?: (entryIds: string[]) => void;
     onAddToShelf?: (entry: ClipboardEntry) => void;
     onPin: (entry: ClipboardEntry) => void;
     onReAnnotate: (entry: ClipboardEntry) => void;
@@ -67,6 +69,8 @@
     onPopQueueNext,
     onSendToTeleprompter,
     onSendToSplitDock,
+    onCompareEntry,
+    onBulkSendToSplitDock,
     onAddToShelf,
     onPin,
     onReAnnotate,
@@ -718,6 +722,19 @@
             ⚡ 批量入队
           </button>
         {/if}
+        {#if onBulkSendToSplitDock}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="将选中剪贴板条目批量放入侧边分屏停靠栏"
+            onclick={() => {
+              onBulkSendToSplitDock(selectedIds);
+              selectedIds = [];
+            }}
+          >
+            ◫ 批量入分屏栏
+          </button>
+        {/if}
         <button
           type="button"
           class="btn btn-sm btn-secondary"
@@ -973,6 +990,16 @@
                 onclick={() => onSendToSplitDock(entry)}
               >
                 ◫ 分屏栏
+              </button>
+            {/if}
+            {#if entry.kind === 'image' && onCompareEntry}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="以此剪贴板图片打开双图分屏对比"
+                onclick={() => onCompareEntry(entry)}
+              >
+                ⇄ 双图对比
               </button>
             {/if}
             <button

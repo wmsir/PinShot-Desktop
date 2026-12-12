@@ -765,7 +765,7 @@ pub fn show_pin_context_menu(
     let item_dock = MenuItem::with_id(
         &app,
         id("move_to_split_dock"),
-        "移入侧边分屏停靠栏",
+        "移入侧边分屏停靠栏 (D)",
         true,
         None::<&str>,
     )
@@ -773,7 +773,7 @@ pub fn show_pin_context_menu(
     let item_compare = MenuItem::with_id(
         &app,
         id("compare_pin"),
-        "双图分屏 / 卷帘对比",
+        "双图分屏 / 卷帘对比 (C)",
         true,
         None::<&str>,
     )

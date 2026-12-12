@@ -6,8 +6,10 @@
     finishSopRecording,
     getSopRecordingState,
     pauseOrResumeSopRecording,
+    setSopCaptureActiveWindow,
     startWindowDragFromEvent,
     subscribeEvent,
+    undoLastSopStep,
   } from '../lib/api';
   import { formatDurationMmSs, type SopRecorderState } from '../lib/types';
 
@@ -100,6 +102,32 @@
     }
   }
 
+  async function handleUndoStep(): Promise<void> {
+    if (busy || sopState.stepCount === 0) return;
+    busy = true;
+    errorTip = '';
+    try {
+      sopState = await undoLastSopStep();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleToggleCaptureMode(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      sopState = await setSopCaptureActiveWindow(!sopState.captureActiveWindow);
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function handleFinish(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -141,9 +169,16 @@
       <span class="mono timer">{formatDurationMmSs(Math.floor(sopState.elapsedMs / 1000))}</span>
     </div>
 
-    <span class="meta-badge" title={sopState.lastStepTitle || sopState.statusMessage}>
-      {isPaused ? '已暂停' : '自动监听点击'}
-    </span>
+    <button
+      type="button"
+      class="hud-btn mode-chip"
+      disabled={busy}
+      title={sopState.captureActiveWindow ? '当前仅裁切目标应用窗口，点击切换为完整屏幕' : '当前捕获完整屏幕，点击切换为仅裁切目标应用窗口'}
+      aria-label="切换 SOP 步骤捕获范围为仅当前窗口或全屏幕"
+      onclick={handleToggleCaptureMode}
+    >
+      {sopState.captureActiveWindow ? '仅窗口' : '全屏幕'}
+    </button>
 
     <button
       type="button"
@@ -154,6 +189,17 @@
       onclick={handleManualStep}
     >
       + 补录
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      disabled={busy || sopState.stepCount === 0}
+      title="撤回并删除上一步误点截图（步骤序号自动回退）"
+      aria-label="撤回并删除上一步捕获的 SOP 截图"
+      onclick={handleUndoStep}
+    >
+      ↶ 撤回
     </button>
 
     <button
@@ -271,15 +317,6 @@
     color: #94a3b8;
   }
 
-  .meta-badge {
-    font-size: 10.5px;
-    padding: 2px 7px;
-    border-radius: 99px;
-    background: rgba(255, 255, 255, 0.12);
-    color: #e2e8f0;
-    flex-shrink: 0;
-  }
-
   .hud-btn {
     height: 28px;
     padding: 0 10px;
@@ -296,6 +333,16 @@
 
   .hud-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.24);
+  }
+
+  .hud-btn.mode-chip {
+    background: rgba(56, 189, 248, 0.18);
+    color: #bae6fd;
+  }
+
+  .hud-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .hud-btn.finish {

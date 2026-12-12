@@ -41,7 +41,7 @@ pub const CLIPBOARD_POPUP_LOGICAL_WIDTH: f64 = 440.0;
 pub const CLIPBOARD_POPUP_LOGICAL_HEIGHT: f64 = 540.0;
 pub const TELEPROMPTER_LOGICAL_WIDTH: f64 = 520.0;
 pub const TELEPROMPTER_LOGICAL_HEIGHT: f64 = 240.0;
-pub const SOP_BAR_LOGICAL_WIDTH: f64 = 480.0;
+pub const SOP_BAR_LOGICAL_WIDTH: f64 = 596.0;
 pub const SOP_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 
 /// Returns `true` for floating recording/capture chrome windows that should always stay
@@ -108,16 +108,28 @@ pub fn apply_window_capture_exclusion(win: &WebviewWindow, excluded: bool) {
     }
 }
 
+fn resolve_split_dock_capture_excluded(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|s| s.split_dock.lock().ok().map(|d| d.exclude_from_capture))
+        .unwrap_or(true)
+}
+
 /// Updates capture exclusion across all live PinShot windows:
 /// - Opaque windows (`recorder-bar`, `gif-bar`, `scroll-hud`, `main`, tool windows) receive OS
 ///   capture exclusion directly.
+/// - `split-dock` always honors its own `exclude_from_capture` setting so stopping a recording
+///   never wipes out its invisible-to-capture protection, and explicit "录屏可见" is respected.
 /// - Transparent windows (`recording-border`, `overlay`, `toast`, `pin-*`) use `set_content_protected`
 ///   on macOS, and on Windows avoid `WDA_EXCLUDEFROMCAPTURE` (instead temporarily hiding visible
 ///   `pin-*` and `toast` windows during recording and restoring hidden pins afterward).
 pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) {
     for (label, win) in app.webview_windows() {
         if !is_transparent_webview_window(&label) {
-            let should_exclude = is_capture_chrome_window(&label) || excluded;
+            let should_exclude = if label == WINDOW_SPLIT_DOCK {
+                resolve_split_dock_capture_excluded(app)
+            } else {
+                is_capture_chrome_window(&label) || excluded
+            };
             apply_window_capture_exclusion(&win, should_exclude);
             continue;
         }
@@ -889,10 +901,14 @@ pub fn open_or_focus_tool_window(
     always_on_top: bool,
     transparent: bool,
 ) -> Result<(), String> {
-    let should_exclude = is_capture_chrome_window(label)
-        || app
-            .try_state::<AppState>()
-            .is_some_and(|s| s.should_exclude_self_during_recording());
+    let should_exclude = if label == WINDOW_SPLIT_DOCK {
+        resolve_split_dock_capture_excluded(app)
+    } else {
+        is_capture_chrome_window(label)
+            || app
+                .try_state::<AppState>()
+                .is_some_and(|s| s.should_exclude_self_during_recording())
+    };
     if let Some(win) = app.get_webview_window(label) {
         if should_exclude {
             apply_window_capture_exclusion(&win, true);
@@ -1146,21 +1162,42 @@ pub fn open_split_compare_window(app: &AppHandle) -> Result<(), String> {
     )
 }
 
-/// Returns the physical screen bounding box `(left, top, right, bottom)` of the SOP control bar
-/// when visible so clicks directly on the HUD toolbar are never captured as SOP workflow steps.
-pub fn sop_bar_outer_bounds(app: &AppHandle) -> Option<(i32, i32, i32, i32)> {
-    let win = app.get_webview_window(WINDOW_SOP_BAR)?;
-    if !win.is_visible().unwrap_or(false) {
-        return None;
+/// Returns `true` if physical screen coordinate `xy` falls inside any visible interactive
+/// PinShot window (such as SOP bar, Split Dock, Teleprompter, Clipboard popup, Main, or non-
+/// click-through Pin windows) so the SOP auto-recorder never records clicks on PinShot chrome.
+pub fn is_cursor_on_visible_pinshot_window(app: &AppHandle, xy: (i32, i32)) -> bool {
+    let (cx, cy) = xy;
+    for (label, win) in app.webview_windows() {
+        if matches!(label.as_str(), WINDOW_RECORDING_BORDER | WINDOW_TOAST) {
+            continue;
+        }
+        if !win.is_visible().unwrap_or(false) {
+            continue;
+        }
+        if label.starts_with("pin-") {
+            let is_ct = app
+                .try_state::<AppState>()
+                .and_then(|st| {
+                    st.pins.lock().ok().and_then(|pins| {
+                        pins.iter()
+                            .find(|p| p.window_label == label)
+                            .map(|p| p.click_through)
+                    })
+                })
+                .unwrap_or(false);
+            if is_ct {
+                continue;
+            }
+        }
+        if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+            let right = pos.x.saturating_add(size.width as i32);
+            let bottom = pos.y.saturating_add(size.height as i32);
+            if cx >= pos.x && cx < right && cy >= pos.y && cy < bottom {
+                return true;
+            }
+        }
     }
-    let pos = win.outer_position().ok()?;
-    let size = win.outer_size().ok()?;
-    Some((
-        pos.x,
-        pos.y,
-        pos.x.saturating_add(size.width as i32),
-        pos.y.saturating_add(size.height as i32),
-    ))
+    false
 }
 
 pub fn open_scroll_hud(app: &AppHandle) -> Result<(), String> {

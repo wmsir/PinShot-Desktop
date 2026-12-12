@@ -1849,6 +1849,16 @@ export async function captureSopManualStep(): Promise<SopRecorderState> {
   return invoke<SopRecorderState>('capture_sop_manual_step');
 }
 
+export async function undoLastSopStep(): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('undo_last_sop_step');
+}
+
+export async function setSopCaptureActiveWindow(
+  captureActiveWindow: boolean
+): Promise<SopRecorderState> {
+  return invoke<SopRecorderState>('set_sop_capture_active_window', { captureActiveWindow });
+}
+
 export async function finishSopRecording(): Promise<SopRecorderState> {
   return invoke<SopRecorderState>('finish_sop_recording');
 }

@@ -67,7 +67,10 @@ pub use qr_scan::{
     parse_wifi_qr_payload, WifiQrInfo,
 };
 pub use smart_snap::detect_smart_snap_regions;
-pub use sop_stamp::{render_sop_steps_long_rgba, stamp_sop_click_callout, SopLongImageStep};
+pub use sop_stamp::{
+    render_sop_steps_long_rgba, stamp_sop_click_callout, stamp_sop_step_badge_only,
+    SopLongImageStep,
+};
 pub use split_screen::{
     compute_split_dock_geometry, CompareImageSlot, CompareViewMode, SplitCompareSession,
     SplitDockConfig, SplitDockEdge, SplitDockItem, SplitDockItemKind, SplitDockState,

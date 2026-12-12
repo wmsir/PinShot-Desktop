@@ -1438,6 +1438,68 @@
     });
   }
 
+  async function handleShelfSendToSplitDock(): Promise<void> {
+    const candidates = stagingShelf.filter((s) => s.kind !== 'video');
+    if (candidates.length === 0) {
+      notify('暂存篮中没有可放入侧边分屏栏的图片或文本素材');
+      return;
+    }
+    let added = 0;
+    try {
+      for (const it of candidates) {
+        if (it.historyId) {
+          await addItemToSplitDock({ sourceKind: 'history', sourceId: it.historyId });
+          added += 1;
+        } else if (it.clipboardId) {
+          await addItemToSplitDock({ sourceKind: 'clipboard', sourceId: it.clipboardId });
+          added += 1;
+        } else if (it.textContent && it.textContent.trim()) {
+          await addItemToSplitDock({ sourceKind: 'text', text: it.textContent });
+          added += 1;
+        } else if (it.frameId) {
+          await addItemToSplitDock({ sourceKind: 'frame', sourceId: it.frameId });
+          added += 1;
+        }
+      }
+      if (added > 0) {
+        notify(`已将暂存篮中的 ${added} 项素材送入侧边分屏停靠栏`);
+      }
+    } catch (err) {
+      notify(added > 0 ? `已送入 ${added} 项，后续中断：${errText(err)}` : errText(err));
+    }
+  }
+
+  async function handleShelfCompareImages(): Promise<void> {
+    const imgs = stagingShelf.filter(
+      (s) => s.kind === 'image' && Boolean(s.historyId || s.clipboardId || s.filePath || s.frameId)
+    );
+    if (imgs.length === 0) {
+      notify('暂存篮中没有可用于双图对比的图片素材');
+      return;
+    }
+    const toSource = (it?: StagingShelfItem): { kind: string | null; id: string | null } => {
+      if (!it) return { kind: null, id: null };
+      if (it.historyId) return { kind: 'history', id: it.historyId };
+      if (it.clipboardId) return { kind: 'clipboard', id: it.clipboardId };
+      if (it.filePath) return { kind: 'file', id: it.filePath };
+      if (it.frameId) return { kind: 'frame', id: it.frameId };
+      return { kind: null, id: null };
+    };
+    const left = toSource(imgs[0]);
+    const right = toSource(imgs[1]);
+    try {
+      await openSplitCompare({
+        leftSourceKind: left.kind,
+        leftSourceId: left.id,
+        rightSourceKind: right.kind,
+        rightSourceId: right.id,
+        mode: 'curtain',
+      });
+    } catch (err) {
+      notify(`打开双图对比失败：${errText(err)}`);
+    }
+  }
+
   function getShortcutBadge(action: HotkeyAction, fallback: string): string {
     const found = settings.hotkeys.find((hk) => hk.action === action);
     if (!found) return fallback;
@@ -1586,7 +1648,7 @@
       icon: 'split',
       title: '侧边分屏停靠栏',
       desc: '单显示器划出防遮挡侧边参考区，最大化写代码/看网页互不遮挡',
-      kbd: 'Ctrl+Shift+D',
+      kbd: getShortcutBadge('toggle_split_dock', 'Ctrl+Shift+D'),
       pro: false,
     },
     {
@@ -2484,6 +2546,31 @@
             notify(errText(err));
           }
         }}
+        onCompareEntry={async (entry) => {
+          try {
+            await openSplitCompare({
+              leftSourceKind: 'clipboard',
+              leftSourceId: entry.id,
+              mode: 'curtain',
+            });
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onBulkSendToSplitDock={async (entryIds) => {
+          let added = 0;
+          try {
+            for (const eid of entryIds) {
+              await addItemToSplitDock({ sourceKind: 'clipboard', sourceId: eid });
+              added += 1;
+            }
+            if (added > 0) {
+              notify(`已将 ${added} 条剪贴板记录加入侧边分屏停靠栏`);
+            }
+          } catch (err) {
+            notify(added > 0 ? `已加入 ${added} 条，后续中断：${errText(err)}` : errText(err));
+          }
+        }}
         onOpenUrl={openExternalUrl}
       />
     {:else if activeTab === 'history'}
@@ -2707,6 +2794,26 @@
         >
           <Icon name="folder" size={13} />
           复制路径
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={stagingShelf.length === 0}
+          aria-label="将暂存篮素材送入侧边分屏停靠栏"
+          onclick={handleShelfSendToSplitDock}
+        >
+          <Icon name="split" size={13} />
+          送入分屏栏
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={!stagingShelf.some((s) => s.kind === 'image')}
+          aria-label="将暂存篮中的图片送入双图分屏对比"
+          onclick={handleShelfCompareImages}
+        >
+          <Icon name="compare" size={13} />
+          双图对比
         </button>
         <button
           type="button"
