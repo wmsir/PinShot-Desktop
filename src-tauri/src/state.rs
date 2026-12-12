@@ -128,22 +128,7 @@ impl PixelFrameStore {
         }
     }
 
-    /// Extracts the leaf filename from a stored path regardless of whether it was serialized on
-/// Windows (`\`) or macOS/Linux (`/`), enabling cross-OS Cloud/NAS folder synchronization.
-pub(crate) fn extract_cross_platform_file_name(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
-        None
-    } else {
-        Some(leaf)
-    }
-}
-
-#[cfg(test)]
+    #[cfg(test)]
     fn with_budget(max_frames: usize, max_bytes: usize) -> Self {
         Self {
             frames: HashMap::new(),

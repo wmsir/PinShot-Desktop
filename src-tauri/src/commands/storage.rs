@@ -256,7 +256,7 @@ pub async fn update_storage_locations(
                                     guard.push(item);
                                 }
                             }
-                            guard.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                            guard.sort_by_key(|a| std::cmp::Reverse(a.created_at));
                             guard.truncate(STORAGE_MAX_HISTORY_ITEMS);
                         }
                     }
