@@ -428,6 +428,8 @@ pub fn show_main_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn exit_application(app: AppHandle) -> Result<(), String> {
+    let _ = pinshot_platform::release_split_dock_work_area();
+    let _ = pinshot_platform::restore_fitted_external_window();
     app.exit(0);
     Ok(())
 }

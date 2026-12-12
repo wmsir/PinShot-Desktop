@@ -16,6 +16,11 @@
     onTogglePinClickThrough: (pinId: string, enabled: boolean) => void;
     onReAnnotatePin: (pinId: string) => void;
     onClosePin: (pinId: string) => void;
+    onOpenSplitDock?: () => void;
+    onAbsorbAllPinsToDock?: () => void;
+    onOpenSplitCompare?: () => void;
+    onDockPin?: (pinId: string) => void;
+    onComparePin?: (pinId: string) => void;
   }
 
   let {
@@ -32,6 +37,11 @@
     onTogglePinClickThrough,
     onReAnnotatePin,
     onClosePin,
+    onOpenSplitDock,
+    onAbsorbAllPinsToDock,
+    onOpenSplitCompare,
+    onDockPin,
+    onComparePin,
   }: Props = $props();
 
   let newGroupName = $state('');
@@ -68,7 +78,41 @@
         剪贴板一键贴图 (F3)
       </button>
 
+      {#if onOpenSplitDock}
+        <button
+          type="button"
+          class="btn btn-soft"
+          aria-label="开启或折叠单显示器侧边分屏停靠栏"
+          onclick={onOpenSplitDock}
+        >
+          <Icon name="split" size={14} />
+          侧边分屏栏 (Ctrl+Shift+D)
+        </button>
+      {/if}
+
+      {#if onOpenSplitCompare}
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label="打开双图分屏与滑动卷帘对比工作台"
+          onclick={onOpenSplitCompare}
+        >
+          <Icon name="compare" size={14} />
+          双图对比
+        </button>
+      {/if}
+
       {#if pins.length > 0}
+        {#if onAbsorbAllPinsToDock}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-label="将当前全部桌面置顶贴图一键收拢至侧边分屏栏"
+            onclick={onAbsorbAllPinsToDock}
+          >
+            收拢进分屏栏
+          </button>
+        {/if}
         <button
           type="button"
           class="btn btn-secondary"
@@ -227,6 +271,28 @@
               >
                 {pin.clickThrough ? '取消穿透' : '鼠标穿透'}
               </button>
+
+              {#if onDockPin}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-soft"
+                  aria-label="将此贴图移入侧边分屏参考停靠栏"
+                  onclick={() => onDockPin(pin.pinId)}
+                >
+                  入分屏栏
+                </button>
+              {/if}
+
+              {#if onComparePin}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="以此贴图打开双图分屏卷帘对比"
+                  onclick={() => onComparePin(pin.pinId)}
+                >
+                  对比
+                </button>
+              {/if}
 
               <button
                 type="button"

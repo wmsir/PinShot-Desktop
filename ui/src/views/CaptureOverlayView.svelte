@@ -1534,7 +1534,7 @@
     };
   }
 
-  async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr'): Promise<void> {
+  async function finalizeAction(action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr'): Promise<void> {
     if (!selection || actionBusy) return;
     if (textDraft) commitTextDraft();
     if (action === 'ocr') {
@@ -2609,6 +2609,7 @@
         onStartGif={handleStartGif}
         onStartRecord={handleStartRecord}
         onUpload={handleUploadCapture}
+        onDock={() => finalizeAction('dock')}
         onPin={() => finalizeAction('pin')}
         onSave={() => finalizeAction('save')}
         onCopy={() => finalizeAction('copy')}

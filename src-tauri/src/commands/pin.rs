@@ -758,6 +758,22 @@ pub fn show_pin_context_menu(
         .map_err(|e| e.to_string())?;
     let item_qr = MenuItem::with_id(&app, id("qr"), "离线扫码 (Q)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
+    let item_dock = MenuItem::with_id(
+        &app,
+        id("move_to_split_dock"),
+        "移入侧边分屏停靠栏",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_compare = MenuItem::with_id(
+        &app,
+        id("compare_pin"),
+        "双图分屏 / 卷帘对比",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
 
     // 4-direction rotation + flip items
     let item_rot_cw = MenuItem::with_id(
@@ -907,6 +923,9 @@ pub fn show_pin_context_menu(
         .item(&item_reannotate)
         .item(&item_ocr)
         .item(&item_qr)
+        .separator()
+        .item(&item_dock)
+        .item(&item_compare)
         .separator()
         .item(&item_rot_cw)
         .item(&item_rot_ccw)

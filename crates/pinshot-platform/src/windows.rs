@@ -10,9 +10,15 @@ use crate::ocr_preprocess::{
 use crate::PlatformPermissions;
 use pinshot_core::{
     clean_cjk_ocr_spaces, score_ocr_blocks_quality,
-    types::{OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock, RectArea},
+    types::{
+        DisplayTargetInfo, OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock,
+        RectArea,
+    },
+    SplitDockEdge,
 };
 use std::ptr;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::{
@@ -692,5 +698,419 @@ fn compute_line_bounds(
         y,
         width,
         height,
+    }
+}
+
+// ============================================================================
+// Single-Monitor Split-Screen Reference Dock (Win32 AppBar + DWM Window Fit)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct RawRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct RawMonitorInfo {
+    cb_size: u32,
+    rc_monitor: RawRect,
+    rc_work: RawRect,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct RawAppBarData {
+    cb_size: u32,
+    hwnd: isize,
+    u_callback_message: u32,
+    u_edge: u32,
+    rc: RawRect,
+    l_param: isize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveWinAppBar {
+    hwnd: isize,
+    callback_msg: u32,
+}
+
+static ACTIVE_SPLIT_APPBAR: Mutex<Option<ActiveWinAppBar>> = Mutex::new(None);
+static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+static SAVED_EXTERNAL_RECT: Mutex<Option<(isize, RawRect)>> = Mutex::new(None);
+
+const ABM_NEW: u32 = 0x0000_0000;
+const ABM_REMOVE: u32 = 0x0000_0001;
+const ABM_QUERYPOS: u32 = 0x0000_0002;
+const ABM_SETPOS: u32 = 0x0000_0003;
+const ABE_LEFT: u32 = 0;
+const ABE_RIGHT: u32 = 2;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const HWND_TOPMOST_RAW: isize = -1;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SW_RESTORE: i32 = 9;
+const SW_SHOWMAXIMIZED: i32 = 3;
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHAppBarMessage(dw_message: u32, p_data: *mut RawAppBarData) -> usize;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut RawMonitorInfo) -> i32;
+    fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn IsWindow(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+    fn GetWindowRect(hwnd: isize, lp_rect: *mut RawRect) -> i32;
+    fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *mut std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+fn raw_rect_to_area(r: RawRect) -> RectArea {
+    RectArea {
+        x: r.left,
+        y: r.top,
+        width: r.right.saturating_sub(r.left).max(0) as u32,
+        height: r.bottom.saturating_sub(r.top).max(0) as u32,
+    }
+}
+
+fn monitor_info_for_display(display: &DisplayTargetInfo) -> Option<RawMonitorInfo> {
+    let center = POINT {
+        x: display.x.saturating_add((display.width_px / 2) as i32),
+        y: display.y.saturating_add((display.height_px / 2) as i32),
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        if hmon == 0 {
+            return None;
+        }
+        let mut info = RawMonitorInfo {
+            cb_size: std::mem::size_of::<RawMonitorInfo>() as u32,
+            rc_monitor: RawRect::default(),
+            rc_work: RawRect::default(),
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            Some(info)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_shell_or_desktop_class(hwnd_raw: isize) -> bool {
+    let mut cls = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd_raw, cls.as_mut_ptr(), cls.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..len as usize]);
+    matches!(
+        name.as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW" | "DV2ControlHost"
+    )
+}
+
+/// Captures the currently focused external top-level window HWND so the Split-Screen Reference
+/// Dock can cleanly fit that application beside the dock on user request.
+pub fn record_active_external_window() {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return;
+        }
+        let raw = hwnd.0 as isize;
+        if IsWindowVisible(raw) == 0 || IsIconic(raw) != 0 || is_shell_or_desktop_class(raw) {
+            return;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        LAST_EXTERNAL_HWND.store(raw, Ordering::SeqCst);
+    }
+}
+
+/// Returns the monitor's real OS work area (`rcWork`, excluding the Windows Taskbar).
+pub fn query_display_work_area(display: &DisplayTargetInfo) -> RectArea {
+    monitor_info_for_display(display)
+        .map(|info| raw_rect_to_area(info.rc_work))
+        .filter(|r| r.width > 0 && r.height > 0)
+        .unwrap_or(RectArea {
+            x: display.x,
+            y: display.y,
+            width: display.width_px,
+            height: display.height_px,
+        })
+}
+
+/// Reserves a genuine OS Desktop AppBar strip via Win32 `SHAppBarMessage` on `display` so
+/// maximized applications never slide behind the PinShot Split-Screen Reference Dock.
+/// Returns `Some((dock_rect, remaining_work_rect))` in physical pixels on success.
+pub fn apply_split_dock_work_area(
+    hwnd_raw: isize,
+    display: &DisplayTargetInfo,
+    edge: SplitDockEdge,
+    dock_width_px: u32,
+) -> Option<(RectArea, RectArea)> {
+    if hwnd_raw == 0 || dock_width_px == 0 {
+        return None;
+    }
+    let info = monitor_info_for_display(display)?;
+    let mon_rc = info.rc_monitor;
+    let mon_w = mon_rc.right.saturating_sub(mon_rc.left).max(1) as u32;
+    let clamped_w = dock_width_px.min((mon_w / 2).max(96)) as i32;
+
+    let mut guard = ACTIVE_SPLIT_APPBAR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = (*guard).filter(|p| p.hwnd != hwnd_raw) {
+        let mut rem = RawAppBarData {
+            cb_size: std::mem::size_of::<RawAppBarData>() as u32,
+            hwnd: prev.hwnd,
+            u_callback_message: prev.callback_msg,
+            u_edge: ABE_RIGHT,
+            rc: RawRect::default(),
+            l_param: 0,
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut rem);
+        }
+        *guard = None;
+    }
+
+    let callback_msg = match *guard {
+        Some(active) => active.callback_msg,
+        None => {
+            let mut wide_name: Vec<u16> = "PinShotSplitDockAppBarMsg"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let msg_id = unsafe { RegisterWindowMessageW(wide_name.as_mut_ptr()) };
+            let mut reg = RawAppBarData {
+                cb_size: std::mem::size_of::<RawAppBarData>() as u32,
+                hwnd: hwnd_raw,
+                u_callback_message: msg_id,
+                u_edge: ABE_RIGHT,
+                rc: RawRect::default(),
+                l_param: 0,
+            };
+            unsafe {
+                let _ = SHAppBarMessage(ABM_NEW, &mut reg);
+            }
+            *guard = Some(ActiveWinAppBar {
+                hwnd: hwnd_raw,
+                callback_msg: msg_id,
+            });
+            msg_id
+        }
+    };
+
+    let u_edge = match edge {
+        SplitDockEdge::Left => ABE_LEFT,
+        SplitDockEdge::Right => ABE_RIGHT,
+    };
+
+    let mut abd = RawAppBarData {
+        cb_size: std::mem::size_of::<RawAppBarData>() as u32,
+        hwnd: hwnd_raw,
+        u_callback_message: callback_msg,
+        u_edge,
+        rc: mon_rc,
+        l_param: 0,
+    };
+
+    unsafe {
+        let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+        match edge {
+            SplitDockEdge::Left => {
+                abd.rc.right = abd.rc.left.saturating_add(clamped_w);
+            }
+            SplitDockEdge::Right => {
+                abd.rc.left = abd.rc.right.saturating_sub(clamped_w);
+            }
+        }
+        let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+    }
+
+    let dock_rect = raw_rect_to_area(abd.rc);
+    if dock_rect.width == 0 || dock_rect.height == 0 {
+        return None;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd_raw,
+            HWND_TOPMOST_RAW,
+            dock_rect.x,
+            dock_rect.y,
+            dock_rect.width as i32,
+            dock_rect.height as i32,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+
+    let remaining = monitor_info_for_display(display)
+        .map(|updated| raw_rect_to_area(updated.rc_work))
+        .filter(|r| r.width > 0 && r.height > 0)
+        .unwrap_or_else(|| match edge {
+            SplitDockEdge::Left => RectArea {
+                x: dock_rect.x.saturating_add(dock_rect.width as i32),
+                y: dock_rect.y,
+                width: mon_w.saturating_sub(dock_rect.width),
+                height: dock_rect.height,
+            },
+            SplitDockEdge::Right => RectArea {
+                x: mon_rc.left,
+                y: dock_rect.y,
+                width: mon_w.saturating_sub(dock_rect.width),
+                height: dock_rect.height,
+            },
+        });
+
+    Some((dock_rect, remaining))
+}
+
+/// Unregisters any active PinShot Win32 AppBar so Windows immediately restores 100% desktop work area.
+pub fn release_split_dock_work_area() -> bool {
+    let prev = ACTIVE_SPLIT_APPBAR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(active) = prev else {
+        return false;
+    };
+    let mut abd = RawAppBarData {
+        cb_size: std::mem::size_of::<RawAppBarData>() as u32,
+        hwnd: active.hwnd,
+        u_callback_message: active.callback_msg,
+        u_edge: ABE_RIGHT,
+        rc: RawRect::default(),
+        l_param: 0,
+    };
+    unsafe {
+        let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+    }
+    true
+}
+
+/// Fits the last focused external application window neatly into `target` with DWM invisible-border
+/// compensation so single-monitor split-screen has 0-pixel seam gaps.
+pub fn fit_external_window_to_rect(target: RectArea, _scale_factor: f64) -> bool {
+    if target.width < 200 || target.height < 160 {
+        return false;
+    }
+    let hwnd_raw = LAST_EXTERNAL_HWND.load(Ordering::SeqCst);
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 || IsWindowVisible(hwnd_raw) == 0 {
+            return false;
+        }
+        if IsIconic(hwnd_raw) != 0 {
+            let _ = ShowWindow(hwnd_raw, SW_RESTORE);
+        }
+        // Maximized windows automatically reflow to the reserved AppBar rcWork; re-applying
+        // maximize guarantees instant reflow even if Explorer deferred the broadcast.
+        if IsZoomed(hwnd_raw) != 0 {
+            let _ = ShowWindow(hwnd_raw, SW_RESTORE);
+            let _ = ShowWindow(hwnd_raw, SW_SHOWMAXIMIZED);
+            return true;
+        }
+
+        let mut win_rc = RawRect::default();
+        if GetWindowRect(hwnd_raw, &mut win_rc) == 0 {
+            return false;
+        }
+
+        if let Ok(mut saved) = SAVED_EXTERNAL_RECT.lock() {
+            if saved.is_none_or(|(h, _)| h != hwnd_raw) {
+                *saved = Some((hwnd_raw, win_rc));
+            }
+        }
+
+        let mut ext_rc = win_rc;
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd_raw,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext_rc as *mut RawRect).cast(),
+            std::mem::size_of::<RawRect>() as u32,
+        ) == 0;
+
+        let (pad_l, pad_t, pad_r, pad_b) = if dwm_ok {
+            (
+                ext_rc.left.saturating_sub(win_rc.left).clamp(0, 24),
+                ext_rc.top.saturating_sub(win_rc.top).clamp(0, 24),
+                win_rc.right.saturating_sub(ext_rc.right).clamp(0, 24),
+                win_rc.bottom.saturating_sub(ext_rc.bottom).clamp(0, 24),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let adj_x = target.x.saturating_sub(pad_l);
+        let adj_y = target.y.saturating_sub(pad_t);
+        let adj_w = (target.width as i32)
+            .saturating_add(pad_l)
+            .saturating_add(pad_r);
+        let adj_h = (target.height as i32)
+            .saturating_add(pad_t)
+            .saturating_add(pad_b);
+
+        SetWindowPos(hwnd_raw, 0, adj_x, adj_y, adj_w, adj_h, SWP_NOZORDER | SWP_NOACTIVATE) != 0
+    }
+}
+
+/// Restores the previously fitted non-maximized external window when the Split Dock closes.
+pub fn restore_fitted_external_window() -> bool {
+    let saved = SAVED_EXTERNAL_RECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some((hwnd_raw, rc)) = saved else {
+        return false;
+    };
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 || IsZoomed(hwnd_raw) != 0 || IsIconic(hwnd_raw) != 0 {
+            return false;
+        }
+        let w = rc.right.saturating_sub(rc.left);
+        let h = rc.bottom.saturating_sub(rc.top);
+        if w < 100 || h < 80 {
+            return false;
+        }
+        SetWindowPos(hwnd_raw, 0, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) != 0
     }
 }

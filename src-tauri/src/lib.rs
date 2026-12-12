@@ -253,6 +253,15 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
             HotkeyAction::ToggleAllPins => {
                 let _ = commands::pin::toggle_all_pins_visibility(app_owned.clone(), state).await;
             }
+            HotkeyAction::ToggleSplitDock => {
+                let _ = commands::split::open_or_toggle_split_dock(
+                    app_owned.clone(),
+                    state,
+                    None,
+                    None,
+                )
+                .await;
+            }
             HotkeyAction::ClipboardHistory => {
                 let _ = windows::toggle_clipboard_popup_window(&app_owned);
             }
@@ -311,6 +320,22 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         app,
         "tray_toggle_pins",
         "隐藏/显示全部贴图 (Shift+F3)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_split_dock = MenuItem::with_id(
+        app,
+        "tray_split_dock",
+        "侧边分屏停靠栏 (Ctrl+Shift+D)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_split_compare = MenuItem::with_id(
+        app,
+        "tray_split_compare",
+        "双图分屏 / 卷帘对比",
         true,
         None::<&str>,
     )
@@ -389,6 +414,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_repeat)
         .item(&item_pin)
         .item(&item_toggle_pins)
+        .item(&item_split_dock)
+        .item(&item_split_compare)
         .item(&item_clipboard)
         .item(&item_paste_stack)
         .item(&item_teleprompter)
@@ -431,6 +458,23 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_repeat" => dispatch_hotkey_action(handle, HotkeyAction::RepeatLastCapture),
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
             "tray_toggle_pins" => dispatch_hotkey_action(handle, HotkeyAction::ToggleAllPins),
+            "tray_split_dock" => dispatch_hotkey_action(handle, HotkeyAction::ToggleSplitDock),
+            "tray_split_compare" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_owned.state::<AppState>();
+                    let _ = commands::split::open_split_compare(
+                        app_owned.clone(),
+                        st,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                });
+            }
             "tray_clipboard" => dispatch_hotkey_action(handle, HotkeyAction::ClipboardHistory),
             "tray_paste_stack" => dispatch_hotkey_action(handle, HotkeyAction::PasteStackNext),
             "tray_teleprompter" => dispatch_hotkey_action(handle, HotkeyAction::ToggleTeleprompter),
@@ -1091,6 +1135,22 @@ pub fn run() {
             commands::sop::capture_sop_manual_step,
             commands::sop::finish_sop_recording,
             commands::sop::cancel_sop_recording,
+            // Single-Monitor Split-Screen Reference Dock & Dual-Image Split/Curtain Compare
+            commands::split::get_split_dock_state,
+            commands::split::open_or_toggle_split_dock,
+            commands::split::close_split_dock,
+            commands::split::set_split_dock_collapsed,
+            commands::split::update_split_dock_layout,
+            commands::split::fit_active_window_beside_dock,
+            commands::split::add_item_to_split_dock,
+            commands::split::pop_dock_item_to_pin,
+            commands::split::remove_split_dock_item,
+            commands::split::reorder_split_dock_item,
+            commands::split::clear_split_dock_items,
+            commands::split::get_split_compare_session,
+            commands::split::open_split_compare,
+            commands::split::set_split_compare_slot,
+            commands::split::swap_split_compare_slots,
             // Cloud Image Upload (BYO WebDAV / S3-Compatible / Custom HTTP)
             commands::upload::save_image_upload_config,
             commands::upload::test_image_upload_config,
@@ -1147,6 +1207,8 @@ pub fn run() {
         .expect("error while building 瞬贴 PinShot Desktop")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                let _ = pinshot_platform::release_split_dock_work_area();
+                let _ = pinshot_platform::restore_fitted_external_window();
                 if let Some(st) = app.try_state::<AppState>() {
                     st.flush_pending_persistence();
                 }

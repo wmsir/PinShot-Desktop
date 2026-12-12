@@ -27,6 +27,8 @@ pub const WINDOW_RECORDING_BORDER: &str = "recording-border";
 pub const WINDOW_CLIPBOARD_POPUP: &str = "clipboard-popup";
 pub const WINDOW_TELEPROMPTER: &str = "teleprompter";
 pub const WINDOW_SOP_BAR: &str = "sop-bar";
+pub const WINDOW_SPLIT_DOCK: &str = "split-dock";
+pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -1066,6 +1068,78 @@ pub fn close_sop_bar_window(app: &AppHandle) {
     }
 }
 
+/// Opens or repositions the frameless opaque Split-Screen Reference Dock window at physical `rect`,
+/// returning its native Win32 `HWND` as `isize` on Windows (or `0` on other platforms).
+pub fn open_or_position_split_dock_window(
+    app: &AppHandle,
+    rect: RectArea,
+    exclude_from_capture: bool,
+) -> Result<isize, String> {
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_SPLIT_DOCK) {
+        existing
+    } else {
+        let created = WebviewWindowBuilder::new(
+            app,
+            WINDOW_SPLIT_DOCK,
+            WebviewUrl::App("index.html?view=split-dock".into()),
+        )
+        .title("瞬贴 PinShot 分屏参考停靠栏")
+        .inner_size(380.0, 760.0)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(true)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to open split-dock window: {e}"))?;
+        apply_window_capture_exclusion(&created, exclude_from_capture);
+        created
+    };
+
+    if rect.width > 0 && rect.height > 0 {
+        let pos = PhysicalPosition::new(rect.x, rect.y);
+        let size = PhysicalSize::new(rect.width, rect.height);
+        let _ = win.set_position(pos);
+        let _ = win.set_size(size);
+        let _ = win.set_position(pos);
+    }
+    let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, exclude_from_capture);
+    let _ = win.show();
+
+    #[cfg(target_os = "windows")]
+    let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(target_os = "windows"))]
+    let hwnd_raw = 0_isize;
+
+    Ok(hwnd_raw)
+}
+
+pub fn close_split_dock_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_SPLIT_DOCK) {
+        let _ = win.hide();
+    }
+}
+
+/// Opens or focuses the resizable Dual-Image Split & Curtain Compare Studio window.
+pub fn open_split_compare_window(app: &AppHandle) -> Result<(), String> {
+    open_or_focus_tool_window(
+        app,
+        WINDOW_SPLIT_COMPARE,
+        "split-compare",
+        "瞬贴 PinShot 双图分屏对比",
+        1100.0,
+        740.0,
+        true,
+        false,
+        false,
+    )
+}
+
 /// Returns the physical screen bounding box `(left, top, right, bottom)` of the SOP control bar
 /// when visible so clicks directly on the HUD toolbar are never captured as SOP workflow steps.
 pub fn sop_bar_outer_bounds(app: &AppHandle) -> Option<(i32, i32, i32, i32)> {
@@ -1619,6 +1693,8 @@ mod tests {
             WINDOW_CLIPBOARD_POPUP,
             WINDOW_TELEPROMPTER,
             WINDOW_SOP_BAR,
+            WINDOW_SPLIT_DOCK,
+            WINDOW_SPLIT_COMPARE,
             "",
         ] {
             assert!(

@@ -19,6 +19,7 @@ import {
   createDefaultEntitlementStatus,
   createDefaultFwptAccountProfile,
   createDefaultOcrEngineStatus,
+  createDefaultSplitDockState,
   type AccountEntitlementsSnapshot,
   type AppSettings,
   type AudioInputDeviceInfo,
@@ -33,6 +34,7 @@ import {
   type ClipboardMonitorStatus,
   type ClipboardTextTransform,
   type ColorSwatchItem,
+  type CompareViewMode,
   type CornerToastPayload,
   type DisplayTargetInfo,
   type EntitlementStatus,
@@ -74,6 +76,9 @@ import {
   type ScreenTranslationResult,
   type ScrollStitchProgress,
   type SopRecorderState,
+  type SplitCompareSession,
+  type SplitDockEdge,
+  type SplitDockState,
   type StagingShelfItem,
   type TranslationConfig,
   type UpdateCheckResult,
@@ -423,7 +428,7 @@ export async function completeColorPick(
 export async function completeCaptureRegionAction(params: {
   frameId: string;
   cropRect: RectArea;
-  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
   rect?: RectArea;
   beautify?: BeautifyConfig;
   targetPath?: string;
@@ -439,7 +444,7 @@ export async function completeCaptureRegionAction(params: {
 }
 
 export async function completeCaptureActionBinary(params: {
-  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
   bytes: Uint8Array;
   pixelFormat: BinaryPixelFormat;
   width?: number;
@@ -464,7 +469,7 @@ export async function completeCaptureActionBinary(params: {
 }
 
 export async function completeCaptureAction(params: {
-  action: 'copy' | 'save' | 'pin' | 'ocr' | 'qr';
+  action: 'copy' | 'save' | 'pin' | 'dock' | 'ocr' | 'qr';
   pngBytes: Uint8Array;
   rect?: RectArea;
   beautify?: BeautifyConfig;
@@ -1839,4 +1844,140 @@ export async function finishSopRecording(): Promise<SopRecorderState> {
 export async function cancelSopRecording(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('cancel_sop_recording');
+}
+
+// ---------- Single-Monitor Split-Screen Reference Dock & Dual-Image Compare ----------
+
+export async function getSplitDockState(): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return createDefaultSplitDockState();
+  return invoke<SplitDockState>('get_split_dock_state');
+}
+
+export async function openOrToggleSplitDock(params?: {
+  edge?: SplitDockEdge | null;
+  displayId?: number | null;
+}): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return { ...createDefaultSplitDockState(), open: true };
+  return invoke<SplitDockState>('open_or_toggle_split_dock', {
+    edge: params?.edge ?? null,
+    displayId: params?.displayId ?? null,
+  });
+}
+
+export async function closeSplitDock(): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return createDefaultSplitDockState();
+  return invoke<SplitDockState>('close_split_dock');
+}
+
+export async function setSplitDockCollapsed(collapsed: boolean): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return { ...createDefaultSplitDockState(), open: true, collapsed };
+  return invoke<SplitDockState>('set_split_dock_collapsed', { collapsed });
+}
+
+export async function updateSplitDockLayout(params: {
+  edge?: SplitDockEdge | null;
+  widthLogical?: number | null;
+  reserveWorkArea?: boolean | null;
+  excludeFromCapture?: boolean | null;
+  displayId?: number | null;
+}): Promise<SplitDockState> {
+  if (!isTauriRuntime()) {
+    return {
+      ...createDefaultSplitDockState(),
+      open: true,
+      edge: params.edge ?? 'right',
+      widthLogical: params.widthLogical ?? 380,
+      reserveWorkArea: params.reserveWorkArea ?? true,
+      excludeFromCapture: params.excludeFromCapture ?? true,
+    };
+  }
+  return invoke<SplitDockState>('update_split_dock_layout', {
+    edge: params.edge ?? null,
+    widthLogical: params.widthLogical ?? null,
+    reserveWorkArea: params.reserveWorkArea ?? null,
+    excludeFromCapture: params.excludeFromCapture ?? null,
+    displayId: params.displayId ?? null,
+  });
+}
+
+export async function fitActiveWindowBesideDock(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('fit_active_window_beside_dock');
+}
+
+export async function addItemToSplitDock(params: {
+  sourceKind: 'pin' | 'all_pins' | 'history' | 'clipboard' | 'frame' | 'text';
+  sourceId?: string | null;
+  text?: string | null;
+}): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return { ...createDefaultSplitDockState(), open: true };
+  return invoke<SplitDockState>('add_item_to_split_dock', {
+    sourceKind: params.sourceKind,
+    sourceId: params.sourceId ?? null,
+    text: params.text ?? null,
+  });
+}
+
+export async function popDockItemToPin(itemId: string): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('pop_dock_item_to_pin', { itemId });
+}
+
+export async function removeSplitDockItem(itemId: string): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return createDefaultSplitDockState();
+  return invoke<SplitDockState>('remove_split_dock_item', { itemId });
+}
+
+export async function reorderSplitDockItem(
+  itemId: string,
+  direction: -1 | 1
+): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return createDefaultSplitDockState();
+  return invoke<SplitDockState>('reorder_split_dock_item', { itemId, direction });
+}
+
+export async function clearSplitDockItems(): Promise<SplitDockState> {
+  if (!isTauriRuntime()) return createDefaultSplitDockState();
+  return invoke<SplitDockState>('clear_split_dock_items');
+}
+
+export async function getSplitCompareSession(): Promise<SplitCompareSession> {
+  if (!isTauriRuntime()) {
+    return { left: null, right: null, defaultMode: 'curtain', updatedAt: 0 };
+  }
+  return invoke<SplitCompareSession>('get_split_compare_session');
+}
+
+export async function openSplitCompare(params?: {
+  leftSourceKind?: string | null;
+  leftSourceId?: string | null;
+  rightSourceKind?: string | null;
+  rightSourceId?: string | null;
+  mode?: CompareViewMode | null;
+}): Promise<SplitCompareSession> {
+  if (!isTauriRuntime()) {
+    return { left: null, right: null, defaultMode: params?.mode ?? 'curtain', updatedAt: Date.now() };
+  }
+  return invoke<SplitCompareSession>('open_split_compare', {
+    leftSourceKind: params?.leftSourceKind ?? null,
+    leftSourceId: params?.leftSourceId ?? null,
+    rightSourceKind: params?.rightSourceKind ?? null,
+    rightSourceId: params?.rightSourceId ?? null,
+    mode: params?.mode ?? null,
+  });
+}
+
+export async function setSplitCompareSlot(params: {
+  slot: 'left' | 'right';
+  sourceKind: 'pin' | 'history' | 'clipboard' | 'dock' | 'file' | 'frame';
+  sourceId?: string | null;
+}): Promise<SplitCompareSession> {
+  return invoke<SplitCompareSession>('set_split_compare_slot', {
+    slot: params.slot,
+    sourceKind: params.sourceKind,
+    sourceId: params.sourceId ?? null,
+  });
+}
+
+export async function swapSplitCompareSlots(): Promise<SplitCompareSession> {
+  return invoke<SplitCompareSession>('swap_split_compare_slots');
 }

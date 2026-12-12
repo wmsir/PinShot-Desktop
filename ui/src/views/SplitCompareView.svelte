@@ -1,0 +1,1388 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import Icon from '../components/Icon.svelte';
+  import {
+    copyRenderedPng,
+    frameUrl,
+    getSplitCompareSession,
+    isTauriRuntime,
+    listHistory,
+    listPins,
+    pickLocalImagePath,
+    pinFrame,
+    setSplitCompareSlot,
+    startCapture,
+    storeRenderedPngFrame,
+    subscribeEvent,
+    swapSplitCompareSlots,
+  } from '../lib/api';
+  import {
+    clampCompareZoom,
+    clampCurtainPercent,
+    computeCompareFitScale,
+    computeRgbaPixelDiff,
+  } from '../lib/splitCompare';
+  import type {
+    CaptureHistoryItem,
+    CompareViewMode,
+    PinWindowMeta,
+    SplitCompareSession,
+  } from '../lib/types';
+
+  const MODES: Array<{ id: CompareViewMode; label: string }> = [
+    { id: 'curtain', label: '滑动卷帘' },
+    { id: 'side_by_side', label: '同步分屏' },
+    { id: 'onion', label: '叠影洋葱皮' },
+    { id: 'diff', label: '像素差异高亮' },
+  ];
+
+  let session = $state<SplitCompareSession>({
+    left: null,
+    right: null,
+    defaultMode: 'curtain',
+    updatedAt: 0,
+  });
+  let mode = $state<CompareViewMode>('curtain');
+  let curtainPercent = $state(50);
+  let curtainVertical = $state(true);
+  let sideHorizontal = $state(true);
+  let onionOpacity = $state(0.5);
+  let diffTolerance = $state(12);
+  let diffRatioPercent = $state(0);
+  let diffCanvasEl = $state<HTMLCanvasElement | null>(null);
+
+  let zoom = $state(1.0);
+  let panX = $state(0);
+  let panY = $state(0);
+  let rightOffsetX = $state(0);
+  let rightOffsetY = $state(0);
+  let alwaysOnTop = $state(false);
+  let panning = $state(false);
+  let panStartX = 0;
+  let panStartY = 0;
+  let panOriginX = 0;
+  let panOriginY = 0;
+  let draggingCurtain = $state(false);
+
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let stackEl = $state<HTMLDivElement | null>(null);
+  let imgAEl = $state<HTMLImageElement | null>(null);
+  let imgBEl = $state<HTMLImageElement | null>(null);
+  let imgALoaded = $state(false);
+  let imgBLoaded = $state(false);
+
+  let pickerSlot = $state<'left' | 'right' | null>(null);
+  let recentPins = $state<PinWindowMeta[]>([]);
+  let recentHistory = $state<CaptureHistoryItem[]>([]);
+  let statusNotice = $state('');
+  let exporting = $state(false);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const baseW = $derived(
+    Math.max(session.left?.width ?? 0, session.right?.width ?? 0, 1)
+  );
+  const baseH = $derived(
+    Math.max(session.left?.height ?? 0, session.right?.height ?? 0, 1)
+  );
+
+  function flashStatus(msg: string): void {
+    statusNotice = msg;
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      statusNotice = '';
+    }, 2800);
+  }
+
+  async function refreshSession(): Promise<void> {
+    try {
+      const next = await getSplitCompareSession();
+      session = next;
+      if (next.defaultMode) {
+        mode = next.defaultMode;
+      }
+      imgALoaded = false;
+      imgBLoaded = false;
+    } catch (err) {
+      flashStatus(`加载对比会话失败：${String(err)}`);
+    }
+  }
+
+  async function loadPickerSources(): Promise<void> {
+    try {
+      const [p, h] = await Promise.all([listPins(), listHistory()]);
+      recentPins = p;
+      recentHistory = h.filter((it) => it.kind !== 'recording').slice(0, 16);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function fitZoomToStage(): void {
+    if (!stageEl || baseW <= 1 || baseH <= 1) {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    const rect = stageEl.getBoundingClientRect();
+    const availW = mode === 'side_by_side' && sideHorizontal ? rect.width / 2 - 20 : rect.width;
+    const availH = mode === 'side_by_side' && !sideHorizontal ? rect.height / 2 - 20 : rect.height;
+    zoom = computeCompareFitScale(baseW, baseH, availW, availH, 36);
+    panX = 0;
+    panY = 0;
+  }
+
+  $effect(() => {
+    const activeMode = mode;
+    const tol = diffTolerance;
+    const ox = rightOffsetX;
+    const oy = rightOffsetY;
+    const aOk = imgALoaded;
+    const bOk = imgBLoaded;
+    const canvas = diffCanvasEl;
+    const imgA = imgAEl;
+    const imgB = imgBEl;
+    if (activeMode !== 'diff' || !canvas || !imgA || !imgB || !aOk || !bOk) return;
+
+    const w = Math.min(2048, Math.max(imgA.naturalWidth, imgB.naturalWidth, 1));
+    const h = Math.min(2048, Math.max(imgA.naturalHeight, imgB.naturalHeight, 1));
+    const scaleDown = Math.min(
+      1,
+      w / Math.max(imgA.naturalWidth, imgB.naturalWidth, 1),
+      h / Math.max(imgA.naturalHeight, imgB.naturalHeight, 1)
+    );
+    const cw = Math.max(1, Math.round(Math.max(imgA.naturalWidth, imgB.naturalWidth) * scaleDown));
+    const ch = Math.max(1, Math.round(Math.max(imgA.naturalHeight, imgB.naturalHeight) * scaleDown));
+
+    const offA = document.createElement('canvas');
+    offA.width = cw;
+    offA.height = ch;
+    const ctxA = offA.getContext('2d', { willReadFrequently: true });
+    const offB = document.createElement('canvas');
+    offB.width = cw;
+    offB.height = ch;
+    const ctxB = offB.getContext('2d', { willReadFrequently: true });
+    if (!ctxA || !ctxB) return;
+
+    ctxA.drawImage(imgA, 0, 0, Math.round(imgA.naturalWidth * scaleDown), Math.round(imgA.naturalHeight * scaleDown));
+    ctxB.drawImage(
+      imgB,
+      Math.round(ox * scaleDown),
+      Math.round(oy * scaleDown),
+      Math.round(imgB.naturalWidth * scaleDown),
+      Math.round(imgB.naturalHeight * scaleDown)
+    );
+
+    try {
+      const dataA = ctxA.getImageData(0, 0, cw, ch).data;
+      const dataB = ctxB.getImageData(0, 0, cw, ch).data;
+      const diff = computeRgbaPixelDiff(dataA, dataB, cw, ch, tol);
+      diffRatioPercent = diff.diffRatioPercent;
+      canvas.width = cw;
+      canvas.height = ch;
+      const outCtx = canvas.getContext('2d');
+      if (outCtx) {
+        const imgData = outCtx.createImageData(cw, ch);
+        imgData.data.set(diff.output);
+        outCtx.putImageData(imgData, 0, 0);
+      }
+    } catch {
+      diffRatioPercent = 0;
+    }
+  });
+
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      await refreshSession();
+      await loadPickerSources();
+      if (!disposed) {
+        requestAnimationFrame(() => fitZoomToStage());
+      }
+      const fn = await subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
+        if (!disposed && next && typeof next === 'object') {
+          session = next;
+          if (next.defaultMode) mode = next.defaultMode;
+          imgALoaded = false;
+          imgBLoaded = false;
+          requestAnimationFrame(() => fitZoomToStage());
+        }
+      });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })();
+
+    const onWindowMove = (e: MouseEvent) => {
+      if (draggingCurtain && (stackEl || stageEl)) {
+        const box = (stackEl ?? stageEl)!.getBoundingClientRect();
+        if (curtainVertical) {
+          curtainPercent = clampCurtainPercent(((e.clientX - box.left) / Math.max(1, box.width)) * 100);
+        } else {
+          curtainPercent = clampCurtainPercent(((e.clientY - box.top) / Math.max(1, box.height)) * 100);
+        }
+      } else if (panning) {
+        panX = panOriginX + (e.clientX - panStartX);
+        panY = panOriginY + (e.clientY - panStartY);
+      }
+    };
+    const onWindowUp = () => {
+      draggingCurtain = false;
+      panning = false;
+    };
+    window.addEventListener('mousemove', onWindowMove);
+    window.addEventListener('mouseup', onWindowUp);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('mousemove', onWindowMove);
+      window.removeEventListener('mouseup', onWindowUp);
+      if (unlisten) unlisten();
+      if (noticeTimer) clearTimeout(noticeTimer);
+    };
+  });
+
+  function handleKeyDown(e: KeyboardEvent): void {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (mode === 'curtain' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      const step = e.shiftKey ? 5 : 1;
+      curtainPercent = clampCurtainPercent(curtainPercent + (e.key === 'ArrowRight' ? step : -step));
+    } else if (e.key === '0') {
+      fitZoomToStage();
+    } else if (e.key === '1') {
+      zoom = 1;
+      panX = 0;
+      panY = 0;
+    }
+  }
+
+  function handleStageWheel(e: WheelEvent): void {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    zoom = clampCompareZoom(zoom * factor);
+  }
+
+  function handleStageMouseDown(e: MouseEvent): void {
+    if (e.button !== 0 || draggingCurtain) return;
+    panning = true;
+    panStartX = e.clientX;
+    panStartY = e.clientY;
+    panOriginX = panX;
+    panOriginY = panY;
+  }
+
+  async function handlePickClipboard(slot: 'left' | 'right'): Promise<void> {
+    try {
+      session = await setSplitCompareSlot({ slot, sourceKind: 'clipboard' });
+      pickerSlot = null;
+      flashStatus(`已从系统剪贴板载入${slot === 'left' ? '图 A' : '图 B'}`);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handlePickLocalFile(slot: 'left' | 'right'): Promise<void> {
+    try {
+      const path = await pickLocalImagePath();
+      if (!path) return;
+      session = await setSplitCompareSlot({ slot, sourceKind: 'file', sourceId: path });
+      pickerSlot = null;
+      flashStatus(`已载入本地图片至${slot === 'left' ? '图 A' : '图 B'}`);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handlePickExisting(
+    slot: 'left' | 'right',
+    sourceKind: 'pin' | 'history',
+    sourceId: string
+  ): Promise<void> {
+    try {
+      session = await setSplitCompareSlot({ slot, sourceKind, sourceId });
+      pickerSlot = null;
+      flashStatus(`已更新${slot === 'left' ? '图 A' : '图 B'}`);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleSwap(): Promise<void> {
+    try {
+      session = await swapSplitCompareSlots();
+      rightOffsetX = 0;
+      rightOffsetY = 0;
+      flashStatus('已互换图 A 与图 B');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleToggleAlwaysOnTop(): Promise<void> {
+    const next = !alwaysOnTop;
+    alwaysOnTop = next;
+    if (isTauriRuntime()) {
+      try {
+        await getCurrentWindow().setAlwaysOnTop(next);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function renderComparisonPng(): Promise<Uint8Array | null> {
+    const a = imgAEl;
+    const b = imgBEl;
+    if (!a || !b || !imgALoaded || !imgBLoaded) {
+      flashStatus('请先确保图 A 与图 B 均已加载');
+      return null;
+    }
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    if (mode === 'diff' && diffCanvasEl && diffCanvasEl.width > 0) {
+      canvas.width = diffCanvasEl.width;
+      canvas.height = diffCanvasEl.height;
+      ctx.drawImage(diffCanvasEl, 0, 0);
+    } else if (mode === 'side_by_side') {
+      const gap = 12;
+      const headH = 34;
+      if (sideHorizontal) {
+        canvas.width = a.naturalWidth + b.naturalWidth + gap;
+        canvas.height = Math.max(a.naturalHeight, b.naturalHeight) + headH;
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(a, 0, headH);
+        ctx.drawImage(b, a.naturalWidth + gap, headH);
+        ctx.fillStyle = '#38BDF8';
+        ctx.font = 'bold 14px sans-serif';
+        ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
+        ctx.fillStyle = '#34D399';
+        ctx.fillText(`B · ${session.right?.label ?? '对比图'}`, a.naturalWidth + gap + 12, 22);
+      } else {
+        canvas.width = Math.max(a.naturalWidth, b.naturalWidth);
+        canvas.height = a.naturalHeight + b.naturalHeight + gap + headH * 2;
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(a, 0, headH);
+        ctx.drawImage(b, 0, headH + a.naturalHeight + gap + headH);
+        ctx.fillStyle = '#38BDF8';
+        ctx.font = 'bold 14px sans-serif';
+        ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
+        ctx.fillStyle = '#34D399';
+        ctx.fillText(
+          `B · ${session.right?.label ?? '对比图'}`,
+          12,
+          headH + a.naturalHeight + gap + 22
+        );
+      }
+    } else {
+      const w = Math.max(a.naturalWidth, b.naturalWidth);
+      const h = Math.max(a.naturalHeight, b.naturalHeight);
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(a, 0, 0);
+      if (mode === 'onion') {
+        ctx.save();
+        ctx.globalAlpha = onionOpacity;
+        ctx.drawImage(b, rightOffsetX, rightOffsetY);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.beginPath();
+        if (curtainVertical) {
+          const splitX = Math.round((w * curtainPercent) / 100);
+          ctx.rect(splitX, 0, w - splitX, h);
+          ctx.clip();
+          ctx.drawImage(b, rightOffsetX, rightOffsetY);
+          ctx.restore();
+          ctx.fillStyle = '#38BDF8';
+          ctx.fillRect(splitX - 1, 0, 2, h);
+        } else {
+          const splitY = Math.round((h * curtainPercent) / 100);
+          ctx.rect(0, splitY, w, h - splitY);
+          ctx.clip();
+          ctx.drawImage(b, rightOffsetX, rightOffsetY);
+          ctx.restore();
+          ctx.fillStyle = '#38BDF8';
+          ctx.fillRect(0, splitY - 1, w, 2);
+        }
+      }
+    }
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b2) => resolve(b2), 'image/png')
+    );
+    if (!blob) return null;
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+
+  async function handleCopyCompareImage(): Promise<void> {
+    if (exporting) return;
+    exporting = true;
+    try {
+      const png = await renderComparisonPng();
+      if (!png) return;
+      await copyRenderedPng(png);
+      flashStatus('已将当前双图对比画面复制到系统剪贴板');
+    } catch (err) {
+      flashStatus(`复制对比图失败：${String(err)}`);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  async function handlePinCompareImage(): Promise<void> {
+    if (exporting) return;
+    exporting = true;
+    try {
+      const png = await renderComparisonPng();
+      if (!png) return;
+      const fid = await storeRenderedPngFrame(png);
+      await pinFrame(fid);
+      flashStatus('已将当前对比图置顶贴图到桌面');
+    } catch (err) {
+      flashStatus(`贴图对比图失败：${String(err)}`);
+    } finally {
+      exporting = false;
+    }
+  }
+</script>
+
+<svelte:window onkeydown={handleKeyDown} />
+
+<div class="compare-shell">
+  <header class="top-toolbar">
+    <div class="mode-group" role="tablist" aria-label="双图对比模式切换">
+      {#each MODES as m (m.id)}
+        <button
+          type="button"
+          class="mode-btn"
+          class:active={mode === m.id}
+          role="tab"
+          aria-selected={mode === m.id}
+          aria-label={`切换到${m.label}模式`}
+          onclick={() => (mode = m.id)}
+        >
+          {m.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="sub-controls">
+      {#if mode === 'curtain'}
+        <button
+          type="button"
+          class="tool-chip"
+          aria-label="切换卷帘分割方向（左右或上下）"
+          onclick={() => (curtainVertical = !curtainVertical)}
+        >
+          {curtainVertical ? '左右卷帘' : '上下卷帘'}
+        </button>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          bind:value={curtainPercent}
+          aria-label="拖动调节卷帘分界位置百分比"
+          class="range-slider"
+        />
+        <span class="mono pill-val">{Math.round(curtainPercent)}%</span>
+      {:else if mode === 'side_by_side'}
+        <button
+          type="button"
+          class="tool-chip"
+          aria-label="切换同步分屏排版方向（左右或上下）"
+          onclick={() => (sideHorizontal = !sideHorizontal)}
+        >
+          {sideHorizontal ? '左右并排' : '上下并排'}
+        </button>
+      {:else if mode === 'onion'}
+        <span class="ctrl-label">图 B 透明</span>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.02"
+          bind:value={onionOpacity}
+          aria-label="调节叠影对比中图 B 的不透明度"
+          class="range-slider"
+        />
+        <span class="mono pill-val">{Math.round(onionOpacity * 100)}%</span>
+      {:else if mode === 'diff'}
+        <span class="ctrl-label">容差</span>
+        <input
+          type="range"
+          min="0"
+          max="64"
+          step="1"
+          bind:value={diffTolerance}
+          aria-label="调节像素差异高亮容差阈值"
+          class="range-slider"
+        />
+        <span class="mono pill-val">±{diffTolerance}</span>
+        <span class="diff-badge mono">差异 {diffRatioPercent.toFixed(2)}%</span>
+      {/if}
+    </div>
+
+    <div class="right-actions">
+      <button
+        type="button"
+        class="tool-chip"
+        aria-label="缩放适应窗口大小"
+        onclick={fitZoomToStage}
+      >
+        适应
+      </button>
+      <button
+        type="button"
+        class="tool-chip mono"
+        aria-label="缩放重置为 100% 原始像素"
+        onclick={() => {
+          zoom = 1;
+          panX = 0;
+          panY = 0;
+        }}
+      >
+        {Math.round(zoom * 100)}%
+      </button>
+      <button
+        type="button"
+        class="tool-chip"
+        class:on={alwaysOnTop}
+        aria-label="切换双图对比窗口置顶状态"
+        onclick={handleToggleAlwaysOnTop}
+      >
+        {alwaysOnTop ? '已置顶' : '置顶'}
+      </button>
+      <button
+        type="button"
+        class="action-btn"
+        disabled={exporting || !session.left || !session.right}
+        aria-label="复制当前双图对比结果图到剪贴板"
+        onclick={handleCopyCompareImage}
+      >
+        复制对比图
+      </button>
+      <button
+        type="button"
+        class="action-btn primary"
+        disabled={exporting || !session.left || !session.right}
+        aria-label="将当前双图对比结果置顶贴图到桌面"
+        onclick={handlePinCompareImage}
+      >
+        贴图对比图
+      </button>
+    </div>
+  </header>
+
+  <section class="slot-bar">
+    <div class="slot-card slot-a">
+      <span class="slot-tag a">图 A · 基准</span>
+      <span class="slot-name">{session.left?.label ?? '未选择图片'}</span>
+      {#if session.left}
+        <span class="mono slot-dim">{session.left.width}×{session.left.height}</span>
+      {/if}
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从剪贴板载入图 A"
+        onclick={() => handlePickClipboard('left')}
+      >
+        剪贴板
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从桌面贴图或历史截图选择图 A"
+        onclick={() => {
+          pickerSlot = pickerSlot === 'left' ? null : 'left';
+          void loadPickerSources();
+        }}
+      >
+        贴图/历史
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从本地文件选择图 A"
+        onclick={() => handlePickLocalFile('left')}
+      >
+        本地
+      </button>
+    </div>
+
+    <button
+      type="button"
+      class="swap-btn"
+      title="互换图 A 与图 B"
+      aria-label="互换基准图 A 与对比图 B"
+      onclick={handleSwap}
+    >
+      ⇄
+    </button>
+
+    <div class="slot-card slot-b">
+      <span class="slot-tag b">图 B · 对比</span>
+      <span class="slot-name">{session.right?.label ?? '未选择图片'}</span>
+      {#if session.right}
+        <span class="mono slot-dim">{session.right.width}×{session.right.height}</span>
+      {/if}
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从剪贴板载入图 B"
+        onclick={() => handlePickClipboard('right')}
+      >
+        剪贴板
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从桌面贴图或历史截图选择图 B"
+        onclick={() => {
+          pickerSlot = pickerSlot === 'right' ? null : 'right';
+          void loadPickerSources();
+        }}
+      >
+        贴图/历史
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="从本地文件选择图 B"
+        onclick={() => handlePickLocalFile('right')}
+      >
+        本地
+      </button>
+    </div>
+
+    <div class="nudge-group" title="图 B 像素微调对齐（应对截图框偏移 1-2px）">
+      <span class="mono nudge-label">Δ({rightOffsetX},{rightOffsetY})</span>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="图 B 向左微调 1 像素"
+        onclick={() => (rightOffsetX -= 1)}
+      >
+        ←
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="图 B 向右微调 1 像素"
+        onclick={() => (rightOffsetX += 1)}
+      >
+        →
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="图 B 向上微调 1 像素"
+        onclick={() => (rightOffsetY -= 1)}
+      >
+        ↑
+      </button>
+      <button
+        type="button"
+        class="slot-btn"
+        aria-label="图 B 向下微调 1 像素"
+        onclick={() => (rightOffsetY += 1)}
+      >
+        ↓
+      </button>
+      {#if rightOffsetX !== 0 || rightOffsetY !== 0}
+        <button
+          type="button"
+          class="slot-btn"
+          aria-label="重置图 B 像素偏移为 0"
+          onclick={() => {
+            rightOffsetX = 0;
+            rightOffsetY = 0;
+          }}
+        >
+          归零
+        </button>
+      {/if}
+    </div>
+  </section>
+
+  {#if pickerSlot}
+    <div class="picker-drawer">
+      <div class="picker-head">
+        <strong>为「{pickerSlot === 'left' ? '图 A · 基准' : '图 B · 对比'}」选择已有截图</strong>
+        <div class="picker-head-actions">
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="启动新截图以添加到历史后再对比"
+            onclick={() => startCapture('standard')}
+          >
+            + 新截一张
+          </button>
+          <button
+            type="button"
+            class="slot-btn"
+            aria-label="关闭截图选择面板"
+            onclick={() => (pickerSlot = null)}
+          >
+            关闭
+          </button>
+        </div>
+      </div>
+
+      <div class="picker-grid">
+        {#each recentPins as p (p.pinId)}
+          <button
+            type="button"
+            class="picker-item"
+            aria-label={`选择桌面贴图 ${p.originalWidth}乘${p.originalHeight}`}
+            onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'pin', p.pinId)}
+          >
+            <img src={frameUrl(p.frameId)} alt="桌面贴图缩略图" />
+            <span>贴图 · {p.originalWidth}×{p.originalHeight}</span>
+          </button>
+        {/each}
+        {#each recentHistory as h (h.id)}
+          <button
+            type="button"
+            class="picker-item"
+            aria-label={`选择历史截图 ${h.title}`}
+            onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'history', h.id)}
+          >
+            <img src={frameUrl(h.frameId)} alt={h.title} />
+            <span>{h.title || '历史截图'}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if statusNotice}
+    <div class="toast-line" role="status">{statusNotice}</div>
+  {/if}
+
+  <!-- Hidden clean source images for pixel diff & high-DPI export -->
+  <div class="hidden-preload" aria-hidden="true">
+    {#if session.left}
+      <img
+        bind:this={imgAEl}
+        src={frameUrl(session.left.frameId)}
+        crossorigin="anonymous"
+        alt=""
+        onload={() => {
+          imgALoaded = true;
+          requestAnimationFrame(() => fitZoomToStage());
+        }}
+      />
+    {/if}
+    {#if session.right}
+      <img
+        bind:this={imgBEl}
+        src={frameUrl(session.right.frameId)}
+        crossorigin="anonymous"
+        alt=""
+        onload={() => {
+          imgBLoaded = true;
+          requestAnimationFrame(() => fitZoomToStage());
+        }}
+      />
+    {/if}
+  </div>
+
+  <!-- Main Interactive Stage -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    bind:this={stageEl}
+    class="stage"
+    class:is-panning={panning}
+    onwheel={handleStageWheel}
+    onmousedown={handleStageMouseDown}
+  >
+    {#if !session.left && !session.right}
+      <div class="empty-stage">
+        <Icon name="compare" size={36} />
+        <h3>单显示器双图分屏与滑动卷帘对比</h3>
+        <p>请从上方为「图 A」和「图 B」选择两张贴图、历史截图、剪贴板或本地图片，支持滚轮同步缩放与像素差异高亮。</p>
+      </div>
+    {:else if mode === 'side_by_side'}
+      <div class="sbs-grid" class:vertical={!sideHorizontal}>
+        <div class="sbs-pane">
+          <div class="pane-tag a">A · {session.left?.label ?? '未载入'}</div>
+          {#if session.left}
+            <div
+              class="pan-layer"
+              style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
+            >
+              <img
+                src={frameUrl(session.left.frameId)}
+                alt={session.left.label}
+                class="compare-img"
+                class:pixelated={zoom >= 2}
+                draggable="false"
+              />
+            </div>
+          {/if}
+        </div>
+        <div class="sbs-pane">
+          <div class="pane-tag b">B · {session.right?.label ?? '未载入'}</div>
+          {#if session.right}
+            <div
+              class="pan-layer"
+              style:transform={`translate(${panX + rightOffsetX * zoom}px, ${panY + rightOffsetY * zoom}px) scale(${zoom})`}
+            >
+              <img
+                src={frameUrl(session.right.frameId)}
+                alt={session.right.label}
+                class="compare-img"
+                class:pixelated={zoom >= 2}
+                draggable="false"
+              />
+            </div>
+          {/if}
+        </div>
+      </div>
+    {:else if mode === 'diff'}
+      <div
+        class="overlay-stack"
+        style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
+      >
+        <canvas
+          bind:this={diffCanvasEl}
+          class="diff-canvas"
+          class:pixelated={zoom >= 2}
+        ></canvas>
+      </div>
+    {:else}
+      <div
+        bind:this={stackEl}
+        class="overlay-stack"
+        style:width={`${baseW}px`}
+        style:height={`${baseH}px`}
+        style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
+      >
+        {#if session.left}
+          <img
+            src={frameUrl(session.left.frameId)}
+            alt={session.left.label}
+            class="stack-img"
+            class:pixelated={zoom >= 2}
+            draggable="false"
+          />
+        {/if}
+        {#if session.right}
+          <img
+            src={frameUrl(session.right.frameId)}
+            alt={session.right.label}
+            class="stack-img"
+            class:pixelated={zoom >= 2}
+            draggable="false"
+            style:opacity={mode === 'onion' ? onionOpacity : 1}
+            style:transform={`translate(${rightOffsetX}px, ${rightOffsetY}px)`}
+            style:clip-path={mode === 'curtain'
+              ? curtainVertical
+                ? `inset(0 0 0 ${curtainPercent}%)`
+                : `inset(${curtainPercent}% 0 0 0)`
+              : 'none'}
+          />
+        {/if}
+
+        {#if mode === 'curtain'}
+          <div
+            class="curtain-line"
+            class:horizontal={!curtainVertical}
+            style:left={curtainVertical ? `${curtainPercent}%` : '0'}
+            style:top={curtainVertical ? '0' : `${curtainPercent}%`}
+          >
+            <button
+              type="button"
+              class="curtain-handle"
+              aria-label="拖动卷帘对比分割线"
+              onmousedown={(e) => {
+                e.stopPropagation();
+                draggingCurtain = true;
+              }}
+            >
+              {curtainVertical ? '◂ ▸' : '▴ ▾'}
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+</div>
+
+<style>
+  :global(html),
+  :global(body) {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #0b1120;
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  }
+
+  .mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  .compare-shell {
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+    background: #0b1120;
+  }
+
+  .top-toolbar {
+    padding: 8px 12px;
+    background: #131c31;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .mode-group {
+    display: inline-flex;
+    background: #0b1220;
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    gap: 2px;
+  }
+
+  .mode-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .mode-btn.active {
+    background: #2563eb;
+    color: #fff;
+  }
+
+  .sub-controls,
+  .right-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ctrl-label {
+    font-size: 11px;
+    color: #94a3b8;
+  }
+
+  .range-slider {
+    width: 100px;
+    accent-color: #38bdf8;
+  }
+
+  .pill-val {
+    font-size: 11px;
+    color: #bae6fd;
+    min-width: 34px;
+  }
+
+  .diff-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(244, 63, 94, 0.2);
+    border: 1px solid rgba(244, 63, 94, 0.45);
+    color: #fda4af;
+  }
+
+  .tool-chip {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: #1e293b;
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .tool-chip.on {
+    background: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+  }
+
+  .action-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: #1e293b;
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .action-btn.primary {
+    background: #2563eb;
+    border-color: #3b82f6;
+  }
+
+  .action-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .slot-bar {
+    padding: 7px 12px;
+    background: #0f172a;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .slot-card {
+    flex: 1;
+    min-width: 280px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: #162033;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .slot-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
+    flex-shrink: 0;
+  }
+
+  .slot-tag.a {
+    background: rgba(56, 189, 248, 0.2);
+    color: #7dd3fc;
+  }
+
+  .slot-tag.b {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+  }
+
+  .slot-name {
+    flex: 1;
+    font-size: 12px;
+    color: #f1f5f9;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .slot-dim {
+    font-size: 10px;
+    color: #94a3b8;
+  }
+
+  .slot-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: #1e293b;
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .slot-btn:hover {
+    border-color: rgba(56, 189, 248, 0.55);
+  }
+
+  .swap-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: #1e293b;
+    color: #e2e8f0;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .nudge-group {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .nudge-label {
+    font-size: 10px;
+    color: #94a3b8;
+    margin-right: 2px;
+  }
+
+  .picker-drawer {
+    padding: 10px 12px;
+    background: #131c31;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+    max-height: 210px;
+    overflow-y: auto;
+  }
+
+  .picker-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+
+  .picker-head-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .picker-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 8px;
+  }
+
+  .picker-item {
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: #0b1220;
+    border-radius: 8px;
+    padding: 5px;
+    color: #cbd5e1;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    text-align: left;
+  }
+
+  .picker-item:hover {
+    border-color: #38bdf8;
+  }
+
+  .picker-item img {
+    width: 100%;
+    height: 64px;
+    object-fit: cover;
+    border-radius: 4px;
+  }
+
+  .picker-item span {
+    font-size: 10px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .toast-line {
+    padding: 5px 12px;
+    font-size: 12px;
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+    border-bottom: 1px solid rgba(56, 189, 248, 0.28);
+  }
+
+  .hidden-preload {
+    position: fixed;
+    left: -99999px;
+    top: -99999px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .stage {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+    background-image:
+      linear-gradient(45deg, rgba(148, 163, 184, 0.06) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(148, 163, 184, 0.06) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, rgba(148, 163, 184, 0.06) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(148, 163, 184, 0.06) 75%);
+    background-size: 20px 20px;
+    background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  }
+
+  .stage.is-panning {
+    cursor: grabbing;
+  }
+
+  .empty-stage {
+    text-align: center;
+    max-width: 440px;
+    color: #94a3b8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .empty-stage h3 {
+    margin: 0;
+    color: #f8fafc;
+    font-size: 16px;
+  }
+
+  .empty-stage p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+
+  .sbs-grid {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    background: rgba(56, 189, 248, 0.35);
+  }
+
+  .sbs-grid.vertical {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+
+  .sbs-pane {
+    position: relative;
+    overflow: hidden;
+    background: #0b1120;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pane-tag {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    z-index: 5;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    backdrop-filter: blur(8px);
+  }
+
+  .pane-tag.a {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+
+  .pane-tag.b {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(16, 185, 129, 0.5);
+    color: #6ee7b7;
+  }
+
+  .pan-layer {
+    transform-origin: center center;
+    will-change: transform;
+  }
+
+  .compare-img,
+  .diff-canvas {
+    display: block;
+    user-select: none;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .pixelated {
+    image-rendering: pixelated;
+  }
+
+  .overlay-stack {
+    position: relative;
+    transform-origin: center center;
+    will-change: transform;
+  }
+
+  .stack-img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    user-select: none;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+
+  .curtain-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: #38bdf8;
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.85);
+    z-index: 10;
+    pointer-events: none;
+  }
+
+  .curtain-line.horizontal {
+    left: 0;
+    right: 0;
+    bottom: auto;
+    width: auto;
+    height: 2px;
+  }
+
+  .curtain-handle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 2px solid #38bdf8;
+    background: #0f172a;
+    color: #e0f2fe;
+    font-size: 11px;
+    cursor: ew-resize;
+    pointer-events: auto;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  }
+
+  .curtain-line.horizontal .curtain-handle {
+    cursor: ns-resize;
+  }
+</style>

@@ -40,6 +40,8 @@
     onBatchIndexOcr?: () => void;
     onExportGuide?: (request: OperationGuideRequest) => Promise<boolean> | void;
     onStartSopRecording?: () => void;
+    onDockItems?: (selected: CaptureHistoryItem[]) => void;
+    onCompareItems?: (selected: CaptureHistoryItem[]) => void;
     pendingSopGuide?: { title: string; historyIds: string[]; nonce: number } | null;
     onOpenProTab?: () => void;
     frameUrl: (frameId: string) => string;
@@ -70,6 +72,8 @@
     onBatchIndexOcr,
     onExportGuide,
     onStartSopRecording,
+    onDockItems,
+    onCompareItems,
     pendingSopGuide = null,
     onOpenProTab,
     frameUrl,
@@ -470,6 +474,42 @@
       </div>
 
       <div class="stitch-controls">
+        {#if onCompareItems}
+          <button
+            type="button"
+            class="btn btn-soft"
+            disabled={selectedIds.length < 1 || selectedIds.length > 2}
+            aria-label="对选中的 1 至 2 张截图打开双图分屏与滑动卷帘对比"
+            onclick={() => {
+              const byId = new Map(items.map((it) => [it.id, it]));
+              const picked = selectedIds
+                .map((id) => byId.get(id))
+                .filter((x): x is CaptureHistoryItem => Boolean(x));
+              if (picked.length > 0) onCompareItems(picked);
+            }}
+          >
+            ◫ 双图对比 ({selectedIds.length})
+          </button>
+        {/if}
+
+        {#if onDockItems}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={selectedIds.length < 1}
+            aria-label="将选中的历史截图送入侧边分屏停靠栏"
+            onclick={() => {
+              const byId = new Map(items.map((it) => [it.id, it]));
+              const picked = selectedIds
+                .map((id) => byId.get(id))
+                .filter((x): x is CaptureHistoryItem => Boolean(x));
+              if (picked.length > 0) onDockItems(picked);
+            }}
+          >
+            送入分屏栏 ({selectedIds.length})
+          </button>
+        {/if}
+
         {#if onExportGuide}
           <button
             type="button"
@@ -738,6 +778,26 @@
                   >
                     识字
                   </button>
+                  {#if onDockItems}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-label={`将 ${item.title} 放入侧边分屏停靠栏`}
+                      onclick={() => onDockItems([item])}
+                    >
+                      分屏栏
+                    </button>
+                  {/if}
+                  {#if onCompareItems}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-label={`以 ${item.title} 打开双图分屏对比`}
+                      onclick={() => onCompareItems([item])}
+                    >
+                      对比
+                    </button>
+                  {/if}
                   {#if onUploadItem}
                     <button
                       type="button"

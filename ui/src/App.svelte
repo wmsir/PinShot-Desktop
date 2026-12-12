@@ -18,6 +18,8 @@
   import ClipboardPopupView from './views/ClipboardPopupView.svelte';
   import TeleprompterView from './views/TeleprompterView.svelte';
   import SopBarView from './views/SopBarView.svelte';
+  import SplitDockView from './views/SplitDockView.svelte';
+  import SplitCompareView from './views/SplitCompareView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -89,6 +91,10 @@
   <TeleprompterView />
 {:else if activeView === 'sop'}
   <SopBarView />
+{:else if activeView === 'split-dock'}
+  <SplitDockView />
+{:else if activeView === 'split-compare'}
+  <SplitCompareView />
 {:else}
   <DashboardView />
 {/if}

@@ -15,6 +15,7 @@ pub mod privacy_vault;
 pub mod qr_scan;
 pub mod smart_snap;
 pub mod sop_stamp;
+pub mod split_screen;
 pub mod stitch;
 pub mod types;
 pub mod upload;
@@ -67,6 +68,12 @@ pub use qr_scan::{
 };
 pub use smart_snap::detect_smart_snap_regions;
 pub use sop_stamp::{render_sop_steps_long_rgba, stamp_sop_click_callout, SopLongImageStep};
+pub use split_screen::{
+    compute_split_dock_geometry, CompareImageSlot, CompareViewMode, SplitCompareSession,
+    SplitDockConfig, SplitDockEdge, SplitDockItem, SplitDockItemKind, SplitDockState,
+    COLLAPSED_DOCK_LOGICAL_WIDTH, DEFAULT_SPLIT_DOCK_LOGICAL_WIDTH, MAX_SPLIT_DOCK_LOGICAL_WIDTH,
+    MIN_SPLIT_DOCK_LOGICAL_WIDTH,
+};
 pub use stitch::{
     analyze_scroll_frame, compose_scroll_rgba, ScrollMatchResult, SCROLL_STATUS_BLANK,
     SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,

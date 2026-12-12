@@ -378,6 +378,10 @@ pub fn is_pinshot_internal_chrome_title(title: &str) -> bool {
         || title.contains("滚动长截图")
         || title.contains("SOP 录制栏")
         || lower.contains("sop-bar")
+        || title.contains("分屏参考停靠栏")
+        || lower.contains("split-dock")
+        || title.contains("双图分屏对比")
+        || lower.contains("split-compare")
         || title.contains("剪贴板")
         || title.contains("提词器")
 }

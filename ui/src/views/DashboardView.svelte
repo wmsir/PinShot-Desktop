@@ -5,6 +5,7 @@
     acceptPrivacyConsent,
     activateLicenseKey,
     activateLicenseOnline,
+    addItemToSplitDock,
     addManualClipboardSnippet,
     addToStagingShelf,
     assignPinToGroup,
@@ -72,6 +73,8 @@
     openClipboardPopup,
     openExternalUrl,
     openLocalImageForAnnotation,
+    openOrToggleSplitDock,
+    openSplitCompare,
     openTeleprompterWithText,
     openVideoExportStudio,
     pickLocalExecutablePath,
@@ -622,6 +625,10 @@
         await startCapture('qr_scan', disp);
       } else if (actionId === 'sop_record') {
         await handleStartSopRecording();
+      } else if (actionId === 'split_dock') {
+        await openOrToggleSplitDock({ displayId: disp });
+      } else if (actionId === 'split_compare') {
+        await openSplitCompare({ mode: 'curtain' });
       }
     } catch (err) {
       notify(errText(err));
@@ -1574,6 +1581,22 @@
       kbd: '自动跟拍',
       pro: true,
     },
+    {
+      id: 'split_dock',
+      icon: 'split',
+      title: '侧边分屏停靠栏',
+      desc: '单显示器划出防遮挡侧边参考区，最大化写代码/看网页互不遮挡',
+      kbd: 'Ctrl+Shift+D',
+      pro: false,
+    },
+    {
+      id: 'split_compare',
+      icon: 'compare',
+      title: '双图分屏 / 卷帘对比',
+      desc: '滑动卷帘、左右同步缩放与像素差异高亮，一眼看清页面变动',
+      kbd: '免费对比',
+      pro: false,
+    },
   ]);
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: IconName; label: string }> = [
@@ -2249,6 +2272,33 @@
           await closePinWindow(pinId);
           pins = await listPins();
         }}
+        onOpenSplitDock={() => runQuickAction('split_dock')}
+        onOpenSplitCompare={() => runQuickAction('split_compare')}
+        onAbsorbAllPinsToDock={async () => {
+          try {
+            await addItemToSplitDock({ sourceKind: 'all_pins' });
+            pins = await listPins();
+            notify('已将桌面贴图收拢至侧边分屏停靠栏');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onDockPin={async (pinId) => {
+          try {
+            await addItemToSplitDock({ sourceKind: 'pin', sourceId: pinId });
+            pins = await listPins();
+            notify('已移入侧边分屏停靠栏');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onComparePin={async (pinId) => {
+          try {
+            await openSplitCompare({ leftSourceKind: 'pin', leftSourceId: pinId, mode: 'curtain' });
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
       />
     {:else if activeTab === 'clipboard'}
       <ClipboardTab
@@ -2426,6 +2476,14 @@
             notify(errText(err));
           }
         }}
+        onSendToSplitDock={async (entry) => {
+          try {
+            await addItemToSplitDock({ sourceKind: 'clipboard', sourceId: entry.id });
+            notify('已加入侧边分屏停靠栏');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
         onOpenUrl={openExternalUrl}
       />
     {:else if activeTab === 'history'}
@@ -2500,6 +2558,29 @@
         onBatchIndexOcr={handleBatchIndexOcr}
         onExportGuide={handleExportOperationGuide}
         onStartSopRecording={handleStartSopRecording}
+        onDockItems={async (selected) => {
+          try {
+            for (const it of selected) {
+              await addItemToSplitDock({ sourceKind: 'history', sourceId: it.id });
+            }
+            notify(`已将 ${selected.length} 张截图加入侧边分屏停靠栏`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onCompareItems={async (selected) => {
+          try {
+            await openSplitCompare({
+              leftSourceKind: 'history',
+              leftSourceId: selected[0]?.id ?? null,
+              rightSourceKind: selected[1] ? 'history' : null,
+              rightSourceId: selected[1]?.id ?? null,
+              mode: 'curtain',
+            });
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
         {pendingSopGuide}
         onOpenProTab={() => (activeTab = 'pro')}
       />

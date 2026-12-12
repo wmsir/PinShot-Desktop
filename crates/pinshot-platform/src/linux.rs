@@ -49,3 +49,35 @@ pub fn recognize_rgba_offline_with_options(
         "Linux 离线 OCR 可通过可选高精度 PP-OCRv5 引擎包启用；Windows 与 macOS 同时支持原生 0-MB 离线识字".to_string(),
     ))
 }
+
+pub fn query_display_work_area(display: &pinshot_core::types::DisplayTargetInfo) -> pinshot_core::types::RectArea {
+    pinshot_core::types::RectArea {
+        x: display.x,
+        y: display.y,
+        width: display.width_px,
+        height: display.height_px,
+    }
+}
+
+pub fn record_active_external_window() {}
+
+pub fn apply_split_dock_work_area(
+    _hwnd_raw: isize,
+    _display: &pinshot_core::types::DisplayTargetInfo,
+    _edge: pinshot_core::SplitDockEdge,
+    _dock_width_px: u32,
+) -> Option<(pinshot_core::types::RectArea, pinshot_core::types::RectArea)> {
+    None
+}
+
+pub fn release_split_dock_work_area() -> bool {
+    false
+}
+
+pub fn fit_external_window_to_rect(_target: pinshot_core::types::RectArea, _scale_factor: f64) -> bool {
+    false
+}
+
+pub fn restore_fitted_external_window() -> bool {
+    false
+}

@@ -11,7 +11,11 @@ mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
 
-use pinshot_core::types::{OcrEngineMode, OcrLanguageOption, OcrRecognizeOptions, OcrResultData};
+use pinshot_core::types::{
+    DisplayTargetInfo, OcrEngineMode, OcrLanguageOption, OcrRecognizeOptions, OcrResultData,
+    RectArea,
+};
+use pinshot_core::SplitDockEdge;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -191,6 +195,137 @@ pub fn active_foreground_app_info() -> Option<(String, String)> {
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
+    }
+}
+
+/// Returns the monitor's usable desktop work area (excluding OS taskbar / macOS Menu Bar & Dock).
+pub fn query_display_work_area(display: &DisplayTargetInfo) -> RectArea {
+    #[cfg(target_os = "windows")]
+    {
+        windows::query_display_work_area(display)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::query_display_work_area(display)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::query_display_work_area(display)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        RectArea {
+            x: display.x,
+            y: display.y,
+            width: display.width_px,
+            height: display.height_px,
+        }
+    }
+}
+
+/// Captures the currently focused external application window so single-monitor split-screen can
+/// cleanly fit it beside the PinShot Split-Screen Reference Dock.
+pub fn record_active_external_window() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::record_active_external_window();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::record_active_external_window();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::record_active_external_window();
+    }
+}
+
+/// Reserves OS-level desktop work area for the Split-Screen Reference Dock (Win32 AppBar on
+/// Windows). Returns `Some((dock_rect, remaining_work_rect))` when OS reservation succeeded.
+pub fn apply_split_dock_work_area(
+    hwnd_raw: isize,
+    display: &DisplayTargetInfo,
+    edge: SplitDockEdge,
+    dock_width_px: u32,
+) -> Option<(RectArea, RectArea)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_split_dock_work_area(hwnd_raw, display, edge, dock_width_px)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (hwnd_raw, display, edge, dock_width_px);
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::apply_split_dock_work_area(hwnd_raw, display, edge, dock_width_px)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (hwnd_raw, display, edge, dock_width_px);
+        None
+    }
+}
+
+/// Releases any active OS-level Split-Screen Reference Dock work-area reservation (idempotent).
+pub fn release_split_dock_work_area() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::release_split_dock_work_area()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::release_split_dock_work_area()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Fits the previously focused external OS window cleanly into `target` beside the Split Dock.
+pub fn fit_external_window_to_rect(target: RectArea, scale_factor: f64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::fit_external_window_to_rect(target, scale_factor)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::fit_external_window_to_rect(target, scale_factor)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::fit_external_window_to_rect(target, scale_factor)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (target, scale_factor);
+        false
+    }
+}
+
+/// Restores the previously fitted external window frame when closing the Split Dock.
+pub fn restore_fitted_external_window() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::restore_fitted_external_window()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::restore_fitted_external_window()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::restore_fitted_external_window()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
     }
 }
 
@@ -809,6 +944,8 @@ mod tests {
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 滚动长截图"));
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot GIF 录制栏"));
         assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot SOP 录制栏"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 分屏参考停靠栏"));
+        assert!(is_pinshot_internal_chrome_title("瞬贴 PinShot 双图分屏对比"));
         assert!(!is_pinshot_internal_chrome_title("Visual Studio Code"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot · pin_abc123"));

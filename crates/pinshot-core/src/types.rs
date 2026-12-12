@@ -1,3 +1,4 @@
+use crate::split_screen::SplitDockConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -1176,8 +1177,8 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
         },
         FeatureTierSpec {
             feature_id: "pin_windows".to_string(),
-            label: "桌面置顶贴图与鼠标穿透 / 分组 / 变换".to_string(),
-            free_text: "同时 5 张".to_string(),
+            label: "桌面置顶贴图、侧边分屏停靠栏与双图卷帘对比".to_string(),
+            free_text: "同时 5 张 · 双图对比免费".to_string(),
             pro_text: "不限张数 + 分组 / 穿透 / 变换".to_string(),
             is_free: false,
             pro_feature_key: Some(ProFeatureKey::UnlimitedPin),
@@ -1266,6 +1267,7 @@ pub enum HotkeyAction {
     RepeatLastCapture,
     PinClipboard,
     ToggleAllPins,
+    ToggleSplitDock,
     ClipboardHistory,
     PasteStackNext,
     ToggleTeleprompter,
@@ -1324,6 +1326,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::ToggleAllPins,
             label: "隐藏 / 显示全部贴图".to_string(),
             shortcut: "Shift+F3".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ToggleSplitDock,
+            label: "侧边分屏停靠栏".to_string(),
+            shortcut: "CommandOrControl+Shift+D".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1785,6 +1794,8 @@ pub struct AppSettings {
     pub ocr_enhance_preprocessing: bool,
     #[serde(default)]
     pub translation_config: TranslationConfig,
+    #[serde(default)]
+    pub split_dock_config: SplitDockConfig,
 }
 
 fn default_ocr_language() -> String {
@@ -1850,6 +1861,7 @@ impl Default for AppSettings {
             ocr_preferred_language: default_ocr_language(),
             ocr_enhance_preprocessing: true,
             translation_config: TranslationConfig::default(),
+            split_dock_config: SplitDockConfig::default(),
         }
     }
 }
@@ -2066,7 +2078,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.7.0");
+        assert_eq!(APP_VERSION, "1.8.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2153,7 +2165,7 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
             "\"record_region\""
         );
-        assert_eq!(default_hotkeys().len(), 16);
+        assert_eq!(default_hotkeys().len(), 17);
         assert!(legacy_v105.clipboard_history_enabled);
         assert_eq!(legacy_v105.clipboard_max_items, 200);
         assert!(legacy_v105.clipboard_capture_images);
@@ -2814,6 +2826,18 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<SopRecorderState>(&sop_json).unwrap(),
             sop
+        );
+    }
+
+    #[test]
+    fn v180_split_dock_and_compare_dtos_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.8");
+        assert_eq!(legacy.split_dock_config.width_logical, 380);
+        assert!(legacy.split_dock_config.reserve_work_area);
+        assert!(legacy.split_dock_config.exclude_from_capture);
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::ToggleSplitDock).unwrap(),
+            "\"toggle_split_dock\""
         );
     }
 }

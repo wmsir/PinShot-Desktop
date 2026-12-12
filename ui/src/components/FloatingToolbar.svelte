@@ -53,6 +53,7 @@
     onStartGif: () => void;
     onStartRecord: () => void;
     onUpload?: () => void;
+    onDock?: () => void;
     onPin: () => void;
     onSave: () => void;
     onCopy: () => void;
@@ -95,6 +96,7 @@
     onStartGif,
     onStartRecord,
     onUpload,
+    onDock,
     onPin,
     onSave,
     onCopy,
@@ -414,6 +416,18 @@
           {#if !isPro}
             <span class="mini-pro">P</span>
           {/if}
+        </button>
+      {/if}
+      {#if onDock}
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
+          title="将选区放入单显示器侧边分屏停靠栏"
+          aria-label="将选区加入侧边分屏停靠栏"
+          onclick={onDock}
+        >
+          ◫ 分屏栏
         </button>
       {/if}
       <button

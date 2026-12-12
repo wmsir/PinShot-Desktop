@@ -251,3 +251,168 @@ void pinshot_macos_free_string(char *ptr) {
         free(ptr);
     }
 }
+
+static pid_t g_pinshot_last_ext_pid = 0;
+static bool g_pinshot_has_saved_ext_frame = false;
+static pid_t g_pinshot_saved_ext_pid = 0;
+static CGPoint g_pinshot_saved_ext_pos = {0, 0};
+static CGSize g_pinshot_saved_ext_size = {0, 0};
+
+/**
+ * Returns the screen's usable visible frame (excluding the macOS Menu Bar and Dock) in
+ * top-left physical pixel coordinates matching `DisplayTargetInfo`.
+ */
+bool pinshot_macos_get_screen_visible_rect(
+    int32_t disp_x_px,
+    int32_t disp_y_px,
+    int32_t *out_x,
+    int32_t *out_y,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    if (out_x == NULL || out_y == NULL || out_w == NULL || out_h == NULL) {
+        return false;
+    }
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens == nil || screens.count == 0) {
+            return false;
+        }
+        NSScreen *primary = screens[0];
+        CGFloat primary_h_pt = primary.frame.size.height;
+        NSScreen *matched = primary;
+        for (NSScreen *scr in screens) {
+            CGFloat scale = scr.backingScaleFactor > 0.5 ? scr.backingScaleFactor : 1.0;
+            CGRect f = scr.frame;
+            CGFloat top_y_pt = primary_h_pt - (f.origin.y + f.size.height);
+            int32_t sx = (int32_t)llround(f.origin.x * scale);
+            int32_t sy = (int32_t)llround(top_y_pt * scale);
+            int32_t sw = (int32_t)llround(f.size.width * scale);
+            int32_t sh = (int32_t)llround(f.size.height * scale);
+            if (disp_x_px >= sx - 8 && disp_x_px < sx + sw + 8 &&
+                disp_y_px >= sy - 8 && disp_y_px < sy + sh + 8) {
+                matched = scr;
+                break;
+            }
+        }
+        CGFloat scale = matched.backingScaleFactor > 0.5 ? matched.backingScaleFactor : 1.0;
+        CGRect vis = matched.visibleFrame;
+        CGFloat vis_top_pt = primary_h_pt - (vis.origin.y + vis.size.height);
+        *out_x = (int32_t)llround(vis.origin.x * scale);
+        *out_y = (int32_t)llround(vis_top_pt * scale);
+        *out_w = (uint32_t)fmax(1.0, llround(vis.size.width * scale));
+        *out_h = (uint32_t)fmax(1.0, llround(vis.size.height * scale));
+        return true;
+    }
+}
+
+void pinshot_macos_record_external_front_app(void) {
+    @autoreleasepool {
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app == nil) {
+            return;
+        }
+        pid_t pid = app.processIdentifier;
+        if (pid > 0 && pid != getpid()) {
+            g_pinshot_last_ext_pid = pid;
+        }
+    }
+}
+
+bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, double h_pt) {
+    if (!AXIsProcessTrusted() || w_pt < 200.0 || h_pt < 160.0) {
+        return false;
+    }
+    pid_t pid = g_pinshot_last_ext_pid;
+    if (pid <= 0 || pid == getpid()) {
+        return false;
+    }
+    AXUIElementRef app_elem = AXUIElementCreateApplication(pid);
+    if (app_elem == NULL) {
+        return false;
+    }
+    CFTypeRef win_ref = NULL;
+    AXError err = AXUIElementCopyAttributeValue(app_elem, kAXFocusedWindowAttribute, &win_ref);
+    if (err != kAXErrorSuccess || win_ref == NULL) {
+        err = AXUIElementCopyAttributeValue(app_elem, kAXMainWindowAttribute, &win_ref);
+    }
+    CFRelease(app_elem);
+    if (err != kAXErrorSuccess || win_ref == NULL) {
+        return false;
+    }
+    AXUIElementRef win_elem = (AXUIElementRef)win_ref;
+
+    if (!g_pinshot_has_saved_ext_frame || g_pinshot_saved_ext_pid != pid) {
+        CFTypeRef pos_ref = NULL;
+        CFTypeRef size_ref = NULL;
+        CGPoint cur_pos = {0, 0};
+        CGSize cur_size = {0, 0};
+        bool got_pos = AXUIElementCopyAttributeValue(win_elem, kAXPositionAttribute, &pos_ref) == kAXErrorSuccess
+            && pos_ref != NULL
+            && AXValueGetValue((AXValueRef)pos_ref, kAXValueCGPointType, &cur_pos);
+        bool got_size = AXUIElementCopyAttributeValue(win_elem, kAXSizeAttribute, &size_ref) == kAXErrorSuccess
+            && size_ref != NULL
+            && AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &cur_size);
+        if (pos_ref != NULL) CFRelease(pos_ref);
+        if (size_ref != NULL) CFRelease(size_ref);
+        if (got_pos && got_size) {
+            g_pinshot_has_saved_ext_frame = true;
+            g_pinshot_saved_ext_pid = pid;
+            g_pinshot_saved_ext_pos = cur_pos;
+            g_pinshot_saved_ext_size = cur_size;
+        }
+    }
+
+    CGPoint pt = CGPointMake(x_pt, y_pt);
+    CGSize sz = CGSizeMake(w_pt, h_pt);
+    AXValueRef pos_val = AXValueCreate(kAXValueCGPointType, &pt);
+    AXValueRef size_val = AXValueCreate(kAXValueCGSizeType, &sz);
+    bool ok = false;
+    if (pos_val != NULL && size_val != NULL) {
+        AXError e1 = AXUIElementSetAttributeValue(win_elem, kAXPositionAttribute, pos_val);
+        AXError e2 = AXUIElementSetAttributeValue(win_elem, kAXSizeAttribute, size_val);
+        ok = (e1 == kAXErrorSuccess || e2 == kAXErrorSuccess);
+    }
+    if (pos_val != NULL) CFRelease(pos_val);
+    if (size_val != NULL) CFRelease(size_val);
+    CFRelease(win_ref);
+    return ok;
+}
+
+bool pinshot_macos_restore_external_window(void) {
+    if (!g_pinshot_has_saved_ext_frame || !AXIsProcessTrusted()) {
+        g_pinshot_has_saved_ext_frame = false;
+        return false;
+    }
+    pid_t pid = g_pinshot_saved_ext_pid;
+    CGPoint pt = g_pinshot_saved_ext_pos;
+    CGSize sz = g_pinshot_saved_ext_size;
+    g_pinshot_has_saved_ext_frame = false;
+
+    AXUIElementRef app_elem = AXUIElementCreateApplication(pid);
+    if (app_elem == NULL) {
+        return false;
+    }
+    CFTypeRef win_ref = NULL;
+    AXError err = AXUIElementCopyAttributeValue(app_elem, kAXFocusedWindowAttribute, &win_ref);
+    if (err != kAXErrorSuccess || win_ref == NULL) {
+        err = AXUIElementCopyAttributeValue(app_elem, kAXMainWindowAttribute, &win_ref);
+    }
+    CFRelease(app_elem);
+    if (err != kAXErrorSuccess || win_ref == NULL) {
+        return false;
+    }
+    AXUIElementRef win_elem = (AXUIElementRef)win_ref;
+    AXValueRef pos_val = AXValueCreate(kAXValueCGPointType, &pt);
+    AXValueRef size_val = AXValueCreate(kAXValueCGSizeType, &sz);
+    bool ok = false;
+    if (pos_val != NULL && size_val != NULL) {
+        AXError e1 = AXUIElementSetAttributeValue(win_elem, kAXPositionAttribute, pos_val);
+        AXError e2 = AXUIElementSetAttributeValue(win_elem, kAXSizeAttribute, size_val);
+        ok = (e1 == kAXErrorSuccess || e2 == kAXErrorSuccess);
+    }
+    if (pos_val != NULL) CFRelease(pos_val);
+    if (size_val != NULL) CFRelease(size_val);
+    CFRelease(win_ref);
+    return ok;
+}

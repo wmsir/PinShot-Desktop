@@ -174,6 +174,22 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('capture_sop_manual_step');
     expect(invoked).toContain('finish_sop_recording');
     expect(invoked).toContain('cancel_sop_recording');
+    // v1.8.0 Single-Monitor Split-Screen Reference Dock & Dual-Image Split/Curtain Compare
+    expect(invoked).toContain('get_split_dock_state');
+    expect(invoked).toContain('open_or_toggle_split_dock');
+    expect(invoked).toContain('close_split_dock');
+    expect(invoked).toContain('set_split_dock_collapsed');
+    expect(invoked).toContain('update_split_dock_layout');
+    expect(invoked).toContain('fit_active_window_beside_dock');
+    expect(invoked).toContain('add_item_to_split_dock');
+    expect(invoked).toContain('pop_dock_item_to_pin');
+    expect(invoked).toContain('remove_split_dock_item');
+    expect(invoked).toContain('reorder_split_dock_item');
+    expect(invoked).toContain('clear_split_dock_items');
+    expect(invoked).toContain('get_split_compare_session');
+    expect(invoked).toContain('open_split_compare');
+    expect(invoked).toContain('set_split_compare_slot');
+    expect(invoked).toContain('swap_split_compare_slots');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -231,7 +247,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.7.0');
+    expect(APP_VERSION).toBe('1.8.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -335,15 +351,16 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 
-  it('defines all 16 default hotkeys including delayed capture, paste stack, teleprompter, and clipboard history', () => {
+  it('defines all 17 default hotkeys including split dock, delayed capture, paste stack, teleprompter, and clipboard history', () => {
     const defaults = createDefaultAppSettings().hotkeys;
-    expect(DEFAULT_HOTKEYS).toHaveLength(16);
-    expect(defaults).toHaveLength(16);
+    expect(DEFAULT_HOTKEYS).toHaveLength(17);
+    expect(defaults).toHaveLength(17);
 
     const recordFull = defaults.find((h) => h.action === 'record_screen');
     const recordRegion = defaults.find((h) => h.action === 'record_region');
     const delayCap = defaults.find((h) => h.action === 'delay_capture');
     const togglePins = defaults.find((h) => h.action === 'toggle_all_pins');
+    const toggleDock = defaults.find((h) => h.action === 'toggle_split_dock');
     const cbHist = defaults.find((h) => h.action === 'clipboard_history');
     const pasteStack = defaults.find((h) => h.action === 'paste_stack_next');
     const teleprompter = defaults.find((h) => h.action === 'toggle_teleprompter');
@@ -353,6 +370,7 @@ describe('api.ts contract & UI compliance', () => {
     expect(recordRegion?.label).toBe('区域录屏');
     expect(delayCap?.shortcut).toBe('CommandOrControl+F1');
     expect(togglePins?.shortcut).toBe('Shift+F3');
+    expect(toggleDock?.shortcut).toBe('CommandOrControl+Shift+D');
     expect(cbHist?.shortcut).toBe('CommandOrControl+Shift+V');
     expect(pasteStack?.shortcut).toBe('CommandOrControl+Alt+V');
     expect(teleprompter?.shortcut).toBe('CommandOrControl+Shift+P');

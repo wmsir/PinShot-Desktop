@@ -44,7 +44,9 @@
     | 'monitor'
     | 'upload'
     | 'download'
-    | 'trash';
+    | 'trash'
+    | 'split'
+    | 'compare';
 
   interface Props {
     name: IconName;
@@ -267,6 +269,14 @@
     <path d="M3 6h18" />
     <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
     <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+  {:else if name === 'split'}
+    <rect width="18" height="18" x="3" y="3" rx="2" />
+    <line x1="15" x2="15" y1="3" y2="21" />
+  {:else if name === 'compare'}
+    <rect width="18" height="18" x="3" y="3" rx="2" />
+    <line x1="12" x2="12" y1="3" y2="21" />
+    <polyline points="8 9 5 12 8 15" />
+    <polyline points="16 9 19 12 16 15" />
   {/if}
 </svg>
 

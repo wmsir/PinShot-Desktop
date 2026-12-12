@@ -1,0 +1,1191 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
+  import {
+    addItemToSplitDock,
+    clearSplitDockItems,
+    closeSplitDock,
+    copyTextToClipboard,
+    fitActiveWindowBesideDock,
+    frameUrl,
+    getSplitDockState,
+    openSplitCompare,
+    popDockItemToPin,
+    removeSplitDockItem,
+    reorderSplitDockItem,
+    runOcrOnFrame,
+    setSplitDockCollapsed,
+    startCapture,
+    subscribeEvent,
+    updateSplitDockLayout,
+  } from '../lib/api';
+  import {
+    createDefaultSplitDockState,
+    type SplitDockEdge,
+    type SplitDockItem,
+    type SplitDockState,
+  } from '../lib/types';
+
+  const WIDTH_PRESETS = [320, 380, 460, 560] as const;
+
+  let dock = $state<SplitDockState>(createDefaultSplitDockState());
+  let focusedItemId = $state<string | null>(null);
+  let focusZoom = $state(1.0);
+  let quickNoteOpen = $state(false);
+  let quickNoteText = $state('');
+  let statusNotice = $state('');
+  let busy = $state(false);
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const focusedItem = $derived.by<SplitDockItem | null>(() => {
+    if (!focusedItemId) return null;
+    return dock.items.find((it) => it.id === focusedItemId) ?? null;
+  });
+
+  function flashStatus(msg: string): void {
+    statusNotice = msg;
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => {
+      statusNotice = '';
+    }, 2600);
+  }
+
+  async function refreshDock(): Promise<void> {
+    try {
+      dock = await getSplitDockState();
+      if (focusedItemId && !dock.items.some((it) => it.id === focusedItemId)) {
+        focusedItemId = null;
+      }
+    } catch (err) {
+      flashStatus(`加载失败：${String(err)}`);
+    }
+  }
+
+  onMount(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      await refreshDock();
+      if (disposed) return;
+      const fn = await subscribeEvent<SplitDockState>('split-dock-updated', (next) => {
+        if (!disposed && next && typeof next === 'object') {
+          dock = next;
+          if (focusedItemId && !dock.items.some((it) => it.id === focusedItemId)) {
+            focusedItemId = null;
+          }
+        }
+      });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+      if (noticeTimer) clearTimeout(noticeTimer);
+    };
+  });
+
+  async function handleToggleEdge(): Promise<void> {
+    const nextEdge: SplitDockEdge = dock.edge === 'right' ? 'left' : 'right';
+    try {
+      dock = await updateSplitDockLayout({ edge: nextEdge });
+      flashStatus(nextEdge === 'left' ? '已切换至屏幕左侧分屏' : '已切换至屏幕右侧分屏');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleCycleWidth(): Promise<void> {
+    const idx = WIDTH_PRESETS.findIndex((w) => w >= dock.widthLogical);
+    const nextW = WIDTH_PRESETS[(idx + 1) % WIDTH_PRESETS.length];
+    try {
+      dock = await updateSplitDockLayout({ widthLogical: nextW });
+      flashStatus(`分屏宽度 ${nextW}px`);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleToggleReserveWorkArea(): Promise<void> {
+    const next = !dock.reserveWorkArea;
+    try {
+      dock = await updateSplitDockLayout({ reserveWorkArea: next });
+      flashStatus(
+        next ? '已开启专属防遮挡分屏（最大化窗口不遮挡）' : '已切为轻量悬浮贴边模式'
+      );
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleToggleExcludeCapture(): Promise<void> {
+    const next = !dock.excludeFromCapture;
+    try {
+      dock = await updateSplitDockLayout({ excludeFromCapture: next });
+      flashStatus(next ? '已设为录屏隐形（仅自己可见）' : '已允许录屏采集停靠栏');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleFitActiveWindow(): Promise<void> {
+    try {
+      const ok = await fitActiveWindowBesideDock();
+      flashStatus(
+        ok
+          ? '已将主工作窗口并排铺满剩余区域'
+          : '请先点击目标软件窗口（如浏览器/IDE）再一键并排'
+      );
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleCollapse(collapsed: boolean): Promise<void> {
+    try {
+      dock = await setSplitDockCollapsed(collapsed);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleClose(): Promise<void> {
+    try {
+      dock = await closeSplitDock();
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleAddClipboard(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      dock = await addItemToSplitDock({ sourceKind: 'clipboard' });
+      flashStatus('已加入系统剪贴板内容');
+    } catch (err) {
+      flashStatus(String(err));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleAbsorbAllPins(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    try {
+      dock = await addItemToSplitDock({ sourceKind: 'all_pins' });
+      flashStatus('已将桌面悬浮贴图收拢至侧边分屏栏');
+    } catch (err) {
+      flashStatus(String(err));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleSubmitQuickNote(): Promise<void> {
+    const trimmed = quickNoteText.trim();
+    if (!trimmed || busy) return;
+    busy = true;
+    try {
+      dock = await addItemToSplitDock({ sourceKind: 'text', text: trimmed });
+      quickNoteText = '';
+      quickNoteOpen = false;
+      flashStatus('已添加参考文字便签');
+    } catch (err) {
+      flashStatus(String(err));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleCaptureToDock(): Promise<void> {
+    try {
+      await startCapture('standard');
+      flashStatus('框选截图后点击工具栏「入分屏栏」即可常驻');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handlePopToPin(item: SplitDockItem): Promise<void> {
+    try {
+      await popDockItemToPin(item.id);
+      flashStatus('已弹出为桌面自由贴图');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleCompareItem(item: SplitDockItem): Promise<void> {
+    const other = dock.items.find((it) => it.id !== item.id && it.kind === 'image');
+    try {
+      await openSplitCompare({
+        leftSourceKind: 'dock',
+        leftSourceId: item.id,
+        rightSourceKind: other ? 'dock' : null,
+        rightSourceId: other ? other.id : null,
+        mode: 'curtain',
+      });
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleOpenCompare(): Promise<void> {
+    const imgs = dock.items.filter((it) => it.kind === 'image');
+    try {
+      await openSplitCompare({
+        leftSourceKind: imgs[0] ? 'dock' : null,
+        leftSourceId: imgs[0]?.id ?? null,
+        rightSourceKind: imgs[1] ? 'dock' : null,
+        rightSourceId: imgs[1]?.id ?? null,
+        mode: 'curtain',
+      });
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleOcrItem(item: SplitDockItem): Promise<void> {
+    try {
+      await runOcrOnFrame(item.frameId);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleCopyText(item: SplitDockItem): Promise<void> {
+    if (!item.textContent) return;
+    try {
+      await copyTextToClipboard(item.textContent);
+      flashStatus('已复制便签文字');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleMove(itemId: string, dir: -1 | 1): Promise<void> {
+    try {
+      dock = await reorderSplitDockItem(itemId, dir);
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleRemove(itemId: string): Promise<void> {
+    try {
+      dock = await removeSplitDockItem(itemId);
+      if (focusedItemId === itemId) focusedItemId = null;
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleClearAll(): Promise<void> {
+    try {
+      dock = await clearSplitDockItems();
+      focusedItemId = null;
+      flashStatus('已清空停靠栏参考卡');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  function handleFocusWheel(e: WheelEvent): void {
+    if (!focusedItem) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.15 : -0.15;
+    focusZoom = Math.max(0.5, Math.min(3.5, Number((focusZoom + delta).toFixed(2))));
+  }
+</script>
+
+{#if dock.collapsed}
+  <div class="collapsed-strip" class:is-left={dock.edge === 'left'}>
+    <button
+      type="button"
+      class="expand-pill"
+      title="展开侧边分屏停靠栏 (Ctrl+Shift+D)"
+      aria-label="展开侧边分屏停靠栏"
+      onclick={() => handleCollapse(false)}
+    >
+      <span class="strip-brand">瞬</span>
+      <span class="strip-arrow">{dock.edge === 'right' ? '◀' : '▶'}</span>
+      <span class="strip-count mono">{dock.items.length}</span>
+    </button>
+    <button
+      type="button"
+      class="strip-close"
+      title="关闭侧边分屏停靠栏"
+      aria-label="关闭侧边分屏停靠栏"
+      onclick={handleClose}
+    >
+      ✕
+    </button>
+  </div>
+{:else}
+  <div class="dock-shell" class:is-left={dock.edge === 'left'}>
+    <header class="dock-header">
+      <div class="title-row">
+        <div class="brand-lockup">
+          <span class="brand-dot">瞬</span>
+          <span class="title-text">分屏参考栏</span>
+          <span
+            class="mode-pill"
+            class:active={dock.workAreaReservedActive}
+            title="开启专属防遮挡后，系统最大化窗口会自动让出侧边区域"
+          >
+            {dock.workAreaReservedActive ? '专属区生效' : '悬浮贴边'}
+          </span>
+        </div>
+
+        <div class="win-btns">
+          <button
+            type="button"
+            class="icon-btn"
+            title={dock.edge === 'right' ? '切换至屏幕左侧分屏' : '切换至屏幕右侧分屏'}
+            aria-label="切换侧边分屏停靠方向（左侧或右侧）"
+            onclick={handleToggleEdge}
+          >
+            ⇄
+          </button>
+          <button
+            type="button"
+            class="icon-btn mono"
+            title="循环切换分屏宽度 (320 / 380 / 460 / 560px)"
+            aria-label="调整分屏停靠栏宽度"
+            onclick={handleCycleWidth}
+          >
+            {dock.widthLogical}
+          </button>
+          <button
+            type="button"
+            class="icon-btn"
+            title="贴边折叠（临时恢复 100% 桌面宽度）"
+            aria-label="贴边折叠分屏停靠栏"
+            onclick={() => handleCollapse(true)}
+          >
+            {dock.edge === 'right' ? '⇥' : '⇤'}
+          </button>
+          <button
+            type="button"
+            class="icon-btn close-btn"
+            title="关闭停靠栏并恢复桌面全宽"
+            aria-label="关闭分屏停靠栏"
+            onclick={handleClose}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <button
+          type="button"
+          class="chip-btn"
+          class:is-on={dock.reserveWorkArea}
+          title="为单显示器划出防遮挡专属分屏区，最大化窗口不再覆盖参考图"
+          aria-label="切换防遮挡专属分屏工作区模式"
+          onclick={handleToggleReserveWorkArea}
+        >
+          <Icon name="split" size={12} />
+          防遮挡分屏
+        </button>
+
+        <button
+          type="button"
+          class="chip-btn"
+          title="将上一个活动应用窗口一键并排铺满剩余主屏"
+          aria-label="将当前外部活动窗口并排铺满剩余主屏区域"
+          onclick={handleFitActiveWindow}
+        >
+          并排主窗
+        </button>
+
+        <button
+          type="button"
+          class="chip-btn"
+          class:is-on={dock.excludeFromCapture}
+          title="开启后录屏与截图中完全隐形，仅自己可见"
+          aria-label="切换分屏栏录屏隐形属性"
+          onclick={handleToggleExcludeCapture}
+        >
+          {dock.excludeFromCapture ? '录屏隐形' : '录屏可见'}
+        </button>
+      </div>
+
+      <div class="action-bar">
+        <button
+          type="button"
+          class="act-btn primary"
+          disabled={busy}
+          aria-label="截取屏幕区域并放入分屏停靠栏"
+          onclick={handleCaptureToDock}
+        >
+          + 截图
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
+          aria-label="将系统剪贴板图片或文字加入分屏停靠栏"
+          onclick={handleAddClipboard}
+        >
+          + 剪贴板
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
+          aria-label="添加快速参考文字便签到分屏停靠栏"
+          onclick={() => (quickNoteOpen = !quickNoteOpen)}
+        >
+          + 便签
+        </button>
+        <button
+          type="button"
+          class="act-btn"
+          disabled={busy}
+          title="把桌面零散悬浮贴图一键收拢进侧边栏"
+          aria-label="收拢当前全部桌面悬浮贴图到分屏停靠栏"
+          onclick={handleAbsorbAllPins}
+        >
+          收拢贴图
+        </button>
+        <button
+          type="button"
+          class="act-btn accent"
+          title="打开双图分屏 / 滑动卷帘 / 像素差异对比工作台"
+          aria-label="打开双图分屏对比工作台"
+          onclick={handleOpenCompare}
+        >
+          <Icon name="compare" size={12} />
+          对比
+        </button>
+      </div>
+
+      {#if quickNoteOpen}
+        <div class="note-editor">
+          <textarea
+            class="note-input"
+            rows="3"
+            bind:value={quickNoteText}
+            placeholder="输入接口字段、代码片段或演讲提纲，回车加入侧边参考栏…"
+            aria-label="输入分屏参考便签文本内容"
+          ></textarea>
+          <div class="note-actions">
+            <button
+              type="button"
+              class="act-btn"
+              aria-label="取消新建参考便签"
+              onclick={() => (quickNoteOpen = false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="act-btn primary"
+              disabled={!quickNoteText.trim() || busy}
+              aria-label="确认添加参考便签到分屏停靠栏"
+              onclick={handleSubmitQuickNote}
+            >
+              放入分屏栏
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if statusNotice}
+        <div class="status-banner" role="status">{statusNotice}</div>
+      {/if}
+    </header>
+
+    {#if focusedItem}
+      <section class="focus-viewer" aria-label="单卡放大精查视图">
+        <div class="focus-bar">
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="返回分屏参考卡片列表"
+            onclick={() => {
+              focusedItemId = null;
+              focusZoom = 1.0;
+            }}
+          >
+            ← 返回列表
+          </button>
+          <span class="focus-title">{focusedItem.title}</span>
+          <span class="mono zoom-tag">{Math.round(focusZoom * 100)}%</span>
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="重置放大比例为 100%"
+            onclick={() => (focusZoom = 1.0)}
+          >
+            1:1
+          </button>
+        </div>
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="focus-stage" onwheel={handleFocusWheel}>
+          <img
+            src={frameUrl(focusedItem.frameId)}
+            alt={focusedItem.title}
+            class="focus-img"
+            style:width={`${Math.round(focusZoom * 100)}%`}
+          />
+        </div>
+      </section>
+    {:else}
+      <main class="dock-body">
+        {#if dock.items.length === 0}
+          <div class="empty-state">
+            <div class="empty-icon"><Icon name="split" size={28} /></div>
+            <strong>单显示器专属侧边分屏区已就绪</strong>
+            <p>
+              在这里常驻接口文档截图、设计稿、报错日志或 SQL 片段，左侧最大化编写代码或浏览网页互不遮挡。
+            </p>
+            <div class="empty-tips">
+              <span>• 截图工具栏点 <b>「入分屏栏」</b> 或右键任意贴图 <b>「移入侧边分屏停靠栏」</b></span>
+              <span>• 全局快捷键 <kbd class="mono">Ctrl+Shift+D</kbd> 一键贴边折叠 / 展开</span>
+            </div>
+          </div>
+        {:else}
+          <div class="list-meta">
+            <span>共 {dock.items.length} 张参考卡 · 点击图片可滚轮精查</span>
+            <button
+              type="button"
+              class="link-danger"
+              aria-label="清空全部侧边分屏参考卡"
+              onclick={handleClearAll}
+            >
+              清空
+            </button>
+          </div>
+
+          <div class="card-stack">
+            {#each dock.items as item, idx (item.id)}
+              <article class="ref-card">
+                <div class="card-head">
+                  <span class="card-title" title={item.title}>{item.title}</span>
+                  <span class="card-dim mono">{item.width}×{item.height}</span>
+                </div>
+
+                {#if item.kind === 'text' && item.textContent}
+                  <pre class="text-preview">{item.textContent}</pre>
+                {:else}
+                  <button
+                    type="button"
+                    class="img-trigger"
+                    title="点击进入放大精查模式"
+                    aria-label={`点击放大查看参考图 ${item.title}`}
+                    onclick={() => {
+                      focusedItemId = item.id;
+                      focusZoom = 1.0;
+                    }}
+                  >
+                    <img src={frameUrl(item.frameId)} alt={item.title} class="thumb-img" />
+                  </button>
+                {/if}
+
+                <div class="card-actions">
+                  {#if item.kind === 'text' && item.textContent}
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      aria-label={`复制便签 ${item.title} 的文本内容`}
+                      onclick={() => handleCopyText(item)}
+                    >
+                      复制文字
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      aria-label={`对参考图 ${item.title} 执行离线 OCR 识字`}
+                      onclick={() => handleOcrItem(item)}
+                    >
+                      OCR
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      aria-label={`以参考图 ${item.title} 发起双图分屏对比`}
+                      onclick={() => handleCompareItem(item)}
+                    >
+                      对比
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="mini-btn"
+                    title="弹出为桌面自由悬浮贴图"
+                    aria-label={`将 ${item.title} 弹出为自由置顶贴图`}
+                    onclick={() => handlePopToPin(item)}
+                  >
+                    弹出贴图
+                  </button>
+                  <div class="spacer"></div>
+                  {#if idx > 0}
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      aria-label={`上移参考卡 ${item.title}`}
+                      onclick={() => handleMove(item.id, -1)}
+                    >
+                      ↑
+                    </button>
+                  {/if}
+                  {#if idx + 1 < dock.items.length}
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      aria-label={`下移参考卡 ${item.title}`}
+                      onclick={() => handleMove(item.id, 1)}
+                    >
+                      ↓
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="mini-btn danger"
+                    aria-label={`从分屏停靠栏移除 ${item.title}`}
+                    onclick={() => handleRemove(item.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              </article>
+            {/each}
+          </div>
+        {/if}
+      </main>
+    {/if}
+  </div>
+{/if}
+
+<style>
+  :global(html),
+  :global(body) {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    overflow: hidden;
+    background: #0f172a;
+    color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+  }
+
+  .mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+
+  .collapsed-strip {
+    height: 100vh;
+    width: 100vw;
+    background: #0f172a;
+    border-left: 1px solid rgba(56, 189, 248, 0.35);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 2px;
+    box-sizing: border-box;
+  }
+
+  .collapsed-strip.is-left {
+    border-left: none;
+    border-right: 1px solid rgba(56, 189, 248, 0.35);
+  }
+
+  .expand-pill {
+    flex: 1;
+    width: 100%;
+    background: transparent;
+    border: none;
+    color: #e2e8f0;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 4px 0;
+  }
+
+  .expand-pill:hover {
+    background: rgba(56, 189, 248, 0.14);
+  }
+
+  .strip-brand {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .strip-arrow {
+    font-size: 11px;
+    color: #38bdf8;
+  }
+
+  .strip-count {
+    font-size: 11px;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.2);
+    color: #f8fafc;
+  }
+
+  .strip-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: none;
+    background: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+    cursor: pointer;
+    font-size: 11px;
+  }
+
+  .strip-close:hover {
+    background: rgba(239, 68, 68, 0.35);
+    color: #fff;
+  }
+
+  .dock-shell {
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+    background: #0f172a;
+    border-left: 1px solid rgba(148, 163, 184, 0.22);
+    box-sizing: border-box;
+  }
+
+  .dock-shell.is-left {
+    border-left: none;
+    border-right: 1px solid rgba(148, 163, 184, 0.22);
+  }
+
+  .dock-header {
+    padding: 10px 12px;
+    background: #131c31;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .brand-lockup {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .brand-dot {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #2563eb, #0ea5e9);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .title-text {
+    font-size: 13px;
+    font-weight: 600;
+    color: #f8fafc;
+    white-space: nowrap;
+  }
+
+  .mode-pill {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.18);
+    color: #cbd5e1;
+    white-space: nowrap;
+  }
+
+  .mode-pill.active {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+  }
+
+  .win-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .icon-btn {
+    height: 24px;
+    min-width: 24px;
+    padding: 0 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(30, 41, 59, 0.75);
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .icon-btn:hover {
+    background: rgba(51, 65, 85, 0.95);
+    border-color: rgba(56, 189, 248, 0.5);
+  }
+
+  .icon-btn.close-btn:hover {
+    background: rgba(239, 68, 68, 0.3);
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fecaca;
+  }
+
+  .control-row,
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .chip-btn {
+    height: 25px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(30, 41, 59, 0.65);
+    color: #cbd5e1;
+    font-size: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .chip-btn.is-on {
+    background: rgba(37, 99, 235, 0.28);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #e0f2fe;
+  }
+
+  .chip-btn:hover {
+    border-color: rgba(56, 189, 248, 0.65);
+  }
+
+  .act-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: #1e293b;
+    color: #f1f5f9;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .act-btn.primary {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #fff;
+  }
+
+  .act-btn.accent {
+    background: rgba(14, 165, 233, 0.22);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+  }
+
+  .act-btn:hover:not(:disabled) {
+    filter: brightness(1.12);
+  }
+
+  .act-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .note-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 4px;
+  }
+
+  .note-input {
+    width: 100%;
+    box-sizing: border-box;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: #0b1220;
+    color: #f8fafc;
+    padding: 8px;
+    font-size: 12px;
+    resize: vertical;
+  }
+
+  .note-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .status-banner {
+    font-size: 11px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    color: #bae6fd;
+  }
+
+  .dock-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .empty-state {
+    margin: auto 0;
+    padding: 20px 14px;
+    border-radius: 12px;
+    border: 1px dashed rgba(148, 163, 184, 0.28);
+    background: rgba(30, 41, 59, 0.4);
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .empty-icon {
+    color: #38bdf8;
+  }
+
+  .empty-state strong {
+    font-size: 13px;
+    color: #f8fafc;
+  }
+
+  .empty-state p {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #94a3b8;
+  }
+
+  .empty-tips {
+    margin-top: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    text-align: left;
+    font-size: 11px;
+    color: #cbd5e1;
+  }
+
+  .list-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #94a3b8;
+  }
+
+  .link-danger {
+    background: none;
+    border: none;
+    color: #fda4af;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .card-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ref-card {
+    background: #162033;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 10px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .card-head {
+    padding: 7px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  }
+
+  .card-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #f1f5f9;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .card-dim {
+    font-size: 10px;
+    color: #94a3b8;
+    flex-shrink: 0;
+  }
+
+  .img-trigger {
+    width: 100%;
+    padding: 6px;
+    border: none;
+    background: #0b1220;
+    cursor: zoom-in;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .thumb-img {
+    max-width: 100%;
+    max-height: 240px;
+    object-fit: contain;
+    border-radius: 4px;
+    display: block;
+  }
+
+  .text-preview {
+    margin: 0;
+    padding: 10px;
+    background: #0b1220;
+    color: #e2e8f0;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 180px;
+    overflow-y: auto;
+    font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  }
+
+  .card-actions {
+    padding: 6px 8px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: rgba(15, 23, 42, 0.6);
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .mini-btn {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: #1e293b;
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .mini-btn:hover {
+    border-color: rgba(56, 189, 248, 0.55);
+    background: #273549;
+  }
+
+  .mini-btn.danger {
+    color: #fca5a5;
+  }
+
+  .mini-btn.danger:hover {
+    background: rgba(239, 68, 68, 0.25);
+    border-color: rgba(248, 113, 113, 0.45);
+  }
+
+  .focus-viewer {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .focus-bar {
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    background: #162033;
+  }
+
+  .focus-title {
+    flex: 1;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .zoom-tag {
+    font-size: 11px;
+    color: #7dd3fc;
+  }
+
+  .focus-stage {
+    flex: 1;
+    overflow: auto;
+    padding: 10px;
+    background: #0b1220;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+  }
+
+  .focus-img {
+    height: auto;
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+</style>

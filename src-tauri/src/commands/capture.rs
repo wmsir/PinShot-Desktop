@@ -1211,6 +1211,47 @@ async fn execute_capture_action(
                 pin_meta: Some(meta),
             })
         }
+        "dock" => {
+            let dock_title = format!("截图 ({}×{})", frame.width, frame.height);
+            let dock_state = crate::commands::split::push_frame_into_split_dock(
+                &app,
+                state,
+                (*frame).clone(),
+                dock_title,
+                None,
+            )?;
+            let added_fid = dock_state
+                .items
+                .first()
+                .map(|it| it.frame_id.clone())
+                .unwrap_or_default();
+            if let Ok(mut active) = state.active_capture.lock() {
+                *active = None;
+            }
+            windows::hide_overlay_window(&app);
+            spawn_post_capture_housekeeping(
+                app,
+                frame,
+                "分屏参考截图".to_string(),
+                CaptureHistoryKind::Screenshot,
+                String::new(),
+                updated_settings_for_emit,
+                Some((
+                    "已加入侧边分屏停靠栏".to_string(),
+                    "在单显示器侧边常驻对照，可一键双图对比".to_string(),
+                    "success".to_string(),
+                )),
+                false,
+            );
+            Ok(CaptureActionResponse {
+                action: "dock".to_string(),
+                success: true,
+                saved_path: String::new(),
+                frame_id: added_fid,
+                message: "已加入侧边分屏停靠栏".to_string(),
+                pin_meta: None,
+            })
+        }
         "ocr" => {
             let app_check = app.clone();
             let unlocked = tauri::async_runtime::spawn_blocking(move || {

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '1.8.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -761,8 +761,8 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   },
   {
     featureId: 'pin_windows',
-    label: '桌面置顶贴图与鼠标穿透 / 分组 / 变换',
-    freeText: '同时 5 张',
+    label: '桌面置顶贴图、侧边分屏停靠栏与双图卷帘对比',
+    freeText: '同时 5 张 · 双图对比免费',
     proText: '不限张数 + 分组 / 穿透 / 变换',
     isFree: false,
     proFeatureKey: 'unlimited_pin',
@@ -834,6 +834,7 @@ export type HotkeyAction =
   | 'repeat_last_capture'
   | 'pin_clipboard'
   | 'toggle_all_pins'
+  | 'toggle_split_dock'
   | 'clipboard_history'
   | 'paste_stack_next'
   | 'toggle_teleprompter'
@@ -911,6 +912,58 @@ export interface TranslationConfig {
   model: string;
   targetLang: string;
   hasSecret: boolean;
+}
+
+export type SplitDockEdge = 'left' | 'right';
+export type SplitDockItemKind = 'image' | 'text';
+
+export interface SplitDockItem {
+  id: string;
+  kind: SplitDockItemKind;
+  title: string;
+  frameId: string;
+  width: number;
+  height: number;
+  textContent: string;
+  createdAt: number;
+}
+
+export interface SplitDockConfig {
+  edge: SplitDockEdge;
+  widthLogical: number;
+  reserveWorkArea: boolean;
+  excludeFromCapture: boolean;
+}
+
+export interface SplitDockState {
+  open: boolean;
+  collapsed: boolean;
+  edge: SplitDockEdge;
+  widthLogical: number;
+  reserveWorkArea: boolean;
+  workAreaReservedActive: boolean;
+  excludeFromCapture: boolean;
+  displayId: number;
+  dockRect: RectArea;
+  remainingWorkRect: RectArea;
+  items: SplitDockItem[];
+}
+
+export type CompareViewMode = 'curtain' | 'side_by_side' | 'onion' | 'diff';
+
+export interface CompareImageSlot {
+  label: string;
+  frameId: string;
+  width: number;
+  height: number;
+  sourceKind: string;
+}
+
+export interface SplitCompareSession {
+  left?: CompareImageSlot | null;
+  right?: CompareImageSlot | null;
+  defaultMode: CompareViewMode;
+  updatedAt: number;
 }
 
 export interface TranslatedBlockItem {
@@ -1044,6 +1097,7 @@ export interface AppSettings {
   ocrPreferredLanguage?: string;
   ocrEnhancePreprocessing?: boolean;
   translationConfig?: TranslationConfig;
+  splitDockConfig?: SplitDockConfig;
 }
 
 export type CaptureHistoryKind =
@@ -1109,6 +1163,31 @@ export function createDefaultTranslationConfig(): TranslationConfig {
   };
 }
 
+export function createDefaultSplitDockConfig(): SplitDockConfig {
+  return {
+    edge: 'right',
+    widthLogical: 380,
+    reserveWorkArea: true,
+    excludeFromCapture: true,
+  };
+}
+
+export function createDefaultSplitDockState(): SplitDockState {
+  return {
+    open: false,
+    collapsed: false,
+    edge: 'right',
+    widthLogical: 380,
+    reserveWorkArea: true,
+    workAreaReservedActive: false,
+    excludeFromCapture: true,
+    displayId: 0,
+    dockRect: { x: 0, y: 0, width: 0, height: 0 },
+    remainingWorkRect: { x: 0, y: 0, width: 0, height: 0 },
+    items: [],
+  };
+}
+
 export function createDefaultImageUploadConfig(): ImageUploadConfig {
   return {
     enabled: false,
@@ -1170,6 +1249,7 @@ export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'repeat_last_capture', label: '重复上次选区', shortcut: 'CommandOrControl+Alt+R', enabled: true, conflictMessage: '' },
   { action: 'pin_clipboard', label: '剪贴板贴图', shortcut: 'F3', enabled: true, conflictMessage: '' },
   { action: 'toggle_all_pins', label: '隐藏/显示全部贴图', shortcut: 'Shift+F3', enabled: true, conflictMessage: '' },
+  { action: 'toggle_split_dock', label: '侧边分屏停靠栏', shortcut: 'CommandOrControl+Shift+D', enabled: true, conflictMessage: '' },
   { action: 'clipboard_history', label: '剪贴板历史', shortcut: 'CommandOrControl+Shift+V', enabled: true, conflictMessage: '' },
   { action: 'paste_stack_next', label: '队列粘贴下一条', shortcut: 'CommandOrControl+Alt+V', enabled: true, conflictMessage: '' },
   { action: 'toggle_teleprompter', label: '录屏隐形提词器', shortcut: 'CommandOrControl+Shift+P', enabled: true, conflictMessage: '' },
@@ -1241,6 +1321,7 @@ export function createDefaultAppSettings(): AppSettings {
     ocrPreferredLanguage: 'auto',
     ocrEnhancePreprocessing: true,
     translationConfig: createDefaultTranslationConfig(),
+    splitDockConfig: createDefaultSplitDockConfig(),
   };
 }
 

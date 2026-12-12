@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import {
+    addItemToSplitDock,
     closePinWindow,
     copyPinImage,
     copyTextToClipboard,
@@ -9,6 +10,7 @@
     getPinMeta,
     nudgePinPosition,
     openExternalUrl,
+    openSplitCompare,
     reAnnotatePin,
     resolveSaveTargetPath,
     runOcrOnFrame,
@@ -112,6 +114,16 @@
         break;
       case 'qr':
         await handleQrScan();
+        break;
+      case 'move_to_split_dock':
+        await addItemToSplitDock({ sourceKind: 'pin', sourceId: meta.pinId });
+        break;
+      case 'compare_pin':
+        await openSplitCompare({
+          leftSourceKind: 'pin',
+          leftSourceId: meta.pinId,
+          mode: 'curtain',
+        });
         break;
       case 'rotate_cw':
         await handleRotateBy(90);

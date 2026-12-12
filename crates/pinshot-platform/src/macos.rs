@@ -4,7 +4,8 @@ use crate::common::{
 use crate::ocr_preprocess::prepare_frame_for_native_ocr;
 use crate::PlatformPermissions;
 use pinshot_core::types::{
-    OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock, RectArea,
+    DisplayTargetInfo, OcrLanguageOption, OcrRecognizeOptions, OcrResultData, OcrTextBlock,
+    RectArea,
 };
 use serde::Deserialize;
 use std::ffi::{c_char, CStr, CString};
@@ -30,6 +31,17 @@ extern "C" {
         err_len: usize,
     ) -> *mut c_char;
     fn pinshot_macos_free_string(ptr: *mut c_char);
+    fn pinshot_macos_get_screen_visible_rect(
+        disp_x_px: i32,
+        disp_y_px: i32,
+        out_x: *mut i32,
+        out_y: *mut i32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> bool;
+    fn pinshot_macos_record_external_front_app();
+    fn pinshot_macos_fit_external_window(x_pt: f64, y_pt: f64, w_pt: f64, h_pt: f64) -> bool;
+    fn pinshot_macos_restore_external_window() -> bool;
 }
 
 #[derive(Debug, Deserialize)]
@@ -280,4 +292,53 @@ pub fn recognize_rgba_offline_with_options(
         enhanced_applied,
         created_at: now_epoch_ms(),
     })
+}
+
+/// Returns the screen's usable visible frame (excluding the macOS Menu Bar & Dock) in physical pixels.
+pub fn query_display_work_area(display: &DisplayTargetInfo) -> RectArea {
+    let mut x = 0_i32;
+    let mut y = 0_i32;
+    let mut w = 0_u32;
+    let mut h = 0_u32;
+    let ok = unsafe {
+        pinshot_macos_get_screen_visible_rect(display.x, display.y, &mut x, &mut y, &mut w, &mut h)
+    };
+    if ok && w > 0 && h > 0 {
+        RectArea {
+            x,
+            y,
+            width: w,
+            height: h,
+        }
+    } else {
+        RectArea {
+            x: display.x,
+            y: display.y,
+            width: display.width_px,
+            height: display.height_px,
+        }
+    }
+}
+
+pub fn record_active_external_window() {
+    unsafe {
+        pinshot_macos_record_external_front_app();
+    }
+}
+
+pub fn fit_external_window_to_rect(target: RectArea, scale_factor: f64) -> bool {
+    let scale = if scale_factor.is_finite() {
+        scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let x_pt = f64::from(target.x) / scale;
+    let y_pt = f64::from(target.y) / scale;
+    let w_pt = f64::from(target.width) / scale;
+    let h_pt = f64::from(target.height) / scale;
+    unsafe { pinshot_macos_fit_external_window(x_pt, y_pt, w_pt, h_pt) }
+}
+
+pub fn restore_fitted_external_window() -> bool {
+    unsafe { pinshot_macos_restore_external_window() }
 }

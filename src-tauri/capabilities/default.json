@@ -16,7 +16,9 @@
     "recording-border",
     "clipboard-popup",
     "teleprompter",
-    "sop-bar"
+    "sop-bar",
+    "split-dock",
+    "split-compare"
   ],
   "permissions": [
     "core:default",

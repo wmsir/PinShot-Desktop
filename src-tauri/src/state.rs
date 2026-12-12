@@ -10,7 +10,8 @@ use pinshot_core::{
     ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
     PinWindowMeta, PrivacyConsentState, PrivacyVaultSession,
     ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
-    ScrollStitchStatus, StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession,
+    ScrollStitchStatus, SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord,
+    TrialStatus, VideoExportSession,
     CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
     DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS,
     SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
@@ -688,6 +689,8 @@ pub struct AppState {
     pub gif_recorder: Mutex<Option<ActiveGifRecorder>>,
     pub scroll_session: Mutex<Option<ActiveScrollSession>>,
     pub sop_recorder: Mutex<Option<crate::commands::sop::ActiveSopRecorder>>,
+    pub split_dock: Mutex<SplitDockState>,
+    pub split_compare: Mutex<SplitCompareSession>,
     pub cached_yearly_last_seen: Mutex<u64>,
     pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub ppocr_downloading: AtomicBool,
@@ -774,6 +777,13 @@ impl AppState {
 
         let history_writer = DebouncedJsonWriter::new(app_data_dir.join("history.json"));
         let clipboard_writer = DebouncedJsonWriter::new(app_data_dir.join("clipboard.json"));
+        let initial_split_dock = SplitDockState {
+            edge: settings.split_dock_config.edge,
+            width_logical: settings.split_dock_config.width_logical,
+            reserve_work_area: settings.split_dock_config.reserve_work_area,
+            exclude_from_capture: settings.split_dock_config.exclude_from_capture,
+            ..SplitDockState::default()
+        };
 
         let state = Self {
             app_data_dir,
@@ -818,6 +828,8 @@ impl AppState {
             gif_recorder: Mutex::new(None),
             scroll_session: Mutex::new(None),
             sop_recorder: Mutex::new(None),
+            split_dock: Mutex::new(initial_split_dock),
+            split_compare: Mutex::new(SplitCompareSession::default()),
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
             fwpt_login_cancel: Mutex::new(None),
             ppocr_downloading: AtomicBool::new(false),
@@ -2165,6 +2177,8 @@ pub fn install_crash_guard_hook(crash_log_path: PathBuf) {
             entries.drain(0..drain);
         }
         let _ = fs::write(&crash_log_path, format!("{}\n", entries.join("\n")));
+        let _ = pinshot_platform::release_split_dock_work_area();
+        let _ = pinshot_platform::restore_fitted_external_window();
         prev_hook(info);
     }));
 }
@@ -2380,6 +2394,7 @@ mod tests {
                         | pinshot_core::HotkeyAction::RecordRegion
                         | pinshot_core::HotkeyAction::DelayCapture
                         | pinshot_core::HotkeyAction::ToggleAllPins
+                        | pinshot_core::HotkeyAction::ToggleSplitDock
                         | pinshot_core::HotkeyAction::ClipboardHistory
                         | pinshot_core::HotkeyAction::PasteStackNext
                         | pinshot_core::HotkeyAction::ToggleTeleprompter
@@ -2387,7 +2402,7 @@ mod tests {
             })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
-        assert_eq!(default_hotkeys().len(), 16);
+        assert_eq!(default_hotkeys().len(), 17);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()

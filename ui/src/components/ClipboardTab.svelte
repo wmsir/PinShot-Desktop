@@ -38,6 +38,7 @@
     onClearQueue?: () => void;
     onPopQueueNext?: () => void;
     onSendToTeleprompter?: (entry: ClipboardEntry) => void;
+    onSendToSplitDock?: (entry: ClipboardEntry) => void;
     onAddToShelf?: (entry: ClipboardEntry) => void;
     onPin: (entry: ClipboardEntry) => void;
     onReAnnotate: (entry: ClipboardEntry) => void;
@@ -65,6 +66,7 @@
     onClearQueue,
     onPopQueueNext,
     onSendToTeleprompter,
+    onSendToSplitDock,
     onAddToShelf,
     onPin,
     onReAnnotate,
@@ -963,6 +965,16 @@
             >
               📌 贴图
             </button>
+            {#if onSendToSplitDock}
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                aria-label="将此剪贴板条目加入侧边分屏停靠栏"
+                onclick={() => onSendToSplitDock(entry)}
+              >
+                ◫ 分屏栏
+              </button>
+            {/if}
             <button
               type="button"
               class="btn btn-sm btn-secondary"
