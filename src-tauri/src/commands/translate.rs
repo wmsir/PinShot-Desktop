@@ -517,9 +517,7 @@ pub async fn store_rendered_png_frame(
             .frames
             .lock()
             .map_err(|_| "frames lock poisoned".to_string())?;
-        let (fid, ent) = store.insert_and_get_entry(frame, "tr_pin");
-        store.mark_pinned(&fid);
-        (fid, ent)
+        store.insert_and_get_entry(frame, "tr_pin")
     };
     tauri::async_runtime::spawn_blocking(move || {
         let _ = entry.encoded_png();

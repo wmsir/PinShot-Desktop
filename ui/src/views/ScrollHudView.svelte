@@ -129,9 +129,19 @@
       busy = false;
     }
   }
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void handleCancel();
+    } else if (e.key === 'Enter' && !busy && progress.mergedFrames > 0) {
+      e.preventDefault();
+      void handleFinish('copy');
+    }
+  }
 </script>
 
-<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+<svelte:window oncontextmenu={(e) => e.preventDefault()} onkeydown={handleKeyDown} />
 
 <div class="scroll-root" role="region" aria-label="滚动长截图实时拼接悬浮面板">
   <div class="head" role="presentation" onmousedown={startWindowDragFromEvent}>
@@ -209,6 +219,16 @@
         onclick={() => handleFinish('pin')}
       >
         📌 贴图
+      </button>
+      <button
+        type="button"
+        class="hud-btn"
+        disabled={busy || progress.mergedFrames === 0}
+        aria-label="完成拼接并复制到系统剪贴板"
+        title="完成并复制 (Enter)"
+        onclick={() => handleFinish('copy')}
+      >
+        📋 复制
       </button>
       <button
         type="button"

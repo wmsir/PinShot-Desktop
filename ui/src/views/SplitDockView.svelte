@@ -141,7 +141,7 @@
   }
 
   async function handleSelectDisplay(displayId: number): Promise<void> {
-    if (!Number.isFinite(displayId) || displayId <= 0) return;
+    if (!Number.isFinite(displayId) || displayId < 0) return;
     try {
       dock = await updateSplitDockLayout({ displayId });
       flashStatus('已将侧边分屏栏切换至目标显示器');

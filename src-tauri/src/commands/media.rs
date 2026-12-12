@@ -79,15 +79,19 @@ async fn ensure_pin_cap_or_paywall_async(app: &AppHandle, state: &AppState) -> R
 }
 
 fn resolve_display_and_all(display_id: Option<u32>) -> (DisplayTargetInfo, Vec<DisplayTargetInfo>) {
-    let normalized_id = display_id.filter(|&id| id != 0);
     let displays = list_displays().unwrap_or_default();
-    let matched = normalized_id
+    let matched = display_id
         .and_then(|id| displays.iter().find(|d| d.display_id == id))
+        .or_else(|| {
+            let cursor = get_cursor_position_physical();
+            select_display_for_cursor(&displays, cursor)
+                .and_then(|cid| displays.iter().find(|d| d.display_id == cid))
+        })
         .or_else(|| displays.iter().find(|d| d.is_default))
         .or_else(|| displays.first())
         .cloned()
         .unwrap_or(DisplayTargetInfo {
-            display_id: normalized_id.unwrap_or(0),
+            display_id: display_id.unwrap_or(0),
             name: "Primary".to_string(),
             x: 0,
             y: 0,
@@ -201,8 +205,13 @@ pub async fn start_scroll_capture(
 
     let start_res = tauri::async_runtime::spawn_blocking(move || {
         let (target_display, all_displays) = resolve_display_and_all(display_id);
+        let locked_display_id = if all_displays.is_empty() {
+            display_id
+        } else {
+            Some(target_display.display_id)
+        };
         let session = ActiveScrollSession::start(
-            display_id,
+            locked_display_id,
             target_display.x,
             target_display.y,
             target_display.scale_factor,
@@ -366,6 +375,13 @@ pub async fn finish_scroll_capture(
             });
             let meta =
                 create_and_open_pin(&app, &state, frame_id.clone(), w, h, None, false, None)?;
+            if settings.auto_copy_after_capture {
+                let frame_copy = Arc::clone(&frame_arc);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = copy_rgba_to_clipboard(&frame_copy);
+                })
+                .await;
+            }
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
                 success: true,
@@ -377,8 +393,14 @@ pub async fn finish_scroll_capture(
         }
         "save" => {
             let frame_save = Arc::clone(&frame_arc);
+            let auto_copy = settings.auto_copy_after_capture;
             let saved = tauri::async_runtime::spawn_blocking(move || {
-                save_frame_with_policy(&frame_save, "Scroll", &settings, target_path.as_deref())
+                let path =
+                    save_frame_with_policy(&frame_save, "Scroll", &settings, target_path.as_deref())?;
+                if auto_copy {
+                    let _ = copy_rgba_to_clipboard(&frame_save);
+                }
+                Ok::<String, String>(path)
             })
             .await
             .map_err(|e| format!("保存长截图线程异常: {e}"))??;
@@ -488,40 +510,25 @@ pub async fn start_gif_recording(
         }
     }
 
-    let app_bg = app.clone();
-    let (recorder, border_geom) = match tauri::async_runtime::spawn_blocking(move || {
-        let recorder = app_bg
-            .state::<AppState>()
-            .media_manager
-            .start_gif_recording(display_id, region, cfg, output_path)
-            .map_err(|e| e.to_string())?;
-        let border_geom = if show_border {
-            let (matched_display, _) = resolve_display_and_all(display_id);
-            if windows::is_fullscreen_capture_region(region, &matched_display) {
-                None
-            } else {
-                Some((
-                    matched_display.x,
-                    matched_display.y,
-                    matched_display.scale_factor,
-                ))
-            }
-        } else {
-            None
-        };
-        Ok::<_, String>((recorder, border_geom))
+    let (matched_display, displays) = tauri::async_runtime::spawn_blocking(move || {
+        resolve_display_and_all(display_id)
     })
     .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => {
-            restore_self_window_exclusion_if_idle(&app, &state);
-            return Err(err);
-        }
-        Err(err) => {
-            restore_self_window_exclusion_if_idle(&app, &state);
-            return Err(format!("启动 GIF 录制线程异常: {err}"));
-        }
+    .map_err(|e| format!("查询 GIF 目标显示器失败: {e}"))?;
+    let target_display_opt = if displays.is_empty() {
+        None
+    } else {
+        Some(matched_display.clone())
+    };
+    let locked_display_id = target_display_opt.as_ref().map(|d| d.display_id).or(display_id);
+    let border_geom = if show_border && !windows::is_fullscreen_capture_region(region, &matched_display) {
+        Some((
+            matched_display.x,
+            matched_display.y,
+            matched_display.scale_factor,
+        ))
+    } else {
+        None
     };
 
     let initial_state = GifRecordingState {
@@ -533,6 +540,55 @@ pub async fn start_gif_recording(
         output_path: output_path_str,
         status_message: "正在录制区域 GIF 动图...".to_string(),
     };
+    if let Ok(mut st) = state.gif_state.lock() {
+        *st = initial_state.clone();
+    }
+    if let Some((dx, dy, scale)) = border_geom {
+        let _ = windows::show_recording_border(&app, dx, dy, region, scale, "gif");
+    } else {
+        windows::hide_recording_border(&app);
+    }
+    if let Err(err) =
+        windows::open_gif_bar_on_display(&app, target_display_opt.as_ref(), Some(region))
+    {
+        if let Ok(mut st) = state.gif_state.lock() {
+            *st = GifRecordingState::default();
+        }
+        windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
+        return Err(err);
+    }
+
+    let app_bg = app.clone();
+    let recorder = match tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .start_gif_recording(locked_display_id, region, cfg, output_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(rec)) => rec,
+        Ok(Err(err)) => {
+            windows::hide_gif_bar_window(&app);
+            windows::hide_recording_border(&app);
+            if let Ok(mut st) = state.gif_state.lock() {
+                *st = GifRecordingState::default();
+            }
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(err);
+        }
+        Err(err) => {
+            windows::hide_gif_bar_window(&app);
+            windows::hide_recording_border(&app);
+            if let Ok(mut st) = state.gif_state.lock() {
+                *st = GifRecordingState::default();
+            }
+            restore_self_window_exclusion_if_idle(&app, &state);
+            return Err(format!("启动 GIF 录制线程异常: {err}"));
+        }
+    };
 
     let prev_rec = state
         .gif_recorder
@@ -542,50 +598,61 @@ pub async fn start_gif_recording(
     if let Some(prev) = prev_rec {
         tauri::async_runtime::spawn_blocking(move || prev.cancel());
     }
-    if let Ok(mut st) = state.gif_state.lock() {
-        *st = initial_state.clone();
-    }
-    if let Some((dx, dy, scale)) = border_geom {
-        let _ = windows::show_recording_border(&app, dx, dy, region, scale, "gif");
-    } else {
-        windows::hide_recording_border(&app);
-    }
-    if let Err(err) = windows::open_gif_bar(&app) {
-        let taken = state
-            .gif_recorder
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(rec) = taken {
-            let _ = tauri::async_runtime::spawn_blocking(move || rec.cancel()).await;
-        }
-        if let Ok(mut st) = state.gif_state.lock() {
-            *st = GifRecordingState::default();
-        }
-        windows::hide_recording_border(&app);
-        restore_self_window_exclusion_if_idle(&app, &state);
-        return Err(err);
-    }
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
     Ok(initial_state)
 }
 
 #[tauri::command]
-pub fn get_gif_recording_state(state: State<'_, AppState>) -> Result<GifRecordingState, String> {
+pub fn set_gif_recording_paused(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<bool, String> {
+    let guard = state
+        .gif_recorder
+        .lock()
+        .map_err(|_| "gif_recorder lock poisoned".to_string())?;
+    let Some(rec) = guard.as_ref() else {
+        return Ok(false);
+    };
+    rec.set_paused(paused);
+    if paused {
+        windows::hide_recording_border(&app);
+    } else {
+        windows::set_recording_border_paused(&app, false, "gif");
+    }
+    Ok(paused)
+}
+
+#[tauri::command]
+pub fn get_gif_recording_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GifRecordingState, String> {
     let mut st = state
         .gif_state
         .lock()
         .map_err(|_| "gif_state lock poisoned".to_string())?
         .clone();
+    let mut reached_auto_cap = false;
     if let Ok(rec_guard) = state.gif_recorder.lock() {
         if let Some(rec) = rec_guard.as_ref() {
             st.frame_count = rec.frame_count();
             st.elapsed_ms = rec.elapsed_ms();
-            if st.status == GifRecordingStatus::Recording && st.frame_count > 0 {
+            if rec.is_finished() && st.status == GifRecordingStatus::Recording {
+                st.status = GifRecordingStatus::Encoding;
+                st.status_message = "已达最大时长，正在准备保存 GIF…".to_string();
+                reached_auto_cap = true;
+            }
+            if st.frame_count > 0 {
                 let est_w = u64::from(st.region.width.clamp(64, 720));
                 let est_h = u64::from(st.region.height.clamp(64, 720));
                 st.estimated_bytes = ((est_w * est_h) / 8).max(4096) * u64::from(st.frame_count);
             }
         }
+    }
+    if reached_auto_cap {
+        windows::hide_recording_border(&app);
     }
     Ok(st)
 }
@@ -603,7 +670,7 @@ pub async fn stop_gif_recording(
         .take()
         .ok_or_else(|| "当前没有正在进行的 GIF 录制".to_string())?;
 
-    windows::close_window_if_open(&app, windows::WINDOW_GIF_BAR);
+    windows::hide_gif_bar_window(&app);
     windows::hide_recording_border(&app);
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
@@ -614,23 +681,25 @@ pub async fn stop_gif_recording(
         let gif_path_str = gif_path.to_string_lossy().into_owned();
 
         let st = app_bg.state::<AppState>();
-        let hist_id = format!("gif_{}", uuid::Uuid::new_v4().simple());
-        let item = CaptureHistoryItem {
-            id: hist_id.clone(),
-            frame_id: hist_id,
-            file_path: gif_path_str.clone(),
-            title: format!("区域 GIF 动图 ({frame_count} 帧)"),
-            kind: CaptureHistoryKind::Gif,
-            width: w,
-            height: h,
-            created_at: now_epoch_ms(),
-            file_size_bytes: size,
-            ocr_preview: String::new(),
-            ocr_full_text: String::new(),
-            ocr_indexed: false,
-            thumbnail_path: None,
-        };
-        st.record_history_item(item);
+        if settings.auto_save_to_history {
+            let hist_id = format!("gif_{}", uuid::Uuid::new_v4().simple());
+            let item = CaptureHistoryItem {
+                id: hist_id.clone(),
+                frame_id: hist_id,
+                file_path: gif_path_str.clone(),
+                title: format!("区域 GIF 动图 ({frame_count} 帧)"),
+                kind: CaptureHistoryKind::Gif,
+                width: w,
+                height: h,
+                created_at: now_epoch_ms(),
+                file_size_bytes: size,
+                ocr_preview: String::new(),
+                ocr_full_text: String::new(),
+                ocr_indexed: false,
+                thumbnail_path: None,
+            };
+            st.record_history_item(item);
+        }
         st.increment_completed_capture_count();
 
         if let Ok(mut gs) = st.gif_state.lock() {
@@ -640,7 +709,12 @@ pub async fn stop_gif_recording(
             gs.output_path = gif_path_str;
         }
 
-        export_media_file_with_policy(&gif_path, "Gif", "gif", &settings, target_path.as_deref())
+        let exported =
+            export_media_file_with_policy(&gif_path, "Gif", "gif", &settings, target_path.as_deref())?;
+        if !settings.auto_save_to_history {
+            let _ = fs::remove_file(&gif_path);
+        }
+        Ok::<String, String>(exported)
     })
     .await;
     restore_self_window_exclusion_if_idle(&app, &state);
@@ -667,7 +741,7 @@ pub async fn cancel_gif_recording(
     if let Ok(mut st) = state.gif_state.lock() {
         *st = GifRecordingState::default();
     }
-    windows::close_window_if_open(&app, windows::WINDOW_GIF_BAR);
+    windows::hide_gif_bar_window(&app);
     windows::hide_recording_border(&app);
     restore_self_window_exclusion_if_idle(&app, &state);
     Ok(())
@@ -688,49 +762,47 @@ pub async fn start_screen_recording(
     windows::hide_overlay_window(&app);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    let cfg = match config {
+    let (cfg, requested_display_opt) = match config {
         Some(mut custom) => {
             if custom.microphone_device_id.is_none() {
                 custom.microphone_device_id = settings.preferred_mic_device_id.clone();
             }
-            custom
+            let req_disp = Some(custom.display_id);
+            (custom, req_disp)
         }
         None => {
-            let resolved_display_id = if settings.selected_display_id >= 0 {
-                settings.selected_display_id as u32
+            let req_disp = if settings.selected_display_id >= 0 {
+                Some(settings.selected_display_id as u32)
             } else {
-                tauri::async_runtime::spawn_blocking(|| {
-                    let displays = list_displays().unwrap_or_default();
-                    let cursor = get_cursor_position_physical();
-                    select_display_for_cursor(&displays, cursor).unwrap_or(0)
-                })
-                .await
-                .unwrap_or(0)
+                None
             };
-            RecordingConfig {
-                is_region: false,
-                region: RectArea::default(),
-                video_width: settings.recording_width,
-                video_height: settings.recording_height,
-                frame_rate: settings.recording_fps,
-                video_bitrate: 8_000_000,
-                record_system_audio: settings.recording_system_audio,
-                record_microphone: settings.recording_microphone,
-                microphone_device_id: settings.preferred_mic_device_id.clone(),
-                show_recording_border: settings.show_recording_border,
-                exclude_self_from_recording: settings.exclude_self_from_recording,
-                display_id: resolved_display_id,
-                codec_preset: settings.video_codec_preset,
-                quality_preset: settings.video_quality_preset,
-                countdown_seconds: settings.record_countdown_seconds,
-            }
+            (
+                RecordingConfig {
+                    is_region: false,
+                    region: RectArea::default(),
+                    video_width: settings.recording_width,
+                    video_height: settings.recording_height,
+                    frame_rate: settings.recording_fps,
+                    video_bitrate: 8_000_000,
+                    record_system_audio: settings.recording_system_audio,
+                    record_microphone: settings.recording_microphone,
+                    microphone_device_id: settings.preferred_mic_device_id.clone(),
+                    show_recording_border: settings.show_recording_border,
+                    exclude_self_from_recording: settings.exclude_self_from_recording,
+                    display_id: req_disp.unwrap_or(0),
+                    codec_preset: settings.video_codec_preset,
+                    quality_preset: settings.video_quality_preset,
+                    countdown_seconds: settings.record_countdown_seconds,
+                },
+                req_disp,
+            )
         }
     };
 
     let file_name = format!("rec_{}.mp4", uuid::Uuid::new_v4().simple());
     let output_path = state.app_data_dir.join("recordings").join(file_name);
     let output_path_str = output_path.to_string_lossy().into_owned();
-    let cfg_bg = cfg.clone();
+    let mut cfg_bg = cfg.clone();
 
     if cfg.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
@@ -743,12 +815,7 @@ pub async fn start_screen_recording(
     // Resolve target monitor & border geometry (<1ms, zero BitBlt) and reveal pre-warmed HUD immediately
     let cfg_disp = cfg.clone();
     let (border_geom, target_display) = tauri::async_runtime::spawn_blocking(move || {
-        let display_opt = if cfg_disp.display_id == 0 {
-            None
-        } else {
-            Some(cfg_disp.display_id)
-        };
-        let (matched_display, displays) = resolve_display_and_all(display_opt);
+        let (matched_display, displays) = resolve_display_and_all(requested_display_opt);
         let target_display = if displays.is_empty() {
             None
         } else {
@@ -772,6 +839,10 @@ pub async fn start_screen_recording(
     })
     .await
     .map_err(|err| format!("查询目标显示器信息失败: {err}"))?;
+    let locked_display_id = target_display.as_ref().map(|d| d.display_id);
+    if let Some(did) = locked_display_id {
+        cfg_bg.display_id = did;
+    }
 
     let initial_countdown = cfg.countdown_seconds.min(10);
     let initial_status = if initial_countdown > 0 {
@@ -810,7 +881,7 @@ pub async fn start_screen_recording(
         app_bg
             .state::<AppState>()
             .media_manager
-            .start_video_recording(cfg_bg, output_path)
+            .start_video_recording_on_display(cfg_bg, locked_display_id, output_path)
             .map_err(|e| e.to_string())
     })
     .await
@@ -989,31 +1060,38 @@ pub async fn stop_screen_recording(
         }
 
         let video_path_str = probe.path.to_string_lossy().into_owned();
-        let rec_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
-        let hist = CaptureHistoryItem {
-            id: rec_id.clone(),
-            frame_id: if cover_path_str.is_empty() {
-                String::new()
-            } else {
-                rec_id
-            },
-            file_path: video_path_str.clone(),
-            title: format!("高清录屏 ({}×{})", probe.width, probe.height),
-            kind: CaptureHistoryKind::Recording,
-            width: probe.width,
-            height: probe.height,
-            created_at: now_epoch_ms(),
-            file_size_bytes: probe.file_size_bytes,
-            ocr_preview: String::new(),
-            ocr_full_text: String::new(),
-            ocr_indexed: false,
-            thumbnail_path: if cover_path_str.is_empty() {
-                None
-            } else {
-                Some(cover_path_str.clone())
-            },
-        };
-        st.record_history_item(hist);
+        let save_hist = st
+            .settings
+            .lock()
+            .map(|s| s.auto_save_to_history)
+            .unwrap_or(true);
+        if save_hist {
+            let rec_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
+            let hist = CaptureHistoryItem {
+                id: rec_id.clone(),
+                frame_id: if cover_path_str.is_empty() {
+                    String::new()
+                } else {
+                    rec_id
+                },
+                file_path: video_path_str.clone(),
+                title: format!("高清录屏 ({}×{})", probe.width, probe.height),
+                kind: CaptureHistoryKind::Recording,
+                width: probe.width,
+                height: probe.height,
+                created_at: now_epoch_ms(),
+                file_size_bytes: probe.file_size_bytes,
+                ocr_preview: String::new(),
+                ocr_full_text: String::new(),
+                ocr_indexed: false,
+                thumbnail_path: if cover_path_str.is_empty() {
+                    None
+                } else {
+                    Some(cover_path_str.clone())
+                },
+            };
+            st.record_history_item(hist);
+        }
         st.increment_completed_capture_count();
 
         let media_id = st.register_media_file(&probe.path);
@@ -1448,30 +1526,36 @@ pub async fn convert_active_video_to_gif(
             .map_err(|e| e.to_string())?;
         let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
-        let vgif_id = format!("vgif_{}", uuid::Uuid::new_v4().simple());
-        st.record_history_item(CaptureHistoryItem {
-            id: vgif_id.clone(),
-            frame_id: vgif_id,
-            file_path: gif_path.to_string_lossy().into_owned(),
-            title: format!("录屏转 GIF ({frames} 帧)"),
-            kind: CaptureHistoryKind::Gif,
-            width: w,
-            height: h,
-            created_at: now_epoch_ms(),
-            file_size_bytes: size,
-            ocr_preview: String::new(),
-            ocr_full_text: String::new(),
-            ocr_indexed: false,
-            thumbnail_path: None,
-        });
+        if settings.auto_save_to_history {
+            let vgif_id = format!("vgif_{}", uuid::Uuid::new_v4().simple());
+            st.record_history_item(CaptureHistoryItem {
+                id: vgif_id.clone(),
+                frame_id: vgif_id,
+                file_path: gif_path.to_string_lossy().into_owned(),
+                title: format!("录屏转 GIF ({frames} 帧)"),
+                kind: CaptureHistoryKind::Gif,
+                width: w,
+                height: h,
+                created_at: now_epoch_ms(),
+                file_size_bytes: size,
+                ocr_preview: String::new(),
+                ocr_full_text: String::new(),
+                ocr_indexed: false,
+                thumbnail_path: None,
+            });
+        }
 
-        export_media_file_with_policy(
+        let exported = export_media_file_with_policy(
             &gif_path,
             "VideoGif",
             "gif",
             &settings,
             target_path.as_deref(),
-        )
+        )?;
+        if !settings.auto_save_to_history {
+            let _ = fs::remove_file(&gif_path);
+        }
+        Ok::<String, String>(exported)
     })
     .await
     .map_err(|e| format!("视频转 GIF 线程异常: {e}"))??;
@@ -1516,30 +1600,36 @@ pub async fn convert_video_segment_to_gif(
             .map_err(|e| e.to_string())?;
         let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
-        let seg_id = format!("seggif_{}", uuid::Uuid::new_v4().simple());
-        st.record_history_item(CaptureHistoryItem {
-            id: seg_id.clone(),
-            frame_id: seg_id,
-            file_path: gif_path.to_string_lossy().into_owned(),
-            title: format!("视频片段 GIF ({frames} 帧)"),
-            kind: CaptureHistoryKind::Gif,
-            width: w,
-            height: h,
-            created_at: now_epoch_ms(),
-            file_size_bytes: size,
-            ocr_preview: String::new(),
-            ocr_full_text: String::new(),
-            ocr_indexed: false,
-            thumbnail_path: None,
-        });
+        if settings.auto_save_to_history {
+            let seg_id = format!("seggif_{}", uuid::Uuid::new_v4().simple());
+            st.record_history_item(CaptureHistoryItem {
+                id: seg_id.clone(),
+                frame_id: seg_id,
+                file_path: gif_path.to_string_lossy().into_owned(),
+                title: format!("视频片段 GIF ({frames} 帧)"),
+                kind: CaptureHistoryKind::Gif,
+                width: w,
+                height: h,
+                created_at: now_epoch_ms(),
+                file_size_bytes: size,
+                ocr_preview: String::new(),
+                ocr_full_text: String::new(),
+                ocr_indexed: false,
+                thumbnail_path: None,
+            });
+        }
 
-        export_media_file_with_policy(
+        let exported = export_media_file_with_policy(
             &gif_path,
             "SegmentGif",
             "gif",
             &settings,
             target_path.as_deref(),
-        )
+        )?;
+        if !settings.auto_save_to_history {
+            let _ = fs::remove_file(&gif_path);
+        }
+        Ok::<String, String>(exported)
     })
     .await
     .map_err(|e| format!("片段转 GIF 线程异常: {e}"))??;

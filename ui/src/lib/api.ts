@@ -701,6 +701,11 @@ export async function getGifRecordingState(): Promise<GifRecordingState> {
   return invoke<GifRecordingState>('get_gif_recording_state');
 }
 
+export async function setGifRecordingPaused(paused: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return paused;
+  return invoke<boolean>('set_gif_recording_paused', { paused });
+}
+
 export async function stopGifRecording(targetPath?: string): Promise<string> {
   return invoke<string>('stop_gif_recording', { targetPath: targetPath ?? null });
 }
@@ -858,6 +863,10 @@ export async function runOcrOnFrame(frameId: string): Promise<OcrResultData> {
   return invoke<OcrResultData>('run_ocr_on_frame', { frameId });
 }
 
+export async function ocrPinImage(pinId: string): Promise<OcrResultData> {
+  return invoke<OcrResultData>('ocr_pin_image', { pinId });
+}
+
 export async function runOcrOnBinary(
   bytes: Uint8Array,
   pixelFormat: BinaryPixelFormat,
@@ -943,6 +952,10 @@ export async function runSmartAutoRedact(pngBytes: Uint8Array): Promise<PiiMatch
 
 export async function scanQrOnFrame(frameId: string): Promise<QrScanResultData> {
   return invoke<QrScanResultData>('scan_qr_on_frame', { frameId });
+}
+
+export async function scanQrOnPin(pinId: string): Promise<QrScanResultData> {
+  return invoke<QrScanResultData>('scan_qr_on_pin', { pinId });
 }
 
 export async function scanQrOnRegion(

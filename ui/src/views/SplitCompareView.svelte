@@ -223,9 +223,9 @@
 
   onMount(() => {
     let disposed = false;
-    let unlistenCompare: (() => void) | null = null;
-    let unlistenHistory: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
     let resizeObs: ResizeObserver | null = null;
+    let pendingFocusTimer: ReturnType<typeof setTimeout> | null = null;
 
     void (async () => {
       await refreshSession();
@@ -233,48 +233,67 @@
       if (!disposed) {
         requestAnimationFrame(() => fitZoomToStage());
       }
-      const fn1 = await subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
-        if (!disposed && next && typeof next === 'object') {
-          session = next;
-          if (next.defaultMode) mode = next.defaultMode;
-          imgALoaded = false;
-          imgBLoaded = false;
-          requestAnimationFrame(() => fitZoomToStage());
-        }
-      });
-      const fn2 = await subscribeEvent<unknown>('history-updated', () => {
-        if (disposed) return;
-        void (async () => {
-          await loadPickerSources();
-          if (pendingCaptureSlot) {
-            const slot = pendingCaptureSlot;
-            const newest = recentHistory[0];
-            if (newest && newest.id !== preCaptureHistoryTopId) {
-              pendingCaptureSlot = null;
-              preCaptureHistoryTopId = null;
-              try {
-                session = await setSplitCompareSlot({
-                  slot,
-                  sourceKind: 'history',
-                  sourceId: newest.id,
-                });
-                pickerSlot = null;
-                flashStatus(`新截图已自动载入${slot === 'left' ? '图 A' : '图 B'}`);
-              } catch (err) {
-                flashStatus(`自动载入新截图失败：${String(err)}`);
+      const subs = await Promise.all([
+        subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
+          if (!disposed && next && typeof next === 'object') {
+            session = next;
+            if (next.defaultMode) mode = next.defaultMode;
+            imgALoaded = false;
+            imgBLoaded = false;
+            requestAnimationFrame(() => fitZoomToStage());
+          }
+        }),
+        subscribeEvent<unknown>('history-updated', () => {
+          if (disposed) return;
+          void (async () => {
+            await loadPickerSources();
+            if (pendingCaptureSlot) {
+              const slot = pendingCaptureSlot;
+              const newest = recentHistory[0];
+              if (newest && newest.id !== preCaptureHistoryTopId) {
+                pendingCaptureSlot = null;
+                preCaptureHistoryTopId = null;
+                if (pendingFocusTimer) {
+                  clearTimeout(pendingFocusTimer);
+                  pendingFocusTimer = null;
+                }
+                try {
+                  session = await setSplitCompareSlot({
+                    slot,
+                    sourceKind: 'history',
+                    sourceId: newest.id,
+                  });
+                  pickerSlot = null;
+                  flashStatus(`新截图已自动载入${slot === 'left' ? '图 A' : '图 B'}`);
+                } catch (err) {
+                  flashStatus(`自动载入新截图失败：${String(err)}`);
+                }
               }
             }
-          }
-        })();
-      });
-      if (disposed) {
-        fn1();
-        fn2();
-      } else {
-        unlistenCompare = fn1;
-        unlistenHistory = fn2;
+          })();
+        }),
+        subscribeEvent<unknown>('pins-updated', () => {
+          if (!disposed) void loadPickerSources();
+        }),
+        subscribeEvent<unknown>('split-dock-updated', () => {
+          if (!disposed) void loadPickerSources();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
       }
     })();
+
+    const onWindowFocus = () => {
+      if (!pendingCaptureSlot) return;
+      if (pendingFocusTimer) clearTimeout(pendingFocusTimer);
+      pendingFocusTimer = setTimeout(() => {
+        pendingCaptureSlot = null;
+        preCaptureHistoryTopId = null;
+        pendingFocusTimer = null;
+      }, 450);
+    };
 
     if (typeof ResizeObserver !== 'undefined' && stageEl) {
       resizeObs = new ResizeObserver(() => {
@@ -304,14 +323,16 @@
     };
     window.addEventListener('mousemove', onWindowMove);
     window.addEventListener('mouseup', onWindowUp);
+    window.addEventListener('focus', onWindowFocus);
 
     return () => {
       disposed = true;
       window.removeEventListener('mousemove', onWindowMove);
       window.removeEventListener('mouseup', onWindowUp);
+      window.removeEventListener('focus', onWindowFocus);
+      if (pendingFocusTimer) clearTimeout(pendingFocusTimer);
       if (resizeObs) resizeObs.disconnect();
-      if (unlistenCompare) unlistenCompare();
-      if (unlistenHistory) unlistenHistory();
+      for (const fn of unlisteners) fn();
       if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
@@ -330,10 +351,17 @@
       pickerSlot = null;
       return;
     }
-    if (mode === 'curtain' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    if (
+      mode === 'curtain' &&
+      (e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown')
+    ) {
       e.preventDefault();
       const step = e.shiftKey ? 5 : 1;
-      curtainPercent = clampCurtainPercent(curtainPercent + (e.key === 'ArrowRight' ? step : -step));
+      const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? step : -step;
+      curtainPercent = clampCurtainPercent(curtainPercent + delta);
     } else if (e.key === '0') {
       fitZoomToStage();
     } else if (e.key === '1') {
@@ -479,25 +507,43 @@
     } else if (mode === 'side_by_side') {
       const gap = 12;
       const headH = 34;
+      const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
+      const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
       if (sideHorizontal) {
-        canvas.width = a.naturalWidth + b.naturalWidth + gap;
-        canvas.height = Math.max(a.naturalHeight, b.naturalHeight) + headH;
+        canvas.width = a.naturalWidth + drawBW + gap;
+        canvas.height = Math.max(a.naturalHeight, drawBH) + headH;
         ctx.fillStyle = '#0F172A';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(a, 0, headH);
-        ctx.drawImage(b, a.naturalWidth + gap, headH);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(a.naturalWidth + gap, headH, drawBW, Math.max(a.naturalHeight, drawBH));
+        ctx.clip();
+        ctx.drawImage(b, a.naturalWidth + gap + rightOffsetX, headH + rightOffsetY, drawBW, drawBH);
+        ctx.restore();
         ctx.fillStyle = '#38BDF8';
         ctx.font = 'bold 14px sans-serif';
         ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
         ctx.fillStyle = '#34D399';
         ctx.fillText(`B · ${session.right?.label ?? '对比图'}`, a.naturalWidth + gap + 12, 22);
       } else {
-        canvas.width = Math.max(a.naturalWidth, b.naturalWidth);
-        canvas.height = a.naturalHeight + b.naturalHeight + gap + headH * 2;
+        canvas.width = Math.max(a.naturalWidth, drawBW);
+        canvas.height = a.naturalHeight + drawBH + gap + headH * 2;
         ctx.fillStyle = '#0F172A';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(a, 0, headH);
-        ctx.drawImage(b, 0, headH + a.naturalHeight + gap + headH);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, headH + a.naturalHeight + gap + headH, canvas.width, drawBH);
+        ctx.clip();
+        ctx.drawImage(
+          b,
+          rightOffsetX,
+          headH + a.naturalHeight + gap + headH + rightOffsetY,
+          drawBW,
+          drawBH
+        );
+        ctx.restore();
         ctx.fillStyle = '#38BDF8';
         ctx.font = 'bold 14px sans-serif';
         ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
@@ -1039,6 +1085,8 @@
                 alt={session.right.label}
                 class="compare-img"
                 class:pixelated={zoom >= 2}
+                style:width={stretchMatchB && session.left ? `${session.left.width}px` : undefined}
+                style:height={stretchMatchB && session.left ? `${session.left.height}px` : undefined}
                 draggable="false"
               />
             </div>
@@ -1048,12 +1096,16 @@
     {:else if mode === 'diff'}
       <div
         class="overlay-stack"
+        style:width={`${baseW}px`}
+        style:height={`${baseH}px`}
         style:transform={`translate(${panX}px, ${panY}px) scale(${zoom})`}
       >
         <canvas
           bind:this={diffCanvasEl}
           class="diff-canvas"
           class:pixelated={zoom >= 2}
+          style:width={`${baseW}px`}
+          style:height={`${baseH}px`}
         ></canvas>
       </div>
     {:else}

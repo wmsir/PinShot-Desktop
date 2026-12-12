@@ -17,7 +17,9 @@ pub use native_engine::{
     compute_effective_gif_fps, compute_pcm16_bytes_rms_level, compute_pcm16_rms_level,
     convert_video_segment_to_gif_native, convert_video_to_gif_native, extract_cover_rgba_native,
     list_audio_input_devices_native, mix_pcm16_stereo_buffers, probe_video_native,
-    start_native_video_recording, start_region_gif_recording, transcode_mp4_native,
+    resample_pcm16_stereo_bytes_speed, resample_pcm16_stereo_speed,
+    start_native_video_recording, start_native_video_recording_on_display,
+    start_region_gif_recording, transcode_mp4_native, trim_and_speed_mp4_native,
     ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult, VideoProbeInfo,
 };
 pub use presets::{
@@ -75,6 +77,15 @@ impl MediaEngineManager {
         output_path: PathBuf,
     ) -> MediaResult<ActiveVideoRecorder> {
         start_native_video_recording(config, output_path)
+    }
+
+    pub fn start_video_recording_on_display(
+        &self,
+        config: RecordingConfig,
+        explicit_display_id: Option<u32>,
+        output_path: PathBuf,
+    ) -> MediaResult<ActiveVideoRecorder> {
+        start_native_video_recording_on_display(config, explicit_display_id, output_path)
     }
 
     pub fn start_gif_recording(
@@ -163,7 +174,21 @@ impl MediaEngineManager {
         speed_factor: f64,
         has_audio: bool,
     ) -> MediaResult<PathBuf> {
-        self.ffmpeg
-            .trim_and_speed_video(input_path, output_path, start_sec, end_sec, speed_factor, has_audio)
+        if self.ffmpeg.is_verified_fast() {
+            match self.ffmpeg.trim_and_speed_video(
+                input_path,
+                output_path,
+                start_sec,
+                end_sec,
+                speed_factor,
+                has_audio,
+            ) {
+                Ok(out) => return Ok(out),
+                Err(_) => {
+                    // Fall back seamlessly to OS-native hardware trim/speed when FFmpeg invocation fails
+                }
+            }
+        }
+        trim_and_speed_mp4_native(input_path, output_path, start_sec, end_sec, speed_factor)
     }
 }

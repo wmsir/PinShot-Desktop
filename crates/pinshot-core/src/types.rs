@@ -1566,9 +1566,14 @@ pub struct StagingShelfItem {
     pub kind: String, // "image" | "video" | "text" | "file"
     pub title: String,
     pub subtitle: String,
+    pub preview_text: String,
     pub frame_id: String,
     pub file_path: String,
     pub text_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard_id: Option<String>,
     pub byte_size: u64,
     pub created_at: u64,
 }
@@ -2082,7 +2087,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.8.3");
+        assert_eq!(APP_VERSION, "1.8.4");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

@@ -5,6 +5,7 @@
     getAppSettings,
     getGifRecordingState,
     resolveSaveTargetPath,
+    setGifRecordingPaused,
     startWindowDragFromEvent,
     stopGifRecording,
     subscribeEvent,
@@ -28,17 +29,25 @@
 
   let busy = $state(false);
   let errorTip = $state('');
+  let autoStopTriggered = false;
 
   onMount(() => {
     let disposed = false;
     let timer: ReturnType<typeof setInterval> | null = null;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
 
     const refresh = async (): Promise<void> => {
       if (disposed) return;
       try {
         const next = await getGifRecordingState();
-        if (!disposed) gifState = next;
+        if (disposed) return;
+        gifState = next;
+        if (next.status === 'recording') {
+          autoStopTriggered = false;
+        } else if (next.status === 'encoding' && !busy && !autoStopTriggered) {
+          autoStopTriggered = true;
+          void handleStop();
+        }
       } catch {
         // Ignore poll error
       }
@@ -47,21 +56,26 @@
     void (async () => {
       await refresh();
       if (disposed) return;
-      const fn = await subscribeEvent('gif-bar-updated', () => {
-        if (!disposed) void refresh();
-      });
-      if (disposed) {
-        fn();
-        return;
+      const subs = await Promise.all([
+        subscribeEvent('gif-bar-updated', () => {
+          autoStopTriggered = false;
+          if (!disposed) void refresh();
+        }),
+        subscribeEvent('gif-bar-request-stop', () => {
+          if (!disposed) void handleStop();
+        }),
+      ]);
+      for (const fn of subs) {
+        if (disposed) fn();
+        else unlisteners.push(fn);
       }
-      unlisten = fn;
-      timer = setInterval(refresh, 350);
+      timer = setInterval(refresh, 250);
     })();
 
     return () => {
       disposed = true;
       if (timer) clearInterval(timer);
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   });
 
@@ -69,8 +83,12 @@
     if (busy) return;
     busy = true;
     errorTip = '';
+    let pausedForDialog = false;
     try {
       const st = await getAppSettings();
+      if (!st.autoSaveToDownloadDir) {
+        pausedForDialog = await setGifRecordingPaused(true).catch(() => false);
+      }
       const baseName = previewFilenameTemplate(st.filenameTemplate, 'gif');
       const targetPath = await resolveSaveTargetPath(
         st.autoSaveToDownloadDir,
@@ -79,11 +97,18 @@
         'GIF 动图'
       );
       if (targetPath === null) {
+        if (pausedForDialog) {
+          await setGifRecordingPaused(false).catch(() => {});
+        }
+        autoStopTriggered = false;
         busy = false;
         return;
       }
       await stopGifRecording(targetPath);
     } catch (err) {
+      if (pausedForDialog) {
+        await setGifRecordingPaused(false).catch(() => {});
+      }
       errorTip = String(err);
     } finally {
       busy = false;

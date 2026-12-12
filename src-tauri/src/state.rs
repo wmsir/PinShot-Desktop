@@ -894,6 +894,20 @@ impl AppState {
         {
             return false;
         }
+        if self
+            .staging_shelf
+            .lock()
+            .is_ok_and(|shelf| shelf.iter().any(|it| it.frame_id == fid))
+        {
+            return false;
+        }
+        if self
+            .active_video_export
+            .lock()
+            .is_ok_and(|vid| vid.as_ref().is_some_and(|v| v.cover_frame_id == fid))
+        {
+            return false;
+        }
         if let Ok(mut frames) = self.frames.lock() {
             let existed = frames.get(fid).is_some();
             frames.remove(fid);
@@ -1004,6 +1018,31 @@ impl AppState {
     pub fn flush_pending_persistence(&self) {
         self.history_writer.flush_now();
         self.clipboard_writer.flush_now();
+    }
+
+    /// Gracefully finalizes any active MP4 recording (writing valid `moov` trailers) and cancels
+    /// active GIF / scroll sessions before process exit so no corrupt media files remain on disk.
+    pub fn finalize_active_media_on_exit(&self) {
+        self.stop_recording_vu_emitter();
+        if let Some(rec) = self
+            .video_recorder
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            let _ = rec.stop();
+        }
+        if let Some(gif) = self.gif_recorder.lock().ok().and_then(|mut g| g.take()) {
+            gif.cancel();
+        }
+        if let Some(scroll) = self
+            .scroll_session
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            scroll.cancel();
+        }
     }
 
     pub fn set_background_ocr_sender(&self, tx: SyncSender<BgOcrJob>) {
@@ -1350,6 +1389,7 @@ impl AppState {
                 if let Some(thumb) = &removed.thumbnail_path {
                     let _ = fs::remove_file(thumb);
                 }
+                self.remove_cached_thumbnail(&removed.id);
             }
         }
         let snapshot = guard.clone();
@@ -1665,7 +1705,40 @@ impl AppState {
                 }
             }
         }
+        if let Ok(shelf) = self.staging_shelf.lock() {
+            for item in shelf.iter() {
+                if !item.file_path.is_empty() {
+                    live_paths.insert(item.file_path.clone());
+                }
+            }
+        }
+        if let Ok(active_vid) = self.active_video_export.lock() {
+            if let Some(sess) = active_vid.as_ref() {
+                if !sess.video_path.is_empty() {
+                    live_paths.insert(sess.video_path.clone());
+                }
+                if !sess.cover_path.is_empty() {
+                    live_paths.insert(sess.cover_path.clone());
+                }
+            }
+        }
+        if let Ok(rs) = self.recording_state.lock() {
+            if !rs.output_file_path.is_empty() {
+                live_paths.insert(rs.output_file_path.clone());
+            }
+        }
+        if let Ok(gs) = self.gif_state.lock() {
+            if !gs.output_path.is_empty() {
+                live_paths.insert(gs.output_path.clone());
+            }
+        }
+        if let Ok(rec) = self.gif_recorder.lock() {
+            if let Some(r) = rec.as_ref() {
+                live_paths.insert(r.output_path().to_string_lossy().into_owned());
+            }
+        }
         let mut removed = 0u32;
+        let now_sys = std::time::SystemTime::now();
         for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp", "clipboard"] {
             let dir = self.app_data_dir.join(sub);
             if let Ok(entries) = fs::read_dir(dir) {
@@ -1673,9 +1746,18 @@ impl AppState {
                     let p = entry.path();
                     if p.is_file() {
                         let s = p.to_string_lossy().into_owned();
-                        if (sub == "transcode_tmp" || !live_paths.contains(&s))
-                            && fs::remove_file(&p).is_ok()
-                        {
+                        let should_remove = if sub == "transcode_tmp" {
+                            // Protect active in-flight transcodes (< 30 min old)
+                            entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|mt| now_sys.duration_since(mt).ok())
+                                .is_some_and(|age| age > Duration::from_secs(30 * 60))
+                        } else {
+                            !live_paths.contains(&s)
+                        };
+                        if should_remove && fs::remove_file(&p).is_ok() {
                             removed = removed.saturating_add(1);
                         }
                     }

@@ -49,9 +49,9 @@
     onScanQr: () => void;
     onToggleBeautify: () => void;
     onOcr: () => void;
-    onStartScroll: () => void;
-    onStartGif: () => void;
-    onStartRecord: () => void;
+    onStartScroll?: () => void;
+    onStartGif?: () => void;
+    onStartRecord?: () => void;
     onUpload?: () => void;
     onDock?: () => void;
     onPin: () => void;
@@ -123,12 +123,14 @@
 
   const ESTIMATED_W = 970;
   const ESTIMATED_H = 82;
+  let measuredW = $state(0);
+  let measuredH = $state(0);
 
   const placement = $derived(
     computeFloatingToolbarPosition(
       selection,
-      ESTIMATED_W,
-      ESTIMATED_H,
+      measuredW > 0 ? measuredW : ESTIMATED_W,
+      measuredH > 0 ? measuredH : ESTIMATED_H,
       viewportWidth,
       viewportHeight
     )
@@ -139,6 +141,8 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="toolbar hud-glass"
+  bind:clientWidth={measuredW}
+  bind:clientHeight={measuredH}
   style:left="{placement.x}px"
   style:top="{placement.y}px"
   role="toolbar"
@@ -255,41 +259,47 @@
         {#if !isPro}<span class="pill-pro">PRO</span>{/if}
       </button>
 
-      <button
-        type="button"
-        class="pill-btn"
-        disabled={busy}
-        title="对当前选区启动滚动长截图"
-        aria-label="开始滚动长截图"
-        onclick={onStartScroll}
-      >
-        <span>长截图</span>
-        {#if !isPro}<span class="pill-pro">PRO</span>{/if}
-      </button>
+      {#if onStartScroll}
+        <button
+          type="button"
+          class="pill-btn"
+          disabled={busy}
+          title="对当前选区启动滚动长截图"
+          aria-label="开始滚动长截图"
+          onclick={onStartScroll}
+        >
+          <span>长截图</span>
+          {#if !isPro}<span class="pill-pro">PRO</span>{/if}
+        </button>
+      {/if}
 
-      <button
-        type="button"
-        class="pill-btn"
-        disabled={busy}
-        title="对当前选区录制 GIF 动图"
-        aria-label="开始选区 GIF 录制"
-        onclick={onStartGif}
-      >
-        <span>GIF</span>
-        {#if !isPro}<span class="pill-pro">PRO</span>{/if}
-      </button>
+      {#if onStartGif}
+        <button
+          type="button"
+          class="pill-btn"
+          disabled={busy}
+          title="对当前选区录制 GIF 动图"
+          aria-label="开始选区 GIF 录制"
+          onclick={onStartGif}
+        >
+          <span>GIF</span>
+          {#if !isPro}<span class="pill-pro">PRO</span>{/if}
+        </button>
+      {/if}
 
-      <button
-        type="button"
-        class="pill-btn"
-        disabled={busy}
-        title="对当前选区硬件录屏 MP4"
-        aria-label="开始选区 MP4 录屏"
-        onclick={onStartRecord}
-      >
-        <span>录屏</span>
-        {#if !isPro}<span class="pill-pro">PRO</span>{/if}
-      </button>
+      {#if onStartRecord}
+        <button
+          type="button"
+          class="pill-btn"
+          disabled={busy}
+          title="对当前选区硬件录屏 MP4"
+          aria-label="开始选区 MP4 录屏"
+          onclick={onStartRecord}
+        >
+          <span>录屏</span>
+          {#if !isPro}<span class="pill-pro">PRO</span>{/if}
+        </button>
+      {/if}
     </div>
   </div>
 

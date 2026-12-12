@@ -365,6 +365,11 @@ runSection('b', 'tauri.conf.json, capabilities/default.json, version parity & ic
         'ocr-result',
         'paywall',
         'toast',
+        'clipboard-popup',
+        'teleprompter',
+        'sop-bar',
+        'split-dock',
+        'split-compare',
       ];
       for (const lbl of requiredWinLabels) {
         if (!wins.includes(lbl) && !wins.includes('*')) {
@@ -376,6 +381,31 @@ runSection('b', 'tauri.conf.json, capabilities/default.json, version parity & ic
       }
     } catch (e) {
       addError(capPath, 1, 'capabilities-json', `Invalid JSON in capabilities/default.json: ${e.message}`);
+    }
+  }
+
+  // Verify StagingShelfItem DTO parity between Rust (pinshot-core) and TypeScript (ui/src/lib/types.ts)
+  const rustTypesPath = path.join(ROOT, 'crates/pinshot-core/src/types.rs');
+  const tsTypesPath = path.join(ROOT, 'ui/src/lib/types.ts');
+  if (fs.existsSync(rustTypesPath) && fs.existsSync(tsTypesPath)) {
+    const rustSrc = readUtf8(rustTypesPath);
+    const tsSrc = readUtf8(tsTypesPath);
+    const rustBlock = rustSrc.match(/pub struct StagingShelfItem\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    const tsBlock = tsSrc.match(/export interface StagingShelfItem\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    for (const [rustField, tsField] of [
+      ['preview_text', 'previewText'],
+      ['history_id', 'historyId'],
+      ['clipboard_id', 'clipboardId'],
+      ['frame_id', 'frameId'],
+      ['file_path', 'filePath'],
+      ['text_content', 'textContent'],
+    ]) {
+      if (!rustBlock.includes(`pub ${rustField}:`)) {
+        addError(rustTypesPath, 1, 'staging-shelf-dto-rust', `Rust StagingShelfItem missing field "${rustField}"`);
+      }
+      if (!tsBlock.includes(`${tsField}`)) {
+        addError(tsTypesPath, 1, 'staging-shelf-dto-ts', `TS StagingShelfItem missing field "${tsField}"`);
+      }
     }
   }
 });

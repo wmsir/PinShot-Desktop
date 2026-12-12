@@ -19,6 +19,7 @@ import {
   MS_PER_DAY,
   ORDER_EXPIRY_MS,
   PRODUCT_ID_ALL_LIFETIME,
+  PRODUCT_ID_ALL_YEARLY,
   PRODUCT_ID_LIFETIME,
   PRODUCT_ID_YEARLY,
   SERVER_VERSION,
@@ -84,6 +85,8 @@ async function startTestServer(options = {}) {
     seed,
     adminToken: options.adminToken ?? ADMIN_TOKEN,
     paymentWebhookSecret: options.paymentWebhookSecret ?? WEBHOOK_SECRET,
+    huaweiIapPublicKeyPem: options.huaweiIapPublicKeyPem ?? '',
+    huaweiIapBridgeSecret: options.huaweiIapBridgeSecret ?? '',
     storePath,
     now: options.now,
     authIssuer: options.authIssuer ?? TEST_ISSUER,
@@ -234,7 +237,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.8.3');
+    assert.equal(health.json.version, '1.8.4');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -697,9 +700,11 @@ test('Webhook HMAC paid & refund auto-revoke, standalone claim-code anti-hijack,
   const baseTime = 1_765_000_000_000;
   const clockMs = baseTime;
   const rsaKey = createTestRsaKey('fwpt-wh');
+  const huaweiPubPem = rsaKey.publicKey.export({ format: 'pem', type: 'spki' }).toString();
   const srv = await startTestServer({
     now: () => clockMs,
     authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+    huaweiIapPublicKeyPem: huaweiPubPem,
     disableRateLimit: false,
     rateLimits: { generalPerMin: 50, sensitivePerMin: 20 },
   });
@@ -802,6 +807,30 @@ test('Webhook HMAC paid & refund auto-revoke, standalone claim-code anti-hijack,
     assert.equal(hwOnly.json.crossPlatformGranted, false);
     assert.equal(hwOnly.json.scope, 'harmony_iap_only');
 
+    // Forged unsigned all_platforms Huawei IAP request MUST be rejected with 401
+    const forgedHwAll = await srv.requestJson(
+      'POST',
+      '/api/v1/iap/huawei/sync',
+      {
+        purchaseToken: 'hw-forged-unsigned-token-999',
+        productId: PRODUCT_ID_ALL_LIFETIME,
+        orderId: 'HW-ORD-FORGED',
+      },
+      { Authorization: `Bearer ${bobJwt}` }
+    );
+    assert.equal(forgedHwAll.status, 401);
+    assert.equal(forgedHwAll.json.errorCode, 'INVALID_IAP_SIGNATURE');
+
+    const hwSignedData = JSON.stringify({
+      purchaseToken: 'hw-secret-purchase-token-all-002',
+      productId: PRODUCT_ID_ALL_LIFETIME,
+      orderId: 'HW-ORD-1002',
+      purchaseState: 0,
+    });
+    const hwSignedSig = crypto
+      .sign('RSA-SHA256', Buffer.from(hwSignedData, 'utf8'), rsaKey.privateKey)
+      .toString('base64');
+
     const hwAll = await srv.requestJson(
       'POST',
       '/api/v1/iap/huawei/sync',
@@ -809,6 +838,8 @@ test('Webhook HMAC paid & refund auto-revoke, standalone claim-code anti-hijack,
         purchaseToken: 'hw-secret-purchase-token-all-002',
         productId: PRODUCT_ID_ALL_LIFETIME,
         orderId: 'HW-ORD-1002',
+        inAppPurchaseData: hwSignedData,
+        inAppDataSignature: hwSignedSig,
       },
       { Authorization: `Bearer ${bobJwt}` }
     );
@@ -816,6 +847,34 @@ test('Webhook HMAC paid & refund auto-revoke, standalone claim-code anti-hijack,
     assert.equal(hwAll.json.crossPlatformGranted, true);
     assert.equal(hwAll.json.license.maxDevices, 5);
     assert.equal(hwAll.json.license.planScope, 'all_platforms');
+
+    // Yearly SKU cannot be escalated via caller-supplied tier or expiresAt
+    const hwYearlyData = JSON.stringify({
+      purchaseToken: 'hw-secret-purchase-token-yearly-003',
+      productId: PRODUCT_ID_ALL_YEARLY,
+      orderId: 'HW-ORD-1003',
+      purchaseState: 0,
+    });
+    const hwYearlySig = crypto
+      .sign('RSA-SHA256', Buffer.from(hwYearlyData, 'utf8'), rsaKey.privateKey)
+      .toString('base64');
+    const hwYearly = await srv.requestJson(
+      'POST',
+      '/api/v1/iap/huawei/sync',
+      {
+        purchaseToken: 'hw-secret-purchase-token-yearly-003',
+        productId: PRODUCT_ID_ALL_YEARLY,
+        orderId: 'HW-ORD-1003',
+        tier: 'pro_lifetime',
+        expiresAt: clockMs + 50_000 * MS_PER_DAY,
+        inAppPurchaseData: hwYearlyData,
+        inAppDataSignature: hwYearlySig,
+      },
+      { Authorization: `Bearer ${bobJwt}` }
+    );
+    assert.equal(hwYearly.status, 200);
+    assert.equal(hwYearly.json.license.tier, 'pro_yearly');
+    assert.equal(hwYearly.json.license.expiresAt, clockMs + YEAR_DURATION_DAYS * MS_PER_DAY);
 
     // Ensure raw Huawei purchaseToken NEVER hits disk
     const rawDisk = fs.readFileSync(srv.storePath, 'utf8');
@@ -1222,7 +1281,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.8.3');
+    assert.equal(okOneId.json.serverVersion, '1.8.4');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -2254,5 +2313,113 @@ test('v1.4.0 Path 2 Account claim-code stacking (1y + 2y -> auto-permanent) & Pa
     assert.deepEqual(rec.contributions, []);
   } finally {
     await legacySrv.close();
+  }
+});
+
+test('v1.8.4 security: unconfigured Huawei IAP verifier rejects with 503 and merged license unbind resolves cleanly for admin & account', async () => {
+  const clockMs = 1_766_000_000_000;
+  const rsaKey = createTestRsaKey('fwpt-sec-184');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+  });
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  const userJwt = signTestOneIdJwt(rsaKey, { sub: 'usr_merge_unbind', email: 'merge@fwpt.cn', _nowMs: clockMs });
+
+  try {
+    // 1. Without PINSHOT_HUAWEI_IAP_PUBLIC_KEY_PEM / BRIDGE_SECRET, cross-platform IAP sync fails closed (503)
+    const noVerifierRes = await srv.requestJson(
+      'POST',
+      '/api/v1/iap/huawei/sync',
+      {
+        purchaseToken: 'arbitrary-token-should-fail-closed',
+        productId: PRODUCT_ID_ALL_LIFETIME,
+        orderId: 'HW-NO-CONF',
+      },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(noVerifierRes.status, 503);
+    assert.equal(noVerifierRes.json.errorCode, 'IAP_VERIFIER_NOT_CONFIGURED');
+    assert.equal(srv.app.store.size(), 0);
+
+    // 2. Issue two yearly codes, claim both onto the same account so code2 merges into code1, bind 2 devices
+    const issue1 = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { tier: 'pro_yearly', durationYears: 1 },
+      adminHeaders
+    );
+    assert.equal(issue1.status, 201);
+    const issue2 = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { tier: 'pro_yearly', durationYears: 1 },
+      adminHeaders
+    );
+    assert.equal(issue2.status, 201);
+
+    const claim1 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: issue1.json.licenseCode },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(claim1.status, 200);
+    const primaryLicId = claim1.json.license.licenseId;
+
+    const claim2 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: issue2.json.licenseCode },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(claim2.status, 200);
+    const mergedLicId = issue2.json.licenseId;
+    assert.equal(srv.app.store.getById(mergedLicId)?.status, 'merged');
+    assert.equal(srv.app.store.getById(mergedLicId)?.mergedIntoLicenseId, primaryLicId);
+
+    const actA = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'dev-merge-a', deviceName: 'PC-A' },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(actA.status, 200);
+    const actB = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: 'dev-merge-b', deviceName: 'PC-B' },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(actB.status, 200);
+
+    const primaryRec = srv.app.store.getById(primaryLicId);
+    assert.equal(primaryRec.activeDevices.length, 2);
+    const hashA = primaryRec.activeDevices[0].deviceIdHash;
+    const hashB = primaryRec.activeDevices[1].deviceIdHash;
+
+    // 3. Admin unbind via merged licenseId must NOT throw 500 TypeError
+    const adminUnbind = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/devices/unbind',
+      { licenseId: mergedLicId, deviceIdHash: hashA },
+      adminHeaders
+    );
+    assert.equal(adminUnbind.status, 200);
+    assert.equal(adminUnbind.json.ok, true);
+
+    // 4. Account unbind via merged licenseId must follow merge pointer cleanly
+    const acctUnbind = await srv.requestJson(
+      'POST',
+      '/api/v1/account/unbind-device',
+      { licenseId: mergedLicId, deviceIdHash: hashB },
+      { Authorization: `Bearer ${userJwt}` }
+    );
+    assert.equal(acctUnbind.status, 200);
+    assert.equal(acctUnbind.json.removed, true);
+    assert.equal(acctUnbind.json.licenseId, primaryLicId);
+    assert.equal(srv.app.store.getById(primaryLicId).activeDevices.length, 0);
+  } finally {
+    await srv.close();
   }
 });

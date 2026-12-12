@@ -219,8 +219,17 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
             HotkeyAction::GifCapture => {
                 let is_gif_recording = state.gif_recorder.lock().is_ok_and(|g| g.is_some());
                 if is_gif_recording {
-                    let _ =
-                        commands::media::stop_gif_recording(app_owned.clone(), state, None).await;
+                    let auto_save = state
+                        .settings
+                        .lock()
+                        .map(|s| s.auto_save_to_download_dir)
+                        .unwrap_or(false);
+                    if auto_save {
+                        let _ =
+                            commands::media::stop_gif_recording(app_owned.clone(), state, None).await;
+                    } else {
+                        let _ = app_owned.emit("gif-bar-request-stop", true);
+                    }
                 } else {
                     let _ = commands::capture::start_capture(
                         app_owned.clone(),
@@ -543,7 +552,13 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_qr" => dispatch_hotkey_action(handle, HotkeyAction::QrScan),
             "tray_clear_ct" => dispatch_hotkey_action(handle, HotkeyAction::ToggleClickThrough),
             "tray_show" => windows::show_main_window(handle),
-            "tray_quit" => handle.exit(0),
+            "tray_quit" => {
+                if let Some(st) = handle.try_state::<AppState>() {
+                    st.finalize_active_media_on_exit();
+                    st.flush_pending_persistence();
+                }
+                handle.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -947,6 +962,7 @@ pub fn run() {
                     let _ = windows::prewarm_scroll_hud_window(&h);
                     let _ = windows::prewarm_recording_border_window(&h);
                     let _ = windows::prewarm_recorder_bar_window(&h);
+                    let _ = windows::prewarm_gif_bar_window(&h);
                 });
             });
             commands::tools::spawn_background_ocr_worker(app.handle().clone());
@@ -1055,6 +1071,30 @@ pub fn run() {
                                 .await;
                         }
                     });
+                } else if label == windows::WINDOW_GIF_BAR {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app_owned = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_owned.state::<AppState>();
+                        let active = st.gif_recorder.lock().is_ok_and(|g| g.is_some());
+                        if active {
+                            let _ = commands::media::cancel_gif_recording(app_owned.clone(), st)
+                                .await;
+                        }
+                    });
+                } else if label == windows::WINDOW_SCROLL_HUD {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app_owned = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_owned.state::<AppState>();
+                        let active = st.scroll_session.lock().is_ok_and(|g| g.is_some());
+                        if active {
+                            let _ = commands::media::cancel_scroll_capture(app_owned.clone(), st)
+                                .await;
+                        }
+                    });
                 }
             }
             WindowEvent::Destroyed => {
@@ -1157,6 +1197,8 @@ pub fn run() {
             commands::pin::re_annotate_pin,
             commands::pin::save_pin_image,
             commands::pin::copy_pin_image,
+            commands::pin::ocr_pin_image,
+            commands::pin::scan_qr_on_pin,
             commands::pin::list_pin_groups,
             commands::pin::create_pin_group,
             commands::pin::assign_pin_to_group,
@@ -1203,6 +1245,7 @@ pub fn run() {
             commands::media::finish_scroll_capture,
             commands::media::cancel_scroll_capture,
             commands::media::start_gif_recording,
+            commands::media::set_gif_recording_paused,
             commands::media::get_gif_recording_state,
             commands::media::stop_gif_recording,
             commands::media::cancel_gif_recording,
@@ -1356,6 +1399,7 @@ pub fn run() {
                 let _ = pinshot_platform::release_split_dock_work_area();
                 let _ = pinshot_platform::restore_fitted_external_window();
                 if let Some(st) = app.try_state::<AppState>() {
+                    st.finalize_active_media_on_exit();
                     st.flush_pending_persistence();
                 }
             }

@@ -197,6 +197,10 @@ describe('api.ts contract & UI compliance', () => {
     // v1.8.2 SOP Undo & Live Window/Screen Mode Toggle
     expect(invoked).toContain('undo_last_sop_step');
     expect(invoked).toContain('set_sop_capture_active_window');
+    // v1.8.4 Zero-FFmpeg Video Trim/Speed, GIF Pause-Before-Save & Transformed Pin OCR/QR
+    expect(invoked).toContain('set_gif_recording_paused');
+    expect(invoked).toContain('ocr_pin_image');
+    expect(invoked).toContain('scan_qr_on_pin');
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -254,7 +258,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.3');
+    expect(APP_VERSION).toBe('1.8.4');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -263,8 +267,13 @@ describe('api.ts contract & UI compliance', () => {
     expect(videoPreviewSrc).toContain('transport-bar');
     expect(videoPreviewSrc).toContain('setFullscreen');
     expect(videoPreviewSrc).toContain('is-fullscreen');
+    expect(videoPreviewSrc).toContain("'long_image'");
     expect(videoPreviewSrc).not.toContain('max-height: 52vh');
     expect(videoPreviewSrc).not.toMatch(/<video[\s\S]*?\bcontrols\b/);
+    expect(videoPreviewSrc).not.toContain('disabled={Boolean(busyLabel) || !ffmpegReady}\n              aria-label="使用可选 FFmpeg 插件精准裁剪');
+
+    const toolbarSrc = readFileSync(resolve(__dirname, '../../components/FloatingToolbar.svelte'), 'utf8');
+    expect(toolbarSrc).toContain('bind:clientHeight={measuredH}');
 
     const typesSrc = readFileSync(resolve(__dirname, '../types.ts'), 'utf8');
     expect(typesSrc).toContain('recordCountdownSeconds: 0');

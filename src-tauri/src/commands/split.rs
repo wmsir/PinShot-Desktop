@@ -25,9 +25,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
     let displays = list_displays().unwrap_or_default();
-    if let Some(found) = preferred_id
-        .filter(|&v| v > 0)
-        .and_then(|id| displays.iter().find(|d| d.display_id == id))
+    if let Some(found) =
+        preferred_id.and_then(|id| displays.iter().find(|d| d.display_id == id))
     {
         return found.clone();
     }
@@ -49,10 +48,14 @@ fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
         })
 }
 
-fn persist_split_dock_config(state: &AppState, cfg: SplitDockConfig) {
-    if let Ok(mut settings) = state.settings.lock() {
+fn persist_split_dock_config(app: &AppHandle, state: &AppState, cfg: SplitDockConfig) {
+    let updated = state.settings.lock().ok().map(|mut settings| {
         settings.split_dock_config = cfg;
         state.persist_settings(&settings);
+        settings.clone()
+    });
+    if let Some(s) = updated {
+        let _ = app.emit("settings-updated", &s);
     }
 }
 
@@ -466,7 +469,7 @@ pub async fn open_or_toggle_split_dock(
                 exclude_from_capture: guard.exclude_from_capture,
             });
         }
-        if let Some(did) = display_id.filter(|&v| v > 0) {
+        if let Some(did) = display_id {
             guard.display_id = did;
         }
         if !guard.open {
@@ -480,7 +483,7 @@ pub async fn open_or_toggle_split_dock(
         }
     }
     if let Some(cfg) = cfg_to_save {
-        persist_split_dock_config(&state, cfg);
+        persist_split_dock_config(&app, &state, cfg);
     }
     apply_split_dock_window_and_work_area(&app, &state, true)
 }
@@ -550,7 +553,7 @@ pub async fn update_split_dock_layout(
         if let Some(ex) = exclude_from_capture {
             guard.exclude_from_capture = ex;
         }
-        if let Some(did) = display_id.filter(|&v| v > 0) {
+        if let Some(did) = display_id {
             guard.display_id = did;
         }
         SplitDockConfig {
@@ -560,7 +563,7 @@ pub async fn update_split_dock_layout(
             exclude_from_capture: guard.exclude_from_capture,
         }
     };
-    persist_split_dock_config(&state, cfg);
+    persist_split_dock_config(&app, &state, cfg);
     apply_split_dock_window_and_work_area(&app, &state, true)
 }
 
@@ -931,7 +934,7 @@ pub async fn pop_dock_item_to_pin(
         ));
     }
 
-    let popped = {
+    let (popped_idx, popped) = {
         let mut dock = state
             .split_dock
             .lock()
@@ -945,25 +948,37 @@ pub async fn pop_dock_item_to_pin(
         let updated = dock.clone();
         drop(dock);
         let _ = app.emit("split-dock-updated", &updated);
-        item
+        (idx, item)
     };
 
     let is_text = popped.kind == SplitDockItemKind::Text && !popped.text_content.trim().is_empty();
     let card_text = if is_text {
-        Some(popped.text_content)
+        Some(popped.text_content.clone())
     } else {
         None
     };
-    create_and_open_pin(
+    match create_and_open_pin(
         &app,
         &state,
-        popped.frame_id,
+        popped.frame_id.clone(),
         popped.width.max(1),
         popped.height.max(1),
         None,
         is_text,
         card_text,
-    )
+    ) {
+        Ok(meta) => Ok(meta),
+        Err(err) => {
+            if let Ok(mut dock) = state.split_dock.lock() {
+                let insert_at = popped_idx.min(dock.items.len());
+                dock.items.insert(insert_at, popped);
+                let restored = dock.clone();
+                drop(dock);
+                let _ = app.emit("split-dock-updated", &restored);
+            }
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1142,6 +1157,17 @@ pub async fn open_split_compare(
     let app_bg = app.clone();
     let updated = tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
         let st = app_bg.state::<AppState>();
+        let (existing_left_fid, existing_right_fid) = st
+            .split_compare
+            .lock()
+            .ok()
+            .map(|g| {
+                (
+                    g.left.as_ref().map(|s| s.frame_id.clone()),
+                    g.right.as_ref().map(|s| s.frame_id.clone()),
+                )
+            })
+            .unwrap_or((None, None));
         let mut left_slot = match left_source_kind.as_deref() {
             Some(k) if !k.trim().is_empty() => {
                 Some(load_image_slot_from_source(&st, k, left_source_id.as_deref())?)
@@ -1150,13 +1176,23 @@ pub async fn open_split_compare(
         };
         let mut right_slot = match right_source_kind.as_deref() {
             Some(k) if !k.trim().is_empty() => {
-                Some(load_image_slot_from_source(&st, k, right_source_id.as_deref())?)
+                match load_image_slot_from_source(&st, k, right_source_id.as_deref()) {
+                    Ok(slot) => Some(slot),
+                    Err(err) => {
+                        if let Some(ref l) = left_slot {
+                            let _ = st.release_frame_if_unreferenced(&l.frame_id);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             _ => None,
         };
 
-        // Smart auto-pairing: fill empty slot(s) from active pins, dock items, or recent history images
-        if left_slot.is_none() || right_slot.is_none() {
+        // Smart auto-pairing: only fill slot(s) that are empty both in this request AND in the existing compare session
+        let need_auto_left = left_slot.is_none() && existing_left_fid.is_none();
+        let need_auto_right = right_slot.is_none() && existing_right_fid.is_none();
+        if need_auto_left || need_auto_right {
             let mut candidates: Vec<(String, String)> = Vec::new();
             if let Ok(pins) = st.pins.lock() {
                 for p in pins.iter().rev() {
@@ -1181,7 +1217,9 @@ pub async fn open_split_compare(
             let skip_left = left_source_id.as_deref().unwrap_or("");
             let skip_right = right_source_id.as_deref().unwrap_or("");
             for (ck, cid) in candidates {
-                if left_slot.is_some() && right_slot.is_some() {
+                let still_need_left = need_auto_left && left_slot.is_none();
+                let still_need_right = need_auto_right && right_slot.is_none();
+                if !still_need_left && !still_need_right {
                     break;
                 }
                 if cid == skip_left || cid == skip_right {
@@ -1190,17 +1228,22 @@ pub async fn open_split_compare(
                 if let Ok(slot) = load_image_slot_from_source(&st, &ck, Some(&cid)) {
                     let dup_left = left_slot
                         .as_ref()
-                        .is_some_and(|l| l.frame_id == slot.frame_id);
+                        .is_some_and(|l| l.frame_id == slot.frame_id)
+                        || existing_left_fid.as_deref() == Some(slot.frame_id.as_str());
                     let dup_right = right_slot
                         .as_ref()
-                        .is_some_and(|r| r.frame_id == slot.frame_id);
+                        .is_some_and(|r| r.frame_id == slot.frame_id)
+                        || existing_right_fid.as_deref() == Some(slot.frame_id.as_str());
                     if dup_left || dup_right {
+                        let _ = st.release_frame_if_unreferenced(&slot.frame_id);
                         continue;
                     }
-                    if left_slot.is_none() {
+                    if still_need_left {
                         left_slot = Some(slot);
-                    } else if right_slot.is_none() {
+                    } else if still_need_right {
                         right_slot = Some(slot);
+                    } else {
+                        let _ = st.release_frame_if_unreferenced(&slot.frame_id);
                     }
                 }
             }

@@ -2,8 +2,10 @@
   import { onMount } from 'svelte';
   import {
     cancelScreenRecording,
+    closeTeleprompterWindow,
     getRecordingState,
     listDisplays,
+    openTeleprompterWithText,
     pauseOrResumeRecording,
     setRecordingMicMuted,
     startWindowDragFromEvent,
@@ -169,6 +171,22 @@
     }
   }
 
+  let teleprompterVisible = $state(false);
+
+  async function toggleTeleprompter(): Promise<void> {
+    try {
+      if (teleprompterVisible) {
+        await closeTeleprompterWindow();
+        teleprompterVisible = false;
+      } else {
+        await openTeleprompterWithText(null);
+        teleprompterVisible = true;
+      }
+    } catch (err) {
+      errorTip = String(err);
+    }
+  }
+
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -235,6 +253,16 @@
         {/each}
       </span>
     </span>
+
+    <button
+      type="button"
+      class="hud-btn"
+      title="呼出/隐藏录屏隐形提词器（仅自己可见，不录进视频，快捷键 Ctrl+Shift+P）"
+      aria-label="切换录屏隐形提词器"
+      onclick={() => void toggleTeleprompter()}
+    >
+      📜 提词
+    </button>
 
     <button
       type="button"

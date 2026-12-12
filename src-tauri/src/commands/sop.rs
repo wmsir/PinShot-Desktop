@@ -195,11 +195,23 @@ fn capture_and_record_sop_step(
     Ok((saved.id, step_title))
 }
 
-/// Immediately signals any running SOP click-watcher thread to stop without blocking the UI thread.
+/// Immediately signals any running SOP click-watcher thread to stop without blocking the UI thread,
+/// and cleans up any temporary step screenshots captured during the aborted session.
 pub fn abort_sop_recorder_nonblocking(app: &AppHandle, state: &AppState) {
     let taken = state.sop_recorder.lock().ok().and_then(|mut g| g.take());
-    if let Some(rec) = taken {
+    if let Some(mut rec) = taken {
         rec.stop_flag.store(true, Ordering::SeqCst);
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let final_st = rec.stop_and_join();
+            if !final_st.captured_history_ids.is_empty() {
+                let st = app_bg.state::<AppState>();
+                for hid in &final_st.captured_history_ids {
+                    let _ = st.remove_history_item_and_files(hid);
+                }
+                let _ = app_bg.emit("history-updated", true);
+            }
+        });
     }
     let _ = app.emit("sop-recorder-updated", &SopRecorderState::default());
 }
@@ -621,7 +633,18 @@ pub async fn cancel_sop_recording(
     windows::close_sop_bar_window(&app);
 
     if let Some(mut rec) = recorder_opt {
-        let _ = tauri::async_runtime::spawn_blocking(move || rec.stop_and_join()).await;
+        let app_bg = app.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let final_st = rec.stop_and_join();
+            if !final_st.captured_history_ids.is_empty() {
+                let st = app_bg.state::<AppState>();
+                for hid in &final_st.captured_history_ids {
+                    let _ = st.remove_history_item_and_files(hid);
+                }
+                let _ = app_bg.emit("history-updated", true);
+            }
+        })
+        .await;
     }
 
     windows::show_main_window(&app);

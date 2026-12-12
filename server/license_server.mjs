@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.8.3';
+export const SERVER_VERSION = '1.8.4';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -1605,6 +1605,12 @@ export function createLicenseServer(options = {}) {
 
   const adminToken = String(options.adminToken || '').trim();
   const paymentWebhookSecret = String(options.paymentWebhookSecret || '').trim();
+  const huaweiIapPublicKeyPem = String(
+    options.huaweiIapPublicKeyPem ?? process.env.PINSHOT_HUAWEI_IAP_PUBLIC_KEY_PEM ?? ''
+  ).trim();
+  const huaweiIapBridgeSecret = String(
+    options.huaweiIapBridgeSecret ?? process.env.PINSHOT_HUAWEI_IAP_BRIDGE_SECRET ?? ''
+  ).trim();
   const portalProfileUrl = String(
     options.portalProfileUrl ?? process.env.PINSHOT_PORTAL_PROFILE_URL ?? DEFAULT_PORTAL_PROFILE_URL
   ).trim();
@@ -2777,7 +2783,7 @@ export function createLicenseServer(options = {}) {
 
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
-        const record = store.getById(licenseId);
+        let record = store.getById(licenseId);
         // Follow merge pointer if caller deactivated using a merged licenseCode without licenseToken
         let mergeHops = 0;
         while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
@@ -3005,13 +3011,90 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      const isAllPlatformsSku =
+        productId === PRODUCT_ID_ALL_LIFETIME ||
+        productId === PRODUCT_ID_ALL_YEARLY ||
+        productId.includes('.all.');
+
+      let verifiedOrderId = orderId;
+      if (isAllPlatformsSku) {
+        if (productId !== PRODUCT_ID_ALL_LIFETIME && productId !== PRODUCT_ID_ALL_YEARLY) {
+          sendJson(req, res, 400, {
+            ok: false,
+            errorCode: 'UNSUPPORTED_IAP_PRODUCT',
+            error: '不支持的华为应用市场全平台商品标识',
+          });
+          return;
+        }
+        const adminAuthorized = isStaticAdminRequest(req);
+        const bridgeHmacOk =
+          !adminAuthorized &&
+          Boolean(huaweiIapBridgeSecret) &&
+          verifyWebhookHmacSignature(
+            rawBodyBuf,
+            req.headers['x-pinshot-huawei-signature'],
+            huaweiIapBridgeSecret
+          );
+
+        let rsaVerified = false;
+        if (!adminAuthorized && !bridgeHmacOk) {
+          if (!huaweiIapPublicKeyPem && !huaweiIapBridgeSecret) {
+            sendJson(req, res, 503, {
+              ok: false,
+              errorCode: 'IAP_VERIFIER_NOT_CONFIGURED',
+              error: '华为应用市场跨端凭证核验密钥尚未配置，暂不支持自助换取全平台授权',
+            });
+            return;
+          }
+          const inAppPurchaseData =
+            typeof body.inAppPurchaseData === 'string' ? body.inAppPurchaseData : '';
+          const inAppDataSignature = String(body.inAppDataSignature || '').trim();
+          if (huaweiIapPublicKeyPem && inAppPurchaseData && inAppDataSignature) {
+            try {
+              const sigBuf = Buffer.from(inAppDataSignature, 'base64');
+              const sigOk =
+                sigBuf.length > 0 &&
+                crypto.verify(
+                  'RSA-SHA256',
+                  Buffer.from(inAppPurchaseData, 'utf8'),
+                  huaweiIapPublicKeyPem,
+                  sigBuf
+                );
+              if (sigOk) {
+                const signedData = JSON.parse(inAppPurchaseData);
+                const signedToken = String(signedData?.purchaseToken || '').trim();
+                const signedProductId = String(signedData?.productId || '').trim();
+                const signedState =
+                  signedData?.purchaseState === undefined ? 0 : Number(signedData.purchaseState);
+                if (
+                  signedToken === purchaseToken &&
+                  signedProductId === productId &&
+                  signedState === 0
+                ) {
+                  rsaVerified = true;
+                  if (signedData?.orderId) {
+                    verifiedOrderId = String(signedData.orderId).trim();
+                  }
+                }
+              }
+            } catch {
+              rsaVerified = false;
+            }
+          }
+          if (!rsaVerified) {
+            sendJson(req, res, 401, {
+              ok: false,
+              errorCode: 'INVALID_IAP_SIGNATURE',
+              error: '华为应用市场购买凭证签名无效或未通过校验',
+            });
+            return;
+          }
+        }
+      }
+
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
         const tokenHash = sha256Hex(purchaseToken);
-        const isAllPlatformsSku =
-          productId === PRODUCT_ID_ALL_LIFETIME ||
-          productId === PRODUCT_ID_ALL_YEARLY ||
-          productId.includes('.all.');
 
         if (!isAllPlatformsSku) {
           return {
@@ -3021,7 +3104,7 @@ export function createLicenseServer(options = {}) {
               synced: true,
               crossPlatformGranted: false,
               scope: 'harmony_iap_only',
-              purchaseRefMasked: maskSensitiveId(orderId || purchaseToken),
+              purchaseRefMasked: maskSensitiveId(verifiedOrderId || purchaseToken),
               message:
                 '已登记华为应用市场鸿蒙端内购记录；鸿蒙单端内购遵循华为应用市场原生 IAP 规则，如需 Windows/macOS 桌面端授权请选择桌面版或全平台通享方案',
             },
@@ -3053,13 +3136,8 @@ export function createLicenseServer(options = {}) {
           };
         }
 
-        const tier =
-          normalizeTier(body.tier) ||
-          (productId.includes('yearly') ? 'pro_yearly' : 'pro_lifetime');
-        const expiresAt =
-          tier === 'pro_yearly'
-            ? Math.max(nowMs + 365 * MS_PER_DAY, Math.trunc(Number(body.expiresAt || 0)))
-            : 0;
+        const tier = productId === PRODUCT_ID_ALL_YEARLY ? 'pro_yearly' : 'pro_lifetime';
+        const expiresAt = tier === 'pro_yearly' ? nowMs + YEAR_DURATION_DAYS * MS_PER_DAY : 0;
         const licenseId = generateLicenseId(nowMs);
         const normCode = generateLicenseCode();
         const record = {
@@ -3082,7 +3160,19 @@ export function createLicenseServer(options = {}) {
           startOnFirstActivation: false,
           firstActivatedAt: tier === 'pro_yearly' ? nowMs : 0,
           mergedIntoLicenseId: '',
-          contributions: [],
+          contributions:
+            tier === 'pro_yearly'
+              ? [
+                  {
+                    id: licenseId,
+                    kind: 'order',
+                    years: 1,
+                    days: YEAR_DURATION_DAYS,
+                    addedAt: nowMs,
+                    status: 'active',
+                  },
+                ]
+              : [],
           maxDevices: 5,
           activeDevices: [],
           unbindHistory: [],
@@ -3090,7 +3180,7 @@ export function createLicenseServer(options = {}) {
           revokedAt: 0,
           revokedReason: '',
           licenseeHint: maskSensitiveId(user.email || user.name || user.sub),
-          orderRefMasked: maskSensitiveId(orderId || purchaseToken),
+          orderRefMasked: maskSensitiveId(verifiedOrderId || purchaseToken),
           orderId: '',
           huaweiPurchaseHash: tokenHash,
           updatedAt: nowMs,
@@ -3459,7 +3549,12 @@ export function createLicenseServer(options = {}) {
 
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
-        const record = store.getById(licenseId);
+        let record = store.getById(licenseId);
+        let mergeHops = 0;
+        while (record && record.status === 'merged' && record.mergedIntoLicenseId && mergeHops < 5) {
+          record = store.getById(record.mergedIntoLicenseId);
+          mergeHops++;
+        }
         if (!record) {
           return { statusCode: 404, body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权记录不存在' } };
         }

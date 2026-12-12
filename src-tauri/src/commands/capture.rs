@@ -10,8 +10,9 @@ use pinshot_core::{
 use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
     create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
-    inspect_ppocr_install, list_displays as platform_list_displays, list_visible_window_rects,
-    now_epoch_ms, sample_rgba_color, save_rgba_to_download_dir, warmup_ppocr_sessions, RgbaFrame,
+    get_cursor_position_physical, inspect_ppocr_install, list_displays as platform_list_displays,
+    list_visible_window_rects, now_epoch_ms, sample_rgba_color, save_rgba_to_download_dir,
+    select_display_for_cursor, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -277,8 +278,13 @@ pub async fn start_capture(
         available_displays,
     };
 
-    if let Ok(mut active) = state.active_capture.lock() {
-        *active = Some(session.clone());
+    let prev_cap_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
+    if let Some(old_fid) = prev_cap_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
     }
     if let Ok(mut preserved) = state.active_capture_preserved.lock() {
         *preserved = false;
@@ -394,8 +400,13 @@ pub async fn switch_capture_display(
         available_displays,
     };
 
-    if let Ok(mut active) = state.active_capture.lock() {
-        *active = Some(session.clone());
+    let prev_cap_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
+    if let Some(old_fid) = prev_cap_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
     }
     if let Ok(mut preserved) = state.active_capture_preserved.lock() {
         *preserved = false;
@@ -517,11 +528,19 @@ pub async fn open_frame_in_reannotate_overlay_async(
 ) -> Result<CaptureSessionData, String> {
     let w = frame.width;
     let h = frame.height;
+    let pin_anchor = source_pin_id.as_deref().and_then(|pid| {
+        state
+            .pins
+            .lock()
+            .ok()
+            .and_then(|pins| pins.iter().find(|p| p.pin_id == pid).map(|p| (p.x, p.y)))
+    });
     let display = tauri::async_runtime::spawn_blocking(move || {
         let displays = platform_list_displays().unwrap_or_default();
-        displays
-            .iter()
-            .find(|d| d.is_default)
+        let target_pt = pin_anchor.or_else(get_cursor_position_physical);
+        select_display_for_cursor(&displays, target_pt)
+            .and_then(|cid| displays.iter().find(|d| d.display_id == cid))
+            .or_else(|| displays.iter().find(|d| d.is_default))
             .or_else(|| displays.first())
             .cloned()
             .unwrap_or(DisplayTargetInfo {
@@ -565,8 +584,13 @@ pub async fn open_frame_in_reannotate_overlay_async(
         available_displays: Vec::new(),
     };
 
-    if let Ok(mut active) = state.active_capture.lock() {
-        *active = Some(session.clone());
+    let prev_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(session.clone()).map(|prev| prev.frame_id));
+    if let Some(old_fid) = prev_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
     }
     windows::show_overlay_for_display(app, &display, &session)?;
     Ok(session)
@@ -588,8 +612,13 @@ pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     if let Ok(mut preserved) = state.active_capture_preserved.lock() {
         *preserved = false;
     }
-    if let Ok(mut active) = state.active_capture.lock() {
-        *active = None;
+    let prev_fid = state
+        .active_capture
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|s| s.frame_id));
+    if let Some(old_fid) = prev_fid {
+        let _ = state.release_frame_if_unreferenced(&old_fid);
     }
     windows::hide_overlay_window(&app);
     Ok(())
@@ -1014,8 +1043,13 @@ async fn execute_capture_action(
             .map_err(|e| format!("复制剪贴板线程异常: {e}"))??;
 
             // Instant overlay dismiss before background history PNG encode & toast.
-            if let Ok(mut active) = state.active_capture.lock() {
-                *active = None;
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
@@ -1062,8 +1096,13 @@ async fn execute_capture_action(
             .map_err(|e| format!("保存截图线程异常: {e}"))??;
 
             // Instant overlay dismiss before background history PNG encode & toast.
-            if let Ok(mut active) = state.active_capture.lock() {
-                *active = None;
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
@@ -1103,8 +1142,20 @@ async fn execute_capture_action(
                     (*frame).clone(),
                 )?;
                 let updated_fid = meta.frame_id.clone();
-                if let Ok(mut active) = state.active_capture.lock() {
-                    *active = None;
+                if settings.auto_copy_after_capture {
+                    let frame_clip = Arc::clone(&frame);
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let _ = copy_rgba_to_clipboard(&frame_clip);
+                    })
+                    .await;
+                }
+                let done_cap_fid = state
+                    .active_capture
+                    .lock()
+                    .ok()
+                    .and_then(|mut active| active.take().map(|s| s.frame_id));
+                if let Some(old_fid) = done_cap_fid {
+                    let _ = state.release_frame_if_unreferenced(&old_fid);
                 }
                 windows::hide_overlay_window(&app);
                 spawn_post_capture_housekeeping(
@@ -1178,7 +1229,7 @@ async fn execute_capture_action(
                 let _ = entry.encoded_png();
             });
 
-            let meta = crate::commands::pin::create_and_open_pin(
+            let meta = match crate::commands::pin::create_and_open_pin(
                 &app,
                 state,
                 frame_id.clone(),
@@ -1187,9 +1238,27 @@ async fn execute_capture_action(
                 target_rect,
                 false,
                 None,
-            )?;
-            if let Ok(mut active) = state.active_capture.lock() {
-                *active = None;
+            ) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = state.release_frame_if_unreferenced(&frame_id);
+                    return Err(err);
+                }
+            };
+            if settings.auto_copy_after_capture {
+                let frame_clip = Arc::clone(&frame);
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = copy_rgba_to_clipboard(&frame_clip);
+                })
+                .await;
+            }
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
@@ -1229,8 +1298,13 @@ async fn execute_capture_action(
                 .first()
                 .map(|it| it.frame_id.clone())
                 .unwrap_or_default();
-            if let Ok(mut active) = state.active_capture.lock() {
-                *active = None;
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
             spawn_post_capture_housekeeping(
@@ -1305,11 +1379,23 @@ async fn execute_capture_action(
             .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
 
             let ocr_text = ocr.full_text.clone();
-            if let Ok(mut active) = state.active_ocr.lock() {
-                *active = Some(ocr);
+            let prev_ocr_fid = state
+                .active_ocr
+                .lock()
+                .ok()
+                .and_then(|mut active| active.replace(ocr).map(|o| o.source_frame_id));
+            if let Some(old_ocr_fid) = prev_ocr_fid {
+                if old_ocr_fid != frame_id {
+                    let _ = state.release_frame_if_unreferenced(&old_ocr_fid);
+                }
             }
-            if let Ok(mut active) = state.active_capture.lock() {
-                *active = None;
+            let done_cap_fid = state
+                .active_capture
+                .lock()
+                .ok()
+                .and_then(|mut active| active.take().map(|s| s.frame_id));
+            if let Some(old_fid) = done_cap_fid {
+                let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
             windows::open_ocr_result_window(&app)?;

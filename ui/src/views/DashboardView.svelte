@@ -482,8 +482,19 @@
         }),
         subscribeEvent('settings-updated', async () => {
           if (disposed) return;
-          settings = await getAppSettings();
-          if (!disposed) applyThemePreference(settings.themeMode);
+          const [nextSettings, nextOcrStatus] = await Promise.all([
+            getAppSettings(),
+            getOcrEngineStatus().catch(() => ocrEngineStatus),
+          ]);
+          if (disposed) return;
+          settings = nextSettings;
+          ocrEngineStatus = nextOcrStatus;
+          applyThemePreference(settings.themeMode);
+        }),
+        subscribeEvent('ffmpeg-status-updated', async () => {
+          if (!disposed) {
+            ffmpegStatus = await getFfmpegPluginStatus().catch(() => ffmpegStatus);
+          }
         }),
         subscribeEvent('hotkeys-updated', async () => {
           if (!disposed) hotkeyReports = await getHotkeyStatuses();
@@ -676,13 +687,15 @@
   async function handleUpdateSettings(next: AppSettings): Promise<void> {
     const autostartChanged = next.launchAtStartup !== settings.launchAtStartup;
     try {
+      if (autostartChanged) {
+        const actualAutostart = await setAutostartEnabled(next.launchAtStartup);
+        next = { ...next, launchAtStartup: actualAutostart };
+      }
       settings = await saveAppSettings(next);
       applyThemePreference(settings.themeMode);
-      if (autostartChanged) {
-        await setAutostartEnabled(next.launchAtStartup);
-      }
       notify('设置已保存');
     } catch (err) {
+      settings = await getAppSettings().catch(() => settings);
       notify(`保存设置失败：${errText(err)}`);
     }
   }

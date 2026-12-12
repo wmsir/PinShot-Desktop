@@ -170,8 +170,10 @@
   $effect(() => {
     const q = keyword.trim();
     const filter = activeFilter;
-    const itemCount = items.length;
-    void itemCount;
+    const itemRevision = items
+      .map((it) => `${it.id}:${it.ocrIndexed ? 1 : 0}:${it.ocrPreview.length}`)
+      .join('|');
+    void itemRevision;
 
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -1462,8 +1464,14 @@
 
   .gm-format-cards {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .gm-format-cards {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   .gm-fmt-btn {

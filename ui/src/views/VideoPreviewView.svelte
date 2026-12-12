@@ -84,6 +84,7 @@
     isPlaying = false;
     isMuted = false;
     currentTimeSec = 0;
+    sopMarksSec = [];
     const rawDurSec = (next?.durationMs ?? 0) / 1000;
     durationKnownAtInit = Number.isFinite(rawDurSec) && rawDurSec > 0;
     const dur = Math.max(0.5, rawDurSec);
@@ -386,12 +387,10 @@
       await openPaywall('screen_record', false);
       return;
     }
-    if (!ffmpegReady) {
-      statusMsg = '精准裁剪与倍速需先在设置中启用已校验的本机 FFmpeg 或独立插件';
-      return;
-    }
     const seg = clampedSegment;
-    busyLabel = `正在裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4…`;
+    busyLabel = ffmpegReady
+      ? `正在裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4…`
+      : `正在使用原生硬件引擎裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4（零 FFmpeg）…`;
     try {
       const st = await getAppSettings();
       const targetPath = await resolveSaveTargetPath(
@@ -474,21 +473,18 @@
       await openPaywall('guide_export', false);
       return;
     }
-    busyLabel = '正在抽取录屏关键帧并生成图文 SOP 步骤手册…';
     try {
-      const timestampsMs = sopMarksSec.map((s) => Math.round(s * 1000));
-      const frames = await extractVideoSopFrames({
-        videoPath: session.videoPath,
-        timestampsMs,
-      });
-      if (frames.length === 0) {
-        statusMsg = '未能从视频中抽取到步骤关键帧';
-        return;
-      }
       const st = await getAppSettings();
-      const ext = sopFormat === 'markdown' ? 'md' : sopFormat;
+      const ext =
+        sopFormat === 'markdown' ? 'md' : sopFormat === 'long_image' ? 'png' : sopFormat;
       const filterName =
-        sopFormat === 'html' ? 'HTML 图文手册' : sopFormat === 'markdown' ? 'Markdown 手册' : 'PDF 手册';
+        sopFormat === 'html'
+          ? 'HTML 图文手册'
+          : sopFormat === 'markdown'
+            ? 'Markdown 手册'
+            : sopFormat === 'long_image'
+              ? '竖版长图 SOP (PNG)'
+              : 'PDF 手册';
       const targetPath = await resolveSaveTargetPath(
         st.autoSaveToDownloadDir,
         previewFilenameTemplate(st.filenameTemplate, 'video_sop'),
@@ -496,6 +492,16 @@
         filterName
       );
       if (targetPath === null) {
+        return;
+      }
+      busyLabel = '正在抽取录屏关键帧并生成图文 SOP 步骤手册…';
+      const timestampsMs = sopMarksSec.map((s) => Math.round(s * 1000));
+      const frames = await extractVideoSopFrames({
+        videoPath: session.videoPath,
+        timestampsMs,
+      });
+      if (frames.length === 0) {
+        statusMsg = '未能从视频中抽取到步骤关键帧';
         return;
       }
       const res = await exportOperationGuide({
@@ -551,11 +557,11 @@
       return;
     }
     const target = e.target;
-    const isEditable =
-      target instanceof HTMLInputElement ||
+    const isTextEditable =
+      (target instanceof HTMLInputElement && target.type !== 'range' && target.type !== 'checkbox') ||
       target instanceof HTMLTextAreaElement ||
       target instanceof HTMLSelectElement;
-    if (isEditable || !videoEl || !videoStreamSrc || videoFallbackToCover) return;
+    if (isTextEditable || !videoEl || !videoStreamSrc || videoFallbackToCover) return;
     if (e.key === ' ') {
       e.preventDefault();
       togglePlayPause();
@@ -672,11 +678,12 @@
             <button
               type="button"
               class="transport-btn"
-              aria-label={isMuted ? '取消视频静音' : '视频静音'}
-              title={isMuted ? '取消静音' : '静音'}
+              disabled={!session.hasAudio}
+              aria-label={!session.hasAudio ? '当前录屏无音轨' : isMuted ? '取消视频静音' : '视频静音'}
+              title={!session.hasAudio ? '当前录屏未包含音轨' : isMuted ? '取消静音' : '静音'}
               onclick={toggleMute}
             >
-              {isMuted ? '🔇' : '🔊'}
+              {!session.hasAudio || isMuted ? '🔇' : '🔊'}
             </button>
             {#if isPlayerFullscreen}
               <button
@@ -842,11 +849,11 @@
             <button
               type="button"
               class="btn btn-secondary trim-btn"
-              disabled={Boolean(busyLabel) || !ffmpegReady}
-              aria-label="使用可选 FFmpeg 插件精准裁剪并按倍速导出 MP4"
+              disabled={Boolean(busyLabel)}
+              aria-label="精准裁剪并按倍速导出 MP4（支持零 FFmpeg 原生硬件加速）"
               onclick={handleTrimAndSpeedMp4}
             >
-              ✂ 精准裁剪并导出 MP4 ({speedMultiplier.toFixed(1)}×)
+              ✂ 裁剪倍速导出 MP4 ({speedMultiplier.toFixed(1)}×){ffmpegReady ? '' : ' · 零 FFmpeg'}
             </button>
           </div>
         </div>
@@ -938,15 +945,15 @@
           {/if}
           <div class="sop-export-row">
             <div class="speed-seg" role="group" aria-label="选择图文 SOP 导出格式">
-              {#each ['html', 'markdown', 'pdf'] as fmt}
+              {#each ['html', 'markdown', 'pdf', 'long_image'] as fmt}
                 <button
                   type="button"
                   class="spd-btn"
                   class:active={sopFormat === fmt}
-                  aria-label={`选择导出 ${fmt.toUpperCase()} 格式 SOP 手册`}
+                  aria-label={`选择导出 ${fmt === 'long_image' ? '竖版长图' : fmt.toUpperCase()} 格式 SOP 手册`}
                   onclick={() => (sopFormat = fmt as OperationGuideFormat)}
                 >
-                  {fmt === 'markdown' ? 'MD' : fmt.toUpperCase()}
+                  {fmt === 'markdown' ? 'MD' : fmt === 'long_image' ? '长图' : fmt.toUpperCase()}
                 </button>
               {/each}
             </div>
@@ -1390,6 +1397,12 @@
     padding: 40px;
     text-align: center;
     color: var(--text-muted);
+  }
+
+  @media (max-height: 600px) {
+    .preview-pane:not(.is-fullscreen) {
+      overflow-y: auto;
+    }
   }
 
   @media (max-width: 760px) {

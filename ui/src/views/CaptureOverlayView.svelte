@@ -2440,6 +2440,60 @@
               ✕ 取消
             </button>
           </div>
+        {:else if session.mode === 'gif_region'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="区域 GIF 录制引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <span class="mode-sub">🎞 左键拖拽框选区域即可开始录制循环 GIF 动图</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出 GIF 录制选区"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if session.mode === 'ocr'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="离线 OCR 识字引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <span class="mode-sub">🔤 左键拖拽框选区域即可离线提取文字或表格</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出 OCR 选区"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
+        {:else if session.mode === 'qr_scan'}
+          <div
+            class="mode-pill hud-glass"
+            role="toolbar"
+            tabindex="-1"
+            aria-label="离线二维码识别引导栏"
+            onmousedown={(e) => e.stopPropagation()}
+          >
+            <span class="mode-sub">⊞ 左键拖拽框选屏幕二维码即可离线解码</span>
+            <button
+              type="button"
+              class="mon-btn cancel-btn"
+              aria-label="取消并退出扫码选区"
+              onclick={() => cancelCapture()}
+            >
+              ✕ 取消
+            </button>
+          </div>
         {/if}
       {/if}
 
@@ -2610,9 +2664,9 @@
           showBeautifyPanel = !showBeautifyPanel;
         }}
         onOcr={() => finalizeAction('ocr')}
-        onStartScroll={handleStartScroll}
-        onStartGif={handleStartGif}
-        onStartRecord={handleStartRecord}
+        onStartScroll={session?.mode === 're_annotate' ? undefined : handleStartScroll}
+        onStartGif={session?.mode === 're_annotate' ? undefined : handleStartGif}
+        onStartRecord={session?.mode === 're_annotate' ? undefined : handleStartRecord}
         onUpload={handleUploadCapture}
         onDock={() => finalizeAction('dock')}
         onPin={() => finalizeAction('pin')}
@@ -2753,7 +2807,11 @@
   {#if showBeautifyPanel && selection}
     <BeautifyPanel
       config={beautifyConfig}
-      onChange={(next) => (beautifyConfig = next)}
+      onChange={(next) => {
+        beautifyConfig = next;
+        settings = { ...settings, beautifyConfig: next };
+        void saveAppSettings(settings).catch(() => {});
+      }}
       onClose={() => (showBeautifyPanel = false)}
     />
   {/if}

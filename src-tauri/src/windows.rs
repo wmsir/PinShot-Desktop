@@ -35,13 +35,15 @@ pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
-pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 540.0;
+pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 592.0;
 pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
+pub const GIF_BAR_LOGICAL_WIDTH: f64 = 430.0;
+pub const GIF_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 pub const CLIPBOARD_POPUP_LOGICAL_WIDTH: f64 = 440.0;
 pub const CLIPBOARD_POPUP_LOGICAL_HEIGHT: f64 = 540.0;
 pub const TELEPROMPTER_LOGICAL_WIDTH: f64 = 520.0;
 pub const TELEPROMPTER_LOGICAL_HEIGHT: f64 = 240.0;
-pub const SOP_BAR_LOGICAL_WIDTH: f64 = 596.0;
+pub const SOP_BAR_LOGICAL_WIDTH: f64 = 690.0;
 pub const SOP_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 
 /// Returns `true` for floating recording/capture chrome windows that should always stay
@@ -315,8 +317,8 @@ pub fn compute_exterior_border_window_rect(
     let y = display_origin_y
         .saturating_add(region.y)
         .saturating_sub(outset_i32);
-    let width = region.width.max(32).saturating_add(border_px.saturating_mul(2));
-    let height = region.height.max(32).saturating_add(border_px.saturating_mul(2));
+    let width = region.width.max(16).saturating_add(border_px.saturating_mul(2));
+    let height = region.height.max(16).saturating_add(border_px.saturating_mul(2));
     (x, y, width, height)
 }
 
@@ -665,41 +667,84 @@ pub fn compute_centered_resized_position(
     (nx, ny)
 }
 
-pub fn update_pin_window_geometry(app: &AppHandle, meta: &PinWindowMeta) {
-    if let Some(win) = app.get_webview_window(&meta.window_label) {
-        if meta.collapsed {
-            let _ = win.set_size(LogicalSize::new(220.0, 44.0));
-        } else if meta.thumbnail_mode {
-            let _ = win.set_size(LogicalSize::new(96.0, 96.0));
-        } else {
-            let target_w = meta.width.max(44);
-            let target_h = meta.height.max(32);
-            let old_pos = win.outer_position().ok();
-            let old_size = win.outer_size().ok();
-            let mon_bounds = win.current_monitor().ok().flatten().map(|m| {
-                let p = m.position();
-                let s = m.size();
-                (p.x, p.y, s.width, s.height)
-            });
-            let _ = win.set_size(PhysicalSize::new(target_w, target_h));
-            if let (Some(pos), Some(sz)) = (old_pos, old_size) {
-                if sz.width != target_w || sz.height != target_h {
-                    let (nx, ny) = compute_centered_resized_position(
-                        pos.x,
-                        pos.y,
-                        sz.width,
-                        sz.height,
-                        target_w,
-                        target_h,
-                        mon_bounds,
-                    );
-                    let _ = win.set_position(PhysicalPosition::new(nx, ny));
-                }
+/// Clamps a saved `(anchor_x, anchor_y)` top-left pin anchor within `monitor_bounds` when
+/// expanding back from collapsed (`220×44`) or thumbnail (`96×96`) mode so repeated collapse/expand
+/// toggles have zero diagonal drift.
+pub fn compute_pin_restore_position(
+    anchor_x: i32,
+    anchor_y: i32,
+    target_w: u32,
+    target_h: u32,
+    monitor_bounds: Option<(i32, i32, u32, u32)>,
+) -> (i32, i32) {
+    let mut nx = anchor_x;
+    let mut ny = anchor_y;
+    if let Some((mx, my, mw, mh)) = monitor_bounds {
+        let margin = 8i32;
+        let max_x = mx
+            .saturating_add(mw as i32)
+            .saturating_sub(target_w as i32)
+            .saturating_sub(margin)
+            .max(mx.saturating_add(margin));
+        let max_y = my
+            .saturating_add(mh as i32)
+            .saturating_sub(target_h as i32)
+            .saturating_sub(margin)
+            .max(my.saturating_add(margin));
+        nx = nx.clamp(mx.saturating_add(margin), max_x);
+        ny = ny.clamp(my.saturating_add(margin), max_y);
+    }
+    (nx, ny)
+}
+
+pub fn update_pin_window_geometry(
+    app: &AppHandle,
+    meta: &PinWindowMeta,
+    was_compact: bool,
+) -> Option<(i32, i32)> {
+    let win = app.get_webview_window(&meta.window_label)?;
+    let mut final_pos: Option<(i32, i32)> = win.outer_position().ok().map(|p| (p.x, p.y));
+    if meta.collapsed {
+        let _ = win.set_size(LogicalSize::new(220.0, 44.0));
+    } else if meta.thumbnail_mode {
+        let _ = win.set_size(LogicalSize::new(96.0, 96.0));
+    } else {
+        let target_w = meta.width.max(44);
+        let target_h = meta.height.max(32);
+        let old_pos = win.outer_position().ok();
+        let old_size = win.outer_size().ok();
+        let mon_bounds = win.current_monitor().ok().flatten().map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width, s.height)
+        });
+        let _ = win.set_size(PhysicalSize::new(target_w, target_h));
+        if was_compact {
+            // Returning from collapsed/thumbnail bar: restore saved top-left anchor without recentering on 220x44!
+            let (anchor_x, anchor_y) = old_pos.map_or((meta.x, meta.y), |p| (p.x, p.y));
+            let (nx, ny) =
+                compute_pin_restore_position(anchor_x, anchor_y, target_w, target_h, mon_bounds);
+            let _ = win.set_position(PhysicalPosition::new(nx, ny));
+            final_pos = Some((nx, ny));
+        } else if let (Some(pos), Some(sz)) = (old_pos, old_size) {
+            if sz.width != target_w || sz.height != target_h {
+                let (nx, ny) = compute_centered_resized_position(
+                    pos.x,
+                    pos.y,
+                    sz.width,
+                    sz.height,
+                    target_w,
+                    target_h,
+                    mon_bounds,
+                );
+                let _ = win.set_position(PhysicalPosition::new(nx, ny));
+                final_pos = Some((nx, ny));
             }
         }
-        let _ = win.set_ignore_cursor_events(meta.click_through);
-        let _ = app.emit("pin-updated", meta);
     }
+    let _ = win.set_ignore_cursor_events(meta.click_through);
+    let _ = app.emit("pin-updated", meta);
+    final_pos
 }
 
 /// Moves a pin window by `(dx, dy)` physical pixels for pixel-accurate semi-transparent alignment.
@@ -824,9 +869,11 @@ pub fn toggle_clipboard_popup_window(app: &AppHandle) -> Result<bool, String> {
 /// Always applies OS capture exclusion (`WDA_EXCLUDEFROMCAPTURE` / `NSWindowSharingNone`) so the
 /// speaker can read scrolling talking points right next to the camera while the exported video stays 100% clean.
 pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
+    let mut newly_created = false;
     let win = if let Some(existing) = app.get_webview_window(WINDOW_TELEPROMPTER) {
         existing
     } else {
+        newly_created = true;
         WebviewWindowBuilder::new(
             app,
             WINDOW_TELEPROMPTER,
@@ -846,15 +893,31 @@ pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("failed to create teleprompter window: {e}"))?
     };
 
-    // Place near top-center of primary/cursor monitor (ideal eye-line near webcam)
-    if let Ok(Some(mon)) = win.current_monitor() {
-        let mp = mon.position();
-        let ms = mon.size();
-        let scale = mon.scale_factor().max(0.5);
-        let pw = (TELEPROMPTER_LOGICAL_WIDTH * scale).round() as i32;
-        let px = mp.x + ((ms.width as i32 - pw) / 2).max(16);
-        let py = mp.y + (36.0 * scale).round() as i32;
-        let _ = win.set_position(PhysicalPosition::new(px, py));
+    // Place near top-center on initial creation (or if dragged completely off-monitor), preserving user placement across toggles.
+    let needs_reposition = if newly_created {
+        true
+    } else if let (Ok(pos), Ok(monitors)) = (win.outer_position(), win.available_monitors()) {
+        !monitors.iter().any(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            pos.x >= mp.x.saturating_sub(200)
+                && pos.x <= mp.x.saturating_add(ms.width as i32)
+                && pos.y >= mp.y.saturating_sub(80)
+                && pos.y <= mp.y.saturating_add(ms.height as i32)
+        })
+    } else {
+        false
+    };
+    if needs_reposition {
+        if let Ok(Some(mon)) = win.current_monitor() {
+            let mp = mon.position();
+            let ms = mon.size();
+            let scale = mon.scale_factor().max(0.5);
+            let pw = (TELEPROMPTER_LOGICAL_WIDTH * scale).round() as i32;
+            let px = mp.x + ((ms.width as i32 - pw) / 2).max(16);
+            let py = mp.y + (36.0 * scale).round() as i32;
+            let _ = win.set_position(PhysicalPosition::new(px, py));
+        }
     }
 
     // Always exclude teleprompter from screen recordings & screenshots!
@@ -940,6 +1003,9 @@ pub fn open_or_focus_tool_window(
         .resizable(decorations)
         .visible(false)
         .center();
+    if label == WINDOW_VIDEO_PREVIEW {
+        builder = builder.min_inner_size(760.0, 560.0);
+    }
     if !decorations {
         builder = builder
             .shadow(false)
@@ -1034,18 +1100,103 @@ pub fn open_recorder_bar(app: &AppHandle) -> Result<(), String> {
     open_recorder_bar_on_display(app, None)
 }
 
-pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
-    open_or_focus_tool_window(
+/// Pre-warms a hidden opaque dark GIF control bar at startup so starting GIF recording never
+/// suffers WebView2 cold-boot lag while frames are already being captured.
+pub fn prewarm_gif_bar_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_GIF_BAR).is_some() {
+        return Ok(());
+    }
+    let win = WebviewWindowBuilder::new(
         app,
         WINDOW_GIF_BAR,
-        "gif",
-        "瞬贴 PinShot GIF 录制栏",
-        430.0,
-        56.0,
-        false,
-        true,
-        false,
+        WebviewUrl::App("index.html?view=gif".into()),
     )
+    .title("瞬贴 PinShot GIF 录制栏")
+    .inner_size(GIF_BAR_LOGICAL_WIDTH, GIF_BAR_LOGICAL_HEIGHT)
+    .decorations(false)
+    .transparent(false)
+    .background_color(HUD_DARK_BG)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .focused(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("failed to pre-warm gif bar window: {e}"))?;
+    apply_window_capture_exclusion(&win, true);
+    Ok(())
+}
+
+/// Hides the GIF control bar without destroying its pre-warmed WebView2 instance.
+pub fn hide_gif_bar_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_GIF_BAR) {
+        let _ = win.hide();
+    }
+}
+
+/// Opens or repositions the capture-excluded dark GIF control bar on `display`, preferring
+/// top-center and shifting below `avoid_region` (or near bottom-center) when top-center overlaps
+/// the active GIF capture region.
+pub fn open_gif_bar_on_display(
+    app: &AppHandle,
+    display: Option<&DisplayTargetInfo>,
+    avoid_region: Option<RectArea>,
+) -> Result<(), String> {
+    if app.get_webview_window(WINDOW_GIF_BAR).is_none() {
+        prewarm_gif_bar_window(app)?;
+    }
+    let win = app
+        .get_webview_window(WINDOW_GIF_BAR)
+        .ok_or_else(|| "gif bar window unavailable".to_string())?;
+
+    if let Some(disp) = display {
+        let scale = if disp.scale_factor.is_finite() {
+            disp.scale_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let bar_w_px = (GIF_BAR_LOGICAL_WIDTH * scale).round().max(200.0) as u32;
+        let bar_h_px = (GIF_BAR_LOGICAL_HEIGHT * scale).round().max(40.0) as i32;
+        let (rx, mut ry) = compute_recorder_bar_top_center(disp, bar_w_px);
+        if let Some(reg) = avoid_region {
+            let reg_x0 = disp.x.saturating_add(reg.x);
+            let reg_y0 = disp.y.saturating_add(reg.y);
+            let reg_x1 = reg_x0.saturating_add(reg.width as i32);
+            let reg_y1 = reg_y0.saturating_add(reg.height as i32);
+            let bar_x1 = rx.saturating_add(bar_w_px as i32);
+            let bar_y1 = ry.saturating_add(bar_h_px);
+            let overlaps = rx < reg_x1 && bar_x1 > reg_x0 && ry < reg_y1 && bar_y1 > reg_y0;
+            if overlaps {
+                let gap = (14.0 * scale).round() as i32;
+                let disp_bottom = disp.y.saturating_add(disp.height_px as i32);
+                let below_y = reg_y1.saturating_add(gap);
+                if below_y.saturating_add(bar_h_px) <= disp_bottom.saturating_sub(12) {
+                    ry = below_y;
+                } else {
+                    ry = disp_bottom.saturating_sub(bar_h_px).saturating_sub(24).max(disp.y + 12);
+                }
+            }
+        }
+        let pos = PhysicalPosition::new(rx, ry);
+        let _ = win.set_position(pos);
+        let _ = win.set_size(LogicalSize::new(
+            GIF_BAR_LOGICAL_WIDTH,
+            GIF_BAR_LOGICAL_HEIGHT,
+        ));
+        let _ = win.set_position(pos);
+    } else {
+        let _ = win.center();
+    }
+    let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, true);
+    let _ = win.show();
+    let _ = app.emit(&format!("{WINDOW_GIF_BAR}-updated"), true);
+    Ok(())
+}
+
+pub fn open_gif_bar(app: &AppHandle) -> Result<(), String> {
+    open_gif_bar_on_display(app, None, None)
 }
 
 /// Opens or repositions the capture-excluded dark SOP auto-recording control bar at top-center.
@@ -1868,5 +2019,18 @@ mod tests {
             ),
             (600, 8)
         );
+    }
+
+    #[test]
+    fn pin_collapse_expand_restore_position_has_zero_drift_across_cycles() {
+        let mon = Some((0, 0, 1920, 1080));
+        let mut x = 420;
+        let mut y = 260;
+        for _ in 0..10 {
+            let (rx, ry) = compute_pin_restore_position(x, y, 600, 400, mon);
+            x = rx;
+            y = ry;
+        }
+        assert_eq!((x, y), (420, 260));
     }
 }

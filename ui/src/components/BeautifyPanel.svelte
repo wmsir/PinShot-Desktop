@@ -265,6 +265,8 @@
     right: 16px;
     z-index: 55;
     width: 288px;
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
     padding: 12px 14px;
     border-radius: 12px;
     display: flex;

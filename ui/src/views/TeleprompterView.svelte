@@ -170,8 +170,11 @@
         type="button"
         class="tp-btn close"
         aria-label="关闭录屏隐形提词器"
-        onclick={() => {
+        onclick={async () => {
           stopAutoScroll();
+          if (editing) {
+            await saveDraft();
+          }
           void closeTeleprompterWindow();
         }}
       >

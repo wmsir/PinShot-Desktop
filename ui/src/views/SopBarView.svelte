@@ -169,6 +169,12 @@
       <span class="mono timer">{formatDurationMmSs(Math.floor(sopState.elapsedMs / 1000))}</span>
     </div>
 
+    {#if sopState.lastStepTitle}
+      <span class="last-step-chip" title={sopState.lastStepTitle}>
+        {sopState.lastStepTitle}
+      </span>
+    {/if}
+
     <button
       type="button"
       class="hud-btn mode-chip"
@@ -315,6 +321,20 @@
   .timer {
     font-size: 12px;
     color: #94a3b8;
+  }
+
+  .last-step-chip {
+    max-width: 148px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 99px;
+    padding: 2px 8px;
+    flex-shrink: 1;
   }
 
   .hud-btn {

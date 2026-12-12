@@ -960,12 +960,58 @@
       <label class="toggle-item">
         <input
           type="checkbox"
+          checked={settings.autoSaveToHistory}
+          aria-label="自动保存截图、长截图、GIF 与录屏到本地历史记录"
+          onchange={(e) => patch('autoSaveToHistory', e.currentTarget.checked)}
+        />
+        <span>自动写入本地历史记录（关闭后仅执行复制/保存，不入库留痕）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
           checked={settings.autoIndexHistoryOcr}
           aria-label="自动为历史截图建立本地文字搜索索引"
           onchange={(e) => patch('autoIndexHistoryOcr', e.currentTarget.checked)}
         />
         <span>自动为历史截图建立本地文字搜索索引（完全离线，方便按字搜图）</span>
       </label>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>滚动长截图最大拼接高度</strong>
+        <p>控制单次长截图的像素上限，防止超长页面占用过多内存</p>
+      </div>
+      <div class="seg">
+        {#each [8000, 16000, 24000, 32000] as maxH}
+          <button
+            type="button"
+            class="seg-btn mono"
+            class:active={settings.maxScrollHeightPx === maxH}
+            aria-label={`设置滚动长截图最大高度 ${maxH} 像素`}
+            onclick={() => patch('maxScrollHeightPx', maxH)}
+          >
+            {maxH / 1000}k px
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>新建置顶贴图默认不透明度 ({Math.round(settings.defaultPinOpacity * 100)}%)</strong>
+        <p>设为半透明后配合鼠标穿透，可直接垫在页面上方核对像素细节</p>
+      </div>
+      <input
+        type="range"
+        min="30"
+        max="100"
+        step="5"
+        value={Math.round(settings.defaultPinOpacity * 100)}
+        aria-label="调节新建置顶贴图默认不透明度"
+        oninput={(e) => patch('defaultPinOpacity', Number(e.currentTarget.value) / 100)}
+      />
     </div>
   </section>
 
@@ -1474,7 +1520,7 @@
       </div>
 
       <div class="upload-grid">
-        <label class="field-item">
+        <label class="field-col">
           <span>接口地址（支持 https:// 或本地 http://127.0.0.1）</span>
           <input
             type="text"
@@ -1486,7 +1532,7 @@
         </label>
 
         {#if translationDraft.provider === 'openai_compatible'}
-          <label class="field-item">
+          <label class="field-col">
             <span>模型名称</span>
             <input
               type="text"
@@ -1498,7 +1544,7 @@
           </label>
         {/if}
 
-        <label class="field-item">
+        <label class="field-col">
           <span>默认目标语言</span>
           <select
             class="select-input"
@@ -1513,7 +1559,7 @@
           </select>
         </label>
 
-        <label class="field-item">
+        <label class="field-col">
           <span>
             API Key（本地 Ollama 可留空 · {translationDraft.hasSecret ? '已加密保存' : '未保存'}）
           </span>
@@ -1643,6 +1689,56 @@
               onclick={() => patch('recordCountdownSeconds', sec)}
             >
               {sec === 0 ? '无倒计时' : `${sec}秒`}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>录屏帧率与区域 GIF 预设</strong>
+        <p>MP4 支持 30/60 FPS 原生录制；区域 GIF 支持自定义帧率与最大录制时长</p>
+      </div>
+      <div class="inline-controls">
+        <div class="seg" role="group" aria-label="选择 MP4 录屏帧率">
+          {#each [30, 60] as fps}
+            <button
+              type="button"
+              class="seg-btn mono"
+              class:active={settings.recordingFps === fps}
+              aria-label={`设置 MP4 录屏帧率为 ${fps} FPS`}
+              onclick={() => patch('recordingFps', fps)}
+            >
+              {fps} FPS
+            </button>
+          {/each}
+        </div>
+
+        <div class="seg" role="group" aria-label="选择区域 GIF 录制帧率">
+          {#each [8, 10, 12, 15] as gfps}
+            <button
+              type="button"
+              class="seg-btn mono"
+              class:active={settings.gifFps === gfps}
+              aria-label={`设置区域 GIF 帧率为 ${gfps} FPS`}
+              onclick={() => patch('gifFps', gfps)}
+            >
+              GIF {gfps}fps
+            </button>
+          {/each}
+        </div>
+
+        <div class="seg" role="group" aria-label="选择区域 GIF 最大录制时长">
+          {#each [10, 15, 20, 30] as gsec}
+            <button
+              type="button"
+              class="seg-btn mono"
+              class:active={settings.gifMaxDurationSec === gsec}
+              aria-label={`设置区域 GIF 最大录制时长 ${gsec} 秒`}
+              onclick={() => patch('gifMaxDurationSec', gsec)}
+            >
+              {gsec}s
             </button>
           {/each}
         </div>

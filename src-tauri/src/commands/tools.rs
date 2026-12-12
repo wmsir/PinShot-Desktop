@@ -164,7 +164,7 @@ async fn decode_framed_binary_image_async(raw_bytes: Vec<u8>) -> Result<RgbaFram
     .map_err(|e| format!("解码二进制图像线程异常: {e}"))?
 }
 
-async fn finish_ocr_on_frame(
+pub(crate) async fn finish_ocr_on_frame(
     app: AppHandle,
     state: &AppState,
     frame: RgbaFrame,
@@ -188,15 +188,22 @@ async fn finish_ocr_on_frame(
     .await
     .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
 
-    if let Ok(mut active) = state.active_ocr.lock() {
-        *active = Some(result.clone());
+    let prev_fid = state
+        .active_ocr
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(result.clone()).map(|o| o.source_frame_id));
+    if let Some(old_fid) = prev_fid {
+        if old_fid != result.source_frame_id {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
     }
     windows::open_ocr_result_window(&app)?;
     let _ = app.emit("ocr-result-updated", true);
     Ok(result)
 }
 
-async fn ensure_ocr_pro_or_paywall(
+pub(crate) async fn ensure_ocr_pro_or_paywall(
     app: &AppHandle,
     state: &AppState,
     preserve_capture: bool,
@@ -396,27 +403,30 @@ pub fn spawn_background_ocr_worker(app: AppHandle) {
         .name("pinshot-bg-ocr".to_string())
         .spawn(move || {
             while let Ok(job) = rx.recv() {
-                let Some(st) = app.try_state::<AppState>() else {
-                    continue;
-                };
-                match job {
-                    crate::state::BgOcrJob::Clipboard { entry_id, frame } => {
-                        if let Ok(ocr) = st.recognize_frame_ocr(&frame, &entry_id, None) {
-                            if !ocr.full_text.trim().is_empty()
-                                && st.update_clipboard_entry_ocr_text(&entry_id, &ocr.full_text)
-                            {
-                                let _ = app.emit("clipboard-updated", true);
+                let app_iter = app.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let Some(st) = app_iter.try_state::<AppState>() else {
+                        return;
+                    };
+                    match job {
+                        crate::state::BgOcrJob::Clipboard { entry_id, frame } => {
+                            if let Ok(ocr) = st.recognize_frame_ocr(&frame, &entry_id, None) {
+                                if !ocr.full_text.trim().is_empty()
+                                    && st.update_clipboard_entry_ocr_text(&entry_id, &ocr.full_text)
+                                {
+                                    let _ = app_iter.emit("clipboard-updated", true);
+                                }
+                            }
+                        }
+                        crate::state::BgOcrJob::History { history_id, frame } => {
+                            if let Ok(ocr) = st.recognize_frame_ocr(&frame, &history_id, None) {
+                                if st.update_history_ocr_text(&history_id, &ocr.full_text) {
+                                    let _ = app_iter.emit("history-updated", true);
+                                }
                             }
                         }
                     }
-                    crate::state::BgOcrJob::History { history_id, frame } => {
-                        if let Ok(ocr) = st.recognize_frame_ocr(&frame, &history_id, None) {
-                            if st.update_history_ocr_text(&history_id, &ocr.full_text) {
-                                let _ = app.emit("history-updated", true);
-                            }
-                        }
-                    }
-                }
+                }));
             }
         });
 }
@@ -876,7 +886,20 @@ pub fn get_active_qr_result(state: State<'_, AppState>) -> Result<Option<QrScanR
 }
 
 #[tauri::command]
-pub async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+pub async fn copy_text_to_clipboard(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    let clipped: String = text
+        .chars()
+        .take(pinshot_core::MAX_CLIPBOARD_TEXT_CHARS)
+        .collect();
+    if !clipped.trim().is_empty() {
+        let hash = pinshot_core::compute_clipboard_text_hash(&clipped);
+        if let Ok(mut last) = state.clipboard_last_hash.lock() {
+            *last = Some(hash);
+        }
+    }
     tauri::async_runtime::spawn_blocking(move || {
         platform_copy_text(&text).map_err(|e| format!("复制文本失败: {e}"))
     })
@@ -1216,6 +1239,11 @@ pub async fn stitch_history_items(
 
     match action.trim().to_ascii_lowercase().as_str() {
         "pin" => {
+            let copy_frame = if settings.auto_copy_after_capture {
+                Some(stitched.clone())
+            } else {
+                None
+            };
             let (fid, entry) = {
                 let mut store = state
                     .frames
@@ -1228,7 +1256,19 @@ pub async fn stitch_history_items(
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = entry.encoded_png();
             });
-            let meta = create_and_open_pin(&app, &state, fid.clone(), w, h, None, false, None)?;
+            let meta = match create_and_open_pin(&app, &state, fid.clone(), w, h, None, false, None) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = state.release_frame_if_unreferenced(&fid);
+                    return Err(err);
+                }
+            };
+            if let Some(frame_copy) = copy_frame {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = copy_rgba_to_clipboard(&frame_copy);
+                })
+                .await;
+            }
             Ok(CaptureActionResponse {
                 action: "pin".to_string(),
                 success: true,
@@ -1239,8 +1279,14 @@ pub async fn stitch_history_items(
             })
         }
         "save" => {
+            let auto_copy = settings.auto_copy_after_capture;
             let saved = tauri::async_runtime::spawn_blocking(move || {
-                save_frame_with_policy(&stitched, "Stitch", &settings, target_path.as_deref())
+                let path =
+                    save_frame_with_policy(&stitched, "Stitch", &settings, target_path.as_deref())?;
+                if auto_copy {
+                    let _ = copy_rgba_to_clipboard(&stitched);
+                }
+                Ok::<String, String>(path)
             })
             .await
             .map_err(|e| format!("保存拼图线程异常: {e}"))??;

@@ -9,13 +9,13 @@
     getAppSettings,
     getPinMeta,
     nudgePinPosition,
+    ocrPinImage,
     openExternalUrl,
     openSplitCompare,
     reAnnotatePin,
     resolveSaveTargetPath,
-    runOcrOnFrame,
     savePinImage,
-    scanQrOnFrame,
+    scanQrOnPin,
     setPinClickThrough,
     showPinContextMenu,
     startWindowDragFromEvent,
@@ -455,7 +455,7 @@
   async function handleOcr(): Promise<void> {
     if (!meta) return;
     try {
-      await runOcrOnFrame(meta.frameId);
+      await ocrPinImage(meta.pinId);
     } catch (err) {
       flashHud(String(err));
     }
@@ -464,7 +464,7 @@
   async function handleQrScan(): Promise<void> {
     if (!meta) return;
     try {
-      const res = await scanQrOnFrame(meta.frameId);
+      const res = await scanQrOnPin(meta.pinId);
       if (res.items.length > 0) {
         qrResult = res;
       } else {

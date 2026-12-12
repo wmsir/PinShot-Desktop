@@ -210,6 +210,8 @@ type GifWorkerHandle = JoinHandle<MediaResult<GifWorkerOutput>>;
 
 pub struct ActiveGifRecorder {
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    finished_flag: Arc<AtomicBool>,
     frame_count: Arc<AtomicU32>,
     elapsed_ms: Arc<AtomicU64>,
     output_path: PathBuf,
@@ -225,7 +227,24 @@ impl ActiveGifRecorder {
         self.elapsed_ms.load(Ordering::Relaxed)
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished_flag.load(Ordering::SeqCst)
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
     pub fn stop(mut self) -> MediaResult<GifWorkerOutput> {
+        self.paused_flag.store(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             match handle.join() {
@@ -238,6 +257,7 @@ impl ActiveGifRecorder {
     }
 
     pub fn cancel(mut self) {
+        self.paused_flag.store(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -286,14 +306,14 @@ pub fn compute_effective_gif_fps(frame_count: usize, span_ms: u64, requested_fps
     (actual as u32).clamp(1, max_fps)
 }
 
-/// Resolves recording source dimensions in <0.5ms using OS monitor metadata (zero wasted BitBlt
-/// screen grab before recording starts), falling back to a probe capture only if display metadata
-/// is unavailable.
+/// Resolves recording target display & source dimensions in <0.5ms using OS monitor metadata
+/// (zero wasted BitBlt screen grab before recording starts) and locks the concrete `display_id`
+/// so moving the cursor across monitors mid-recording never causes live monitor hopping.
 fn resolve_recording_source_dimensions(
     display_opt: Option<u32>,
     is_region: bool,
     region: RectArea,
-) -> MediaResult<(u32, u32)> {
+) -> MediaResult<(Option<u32>, u32, u32)> {
     if let Ok(displays) = list_displays() {
         let matched = display_opt
             .and_then(|id| displays.iter().find(|d| d.display_id == id))
@@ -306,6 +326,7 @@ fn resolve_recording_source_dimensions(
 
         if let Some(disp) = matched {
             if disp.width_px >= 16 && disp.height_px >= 16 {
+                let locked_id = Some(disp.display_id);
                 if is_region && region.width >= 16 && region.height >= 16 {
                     let max_x = disp.width_px.saturating_sub(1) as i32;
                     let max_y = disp.height_px.saturating_sub(1) as i32;
@@ -315,9 +336,9 @@ fn resolve_recording_source_dimensions(
                     let max_h = disp.height_px.saturating_sub(start_y);
                     let crop_w = region.width.clamp(1, max_w.max(1));
                     let crop_h = region.height.clamp(1, max_h.max(1));
-                    return Ok((crop_w, crop_h));
+                    return Ok((locked_id, crop_w, crop_h));
                 }
-                return Ok((disp.width_px, disp.height_px));
+                return Ok((locked_id, disp.width_px, disp.height_px));
             }
         }
     }
@@ -330,12 +351,15 @@ fn resolve_recording_source_dimensions(
             .map_err(|e| MediaError::Recording(e.to_string()))?
             .1
     };
-    Ok((probe_frame.width, probe_frame.height))
+    Ok((display_opt, probe_frame.width, probe_frame.height))
 }
 
 /// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
-pub fn start_native_video_recording(
+/// When `explicit_display_id` is `Some(id)`, that exact monitor ID (including `0`) is locked for
+/// the entire session; otherwise `config.display_id` is resolved once at start.
+pub fn start_native_video_recording_on_display(
     config: RecordingConfig,
+    explicit_display_id: Option<u32>,
     output_path: PathBuf,
 ) -> MediaResult<ActiveVideoRecorder> {
     if let Some(parent) = output_path.parent() {
@@ -343,8 +367,8 @@ pub fn start_native_video_recording(
             .map_err(|e| MediaError::Recording(format!("create recording dir failed: {e}")))?;
     }
 
-    let display_opt = normalize_recording_display_id(config.display_id);
-    let (src_w, src_h) =
+    let display_opt = explicit_display_id.or_else(|| normalize_recording_display_id(config.display_id));
+    let (locked_display, src_w, src_h) =
         resolve_recording_source_dimensions(display_opt, config.is_region, config.region)?;
 
     let spec = resolve_recording_spec(
@@ -378,6 +402,7 @@ pub fn start_native_video_recording(
     let handle = thread::spawn(move || {
         run_native_recording_loop(
             config,
+            locked_display,
             spec.width,
             spec.height,
             spec.fps,
@@ -424,6 +449,14 @@ pub fn start_native_video_recording(
     })
 }
 
+/// Starts a zero-FFmpeg OS-native hardware MP4 screen recording (fullscreen or cropped region).
+pub fn start_native_video_recording(
+    config: RecordingConfig,
+    output_path: PathBuf,
+) -> MediaResult<ActiveVideoRecorder> {
+    start_native_video_recording_on_display(config, None, output_path)
+}
+
 /// Starts a 100% cross-platform zero-dependency region GIF89a recorder.
 pub fn start_region_gif_recording(
     display_id: Option<u32>,
@@ -439,35 +472,65 @@ pub fn start_region_gif_recording(
             .map_err(|e| MediaError::Gif(format!("create gif dir failed: {e}")))?;
     }
 
+    // Lock concrete display once at start so cursor movement never switches monitors mid-GIF.
+    let locked_display = display_id.or_else(|| {
+        list_displays().ok().and_then(|displays| {
+            select_display_for_cursor(&displays, get_cursor_position_physical())
+                .or_else(|| displays.iter().find(|d| d.is_default).map(|d| d.display_id))
+                .or_else(|| displays.first().map(|d| d.display_id))
+        })
+    });
+
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let finished_flag = Arc::new(AtomicBool::new(false));
     let frame_count = Arc::new(AtomicU32::new(0));
     let elapsed_ms = Arc::new(AtomicU64::new(0));
 
     let stop_c = Arc::clone(&stop_flag);
+    let paused_c = Arc::clone(&paused_flag);
+    let finished_c = Arc::clone(&finished_flag);
     let count_c = Arc::clone(&frame_count);
     let elapsed_c = Arc::clone(&elapsed_ms);
     let out_c = output_path.clone();
 
     let handle = thread::spawn(move || {
         let safe_fps = config.fps.clamp(4, 20);
+        let max_secs = config.max_duration_sec.clamp(2, 60);
         let interval = Duration::from_millis((1000 / u64::from(safe_fps)).max(40));
-        let max_ms = u64::from(config.max_duration_sec.clamp(2, 60)) * 1000;
+        let max_ms = u64::from(max_secs) * 1000;
+        let max_frames = (usize::try_from(safe_fps).unwrap_or(10)
+            * usize::try_from(max_secs).unwrap_or(20))
+        .clamp(30, 600);
         let max_w = config.max_width_px.clamp(240, 1280);
         let started = Instant::now();
+        let mut paused_accum = Duration::ZERO;
+        let mut pause_started: Option<Instant> = None;
 
         let mut frames: Vec<RgbaFrame> = Vec::new();
         let mut target_w: u32 = 0;
         let mut target_h: u32 = 0;
 
         while !stop_c.load(Ordering::SeqCst) {
+            if paused_c.load(Ordering::SeqCst) {
+                if pause_started.is_none() {
+                    pause_started = Some(Instant::now());
+                }
+                thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if let Some(ps) = pause_started.take() {
+                paused_accum = paused_accum.saturating_add(ps.elapsed());
+            }
+
             let tick = Instant::now();
-            let now_ms = started.elapsed().as_millis() as u64;
+            let now_ms = started.elapsed().saturating_sub(paused_accum).as_millis() as u64;
             elapsed_c.store(now_ms, Ordering::Relaxed);
-            if now_ms >= max_ms || frames.len() >= 180 {
+            if now_ms >= max_ms || frames.len() >= max_frames {
                 break;
             }
 
-            if let Ok(raw) = capture_display_region(display_id, region) {
+            if let Ok(raw) = capture_display_region(locked_display, region) {
                 if target_w == 0 {
                     if raw.width > max_w {
                         let scale = f64::from(max_w) / f64::from(raw.width);
@@ -489,11 +552,20 @@ pub fn start_region_gif_recording(
             }
         }
 
+        if let Some(ps) = pause_started.take() {
+            paused_accum = paused_accum.saturating_add(ps.elapsed());
+        }
+
         if frames.is_empty() {
+            finished_c.store(true, Ordering::SeqCst);
             return Err(MediaError::Gif("未能捕获到有效的 GIF 画面帧".to_string()));
         }
 
-        let actual_elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+        let actual_elapsed_ms = started
+            .elapsed()
+            .saturating_sub(paused_accum)
+            .as_millis()
+            .max(1) as u64;
         let effective_fps = compute_effective_gif_fps(frames.len(), actual_elapsed_ms, safe_fps);
         let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
         let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, effective_fps)
@@ -501,11 +573,14 @@ pub fn start_region_gif_recording(
         fs::write(&out_c, &gif_bytes)
             .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))?;
 
+        finished_c.store(true, Ordering::SeqCst);
         Ok((out_c, target_w, target_h, frames.len() as u32))
     });
 
     Ok(ActiveGifRecorder {
         stop_flag,
+        paused_flag,
+        finished_flag,
         frame_count,
         elapsed_ms,
         output_path,
@@ -516,6 +591,7 @@ pub fn start_region_gif_recording(
 #[allow(clippy::too_many_arguments)]
 fn run_native_recording_loop(
     config: RecordingConfig,
+    locked_display: Option<u32>,
     out_w: u32,
     out_h: u32,
     fps: u32,
@@ -536,6 +612,7 @@ fn run_native_recording_loop(
     {
         macos_impl::record_loop(
             config,
+            locked_display,
             out_w,
             out_h,
             fps,
@@ -557,6 +634,7 @@ fn run_native_recording_loop(
     {
         windows_impl::record_loop(
             config,
+            locked_display,
             out_w,
             out_h,
             fps,
@@ -578,6 +656,7 @@ fn run_native_recording_loop(
     {
         let _ = (
             config,
+            locked_display,
             out_w,
             out_h,
             fps,
@@ -661,6 +740,129 @@ pub fn transcode_mp4_native(
         let _ = (spec, output_path);
         Err(MediaError::Transcode(
             "Linux 平台请安装可选 FFmpeg 插件进行硬件转码".to_string(),
+        ))
+    }
+}
+
+/// Linearly resamples interleaved stereo PCM16 frames so playback duration scales cleanly by `1 / speed_factor`.
+pub fn resample_pcm16_stereo_speed(samples: &[i16], speed_factor: f64) -> Vec<i16> {
+    let in_frames = samples.len() / 2;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    let speed = if speed_factor.is_finite() {
+        speed_factor.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+    if (speed - 1.0).abs() < 1e-3 {
+        return samples[..in_frames * 2].to_vec();
+    }
+    let out_frames = ((in_frames as f64) / speed).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    let last_frame = in_frames.saturating_sub(1);
+    for i in 0..out_frames {
+        let src_pos = (i as f64) * speed;
+        let idx0 = (src_pos.floor() as usize).min(last_frame);
+        let idx1 = (idx0 + 1).min(last_frame);
+        let frac = (src_pos - (idx0 as f64)).clamp(0.0, 1.0);
+        let l0 = f64::from(samples[idx0 * 2]);
+        let r0 = f64::from(samples[idx0 * 2 + 1]);
+        let l1 = f64::from(samples[idx1 * 2]);
+        let r1 = f64::from(samples[idx1 * 2 + 1]);
+        let l = (l0 + (l1 - l0) * frac)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        let r = (r0 + (r1 - r0) * frac)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.push(l);
+        out.push(r);
+    }
+    out
+}
+
+/// Byte-slice wrapper around `resample_pcm16_stereo_speed` for little-endian 48kHz stereo PCM16 buffers.
+pub fn resample_pcm16_stereo_bytes_speed(pcm_bytes: &[u8], speed_factor: f64) -> Vec<u8> {
+    let usable = pcm_bytes.len() - (pcm_bytes.len() % 4);
+    if usable == 0 {
+        return Vec::new();
+    }
+    let speed = if speed_factor.is_finite() {
+        speed_factor.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+    if (speed - 1.0).abs() < 1e-3 {
+        return pcm_bytes[..usable].to_vec();
+    }
+    let mut samples = Vec::with_capacity(usable / 2);
+    for chunk in pcm_bytes[..usable].chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    let resampled = resample_pcm16_stereo_speed(&samples, speed);
+    let mut out = Vec::with_capacity(resampled.len() * 2);
+    for s in resampled {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// Zero-FFmpeg OS-native MP4 segment trimming (`[start_sec, end_sec]`) and playback speed scaling
+/// (`1.0x`..`8.0x`) using Windows Media Foundation or macOS AVFoundation.
+pub fn trim_and_speed_mp4_native(
+    input_path: &Path,
+    output_path: &Path,
+    start_sec: f64,
+    end_sec: Option<f64>,
+    speed_factor: f64,
+) -> MediaResult<PathBuf> {
+    if !input_path.is_file() {
+        return Err(MediaError::Transcode("源视频文件不存在".to_string()));
+    }
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Transcode(format!("mkdir failed: {e}")))?;
+    }
+    let safe_start = if start_sec.is_finite() && start_sec > 0.0 {
+        start_sec
+    } else {
+        0.0
+    };
+    let safe_end = end_sec.filter(|&v| v.is_finite() && v > safe_start + 0.05);
+    let safe_speed = if speed_factor.is_finite() {
+        speed_factor.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::trim_and_speed_mp4(
+            input_path,
+            output_path,
+            safe_start,
+            safe_end.unwrap_or(0.0),
+            safe_speed,
+        )?;
+        Ok(output_path.to_path_buf())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::trim_and_speed_mp4(
+            input_path,
+            output_path,
+            safe_start,
+            safe_end,
+            safe_speed,
+        )?;
+        Ok(output_path.to_path_buf())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (safe_start, safe_end, safe_speed);
+        Err(MediaError::Transcode(
+            "Linux 平台请安装可选 FFmpeg 插件进行裁剪与变速导出".to_string(),
         ))
     }
 }
@@ -1533,6 +1735,15 @@ mod macos_impl {
             err_buf: *mut c_char,
             err_len: usize,
         ) -> c_int;
+        fn pinshot_macos_trim_speed_mp4(
+            input_path: *const c_char,
+            output_path: *const c_char,
+            start_sec: f64,
+            end_sec: f64,
+            speed_factor: f64,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
         fn pinshot_macos_extract_frame_rgba(
             input_path: *const c_char,
             timestamp_ms: u64,
@@ -1573,6 +1784,7 @@ mod macos_impl {
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         config: RecordingConfig,
+        locked_display: Option<u32>,
         out_w: u32,
         out_h: u32,
         fps: u32,
@@ -1661,7 +1873,7 @@ mod macos_impl {
         let mut last_pts_ms: i64 = -1;
         let mut frames_written: u64 = 0;
         let mut last_paused = initial_audio_paused;
-        let display_opt = normalize_recording_display_id(config.display_id);
+        let display_opt = locked_display.or_else(|| normalize_recording_display_id(config.display_id));
         system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
 
         while !stop_flag.load(Ordering::SeqCst) {
@@ -1815,6 +2027,38 @@ mod macos_impl {
             return Err(MediaError::Transcode(read_err_buf(
                 &err_buf,
                 "AVAssetExportSession failed",
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn trim_and_speed_mp4(
+        input_path: &Path,
+        output_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        speed_factor: f64,
+    ) -> MediaResult<()> {
+        let c_in = CString::new(input_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Transcode("invalid input path".to_string()))?;
+        let c_out = CString::new(output_path.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Transcode("invalid output path".to_string()))?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let rc = unsafe {
+            pinshot_macos_trim_speed_mp4(
+                c_in.as_ptr(),
+                c_out.as_ptr(),
+                start_sec,
+                end_sec,
+                speed_factor,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(MediaError::Transcode(read_err_buf(
+                &err_buf,
+                "AVAssetExportSession trim/speed failed",
             )));
         }
         Ok(())
@@ -2539,6 +2783,7 @@ mod windows_impl {
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         config: RecordingConfig,
+        locked_display: Option<u32>,
         out_w: u32,
         out_h: u32,
         fps: u32,
@@ -2633,7 +2878,7 @@ mod windows_impl {
         let mut audio_pts_hns: i64 = 0;
         let mut smooth_mic: f32 = 0.0;
         let mut smooth_sys: f32 = 0.0;
-        let display_opt = normalize_recording_display_id(config.display_id);
+        let display_opt = locked_display.or_else(|| normalize_recording_display_id(config.display_id));
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
@@ -3265,6 +3510,28 @@ mod windows_impl {
         out
     }
 
+    unsafe fn read_video_stream_fps(reader: &IMFSourceReader, video_idx: u32) -> u32 {
+        for mt in [
+            reader.GetNativeMediaType(video_idx, 0).ok(),
+            reader.GetCurrentMediaType(video_idx).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_RATE) {
+                let num = (packed >> 32) as u32;
+                let den = (packed & 0xFFFF_FFFF) as u32;
+                if num > 0 && den > 0 {
+                    let rounded = ((f64::from(num)) / (f64::from(den))).round() as u32;
+                    if (1..=120).contains(&rounded) {
+                        return rounded;
+                    }
+                }
+            }
+        }
+        30
+    }
+
     pub fn transcode_mp4(
         input_path: &Path,
         output_path: &Path,
@@ -3278,6 +3545,7 @@ mod windows_impl {
         let (video_reader_idx_opt, audio_reader_idx_opt) =
             unsafe { discover_reader_stream_indices(&reader) };
         let video_reader_idx = video_reader_idx_opt.unwrap_or(0);
+        let source_fps = unsafe { read_video_stream_fps(&reader, video_reader_idx) };
 
         let mut audio_reader_fmt = audio_reader_idx_opt
             .and_then(|a_idx| unsafe { configure_reader_audio_pcm(&reader, a_idx) });
@@ -3307,13 +3575,13 @@ mod windows_impl {
                 output_path,
                 target_w,
                 target_h,
-                30,
+                source_fps,
                 bitrate,
                 use_hevc,
                 active_audio_reader_idx.is_some(),
             )?
         };
-        let frame_dur_hns: i64 = 10_000_000 / 30;
+        let frame_dur_hns: i64 = (10_000_000 / i64::from(source_fps.max(1))).max(1);
         let mut frames_written: u64 = 0;
         let mut audio_samples_written: u64 = 0;
         let mut last_video_pts: Option<i64> = None;
@@ -3421,6 +3689,214 @@ mod windows_impl {
         }
         Ok(())
     }
+
+    pub fn trim_and_speed_mp4(
+        input_path: &Path,
+        output_path: &Path,
+        start_sec: f64,
+        end_sec: Option<f64>,
+        speed_factor: f64,
+    ) -> MediaResult<()> {
+        let _mf = MfSessionGuard::start()?;
+        let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
+        let (video_reader_idx_opt, audio_reader_idx_opt) =
+            unsafe { discover_reader_stream_indices(&reader) };
+        let video_reader_idx = video_reader_idx_opt.unwrap_or(0);
+        let source_fps = unsafe { read_video_stream_fps(&reader, video_reader_idx) };
+
+        let target_w = fmt.width.max(16) & !1;
+        let target_h = fmt.height.max(16) & !1;
+        let out_fps = ((f64::from(source_fps) * speed_factor).round() as u32).clamp(15, 60);
+        let bitrate = if target_w >= 1920 || target_h >= 1080 {
+            8_000_000
+        } else {
+            4_500_000
+        };
+
+        let mut audio_reader_fmt = audio_reader_idx_opt
+            .and_then(|a_idx| unsafe { configure_reader_audio_pcm(&reader, a_idx) });
+        let audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx_opt
+        } else {
+            None
+        };
+
+        unsafe {
+            let _ = reader.SetStreamSelection(MF_ALL_STREAMS, BOOL(0));
+            let _ = reader.SetStreamSelection(video_reader_idx, BOOL(1));
+            if let Some(a_idx) = audio_reader_idx {
+                if reader.SetStreamSelection(a_idx, BOOL(1)).is_err() {
+                    audio_reader_fmt = None;
+                }
+            }
+        }
+        let active_audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx
+        } else {
+            None
+        };
+
+        let start_hns = (start_sec * 10_000_000.0).round() as i64;
+        let end_hns = end_sec.map(|e| (e * 10_000_000.0).round() as i64);
+        if start_hns > 5_000_000 {
+            let seek_hns = start_hns.saturating_sub(5_000_000);
+            unsafe {
+                let seek_pos = PROPVARIANT::from(seek_hns);
+                let guid_null = GUID::zeroed();
+                let _ = reader.SetCurrentPosition(&guid_null, &seek_pos);
+            }
+        }
+
+        let (writer, stream_index, writer_audio_idx) = unsafe {
+            create_sink_writer(
+                output_path,
+                target_w,
+                target_h,
+                out_fps,
+                bitrate,
+                false,
+                active_audio_reader_idx.is_some(),
+            )?
+        };
+        let frame_dur_hns: i64 = (10_000_000 / i64::from(out_fps.max(1))).max(1);
+        let min_step_hns: i64 = (frame_dur_hns / 2).max(1);
+        let mut frames_written: u64 = 0;
+        let mut audio_samples_written: u64 = 0;
+        let mut last_video_pts: Option<i64> = None;
+        let mut audio_cursor_hns: i64 = 0;
+        let mut video_eos = false;
+        let mut audio_eos = active_audio_reader_idx.is_none() || writer_audio_idx.is_none();
+
+        unsafe {
+            while !(video_eos && audio_eos) {
+                let read_stream = match (video_eos, audio_eos, active_audio_reader_idx) {
+                    (false, false, Some(_)) => MF_ANY_STREAM,
+                    (false, true, _) => video_reader_idx,
+                    (true, false, Some(a_idx)) => a_idx,
+                    _ => break,
+                };
+                let mut actual_stream: u32 = if read_stream == MF_ANY_STREAM {
+                    video_reader_idx
+                } else {
+                    read_stream
+                };
+                let mut flags: u32 = 0;
+                let mut ts: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                reader
+                    .ReadSample(
+                        read_stream,
+                        0,
+                        Some(std::ptr::from_mut(&mut actual_stream)),
+                        Some(std::ptr::from_mut(&mut flags)),
+                        Some(std::ptr::from_mut(&mut ts)),
+                        Some(std::ptr::from_mut(&mut sample)),
+                    )
+                    .map_err(|e| MediaError::Transcode(format!("ReadSample failed: {e}")))?;
+
+                if actual_stream == video_reader_idx || read_stream == video_reader_idx {
+                    refresh_video_format_if_changed(&reader, flags, &mut fmt);
+                    if let Some(smp) = sample {
+                        if let Some(limit) = end_hns {
+                            if ts > limit {
+                                video_eos = true;
+                                continue;
+                            }
+                        }
+                        if ts >= start_hns {
+                            let rel_hns = ts.saturating_sub(start_hns);
+                            let scaled_pts = ((rel_hns as f64) / speed_factor).round() as i64;
+                            let skip_dup = last_video_pts
+                                .is_some_and(|prev| scaled_pts < prev.saturating_add(min_step_hns));
+                            if !skip_dup {
+                                let frame = sample_to_rgba_frame(&smp, fmt)?;
+                                let scaled = resize_rgba_cow(&frame, target_w, target_h);
+                                let next_pts = match last_video_pts {
+                                    Some(prev) => scaled_pts.max(prev.saturating_add(1)),
+                                    None => 0,
+                                };
+                                write_rgba_sample(
+                                    &writer,
+                                    stream_index,
+                                    scaled.as_ref(),
+                                    next_pts,
+                                    frame_dur_hns,
+                                )?;
+                                last_video_pts = Some(next_pts);
+                                frames_written = frames_written.saturating_add(1);
+                            }
+                        }
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        video_eos = true;
+                    }
+                } else if Some(actual_stream) == active_audio_reader_idx {
+                    if (flags & MF_READERF_CURRENTMEDIATYPECHANGED_FLAG) != 0 {
+                        if let Ok(mt) = reader.GetCurrentMediaType(actual_stream) {
+                            audio_reader_fmt = Some(read_audio_pcm_format(&mt));
+                        }
+                    }
+                    if let (Some(smp), Some(a_out_idx), Some(a_fmt)) =
+                        (sample, writer_audio_idx, audio_reader_fmt)
+                    {
+                        if let Some(limit) = end_hns {
+                            if ts > limit {
+                                audio_eos = true;
+                                continue;
+                            }
+                        }
+                        if ts >= start_hns {
+                            if let Some(pcm) = sample_to_pcm16_stereo_48k(&smp, a_fmt) {
+                                let scaled_pcm =
+                                    resample_pcm16_stereo_bytes_speed(&pcm, speed_factor);
+                                if !scaled_pcm.is_empty() {
+                                    if let Ok(dur_hns) = write_pcm_audio_sample(
+                                        &writer,
+                                        a_out_idx,
+                                        &scaled_pcm,
+                                        audio_cursor_hns,
+                                    ) {
+                                        if dur_hns > 0 {
+                                            audio_cursor_hns =
+                                                audio_cursor_hns.saturating_add(dur_hns);
+                                            audio_samples_written =
+                                                audio_samples_written.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        audio_eos = true;
+                    }
+                } else if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    video_eos = true;
+                    audio_eos = true;
+                }
+            }
+
+            if frames_written == 0 {
+                drop(writer);
+                let _ = fs::remove_file(output_path);
+                return Err(MediaError::Transcode(
+                    "选定裁剪区间内没有可导出的视频帧，请调整起止时间后重试".to_string(),
+                ));
+            }
+
+            if let Some(a_out_idx) = writer_audio_idx {
+                if audio_samples_written == 0 {
+                    let silent_pcm = vec![0u8; 1024 * (AUDIO_BLOCK_ALIGN as usize)];
+                    let _ = write_pcm_audio_sample(&writer, a_out_idx, &silent_pcm, 0);
+                }
+            }
+
+            writer
+                .Finalize()
+                .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3438,6 +3914,34 @@ mod tests {
     fn recording_display_id_zero_maps_to_none_for_true_primary_monitor() {
         assert_eq!(normalize_recording_display_id(0), None);
         assert_eq!(normalize_recording_display_id(2), Some(2));
+    }
+
+    #[test]
+    fn pcm16_stereo_speed_resampler_scales_duration_and_preserves_channels() {
+        // 100 stereo frames: L = +10000, R = -10000
+        let mut src = Vec::with_capacity(200);
+        for _ in 0..100 {
+            src.push(10_000i16);
+            src.push(-10_000i16);
+        }
+        let same = resample_pcm16_stereo_speed(&src, 1.0);
+        assert_eq!(same.len(), 200);
+        assert_eq!(same[0], 10_000);
+        assert_eq!(same[1], -10_000);
+
+        let fast2x = resample_pcm16_stereo_speed(&src, 2.0);
+        assert_eq!(fast2x.len(), 100); // 50 stereo frames
+        assert_eq!(fast2x[0], 10_000);
+        assert_eq!(fast2x[1], -10_000);
+
+        let fast4x = resample_pcm16_stereo_speed(&src, 4.0);
+        assert_eq!(fast4x.len(), 50); // 25 stereo frames
+        assert_eq!(fast4x[48], 10_000);
+        assert_eq!(fast4x[49], -10_000);
+
+        let bytes: Vec<u8> = src.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let bytes2x = resample_pcm16_stereo_bytes_speed(&bytes, 2.0);
+        assert_eq!(bytes2x.len(), 200); // 50 stereo frames * 4 bytes
     }
 
     #[test]

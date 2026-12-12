@@ -758,6 +758,108 @@ int pinshot_macos_transcode_mp4(
     }
 }
 
+int pinshot_macos_trim_speed_mp4(
+    const char *input_path,
+    const char *output_path,
+    double start_sec,
+    double end_sec,
+    double speed_factor,
+    char *err_buf,
+    size_t err_len
+) {
+    @autoreleasepool {
+        if (input_path == NULL || output_path == NULL) {
+            pinshot_media_write_err(err_buf, err_len, @"Invalid trim/speed paths");
+            return -1;
+        }
+        NSString *inStr = [NSString stringWithUTF8String:input_path];
+        NSString *outStr = [NSString stringWithUTF8String:output_path];
+        if (inStr == nil || outStr == nil) {
+            pinshot_media_write_err(err_buf, err_len, @"Invalid UTF-8 trim/speed paths");
+            return -1;
+        }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:outStr]) {
+            [fm removeItemAtPath:outStr error:nil];
+        }
+
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:inStr] options:nil];
+        double totalSec = CMTimeGetSeconds(asset.duration);
+        if (!isfinite(totalSec) || totalSec <= 0.05) {
+            pinshot_media_write_err(err_buf, err_len, @"源视频时长无效，无法裁剪");
+            return -2;
+        }
+
+        double safeStart = isfinite(start_sec) && start_sec > 0.0 ? start_sec : 0.0;
+        if (safeStart >= totalSec - 0.05) {
+            safeStart = fmax(0.0, totalSec - 0.1);
+        }
+        double safeEnd = (isfinite(end_sec) && end_sec > safeStart + 0.05)
+            ? fmin(end_sec, totalSec)
+            : totalSec;
+        double spanSec = fmax(0.05, safeEnd - safeStart);
+        double safeSpeed = (isfinite(speed_factor) && speed_factor >= 0.5 && speed_factor <= 16.0)
+            ? speed_factor
+            : 1.0;
+
+        AVMutableComposition *composition = [AVMutableComposition composition];
+        CMTime startTime = CMTimeMakeWithSeconds(safeStart, 600);
+        CMTime clipDur = CMTimeMakeWithSeconds(spanSec, 600);
+        CMTimeRange srcRange = CMTimeRangeMake(startTime, clipDur);
+
+        NSError *insertErr = nil;
+        if (![composition insertTimeRange:srcRange ofAsset:asset atTime:kCMTimeZero error:&insertErr]) {
+            pinshot_media_write_err(
+                err_buf,
+                err_len,
+                insertErr.localizedDescription ?: @"AVMutableComposition insertTimeRange failed"
+            );
+            return -3;
+        }
+
+        if (fabs(safeSpeed - 1.0) > 0.01) {
+            double scaledSec = fmax(0.05, spanSec / safeSpeed);
+            CMTime scaledDur = CMTimeMakeWithSeconds(scaledSec, 600);
+            [composition scaleTimeRange:CMTimeRangeMake(kCMTimeZero, clipDur) toDuration:scaledDur];
+        }
+
+        AVAssetExportSession *session =
+            [[AVAssetExportSession alloc] initWithAsset:composition
+                                             presetName:AVAssetExportPresetHighestQuality];
+        if (session == nil) {
+            session = [[AVAssetExportSession alloc] initWithAsset:composition
+                                                       presetName:AVAssetExportPreset1920x1080];
+        }
+        if (session == nil) {
+            pinshot_media_write_err(err_buf, err_len, @"Failed to create AVAssetExportSession for trim/speed");
+            return -4;
+        }
+        session.outputURL = [NSURL fileURLWithPath:outStr];
+        session.outputFileType = AVFileTypeMPEG4;
+        session.shouldOptimizeForNetworkUse = YES;
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [session exportAsynchronouslyWithCompletionHandler:^{
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, timeout) != 0) {
+            [session cancelExport];
+            pinshot_media_write_err(err_buf, err_len, @"AVAssetExportSession trim/speed timed out");
+            return -5;
+        }
+        if (session.status != AVAssetExportSessionStatusCompleted) {
+            pinshot_media_write_err(
+                err_buf,
+                err_len,
+                session.error.localizedDescription ?: @"AVAssetExportSession trim/speed failed"
+            );
+            return -6;
+        }
+        return 0;
+    }
+}
+
 uint8_t *pinshot_macos_extract_frame_rgba(
     const char *input_path,
     uint64_t timestamp_ms,

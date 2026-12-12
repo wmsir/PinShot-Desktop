@@ -288,9 +288,13 @@ pub async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool
         }
         let actual = manager.is_enabled().unwrap_or(enabled);
         let st = app_bg.state::<AppState>();
-        if let Ok(mut guard) = st.settings.lock() {
+        let updated_settings = st.settings.lock().ok().map(|mut guard| {
             guard.launch_at_startup = actual;
             st.persist_settings(&guard);
+            guard.clone()
+        });
+        if let Some(updated) = updated_settings {
+            let _ = app_bg.emit("settings-updated", &updated);
         }
         Ok::<bool, String>(actual)
     })
@@ -354,6 +358,8 @@ pub fn withdraw_privacy_consent(app: AppHandle, state: State<'_, AppState>) -> R
         *guard = reset;
         state.persist_privacy_consent(&guard);
     }
+    state.finalize_active_media_on_exit();
+    state.flush_pending_persistence();
     app.exit(0);
     Ok(())
 }
@@ -457,6 +463,10 @@ pub fn show_main_window(app: AppHandle) -> Result<(), String> {
 pub fn exit_application(app: AppHandle) -> Result<(), String> {
     let _ = pinshot_platform::release_split_dock_work_area();
     let _ = pinshot_platform::restore_fitted_external_window();
+    if let Some(st) = app.try_state::<AppState>() {
+        st.finalize_active_media_on_exit();
+        st.flush_pending_persistence();
+    }
     app.exit(0);
     Ok(())
 }

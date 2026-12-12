@@ -69,119 +69,123 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                 let token_supported = last_token.is_some() || clipboard_change_token().is_some();
                 thread::sleep(Duration::from_millis(if token_supported { 650 } else { 1200 }));
 
-                let Some(state) = app.try_state::<AppState>() else {
-                    continue;
-                };
-                let consented = state
-                    .privacy_consent
-                    .lock()
-                    .map(|c| c.accepted)
-                    .unwrap_or(false);
-                if !consented {
-                    last_token = clipboard_change_token();
-                    continue;
-                }
-
-                // Periodically enforce sensitive auto-burn TTL (~every 5s)
-                burn_tick = burn_tick.wrapping_add(1);
-                if burn_tick.is_multiple_of(8)
-                    && state.purge_expired_sensitive_clipboard_entries() > 0
-                {
-                    let _ = app.emit("clipboard-updated", true);
-                }
-
-                let (enabled, capture_images, auto_ocr_images, ignored_apps) = state
-                    .settings
-                    .lock()
-                    .map(|s| {
-                        (
-                            s.clipboard_history_enabled,
-                            s.clipboard_capture_images,
-                            s.clipboard_auto_ocr_images,
-                            s.clipboard_ignored_apps.clone(),
-                        )
-                    })
-                    .unwrap_or((true, true, true, Vec::new()));
-                let paused = state.clipboard_paused.load(Ordering::SeqCst);
-                let current_token = clipboard_change_token();
-
-                if !enabled || paused {
-                    last_token = current_token;
-                    continue;
-                }
-
-                if let Some(tok) = current_token {
-                    if last_token == Some(tok) {
-                        continue;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Some(state) = app.try_state::<AppState>() else {
+                        return;
+                    };
+                    let consented = state
+                        .privacy_consent
+                        .lock()
+                        .map(|c| c.accepted)
+                        .unwrap_or(false);
+                    if !consented {
+                        last_token = clipboard_change_token();
+                        return;
                     }
-                    last_token = Some(tok);
-                }
 
-                let (source_app, source_title) = active_foreground_app_info().unwrap_or_default();
-                if is_ignored_clipboard_source(&source_app, &source_title, &ignored_apps) {
-                    continue;
-                }
+                    // Periodically enforce sensitive auto-burn TTL (~every 5s)
+                    burn_tick = burn_tick.wrapping_add(1);
+                    if burn_tick.is_multiple_of(8)
+                        && state.purge_expired_sensitive_clipboard_entries() > 0
+                    {
+                        let _ = app.emit("clipboard-updated", true);
+                    }
 
-                let Ok(payload) = read_clipboard_payload() else {
-                    continue;
-                };
-
-                let last_hash = state
-                    .clipboard_last_hash
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-
-                match payload {
-                    ClipboardPayload::Text(text) => {
-                        if text.trim().is_empty() {
-                            continue;
-                        }
-                        let clipped: String = text.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
-                        let hash = compute_clipboard_text_hash(&clipped);
-                        if last_hash.as_deref() == Some(hash.as_str()) {
-                            continue;
-                        }
-                        if state
-                            .ingest_clipboard_text_with_source(
-                                clipped,
-                                String::new(),
-                                false,
-                                source_app,
-                                source_title,
+                    let (enabled, capture_images, auto_ocr_images, ignored_apps) = state
+                        .settings
+                        .lock()
+                        .map(|s| {
+                            (
+                                s.clipboard_history_enabled,
+                                s.clipboard_capture_images,
+                                s.clipboard_auto_ocr_images,
+                                s.clipboard_ignored_apps.clone(),
                             )
-                            .is_some()
-                        {
-                            let _ = app.emit("clipboard-updated", true);
-                        }
+                        })
+                        .unwrap_or((true, true, true, Vec::new()));
+                    let paused = state.clipboard_paused.load(Ordering::SeqCst);
+                    let current_token = clipboard_change_token();
+
+                    if !enabled || paused {
+                        last_token = current_token;
+                        return;
                     }
-                    ClipboardPayload::Image(frame) => {
-                        if !capture_images || frame.width == 0 || frame.height == 0 {
-                            continue;
+
+                    if let Some(tok) = current_token {
+                        if last_token == Some(tok) {
+                            return;
                         }
-                        let hash =
-                            compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba);
-                        if last_hash.as_deref() == Some(hash.as_str()) {
-                            continue;
-                        }
-                        if let Some(entry) = state.ingest_clipboard_image_with_source(
-                            &frame,
-                            source_app,
-                            source_title,
-                        ) {
-                            let _ = app.emit("clipboard-updated", true);
-                            if auto_ocr_images && entry.ocr_text.trim().is_empty() {
-                                let _ = state.enqueue_background_ocr(
-                                    crate::state::BgOcrJob::Clipboard {
-                                        entry_id: entry.id.clone(),
-                                        frame,
-                                    },
-                                );
+                        last_token = Some(tok);
+                    }
+
+                    let (source_app, source_title) =
+                        active_foreground_app_info().unwrap_or_default();
+                    if is_ignored_clipboard_source(&source_app, &source_title, &ignored_apps) {
+                        return;
+                    }
+
+                    let Ok(payload) = read_clipboard_payload() else {
+                        return;
+                    };
+
+                    let last_hash = state
+                        .clipboard_last_hash
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone());
+
+                    match payload {
+                        ClipboardPayload::Text(text) => {
+                            if text.trim().is_empty() {
+                                return;
+                            }
+                            let clipped: String =
+                                text.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+                            let hash = compute_clipboard_text_hash(&clipped);
+                            if last_hash.as_deref() == Some(hash.as_str()) {
+                                return;
+                            }
+                            if state
+                                .ingest_clipboard_text_with_source(
+                                    clipped,
+                                    String::new(),
+                                    false,
+                                    source_app,
+                                    source_title,
+                                )
+                                .is_some()
+                            {
+                                let _ = app.emit("clipboard-updated", true);
                             }
                         }
+                        ClipboardPayload::Image(frame) => {
+                            if !capture_images || frame.width == 0 || frame.height == 0 {
+                                return;
+                            }
+                            let hash =
+                                compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba);
+                            if last_hash.as_deref() == Some(hash.as_str()) {
+                                return;
+                            }
+                            if let Some(entry) = state.ingest_clipboard_image_with_source(
+                                &frame,
+                                source_app,
+                                source_title,
+                            ) {
+                                let _ = app.emit("clipboard-updated", true);
+                                if auto_ocr_images && entry.ocr_text.trim().is_empty() {
+                                    let _ = state.enqueue_background_ocr(
+                                        crate::state::BgOcrJob::Clipboard {
+                                            entry_id: entry.id.clone(),
+                                            frame,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        ClipboardPayload::Empty => {}
                     }
-                    ClipboardPayload::Empty => {}
-                }
+                }));
             }
         });
 }
@@ -483,7 +487,8 @@ pub async fn transform_and_copy_clipboard_entry(
         return Err("图片记录不支持文本转换".to_string());
     }
     let transformed = transform_clipboard_text(&entry.text_content, transform)?;
-    let hash = compute_clipboard_text_hash(&transformed);
+    let clipped: String = transformed.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+    let hash = compute_clipboard_text_hash(&clipped);
     if let Ok(mut last) = state.clipboard_last_hash.lock() {
         *last = Some(hash);
     }
@@ -534,7 +539,8 @@ pub async fn merge_copy_clipboard_entries(
         return Err("所选条目中没有可合并的文本内容".to_string());
     }
     let merged = parts.join(&sep);
-    let hash = compute_clipboard_text_hash(&merged);
+    let clipped: String = merged.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+    let hash = compute_clipboard_text_hash(&clipped);
     if let Ok(mut last) = state.clipboard_last_hash.lock() {
         *last = Some(hash);
     }
@@ -799,12 +805,13 @@ pub fn clear_clipboard_entries(
     keep_pinned: Option<bool>,
 ) -> Result<u32, String> {
     let preserve_pinned = keep_pinned.unwrap_or(true);
-    let (removed_count, removed_paths) = {
+    let (removed_count, removed_paths, removed_ids) = {
         let mut guard = state
             .clipboard_entries
             .lock()
             .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
         let mut paths = Vec::new();
+        let mut ids = Vec::new();
         let mut kept = Vec::with_capacity(guard.len());
         let mut count = 0u32;
         for item in guard.drain(..) {
@@ -812,6 +819,7 @@ pub fn clear_clipboard_entries(
                 kept.push(item);
             } else {
                 count = count.saturating_add(1);
+                ids.push(item.id);
                 if let Some(p) = item.image_path {
                     if !p.is_empty() {
                         paths.push(p);
@@ -821,7 +829,7 @@ pub fn clear_clipboard_entries(
         }
         *guard = kept;
         state.persist_clipboard_entries(&guard);
-        (count, paths)
+        (count, paths, ids)
     };
     if let Ok(mut q) = state.clipboard_queue.lock() {
         if let Ok(entries) = state.clipboard_entries.lock() {
@@ -830,6 +838,9 @@ pub fn clear_clipboard_entries(
     }
     for p in removed_paths {
         let _ = fs::remove_file(p);
+    }
+    for id in removed_ids {
+        state.remove_cached_thumbnail(&id);
     }
     let _ = app.emit("clipboard-updated", true);
     Ok(removed_count)
@@ -920,16 +931,27 @@ pub fn add_to_staging_shelf(
     if item.created_at == 0 {
         item.created_at = now_epoch_ms();
     }
+    if item.preview_text.trim().is_empty() && !item.subtitle.trim().is_empty() {
+        item.preview_text = item.subtitle.clone();
+    } else if item.subtitle.trim().is_empty() && !item.preview_text.trim().is_empty() {
+        item.subtitle = item.preview_text.clone();
+    }
     let snapshot = {
         let mut guard = state
             .staging_shelf
             .lock()
             .map_err(|_| "staging_shelf lock poisoned".to_string())?;
-        // Avoid exact duplicate frame/path entries
+        // Avoid exact duplicate frame/path/history entries without falsely deduplicating
+        // distinct images that share identical or short OCR preview text.
         let dup = guard.iter().any(|existing| {
-            (!item.frame_id.is_empty() && existing.frame_id == item.frame_id)
+            (item.history_id.is_some() && existing.history_id == item.history_id)
+                || (item.clipboard_id.is_some() && existing.clipboard_id == item.clipboard_id)
+                || (!item.frame_id.is_empty() && existing.frame_id == item.frame_id)
                 || (!item.file_path.is_empty() && existing.file_path == item.file_path)
-                || (!item.text_content.is_empty() && existing.text_content == item.text_content)
+                || (item.kind == "text"
+                    && !item.text_content.is_empty()
+                    && existing.kind == "text"
+                    && existing.text_content == item.text_content)
         });
         if !dup {
             guard.insert(0, item);

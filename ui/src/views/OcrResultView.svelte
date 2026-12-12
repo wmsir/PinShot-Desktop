@@ -147,6 +147,9 @@
         subscribeEvent('ocr-result-updated', () => {
           if (!disposed) void loadResult();
         }),
+        subscribeEvent('settings-updated', () => {
+          if (!disposed) void loadEngineStatus();
+        }),
         subscribeEvent<OcrEngineStatus>('ocr-engine-updated', (st) => {
           if (!disposed && st) {
             engineStatus = st;
@@ -446,6 +449,12 @@
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        e.preventDefault();
+        active.blur();
+        return;
+      }
       void closeOcrResultWindow();
     }
   }

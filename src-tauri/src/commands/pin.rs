@@ -1,13 +1,16 @@
 use crate::commands::capture::{open_frame_in_reannotate_overlay_async, save_frame_with_policy};
+use crate::commands::tools::{ensure_ocr_pro_or_paywall, finish_ocr_on_frame};
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    normalize_quarter_rotation, render_beautified_rgba, transform_rgba_pixels, BeautifyConfig,
-    CaptureSessionData, PinGroupInfo, PinWindowMeta, ProFeatureKey, RectArea, DEFAULT_PIN_GROUP_ID,
+    decode_qr_from_rgba, normalize_quarter_rotation, render_beautified_rgba, transform_rgba_pixels,
+    BeautifyConfig, CaptureSessionData, OcrResultData, PinGroupInfo, PinWindowMeta, ProFeatureKey,
+    QrScanResultData, RectArea, DEFAULT_PIN_GROUP_ID,
 };
 use pinshot_platform::{
-    copy_rgba_to_clipboard, now_epoch_ms, read_clipboard_payload, render_text_card_rgba,
-    ClipboardPayload, RgbaFrame,
+    copy_rgba_to_clipboard, get_cursor_position_physical, list_displays, now_epoch_ms,
+    read_clipboard_payload, render_text_card_rgba, select_display_for_cursor, ClipboardPayload,
+    RgbaFrame,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -68,6 +71,26 @@ pub(crate) fn apply_pin_frame_transform(
     RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())
 }
 
+/// Scales `(w, h)` proportionally to fit inside `(max_w, max_h)` while preserving aspect ratio
+/// so long screenshots (`800x4000`) and 4K local images never distort or overflow the monitor.
+pub fn clamp_pin_dimensions_preserving_aspect(
+    w: u32,
+    h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32) {
+    let sw = w.max(1);
+    let sh = h.max(1);
+    let mw = max_w.max(64);
+    let mh = max_h.max(64);
+    let scale = (f64::from(mw) / f64::from(sw))
+        .min(f64::from(mh) / f64::from(sh))
+        .min(1.0);
+    let tw = ((f64::from(sw) * scale).round() as u32).max(48);
+    let th = ((f64::from(sh) * scale).round() as u32).max(36);
+    (tw, th)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_and_open_pin(
     app: &AppHandle,
@@ -87,17 +110,44 @@ pub fn create_and_open_pin(
         .map(|s| s.default_pin_opacity.clamp(0.25, 1.0))
         .unwrap_or(1.0);
 
-    let (x, y, target_w, target_h) = if let Some(r) = rect {
-        (r.x, r.y, r.width.max(44), r.height.max(32))
+    let displays = list_displays().unwrap_or_default();
+    let cursor = get_cursor_position_physical();
+    let active_disp = select_display_for_cursor(&displays, cursor)
+        .and_then(|cid| displays.iter().find(|d| d.display_id == cid))
+        .or_else(|| displays.iter().find(|d| d.is_default))
+        .or_else(|| displays.first());
+    let mon_max_w = active_disp.map_or(1600, |d| (d.width_px * 85 / 100).max(400));
+    let mon_max_h = active_disp.map_or(920, |d| (d.height_px * 85 / 100).max(320));
+
+    let (x, y, target_w, target_h, initial_scale) = if let Some(r) = rect {
+        let raw_w = r.width.max(44);
+        let raw_h = r.height.max(32);
+        if raw_w > mon_max_w || raw_h > mon_max_h {
+            let (tw, th) = clamp_pin_dimensions_preserving_aspect(raw_w, raw_h, mon_max_w, mon_max_h);
+            let sc = (f64::from(tw) / f64::from(width.max(1))).clamp(0.2, 1.0);
+            let (mx, my) = active_disp.map_or((0, 0), |d| (d.x, d.y));
+            (
+                r.x.max(mx + 16),
+                r.y.max(my + 16),
+                tw,
+                th,
+                sc,
+            )
+        } else {
+            (r.x, r.y, raw_w, raw_h, 1.0)
+        }
     } else {
         let count = state.pins.lock().map(|p| p.len() as i32).unwrap_or(0);
         let offset = (count % 6) * 28;
-        (
-            120 + offset,
-            120 + offset,
-            width.clamp(48, 960),
-            height.clamp(36, 720),
-        )
+        let (tw, th) = clamp_pin_dimensions_preserving_aspect(
+            width,
+            height,
+            mon_max_w.min(960),
+            mon_max_h.min(720),
+        );
+        let sc = (f64::from(tw) / f64::from(width.max(1))).clamp(0.2, 1.0);
+        let (base_x, base_y) = active_disp.map_or((120, 120), |d| (d.x + 120, d.y + 120));
+        (base_x + offset, base_y + offset, tw, th, sc)
     };
 
     let meta = PinWindowMeta {
@@ -110,7 +160,7 @@ pub fn create_and_open_pin(
         height: target_h,
         original_width: width.max(1),
         original_height: height.max(1),
-        scale: 1.0,
+        scale: initial_scale,
         opacity: default_opacity,
         collapsed: false,
         topmost: true,
@@ -203,7 +253,15 @@ pub fn replace_existing_pin_frame(
     if old_frame_id != updated.frame_id {
         let _ = state.release_frame_if_unreferenced(&old_frame_id);
     }
-    windows::update_pin_window_geometry(app, &updated);
+    let was_compact = updated.collapsed || updated.thumbnail_mode;
+    if let Some((nx, ny)) = windows::update_pin_window_geometry(app, &updated, was_compact) {
+        if let Ok(mut pins) = state.pins.lock() {
+            if let Some(p) = pins.iter_mut().find(|p| p.pin_id == updated.pin_id) {
+                p.x = nx;
+                p.y = ny;
+            }
+        }
+    }
     let _ = app.emit("pins-updated", true);
     Ok(updated)
 }
@@ -382,7 +440,7 @@ pub async fn update_pin_transform(
     thumbnail_mode: Option<bool>,
     locked: Option<bool>,
 ) -> Result<PinWindowMeta, String> {
-    let updated = {
+    let (was_compact, mut updated) = {
         let mut pins = state
             .pins
             .lock()
@@ -391,6 +449,15 @@ pub async fn update_pin_transform(
             .iter_mut()
             .find(|p| p.pin_id == pin_id)
             .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
+        let was_compact = meta.collapsed || meta.thumbnail_mode;
+        if !was_compact {
+            if let Some(win) = app.get_webview_window(&meta.window_label) {
+                if let Ok(pos) = win.outer_position() {
+                    meta.x = pos.x;
+                    meta.y = pos.y;
+                }
+            }
+        }
 
         if let Some(lk) = locked {
             meta.locked = lk;
@@ -437,10 +504,19 @@ pub async fn update_pin_transform(
                 meta.thumbnail_mode = false;
             }
         }
-        meta.clone()
+        (was_compact, meta.clone())
     };
 
-    windows::update_pin_window_geometry(&app, &updated);
+    if let Some((nx, ny)) = windows::update_pin_window_geometry(&app, &updated, was_compact) {
+        updated.x = nx;
+        updated.y = ny;
+        if let Ok(mut pins) = state.pins.lock() {
+            if let Some(p) = pins.iter_mut().find(|p| p.pin_id == updated.pin_id) {
+                p.x = nx;
+                p.y = ny;
+            }
+        }
+    }
     let _ = app.emit("pins-updated", true);
     Ok(updated)
 }
@@ -671,16 +747,37 @@ pub async fn save_pin_image(
         .map(|s| s.clone())
         .unwrap_or_default();
 
-    let app_bg = app.clone();
+    let want_beautify = beautify.as_ref().is_some_and(|c| c.enabled);
+    if want_beautify {
+        let app_chk = app.clone();
+        let unlocked = tauri::async_runtime::spawn_blocking(move || {
+            app_chk
+                .state::<AppState>()
+                .is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation)
+        })
+        .await
+        .map_err(|e| format!("校验美化权限失败: {e}"))?;
+        if !unlocked {
+            let app_pw = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                app_pw
+                    .state::<AppState>()
+                    .track_paywall_view(Some(ProFeatureKey::AdvancedAnnotation));
+            })
+            .await;
+            if let Ok(mut trig) = state.active_paywall_trigger.lock() {
+                *trig = Some(ProFeatureKey::AdvancedAnnotation);
+            }
+            let _ = windows::open_paywall_window(&app);
+            return Err("一键美化保存为 Pro 专业版功能，请开启免费试用或升级".to_string());
+        }
+    }
+
     let meta_clone = meta.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut frame = apply_pin_frame_transform(&arc_frame, &meta_clone)?;
         if let Some(cfg) = beautify {
-            if cfg.enabled
-                && app_bg
-                    .state::<AppState>()
-                    .is_pro_feature_unlocked(ProFeatureKey::AdvancedAnnotation)
-            {
+            if cfg.enabled {
                 let (rgba, w, h) =
                     render_beautified_rgba(&frame.rgba, frame.width, frame.height, &cfg)?;
                 frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
@@ -690,6 +787,75 @@ pub async fn save_pin_image(
     })
     .await
     .map_err(|e| format!("保存贴图线程异常: {e}"))?
+}
+
+/// Runs offline OCR on a Pin window's visible (rotated/flipped/grayscale-transformed) pixels.
+#[tauri::command]
+pub async fn ocr_pin_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<OcrResultData, String> {
+    ensure_ocr_pro_or_paywall(&app, &state, false, "离线 OCR 识字为 Pro 专业版功能").await?;
+    let meta = state
+        .pins
+        .lock()
+        .map_err(|_| "pins lock poisoned".to_string())?
+        .iter()
+        .find(|p| p.pin_id == pin_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标贴图".to_string())?;
+    let arc_frame = state
+        .frames
+        .lock()
+        .map_err(|_| "frames lock poisoned".to_string())?
+        .get(&meta.frame_id)
+        .ok_or_else(|| "贴图源图像已释放".to_string())?;
+    let transformed = tauri::async_runtime::spawn_blocking(move || {
+        apply_pin_frame_transform(&arc_frame, &meta)
+    })
+    .await
+    .map_err(|e| format!("准备贴图识别画面失败: {e}"))??;
+    finish_ocr_on_frame(app, &state, transformed).await
+}
+
+/// Runs offline QR decoding on a Pin window's visible (rotated/flipped-transformed) pixels.
+#[tauri::command]
+pub async fn scan_qr_on_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pin_id: String,
+) -> Result<QrScanResultData, String> {
+    let meta = state
+        .pins
+        .lock()
+        .map_err(|_| "pins lock poisoned".to_string())?
+        .iter()
+        .find(|p| p.pin_id == pin_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标贴图".to_string())?;
+    let arc_frame = state
+        .frames
+        .lock()
+        .map_err(|_| "frames lock poisoned".to_string())?
+        .get(&meta.frame_id)
+        .ok_or_else(|| "贴图源图像已释放".to_string())?;
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let transformed = apply_pin_frame_transform(&arc_frame, &meta)?;
+        Ok::<QrScanResultData, String>(decode_qr_from_rgba(
+            &transformed.rgba,
+            transformed.width,
+            transformed.height,
+        ))
+    })
+    .await
+    .map_err(|e| format!("贴图扫码线程异常: {e}"))??;
+
+    if let Ok(mut active) = state.active_qr.lock() {
+        *active = Some(res.clone());
+    }
+    let _ = app.emit("qr-result-updated", true);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1112,5 +1278,24 @@ mod tests {
         );
         assert_eq!(decode_pin_menu_id("tray_capture"), None);
         assert_eq!(decode_pin_menu_id("pinctx|only_one"), None);
+    }
+
+    #[test]
+    fn clamp_pin_dimensions_preserves_aspect_ratio_for_long_and_4k_images() {
+        // 800x4000 long screenshot clamped to 960x720 -> 144x720 (exact 1:5 aspect ratio, never 800x720!)
+        assert_eq!(
+            clamp_pin_dimensions_preserving_aspect(800, 4000, 960, 720),
+            (144, 720)
+        );
+        // 3840x2160 4K image clamped to 960x720 -> 960x540 (exact 16:9 aspect ratio)
+        assert_eq!(
+            clamp_pin_dimensions_preserving_aspect(3840, 2160, 960, 720),
+            (960, 540)
+        );
+        // Small image stays untouched
+        assert_eq!(
+            clamp_pin_dimensions_preserving_aspect(320, 240, 960, 720),
+            (320, 240)
+        );
     }
 }

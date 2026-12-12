@@ -233,7 +233,10 @@
     const k = kindFilter;
     const p = pinnedOnly;
     const src = sourceAppFilter;
-    void entries.length;
+    const entriesRevision = entries
+      .map((e) => `${e.id}:${e.pinned ? 1 : 0}:${e.createdAt}:${e.note.length}:${(e.ocrText ?? '').length}`)
+      .join('|');
+    void entriesRevision;
     if (!onSearch || (!q && !src)) {
       remoteFiltered = null;
       return;
