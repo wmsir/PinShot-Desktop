@@ -6,6 +6,7 @@ pub mod pin;
 pub mod settings;
 pub mod sop;
 pub mod split;
+pub mod storage;
 pub mod tools;
 pub mod translate;
 pub mod upload;

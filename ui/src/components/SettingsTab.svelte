@@ -7,18 +7,23 @@
     APP_DISPLAY_NAME,
     APP_IDENTIFIER,
     APP_VERSION,
+    CLOUD_NAS_PRESETS,
     DEVELOPER_ENTITY_ICP,
     LANDING_PAGE_URL,
     SUPPORT_EMAIL,
     createDefaultImageUploadConfig,
     createDefaultOcrEngineStatus,
     createDefaultSplitDockConfig,
+    createDefaultStorageLocationsConfig,
+    createDefaultStorageOverviewStatus,
     createDefaultTranslationConfig,
     formatFileSize,
     previewFilenameTemplate,
     type AppSettings,
     type AudioInputDeviceInfo,
+    type CloudNasPreset,
     type ColorCopyFormat,
+    type DetectedStorageTarget,
     type FfmpegPluginStatus,
     type HotkeyAction,
     type HotkeyBinding,
@@ -32,6 +37,8 @@
     type RecordingMode,
     type SplitDockConfig,
     type SplitDockEdge,
+    type StorageLocationsConfig,
+    type StorageOverviewStatus,
     type ThemeMode,
     type TranslationConfig,
     type TranslationProvider,
@@ -58,6 +65,10 @@
     installingUpdate?: boolean;
     savingUploadConfig?: boolean;
     testingUploadConfig?: boolean;
+    storageOverview?: StorageOverviewStatus;
+    savingStorageLocations?: boolean;
+    syncingCloudNas?: boolean;
+    pullingCloudClipboard?: boolean;
     savingTranslationConfig?: boolean;
     testingTranslationConfig?: boolean;
     updateResult?: UpdateCheckResult | null;
@@ -74,12 +85,22 @@
     onDownloadPpocr?: () => void;
     onImportPpocrZip?: () => void;
     onUninstallPpocr?: () => void;
+    onSaveStorageLocations?: (
+      locations: StorageLocationsConfig,
+      migrateExisting: boolean
+    ) => Promise<boolean> | void;
+    onPickStorageDirectory?: (title: string, defaultPath?: string) => Promise<string | null>;
+    onOpenStorageDirectory?: (
+      target: 'images' | 'videos' | 'clipboard' | 'root' | 'appdata'
+    ) => Promise<void> | void;
     onSaveUploadConfig?: (
       config: ImageUploadConfig,
       secret?: string | null,
       clearSecret?: boolean
     ) => Promise<boolean> | void;
     onTestUploadConfig?: () => Promise<void> | void;
+    onSyncCloudNas?: (scope?: 'all' | 'images' | 'videos' | 'clipboard') => Promise<void> | void;
+    onPullCloudClipboard?: () => Promise<void> | void;
     onSaveTranslationConfig?: (
       config: TranslationConfig,
       secret?: string | null,
@@ -115,6 +136,10 @@
     installingUpdate = false,
     savingUploadConfig = false,
     testingUploadConfig = false,
+    storageOverview = createDefaultStorageOverviewStatus(),
+    savingStorageLocations = false,
+    syncingCloudNas = false,
+    pullingCloudClipboard = false,
     savingTranslationConfig = false,
     testingTranslationConfig = false,
     updateResult = null,
@@ -131,8 +156,13 @@
     onDownloadPpocr,
     onImportPpocrZip,
     onUninstallPpocr,
+    onSaveStorageLocations,
+    onPickStorageDirectory,
+    onOpenStorageDirectory,
     onSaveUploadConfig,
     onTestUploadConfig,
+    onSyncCloudNas,
+    onPullCloudClipboard,
     onSaveTranslationConfig,
     onTestTranslationConfig,
     onCheckUpdate,
@@ -182,18 +212,114 @@
     }
   });
 
-  // Cloud Image Upload local draft (secret kept out of settings.json, saved directly to OS keyring)
+  // Storage Locations local draft (Images / Videos / Clipboard — defaults to current exe sibling dir)
+  let storageDraft = $state<StorageLocationsConfig>(createDefaultStorageLocationsConfig());
+  let lastSyncedStorageRef: StorageLocationsConfig | null = null;
+  let migrateExistingData = $state(true);
+
+  $effect(() => {
+    const incoming = settings.storageLocations ?? createDefaultStorageLocationsConfig();
+    if (incoming !== lastSyncedStorageRef) {
+      lastSyncedStorageRef = incoming;
+      storageDraft = { ...incoming };
+    }
+  });
+
+  function joinSubdirPath(root: string, sub: string): string {
+    const cleaned = root.trim().replace(/[\\/]+$/, '');
+    if (!cleaned) return '';
+    const sep = cleaned.includes('\\') && !cleaned.includes('/') ? '\\' : '/';
+    return `${cleaned}${sep}${sub}`;
+  }
+
+  function applyDetectedStorageTarget(target: DetectedStorageTarget): void {
+    if (target.kind === 'exe_sibling') {
+      storageDraft = { imagesDir: '', videosDir: '', clipboardDir: '' };
+      return;
+    }
+    storageDraft = {
+      imagesDir: joinSubdirPath(target.recommendedRoot, 'images'),
+      videosDir: joinSubdirPath(target.recommendedRoot, 'videos'),
+      clipboardDir: joinSubdirPath(target.recommendedRoot, 'clipboard'),
+    };
+  }
+
+  async function handleBrowseStorageDir(
+    field: 'imagesDir' | 'videosDir' | 'clipboardDir',
+    title: string,
+    fallbackDir: string
+  ): Promise<void> {
+    if (!onPickStorageDirectory) return;
+    const picked = await onPickStorageDirectory(title, storageDraft[field].trim() || fallbackDir);
+    if (picked) {
+      storageDraft = { ...storageDraft, [field]: picked };
+    }
+  }
+
+  async function handleApplyStorageLocations(): Promise<void> {
+    if (!onSaveStorageLocations) return;
+    await onSaveStorageLocations(
+      {
+        imagesDir: storageDraft.imagesDir.trim(),
+        videosDir: storageDraft.videosDir.trim(),
+        clipboardDir: storageDraft.clipboardDir.trim(),
+      },
+      migrateExistingData
+    );
+  }
+
+  // Cloud Drive & NAS Remote Sync / Image Host local draft (secret kept out of settings.json, saved directly to OS keyring)
   let uploadDraft = $state<ImageUploadConfig>(createDefaultImageUploadConfig());
   let uploadSecretInput = $state('');
   let lastSyncedUploadRef: ImageUploadConfig | null = null;
+  let activePresetCategory = $state<'nas' | 'cloud_drive' | 'object_storage'>('nas');
+
+  const PRESET_CATEGORIES: Array<{
+    id: 'nas' | 'cloud_drive' | 'object_storage';
+    label: string;
+  }> = [
+    { id: 'nas', label: 'NAS 私有云' },
+    { id: 'cloud_drive', label: '主流云盘账号' },
+    { id: 'object_storage', label: '对象存储' },
+  ];
+
+  const activeCloudPreset = $derived(
+    CLOUD_NAS_PRESETS.find((p) => p.id === (uploadDraft.presetId ?? '')) ?? null
+  );
+
+  const visibleCloudPresets = $derived(
+    CLOUD_NAS_PRESETS.filter((p) => p.category === activePresetCategory)
+  );
 
   $effect(() => {
     const incoming = settings.imageUpload ?? createDefaultImageUploadConfig();
     if (incoming !== lastSyncedUploadRef) {
       lastSyncedUploadRef = incoming;
-      uploadDraft = { ...incoming };
+      uploadDraft = {
+        ...createDefaultImageUploadConfig(),
+        ...incoming,
+      };
+      const matched = CLOUD_NAS_PRESETS.find((p) => p.id === incoming.presetId);
+      if (matched) {
+        activePresetCategory = matched.category;
+      }
     }
   });
+
+  function applyCloudNasPreset(preset: CloudNasPreset): void {
+    activePresetCategory = preset.category;
+    uploadDraft = {
+      ...uploadDraft,
+      enabled: true,
+      presetId: preset.id,
+      provider: preset.provider,
+      endpoint: preset.defaultEndpoint ?? uploadDraft.endpoint,
+      region: preset.defaultRegion ?? uploadDraft.region,
+      pathPrefix: preset.defaultPathPrefix,
+      pathStyle: preset.defaultPathStyle,
+      syncImages: uploadDraft.syncImages ?? true,
+    };
+  }
 
   async function handleSaveUpload(clearSecret = false): Promise<boolean> {
     if (!onSaveUploadConfig) return false;
@@ -217,6 +343,24 @@
       if (!savedOk) return;
     }
     await onTestUploadConfig();
+  }
+
+  async function handleSyncNow(): Promise<void> {
+    if (!onSyncCloudNas) return;
+    if (onSaveUploadConfig) {
+      const savedOk = await handleSaveUpload(false);
+      if (!savedOk) return;
+    }
+    await onSyncCloudNas('all');
+  }
+
+  async function handlePullClipboardNow(): Promise<void> {
+    if (!onPullCloudClipboard) return;
+    if (onSaveUploadConfig) {
+      const savedOk = await handleSaveUpload(false);
+      if (!savedOk) return;
+    }
+    await onPullCloudClipboard();
   }
 
   // BYO Screen In-Place Translation local draft (API key stored strictly in OS Keyring)
@@ -873,9 +1017,265 @@
     </div>
   </section>
 
+  <!-- Storage Locations (Images / Videos / Clipboard — defaults to current exe sibling directory) -->
+  <section class="card block">
+    <div class="setting-row">
+      <div>
+        <div class="title-with-badge">
+          <h3>📂 存储位置管理（图片 / 视频 / 剪贴板）</h3>
+          <span class={storageOverview.isExeSiblingWritable ? 'badge-free' : 'tag-optional'}>
+            {storageOverview.isExeSiblingWritable
+              ? '默认：当前 exe 同级目录 (绿色便携)'
+              : '默认：系统应用数据目录 (安装目录只读回退)'}
+          </span>
+        </div>
+        <p>
+          可分别指定图片（截图/GIF）、录屏视频与剪贴板的本地存储目录，或直接指向本机 OneDrive / iCloud / 坚果云 / 百度·阿里·夸克同步盘以及局域网 NAS 映射盘 / SMB 路径（如 <span class="mono">\\192.168.1.100\share\PinShot</span>）。
+        </p>
+      </div>
+      {#if onOpenStorageDirectory}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="在文件管理器中打开默认数据根目录"
+          onclick={() => onOpenStorageDirectory('root')}
+        >
+          打开默认根目录
+        </button>
+      {/if}
+    </div>
+
+    {#if storageOverview.detectedTargets.length > 0}
+      <div class="storage-detected-box">
+        <div class="storage-detected-head">
+          <strong>已自动发现的常用本机云盘 / NAS / 同步目录（一键全部套用）</strong>
+          <span class="muted">点击后将在下方填入对应子目录，核对后点「应用存储位置」生效</span>
+        </div>
+        <div class="storage-target-pills">
+          {#each storageOverview.detectedTargets as target (target.id)}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary target-pill"
+              title={target.recommendedRoot}
+              aria-label={`一键将图片、视频与剪贴板目录设为 ${target.label}`}
+              onclick={() => applyDetectedStorageTarget(target)}
+            >
+              <span>
+                {target.kind === 'exe_sibling'
+                  ? '📁'
+                  : target.kind === 'nas_mount'
+                    ? '🗄'
+                    : target.kind === 'cloud_sync'
+                      ? '☁'
+                      : '⬇'}
+                {target.label}
+              </span>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <div class="storage-rows">
+      <div class="storage-dir-row">
+        <div class="storage-dir-head">
+          <div>
+            <strong>🖼 图片存储位置</strong>
+            <span class="muted">
+              截图、长截图、GIF 与图片历史 · {storageOverview.imagesCount} 个文件（{formatFileSize(storageOverview.imagesBytes)}）
+            </span>
+          </div>
+          <span class={storageOverview.imagesUsingCustom ? 'hk-badge ok' : 'hk-badge off'}>
+            {storageOverview.imagesUsingCustom ? '自定义目录' : '默认同级目录'}
+          </span>
+        </div>
+        <div class="storage-input-row">
+          <input
+            type="text"
+            class="text-input mono"
+            bind:value={storageDraft.imagesDir}
+            placeholder={storageOverview.effectiveImagesDir || '留空即默认当前 exe 同级 PinShot_Data/images'}
+            aria-label="图片存储目录路径"
+          />
+          {#if onPickStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="浏览选择图片存储目录"
+              onclick={() =>
+                handleBrowseStorageDir(
+                  'imagesDir',
+                  '选择图片与截图存储目录',
+                  storageOverview.effectiveImagesDir
+                )}
+            >
+              浏览…
+            </button>
+          {/if}
+          {#if onOpenStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="打开当前图片存储目录"
+              onclick={() => onOpenStorageDirectory('images')}
+            >
+              打开
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={!storageDraft.imagesDir.trim()}
+            aria-label="恢复图片存储位置为默认目录"
+            onclick={() => (storageDraft = { ...storageDraft, imagesDir: '' })}
+          >
+            默认
+          </button>
+        </div>
+      </div>
+
+      <div class="storage-dir-row">
+        <div class="storage-dir-head">
+          <div>
+            <strong>🎬 视频存储位置</strong>
+            <span class="muted">
+              高清录屏 MP4、封面帧与视频导出 · {storageOverview.videosCount} 个文件（{formatFileSize(storageOverview.videosBytes)}）
+            </span>
+          </div>
+          <span class={storageOverview.videosUsingCustom ? 'hk-badge ok' : 'hk-badge off'}>
+            {storageOverview.videosUsingCustom ? '自定义目录' : '默认同级目录'}
+          </span>
+        </div>
+        <div class="storage-input-row">
+          <input
+            type="text"
+            class="text-input mono"
+            bind:value={storageDraft.videosDir}
+            placeholder={storageOverview.effectiveVideosDir || '留空即默认当前 exe 同级 PinShot_Data/videos（支持 \\\\NAS\\share\\videos）'}
+            aria-label="视频存储目录路径"
+          />
+          {#if onPickStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="浏览选择视频存储目录"
+              onclick={() =>
+                handleBrowseStorageDir(
+                  'videosDir',
+                  '选择录屏视频存储目录',
+                  storageOverview.effectiveVideosDir
+                )}
+            >
+              浏览…
+            </button>
+          {/if}
+          {#if onOpenStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="打开当前视频存储目录"
+              onclick={() => onOpenStorageDirectory('videos')}
+            >
+              打开
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={!storageDraft.videosDir.trim()}
+            aria-label="恢复视频存储位置为默认目录"
+            onclick={() => (storageDraft = { ...storageDraft, videosDir: '' })}
+          >
+            默认
+          </button>
+        </div>
+      </div>
+
+      <div class="storage-dir-row">
+        <div class="storage-dir-head">
+          <div>
+            <strong>📋 剪贴板存储位置</strong>
+            <span class="muted">
+              剪贴板历史索引与图片缓存 · {storageOverview.clipboardCount} 个文件（{formatFileSize(storageOverview.clipboardBytes)}）
+            </span>
+          </div>
+          <span class={storageOverview.clipboardUsingCustom ? 'hk-badge ok' : 'hk-badge off'}>
+            {storageOverview.clipboardUsingCustom ? '自定义目录' : '默认同级目录'}
+          </span>
+        </div>
+        <div class="storage-input-row">
+          <input
+            type="text"
+            class="text-input mono"
+            bind:value={storageDraft.clipboardDir}
+            placeholder={storageOverview.effectiveClipboardDir || '留空即默认当前 exe 同级 PinShot_Data/clipboard'}
+            aria-label="剪贴板存储目录路径"
+          />
+          {#if onPickStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="浏览选择剪贴板存储目录"
+              onclick={() =>
+                handleBrowseStorageDir(
+                  'clipboardDir',
+                  '选择剪贴板历史存储目录',
+                  storageOverview.effectiveClipboardDir
+                )}
+            >
+              浏览…
+            </button>
+          {/if}
+          {#if onOpenStorageDirectory}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              aria-label="打开当前剪贴板存储目录"
+              onclick={() => onOpenStorageDirectory('clipboard')}
+            >
+              打开
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            disabled={!storageDraft.clipboardDir.trim()}
+            aria-label="恢复剪贴板存储位置为默认目录"
+            onclick={() => (storageDraft = { ...storageDraft, clipboardDir: '' })}
+          >
+            默认
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="storage-footer-row">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          bind:checked={migrateExistingData}
+          aria-label="切换存储目录时自动迁移原有图片、视频与剪贴板文件"
+        />
+        <span>切换目录时自动迁移已有数据（取消勾选则直接接入并合并目标目录中已有的云盘/NAS同步数据）</span>
+      </label>
+
+      {#if onSaveStorageLocations}
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled={savingStorageLocations}
+          aria-label="校验目录写入权限并应用图片、视频与剪贴板存储位置"
+          onclick={handleApplyStorageLocations}
+        >
+          {savingStorageLocations ? '校验并迁移中…' : '💾 应用存储位置'}
+        </button>
+      {/if}
+    </div>
+  </section>
+
   <!-- Export & Filename -->
   <section class="card block">
-    <h3>图片导出与下载目录</h3>
+    <h3>图片导出格式与文件名模板</h3>
 
     <div class="setting-row">
       <div>
@@ -941,10 +1341,10 @@
         <input
           type="checkbox"
           checked={settings.autoSaveToDownloadDir}
-          aria-label="一键直接保存到系统下载目录 PinShot 子文件夹"
+          aria-label="一键直接保存到图片和视频存储目录"
           onchange={(e) => patch('autoSaveToDownloadDir', e.currentTarget.checked)}
         />
-        <span>保存时直接写入「下载/PinShot」目录（免重复弹窗）</span>
+        <span>保存时直接写入「图片 / 视频存储目录」（默认当前 exe 同级目录，免重复弹窗）</span>
       </label>
 
       <label class="toggle-item">
@@ -1174,27 +1574,26 @@
     {/if}
   </section>
 
-  <!-- BYO Cloud Image Upload (WebDAV / S3-OSS-COS-R2 / Custom HTTP -> Markdown/HTML/URL) -->
+  <!-- BYO Cloud Drive Accounts, NAS Direct Sync & Image Host (WebDAV / S3-OSS-COS-OBS-Kodo-R2-MinIO / Custom HTTP) -->
   <section class="card block">
     <div class="setting-row">
       <div>
         <div class="title-with-badge">
-          <h3>☁ 云端图床自动上传（Markdown / HTML 链接）</h3>
-          {#if !isPro}
-            <span class="badge-pro">PRO</span>
-          {/if}
+          <h3>☁ 云盘账号与 NAS 远程存储 / 图床直连</h3>
           {#if uploadDraft.hasSecret}
-            <span class="badge-free">密钥已安全保存在系统钥匙串</span>
+            <span class="badge-free">密码 / 密钥已安全保存在系统钥匙串</span>
           {/if}
         </div>
-        <p>直连您自己的云存储或图床服务，绝不经过第三方中转；上传后自动复制 Markdown / HTML / 纯链接，适合文档写作与团队分享。</p>
+        <p>
+          支持群晖 / 飞牛 fnOS / 威联通 / 绿联·极空间 NAS、坚果云、Alist·OpenList（百度/阿里/夸克/115/OneDrive 聚合）、Nextcloud、MinIO 及阿里云 OSS / 腾讯云 COS / 华为云 OBS / 七牛云 / Cloudflare R2，直接同步图片、录屏视频与剪贴板，绝不经过第三方中转。
+        </p>
       </div>
 
       <label class="toggle-item compact-toggle">
         <input
           type="checkbox"
           checked={uploadDraft.enabled}
-          aria-label="启用云端图床上传功能"
+          aria-label="启用云盘账号与 NAS 远程存储直连"
           onchange={(e) => {
             const checked = e.currentTarget.checked;
             uploadDraft = {
@@ -1204,16 +1603,60 @@
             };
           }}
         />
-        <span>启用云端图床</span>
+        <span>启用云盘 / NAS</span>
       </label>
+    </div>
+
+    <!-- Categorized 13-Preset Cloud Drive & NAS Picker -->
+    <div class="preset-panel">
+      <div class="preset-cat-row">
+        <strong>常用云盘账号 / NAS 一键预设</strong>
+        <div class="seg" role="tablist" aria-label="切换云盘与 NAS 预设分类">
+          {#each PRESET_CATEGORIES as cat (cat.id)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={activePresetCategory === cat.id}
+              role="tab"
+              aria-selected={activePresetCategory === cat.id}
+              aria-label={`查看 ${cat.label} 预设`}
+              onclick={() => (activePresetCategory = cat.id)}
+            >
+              {cat.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="preset-chip-grid">
+        {#each visibleCloudPresets as preset (preset.id)}
+          <button
+            type="button"
+            class="preset-chip"
+            class:active={uploadDraft.presetId === preset.id}
+            aria-label={`一键套用 ${preset.name} 预设`}
+            onclick={() => applyCloudNasPreset(preset)}
+          >
+            <span>{preset.name}</span>
+            <small>{preset.provider === 'webdav' ? 'WebDAV' : 'S3'}</small>
+          </button>
+        {/each}
+      </div>
+
+      {#if activeCloudPreset}
+        <div class="preset-hint-banner">
+          <strong>💡 {activeCloudPreset.name} 配置说明：</strong>
+          <span>{activeCloudPreset.hint}</span>
+        </div>
+      {/if}
     </div>
 
     <div class="setting-row">
       <div>
-        <strong>图床服务类型</strong>
-        <p>支持 WebDAV（坚果云 / Alist / Nextcloud）、主流对象存储（OSS / COS / R2 / MinIO / S3）及自定义 HTTP 接口</p>
+        <strong>远程连接协议</strong>
+        <p>WebDAV（各类 NAS / 坚果云 / Alist / Nextcloud）自动建目录；S3 兼容协议支持全系云厂商对象存储与 MinIO</p>
       </div>
-      <div class="seg" role="tablist" aria-label="选择云端图床服务类型">
+      <div class="seg" role="tablist" aria-label="选择云盘或 NAS 连接协议">
         {#each UPLOAD_PROVIDERS as p (p.id)}
           <button
             type="button"
@@ -1221,7 +1664,7 @@
             class:active={uploadDraft.provider === p.id}
             role="tab"
             aria-selected={uploadDraft.provider === p.id}
-            aria-label={`选择图床类型：${p.label}`}
+            aria-label={`选择连接协议：${p.label}`}
             onclick={() => (uploadDraft = { ...uploadDraft, provider: p.id })}
           >
             {p.label}
@@ -1235,7 +1678,7 @@
         <label class="field-col">
           <span>
             {uploadDraft.provider === 'webdav'
-              ? 'WebDAV 服务器地址'
+              ? 'WebDAV 服务地址（NAS / 云盘 Endpoint）'
               : uploadDraft.provider === 's3_compatible'
                 ? '对象存储 Endpoint 地址'
                 : '自定义上传接口 URL'}
@@ -1244,12 +1687,13 @@
             type="url"
             class="text-input mono"
             bind:value={uploadDraft.endpoint}
-            placeholder={uploadDraft.provider === 'webdav'
-              ? 'https://dav.example.com/dav'
-              : uploadDraft.provider === 's3_compatible'
-                ? 'https://oss-cn-hangzhou.aliyuncs.com'
-                : 'https://img.example.com/api/v1/upload'}
-            aria-label="图床服务端点地址"
+            placeholder={activeCloudPreset?.endpointPlaceholder ??
+              (uploadDraft.provider === 'webdav'
+                ? 'https://dav.jianguoyun.com/dav 或 http://192.168.1.100:5005'
+                : uploadDraft.provider === 's3_compatible'
+                  ? 'https://oss-cn-hangzhou.aliyuncs.com'
+                  : 'https://img.example.com/api/v1/upload')}
+            aria-label="云盘或 NAS 服务端点地址"
           />
         </label>
 
@@ -1260,7 +1704,7 @@
               type="text"
               class="text-input mono"
               bind:value={uploadDraft.bucket}
-              placeholder="my-screenshots-bucket"
+              placeholder="my-pinshot-bucket"
               aria-label="对象存储 Bucket 名称"
             />
           </label>
@@ -1271,7 +1715,7 @@
               type="text"
               class="text-input mono"
               bind:value={uploadDraft.region}
-              placeholder="auto / cn-hangzhou / ap-shanghai"
+              placeholder="auto / oss-cn-hangzhou / ap-guangzhou"
               aria-label="对象存储 Region 地域"
             />
           </label>
@@ -1279,29 +1723,32 @@
 
         {#if uploadDraft.provider === 'webdav' || uploadDraft.provider === 's3_compatible'}
           <label class="field-col">
-            <span>上传目录前缀</span>
+            <span>远端存储目录前缀</span>
             <input
               type="text"
               class="text-input mono"
               bind:value={uploadDraft.pathPrefix}
-              placeholder="pinshot"
-              aria-label="图床上传目录前缀"
+              placeholder="PinShot"
+              aria-label="远端存储目录前缀"
             />
           </label>
 
           <label class="field-col">
-            <span>{uploadDraft.provider === 'webdav' ? '用户名（选填）' : 'AccessKey ID'}</span>
+            <span>
+              {activeCloudPreset?.accountLabel ??
+                (uploadDraft.provider === 'webdav' ? '账号 / 邮箱（选填）' : 'AccessKey ID')}
+            </span>
             <input
               type="text"
               class="text-input mono"
               bind:value={uploadDraft.accessKeyOrUser}
-              placeholder={uploadDraft.provider === 'webdav' ? 'WebDAV 账号或邮箱' : '输入 AccessKey ID'}
-              aria-label="图床用户名或 AccessKey ID"
+              placeholder={uploadDraft.provider === 'webdav' ? 'NAS 用户名或云盘账号' : '输入 AccessKey ID'}
+              aria-label="云盘账号或 AccessKey ID"
             />
           </label>
 
           <label class="field-col">
-            <span>自定义公开访问域名 / CDN（选填）</span>
+            <span>自定义公开访问域名 / CDN（图床分享选填）</span>
             <input
               type="url"
               class="text-input mono"
@@ -1347,11 +1794,12 @@
 
         <label class="field-col span-2">
           <span>
-            {uploadDraft.provider === 'webdav'
-              ? '密码 / 应用专用密码'
-              : uploadDraft.provider === 's3_compatible'
-                ? 'SecretAccessKey 密钥'
-                : '认证 Token / API Key（选填）'}
+            {activeCloudPreset?.secretLabel ??
+              (uploadDraft.provider === 'webdav'
+                ? '密码 / 应用专用密码'
+                : uploadDraft.provider === 's3_compatible'
+                  ? 'SecretAccessKey 密钥'
+                  : '认证 Token / API Key（选填）')}
           </span>
           <div class="secret-row">
             <input
@@ -1361,14 +1809,14 @@
               placeholder={uploadDraft.hasSecret
                 ? '已安全保存密钥（留空保持不变）'
                 : '仅加密存于本机系统钥匙串，绝不写入配置文件'}
-              aria-label="输入图床访问密码或密钥"
+              aria-label="输入云盘或 NAS 访问密码或密钥"
             />
             {#if uploadDraft.hasSecret && onSaveUploadConfig}
               <button
                 type="button"
                 class="btn btn-sm btn-danger"
                 disabled={savingUploadConfig}
-                aria-label="清除已保存的图床密钥"
+                aria-label="清除已保存的云盘或 NAS 密钥"
                 onclick={() => handleSaveUpload(true)}
               >
                 清除密钥
@@ -1380,8 +1828,8 @@
 
       <div class="setting-row">
         <div>
-          <strong>上传后自动复制的链接格式</strong>
-          <p>上传成功后自动写入系统剪贴板，可直接粘贴到文档或编辑器</p>
+          <strong>单文件上传后自动复制的链接格式</strong>
+          <p>手动或自动上传成功后写入系统剪贴板，便于文档与 Markdown 粘贴</p>
         </div>
         <div class="seg" role="group" aria-label="选择上传后复制的链接格式">
           {#each UPLOAD_LINK_FORMATS as lf (lf.id)}
@@ -1402,11 +1850,70 @@
         <label class="toggle-item">
           <input
             type="checkbox"
+            checked={uploadDraft.syncImages ?? true}
+            aria-label="增量同步范围包含图片和 GIF"
+            onchange={(e) =>
+              (uploadDraft = { ...uploadDraft, syncImages: e.currentTarget.checked })}
+          />
+          <span>同步图片与 GIF 到远端（images/ · gifs/）</span>
+        </label>
+
+        {#if uploadDraft.provider !== 'custom_http'}
+          <label class="toggle-item">
+            <input
+              type="checkbox"
+              checked={uploadDraft.syncVideos ?? false}
+              aria-label="增量同步范围包含录屏视频"
+              onchange={(e) =>
+                (uploadDraft = { ...uploadDraft, syncVideos: e.currentTarget.checked })}
+            />
+            <span>同步高清录屏视频到远端（videos/，单文件 ≤ 512MB）</span>
+          </label>
+
+          <label class="toggle-item">
+            <input
+              type="checkbox"
+              checked={uploadDraft.syncClipboard ?? false}
+              aria-label="增量同步范围包含剪贴板历史与图片"
+              onchange={(e) =>
+                (uploadDraft = { ...uploadDraft, syncClipboard: e.currentTarget.checked })}
+            />
+            <span>同步剪贴板历史（自动过滤敏感阅后即焚条目，跨设备可拉取合并）</span>
+          </label>
+        {/if}
+
+        <label class="toggle-item">
+          <input
+            type="checkbox"
             bind:checked={uploadDraft.autoUploadOnCapture}
-            aria-label="截图复制或保存完成后自动上传图床并复制链接"
+            aria-label="截图完成后自动上传并复制链接"
           />
           <span>截图完成后自动上传并复制链接</span>
         </label>
+
+        {#if uploadDraft.provider !== 'custom_http'}
+          <label class="toggle-item">
+            <input
+              type="checkbox"
+              checked={uploadDraft.autoSyncVideos ?? false}
+              aria-label="录屏结束后自动后台同步到云盘或 NAS"
+              onchange={(e) =>
+                (uploadDraft = { ...uploadDraft, autoSyncVideos: e.currentTarget.checked })}
+            />
+            <span>录屏完成后自动后台同步到云盘 / NAS</span>
+          </label>
+
+          <label class="toggle-item">
+            <input
+              type="checkbox"
+              checked={uploadDraft.autoSyncClipboard ?? false}
+              aria-label="剪贴板新增非敏感内容时自动后台同步"
+              onchange={(e) =>
+                (uploadDraft = { ...uploadDraft, autoSyncClipboard: e.currentTarget.checked })}
+            />
+            <span>剪贴板新增非敏感内容时自动后台同步</span>
+          </label>
+        {/if}
 
         {#if uploadDraft.provider === 's3_compatible'}
           <label class="toggle-item">
@@ -1415,7 +1922,7 @@
               bind:checked={uploadDraft.pathStyle}
               aria-label="对象存储启用 Path-Style 路径模式"
             />
-            <span>启用 Path-Style 路径访问（MinIO / R2 推荐开启；OSS / COS 可取消）</span>
+            <span>启用 Path-Style 路径访问（MinIO / R2 推荐开启；OSS / COS / OBS / 七牛云关闭）</span>
           </label>
         {/if}
       </div>
@@ -1426,10 +1933,10 @@
             type="button"
             class="btn btn-primary"
             disabled={savingUploadConfig || testingUploadConfig}
-            aria-label="保存云端图床配置与密钥"
+            aria-label="保存云盘账号与 NAS 配置及密钥"
             onclick={() => handleSaveUpload(false)}
           >
-            {savingUploadConfig ? '正在保存…' : '💾 保存图床配置'}
+            {savingUploadConfig ? '正在保存…' : '💾 保存云盘 / NAS 配置'}
           </button>
         {/if}
         {#if onTestUploadConfig}
@@ -1437,10 +1944,32 @@
             type="button"
             class="btn btn-secondary"
             disabled={testingUploadConfig || savingUploadConfig || !uploadDraft.endpoint.trim()}
-            aria-label="上传微型测试图片验证图床连接是否通畅"
+            aria-label="测试云盘或 NAS 连接是否通畅"
             onclick={handleTestUpload}
           >
             {testingUploadConfig ? '测试连接中…' : '🧪 测试连接'}
+          </button>
+        {/if}
+        {#if onSyncCloudNas}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={syncingCloudNas || savingUploadConfig || !uploadDraft.endpoint.trim()}
+            aria-label="立即将本地图片、视频与剪贴板增量同步到云盘或 NAS"
+            onclick={handleSyncNow}
+          >
+            {syncingCloudNas ? '正在增量同步…' : '☁ 立即增量同步'}
+          </button>
+        {/if}
+        {#if onPullCloudClipboard && uploadDraft.provider !== 'custom_http'}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={pullingCloudClipboard || savingUploadConfig || !uploadDraft.endpoint.trim()}
+            aria-label="从云盘或 NAS 拉取并合并剪贴板历史记录"
+            onclick={handlePullClipboardNow}
+          >
+            {pullingCloudClipboard ? '拉取合并中…' : '⬇ 拉取云端剪贴板'}
           </button>
         {/if}
       </div>
@@ -2754,5 +3283,150 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .storage-detected-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .storage-detected-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .storage-target-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .target-pill {
+    font-size: 11.5px;
+  }
+
+  .storage-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .storage-dir-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .storage-dir-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+
+  .storage-dir-head > div {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .storage-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .storage-input-row .text-input {
+    flex: 1;
+    min-width: 220px;
+  }
+
+  .storage-footer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .preset-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .preset-cat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+
+  .preset-chip-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .preset-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+
+  .preset-chip small {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-input);
+    color: var(--text-muted);
+  }
+
+  .preset-chip.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 600;
+  }
+
+  .preset-hint-banner {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border-left: 3px solid var(--brand-primary);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.5;
   }
 </style>

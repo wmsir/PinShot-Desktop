@@ -20,6 +20,7 @@ import {
   createDefaultFwptAccountProfile,
   createDefaultOcrEngineStatus,
   createDefaultSplitDockState,
+  createDefaultStorageOverviewStatus,
   type AccountEntitlementsSnapshot,
   type AppSettings,
   type AudioInputDeviceInfo,
@@ -33,6 +34,7 @@ import {
   type ClipboardItemKind,
   type ClipboardMonitorStatus,
   type ClipboardTextTransform,
+  type CloudNasSyncReport,
   type ColorSwatchItem,
   type CompareViewMode,
   type CornerToastPayload,
@@ -80,6 +82,8 @@ import {
   type SplitDockEdge,
   type SplitDockState,
   type StagingShelfItem,
+  type StorageLocationsConfig,
+  type StorageOverviewStatus,
   type TranslationConfig,
   type UpdateCheckResult,
   type VaultAnonymizeResult,
@@ -290,6 +294,23 @@ export async function pickLocalZipPath(title = '选择离线 OCR 引擎压缩包
   return null;
 }
 
+export async function pickDirectoryPath(
+  title = '选择存储文件夹',
+  defaultPath?: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    directory: true,
+    title,
+    defaultPath: defaultPath && defaultPath.trim().length > 0 ? defaultPath.trim() : undefined,
+  });
+  if (typeof selected === 'string' && selected.length > 0) {
+    return selected;
+  }
+  return null;
+}
+
 export async function pickSaveFilePath(
   defaultPath: string,
   filterName: string,
@@ -305,20 +326,25 @@ export async function pickSaveFilePath(
 
 /**
  * Resolves the target save path honoring `autoSaveToDownloadDir`:
- * - `true`: returns `undefined` so the backend writes directly to `Download/PinShot`.
+ * - `true`: returns `undefined` so the backend writes directly to the configured Images/Videos storage directory.
  * - `false`: prompts a native Save-As dialog; returns chosen path or `null` if user canceled.
  */
 export async function resolveSaveTargetPath(
   autoSaveToDownloadDir: boolean,
   fileBaseName: string,
   extension: string,
-  filterName: string
+  filterName: string,
+  preferredDir?: string
 ): Promise<string | null | undefined> {
   if (autoSaveToDownloadDir || !isTauriRuntime()) {
     return undefined;
   }
   const cleanExt = extension.replace(/^\./, '');
-  return pickSaveFilePath(`${fileBaseName}.${cleanExt}`, filterName, [cleanExt]);
+  const baseDir = preferredDir?.trim();
+  const defaultFile = baseDir
+    ? `${baseDir.replace(/[\\/]+$/, '')}/${fileBaseName}.${cleanExt}`
+    : `${fileBaseName}.${cleanExt}`;
+  return pickSaveFilePath(defaultFile, filterName, [cleanExt]);
 }
 
 export async function exitApplication(): Promise<void> {
@@ -2071,4 +2097,75 @@ export async function setSplitCompareSlot(params: {
 
 export async function swapSplitCompareSlots(): Promise<SplitCompareSession> {
   return invoke<SplitCompareSession>('swap_split_compare_slots');
+}
+
+// ---------- Storage Locations & Cloud Drive / NAS Sync ----------
+
+export async function getStorageOverview(): Promise<StorageOverviewStatus> {
+  if (!isTauriRuntime()) {
+    return createDefaultStorageOverviewStatus();
+  }
+  return invoke<StorageOverviewStatus>('get_storage_overview');
+}
+
+export async function updateStorageLocations(
+  locations: StorageLocationsConfig,
+  migrateExisting: boolean = true
+): Promise<StorageOverviewStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      ...createDefaultStorageOverviewStatus(),
+      effectiveImagesDir: locations.imagesDir,
+      effectiveVideosDir: locations.videosDir,
+      effectiveClipboardDir: locations.clipboardDir,
+      imagesUsingCustom: locations.imagesDir.trim().length > 0,
+      videosUsingCustom: locations.videosDir.trim().length > 0,
+      clipboardUsingCustom: locations.clipboardDir.trim().length > 0,
+    };
+  }
+  return invoke<StorageOverviewStatus>('update_storage_locations', {
+    locations,
+    migrateExisting,
+  });
+}
+
+export async function openStorageDirectory(
+  target: 'images' | 'videos' | 'clipboard' | 'root' | 'appdata'
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_storage_directory', { target });
+}
+
+export async function syncStorageToCloudNas(
+  scope?: 'all' | 'images' | 'videos' | 'clipboard'
+): Promise<CloudNasSyncReport> {
+  if (!isTauriRuntime()) {
+    return {
+      imagesUploaded: 0,
+      videosUploaded: 0,
+      clipboardEntriesSynced: 0,
+      clipboardImagesUploaded: 0,
+      bytesTransferred: 0,
+      syncedAt: Date.now(),
+      message: '预览模式无法连接远端云盘或 NAS',
+    };
+  }
+  return invoke<CloudNasSyncReport>('sync_storage_to_cloud_nas', {
+    scope: scope ?? null,
+  });
+}
+
+export async function pullClipboardFromCloudNas(): Promise<CloudNasSyncReport> {
+  if (!isTauriRuntime()) {
+    return {
+      imagesUploaded: 0,
+      videosUploaded: 0,
+      clipboardEntriesSynced: 0,
+      clipboardImagesUploaded: 0,
+      bytesTransferred: 0,
+      syncedAt: Date.now(),
+      message: '预览模式无法连接远端云盘或 NAS',
+    };
+  }
+  return invoke<CloudNasSyncReport>('pull_clipboard_from_cloud_nas');
 }

@@ -569,9 +569,16 @@ pub async fn save_rendered_png(
         .unwrap_or("Compare")
         .to_string();
 
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let frame = decode_image_bytes(&png_bytes).map_err(|e| format!("解码导出图像失败: {e}"))?;
-        save_frame_with_policy(&frame, &tag, &settings, meta.target_path.as_deref())
+        save_frame_with_policy(
+            &frame,
+            &tag,
+            &settings,
+            meta.target_path.as_deref(),
+            &default_dir,
+        )
     })
     .await
     .map_err(|e| format!("保存导出图像线程异常: {e}"))?

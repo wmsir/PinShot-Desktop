@@ -1602,6 +1602,8 @@ pub enum UploadLinkFormat {
 pub struct ImageUploadConfig {
     pub enabled: bool,
     pub provider: ImageUploadProvider,
+    #[serde(default)]
+    pub preset_id: String,
     pub endpoint: String,
     pub bucket: String,
     pub region: String,
@@ -1614,6 +1616,16 @@ pub struct ImageUploadConfig {
     pub path_style: bool,
     pub link_format: UploadLinkFormat,
     pub auto_upload_on_capture: bool,
+    #[serde(default = "default_true")]
+    pub sync_images: bool,
+    #[serde(default)]
+    pub sync_videos: bool,
+    #[serde(default)]
+    pub sync_clipboard: bool,
+    #[serde(default)]
+    pub auto_sync_videos: bool,
+    #[serde(default)]
+    pub auto_sync_clipboard: bool,
     pub has_secret: bool,
 }
 
@@ -1622,6 +1634,7 @@ impl Default for ImageUploadConfig {
         Self {
             enabled: false,
             provider: ImageUploadProvider::None,
+            preset_id: String::new(),
             endpoint: String::new(),
             bucket: String::new(),
             region: "auto".to_string(),
@@ -1634,9 +1647,70 @@ impl Default for ImageUploadConfig {
             path_style: true,
             link_format: UploadLinkFormat::Markdown,
             auto_upload_on_capture: false,
+            sync_images: true,
+            sync_videos: false,
+            sync_clipboard: false,
+            auto_sync_videos: false,
+            auto_sync_clipboard: false,
             has_secret: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageLocationsConfig {
+    /// Custom directory for screenshots, GIFs, stitched images & image history. Empty = `<default_storage_root>/images`.
+    pub images_dir: String,
+    /// Custom directory for screen recordings, covers & exported videos. Empty = `<default_storage_root>/videos`.
+    pub videos_dir: String,
+    /// Custom directory for clipboard history (`clipboard.json` & clipboard images). Empty = `<default_storage_root>/clipboard`.
+    pub clipboard_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DetectedStorageTarget {
+    pub id: String,
+    pub label: String,
+    /// `"exe_sibling"` | `"cloud_sync"` | `"nas_mount"` | `"system"`
+    pub kind: String,
+    pub base_path: String,
+    pub recommended_root: String,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageOverviewStatus {
+    pub exe_sibling_root: String,
+    pub is_exe_sibling_writable: bool,
+    pub app_data_dir: String,
+    pub effective_images_dir: String,
+    pub effective_videos_dir: String,
+    pub effective_clipboard_dir: String,
+    pub images_using_custom: bool,
+    pub videos_using_custom: bool,
+    pub clipboard_using_custom: bool,
+    pub images_bytes: u64,
+    pub images_count: u32,
+    pub videos_bytes: u64,
+    pub videos_count: u32,
+    pub clipboard_bytes: u64,
+    pub clipboard_count: u32,
+    pub detected_targets: Vec<DetectedStorageTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudNasSyncReport {
+    pub images_uploaded: u32,
+    pub videos_uploaded: u32,
+    pub clipboard_entries_synced: u32,
+    pub clipboard_images_uploaded: u32,
+    pub bytes_transferred: u64,
+    pub synced_at: u64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1803,6 +1877,8 @@ pub struct AppSettings {
     pub translation_config: TranslationConfig,
     #[serde(default)]
     pub split_dock_config: SplitDockConfig,
+    #[serde(default)]
+    pub storage_locations: StorageLocationsConfig,
 }
 
 fn default_ocr_language() -> String {
@@ -1870,6 +1946,7 @@ impl Default for AppSettings {
             ocr_enhance_preprocessing: true,
             translation_config: TranslationConfig::default(),
             split_dock_config: SplitDockConfig::default(),
+            storage_locations: StorageLocationsConfig::default(),
         }
     }
 }

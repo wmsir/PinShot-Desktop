@@ -939,7 +939,17 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("pinshot-desktop"));
-            let state = AppState::initialize(data_dir);
+            let current_exe = std::env::current_exe().ok();
+            let (default_storage_root, is_exe_sibling_writable) =
+                pinshot_platform::resolve_default_exe_storage_root(
+                    current_exe.as_deref(),
+                    &data_dir,
+                );
+            let state = AppState::initialize_with_storage_root(
+                data_dir,
+                default_storage_root,
+                is_exe_sibling_writable,
+            );
             install_crash_guard_hook(state.crash_log_path.clone());
 
             let consented = state
@@ -1352,12 +1362,18 @@ pub fn run() {
             commands::split::open_split_compare,
             commands::split::set_split_compare_slot,
             commands::split::swap_split_compare_slots,
-            // Cloud Image Upload (BYO WebDAV / S3-Compatible / Custom HTTP)
+            // Local / Cloud-Sync / NAS Storage Locations
+            commands::storage::get_storage_overview,
+            commands::storage::update_storage_locations,
+            commands::storage::open_storage_directory,
+            // Cloud Drive, NAS & Image Upload (BYO WebDAV / S3-Compatible / Custom HTTP)
             commands::upload::save_image_upload_config,
             commands::upload::test_image_upload_config,
             commands::upload::upload_history_item,
             commands::upload::upload_capture_region,
             commands::upload::upload_capture_binary,
+            commands::upload::sync_storage_to_cloud_nas,
+            commands::upload::pull_clipboard_from_cloud_nas,
             // License, Trial, FWPT Account, Lease Heartbeat, Paywall & Local Funnel
             commands::license::get_entitlement_status,
             commands::license::get_feature_tier_matrix,

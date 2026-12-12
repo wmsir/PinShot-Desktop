@@ -1121,8 +1121,9 @@ pub async fn save_split_dock_item(
         .map(|s| s.clone())
         .unwrap_or_default();
 
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "SplitDock", &settings, target_path.as_deref())
+        save_frame_with_policy(&frame, "SplitDock", &settings, target_path.as_deref(), &default_dir)
     })
     .await
     .map_err(|e| format!("保存分屏参考图线程异常: {e}"))?

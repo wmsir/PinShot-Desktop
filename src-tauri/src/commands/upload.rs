@@ -5,21 +5,42 @@ use crate::commands::capture::{
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
-    build_public_asset_url, build_webdav_put_url, extract_json_dot_path, format_export_file_name,
+    build_public_asset_url, build_webdav_mkcol_urls, build_webdav_put_url,
+    clamp_clipboard_max_items, extract_json_dot_path, format_export_file_name,
     format_uploaded_link, is_safe_http_url, normalize_object_key, render_beautified_rgba,
-    sha256_hex, sign_s3_put_request, BeautifyConfig, CaptureHistoryKind, ImageExportFormat,
-    ImageUploadConfig, ImageUploadProvider, ImageUploadResult, ProFeatureKey, RectArea,
-    S3SigV4Input, UploadLinkFormat, APP_VERSION,
+    sha256_hex, sign_s3_put_request, upsert_clipboard_entry, BeautifyConfig, CaptureHistoryKind,
+    ClipboardEntry, ClipboardItemKind, CloudNasSyncReport, ImageExportFormat, ImageUploadConfig,
+    ImageUploadProvider, ImageUploadResult, ProFeatureKey, RectArea, S3SigV4Input,
+    UploadLinkFormat, APP_VERSION,
 };
 use pinshot_platform::{
-    copy_text_to_clipboard, crop_rgba, decode_image_file, encode_rgba_image, RgbaFrame,
+    copy_text_to_clipboard, crop_rgba, decode_image_file, encode_rgba_image, now_epoch_ms,
+    RgbaFrame,
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use std::path::Path;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+
+const MAX_CLOUD_VIDEO_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MANIFEST_KEYS: usize = 5000;
+const SYNC_BATCH_MAX_IMAGES: usize = 30;
+const SYNC_BATCH_MAX_VIDEOS: usize = 10;
+
+static CLIPBOARD_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct AtomicFlagResetGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -46,6 +67,25 @@ fn format_ext_and_mime(format: ImageExportFormat) -> (&'static str, &'static str
     }
 }
 
+fn join_remote_prefix(base_prefix: &str, sub_prefix: &str) -> String {
+    let base = base_prefix.trim().trim_matches(|c| c == '/' || c == '\\');
+    let sub = sub_prefix.trim().trim_matches(|c| c == '/' || c == '\\');
+    match (base.is_empty(), sub.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => base.to_string(),
+        (true, false) => sub.to_string(),
+        (false, false) => format!("{base}/{sub}"),
+    }
+}
+
+fn build_upload_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化上传网络客户端失败: {e}"))
+}
+
 fn validate_custom_header_name(raw: &str) -> Result<HeaderName, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -59,7 +99,316 @@ fn validate_custom_header_name(raw: &str) -> Result<HeaderName, String> {
 
 fn validate_custom_header_value(raw: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_str(raw.trim())
-        .map_err(|_| "图床鉴权密钥包含无效控制字符或换行，请重新输入".to_string())
+        .map_err(|_| "云存储/图床鉴权密钥包含无效控制字符或换行，请重新输入".to_string())
+}
+
+async fn ensure_webdav_collections(
+    client: &reqwest::Client,
+    endpoint: &str,
+    effective_prefix: &str,
+    file_name: &str,
+    user: &str,
+    secret: &str,
+) {
+    let Ok(mkcol_method) = reqwest::Method::from_bytes(b"MKCOL") else {
+        return;
+    };
+    let urls = build_webdav_mkcol_urls(endpoint, effective_prefix, file_name);
+    for url in urls {
+        let mut req = client.request(mkcol_method.clone(), url);
+        if !user.is_empty() {
+            let pass = if secret.is_empty() {
+                None
+            } else {
+                Some(secret)
+            };
+            req = req.basic_auth(user, pass);
+        }
+        // Ignore 201 Created / 204 / 301 / 405 Method Not Allowed (already exists)
+        let _ = req.send().await;
+    }
+}
+
+async fn put_bytes_to_remote(
+    client: &reqwest::Client,
+    cfg: &ImageUploadConfig,
+    secret: &str,
+    sub_prefix: &str,
+    file_name: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let endpoint = cfg.endpoint.trim();
+    if !is_safe_http_url(endpoint) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
+    }
+    let effective_prefix = join_remote_prefix(&cfg.path_prefix, sub_prefix);
+
+    match cfg.provider {
+        ImageUploadProvider::Webdav => {
+            let object_key = normalize_object_key(&effective_prefix, file_name);
+            let put_url = build_webdav_put_url(endpoint, &effective_prefix, file_name)?;
+            let user = cfg.access_key_or_user.trim();
+            let pass = if secret.is_empty() {
+                None
+            } else {
+                Some(secret)
+            };
+
+            let send_put = |target_url: String, payload: Vec<u8>| {
+                let mut req = client
+                    .put(target_url)
+                    .header(reqwest::header::CONTENT_TYPE, mime)
+                    .body(payload);
+                if !user.is_empty() {
+                    req = req.basic_auth(user, pass);
+                }
+                req.send()
+            };
+
+            let resp = send_put(put_url.clone(), bytes.to_vec())
+                .await
+                .map_err(|e| format!("连接 WebDAV 服务失败，请检查网络与地址 ({e})"))?;
+            let status = resp.status();
+            let final_status = if status == reqwest::StatusCode::CONFLICT
+                || status == reqwest::StatusCode::NOT_FOUND
+            {
+                ensure_webdav_collections(
+                    client,
+                    endpoint,
+                    &effective_prefix,
+                    file_name,
+                    user,
+                    secret,
+                )
+                .await;
+                let retry_resp = send_put(put_url.clone(), bytes.to_vec())
+                    .await
+                    .map_err(|e| format!("自动建目录后重试 WebDAV 上传失败 ({e})"))?;
+                retry_resp.status()
+            } else {
+                status
+            };
+
+            if !final_status.is_success() {
+                return Err(format!(
+                    "WebDAV 上传失败（HTTP {final_status}），请检查目录权限与账号密码"
+                ));
+            }
+            Ok(build_public_asset_url(
+                &cfg.public_base_url,
+                &put_url,
+                &object_key,
+            ))
+        }
+        ImageUploadProvider::S3Compatible => {
+            let object_key = normalize_object_key(&effective_prefix, file_name);
+            let payload_hash = sha256_hex(bytes);
+            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let signed = sign_s3_put_request(&S3SigV4Input {
+                method: "PUT",
+                endpoint,
+                bucket: &cfg.bucket,
+                object_key: &object_key,
+                region: &cfg.region,
+                access_key: &cfg.access_key_or_user,
+                secret_key: secret,
+                content_type: mime,
+                payload_sha256_hex: &payload_hash,
+                amz_date: &amz_date,
+                path_style: cfg.path_style,
+            })?;
+            let resp = client
+                .put(signed.url.clone())
+                .header(reqwest::header::AUTHORIZATION, signed.authorization.as_str())
+                .header("x-amz-date", signed.amz_date.as_str())
+                .header("x-amz-content-sha256", signed.payload_hash.as_str())
+                .header(reqwest::header::CONTENT_TYPE, mime)
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .map_err(|e| format!("连接对象存储服务失败，请检查网络与服务地址 ({e})"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!(
+                    "对象存储上传失败（HTTP {status}），请检查存储桶、区域与访问密钥"
+                ));
+            }
+            Ok(build_public_asset_url(
+                &cfg.public_base_url,
+                &signed.url,
+                &object_key,
+            ))
+        }
+        ImageUploadProvider::CustomHttp => {
+            let form_field = if cfg.custom_form_field.trim().is_empty() {
+                "file".to_string()
+            } else {
+                cfg.custom_form_field.trim().to_string()
+            };
+            let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+                .file_name(file_name.to_string())
+                .mime_str(mime)
+                .map_err(|e| format!("构建上传表单失败: {e}"))?;
+            let form = reqwest::multipart::Form::new().part(form_field, part);
+            let mut req = client.post(endpoint).multipart(form);
+            if !secret.is_empty() {
+                let header_name = validate_custom_header_name(&cfg.custom_header_name)?;
+                let header_val = validate_custom_header_value(secret)?;
+                req = req.header(header_name, header_val);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("连接自定义图床服务失败，请检查网络与接口地址 ({e})"))?;
+            let status = resp.status();
+            let resp_text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!(
+                    "自定义图床上传失败（HTTP {status}），请检查接口参数与鉴权密钥"
+                ));
+            }
+            serde_json::from_str::<serde_json::Value>(&resp_text)
+                .ok()
+                .and_then(|json| extract_json_dot_path(&json, &cfg.custom_response_path))
+                .or_else(|| {
+                    let trimmed = resp_text.trim();
+                    if is_safe_http_url(trimmed) && !trimmed.chars().any(char::is_whitespace) {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .filter(|u| is_safe_http_url(u))
+                .ok_or_else(|| {
+                    "图床已接收文件，但未能从返回内容中提取有效地址，请检查返回字段路径配置"
+                        .to_string()
+                })
+        }
+        ImageUploadProvider::None => {
+            Err("请先在「设置 → 云盘账号与 NAS」中选择存储协议".to_string())
+        }
+    }
+}
+
+async fn get_bytes_from_remote(
+    client: &reqwest::Client,
+    cfg: &ImageUploadConfig,
+    secret: &str,
+    sub_prefix: &str,
+    file_name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let endpoint = cfg.endpoint.trim();
+    if !is_safe_http_url(endpoint) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
+    }
+    let effective_prefix = join_remote_prefix(&cfg.path_prefix, sub_prefix);
+
+    match cfg.provider {
+        ImageUploadProvider::Webdav => {
+            let get_url = build_webdav_put_url(endpoint, &effective_prefix, file_name)?;
+            let mut req = client.get(get_url);
+            let user = cfg.access_key_or_user.trim();
+            if !user.is_empty() {
+                let pass = if secret.is_empty() {
+                    None
+                } else {
+                    Some(secret)
+                };
+                req = req.basic_auth(user, pass);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("连接 WebDAV 读取数据失败 ({e})"))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(format!("WebDAV 拉取失败（HTTP {status}），请检查账号权限"));
+            }
+            let data = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取 WebDAV 响应体失败: {e}"))?;
+            Ok(Some(data.to_vec()))
+        }
+        ImageUploadProvider::S3Compatible => {
+            let object_key = normalize_object_key(&effective_prefix, file_name);
+            let empty_hash = sha256_hex(b"");
+            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let signed = sign_s3_put_request(&S3SigV4Input {
+                method: "GET",
+                endpoint,
+                bucket: &cfg.bucket,
+                object_key: &object_key,
+                region: &cfg.region,
+                access_key: &cfg.access_key_or_user,
+                secret_key: secret,
+                content_type: "",
+                payload_sha256_hex: &empty_hash,
+                amz_date: &amz_date,
+                path_style: cfg.path_style,
+            })?;
+            let resp = client
+                .get(signed.url)
+                .header(reqwest::header::AUTHORIZATION, signed.authorization.as_str())
+                .header("x-amz-date", signed.amz_date.as_str())
+                .header("x-amz-content-sha256", signed.payload_hash.as_str())
+                .send()
+                .await
+                .map_err(|e| format!("连接对象存储读取数据失败 ({e})"))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                return Err(format!("对象存储拉取失败（HTTP {status}），请检查存储桶与密钥"));
+            }
+            let data = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("读取对象存储响应体失败: {e}"))?;
+            Ok(Some(data.to_vec()))
+        }
+        ImageUploadProvider::CustomHttp => {
+            Err("自定义 HTTP 图床仅支持单向图片上传，请使用 WebDAV 或 S3 兼容协议（云盘/NAS）同步剪贴板".to_string())
+        }
+        ImageUploadProvider::None => {
+            Err("请先在「设置 → 云盘账号与 NAS」中选择存储协议".to_string())
+        }
+    }
+}
+
+fn load_sync_manifest(root: &Path) -> HashSet<String> {
+    let path = root.join("cloud_sync_manifest.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_sync_manifest(root: &Path, keys: &HashSet<String>) {
+    let mut list: Vec<&String> = keys.iter().collect();
+    list.sort();
+    if list.len() > MAX_MANIFEST_KEYS {
+        let drop_n = list.len() - MAX_MANIFEST_KEYS;
+        list.drain(0..drop_n);
+    }
+    let path = root.join("cloud_sync_manifest.json");
+    if let Ok(bytes) = serde_json::to_vec(&list) {
+        let _ = fs::create_dir_all(root);
+        let tmp = root.join(format!(
+            ".cloud_sync_manifest_{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
 }
 
 async fn ensure_cloud_upload_pro(app: &AppHandle, preserve_capture: bool) -> Result<(), String> {
@@ -102,13 +451,13 @@ fn ensure_upload_configured_fast(state: &AppState) -> Result<(), String> {
         .map(|s| s.image_upload.clone())
         .unwrap_or_default();
     if !cfg.enabled {
-        return Err("尚未开启云端图床上传，请先在「设置 → 云端图床」中开启并保存配置".to_string());
+        return Err("尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
     }
     if cfg.provider == ImageUploadProvider::None {
-        return Err("请先在「设置 → 云端图床」中选择存储服务类型".to_string());
+        return Err("请先在「设置 → 云盘账号与 NAS」中选择存储服务类型".to_string());
     }
     if !is_safe_http_url(cfg.endpoint.trim()) {
-        return Err("图床服务地址必须以 https:// 或 http:// 开头".to_string());
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
     }
     Ok(())
 }
@@ -128,18 +477,17 @@ async fn upload_rgba_internal(
         (settings, secret)
     })
     .await
-    .map_err(|e| format!("读取图床配置异常: {e}"))?;
+    .map_err(|e| format!("读取云存储配置异常: {e}"))?;
 
     let cfg = settings.image_upload;
     if require_enabled && !cfg.enabled {
-        return Err("尚未开启云端图床上传，请先在「设置 → 云端图床」中开启并保存配置".to_string());
+        return Err("尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
     }
     if cfg.provider == ImageUploadProvider::None {
-        return Err("请先在「设置 → 云端图床」中选择存储服务类型".to_string());
+        return Err("请先在「设置 → 云盘账号与 NAS」中选择存储服务类型".to_string());
     }
-    let endpoint = cfg.endpoint.trim().to_string();
-    if !is_safe_http_url(&endpoint) {
-        return Err("图床服务地址必须以 https:// 或 http:// 开头".to_string());
+    if !is_safe_http_url(cfg.endpoint.trim()) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
     }
 
     let export_fmt = settings.export_format;
@@ -158,125 +506,9 @@ async fn upload_rgba_internal(
     let file_name = format!("{base_stem}_{}.{ext}", &uid[..6]);
     let byte_size = image_bytes.len() as u64;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化上传网络客户端失败: {e}"))?;
-
-    let uploaded_url = match cfg.provider {
-        ImageUploadProvider::Webdav => {
-            let object_key = normalize_object_key(&cfg.path_prefix, &file_name);
-            let put_url = build_webdav_put_url(&endpoint, &cfg.path_prefix, &file_name)?;
-            let mut req = client
-                .put(put_url.clone())
-                .header(reqwest::header::CONTENT_TYPE, mime)
-                .body(image_bytes);
-            let user = cfg.access_key_or_user.trim();
-            if !user.is_empty() {
-                let pass = if secret.is_empty() {
-                    None
-                } else {
-                    Some(secret.as_str())
-                };
-                req = req.basic_auth(user, pass);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("连接 WebDAV 服务失败，请检查网络与地址 ({e})"))?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!(
-                    "WebDAV 上传失败（HTTP {status}），请检查目录权限与账号密码"
-                ));
-            }
-            build_public_asset_url(&cfg.public_base_url, &put_url, &object_key)
-        }
-        ImageUploadProvider::S3Compatible => {
-            let object_key = normalize_object_key(&cfg.path_prefix, &file_name);
-            let payload_hash = sha256_hex(&image_bytes);
-            let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-            let signed = sign_s3_put_request(&S3SigV4Input {
-                method: "PUT",
-                endpoint: &endpoint,
-                bucket: &cfg.bucket,
-                object_key: &object_key,
-                region: &cfg.region,
-                access_key: &cfg.access_key_or_user,
-                secret_key: &secret,
-                content_type: mime,
-                payload_sha256_hex: &payload_hash,
-                amz_date: &amz_date,
-                path_style: cfg.path_style,
-            })?;
-            let resp = client
-                .put(signed.url.clone())
-                .header(reqwest::header::AUTHORIZATION, signed.authorization.as_str())
-                .header("x-amz-date", signed.amz_date.as_str())
-                .header("x-amz-content-sha256", signed.payload_hash.as_str())
-                .header(reqwest::header::CONTENT_TYPE, mime)
-                .body(image_bytes)
-                .send()
-                .await
-                .map_err(|e| format!("连接对象存储服务失败，请检查网络与服务地址 ({e})"))?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!(
-                    "对象存储上传失败（HTTP {status}），请检查存储桶、区域与访问密钥"
-                ));
-            }
-            build_public_asset_url(&cfg.public_base_url, &signed.url, &object_key)
-        }
-        ImageUploadProvider::CustomHttp => {
-            let form_field = if cfg.custom_form_field.trim().is_empty() {
-                "file".to_string()
-            } else {
-                cfg.custom_form_field.trim().to_string()
-            };
-            let part = reqwest::multipart::Part::bytes(image_bytes)
-                .file_name(file_name.clone())
-                .mime_str(mime)
-                .map_err(|e| format!("构建上传表单失败: {e}"))?;
-            let form = reqwest::multipart::Form::new().part(form_field, part);
-            let mut req = client.post(endpoint).multipart(form);
-            if !secret.is_empty() {
-                let header_name = validate_custom_header_name(&cfg.custom_header_name)?;
-                let header_val = validate_custom_header_value(&secret)?;
-                req = req.header(header_name, header_val);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("连接自定义图床服务失败，请检查网络与接口地址 ({e})"))?;
-            let status = resp.status();
-            let resp_text = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                return Err(format!(
-                    "自定义图床上传失败（HTTP {status}），请检查接口参数与鉴权密钥"
-                ));
-            }
-            serde_json::from_str::<serde_json::Value>(&resp_text)
-                .ok()
-                .and_then(|json| extract_json_dot_path(&json, &cfg.custom_response_path))
-                .or_else(|| {
-                    let trimmed = resp_text.trim();
-                    if is_safe_http_url(trimmed) && !trimmed.chars().any(char::is_whitespace) {
-                        Some(trimmed.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .filter(|u| is_safe_http_url(u))
-                .ok_or_else(|| {
-                    "图床已接收图片，但未能从返回内容中提取有效图片地址，请检查返回字段路径配置"
-                        .to_string()
-                })?
-        }
-        ImageUploadProvider::None => {
-            return Err("请先在「设置 → 云端图床」中选择存储服务类型".to_string());
-        }
-    };
+    let client = build_upload_client(30)?;
+    let uploaded_url =
+        put_bytes_to_remote(&client, &cfg, &secret, "", &file_name, mime, &image_bytes).await?;
 
     let alt_text = if file_name_hint.trim().is_empty() {
         "PinShot"
@@ -333,19 +565,122 @@ pub async fn upload_rgba_silently(app: &AppHandle, frame: Arc<RgbaFrame>) {
             windows::maybe_show_tray_toast(
                 app,
                 &st,
-                "已上传图床并复制链接",
+                "已上传云端并复制链接",
                 &res.formatted_link,
                 "success",
             );
         }
         Err(err) => {
             let st = app.state::<AppState>();
-            windows::maybe_show_tray_toast(app, &st, "自动上传图床未完成", &err, "warning");
+            windows::maybe_show_tray_toast(app, &st, "自动上传未完成", &err, "warning");
         }
     }
 }
 
-/// Saves non-secret cloud image upload configuration to `settings.json` and stores/clears
+/// Silent background auto-sync for a newly recorded screen video when `auto_sync_videos` is enabled.
+pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String) {
+    let app_ctx = app.clone();
+    let prep = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let cfg = st
+            .settings
+            .lock()
+            .map(|s| s.image_upload.clone())
+            .unwrap_or_default();
+        if !cfg.enabled
+            || !cfg.auto_sync_videos
+            || !matches!(
+                cfg.provider,
+                ImageUploadProvider::Webdav | ImageUploadProvider::S3Compatible
+            )
+            || !is_safe_http_url(cfg.endpoint.trim())
+        {
+            return None;
+        }
+        let secret = st.load_upload_secret().unwrap_or_default();
+        let item = st
+            .history
+            .lock()
+            .ok()?
+            .iter()
+            .find(|h| h.id == history_id)
+            .cloned()?;
+        let path = st.resolve_existing_media_path(&item.file_path, item.kind)?;
+        let root = st.default_storage_root.clone();
+        Some((cfg, secret, item.id, path, root))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((cfg, secret, id, path, root)) = prep else {
+        return;
+    };
+    let read_res = tauri::async_runtime::spawn_blocking(move || -> Option<(String, Vec<u8>)> {
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() == 0 || meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{id}.mp4"));
+        Some((fname, bytes))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((file_name, bytes)) = read_res else {
+        return;
+    };
+    let Ok(client) = build_upload_client(180) else {
+        return;
+    };
+    match put_bytes_to_remote(&client, &cfg, &secret, "videos", &file_name, "video/mp4", &bytes)
+        .await
+    {
+        Ok(_) => {
+            let key = format!("vid:{id}");
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let mut manifest = load_sync_manifest(&root);
+                manifest.insert(key);
+                save_sync_manifest(&root, &manifest);
+            })
+            .await;
+            let st = app.state::<AppState>();
+            windows::maybe_show_tray_toast(
+                &app,
+                &st,
+                "录屏已自动同步到云盘 / NAS",
+                &file_name,
+                "success",
+            );
+        }
+        Err(err) => {
+            let st = app.state::<AppState>();
+            windows::maybe_show_tray_toast(&app, &st, "录屏自动同步未完成", &err, "warning");
+        }
+    }
+}
+
+/// Coalesced background auto-sync for non-ephemeral clipboard history when `auto_sync_clipboard` is enabled.
+pub async fn sync_clipboard_to_cloud_nas_silently(app: AppHandle) {
+    if CLIPBOARD_SYNC_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _reset = AtomicFlagResetGuard(&CLIPBOARD_SYNC_IN_FLIGHT);
+    // Short debounce to coalesce burst copies
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let _ = sync_storage_to_cloud_nas(app, Some("clipboard".to_string())).await;
+}
+
+/// Saves non-secret cloud / NAS configuration to `settings.json` and stores/clears
 /// the optional upload credential exclusively inside the OS Keyring.
 #[tauri::command]
 pub async fn save_image_upload_config(
@@ -354,6 +689,7 @@ pub async fn save_image_upload_config(
     secret: Option<String>,
     clear_secret: Option<bool>,
 ) -> Result<ImageUploadConfig, String> {
+    config.preset_id = config.preset_id.trim().to_string();
     config.endpoint = config.endpoint.trim().to_string();
     config.bucket = config.bucket.trim().to_string();
     config.region = {
@@ -379,7 +715,7 @@ pub async fn save_image_upload_config(
     config.custom_header_name = config.custom_header_name.trim().to_string();
 
     if config.enabled && !config.endpoint.is_empty() && !is_safe_http_url(&config.endpoint) {
-        return Err("图床服务地址必须以 https:// 或 http:// 开头".to_string());
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
     }
     if !config.public_base_url.is_empty() && !is_safe_http_url(&config.public_base_url) {
         return Err("自定义访问域名必须以 https:// 或 http:// 开头".to_string());
@@ -413,17 +749,15 @@ pub async fn save_image_upload_config(
             Ok((config, guard.clone()))
         })
         .await
-        .map_err(|e| format!("保存图床配置线程异常: {e}"))??;
+        .map_err(|e| format!("保存云存储配置线程异常: {e}"))??;
 
     let _ = app.emit("settings-updated", &updated_settings);
     Ok(saved_cfg)
 }
 
-/// Verifies the configured cloud image uploader by uploading a tiny 16×16 verification image.
+/// Verifies the configured Cloud Drive / NAS / Image Host by uploading a tiny 16×16 probe image.
 #[tauri::command]
 pub async fn test_image_upload_config(app: AppHandle) -> Result<ImageUploadResult, String> {
-    ensure_cloud_upload_pro(&app, false).await?;
-
     let mut rgba = Vec::with_capacity(16 * 16 * 4);
     for _ in 0..(16 * 16) {
         rgba.extend_from_slice(&[8u8, 80u8, 224u8, 255u8]);
@@ -432,7 +766,7 @@ pub async fn test_image_upload_config(app: AppHandle) -> Result<ImageUploadResul
     upload_rgba_internal(&app, &sample, "Test", false, false).await
 }
 
-/// Uploads an existing image history item to the configured cloud image host and copies the link.
+/// Uploads an existing image, GIF, or screen recording history item to the configured Cloud Drive / NAS / Image Host.
 #[tauri::command]
 pub async fn upload_history_item(
     app: AppHandle,
@@ -440,37 +774,501 @@ pub async fn upload_history_item(
 ) -> Result<ImageUploadResult, String> {
     ensure_cloud_upload_pro(&app, false).await?;
 
-    let app_load = app.clone();
-    let (frame, title) = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
-        let st = app_load.state::<AppState>();
-        let item = st
-            .history
-            .lock()
-            .map_err(|_| "history lock poisoned".to_string())?
-            .iter()
-            .find(|h| h.id == history_id)
-            .cloned()
-            .ok_or_else(|| "未找到目标历史记录".to_string())?;
-        if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
-            return Err("视频或 GIF 记录暂不支持上传图床".to_string());
-        }
-        let decoded = decode_image_file(Path::new(&item.file_path))
-            .map_err(|e| format!("读取历史图片失败: {e}"))?;
-        Ok((decoded, item.title))
-    })
-    .await
-    .map_err(|e| format!("读取历史图片线程异常: {e}"))??;
+    enum HistoryUploadSource {
+        Image { frame: RgbaFrame, title: String },
+        RawFile {
+            kind: CaptureHistoryKind,
+            path: PathBuf,
+            title: String,
+        },
+    }
 
-    let result = upload_rgba_with_active_config(&app, &frame, &title).await?;
+    let app_load = app.clone();
+    let (source, cfg, secret, filename_template) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let st = app_load.state::<AppState>();
+            let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
+            let secret = st.load_upload_secret().unwrap_or_default();
+            let item = st
+                .history
+                .lock()
+                .map_err(|_| "history lock poisoned".to_string())?
+                .iter()
+                .find(|h| h.id == history_id)
+                .cloned()
+                .ok_or_else(|| "未找到目标历史记录".to_string())?;
+            let resolved = st
+                .resolve_existing_media_path(&item.file_path, item.kind)
+                .unwrap_or_else(|| PathBuf::from(&item.file_path));
+
+            let src = match item.kind {
+                CaptureHistoryKind::Recording | CaptureHistoryKind::Gif => {
+                    if !resolved.is_file() {
+                        return Err("目标媒体文件不存在或已被移动".to_string());
+                    }
+                    HistoryUploadSource::RawFile {
+                        kind: item.kind,
+                        path: resolved,
+                        title: item.title,
+                    }
+                }
+                _ => {
+                    let decoded = decode_image_file(&resolved)
+                        .map_err(|e| format!("读取历史图片失败: {e}"))?;
+                    HistoryUploadSource::Image {
+                        frame: decoded,
+                        title: item.title,
+                    }
+                }
+            };
+            Ok((src, settings.image_upload, secret, settings.filename_template))
+        })
+        .await
+        .map_err(|e| format!("读取历史记录线程异常: {e}"))??;
+
+    let result = match source {
+        HistoryUploadSource::Image { frame, title } => {
+            upload_rgba_with_active_config(&app, &frame, &title).await?
+        }
+        HistoryUploadSource::RawFile { kind, path, title } => {
+            if !cfg.enabled {
+                return Err("尚未开启云盘/NAS 直连，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
+            }
+            if cfg.provider == ImageUploadProvider::None {
+                return Err("请先在「设置 → 云盘账号与 NAS」中选择存储协议".to_string());
+            }
+            if kind == CaptureHistoryKind::Recording
+                && cfg.provider == ImageUploadProvider::CustomHttp
+            {
+                return Err("自定义 HTTP 图床不支持录屏视频上传，请切换为 WebDAV 或 S3 兼容协议（云盘/NAS）".to_string());
+            }
+
+            let is_video = kind == CaptureHistoryKind::Recording;
+            let (sub_prefix, ext, mime, timeout_secs) = if is_video {
+                ("videos", "mp4", "video/mp4", 180)
+            } else {
+                ("gifs", "gif", "image/gif", 60)
+            };
+
+            let raw_bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let meta =
+                    fs::metadata(&path).map_err(|e| format!("读取媒体文件信息失败: {e}"))?;
+                if meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
+                    return Err("单个视频文件超过 512 MB 同步上限，请先压缩后再上传".to_string());
+                }
+                fs::read(&path).map_err(|e| format!("读取媒体文件失败: {e}"))
+            })
+            .await
+            .map_err(|e| format!("读取媒体文件线程异常: {e}"))??;
+
+            let base_stem = format_export_file_name(
+                &filename_template,
+                if is_video { "Video" } else { "Gif" },
+                None,
+                None,
+            );
+            let uid = uuid::Uuid::new_v4().simple().to_string();
+            let file_name = format!("{base_stem}_{}.{ext}", &uid[..6]);
+            let byte_size = raw_bytes.len() as u64;
+
+            let client = build_upload_client(timeout_secs)?;
+            let uploaded_url = put_bytes_to_remote(
+                &client,
+                &cfg,
+                &secret,
+                sub_prefix,
+                &file_name,
+                mime,
+                &raw_bytes,
+            )
+            .await?;
+
+            let alt = if title.trim().is_empty() {
+                "PinShot"
+            } else {
+                title.trim()
+            };
+            let formatted_link = if is_video && cfg.link_format == UploadLinkFormat::Markdown {
+                format!("[{alt}]({uploaded_url})")
+            } else {
+                format_uploaded_link(&uploaded_url, link_format_str(cfg.link_format), alt)
+            };
+            let link_copy = formatted_link.clone();
+            let copied_to_clipboard = tauri::async_runtime::spawn_blocking(move || {
+                copy_text_to_clipboard(&link_copy).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+
+            ImageUploadResult {
+                url: uploaded_url,
+                formatted_link,
+                format: cfg.link_format,
+                copied_to_clipboard,
+                provider: cfg.provider,
+                file_name,
+                byte_size,
+            }
+        }
+    };
+
     let st = app.state::<AppState>();
     windows::maybe_show_tray_toast(
         &app,
         &st,
-        "已上传图床并复制链接",
+        "已上传至云盘 / NAS 并复制链接",
         &result.formatted_link,
         "success",
     );
     Ok(result)
+}
+
+/// Incrementally backs up local Images/GIFs, Screen Recordings, and non-ephemeral Clipboard history
+/// to the user's configured Cloud Drive or NAS (WebDAV / S3-Compatible / Custom HTTP for images).
+#[tauri::command]
+pub async fn sync_storage_to_cloud_nas(
+    app: AppHandle,
+    scope: Option<String>,
+) -> Result<CloudNasSyncReport, String> {
+    let app_prep = app.clone();
+    let (cfg, secret, root, history_snapshot, clipboard_snapshot, mut manifest) =
+        tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+            let st = app_prep.state::<AppState>();
+            let cfg = st
+                .settings
+                .lock()
+                .map(|s| s.image_upload.clone())
+                .unwrap_or_default();
+            let secret = st.load_upload_secret().unwrap_or_default();
+            let root = st.default_storage_root.clone();
+            let manifest = load_sync_manifest(&root);
+            let history_items: Vec<(String, CaptureHistoryKind, PathBuf)> = st
+                .history
+                .lock()
+                .map_err(|_| "history lock poisoned".to_string())?
+                .iter()
+                .filter_map(|item| {
+                    let p = st.resolve_existing_media_path(&item.file_path, item.kind)?;
+                    Some((item.id.clone(), item.kind, p))
+                })
+                .collect();
+            let clipboard_items: Vec<(ClipboardEntry, Option<PathBuf>)> = st
+                .clipboard_entries
+                .lock()
+                .map_err(|_| "clipboard lock poisoned".to_string())?
+                .iter()
+                .filter(|e| !(e.is_sensitive && !e.pinned))
+                .map(|e| {
+                    let img = e
+                        .image_path
+                        .as_deref()
+                        .and_then(|p| st.resolve_existing_clipboard_image_path(p));
+                    (e.clone(), img)
+                })
+                .collect();
+            Ok((cfg, secret, root, history_items, clipboard_items, manifest))
+        })
+        .await
+        .map_err(|e| format!("准备云盘/NAS 同步任务异常: {e}"))??;
+
+    if cfg.provider == ImageUploadProvider::None {
+        return Err("请先在「设置 → 云盘账号与 NAS」中选择云盘或 NAS 协议并保存配置".to_string());
+    }
+    if !is_safe_http_url(cfg.endpoint.trim()) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
+    }
+
+    let scope_norm = scope
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+    let (do_images, do_videos, do_clipboard) = match scope_norm.as_str() {
+        "images" | "image" => (true, false, false),
+        "videos" | "video" => (false, true, false),
+        "clipboard" => (false, false, true),
+        _ => (cfg.sync_images, cfg.sync_videos, cfg.sync_clipboard),
+    };
+
+    if !do_images && !do_videos && !do_clipboard {
+        return Err("请至少勾选一项要同步的数据类型（图片 / 视频 / 剪贴板）".to_string());
+    }
+    if cfg.provider == ImageUploadProvider::CustomHttp && !do_images {
+        return Err("自定义 HTTP 图床仅支持图片同步，请使用 WebDAV 或 S3 兼容协议同步视频与剪贴板".to_string());
+    }
+
+    let client = build_upload_client(180)?;
+    let mut images_uploaded = 0u32;
+    let mut videos_uploaded = 0u32;
+    let mut clipboard_entries_synced = 0u32;
+    let mut clipboard_images_uploaded = 0u32;
+    let mut bytes_transferred = 0u64;
+
+    if do_images {
+        for (id, kind, path) in &history_snapshot {
+            if *kind == CaptureHistoryKind::Recording {
+                continue;
+            }
+            if images_uploaded as usize >= SYNC_BATCH_MAX_IMAGES {
+                break;
+            }
+            let key = format!("img:{id}");
+            if manifest.contains(&key) {
+                continue;
+            }
+            let path_clone = path.clone();
+            let Ok(bytes) = tauri::async_runtime::spawn_blocking(move || fs::read(&path_clone))
+                .await
+                .unwrap_or(Err(std::io::Error::other("join")))
+            else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let (sub_prefix, default_ext, mime) = if *kind == CaptureHistoryKind::Gif {
+                ("gifs", "gif", "image/gif")
+            } else {
+                ("images", "png", "image/png")
+            };
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{id}.{default_ext}"));
+            put_bytes_to_remote(&client, &cfg, &secret, sub_prefix, &fname, mime, &bytes).await?;
+            manifest.insert(key);
+            images_uploaded = images_uploaded.saturating_add(1);
+            bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
+        }
+    }
+
+    if do_videos && cfg.provider != ImageUploadProvider::CustomHttp {
+        for (id, kind, path) in &history_snapshot {
+            if *kind != CaptureHistoryKind::Recording {
+                continue;
+            }
+            if videos_uploaded as usize >= SYNC_BATCH_MAX_VIDEOS {
+                break;
+            }
+            let key = format!("vid:{id}");
+            if manifest.contains(&key) {
+                continue;
+            }
+            let path_clone = path.clone();
+            let read_opt = tauri::async_runtime::spawn_blocking(move || {
+                let meta = fs::metadata(&path_clone).ok()?;
+                if meta.len() == 0 || meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
+                    return None;
+                }
+                fs::read(&path_clone).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(bytes) = read_opt else {
+                continue;
+            };
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{id}.mp4"));
+            put_bytes_to_remote(&client, &cfg, &secret, "videos", &fname, "video/mp4", &bytes)
+                .await?;
+            manifest.insert(key);
+            videos_uploaded = videos_uploaded.saturating_add(1);
+            bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
+        }
+    }
+
+    if do_clipboard && cfg.provider != ImageUploadProvider::CustomHttp {
+        let mut portable_entries: Vec<ClipboardEntry> =
+            Vec::with_capacity(clipboard_snapshot.len());
+        for (mut entry, resolved_img) in clipboard_snapshot {
+            if entry.kind == ClipboardItemKind::Image {
+                if let Some(img_path) = resolved_img {
+                    let fname = img_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("{}.png", entry.id));
+                    let key = format!("cbimg:{}", entry.id);
+                    if !manifest.contains(&key) {
+                        let p_clone = img_path.clone();
+                        if let Ok(Ok(bytes)) =
+                            tauri::async_runtime::spawn_blocking(move || fs::read(&p_clone)).await
+                        {
+                            if !bytes.is_empty() {
+                                put_bytes_to_remote(
+                                    &client,
+                                    &cfg,
+                                    &secret,
+                                    "clipboard/images",
+                                    &fname,
+                                    "image/png",
+                                    &bytes,
+                                )
+                                .await?;
+                                manifest.insert(key);
+                                clipboard_images_uploaded =
+                                    clipboard_images_uploaded.saturating_add(1);
+                                bytes_transferred =
+                                    bytes_transferred.saturating_add(bytes.len() as u64);
+                            }
+                        }
+                    }
+                    // Store only portable filename in cloud JSON so Windows/macOS machines never leak local paths
+                    entry.image_path = Some(fname);
+                }
+            }
+            portable_entries.push(entry);
+        }
+
+        let json_bytes = serde_json::to_vec_pretty(&portable_entries)
+            .map_err(|e| format!("序列化剪贴板数据失败: {e}"))?;
+        put_bytes_to_remote(
+            &client,
+            &cfg,
+            &secret,
+            "clipboard",
+            "clipboard.json",
+            "application/json",
+            &json_bytes,
+        )
+        .await?;
+        clipboard_entries_synced = portable_entries.len() as u32;
+        bytes_transferred = bytes_transferred.saturating_add(json_bytes.len() as u64);
+    }
+
+    let root_save = root.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        save_sync_manifest(&root_save, &manifest);
+    })
+    .await;
+
+    let message = format!(
+        "同步完成：图片/GIF {images_uploaded} 个，视频 {videos_uploaded} 个，剪贴板 {clipboard_entries_synced} 条（含图片 {clipboard_images_uploaded} 张）"
+    );
+    Ok(CloudNasSyncReport {
+        images_uploaded,
+        videos_uploaded,
+        clipboard_entries_synced,
+        clipboard_images_uploaded,
+        bytes_transferred,
+        synced_at: now_epoch_ms(),
+        message,
+    })
+}
+
+/// Pulls and merges clipboard history + missing clipboard images from the configured WebDAV / S3 Cloud Drive or NAS.
+#[tauri::command]
+pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyncReport, String> {
+    let app_prep = app.clone();
+    let (cfg, secret, cb_images_dir, max_items) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_prep.state::<AppState>();
+            let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
+            let secret = st.load_upload_secret().unwrap_or_default();
+            let cb_images_dir = st.effective_clipboard_images_dir();
+            let max_items = clamp_clipboard_max_items(settings.clipboard_max_items as usize);
+            (settings.image_upload, secret, cb_images_dir, max_items)
+        })
+        .await
+        .map_err(|e| format!("读取剪贴板同步配置异常: {e}"))?;
+
+    if cfg.provider == ImageUploadProvider::None {
+        return Err("请先在「设置 → 云盘账号与 NAS」中选择 WebDAV 或 S3 存储协议".to_string());
+    }
+    if !is_safe_http_url(cfg.endpoint.trim()) {
+        return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
+    }
+
+    let client = build_upload_client(60)?;
+    let Some(raw_json) =
+        get_bytes_from_remote(&client, &cfg, &secret, "clipboard", "clipboard.json").await?
+    else {
+        return Ok(CloudNasSyncReport {
+            synced_at: now_epoch_ms(),
+            message: "云盘 / NAS 暂无已同步的剪贴板记录".to_string(),
+            ..CloudNasSyncReport::default()
+        });
+    };
+
+    let mut bytes_transferred = raw_json.len() as u64;
+    let mut remote_entries: Vec<ClipboardEntry> = serde_json::from_slice(&raw_json)
+        .map_err(|e| format!("解析云端剪贴板记录失败: {e}"))?;
+    remote_entries.sort_by_key(|e| e.updated_at);
+
+    let mut images_downloaded = 0u32;
+    for entry in &mut remote_entries {
+        if entry.kind == ClipboardItemKind::Image {
+            let fname = entry
+                .image_path
+                .as_deref()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}.png", entry.id));
+            let local_path = cb_images_dir.join(&fname);
+            if !local_path.is_file() {
+                if let Ok(Some(img_bytes)) = get_bytes_from_remote(
+                    &client,
+                    &cfg,
+                    &secret,
+                    "clipboard/images",
+                    &fname,
+                )
+                .await
+                {
+                    if !img_bytes.is_empty() {
+                        let lp = local_path.clone();
+                        let sz = img_bytes.len() as u64;
+                        let wrote = tauri::async_runtime::spawn_blocking(move || {
+                            let _ = fs::create_dir_all(lp.parent().unwrap_or_else(|| Path::new(".")));
+                            fs::write(&lp, &img_bytes).is_ok()
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if wrote {
+                            images_downloaded = images_downloaded.saturating_add(1);
+                            bytes_transferred = bytes_transferred.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+            entry.image_path = Some(local_path.to_string_lossy().into_owned());
+        }
+    }
+
+    let pulled_count = remote_entries.len() as u32;
+    let app_merge = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_merge.state::<AppState>();
+        if let Ok(mut guard) = st.clipboard_entries.lock() {
+            for entry in remote_entries {
+                let _ = upsert_clipboard_entry(&mut guard, entry, max_items);
+            }
+            let snap = guard.clone();
+            st.persist_clipboard_entries(&snap);
+        }
+        st.flush_pending_persistence();
+    })
+    .await;
+
+    let _ = app.emit("clipboard-updated", true);
+    let message = format!(
+        "已从云盘 / NAS 合并 {pulled_count} 条剪贴板记录（下载图片 {images_downloaded} 张）"
+    );
+    Ok(CloudNasSyncReport {
+        images_uploaded: 0,
+        videos_uploaded: 0,
+        clipboard_entries_synced: pulled_count,
+        clipboard_images_uploaded: images_downloaded,
+        bytes_transferred,
+        synced_at: now_epoch_ms(),
+        message,
+    })
 }
 
 async fn finish_overlay_upload(
@@ -496,7 +1294,7 @@ async fn finish_overlay_upload(
                 String::new(),
                 None,
                 Some((
-                    "已上传图床并复制链接".to_string(),
+                    "已上传云端并复制链接".to_string(),
                     result.formatted_link.clone(),
                     "success".to_string(),
                 )),
@@ -513,7 +1311,7 @@ async fn finish_overlay_upload(
                 String::new(),
                 None,
                 Some((
-                    "上传图床失败（截图已保存到历史记录）".to_string(),
+                    "云端上传失败（截图已保存到历史记录）".to_string(),
                     err.clone(),
                     "warning".to_string(),
                 )),
@@ -550,7 +1348,7 @@ pub async fn upload_capture_region(
     .await
     .map_err(|e| format!("裁剪截图线程异常: {e}"))??;
 
-    finish_overlay_upload(app, cropped, "截图并上传图床").await
+    finish_overlay_upload(app, cropped, "截图并上传云端").await
 }
 
 /// Raw binary IPC fast path for uploading an annotated/beautified capture directly to the cloud host.
@@ -587,7 +1385,7 @@ pub async fn upload_capture_binary(
     .await
     .map_err(|e| format!("解码待上传图像线程异常: {e}"))??;
 
-    finish_overlay_upload(app, frame, "标注截图并上传图床").await
+    finish_overlay_upload(app, frame, "标注截图并上传云端").await
 }
 
 #[cfg(test)]
@@ -609,5 +1407,17 @@ mod tests {
 
         assert!(validate_custom_header_value("Bearer tok_123").is_ok());
         assert!(validate_custom_header_value("line1\r\nline2").is_err());
+    }
+
+    #[test]
+    fn joins_remote_prefix_cleanly() {
+        assert_eq!(join_remote_prefix("pinshot", "videos"), "pinshot/videos");
+        assert_eq!(
+            join_remote_prefix("/pinshot/", "/clipboard/images/"),
+            "pinshot/clipboard/images"
+        );
+        assert_eq!(join_remote_prefix("", "images"), "images");
+        assert_eq!(join_remote_prefix("pinshot", ""), "pinshot");
+        assert_eq!(join_remote_prefix("", ""), "");
     }
 }

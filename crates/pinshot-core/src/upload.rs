@@ -306,6 +306,58 @@ pub fn build_webdav_put_url(
     Ok(format!("{scheme}://{authority}/{encoded}"))
 }
 
+/// Builds ordered WebDAV parent collection URLs (with trailing `/`) that must exist before
+/// `PUT`ting `file_name` under `endpoint` + `path_prefix` (excludes the endpoint's own base path
+/// and the final leaf file segment). Used to issue `MKCOL` automatically on Synology / Nutstore /
+/// Nextcloud / Alist when a target folder does not yet exist.
+pub fn build_webdav_mkcol_urls(
+    endpoint: &str,
+    path_prefix: &str,
+    file_name: &str,
+) -> Result<Vec<String>, String> {
+    let (scheme, authority, base_segments) = parse_http_endpoint(endpoint)?;
+    let object_key = normalize_object_key(path_prefix, file_name);
+    let key_segments: Vec<&str> = object_key.split('/').filter(|s| !s.is_empty()).collect();
+    if key_segments.len() <= 1 {
+        return Ok(Vec::new());
+    }
+
+    let mut cur_segments = base_segments;
+    let mut urls = Vec::with_capacity(key_segments.len() - 1);
+    for dir_seg in &key_segments[..key_segments.len() - 1] {
+        cur_segments.push((*dir_seg).to_string());
+        let encoded = cur_segments
+            .iter()
+            .map(|s| percent_encode_segment(s))
+            .collect::<Vec<_>>()
+            .join("/");
+        urls.push(format!("{scheme}://{authority}/{encoded}/"));
+    }
+    Ok(urls)
+}
+
+/// Returns `true` strictly for PinShot's internal UUID/timestamp-prefixed cache filenames
+/// (`hist_`, `rec_`, `gif_`, `vgif_`, `seggif_`, `cov_`, `cb_`, `tx_`, `trim_`) with known media
+/// extensions, guaranteeing orphan cleanup never deletes arbitrary user files inside a shared
+/// Cloud Drive or NAS folder.
+pub fn is_pinshot_managed_cache_filename(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "hist_", "rec_", "gif_", "vgif_", "seggif_", "cov_", "cb_", "tx_", "trim_",
+    ];
+    const EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mp3"];
+
+    let lower = name.trim().to_ascii_lowercase();
+    let Some(matched_ext) = EXTS.iter().find(|ext| lower.ends_with(*ext)) else {
+        return false;
+    };
+    let stem = &lower[..lower.len() - matched_ext.len()];
+    let Some(matched_prefix) = PREFIXES.iter().find(|p| stem.starts_with(*p)) else {
+        return false;
+    };
+    let tail = &stem[matched_prefix.len()..];
+    tail.len() >= 8 && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Builds the public CDN/asset URL when a valid `public_base_url` is configured,
 /// otherwise falling back to `fallback_put_url`.
 pub fn build_public_asset_url(
@@ -644,5 +696,54 @@ mod tests {
             format_uploaded_link("https://img.example.com/a.png", "url", "ignored"),
             "https://img.example.com/a.png"
         );
+    }
+
+    #[test]
+    fn webdav_mkcol_urls_s3_get_and_managed_cache_filename_guard_work() {
+        let cols = build_webdav_mkcol_urls(
+            "https://dav.jianguoyun.com/dav/",
+            "PinShot/clipboard",
+            "images/cb_12345678.png",
+        )
+        .expect("mkcol urls");
+        assert_eq!(
+            cols,
+            vec![
+                "https://dav.jianguoyun.com/dav/PinShot/",
+                "https://dav.jianguoyun.com/dav/PinShot/clipboard/",
+                "https://dav.jianguoyun.com/dav/PinShot/clipboard/images/",
+            ]
+        );
+        assert!(build_webdav_mkcol_urls("https://dav.jianguoyun.com/dav", "", "root.png")
+            .unwrap()
+            .is_empty());
+
+        let get_signed = sign_s3_put_request(&S3SigV4Input {
+            method: "GET",
+            endpoint: "https://s3.example.com",
+            bucket: "pinshot-nas",
+            object_key: "pinshot/clipboard/clipboard.json",
+            region: "auto",
+            access_key: "AKTEST",
+            secret_key: "SKTEST",
+            content_type: "application/json",
+            payload_sha256_hex: &sha256_hex(b""),
+            amz_date: "20261212T120000Z",
+            path_style: true,
+        })
+        .expect("s3 get sign");
+        assert_eq!(
+            get_signed.url,
+            "https://s3.example.com/pinshot-nas/pinshot/clipboard/clipboard.json"
+        );
+        assert!(get_signed.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKTEST/"));
+
+        assert!(is_pinshot_managed_cache_filename("hist_0123456789abcdef.png"));
+        assert!(is_pinshot_managed_cache_filename("cb_abcdef123456.png"));
+        assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.mp4"));
+        assert!(!is_pinshot_managed_cache_filename("PinShot_Shot_20261212_235959.png"));
+        assert!(!is_pinshot_managed_cache_filename("family_photo.jpg"));
+        assert!(!is_pinshot_managed_cache_filename("clipboard.json"));
+        assert!(!is_pinshot_managed_cache_filename("rec_notes.txt"));
     }
 }

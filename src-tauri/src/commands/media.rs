@@ -7,12 +7,12 @@ use crate::windows;
 use pinshot_core::{
     format_export_file_name, AudioInputDeviceInfo, AudioLevelPayload, CaptureHistoryItem,
     CaptureHistoryKind, DisplayTargetInfo, FfmpegDetectedCandidate, FfmpegPluginStatus,
-    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ProFeatureKey, RecordingConfig,
-    RecordingState, RecordingStatus, RectArea, ScrollStitchProgress, VideoExportSession,
-    VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
+    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ImageUploadProvider, ProFeatureKey,
+    RecordingConfig, RecordingState, RecordingStatus, RectArea, ScrollStitchProgress,
+    VideoExportSession, VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
-    copy_file_to_download_dir, copy_rgba_to_clipboard, encode_rgba_png_fast,
+    copy_file_to_dir, copy_rgba_to_clipboard, encode_rgba_png_fast,
     get_cursor_position_physical, list_displays, now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
@@ -394,9 +394,15 @@ pub async fn finish_scroll_capture(
         "save" => {
             let frame_save = Arc::clone(&frame_arc);
             let auto_copy = settings.auto_copy_after_capture;
+            let default_dir = state.effective_images_dir();
             let saved = tauri::async_runtime::spawn_blocking(move || {
-                let path =
-                    save_frame_with_policy(&frame_save, "Scroll", &settings, target_path.as_deref())?;
+                let path = save_frame_with_policy(
+                    &frame_save,
+                    "Scroll",
+                    &settings,
+                    target_path.as_deref(),
+                    &default_dir,
+                )?;
                 if auto_copy {
                     let _ = copy_rgba_to_clipboard(&frame_save);
                 }
@@ -496,7 +502,7 @@ pub async fn start_gif_recording(
         ..GifRecordingConfig::default()
     });
     let file_name = format!("gif_{}.gif", uuid::Uuid::new_v4().simple());
-    let output_path = state.app_data_dir.join("gifs").join(file_name);
+    let output_path = state.effective_images_gifs_dir().join(file_name);
     let output_path_str = output_path.to_string_lossy().into_owned();
     let show_border = settings.show_recording_border;
 
@@ -707,8 +713,14 @@ pub async fn stop_gif_recording(
             gs.output_path = gif_path_str;
         }
 
-        let exported =
-            export_media_file_with_policy(&gif_path, "Gif", "gif", &settings, target_path.as_deref())?;
+        let exported = export_media_file_with_policy(
+            &gif_path,
+            "Gif",
+            "gif",
+            &settings,
+            target_path.as_deref(),
+            &st.effective_images_dir(),
+        )?;
         if !settings.auto_save_to_history {
             let _ = fs::remove_file(&gif_path);
         }
@@ -796,7 +808,7 @@ pub async fn start_screen_recording(
     };
 
     let file_name = format!("rec_{}.mp4", uuid::Uuid::new_v4().simple());
-    let output_path = state.app_data_dir.join("recordings").join(file_name);
+    let output_path = state.effective_videos_recordings_dir().join(file_name);
     let output_path_str = output_path.to_string_lossy().into_owned();
     let mut cfg_bg = cfg.clone();
 
@@ -1038,8 +1050,7 @@ pub async fn stop_screen_recording(
         let mut cover_frame_id = String::new();
         if let Ok(cover_frame) = st.media_manager.extract_cover_rgba(&probe.path, 500, 960) {
             let cov_path = st
-                .app_data_dir
-                .join("covers")
+                .effective_videos_covers_dir()
                 .join(format!("cov_{}.png", uuid::Uuid::new_v4().simple()));
             if let Ok(png) = encode_rgba_png_fast(&cover_frame) {
                 if fs::write(&cov_path, &png).is_ok() {
@@ -1056,13 +1067,23 @@ pub async fn stop_screen_recording(
         }
 
         let video_path_str = probe.path.to_string_lossy().into_owned();
-        let save_hist = st
+        let (save_hist, auto_sync_video) = st
             .settings
             .lock()
-            .map(|s| s.auto_save_to_history)
-            .unwrap_or(true);
+            .map(|s| {
+                let sync_vid = s.image_upload.enabled
+                    && s.image_upload.auto_sync_videos
+                    && matches!(
+                        s.image_upload.provider,
+                        ImageUploadProvider::Webdav | ImageUploadProvider::S3Compatible
+                    );
+                (s.auto_save_to_history, sync_vid)
+            })
+            .unwrap_or((true, false));
+        let mut created_rec_id: Option<String> = None;
         if save_hist {
             let rec_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
+            created_rec_id = Some(rec_id.clone());
             let hist = CaptureHistoryItem {
                 id: rec_id.clone(),
                 frame_id: if cover_path_str.is_empty() {
@@ -1110,14 +1131,21 @@ pub async fn stop_screen_recording(
         if let Ok(mut active) = st.active_video_export.lock() {
             *active = Some(session.clone());
         }
-        Ok::<VideoExportSession, String>(session)
+        let sync_id = if auto_sync_video { created_rec_id } else { None };
+        Ok::<(VideoExportSession, Option<String>), String>((session, sync_id))
     })
     .await;
     restore_self_window_exclusion_if_idle(&app, &state);
-    let session = stop_res.map_err(|e| format!("结束录屏线程异常: {e}"))??;
+    let (session, sync_rec_id) = stop_res.map_err(|e| format!("结束录屏线程异常: {e}"))??;
 
     windows::open_video_preview_window(&app)?;
     let _ = app.emit("history-updated", true);
+    if let Some(rec_id) = sync_rec_id {
+        let app_sync = app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::commands::upload::sync_video_to_cloud_nas_silently(app_sync, rec_id).await;
+        });
+    }
     Ok(session)
 }
 
@@ -1171,11 +1199,14 @@ pub async fn open_video_export_studio(
     let app_bg = app.clone();
     let session = tauri::async_runtime::spawn_blocking(move || {
         let trimmed = video_path.trim().to_string();
-        let path = Path::new(&trimmed);
-        if !path.is_file() {
+        let st = app_bg.state::<AppState>();
+        let resolved_path = st
+            .resolve_existing_media_path(&trimmed, CaptureHistoryKind::Recording)
+            .unwrap_or_else(|| std::path::PathBuf::from(&trimmed));
+        if !resolved_path.is_file() {
             return Err("目标录屏文件不存在".to_string());
         }
-        let st = app_bg.state::<AppState>();
+        let path = resolved_path.as_path();
         let probe = st
             .media_manager
             .probe_video(path)
@@ -1194,7 +1225,7 @@ pub async fn open_video_export_studio(
 
         let media_id = st.register_media_file(path);
         let session = VideoExportSession {
-            video_path: trimmed,
+            video_path: resolved_path.to_string_lossy().into_owned(),
             cover_path: String::new(),
             cover_frame_id,
             media_id,
@@ -1246,6 +1277,7 @@ pub async fn export_active_video_raw(
         .clone()
         .ok_or_else(|| "当前没有打开的视频导出会话".to_string())?;
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let default_dir = state.effective_videos_dir();
     tauri::async_runtime::spawn_blocking(move || {
         export_media_file_with_policy(
             Path::new(&session.video_path),
@@ -1253,6 +1285,7 @@ pub async fn export_active_video_raw(
             "mp4",
             &settings,
             target_path.as_deref(),
+            &default_dir,
         )
     })
     .await
@@ -1308,8 +1341,9 @@ pub async fn extract_active_video_cover(
         let _ = create_and_open_pin(&app, &state, fid, w, h, None, false, None)?;
     }
 
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref())
+        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref(), &default_dir)
     })
     .await
     .map_err(|e| format!("保存封面线程异常: {e}"))?
@@ -1361,8 +1395,9 @@ pub async fn extract_video_cover_at(
         let _ = create_and_open_pin(&app, &state, fid, w, h, None, false, None)?;
     }
 
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref())
+        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref(), &default_dir)
     })
     .await
     .map_err(|e| format!("保存视频帧线程异常: {e}"))?
@@ -1405,7 +1440,7 @@ pub async fn extract_video_sop_frames(
             let sec_label = format!("{:.1}s", (ts_ms as f64) / 1000.0);
             let title = format!("录屏步骤 {} ({sec_label})", idx + 1);
             let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
-            let path = st.app_data_dir.join("captures").join(format!("{id}.png"));
+            let path = st.effective_images_captures_dir().join(format!("{id}.png"));
             let png = encode_rgba_png_fast(&frame).map_err(|e| format!("编码关键帧失败: {e}"))?;
             fs::write(&path, &png).map_err(|e| format!("保存关键帧失败: {e}"))?;
             let item = CaptureHistoryItem {
@@ -1482,6 +1517,7 @@ pub async fn transcode_active_video(
             ext,
             &settings,
             target_path.as_deref(),
+            &st.effective_videos_dir(),
         )?;
         let _ = fs::remove_file(&produced);
         Ok::<String, String>(final_path)
@@ -1512,8 +1548,7 @@ pub async fn convert_active_video_to_gif(
         let st = app_bg.state::<AppState>();
         let secs = max_seconds.unwrap_or(8).clamp(2, 20);
         let tmp_gif = st
-            .app_data_dir
-            .join("gifs")
+            .effective_images_gifs_dir()
             .join(format!("vgif_{}.gif", uuid::Uuid::new_v4().simple()));
 
         let (gif_path, w, h, frames) = st
@@ -1547,6 +1582,7 @@ pub async fn convert_active_video_to_gif(
             "gif",
             &settings,
             target_path.as_deref(),
+            &st.effective_images_dir(),
         )?;
         if !settings.auto_save_to_history {
             let _ = fs::remove_file(&gif_path);
@@ -1577,8 +1613,7 @@ pub async fn convert_video_segment_to_gif(
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
         let tmp_gif = st
-            .app_data_dir
-            .join("gifs")
+            .effective_images_gifs_dir()
             .join(format!("seggif_{}.gif", uuid::Uuid::new_v4().simple()));
 
         let fps = request.fps.clamp(4, 15);
@@ -1621,6 +1656,7 @@ pub async fn convert_video_segment_to_gif(
             "gif",
             &settings,
             target_path.as_deref(),
+            &st.effective_images_dir(),
         )?;
         if !settings.auto_save_to_history {
             let _ = fs::remove_file(&gif_path);
@@ -1683,6 +1719,7 @@ pub async fn trim_speed_video_with_ffmpeg(
             "mp4",
             &settings,
             request.target_path.as_deref(),
+            &st.effective_videos_dir(),
         )?;
         let _ = fs::remove_file(&produced);
         Ok::<String, String>(final_path)
@@ -1798,6 +1835,7 @@ fn export_media_file_with_policy(
     ext: &str,
     settings: &pinshot_core::AppSettings,
     explicit_target: Option<&str>,
+    default_dir: &Path,
 ) -> Result<String, String> {
     if let Some(path_str) = explicit_target {
         let trimmed = path_str.trim();
@@ -1808,7 +1846,7 @@ fn export_media_file_with_policy(
     }
     let base = format_export_file_name(&settings.filename_template, type_tag, None, None);
     let file_name = format!("{base}.{ext}");
-    let dst = copy_file_to_download_dir(src_path, &file_name)
-        .map_err(|e| format!("保存到下载目录失败: {e}"))?;
+    let dst = copy_file_to_dir(default_dir, src_path, &file_name)
+        .map_err(|e| format!("保存到存储目录失败: {e}"))?;
     Ok(dst.to_string_lossy().into_owned())
 }

@@ -11,7 +11,7 @@ use pinshot_platform::{
     capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
     create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
     get_cursor_position_physical, inspect_ppocr_install, list_displays as platform_list_displays,
-    list_visible_window_rects, now_epoch_ms, sample_rgba_color, save_rgba_to_download_dir,
+    list_visible_window_rects, now_epoch_ms, sample_rgba_color, save_rgba_to_dir,
     select_display_for_cursor, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
@@ -1107,12 +1107,14 @@ async fn execute_capture_action(
             let frame_save = Arc::clone(&frame);
             let settings_save = settings.clone();
             let target_clone = target_path.clone();
+            let default_dir = state.effective_images_dir();
             let saved_path = tauri::async_runtime::spawn_blocking(move || {
                 let saved = save_frame_with_policy(
                     &frame_save,
                     "Shot",
                     &settings_save,
                     target_clone.as_deref(),
+                    &default_dir,
                 )?;
                 if settings_save.auto_copy_after_capture {
                     let _ = copy_rgba_to_clipboard(&frame_save);
@@ -1713,6 +1715,7 @@ pub fn save_frame_with_policy(
     type_tag: &str,
     settings: &pinshot_core::AppSettings,
     explicit_target_path: Option<&str>,
+    default_dir: &Path,
 ) -> Result<String, String> {
     let format = settings.export_format;
     if let Some(path_str) = explicit_target_path {
@@ -1727,8 +1730,8 @@ pub fn save_frame_with_policy(
     }
 
     let base_name = format_export_file_name(&settings.filename_template, type_tag, None, None);
-    let saved = save_rgba_to_download_dir(frame, &base_name, format, settings.jpeg_quality)
-        .map_err(|e| format!("保存到下载目录失败: {e}"))?;
+    let saved = save_rgba_to_dir(default_dir, frame, &base_name, format, settings.jpeg_quality)
+        .map_err(|e| format!("保存到图片存储目录失败: {e}"))?;
     Ok(saved.to_string_lossy().into_owned())
 }
 

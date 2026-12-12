@@ -746,6 +746,18 @@
                 >
                   🎬 视频工作台
                 </button>
+                {#if onUploadItem}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-soft"
+                    disabled={uploadingId === item.id}
+                    title="上传录屏视频至已配置的云盘 / NAS 并复制链接"
+                    aria-label={`将 ${item.title} 上传到云盘或 NAS`}
+                    onclick={() => onUploadItem(item)}
+                  >
+                    {uploadingId === item.id ? '上传中…' : '☁ 上传'}
+                  </button>
+                {/if}
               {:else}
                 <button
                   type="button"
@@ -800,18 +812,18 @@
                       对比
                     </button>
                   {/if}
-                  {#if onUploadItem}
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-soft"
-                      disabled={uploadingId === item.id}
-                      title="上传至已配置的云端图床并自动复制 Markdown / HTML 链接"
-                      aria-label={`将 ${item.title} 上传到云端图床并复制链接`}
-                      onclick={() => onUploadItem(item)}
-                    >
-                      {uploadingId === item.id ? '上传中…' : '☁ 上传'}
-                    </button>
-                  {/if}
+                {/if}
+                {#if onUploadItem}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-soft"
+                    disabled={uploadingId === item.id}
+                    title="上传至已配置的云盘 / NAS 或图床并自动复制链接"
+                    aria-label={`将 ${item.title} 上传到云盘、NAS 或图床并复制链接`}
+                    onclick={() => onUploadItem(item)}
+                  >
+                    {uploadingId === item.id ? '上传中…' : '☁ 上传'}
+                  </button>
                 {/if}
               {/if}
 

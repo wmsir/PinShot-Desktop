@@ -22,9 +22,8 @@ use pinshot_platform::{
     check_permissions, copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text,
     crop_rgba, current_ocr_platform_pack_key, decode_image_bytes, decode_image_file,
     default_ppocr_pack_size_label, encode_rgba_png_fast, inspect_ppocr_install,
-    install_ppocr_pack_from_zip_bytes, list_native_ocr_languages, pinshot_download_dir,
-    resolve_unique_file_path, save_bytes_to_download_dir, uninstall_ppocr_pack, RgbaFrame,
-    DEFAULT_PPOCR_MANIFEST_URL,
+    install_ppocr_pack_from_zip_bytes, list_native_ocr_languages, resolve_unique_file_path,
+    save_bytes_to_dir, uninstall_ppocr_pack, RgbaFrame, DEFAULT_PPOCR_MANIFEST_URL,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -919,6 +918,7 @@ pub async fn save_text_file(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(path_str) = target_path {
             let trimmed = path_str.trim();
@@ -935,7 +935,7 @@ pub async fn save_text_file(
             .unwrap_or("Text");
         let base = format_export_file_name(&settings.filename_template, tag, None, None);
         let file_name = format!("{base}.txt");
-        let saved = save_bytes_to_download_dir(content.as_bytes(), &file_name)
+        let saved = save_bytes_to_dir(&default_dir, content.as_bytes(), &file_name)
             .map_err(|e| format!("保存文本文件失败: {e}"))?;
         Ok(saved.to_string_lossy().into_owned())
     })
@@ -1077,9 +1077,11 @@ pub async fn re_edit_history_item(
     if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
         return Err("视频或 GIF 记录不支持图片标注重编辑".to_string());
     }
-    let path = item.file_path;
+    let path = state
+        .resolve_existing_media_path(&item.file_path, item.kind)
+        .unwrap_or_else(|| PathBuf::from(&item.file_path));
     let frame = tauri::async_runtime::spawn_blocking(move || {
-        decode_image_file(Path::new(&path)).map_err(|e| format!("读取历史图片失败: {e}"))
+        decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))
     })
     .await
     .map_err(|e| format!("读取历史图片线程异常: {e}"))??;
@@ -1117,9 +1119,11 @@ pub async fn pin_history_item(
         .cloned()
         .ok_or_else(|| "未找到目标历史记录".to_string())?;
 
-    let path = item.file_path;
+    let path = state
+        .resolve_existing_media_path(&item.file_path, item.kind)
+        .unwrap_or_else(|| PathBuf::from(&item.file_path));
     let frame = tauri::async_runtime::spawn_blocking(move || {
-        decode_image_file(Path::new(&path)).map_err(|e| format!("读取历史图片失败: {e}"))
+        decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))
     })
     .await
     .map_err(|e| format!("读取历史图片线程异常: {e}"))??;
@@ -1153,10 +1157,11 @@ pub async fn copy_history_item(
         .find(|h| h.id == history_id)
         .cloned()
         .ok_or_else(|| "未找到目标历史记录".to_string())?;
-    let path = item.file_path;
+    let path = state
+        .resolve_existing_media_path(&item.file_path, item.kind)
+        .unwrap_or_else(|| PathBuf::from(&item.file_path));
     tauri::async_runtime::spawn_blocking(move || {
-        let frame =
-            decode_image_file(Path::new(&path)).map_err(|e| format!("读取历史图片失败: {e}"))?;
+        let frame = decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))?;
         copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制图片失败: {e}"))
     })
     .await
@@ -1197,16 +1202,24 @@ pub async fn stitch_history_items(
         .clone();
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
-    let (stitched, loaded_count) = tauri::async_runtime::spawn_blocking(move || {
-        let mut loaded: Vec<RgbaFrame> = Vec::with_capacity(history_ids.len());
-        for id in &history_ids {
-            if let Some(item) = items.iter().find(|h| h.id == *id) {
-                if !matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
-                    let f = decode_image_file(Path::new(&item.file_path))
-                        .map_err(|e| format!("读取拼图素材失败: {e}"))?;
-                    loaded.push(f);
-                }
+    let resolved_paths: Vec<PathBuf> = history_ids
+        .iter()
+        .filter_map(|id| {
+            let item = items.iter().find(|h| h.id == *id)?;
+            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
+                return None;
             }
+            state
+                .resolve_existing_media_path(&item.file_path, item.kind)
+                .or_else(|| Some(PathBuf::from(&item.file_path)))
+        })
+        .collect();
+
+    let (stitched, loaded_count) = tauri::async_runtime::spawn_blocking(move || {
+        let mut loaded: Vec<RgbaFrame> = Vec::with_capacity(resolved_paths.len());
+        for path in &resolved_paths {
+            let f = decode_image_file(path).map_err(|e| format!("读取拼图素材失败: {e}"))?;
+            loaded.push(f);
         }
         if loaded.len() < 2 {
             return Err("有效图片素材不足 2 张".to_string());
@@ -1280,9 +1293,15 @@ pub async fn stitch_history_items(
         }
         "save" => {
             let auto_copy = settings.auto_copy_after_capture;
+            let default_dir = state.effective_images_dir();
             let saved = tauri::async_runtime::spawn_blocking(move || {
-                let path =
-                    save_frame_with_policy(&stitched, "Stitch", &settings, target_path.as_deref())?;
+                let path = save_frame_with_policy(
+                    &stitched,
+                    "Stitch",
+                    &settings,
+                    target_path.as_deref(),
+                    &default_dir,
+                )?;
                 if auto_copy {
                     let _ = copy_rgba_to_clipboard(&stitched);
                 }
@@ -1339,17 +1358,25 @@ pub async fn export_history_to_pdf(
         .map_err(|_| "history lock poisoned".to_string())?
         .clone();
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let default_dir = state.effective_images_dir();
+    let pdf_source_paths: Vec<PathBuf> = history_ids
+        .iter()
+        .filter_map(|id| {
+            let item = items.iter().find(|h| h.id == *id)?;
+            if item.kind == CaptureHistoryKind::Recording || item.file_path.is_empty() {
+                return None;
+            }
+            state
+                .resolve_existing_media_path(&item.file_path, item.kind)
+                .or_else(|| Some(PathBuf::from(&item.file_path)))
+        })
+        .collect();
 
     let (saved_path, page_count) = tauri::async_runtime::spawn_blocking(move || {
-        let mut frames: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(history_ids.len());
-        for id in &history_ids {
-            if let Some(item) = items.iter().find(|h| h.id == *id) {
-                if item.kind != CaptureHistoryKind::Recording && !item.file_path.is_empty() {
-                    let decoded = decode_image_file(Path::new(&item.file_path))
-                        .map_err(|e| format!("读取历史图片失败: {e}"))?;
-                    frames.push((decoded.width, decoded.height, decoded.rgba));
-                }
-            }
+        let mut frames: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(pdf_source_paths.len());
+        for path in &pdf_source_paths {
+            let decoded = decode_image_file(path).map_err(|e| format!("读取历史图片失败: {e}"))?;
+            frames.push((decoded.width, decoded.height, decoded.rgba));
         }
         if frames.is_empty() {
             return Err("所选历史记录中不包含可导出的图片素材".to_string());
@@ -1375,8 +1402,8 @@ pub async fn export_history_to_pdf(
         } else {
             let base = format_export_file_name(&settings.filename_template, "Export", None, None);
             let file_name = format!("{base}.pdf");
-            let saved = save_bytes_to_download_dir(&pdf_bytes, &file_name)
-                .map_err(|e| format!("保存 PDF 到下载目录失败: {e}"))?;
+            let saved = save_bytes_to_dir(&default_dir, &pdf_bytes, &file_name)
+                .map_err(|e| format!("保存 PDF 文件失败: {e}"))?;
             saved.to_string_lossy().into_owned()
         };
         Ok::<_, String>((saved_path, frames.len()))
@@ -1490,7 +1517,10 @@ pub async fn index_history_ocr_batch(
             }
             processed += 1;
 
-            match decode_image_file(Path::new(&item.file_path))
+            let resolved_item_path = st
+                .resolve_existing_media_path(&item.file_path, item.kind)
+                .unwrap_or_else(|| PathBuf::from(&item.file_path));
+            match decode_image_file(&resolved_item_path)
                 .map_err(|e| e.to_string())
                 .and_then(|frame| st.recognize_frame_ocr(&frame, &item.id, None))
             {
@@ -1572,39 +1602,47 @@ pub async fn export_operation_guide(
         .map_err(|_| "history lock poisoned".to_string())?
         .clone();
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let default_images_dir = state.effective_images_dir();
     let req_steps = request.steps.clone();
     let req_format = request.format;
     let req_target_path = request.target_path.clone();
     let filename_template = settings.filename_template.clone();
+    let resolved_step_inputs: Vec<(PathBuf, String, String, String)> = req_steps
+        .into_iter()
+        .filter_map(|step_in| {
+            let item = items.iter().find(|h| h.id == step_in.history_id)?;
+            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
+                || item.file_path.is_empty()
+            {
+                return None;
+            }
+            let path = state
+                .resolve_existing_media_path(&item.file_path, item.kind)
+                .unwrap_or_else(|| PathBuf::from(&item.file_path));
+            Some((path, step_in.title, item.title.clone(), step_in.note))
+        })
+        .collect();
 
     let (loaded_steps, output_path) = tauri::async_runtime::spawn_blocking(
         move || -> Result<(Vec<LoadedGuideStep>, PathBuf), String> {
-            let mut loaded: Vec<LoadedGuideStep> = Vec::with_capacity(req_steps.len());
-            for step_in in req_steps {
-                let Some(item) = items.iter().find(|h| h.id == step_in.history_id) else {
-                    continue;
-                };
-                if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
-                    || item.file_path.is_empty()
-                {
-                    continue;
-                }
-                let frame = decode_image_file(Path::new(&item.file_path))
-                    .map_err(|e| format!("读取步骤图片失败: {e}"))?;
+            let mut loaded: Vec<LoadedGuideStep> = Vec::with_capacity(resolved_step_inputs.len());
+            for (path, step_title, item_title, step_note) in resolved_step_inputs {
+                let frame =
+                    decode_image_file(&path).map_err(|e| format!("读取步骤图片失败: {e}"))?;
                 let step_number = (loaded.len() + 1) as u32;
-                let title = if step_in.title.trim().is_empty() {
-                    if item.title.trim().is_empty() {
+                let title = if step_title.trim().is_empty() {
+                    if item_title.trim().is_empty() {
                         format!("步骤 {step_number}")
                     } else {
-                        item.title.trim().to_string()
+                        item_title.trim().to_string()
                     }
                 } else {
-                    step_in.title.trim().to_string()
+                    step_title.trim().to_string()
                 };
                 loaded.push(LoadedGuideStep {
                     step_number,
                     title,
-                    note: step_in.note.trim().to_string(),
+                    note: step_note.trim().to_string(),
                     frame,
                 });
             }
@@ -1631,9 +1669,9 @@ pub async fn export_operation_guide(
                 }
                 pb
             } else {
-                let dir = pinshot_download_dir().map_err(|e| format!("解析下载目录失败: {e}"))?;
+                let _ = fs::create_dir_all(&default_images_dir);
                 let base = format_export_file_name(&filename_template, "Guide", None, None);
-                resolve_unique_file_path(&dir, &format!("{base}.{ext}"))
+                resolve_unique_file_path(&default_images_dir, &format!("{base}.{ext}"))
             };
             Ok((loaded, output_path))
         },

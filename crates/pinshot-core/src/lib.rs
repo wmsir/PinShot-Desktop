@@ -84,7 +84,7 @@ pub use stitch::{
 };
 pub use types::*;
 pub use upload::{
-    build_public_asset_url, build_webdav_put_url, extract_json_dot_path, format_uploaded_link,
-    hmac_sha256, normalize_object_key, sha256_hex, sign_s3_put_request, S3SigV4Input,
-    S3SignedRequest,
+    build_public_asset_url, build_webdav_mkcol_urls, build_webdav_put_url, extract_json_dot_path,
+    format_uploaded_link, hmac_sha256, is_pinshot_managed_cache_filename, normalize_object_key,
+    sha256_hex, sign_s3_put_request, S3SigV4Input, S3SignedRequest,
 };

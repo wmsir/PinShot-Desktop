@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.8.5';
+export const APP_VERSION = '1.8.6';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -878,6 +878,7 @@ export type UploadLinkFormat = 'markdown' | 'html' | 'url';
 export interface ImageUploadConfig {
   enabled: boolean;
   provider: ImageUploadProvider;
+  presetId?: string;
   endpoint: string;
   bucket: string;
   region: string;
@@ -890,8 +891,252 @@ export interface ImageUploadConfig {
   pathStyle: boolean;
   linkFormat: UploadLinkFormat;
   autoUploadOnCapture: boolean;
+  syncImages?: boolean;
+  syncVideos?: boolean;
+  syncClipboard?: boolean;
+  autoSyncVideos?: boolean;
+  autoSyncClipboard?: boolean;
   hasSecret: boolean;
 }
+
+export interface StorageLocationsConfig {
+  imagesDir: string;
+  videosDir: string;
+  clipboardDir: string;
+}
+
+export interface DetectedStorageTarget {
+  id: string;
+  label: string;
+  kind: 'exe_sibling' | 'cloud_sync' | 'nas_mount' | 'system' | string;
+  basePath: string;
+  recommendedRoot: string;
+  available: boolean;
+}
+
+export interface StorageOverviewStatus {
+  exeSiblingRoot: string;
+  isExeSiblingWritable: boolean;
+  appDataDir: string;
+  effectiveImagesDir: string;
+  effectiveVideosDir: string;
+  effectiveClipboardDir: string;
+  imagesUsingCustom: boolean;
+  videosUsingCustom: boolean;
+  clipboardUsingCustom: boolean;
+  imagesBytes: number;
+  imagesCount: number;
+  videosBytes: number;
+  videosCount: number;
+  clipboardBytes: number;
+  clipboardCount: number;
+  detectedTargets: DetectedStorageTarget[];
+}
+
+export interface CloudNasSyncReport {
+  imagesUploaded: number;
+  videosUploaded: number;
+  clipboardEntriesSynced: number;
+  clipboardImagesUploaded: number;
+  bytesTransferred: number;
+  syncedAt: number;
+  message: string;
+}
+
+export interface CloudNasPreset {
+  id: string;
+  name: string;
+  category: 'nas' | 'cloud_drive' | 'object_storage';
+  categoryLabel: string;
+  provider: ImageUploadProvider;
+  endpointPlaceholder: string;
+  defaultEndpoint?: string;
+  defaultRegion?: string;
+  defaultPathPrefix: string;
+  defaultPathStyle: boolean;
+  accountLabel: string;
+  secretLabel: string;
+  hint: string;
+}
+
+export const CLOUD_NAS_PRESETS: readonly CloudNasPreset[] = [
+  {
+    id: 'synology_nas',
+    name: '群晖 Synology NAS',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 'webdav',
+    endpointPlaceholder: 'https://nas.example.com:5006 或 http://192.168.1.100:5005',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: '群晖 DSM 用户名',
+    secretLabel: '群晖账号密码',
+    hint: '在群晖套件中心安装并启用「WebDAV Server」（HTTP 默认 5005 / HTTPS 默认 5006），填写共享目录前缀即可直连同步。',
+  },
+  {
+    id: 'fnos_nas',
+    name: '飞牛 fnOS NAS',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 'webdav',
+    endpointPlaceholder: 'http://192.168.1.100:5005 或 https://fnos.example.com:5006',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: '飞牛 NAS 用户名',
+    secretLabel: '飞牛 NAS 密码',
+    hint: '在飞牛 fnOS「系统设置 → 文件共享协议 → WebDAV」中开启服务并授权目标文件夹，支持自动建目录同步图片/视频/剪贴板。',
+  },
+  {
+    id: 'qnap_nas',
+    name: '威联通 QNAP NAS',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 'webdav',
+    endpointPlaceholder: 'https://192.168.1.100:8081/Public 或 http://192.168.1.100:8080/Public',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: 'QNAP 用户名',
+    secretLabel: 'QNAP 密码',
+    hint: '在 QTS「控制台 → 应用程序 → Web 服务器」启用 WebDAV，并配置共享文件夹的 WebDAV 访问权限。',
+  },
+  {
+    id: 'ugreen_zspace_nas',
+    name: '绿联 / 极空间 NAS',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 'webdav',
+    endpointPlaceholder: 'http://192.168.1.100:5005 或 https://nas-ip:5006',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: 'NAS 账号',
+    secretLabel: 'NAS 密码',
+    hint: '在绿联 UGOS Pro / 极空间「文件服务 → WebDAV」中打开开关并复制局域网或内网穿透地址即可直连。',
+  },
+  {
+    id: 'nextcloud_webdav',
+    name: 'Nextcloud / ownCloud',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 'webdav',
+    endpointPlaceholder: 'https://cloud.example.com/remote.php/dav/files/你的用户名',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: 'Nextcloud 用户名',
+    secretLabel: '应用专用密码',
+    hint: '建议在 Nextcloud「个人设置 → 安全 → 设备与会话」生成独立应用密码，填写完整 WebDAV 路径。',
+  },
+  {
+    id: 'minio_s3',
+    name: '自建 MinIO (S3)',
+    category: 'nas',
+    categoryLabel: 'NAS 私有云',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'http://192.168.1.100:9000 或 https://s3.example.com',
+    defaultRegion: 'us-east-1',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: true,
+    accountLabel: 'MinIO Access Key',
+    secretLabel: 'MinIO Secret Key',
+    hint: '自建 MinIO 默认启用路径风格（Path-Style），在控制台创建 Bucket 与 Access Key 后即可直接同步大体积录屏与截图。',
+  },
+  {
+    id: 'nutstore_webdav',
+    name: '坚果云 Nutstore',
+    category: 'cloud_drive',
+    categoryLabel: '主流云盘账号',
+    provider: 'webdav',
+    endpointPlaceholder: 'https://dav.jianguoyun.com/dav',
+    defaultEndpoint: 'https://dav.jianguoyun.com/dav',
+    defaultPathPrefix: 'PinShot',
+    defaultPathStyle: true,
+    accountLabel: '坚果云注册邮箱',
+    secretLabel: '第三方应用密码',
+    hint: '登录坚果云网页版「账户信息 → 安全选项 → 第三方应用管理」添加应用密码（注意不是网页登录密码），程序会自动创建 PinShot 目录。',
+  },
+  {
+    id: 'alist_openlist',
+    name: 'Alist / OpenList 全网盘聚合',
+    category: 'cloud_drive',
+    categoryLabel: '主流云盘账号',
+    provider: 'webdav',
+    endpointPlaceholder: 'http://127.0.0.1:5244/dav 或 https://alist.example.com/dav',
+    defaultPathPrefix: '百度网盘/PinShot',
+    defaultPathStyle: true,
+    accountLabel: 'Alist / OpenList 用户名',
+    secretLabel: 'Alist / OpenList 密码',
+    hint: '通过自建 Alist / OpenList 的 /dav 接口可统一写入百度网盘、阿里云盘、夸克网盘、115、OneDrive、天翼云盘等常用网盘账号。',
+  },
+  {
+    id: 'aliyun_oss',
+    name: '阿里云 OSS',
+    category: 'object_storage',
+    categoryLabel: '对象存储',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'https://oss-cn-hangzhou.aliyuncs.com',
+    defaultRegion: 'oss-cn-hangzhou',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: false,
+    accountLabel: 'AccessKey ID',
+    secretLabel: 'AccessKey Secret',
+    hint: '阿里云 OSS 使用虚拟托管域名风格（关闭 Path-Style），推荐创建仅限目标 Bucket 读写权限的 RAM 子账号密钥。',
+  },
+  {
+    id: 'tencent_cos',
+    name: '腾讯云 COS',
+    category: 'object_storage',
+    categoryLabel: '对象存储',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'https://cos.ap-guangzhou.myqcloud.com',
+    defaultRegion: 'ap-guangzhou',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: false,
+    accountLabel: 'SecretId',
+    secretLabel: 'SecretKey',
+    hint: '存储桶名称需包含 APPID（如 pinshot-1250000000），区域填写对应地域标识（如 ap-guangzhou / ap-shanghai）。',
+  },
+  {
+    id: 'huawei_obs',
+    name: '华为云 OBS',
+    category: 'object_storage',
+    categoryLabel: '对象存储',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'https://obs.cn-south-1.myhuaweicloud.com',
+    defaultRegion: 'cn-south-1',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: false,
+    accountLabel: 'AK (Access Key)',
+    secretLabel: 'SK (Secret Key)',
+    hint: '填写对应区域的 OBS Endpoint 与桶名，开启 S3 协议兼容后可高速存储截图、录屏与跨设备剪贴板。',
+  },
+  {
+    id: 'qiniu_kodo',
+    name: '七牛云 Kodo (S3)',
+    category: 'object_storage',
+    categoryLabel: '对象存储',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'https://s3.cn-east-1.qiniucs.com',
+    defaultRegion: 'cn-east-1',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: false,
+    accountLabel: 'AccessKey',
+    secretLabel: 'SecretKey',
+    hint: '使用七牛云 S3 兼容域名（如 s3.cn-east-1.qiniucs.com），如需外链分享请同时填写自定义加速域名。',
+  },
+  {
+    id: 'cloudflare_r2',
+    name: 'Cloudflare R2',
+    category: 'object_storage',
+    categoryLabel: '对象存储',
+    provider: 's3_compatible',
+    endpointPlaceholder: 'https://<account_id>.r2.cloudflarestorage.com',
+    defaultRegion: 'auto',
+    defaultPathPrefix: 'pinshot',
+    defaultPathStyle: true,
+    accountLabel: 'R2 Access Key ID',
+    secretLabel: 'R2 Secret Access Key',
+    hint: '零出口流量费，Region 保持 auto，启用 Path-Style 并填写绑定的公开自定义域名即可兼作高速个人图床与同步盘。',
+  },
+];
 
 export interface ImageUploadResult {
   url: string;
@@ -1088,6 +1333,7 @@ export interface AppSettings {
   beautifyConfig: BeautifyConfig;
   autoIndexHistoryOcr: boolean;
   imageUpload: ImageUploadConfig;
+  storageLocations?: StorageLocationsConfig;
   clipboardHistoryEnabled: boolean;
   clipboardMaxItems: number;
   clipboardCaptureImages: boolean;
@@ -1191,10 +1437,40 @@ export function createDefaultSplitDockState(): SplitDockState {
   };
 }
 
+export function createDefaultStorageLocationsConfig(): StorageLocationsConfig {
+  return {
+    imagesDir: '',
+    videosDir: '',
+    clipboardDir: '',
+  };
+}
+
+export function createDefaultStorageOverviewStatus(): StorageOverviewStatus {
+  return {
+    exeSiblingRoot: '',
+    isExeSiblingWritable: true,
+    appDataDir: '',
+    effectiveImagesDir: '',
+    effectiveVideosDir: '',
+    effectiveClipboardDir: '',
+    imagesUsingCustom: false,
+    videosUsingCustom: false,
+    clipboardUsingCustom: false,
+    imagesBytes: 0,
+    imagesCount: 0,
+    videosBytes: 0,
+    videosCount: 0,
+    clipboardBytes: 0,
+    clipboardCount: 0,
+    detectedTargets: [],
+  };
+}
+
 export function createDefaultImageUploadConfig(): ImageUploadConfig {
   return {
     enabled: false,
     provider: 'none',
+    presetId: '',
     endpoint: '',
     bucket: '',
     region: 'auto',
@@ -1207,6 +1483,11 @@ export function createDefaultImageUploadConfig(): ImageUploadConfig {
     pathStyle: true,
     linkFormat: 'markdown',
     autoUploadOnCapture: false,
+    syncImages: true,
+    syncVideos: false,
+    syncClipboard: false,
+    autoSyncVideos: false,
+    autoSyncClipboard: false,
     hasSecret: false,
   };
 }
@@ -1313,6 +1594,7 @@ export function createDefaultAppSettings(): AppSettings {
     beautifyConfig: createDefaultBeautifyConfig(),
     autoIndexHistoryOcr: true,
     imageUpload: createDefaultImageUploadConfig(),
+    storageLocations: createDefaultStorageLocationsConfig(),
     clipboardHistoryEnabled: true,
     clipboardMaxItems: 200,
     clipboardCaptureImages: true,

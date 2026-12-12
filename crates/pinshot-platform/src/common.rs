@@ -8,8 +8,8 @@ use image::{
     DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage,
 };
 use pinshot_core::types::{
-    ColorSwatchItem, DisplayTargetInfo, ImageExportFormat, OcrTextBlock, PixelColorSample,
-    RectArea, WindowSnapRect, APP_IDENTIFIER,
+    ColorSwatchItem, DetectedStorageTarget, DisplayTargetInfo, ImageExportFormat, OcrTextBlock,
+    PixelColorSample, RectArea, WindowSnapRect, APP_IDENTIFIER,
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -1084,6 +1084,386 @@ pub fn copy_file_to_download_dir(src_path: &Path, file_name: &str) -> PlatformRe
     Ok(target)
 }
 
+/// Saves raw bytes into a caller-specified directory (creating it if needed) with unique naming.
+/// Falls back to `<Download>/PinShot` only when `dir` is empty.
+pub fn save_bytes_to_dir(dir: &Path, bytes: &[u8], file_name: &str) -> PlatformResult<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return save_bytes_to_download_dir(bytes, file_name);
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| PlatformError::Storage(format!("mkdir '{}' failed: {e}", dir.display())))?;
+    let target = resolve_unique_file_path(dir, file_name);
+    fs::write(&target, bytes)
+        .map_err(|e| PlatformError::Storage(format!("write '{}' failed: {e}", target.display())))?;
+    Ok(target)
+}
+
+/// Saves an `RgbaFrame` into `dir` with the given base name and image format.
+pub fn save_rgba_to_dir(
+    dir: &Path,
+    frame: &RgbaFrame,
+    base_name: &str,
+    format: ImageExportFormat,
+    jpeg_quality: u8,
+) -> PlatformResult<PathBuf> {
+    let bytes = encode_rgba_image(frame, format, jpeg_quality)?;
+    let ext = format.extension();
+    let file_name = if base_name.to_lowercase().ends_with(&format!(".{ext}")) {
+        base_name.to_string()
+    } else {
+        format!("{base_name}.{ext}")
+    };
+    save_bytes_to_dir(dir, &bytes, &file_name)
+}
+
+/// Copies an existing file into `dir` with collision-free naming.
+pub fn copy_file_to_dir(dir: &Path, src_path: &Path, file_name: &str) -> PlatformResult<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return copy_file_to_download_dir(src_path, file_name);
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| PlatformError::Storage(format!("mkdir '{}' failed: {e}", dir.display())))?;
+    let target = resolve_unique_file_path(dir, file_name);
+    fs::copy(src_path, &target)
+        .map_err(|e| PlatformError::Storage(format!("copy to '{}' failed: {e}", target.display())))?;
+    Ok(target)
+}
+
+/// Verifies that `dir` can be created and written to by creating and deleting a temporary probe file.
+pub fn probe_directory_writable(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("存储目录路径不能为空".to_string());
+    }
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("无法创建或访问目录 '{}'：{e}", dir.display()))?;
+    let probe = dir.join(format!(
+        ".pinshot_probe_{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&probe, b"pinshot_ok")
+        .map_err(|e| format!("目录 '{}' 不可写或网络共享未连通：{e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn is_protected_or_build_exe_dir(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    norm.contains("/program files/")
+        || norm.ends_with("/program files")
+        || norm.contains("/program files (x86)/")
+        || norm.ends_with("/program files (x86)")
+        || norm.contains(":/windows/")
+        || norm.ends_with(":/windows")
+        || norm == "/applications"
+        || norm.starts_with("/applications/")
+        || norm == "/system"
+        || norm.starts_with("/system/")
+        || norm == "/usr"
+        || norm.starts_with("/usr/")
+        || norm == "/bin"
+        || norm.starts_with("/bin/")
+        || norm == "/sbin"
+        || norm.starts_with("/sbin/")
+        || norm == "/opt"
+        || norm.starts_with("/opt/")
+        || norm == "/snap"
+        || norm.starts_with("/snap/")
+        || norm.starts_with("/private/var/folders/")
+        || norm.contains("/target/debug")
+        || norm.contains("/target/release")
+        || norm.contains("/.mount_")
+}
+
+fn resolve_exe_sibling_parent(exe: &Path) -> Option<PathBuf> {
+    let effective_exe = if exe.to_string_lossy().contains("/tmp/.mount_") {
+        std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| exe.to_path_buf())
+    } else {
+        exe.to_path_buf()
+    };
+
+    let parent1 = effective_exe.parent()?;
+    // On macOS, never write inside `<App>.app/Contents/MacOS/` (breaks code signing);
+    // resolve the outer folder containing `<App>.app` instead.
+    if parent1
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("MacOS"))
+    {
+        if let Some(parent2) = parent1.parent() {
+            if parent2
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("Contents"))
+            {
+                if let Some(app_bundle) = parent2.parent() {
+                    if app_bundle
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("app"))
+                    {
+                        return app_bundle.parent().map(Path::to_path_buf);
+                    }
+                }
+            }
+        }
+    }
+    Some(parent1.to_path_buf())
+}
+
+/// Resolves the default storage root directory: prefers `<exe_sibling>/PinShot_Data` when the
+/// executable resides in a user-writable folder (portable `.exe`, D-drive, user Programs dir),
+/// and falls back to `fallback_app_data_dir` when inside read-only OS folders (`Program Files`,
+/// `/Applications`, App Translocation, or Cargo build output).
+pub fn resolve_default_exe_storage_root(
+    exe_path: Option<&Path>,
+    fallback_app_data_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(exe) = exe_path {
+        if let Some(sibling_dir) = resolve_exe_sibling_parent(exe) {
+            if !is_protected_or_build_exe_dir(&sibling_dir) {
+                let candidate = sibling_dir.join("PinShot_Data");
+                if probe_directory_writable(&candidate).is_ok() {
+                    return (candidate, true);
+                }
+            }
+        }
+    }
+    (fallback_app_data_dir.to_path_buf(), false)
+}
+
+/// Auto-detects commonly used local Cloud Sync folders, mounted NAS volumes, the current
+/// executable sibling directory, and the OS Downloads directory for one-click storage setup.
+pub fn detect_common_storage_targets(
+    exe_sibling_root: &Path,
+    is_exe_writable: bool,
+) -> Vec<DetectedStorageTarget> {
+    let mut targets: Vec<DetectedStorageTarget> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_target = |id: String,
+                           label: String,
+                           kind: &str,
+                           base_path: &Path,
+                           recommended_root: &Path,
+                           available: bool| {
+        let key = recommended_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key) {
+            return;
+        }
+        targets.push(DetectedStorageTarget {
+            id,
+            label,
+            kind: kind.to_string(),
+            base_path: base_path.to_string_lossy().into_owned(),
+            recommended_root: recommended_root.to_string_lossy().into_owned(),
+            available,
+        });
+    };
+
+    push_target(
+        "exe_sibling".to_string(),
+        if is_exe_writable {
+            "当前 exe 同级目录（默认）".to_string()
+        } else {
+            "应用数据目录（默认回退）".to_string()
+        },
+        "exe_sibling",
+        exe_sibling_root.parent().unwrap_or(exe_sibling_root),
+        exe_sibling_root,
+        true,
+    );
+
+    // 1. OneDrive (Windows & macOS)
+    for (idx, env_key) in ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
+        .iter()
+        .enumerate()
+    {
+        if let Some(val) = std::env::var_os(env_key) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                let label = if *env_key == "OneDriveCommercial" {
+                    "OneDrive 企业版"
+                } else {
+                    "OneDrive 云盘"
+                };
+                push_target(
+                    format!("onedrive_{idx}"),
+                    label.to_string(),
+                    "cloud_sync",
+                    &p,
+                    &p.join("PinShot"),
+                    true,
+                );
+            }
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let cloud_candidates: &[(&str, &str, &str)] = &[
+            ("onedrive_home", "OneDrive 云盘", "OneDrive"),
+            ("icloud_win", "iCloud Drive", "iCloudDrive"),
+            (
+                "icloud_mac",
+                "iCloud Drive",
+                "Library/Mobile Documents/com~apple~CloudDocs",
+            ),
+            ("nutstore_en", "坚果云同步盘", "Nutstore Files"),
+            ("nutstore_cn", "坚果云同步盘", "坚果云"),
+            ("baidu_ws", "百度网盘同步空间", "BaiduNetdiskWorkspace"),
+            ("baidu_dl", "百度网盘目录", "BaiduNetdiskDownload"),
+            ("aliyun_drive", "阿里云盘目录", "AliyunDrive"),
+            ("quark_drive", "夸克网盘目录", "QuarkPan"),
+            ("google_drive", "Google Drive", "Google Drive"),
+            ("dropbox", "Dropbox", "Dropbox"),
+            ("synology_drive", "群晖 Synology Drive", "SynologyDrive"),
+        ];
+        for (id, label, rel) in cloud_candidates {
+            let p = home.join(rel);
+            if p.is_dir() {
+                push_target(
+                    (*id).to_string(),
+                    (*label).to_string(),
+                    if *id == "synology_drive" {
+                        "nas_mount"
+                    } else {
+                        "cloud_sync"
+                    },
+                    &p,
+                    &p.join("PinShot"),
+                    true,
+                );
+            }
+        }
+
+        // macOS CloudStorage mounts (OneDrive, Google Drive, Dropbox, Box, etc.)
+        let cloud_storage = home.join("Library/CloudStorage");
+        if let Ok(entries) = fs::read_dir(&cloud_storage) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let label = format!("云盘 · {name}");
+                    push_target(
+                        format!("cloudstorage_{name}"),
+                        label,
+                        "cloud_sync",
+                        &p,
+                        &p.join("PinShot"),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Mounted NAS / external folders per OS
+    #[cfg(target_os = "windows")]
+    {
+        for letter in b'D'..=b'Z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if !root.is_dir() {
+                continue;
+            }
+            for (sub, label) in [
+                ("SynologyDrive", "群晖 Synology Drive"),
+                ("NAS", "NAS 共享目录"),
+                ("BaiduNetdiskWorkspace", "百度网盘同步空间"),
+                ("AliyunDrive", "阿里云盘目录"),
+                ("Nutstore Files", "坚果云同步盘"),
+            ] {
+                let p = root.join(sub);
+                if p.is_dir() {
+                    let kind = if sub == "SynologyDrive" || sub == "NAS" {
+                        "nas_mount"
+                    } else {
+                        "cloud_sync"
+                    };
+                    push_target(
+                        format!("drive_{}_{sub}", (letter as char).to_ascii_lowercase()),
+                        format!("{} ({}:)", label, letter as char),
+                        kind,
+                        &p,
+                        &p.join("PinShot"),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if !p.is_dir()
+                    || lower.starts_with("macintosh hd")
+                    || matches!(lower.as_str(), "recovery" | "preboot" | "vm" | "update")
+                {
+                    continue;
+                }
+                push_target(
+                    format!("volume_{name}"),
+                    format!("外置 / NAS 卷 · {name}"),
+                    "nas_mount",
+                    &p,
+                    &p.join("PinShot"),
+                    true,
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for base in ["/mnt", "/media"] {
+            if let Ok(entries) = fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        push_target(
+                            format!("mount_{name}"),
+                            format!("挂载 / NAS 卷 · {name}"),
+                            "nas_mount",
+                            &p,
+                            &p.join("PinShot"),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dl) = dirs::download_dir() {
+        push_target(
+            "downloads".to_string(),
+            "系统下载目录 (Downloads/PinShot)".to_string(),
+            "system",
+            &dl,
+            &dl.join("PinShot"),
+            true,
+        );
+    }
+
+    targets
+}
+
 /// Persists a sensitive secret in the OS Keyring (Credential Manager / macOS Keychain / Secret Service)
 /// with an optional fallback file inside the app data directory when running headless or when an
 /// OS keyring rejects large credential blobs (e.g., Windows Credential Manager's 2,560-byte limit).
@@ -1639,5 +2019,54 @@ fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
         '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
         '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
         _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_default_exe_storage_root_prefers_writable_exe_sibling_and_guards_system_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_exe_root_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let portable_dir = base.join("portable_pinshot");
+        let fallback_dir = base.join("appdata_fallback");
+        let _ = fs::create_dir_all(&portable_dir);
+        let _ = fs::create_dir_all(&fallback_dir);
+
+        let fake_exe = portable_dir.join("PinShot.exe");
+        let (resolved, is_sibling) =
+            resolve_default_exe_storage_root(Some(&fake_exe), &fallback_dir);
+        assert!(is_sibling);
+        assert_eq!(resolved, portable_dir.join("PinShot_Data"));
+
+        // Protected OS and Cargo build paths must fall back to app_data_dir
+        let prog_files = PathBuf::from(r"C:\Program Files\PinShot\PinShot.exe");
+        let (pf_res, pf_sib) = resolve_default_exe_storage_root(Some(&prog_files), &fallback_dir);
+        assert!(!pf_sib);
+        assert_eq!(pf_res, fallback_dir);
+
+        let mac_app = PathBuf::from("/Applications/PinShot.app/Contents/MacOS/PinShot");
+        let (mac_res, mac_sib) = resolve_default_exe_storage_root(Some(&mac_app), &fallback_dir);
+        assert!(!mac_sib);
+        assert_eq!(mac_res, fallback_dir);
+
+        let cargo_exe = base.join("target").join("debug").join("deps").join("pinshot.exe");
+        let (cargo_res, cargo_sib) =
+            resolve_default_exe_storage_root(Some(&cargo_exe), &fallback_dir);
+        assert!(!cargo_sib);
+        assert_eq!(cargo_res, fallback_dir);
+
+        let saved = save_bytes_to_dir(&resolved.join("images"), b"hello", "shot.png")
+            .expect("save_bytes_to_dir");
+        assert!(saved.is_file());
+        let saved2 = save_bytes_to_dir(&resolved.join("images"), b"hello2", "shot.png")
+            .expect("save_bytes_to_dir collision");
+        assert_ne!(saved, saved2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

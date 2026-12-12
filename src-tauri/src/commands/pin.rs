@@ -774,6 +774,7 @@ pub async fn save_pin_image(
     }
 
     let meta_clone = meta.clone();
+    let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let mut frame = apply_pin_frame_transform(&arc_frame, &meta_clone)?;
         if let Some(cfg) = beautify {
@@ -783,7 +784,7 @@ pub async fn save_pin_image(
                 frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
             }
         }
-        save_frame_with_policy(&frame, "Pin", &settings, target_path.as_deref())
+        save_frame_with_policy(&frame, "Pin", &settings, target_path.as_deref(), &default_dir)
     })
     .await
     .map_err(|e| format!("保存贴图线程异常: {e}"))?

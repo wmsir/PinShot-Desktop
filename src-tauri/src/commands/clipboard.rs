@@ -7,8 +7,8 @@ use pinshot_core::{
     detect_sensitive_clipboard_text, expand_snippet_variables, filter_clipboard_entries,
     is_ignored_clipboard_source, make_clipboard_preview, mask_sensitive_clipboard_preview,
     transform_clipboard_text, CaptureSessionData, ClipboardEntry, ClipboardItemKind,
-    ClipboardMonitorStatus, ClipboardTextTransform, PinWindowMeta, PrivacyVaultStatus,
-    ProFeatureKey, StagingShelfItem, VaultAnonymizeResult, VaultRestoreResult,
+    ClipboardMonitorStatus, ClipboardTextTransform, ImageUploadProvider, PinWindowMeta,
+    PrivacyVaultStatus, ProFeatureKey, StagingShelfItem, VaultAnonymizeResult, VaultRestoreResult,
     CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
 };
 use pinshot_platform::{
@@ -91,18 +91,27 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         let _ = app.emit("clipboard-updated", true);
                     }
 
-                    let (enabled, capture_images, auto_ocr_images, ignored_apps) = state
-                        .settings
-                        .lock()
-                        .map(|s| {
-                            (
-                                s.clipboard_history_enabled,
-                                s.clipboard_capture_images,
-                                s.clipboard_auto_ocr_images,
-                                s.clipboard_ignored_apps.clone(),
-                            )
-                        })
-                        .unwrap_or((true, true, true, Vec::new()));
+                    let (enabled, capture_images, auto_ocr_images, ignored_apps, auto_sync_cb) =
+                        state
+                            .settings
+                            .lock()
+                            .map(|s| {
+                                let sync_cb = s.image_upload.enabled
+                                    && s.image_upload.auto_sync_clipboard
+                                    && matches!(
+                                        s.image_upload.provider,
+                                        ImageUploadProvider::Webdav
+                                            | ImageUploadProvider::S3Compatible
+                                    );
+                                (
+                                    s.clipboard_history_enabled,
+                                    s.clipboard_capture_images,
+                                    s.clipboard_auto_ocr_images,
+                                    s.clipboard_ignored_apps.clone(),
+                                    sync_cb,
+                                )
+                            })
+                            .unwrap_or((true, true, true, Vec::new(), false));
                     let paused = state.clipboard_paused.load(Ordering::SeqCst);
                     let current_token = clipboard_change_token();
 
@@ -145,17 +154,23 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             if last_hash.as_deref() == Some(hash.as_str()) {
                                 return;
                             }
-                            if state
-                                .ingest_clipboard_text_with_source(
-                                    clipped,
-                                    String::new(),
-                                    false,
-                                    source_app,
-                                    source_title,
-                                )
-                                .is_some()
-                            {
+                            if let Some(entry) = state.ingest_clipboard_text_with_source(
+                                clipped,
+                                String::new(),
+                                false,
+                                source_app,
+                                source_title,
+                            ) {
                                 let _ = app.emit("clipboard-updated", true);
+                                if auto_sync_cb && !entry.is_sensitive {
+                                    let app_sync = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        crate::commands::upload::sync_clipboard_to_cloud_nas_silently(
+                                            app_sync,
+                                        )
+                                        .await;
+                                    });
+                                }
                             }
                         }
                         ClipboardPayload::Image(frame) => {
@@ -180,6 +195,15 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                                             frame,
                                         },
                                     );
+                                }
+                                if auto_sync_cb {
+                                    let app_sync = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        crate::commands::upload::sync_clipboard_to_cloud_nas_silently(
+                                            app_sync,
+                                        )
+                                        .await;
+                                    });
                                 }
                             }
                         }

@@ -6,6 +6,7 @@ import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
   AUTO_UPGRADE_LIFETIME_YEARS,
+  CLOUD_NAS_PRESETS,
   COMMERCIAL_PLANS,
   DEFAULT_FREE_PIN_LIMIT,
   DEFAULT_HOTKEYS,
@@ -201,6 +202,49 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('set_gif_recording_paused');
     expect(invoked).toContain('ocr_pin_image');
     expect(invoked).toContain('scan_qr_on_pin');
+    // v1.8.6 Custom Storage Locations (Exe-Sibling Default) & Cloud Drive / NAS Direct Sync
+    expect(invoked).toContain('get_storage_overview');
+    expect(invoked).toContain('update_storage_locations');
+    expect(invoked).toContain('open_storage_directory');
+    expect(invoked).toContain('sync_storage_to_cloud_nas');
+    expect(invoked).toContain('pull_clipboard_from_cloud_nas');
+  });
+
+  it('provides exe-sibling default storage settings and built-in Cloud Drive / NAS presets', () => {
+    const defaults = createDefaultAppSettings();
+    expect(defaults.storageLocations).toEqual({
+      imagesDir: '',
+      videosDir: '',
+      clipboardDir: '',
+    });
+    expect(defaults.imageUpload.syncImages).toBe(true);
+    expect(defaults.imageUpload.syncVideos).toBe(false);
+    expect(defaults.imageUpload.syncClipboard).toBe(false);
+
+    const presetIds = CLOUD_NAS_PRESETS.map((p) => p.id);
+    expect(CLOUD_NAS_PRESETS.length).toBeGreaterThanOrEqual(12);
+    for (const required of [
+      'synology_nas',
+      'fnos_nas',
+      'qnap_nas',
+      'ugreen_zspace_nas',
+      'nextcloud_webdav',
+      'minio_s3',
+      'nutstore_webdav',
+      'alist_openlist',
+      'aliyun_oss',
+      'tencent_cos',
+      'huawei_obs',
+      'qiniu_kodo',
+      'cloudflare_r2',
+    ]) {
+      expect(presetIds).toContain(required);
+    }
+    for (const preset of CLOUD_NAS_PRESETS) {
+      expect(preset.name.trim().length).toBeGreaterThan(0);
+      expect(preset.hint.trim().length).toBeGreaterThan(0);
+      expect(['webdav', 's3_compatible']).toContain(preset.provider);
+    }
   });
 
   it('packs framed binary IPC payloads with exact 4-byte LE header, UTF-8 CJK meta, and raw payload slice', () => {
@@ -258,7 +302,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.5');
+    expect(APP_VERSION).toBe('1.8.6');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

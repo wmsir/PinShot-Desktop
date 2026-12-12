@@ -2,19 +2,19 @@ use pinshot_core::{
     analyze_scroll_frame, clamp_clipboard_max_items, classify_clipboard_text, compose_scroll_rgba,
     compute_clipboard_rgba_hash, compute_clipboard_text_hash, default_hotkeys,
     detect_sensitive_clipboard_text, evaluate_trial_record, is_feature_unlocked,
-    make_clipboard_preview, mask_sensitive_clipboard_preview, mask_sensitive_id,
-    purge_expired_clipboard_entries, resolve_entitlement, start_new_trial, upsert_clipboard_entry,
-    verify_license_token, AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
-    ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
-    FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
-    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
-    PinWindowMeta, PrivacyConsentState, PrivacyVaultSession,
+    is_pinshot_managed_cache_filename, make_clipboard_preview, mask_sensitive_clipboard_preview,
+    mask_sensitive_id, purge_expired_clipboard_entries, resolve_entitlement, start_new_trial,
+    upsert_clipboard_entry, verify_license_token, AppSettings, CaptureHistoryItem,
+    CaptureHistoryKind, CaptureSessionData, ClipboardEntry, ClipboardItemKind, ColorSwatchItem,
+    EntitlementStatus, EntitlementTier, FwptAccountProfile, GifRecordingState, HotkeyBinding,
+    HotkeyRegistrationReport, ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions,
+    OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState, PrivacyVaultSession,
     ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
     ScrollStitchStatus, SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord,
-    TrialStatus, VideoExportSession,
-    CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL,
-    DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS,
-    SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
+    TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY,
+    DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
+    MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
+    SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
 use pinshot_platform::{
@@ -554,7 +554,7 @@ pub enum BgOcrJob {
 }
 
 struct DebouncedWriterInner {
-    path: PathBuf,
+    path: Mutex<PathBuf>,
     pending: Mutex<Option<Vec<u8>>>,
     write_lock: Mutex<()>,
     cv: Condvar,
@@ -562,7 +562,7 @@ struct DebouncedWriterInner {
 }
 
 /// Coalesces rapid JSON file rewrites (such as clipboard/history bursts) into a single atomic write
-/// after a 350ms quiet window, while supporting synchronous flush on exit or in tests.
+/// after a 350ms quiet window, while supporting synchronous flush on exit, dynamic path switches, or tests.
 struct DebouncedJsonWriter {
     inner: Arc<DebouncedWriterInner>,
     started: AtomicBool,
@@ -572,7 +572,7 @@ impl DebouncedJsonWriter {
     fn new(path: PathBuf) -> Self {
         Self {
             inner: Arc::new(DebouncedWriterInner {
-                path,
+                path: Mutex::new(path),
                 pending: Mutex::new(None),
                 write_lock: Mutex::new(()),
                 cv: Condvar::new(),
@@ -610,7 +610,8 @@ impl DebouncedJsonWriter {
                         guard.take()
                     };
                     if let Some(bytes) = payload {
-                        write_bytes_atomic(&inner.path, &bytes);
+                        let target = inner.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        write_bytes_atomic(&target, &bytes);
                     }
                 });
         }
@@ -634,7 +635,25 @@ impl DebouncedJsonWriter {
             guard.take()
         };
         if let Some(bytes) = payload {
-            write_bytes_atomic(&self.inner.path, &bytes);
+            let target = self
+                .inner
+                .path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            write_bytes_atomic(&target, &bytes);
+        }
+    }
+
+    fn set_path(&self, next_path: PathBuf) {
+        self.flush_now();
+        let _write_guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut guard) = self.inner.path.lock() {
+            *guard = next_path;
         }
     }
 }
@@ -649,6 +668,8 @@ impl Drop for DebouncedJsonWriter {
 
 pub struct AppState {
     pub app_data_dir: PathBuf,
+    pub default_storage_root: PathBuf,
+    pub is_exe_sibling_writable: bool,
     pub crash_log_path: PathBuf,
     pub device_id: Mutex<Option<String>>,
     pub media_manager: MediaEngineManager,
@@ -702,37 +723,87 @@ pub struct AppState {
 
 impl AppState {
     pub fn initialize(app_data_dir: PathBuf) -> Self {
+        Self::initialize_with_storage_root(app_data_dir.clone(), app_data_dir, false)
+    }
+
+    pub fn initialize_with_storage_root(
+        app_data_dir: PathBuf,
+        default_storage_root: PathBuf,
+        is_exe_sibling_writable: bool,
+    ) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
-        for sub in [
-            "captures",
-            "recordings",
-            "gifs",
-            "covers",
-            "transcode_tmp",
-            "clipboard",
-            "thumbs",
-        ] {
-            let _ = fs::create_dir_all(app_data_dir.join(sub));
-        }
+        let _ = fs::create_dir_all(app_data_dir.join("transcode_tmp"));
+        let _ = fs::create_dir_all(&default_storage_root);
 
         let crash_log_path = app_data_dir.join("crash_log.txt");
         let media_manager = MediaEngineManager::new(&app_data_dir);
 
-        let settings_path = app_data_dir.join("settings.json");
-        let mut settings: AppSettings = load_json_or_default(&settings_path);
+        let portable_settings_path = default_storage_root.join("settings.json");
+        let appdata_settings_path = app_data_dir.join("settings.json");
+        let active_settings_path = if portable_settings_path.is_file() {
+            portable_settings_path.clone()
+        } else {
+            appdata_settings_path.clone()
+        };
+        let mut settings: AppSettings = load_json_or_default(&active_settings_path);
         let mut settings_dirty = backfill_missing_hotkeys(&mut settings.hotkeys);
         if !settings.record_countdown_explicit {
             settings.record_countdown_seconds = 0;
             settings.record_countdown_explicit = true;
             settings_dirty = true;
         }
-        if settings_dirty && settings_path.is_file() {
-            save_json_atomic(&settings_path, &settings);
+        if settings_dirty && active_settings_path.is_file() {
+            save_json_atomic(&appdata_settings_path, &settings);
+            if is_exe_sibling_writable && portable_settings_path != appdata_settings_path {
+                save_json_atomic(&portable_settings_path, &settings);
+            }
+        } else if is_exe_sibling_writable
+            && !portable_settings_path.is_file()
+            && appdata_settings_path.is_file()
+        {
+            // Seed portable settings mirror on first upgrade from pre-v1.8.6 installs
+            save_json_atomic(&portable_settings_path, &settings);
         }
+
+        let init_images_dir = resolve_storage_dir_from_setting(
+            &settings.storage_locations.images_dir,
+            &default_storage_root.join("images"),
+        );
+        let init_videos_dir = resolve_storage_dir_from_setting(
+            &settings.storage_locations.videos_dir,
+            &default_storage_root.join("videos"),
+        );
+        let init_clipboard_dir = resolve_storage_dir_from_setting(
+            &settings.storage_locations.clipboard_dir,
+            &default_storage_root.join("clipboard"),
+        );
+        for dir in [
+            init_images_dir.join("captures"),
+            init_images_dir.join("gifs"),
+            init_images_dir.join("thumbs"),
+            init_videos_dir.join("recordings"),
+            init_videos_dir.join("covers"),
+            init_clipboard_dir.join("images"),
+        ] {
+            let _ = fs::create_dir_all(dir);
+        }
+
         let privacy_consent: PrivacyConsentState =
             load_json_or_default(&app_data_dir.join("privacy.json"));
-        let mut history: Vec<CaptureHistoryItem> =
-            load_json_or_default(&app_data_dir.join("history.json"));
+
+        let primary_history_path = init_images_dir.join("history.json");
+        let legacy_history_path = app_data_dir.join("history.json");
+        let mut history: Vec<CaptureHistoryItem> = if primary_history_path.is_file() {
+            load_json_or_default(&primary_history_path)
+        } else if legacy_history_path.is_file() {
+            let loaded: Vec<CaptureHistoryItem> = load_json_or_default(&legacy_history_path);
+            if !loaded.is_empty() {
+                save_json_atomic(&primary_history_path, &loaded);
+            }
+            loaded
+        } else {
+            Vec::new()
+        };
         for item in &mut history {
             if item.frame_id.is_empty() && !item.id.is_empty() {
                 let has_thumb = item
@@ -756,8 +827,20 @@ impl AppState {
         }
         let color_swatches: Vec<ColorSwatchItem> =
             load_json_or_default(&app_data_dir.join("swatches.json"));
-        let clipboard_entries: Vec<ClipboardEntry> =
-            load_json_or_default(&app_data_dir.join("clipboard.json"));
+
+        let primary_clipboard_path = init_clipboard_dir.join("clipboard.json");
+        let legacy_clipboard_path = app_data_dir.join("clipboard.json");
+        let clipboard_entries: Vec<ClipboardEntry> = if primary_clipboard_path.is_file() {
+            load_json_or_default(&primary_clipboard_path)
+        } else if legacy_clipboard_path.is_file() {
+            let loaded: Vec<ClipboardEntry> = load_json_or_default(&legacy_clipboard_path);
+            if !loaded.is_empty() {
+                save_json_atomic(&primary_clipboard_path, &loaded);
+            }
+            loaded
+        } else {
+            Vec::new()
+        };
         let funnel_metrics: LocalFunnelMetrics =
             load_json_or_default(&app_data_dir.join("funnel.json"));
 
@@ -782,8 +865,8 @@ impl AppState {
             (None, 0)
         };
 
-        let history_writer = DebouncedJsonWriter::new(app_data_dir.join("history.json"));
-        let clipboard_writer = DebouncedJsonWriter::new(app_data_dir.join("clipboard.json"));
+        let history_writer = DebouncedJsonWriter::new(primary_history_path);
+        let clipboard_writer = DebouncedJsonWriter::new(primary_clipboard_path);
         let initial_split_dock = SplitDockState {
             edge: settings.split_dock_config.edge,
             width_logical: settings.split_dock_config.width_logical,
@@ -794,6 +877,8 @@ impl AppState {
 
         let state = Self {
             app_data_dir,
+            default_storage_root,
+            is_exe_sibling_writable,
             crash_log_path,
             device_id: Mutex::new(device_id),
             media_manager,
@@ -851,6 +936,151 @@ impl AppState {
 
     pub fn persist_settings(&self, settings: &AppSettings) {
         save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
+        if self.is_exe_sibling_writable && self.default_storage_root != self.app_data_dir {
+            save_json_atomic(&self.default_storage_root.join("settings.json"), settings);
+        }
+    }
+
+    pub fn effective_images_dir(&self) -> PathBuf {
+        let custom = self
+            .settings
+            .lock()
+            .map(|s| s.storage_locations.images_dir.clone())
+            .unwrap_or_default();
+        let dir =
+            resolve_storage_dir_from_setting(&custom, &self.default_storage_root.join("images"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_images_captures_dir(&self) -> PathBuf {
+        let dir = self.effective_images_dir().join("captures");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_images_gifs_dir(&self) -> PathBuf {
+        let dir = self.effective_images_dir().join("gifs");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_images_thumbs_dir(&self) -> PathBuf {
+        let dir = self.effective_images_dir().join("thumbs");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_videos_dir(&self) -> PathBuf {
+        let custom = self
+            .settings
+            .lock()
+            .map(|s| s.storage_locations.videos_dir.clone())
+            .unwrap_or_default();
+        let dir =
+            resolve_storage_dir_from_setting(&custom, &self.default_storage_root.join("videos"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_videos_recordings_dir(&self) -> PathBuf {
+        let dir = self.effective_videos_dir().join("recordings");
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+        let fallback = self.default_storage_root.join("videos").join("recordings");
+        let _ = fs::create_dir_all(&fallback);
+        fallback
+    }
+
+    pub fn effective_videos_covers_dir(&self) -> PathBuf {
+        let dir = self.effective_videos_dir().join("covers");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_clipboard_dir(&self) -> PathBuf {
+        let custom = self
+            .settings
+            .lock()
+            .map(|s| s.storage_locations.clipboard_dir.clone())
+            .unwrap_or_default();
+        let dir = resolve_storage_dir_from_setting(
+            &custom,
+            &self.default_storage_root.join("clipboard"),
+        );
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn effective_clipboard_images_dir(&self) -> PathBuf {
+        let dir = self.effective_clipboard_dir().join("images");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn set_storage_writer_paths(&self, images_dir: &Path, clipboard_dir: &Path) {
+        self.history_writer
+            .set_path(images_dir.join("history.json"));
+        self.clipboard_writer
+            .set_path(clipboard_dir.join("clipboard.json"));
+    }
+
+    /// Resolves a stored history media path even if the portable folder moved drives or was synced
+    /// from another PC with a different user directory.
+    pub fn resolve_existing_media_path(
+        &self,
+        stored_path: &str,
+        kind: CaptureHistoryKind,
+    ) -> Option<PathBuf> {
+        let trimmed = stored_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let direct = PathBuf::from(trimmed);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let file_name = direct.file_name()?;
+        let candidates: Vec<PathBuf> = match kind {
+            CaptureHistoryKind::Recording => vec![
+                self.effective_videos_recordings_dir().join(file_name),
+                self.effective_videos_dir().join(file_name),
+                self.effective_videos_covers_dir().join(file_name),
+                self.app_data_dir.join("recordings").join(file_name),
+                self.app_data_dir.join("covers").join(file_name),
+            ],
+            CaptureHistoryKind::Gif => vec![
+                self.effective_images_gifs_dir().join(file_name),
+                self.effective_images_dir().join(file_name),
+                self.app_data_dir.join("gifs").join(file_name),
+            ],
+            _ => vec![
+                self.effective_images_captures_dir().join(file_name),
+                self.effective_images_dir().join(file_name),
+                self.app_data_dir.join("captures").join(file_name),
+            ],
+        };
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Resolves a stored clipboard image path even across moved portable folders or synced Cloud/NAS PCs.
+    pub fn resolve_existing_clipboard_image_path(&self, stored_path: &str) -> Option<PathBuf> {
+        let trimmed = stored_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let direct = PathBuf::from(trimmed);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let file_name = direct.file_name()?;
+        let candidates = [
+            self.effective_clipboard_images_dir().join(file_name),
+            self.effective_clipboard_dir().join(file_name),
+            self.app_data_dir.join("clipboard").join(file_name),
+        ];
+        candidates.into_iter().find(|p| p.is_file())
     }
 
     /// Removes `frame_id` from the in-memory `PixelFrameStore` only when NO active Pin,
@@ -1201,7 +1431,9 @@ impl AppState {
             (eid, epath, esize)
         } else {
             let new_id = format!("cb_{}", uuid::Uuid::new_v4().simple());
-            let path = self.app_data_dir.join("clipboard").join(format!("{new_id}.png"));
+            let path = self
+                .effective_clipboard_images_dir()
+                .join(format!("{new_id}.png"));
             let png = encode_rgba_png_fast(frame).ok()?;
             fs::write(&path, &png).ok()?;
             (new_id, path.to_string_lossy().into_owned(), png.len() as u64)
@@ -1331,10 +1563,8 @@ impl AppState {
                 .find(|e| e.frame_id == frame_id || e.id == frame_id)?;
             entry.image_path.clone()?
         };
-        if image_path.trim().is_empty() {
-            return None;
-        }
-        let bytes = fs::read(&image_path).ok()?;
+        let resolved = self.resolve_existing_clipboard_image_path(&image_path)?;
+        let bytes = fs::read(&resolved).ok()?;
         Some((bytes, "image/png"))
     }
 
@@ -1346,10 +1576,8 @@ impl AppState {
                 .find(|e| e.id == entry_id || e.frame_id == entry_id)?;
             entry.image_path.clone()?
         };
-        if image_path.trim().is_empty() {
-            return None;
-        }
-        decode_image_file(Path::new(&image_path)).ok()
+        let resolved = self.resolve_existing_clipboard_image_path(&image_path)?;
+        decode_image_file(&resolved).ok()
     }
 
     pub fn persist_pin_groups(&self, groups: &[PinGroupInfo]) {
@@ -1424,7 +1652,9 @@ impl AppState {
         ocr_preview: &str,
     ) -> Option<CaptureHistoryItem> {
         let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
-        let path = self.app_data_dir.join("captures").join(format!("{id}.png"));
+        let path = self
+            .effective_images_captures_dir()
+            .join(format!("{id}.png"));
         let png = encode_rgba_png_fast(frame).ok()?;
         fs::write(&path, &png).ok()?;
         let trimmed_ocr = ocr_preview.trim();
@@ -1491,24 +1721,19 @@ impl AppState {
                 }
             }
         }
-        let guard = self.history.lock().ok()?;
-        let item = guard
-            .iter()
-            .find(|h| h.id == media_id || h.frame_id == media_id)?;
-        if item.file_path.is_empty() {
-            return None;
-        }
-        let pb = PathBuf::from(&item.file_path);
-        if pb.is_file() {
-            Some(pb)
-        } else {
-            None
-        }
+        let (file_path, kind) = {
+            let guard = self.history.lock().ok()?;
+            let item = guard
+                .iter()
+                .find(|h| h.id == media_id || h.frame_id == media_id)?;
+            (item.file_path.clone(), item.kind)
+        };
+        self.resolve_existing_media_path(&file_path, kind)
     }
 
     /// Resolves persisted history thumbnail/image bytes on disk when an in-memory frame has been evicted or after restart.
     pub fn resolve_history_media_bytes(&self, frame_id: &str) -> Option<(Vec<u8>, &'static str)> {
-        let candidate_path = {
+        let (candidate_path, kind) = {
             let guard = self.history.lock().ok()?;
             let item = guard
                 .iter()
@@ -1518,16 +1743,17 @@ impl AppState {
                 .as_deref()
                 .filter(|p| !p.trim().is_empty());
             if let Some(t) = thumb {
-                t.to_string()
+                (t.to_string(), item.kind)
             } else if item.kind != CaptureHistoryKind::Recording && !item.file_path.is_empty() {
-                item.file_path.clone()
+                (item.file_path.clone(), item.kind)
             } else {
                 return None;
             }
         };
 
-        let bytes = fs::read(&candidate_path).ok()?;
-        let lower = candidate_path.to_ascii_lowercase();
+        let resolved = self.resolve_existing_media_path(&candidate_path, kind)?;
+        let bytes = fs::read(&resolved).ok()?;
+        let lower = resolved.to_string_lossy().to_ascii_lowercase();
         let mime = if lower.ends_with(".gif") {
             "image/gif"
         } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -1548,7 +1774,7 @@ impl AppState {
                 return Some(found);
             }
         }
-        let file_path = {
+        let (file_path, kind) = {
             let guard = self.history.lock().ok()?;
             let item = guard
                 .iter()
@@ -1556,13 +1782,15 @@ impl AppState {
             if matches!(item.kind, CaptureHistoryKind::Recording) || item.file_path.is_empty() {
                 return None;
             }
-            item.file_path.clone()
+            (item.file_path.clone(), item.kind)
         };
-        decode_image_file(Path::new(&file_path)).ok().map(Arc::new)
+        let resolved = self.resolve_existing_media_path(&file_path, kind)?;
+        decode_image_file(&resolved).ok().map(Arc::new)
     }
 
     pub fn remove_cached_thumbnail(&self, id: &str) {
         if is_valid_thumb_id(id) {
+            let _ = fs::remove_file(self.effective_images_thumbs_dir().join(format!("{id}.jpg")));
             let _ = fs::remove_file(self.app_data_dir.join("thumbs").join(format!("{id}.jpg")));
         }
     }
@@ -1573,7 +1801,7 @@ impl AppState {
         if !is_valid_thumb_id(id) {
             return None;
         }
-        let thumb_dir = self.app_data_dir.join("thumbs");
+        let thumb_dir = self.effective_images_thumbs_dir();
         let cache_path = thumb_dir.join(format!("{id}.jpg"));
         if let Ok(cached) = fs::read(&cache_path) {
             if !cached.is_empty() {
@@ -1583,8 +1811,8 @@ impl AppState {
 
         // 1. Check persisted History items first
         enum ThumbSource {
-            PrebuiltFile(String),
-            DecodeFile(String),
+            PrebuiltFile(PathBuf),
+            DecodeFile(PathBuf),
             InMemory(Arc<RgbaFrame>),
         }
 
@@ -1598,19 +1826,26 @@ impl AppState {
                     .as_deref()
                     .filter(|p| !p.trim().is_empty())
                 {
-                    return Some(Some(ThumbSource::PrebuiltFile(t.to_string())));
+                    return Some(Some((t.to_string(), item.kind, true)));
                 }
                 if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
                     return Some(None);
                 }
                 if !item.file_path.is_empty() {
-                    return Some(Some(ThumbSource::DecodeFile(item.file_path.clone())));
+                    return Some(Some((item.file_path.clone(), item.kind, false)));
                 }
                 Some(None)
             });
 
             match hist_lookup {
-                Some(Some(src)) => Some(src),
+                Some(Some((raw_path, kind, is_prebuilt))) => {
+                    let resolved = self.resolve_existing_media_path(&raw_path, kind)?;
+                    Some(if is_prebuilt {
+                        ThumbSource::PrebuiltFile(resolved)
+                    } else {
+                        ThumbSource::DecodeFile(resolved)
+                    })
+                }
                 Some(None) => return None,
                 None => {
                     let cb_path = self.clipboard_entries.lock().ok().and_then(|guard| {
@@ -1621,7 +1856,8 @@ impl AppState {
                             .filter(|p| !p.trim().is_empty())
                     });
                     if let Some(p) = cb_path {
-                        Some(ThumbSource::DecodeFile(p))
+                        let resolved = self.resolve_existing_clipboard_image_path(&p)?;
+                        Some(ThumbSource::DecodeFile(resolved))
                     } else {
                         self.frames
                             .lock()
@@ -1636,7 +1872,7 @@ impl AppState {
         let frame = match source {
             ThumbSource::PrebuiltFile(path) => {
                 let bytes = fs::read(&path).ok()?;
-                let lower = path.to_ascii_lowercase();
+                let lower = path.to_string_lossy().to_ascii_lowercase();
                 let mime = if lower.ends_with(".gif") {
                     "image/gif"
                 } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -1648,7 +1884,7 @@ impl AppState {
                 };
                 return Some((bytes, mime));
             }
-            ThumbSource::DecodeFile(path) => decode_image_file(Path::new(&path)).ok()?,
+            ThumbSource::DecodeFile(path) => decode_image_file(&path).ok()?,
             ThumbSource::InMemory(arc_frame) => (*arc_frame).clone(),
         };
 
@@ -1741,14 +1977,37 @@ impl AppState {
         }
         let mut removed = 0u32;
         let now_sys = std::time::SystemTime::now();
-        for sub in ["captures", "recordings", "gifs", "covers", "transcode_tmp", "clipboard"] {
-            let dir = self.app_data_dir.join(sub);
+        let mut live_filenames: HashSet<String> = HashSet::new();
+        for p in &live_paths {
+            if let Some(fname) = Path::new(p).file_name().and_then(|s| s.to_str()) {
+                live_filenames.insert(fname.to_string());
+            }
+        }
+
+        let scan_dirs: Vec<(PathBuf, bool)> = vec![
+            (self.effective_images_captures_dir(), false),
+            (self.effective_images_gifs_dir(), false),
+            (self.effective_videos_recordings_dir(), false),
+            (self.effective_videos_covers_dir(), false),
+            (self.effective_clipboard_images_dir(), false),
+            (self.app_data_dir.join("transcode_tmp"), true),
+        ];
+
+        for (dir, is_transcode_tmp) in scan_dirs {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_file() {
+                        let fname = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        // Safety guard: NEVER delete non-PinShot user files inside a custom/shared directory.
+                        if !is_pinshot_managed_cache_filename(fname) {
+                            continue;
+                        }
                         let s = p.to_string_lossy().into_owned();
-                        let should_remove = if sub == "transcode_tmp" {
+                        let should_remove = if is_transcode_tmp {
                             // Protect active in-flight transcodes (< 30 min old)
                             entry
                                 .metadata()
@@ -1757,7 +2016,7 @@ impl AppState {
                                 .and_then(|mt| now_sys.duration_since(mt).ok())
                                 .is_some_and(|age| age > Duration::from_secs(30 * 60))
                         } else {
-                            !live_paths.contains(&s)
+                            !live_paths.contains(&s) && !live_filenames.contains(fname)
                         };
                         if should_remove && fs::remove_file(&p).is_ok() {
                             removed = removed.saturating_add(1);
@@ -1766,7 +2025,7 @@ impl AppState {
                 }
             }
         }
-        let thumbs_dir = self.app_data_dir.join("thumbs");
+        let thumbs_dir = self.effective_images_thumbs_dir();
         if let Ok(entries) = fs::read_dir(thumbs_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -2398,7 +2657,21 @@ fn is_valid_thumb_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn resolve_storage_dir_from_setting(custom: &str, default_dir: &Path) -> PathBuf {
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        default_dir.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2502,14 +2775,20 @@ mod tests {
             .expect("generated jpeg thumbnail");
         assert_eq!(thumb_mime, "image/jpeg");
         assert!(thumb_bytes.starts_with(&[0xFF, 0xD8]));
-        assert!(base.join("thumbs").join(format!("{}.jpg", saved.frame_id)).is_file());
+        assert!(state
+            .effective_images_thumbs_dir()
+            .join(format!("{}.jpg", saved.frame_id))
+            .is_file());
         state.flush_pending_persistence();
 
         // Simulate app restart with fresh AppState and empty in-memory PixelFrameStore
         drop(state);
         let restarted = AppState::initialize(base.clone());
         // Cached thumbnail must survive startup orphan pruning!
-        assert!(base.join("thumbs").join(format!("{}.jpg", saved.frame_id)).is_file());
+        assert!(restarted
+            .effective_images_thumbs_dir()
+            .join(format!("{}.jpg", saved.frame_id))
+            .is_file());
         assert!(restarted.resolve_thumbnail_bytes("../escape").is_none());
         let (bytes, mime) = restarted
             .resolve_history_media_bytes(&saved.frame_id)
@@ -2533,7 +2812,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         let state = AppState::initialize(base.clone());
-        let mp4_path = base.join("recordings").join("clip.mp4");
+        let mp4_path = state.effective_videos_recordings_dir().join("clip.mp4");
         fs::write(&mp4_path, b"0000ftypisom12345678").expect("write mock mp4");
 
         let id1 = state.register_media_file(&mp4_path);
@@ -2780,6 +3059,49 @@ mod tests {
         state.split_compare.lock().expect("cmp").left = None;
         assert!(state.release_frame_if_unreferenced(&fid));
         assert!(state.frames.lock().expect("frames").get(&fid).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exe_sibling_storage_root_preserves_user_files_and_resolves_moved_media() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_exe_root_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let app_data = base.join("appdata");
+        let exe_root = base.join("portable_exe").join("PinShot_Data");
+        let state = AppState::initialize_with_storage_root(app_data.clone(), exe_root.clone(), true);
+
+        assert_eq!(state.effective_images_dir(), exe_root.join("images"));
+        assert_eq!(state.effective_videos_dir(), exe_root.join("videos"));
+        assert_eq!(state.effective_clipboard_dir(), exe_root.join("clipboard"));
+
+        // Non-PinShot user files inside custom/default dirs must NEVER be removed by orphan pruning
+        let user_file = state.effective_images_captures_dir().join("my_family_photo.png");
+        fs::write(&user_file, b"keep-me").expect("write user file");
+        let orphan_cache = state
+            .effective_images_captures_dir()
+            .join("hist_0123456789abcdef.png");
+        fs::write(&orphan_cache, b"orphan").expect("write orphan");
+        let removed = state.prune_orphaned_history_files();
+        assert_eq!(removed, 1);
+        assert!(user_file.is_file(), "non-PinShot user file must be preserved");
+        assert!(!orphan_cache.is_file(), "orphan hist_* cache file must be pruned");
+
+        // Portable relative-filename fallback resolves clipboard image even if old path had another drive/user
+        let frame = RgbaFrame::new(2, 2, [40u8, 80, 120, 255].repeat(4)).expect("frame");
+        let entry = state.ingest_clipboard_image(&frame).expect("cb img");
+        let fname = Path::new(entry.image_path.as_deref().unwrap())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let fake_other_pc_path = format!(r"Z:\OtherPC\OneDrive\PinShot\clipboard\images\{fname}");
+        let resolved = state
+            .resolve_existing_clipboard_image_path(&fake_other_pc_path)
+            .expect("must resolve via filename fallback");
+        assert!(resolved.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

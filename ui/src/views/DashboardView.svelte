@@ -54,6 +54,7 @@
     getOcrEngineStatus,
     getPlatformPermissions,
     getPrivacyConsent,
+    getStorageOverview,
     heartbeatRefreshLease,
     indexHistoryOcrBatch,
     installAppUpdate,
@@ -77,8 +78,10 @@
     openLocalImageForAnnotation,
     openOrToggleSplitDock,
     openSplitCompare,
+    openStorageDirectory,
     openTeleprompterWithText,
     openVideoExportStudio,
+    pickDirectoryPath,
     pickLocalExecutablePath,
     pickLocalImagePath,
     pickLocalZipPath,
@@ -87,6 +90,7 @@
     pinHistoryItem,
     pollInAppOrderStatus,
     popPasteStackNext,
+    pullClipboardFromCloudNas,
     reAnnotateClipboardEntry,
     reAnnotatePin,
     reEditHistoryItem,
@@ -114,6 +118,7 @@
     stitchHistoryItems,
     subscribeEvent,
     syncFwptAccountLicense,
+    syncStorageToCloudNas,
     testImageUploadConfig,
     testTranslationConfig,
     toggleAllPinsVisibility,
@@ -125,6 +130,7 @@
     uninstallPpocrEngine,
     updateClipboardEntryNote,
     updateHotkeyBinding,
+    updateStorageLocations,
     uploadHistoryItem,
     withdrawPrivacyConsent,
     type PlatformPermissions,
@@ -157,6 +163,7 @@
     createDefaultEntitlementStatus,
     createDefaultFwptAccountProfile,
     createDefaultOcrEngineStatus,
+    createDefaultStorageOverviewStatus,
     formatTrialRemainingText,
     previewFilenameTemplate,
     type AccountEntitlementsSnapshot,
@@ -190,6 +197,8 @@
     type QrScanResultData,
     type SopRecorderState,
     type StagingShelfItem,
+    type StorageLocationsConfig,
+    type StorageOverviewStatus,
     type TranslationConfig,
     type UpdateCheckResult,
   } from '../lib/types';
@@ -277,6 +286,10 @@
   let uploadingHistoryId = $state<string | null>(null);
   let savingUploadConfig = $state(false);
   let testingUploadConfig = $state(false);
+  let storageOverview = $state<StorageOverviewStatus>(createDefaultStorageOverviewStatus());
+  let savingStorageLocations = $state(false);
+  let syncingCloudNas = $state(false);
+  let pullingCloudClipboard = $state(false);
   let savingTranslationConfig = $state(false);
   let testingTranslationConfig = $state(false);
   let pendingSopGuide = $state<{ title: string; historyIds: string[]; nonce: number } | null>(null);
@@ -364,6 +377,7 @@
       cbQueue,
       shelfItems,
       ocrStatus,
+      storageOv,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -397,6 +411,7 @@
       getClipboardQueue().catch(() => [] as ClipboardEntry[]),
       listStagingShelf().catch(() => [] as StagingShelfItem[]),
       getOcrEngineStatus().catch(() => createDefaultOcrEngineStatus()),
+      getStorageOverview().catch(() => createDefaultStorageOverviewStatus()),
     ]);
 
     settings = st;
@@ -422,6 +437,7 @@
     clipboardQueue = cbQueue;
     stagingShelf = shelfItems;
     ocrEngineStatus = ocrStatus;
+    storageOverview = storageOv;
   }
 
   onMount(() => {
@@ -859,10 +875,10 @@
     uploadingHistoryId = item.id;
     try {
       const res = await uploadHistoryItem(item.id);
-      const fmtName = res.format === 'markdown' ? 'Markdown' : res.format === 'html' ? 'HTML' : '图片链接';
-      notify(`☁ 已上传至图床并复制 ${fmtName} 链接`);
+      const fmtName = res.format === 'markdown' ? 'Markdown' : res.format === 'html' ? 'HTML' : '直链';
+      notify(`☁ 已上传至云盘 / NAS 并复制 ${fmtName} 链接`);
     } catch (err) {
-      notify(`上传图床失败：${errText(err)}`);
+      notify(`上传云盘 / NAS 失败：${errText(err)}`);
     } finally {
       uploadingHistoryId = null;
     }
@@ -939,13 +955,92 @@
       const res = await testImageUploadConfig();
       notify(
         res.copiedToClipboard
-          ? `✓ 图床连接测试成功，已复制测试链接：${res.url}`
-          : `✓ 图床连接测试成功！返回地址：${res.url}`
+          ? `✓ 云盘 / NAS 连接测试成功，已复制测试链接：${res.url}`
+          : `✓ 云盘 / NAS 连接测试成功！返回地址：${res.url}`
       );
     } catch (err) {
-      notify(`图床测试失败：${errText(err)}`);
+      notify(`云盘 / NAS 连接测试失败：${errText(err)}`);
     } finally {
       testingUploadConfig = false;
+    }
+  }
+
+  async function handleSaveStorageLocations(
+    locations: StorageLocationsConfig,
+    migrateExisting: boolean
+  ): Promise<boolean> {
+    savingStorageLocations = true;
+    try {
+      const overview = await updateStorageLocations(locations, migrateExisting);
+      storageOverview = overview;
+      settings = { ...settings, storageLocations: { ...locations } };
+      history = await listHistory();
+      clipboardEntries = await listClipboardEntries();
+      clipboardStatus = await getClipboardStatus();
+      notify(
+        migrateExisting
+          ? '✓ 存储位置已生效，原有图片 / 视频 / 剪贴板数据已安全迁移'
+          : '✓ 存储位置已更新并合并目标目录数据'
+      );
+      return true;
+    } catch (err) {
+      notify(`更新存储位置失败：${errText(err)}`);
+      return false;
+    } finally {
+      savingStorageLocations = false;
+    }
+  }
+
+  async function handlePickStorageDirectory(
+    title: string,
+    defaultPath?: string
+  ): Promise<string | null> {
+    try {
+      return await pickDirectoryPath(title, defaultPath);
+    } catch (err) {
+      notify(`打开目录选择器失败：${errText(err)}`);
+      return null;
+    }
+  }
+
+  async function handleOpenStorageDirectory(
+    target: 'images' | 'videos' | 'clipboard' | 'root' | 'appdata'
+  ): Promise<void> {
+    try {
+      await openStorageDirectory(target);
+    } catch (err) {
+      notify(`打开目录失败：${errText(err)}`);
+    }
+  }
+
+  async function handleSyncCloudNas(
+    scope?: 'all' | 'images' | 'videos' | 'clipboard'
+  ): Promise<void> {
+    if (syncingCloudNas) return;
+    syncingCloudNas = true;
+    try {
+      const report = await syncStorageToCloudNas(scope ?? 'all');
+      notify(`☁ ${report.message}`);
+    } catch (err) {
+      notify(`同步到云盘 / NAS 失败：${errText(err)}`);
+    } finally {
+      syncingCloudNas = false;
+    }
+  }
+
+  async function handlePullCloudClipboard(): Promise<void> {
+    if (pullingCloudClipboard) return;
+    pullingCloudClipboard = true;
+    try {
+      const report = await pullClipboardFromCloudNas();
+      clipboardEntries = await listClipboardEntries();
+      clipboardStatus = await getClipboardStatus();
+      storageOverview = await getStorageOverview().catch(() => storageOverview);
+      notify(`⬇ ${report.message}`);
+    } catch (err) {
+      notify(`拉取云端剪贴板失败：${errText(err)}`);
+    } finally {
+      pullingCloudClipboard = false;
     }
   }
 
@@ -2752,6 +2847,10 @@
         {installingUpdate}
         {savingUploadConfig}
         {testingUploadConfig}
+        {storageOverview}
+        {savingStorageLocations}
+        {syncingCloudNas}
+        {pullingCloudClipboard}
         {savingTranslationConfig}
         {testingTranslationConfig}
         {updateResult}
@@ -2768,8 +2867,13 @@
         onDownloadPpocr={handleDownloadPpocr}
         onImportPpocrZip={handleImportPpocrZip}
         onUninstallPpocr={handleUninstallPpocr}
+        onSaveStorageLocations={handleSaveStorageLocations}
+        onPickStorageDirectory={handlePickStorageDirectory}
+        onOpenStorageDirectory={handleOpenStorageDirectory}
         onSaveUploadConfig={handleSaveUploadConfig}
         onTestUploadConfig={handleTestUploadConfig}
+        onSyncCloudNas={handleSyncCloudNas}
+        onPullCloudClipboard={handlePullCloudClipboard}
         onSaveTranslationConfig={handleSaveTranslationConfig}
         onTestTranslationConfig={handleTestTranslationConfig}
         onCheckUpdate={handleCheckUpdate}
