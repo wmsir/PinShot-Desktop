@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     cancelSopRecording,
     captureSopManualStep,
@@ -235,7 +236,7 @@
       aria-label="取消并退出本次 SOP 步骤录制"
       onclick={handleCancel}
     >
-      ✕
+      <Icon name="x" size={13} />
     </button>
   </div>
   {#if errorTip}
@@ -248,7 +249,7 @@
   :global(body) {
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -258,7 +259,8 @@
     position: relative;
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
+    color: var(--text-on-hud);
     display: flex;
     align-items: stretch;
     justify-content: stretch;
@@ -273,8 +275,8 @@
     justify-content: center;
     gap: 8px;
     padding: 0 12px;
-    background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
+    border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
   }
@@ -338,14 +340,18 @@
   }
 
   .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     height: 28px;
     padding: 0 10px;
-    border-radius: 99px;
+    border-radius: var(--radius-pill);
     border: none;
     font-size: 12px;
     font-weight: 600;
-    color: #f8fafc;
-    background: rgba(255, 255, 255, 0.14);
+    color: var(--text-on-hud);
+    background: var(--bg-hud-hover);
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     addToStagingShelf,
@@ -575,10 +576,13 @@
 <svelte:window onkeydown={handleKeyDown} />
 
 <div class="studio">
-  <header class="head">
-    <div>
-      <h1>🎬 录屏导出与视频工作台</h1>
-      <p class="subtitle">HTTP 206 实时流畅回放 · 任意播放帧截取 · 零 FFmpeg 片段转 GIF 与硬件转码</p>
+  <header class="head studio-header">
+    <div class="studio-header-main">
+      <h1 class="studio-header-title">
+        <span class="title-icon-badge"><Icon name="video" size={16} /></span>
+        录屏导出与视频工作台
+      </h1>
+      <p class="studio-header-sub">HTTP 206 实时流畅回放 · 任意播放帧截取 · 零 FFmpeg 片段转 GIF 与硬件转码</p>
     </div>
     <button
       type="button"
@@ -586,7 +590,8 @@
       aria-label="关闭视频工作台窗口"
       onclick={() => void handleCloseStudio()}
     >
-      ✕ 关闭
+      <Icon name="x" size={14} />
+      关闭
     </button>
   </header>
 
@@ -640,14 +645,15 @@
                   aria-label="退出全屏视频预览"
                   onclick={() => void exitPlayerFullscreen()}
                 >
-                  ✕ 退出全屏 (Esc)
+                  <Icon name="minimize" size={13} />
+                  退出全屏 (Esc)
                 </button>
               </div>
             {/if}
           {:else if session.coverFrameId}
             <img src={frameUrl(session.coverFrameId)} alt="录屏视频封面预览" class="cover-img" />
           {:else}
-            <div class="cover-placeholder">🎬 {session.width}×{session.height}</div>
+            <div class="cover-placeholder"><Icon name="video" size={20} /> {session.width}×{session.height}</div>
           {/if}
         </div>
 
@@ -660,7 +666,7 @@
               title={isPlaying ? '暂停 (Space)' : '播放 (Space)'}
               onclick={togglePlayPause}
             >
-              {isPlaying ? '⏸' : '▶'}
+              <Icon name={isPlaying ? 'pause' : 'play'} size={13} />
             </button>
             <input
               type="range"
@@ -683,7 +689,7 @@
               title={!session.hasAudio ? '当前录屏未包含音轨' : isMuted ? '取消静音' : '静音'}
               onclick={toggleMute}
             >
-              {!session.hasAudio || isMuted ? '🔇' : '🔊'}
+              <Icon name={!session.hasAudio || isMuted ? 'volume-x' : 'volume-2'} size={13} />
             </button>
             {#if isPlayerFullscreen}
               <button
@@ -703,7 +709,8 @@
               title={isPlayerFullscreen ? '退出全屏 (Esc / F)' : '全屏播放 (F / 双击画面)'}
               onclick={() => void togglePlayerFullscreen()}
             >
-              {isPlayerFullscreen ? '✕ 退出全屏' : '⛶ 全屏'}
+              <Icon name={isPlayerFullscreen ? 'minimize' : 'maximize'} size={13} />
+              {isPlayerFullscreen ? '退出全屏' : '全屏'}
             </button>
           </div>
         {/if}
@@ -711,8 +718,9 @@
         <div class="meta-chips mono">
           <span class="chip">{session.codecPreset === 'h265_mp4' ? 'H.265 / HEVC' : 'H.264 / AVC'}</span>
           <span class="chip">{session.width}×{session.height}</span>
-          <span class="chip" class:audio-on={session.hasAudio}>
-            {session.hasAudio ? '🔊 有声音 (AAC)' : '🔇 纯画面'}
+          <span class="chip chip-inline" class:audio-on={session.hasAudio}>
+            <Icon name={session.hasAudio ? 'volume-2' : 'volume-x'} size={11} />
+            {session.hasAudio ? '有声音 (AAC)' : '纯画面'}
           </span>
           <span class="chip">{formatSecondsPrecise(currentTimeSec)} / {formatSecondsPrecise(totalDurationSec)}</span>
           <span class="chip">{formatFileSize(session.fileSizeBytes)}</span>
@@ -726,7 +734,8 @@
             aria-label="截取当前播放时间点帧并保存为 PNG"
             onclick={() => handleExtractCurrentFrame(false)}
           >
-            📸 截取当前播放帧 ({formatSecondsPrecise(currentTimeSec)})
+            <Icon name="camera" size={13} />
+            截取当前播放帧 ({formatSecondsPrecise(currentTimeSec)})
           </button>
           <button
             type="button"
@@ -735,7 +744,8 @@
             aria-label="截取当前播放帧并置顶贴图"
             onclick={() => handleExtractCurrentFrame(true)}
           >
-            📌 当前帧贴图
+            <Icon name="pin" size={13} />
+            当前帧贴图
           </button>
           <button
             type="button"
@@ -744,7 +754,8 @@
             aria-label="将当前录屏视频加入中转暂存篮"
             onclick={handleAddVideoToShelf}
           >
-            🧺 存入暂存篮
+            <Icon name="inbox" size={13} />
+            存入暂存篮
           </button>
         </div>
 
@@ -765,7 +776,8 @@
             aria-label="导出原始无损录制的 MP4 视频文件"
             onclick={handleExportRaw}
           >
-            💾 导出原始 MP4
+            <Icon name="save" size={14} />
+            导出原始 MP4
           </button>
         </div>
 
@@ -964,7 +976,8 @@
               aria-label="根据录屏关键帧一键导出图文操作步骤 SOP 文档"
               onclick={handleExportVideoToSop}
             >
-              ✨ 一键生成图文 SOP ({sopMarksSec.length || 5} 步)
+              <Icon name="sparkles" size={14} />
+              一键生成图文 SOP ({sopMarksSec.length || 5} 步)
             </button>
           </div>
         </div>
@@ -986,7 +999,8 @@
               aria-label="使用可选 FFmpeg 插件转码为 WebM VP9 视频"
               onclick={() => handleTranscode('ffmpeg_webm_vp9', 'WebM (VP9) 导出')}
             >
-              🌐 导出 WebM (VP9)
+              <Icon name="globe" size={13} />
+              导出 WebM (VP9)
             </button>
             <button
               type="button"
@@ -995,7 +1009,8 @@
               aria-label="使用可选 FFmpeg 插件提取纯 MP3 音频"
               onclick={() => handleTranscode('ffmpeg_audio_mp3', 'MP3 音频提取')}
             >
-              🎵 提取 MP3 音频
+              <Icon name="music" size={13} />
+              提取 MP3 音频
             </button>
           </div>
         </div>
@@ -1023,30 +1038,32 @@
     height: 100%;
     background: var(--bg-canvas);
     color: var(--text-primary);
-    padding: 14px 18px;
+    padding: 16px 20px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
     overflow: hidden;
   }
 
   .head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
     flex-shrink: 0;
   }
 
-  h1 {
-    margin: 0;
-    font-size: 17.5px;
-    font-weight: 800;
+  .title-icon-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
-  .subtitle {
-    margin: 2px 0 0;
-    font-size: 12px;
-    color: var(--text-muted);
+  .chip-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .workspace {
@@ -1122,10 +1139,10 @@
     align-items: center;
     gap: 8px;
     padding: 6px 10px;
-    border-radius: 8px;
-    background: #0f172a;
-    border: 1px solid rgba(148, 163, 184, 0.22);
-    color: #f8fafc;
+    border-radius: var(--radius-sm);
+    background: var(--hud-surface);
+    border: 1px solid var(--hud-border);
+    color: var(--text-on-hud);
     flex-shrink: 0;
   }
 

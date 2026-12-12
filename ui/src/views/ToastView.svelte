@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon, { type IconName } from '../components/Icon.svelte';
   import { subscribeEvent } from '../lib/api';
   import type { CornerToastPayload } from '../lib/types';
 
@@ -24,8 +25,8 @@
     }, 2100);
   }
 
-  const badgeIcon = $derived(
-    toast.kind === 'warning' ? '⚠' : toast.kind === 'info' ? 'ℹ' : '✓'
+  const badgeIconName = $derived<IconName>(
+    toast.kind === 'warning' ? 'alert-triangle' : toast.kind === 'info' ? 'info' : 'check'
   );
 
   onMount(() => {
@@ -70,7 +71,7 @@
 
 <div class="toast-stage" role="status" aria-live="polite" aria-label="瞬贴 PinShot 操作反馈提示">
   <div class="toast-card hud-glass" class:visible class:warn={toast.kind === 'warning'} class:info={toast.kind === 'info'}>
-    <span class="icon-badge" aria-hidden="true">{badgeIcon}</span>
+    <span class="icon-badge" aria-hidden="true"><Icon name={badgeIconName} size={14} /></span>
     <div class="text-col">
       <div class="title">{toast.title}</div>
       {#if toast.subtitle}

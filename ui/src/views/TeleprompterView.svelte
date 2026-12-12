@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     closeTeleprompterWindow,
     getTeleprompterText,
@@ -136,7 +137,8 @@
   <header class="tp-bar" onmousedown={startWindowDragFromEvent}>
     <div class="tp-left">
       <span class="tp-badge" title="已启用系统底层防截屏属性，录屏视频流中完全不可见">
-        🎬 录屏隐形提词器
+        <Icon name="teleprompter" size={12} />
+        录屏隐形提词器
       </span>
       <span class="tp-sub">仅自己可见 · 不会录进视频</span>
     </div>
@@ -147,7 +149,8 @@
         aria-label={playing ? '暂停提词滚动' : '开始自动滚屏提词'}
         onclick={togglePlay}
       >
-        {playing ? '⏸ 暂停' : '▶ 滚动'}
+        <Icon name={playing ? 'pause' : 'play'} size={11} />
+        {playing ? '暂停' : '滚动'}
       </button>
       <button
         type="button"
@@ -155,7 +158,8 @@
         aria-label="重置提词器到开头"
         onclick={resetScroll}
       >
-        ↺ 回顶
+        <Icon name="refresh" size={11} />
+        回顶
       </button>
       <button
         type="button"
@@ -164,7 +168,8 @@
         aria-label={editing ? '保存并切回阅读模式' : '编辑提词稿件'}
         onclick={() => (editing ? void saveDraft() : ((editing = true), stopAutoScroll()))}
       >
-        {editing ? '✓ 完成' : '✎ 改稿'}
+        <Icon name={editing ? 'check' : 'edit'} size={11} />
+        {editing ? '完成' : '改稿'}
       </button>
       <button
         type="button"
@@ -178,7 +183,7 @@
           void closeTeleprompterWindow();
         }}
       >
-        ✕
+        <Icon name="x" size={12} />
       </button>
     </div>
   </header>
@@ -245,11 +250,11 @@
   .tp-shell {
     width: 100vw;
     height: 100vh;
-    background: #0b1220;
-    color: #f8fafc;
+    background: var(--hud-surface);
+    color: var(--text-on-hud);
     display: flex;
     flex-direction: column;
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    border: 1px solid var(--hud-border);
     overflow: hidden;
     user-select: none;
   }
@@ -260,8 +265,8 @@
     justify-content: space-between;
     gap: 8px;
     padding: 7px 10px;
-    background: #111c33;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+    background: var(--hud-surface-elevated);
+    border-bottom: 1px solid var(--hud-border);
     cursor: grab;
     flex-shrink: 0;
   }
@@ -278,11 +283,14 @@
   }
 
   .tp-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     font-size: 11.5px;
     font-weight: 700;
     padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(16, 185, 129, 0.22);
+    border-radius: var(--radius-pill);
+    background: rgba(16, 185, 129, 0.2);
     color: #6ee7b7;
     white-space: nowrap;
   }
@@ -303,6 +311,9 @@
   }
 
   .tp-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     height: 24px;
     padding: 0 8px;
     border-radius: 6px;

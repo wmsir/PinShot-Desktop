@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from './Icon.svelte';
   import {
     anonymizeTextWithVault,
     clearPrivacyVault,
@@ -351,22 +352,23 @@
 </script>
 
 <div class="tab-wrap">
-  <div class="head-row">
-    <div>
-      <h2>剪贴板管理</h2>
-      <p class="subtitle">
+  <header class="studio-header">
+    <div class="studio-header-main">
+      <h2 class="studio-header-title">剪贴板管理</h2>
+      <p class="studio-header-sub">
         自动离线记录复制的文本、图片、色值、链接与代码片段 · 支持收藏置顶、搜索过滤与一键贴图
       </p>
     </div>
 
-    <div class="head-actions">
+    <div class="studio-header-actions">
       <button
         type="button"
         class="btn btn-sm btn-primary"
         aria-label="打开全局悬浮剪贴板快捷面板"
         onclick={onOpenPopup}
       >
-        ⚡ 悬浮面板 (Ctrl+Shift+V)
+        <Icon name="zap" size={13} />
+        悬浮面板 (Ctrl+Shift+V)
       </button>
       <button
         type="button"
@@ -374,7 +376,8 @@
         aria-label={status.paused ? '恢复后台自动记录剪贴板' : '暂停后台自动记录剪贴板以保护隐私'}
         onclick={() => onTogglePaused(!status.paused)}
       >
-        {status.paused ? '▶ 恢复记录' : '⏸ 隐私暂停'}
+        <Icon name={status.paused ? 'play' : 'pause'} size={12} />
+        {status.paused ? '恢复记录' : '隐私暂停'}
       </button>
       <button
         type="button"
@@ -382,7 +385,8 @@
         aria-label="新增自定义常用文本片段"
         onclick={() => (showAddForm = !showAddForm)}
       >
-        ＋ 常用片段
+        <Icon name="plus" size={13} />
+        常用片段
       </button>
       <button
         type="button"
@@ -394,7 +398,7 @@
         清空未收藏
       </button>
     </div>
-  </div>
+  </header>
 
   <!-- Monitor Status Banner -->
   <div class="status-strip card">
@@ -413,10 +417,10 @@
     <div class="status-stats mono">
       <span>共 {status.totalItems} / {status.maxItems} 条</span>
       <span>·</span>
-      <span>★ 收藏 {status.pinnedItems} 条</span>
+      <span class="stat-inline"><Icon name="star" size={12} /> 收藏 {status.pinnedItems} 条</span>
       {#if (status.autoBurnSeconds ?? 0) > 0}
         <span>·</span>
-        <span>🔒 敏感 {Math.round((status.autoBurnSeconds ?? 300) / 60)}分焚毁</span>
+        <span class="stat-inline"><Icon name="lock" size={12} /> 敏感 {Math.round((status.autoBurnSeconds ?? 300) / 60)}分焚毁</span>
       {/if}
     </div>
   </div>
@@ -425,7 +429,7 @@
   <div class="queue-strip card" class:queue-active={Boolean(status.queueMode)}>
     <div class="queue-top">
       <div class="queue-left">
-        <strong>⚡ 队列顺序粘贴（Paste Stack）</strong>
+        <strong class="strip-heading"><Icon name="layers" size={14} /> 队列顺序粘贴（Paste Stack）</strong>
         <span class="queue-desc">
           {status.queueMode
             ? '录制中：每次 Ctrl+C 自动入队，切到目标表格连续按 Ctrl+Alt+V 依次吐出'
@@ -440,7 +444,7 @@
             aria-label={status.queueMode ? '关闭队列自动入队模式' : '开启队列顺序粘贴自动入队模式'}
             onclick={() => onToggleQueueMode(!status.queueMode)}
           >
-            {status.queueMode ? '● 队列录制中' : '开启队列录制'}
+            {status.queueMode ? '队列录制中' : '开启队列录制'}
           </button>
         {/if}
         {#if onPopQueueNext && queueItems.length > 0}
@@ -450,7 +454,8 @@
             aria-label="弹出队列下一条到剪贴板"
             onclick={onPopQueueNext}
           >
-            ⚡ 出队下一条 ({queueItems.length})
+            <Icon name="zap" size={12} />
+            出队下一条 ({queueItems.length})
           </button>
         {/if}
         {#if onClearQueue && queueItems.length > 0}
@@ -491,7 +496,7 @@
   <div class="vault-strip card">
     <div class="queue-top">
       <div class="queue-left">
-        <strong>🛡️ 双向隐私脱敏保险箱（纯内存 · 零落盘）</strong>
+        <strong class="strip-heading"><Icon name="shield-check" size={14} /> 双向隐私脱敏保险箱（纯内存 · 零落盘）</strong>
         <span class="queue-desc">
           发送合同、财报或代码给外部工具前，纯离线把手机号/身份证/金额/密钥/自定义人名替换为 [PHONE_1] 占位符；拿到回复后一键还原真实信息。
         </span>
@@ -504,7 +509,8 @@
           aria-label="离线将当前系统剪贴板文本中的敏感信息替换为占位符"
           onclick={() => handleVaultAnonymize(null)}
         >
-          🔒 脱敏当前剪贴板
+          <Icon name="lock" size={12} />
+          脱敏当前剪贴板
         </button>
         <button
           type="button"
@@ -513,7 +519,8 @@
           aria-label="将当前系统剪贴板中的占位符一键还原为真实信息"
           onclick={handleVaultRestore}
         >
-          🔓 一键还原 ({vaultStatus.activeMappingCount})
+          <Icon name="unlock" size={12} />
+          一键还原 ({vaultStatus.activeMappingCount})
         </button>
         <button
           type="button"
@@ -753,7 +760,7 @@
   <!-- Entries List -->
   {#if filteredEntries.length === 0}
     <div class="card empty-box">
-      <div class="empty-icon">📋</div>
+      <span class="empty-icon-tile"><Icon name="clipboard" size={22} /></span>
       <strong>{entries.length === 0 ? '暂无剪贴板历史记录' : '没有匹配的剪贴板条目'}</strong>
       <p>
         {entries.length === 0
@@ -1058,36 +1065,32 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 15px;
-    max-width: 1040px;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
-  .head-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
-  }
-
-  .subtitle {
-    margin: 3px 0 0;
-    font-size: 12.5px;
-    color: var(--text-muted);
-  }
-
-  .head-actions {
-    display: flex;
+  .strip-heading {
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .stat-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .empty-icon-tile {
+    width: 44px;
+    height: 44px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .status-strip {

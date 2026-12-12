@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
+
   interface Props {
     onComplete: (startTrialNow?: boolean) => void;
   }
@@ -53,8 +55,8 @@
 
 <svelte:window onkeydown={handleKeyDown} />
 
-<div class="scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 新手引导">
-  <div class="modal card">
+<div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 新手引导">
+  <div class="modal studio-modal-card">
     <div class="top-row">
       <span class="step-badge">{steps[step].badge}</span>
       <button
@@ -73,7 +75,7 @@
     <div class="highlights">
       {#each steps[step].highlights as line}
         <div class="hl-item">
-          <span class="dot">✓</span>
+          <span class="dot"><Icon name="check" size={14} /></span>
           <span>{line}</span>
         </div>
       {/each}
@@ -114,7 +116,8 @@
             aria-label="开始使用瞬贴 PinShot（已自动开启 7 天全功能免费体验）"
             onclick={() => onComplete(true)}
           >
-            🎉 开始使用（7 天免费体验已就绪）
+            <Icon name="sparkles" size={14} />
+            开始使用（7 天免费体验已就绪）
           </button>
         {/if}
       </div>
@@ -124,15 +127,7 @@
 
 <style>
   .scrim {
-    position: fixed;
-    inset: 0;
     z-index: 85;
-    background: var(--bg-modal-scrim);
-    backdrop-filter: blur(6px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
   }
 
   .modal {
@@ -142,7 +137,6 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
-    box-shadow: var(--shadow-lg);
   }
 
   .top-row {

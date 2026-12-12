@@ -160,9 +160,9 @@
 <svelte:window onkeydown={handleKeyDown} />
 
 <div class="paywall-page">
-  <header class="top-bar">
-    <div>
-      <h1>升级 瞬贴 PinShot 专业版</h1>
+  <header class="top-bar studio-header">
+    <div class="studio-header-main">
+      <h1 class="studio-header-title">升级 瞬贴 PinShot 专业版</h1>
       {#if trigger && TRIGGER_DETAILS[trigger]}
         <div class="value-banner">
           <strong>

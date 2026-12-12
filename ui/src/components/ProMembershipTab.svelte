@@ -1317,8 +1317,8 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-width: 980px;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
   h2,
@@ -1817,21 +1817,11 @@
   }
 
   .featured-plan {
-    border-color: color-mix(in srgb, var(--brand-primary) 34%, var(--border-subtle));
+    border-color: color-mix(in srgb, var(--brand-primary) 42%, var(--border-subtle));
     box-shadow: var(--shadow-md);
     background:
-      linear-gradient(180deg, color-mix(in srgb, var(--brand-primary) 4.5%, transparent) 0%, transparent 110px),
+      linear-gradient(180deg, color-mix(in srgb, var(--brand-primary) 5.5%, transparent) 0%, transparent 110px),
       var(--bg-card);
-  }
-
-  .featured-plan::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: linear-gradient(90deg, var(--brand-primary), #3b82f6);
   }
 
   .plan-top {

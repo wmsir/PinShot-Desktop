@@ -338,19 +338,21 @@
     justify-content: center;
     padding: 20px;
     background: var(--bg-modal-scrim);
-    backdrop-filter: blur(4px);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
 
   .login-modal {
     width: min(440px, 100%);
-    padding: 20px 22px;
+    padding: 22px 24px;
     display: flex;
     flex-direction: column;
     gap: 14px;
     background: var(--bg-card);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xl);
     box-shadow: var(--shadow-lg);
+    animation: studio-modal-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .lm-head {

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     cancelScreenRecording,
     closeTeleprompterWindow,
@@ -226,7 +227,7 @@
 
     <span class="audio-group" title={isAudioMuted ? '音频已静音' : '实时音频电平指示'}>
       <span class="audio-flags">
-        {stateData.config.recordSystemAudio ? '🔊' : '🔇'}
+        <Icon name={stateData.config.recordSystemAudio ? 'volume-2' : 'volume-x'} size={13} />
       </span>
       {#if stateData.config.recordMicrophone}
         <button
@@ -237,7 +238,7 @@
           title={audioLevel.muted ? '点击恢复麦克风收音' : '点击静音麦克风'}
           onclick={toggleMicMute}
         >
-          {audioLevel.muted ? '🎙✕' : '🎙'}
+          <Icon name={audioLevel.muted ? 'mic-off' : 'mic'} size={13} />
         </button>
       {/if}
       <span class="vu-meter" class:muted={isAudioMuted} aria-label="实时麦克风与音频音量表">
@@ -261,7 +262,8 @@
       aria-label="切换录屏隐形提词器"
       onclick={() => void toggleTeleprompter()}
     >
-      📜 提词
+      <Icon name="teleprompter" size={12} />
+      提词
     </button>
 
     <button
@@ -271,7 +273,8 @@
       aria-label={isPaused ? '恢复屏幕录制' : '暂停屏幕录制'}
       onclick={togglePause}
     >
-      {isPaused ? '▶ 恢复' : '⏸ 暂停'}
+      <Icon name={isPaused ? 'play' : 'pause'} size={12} />
+      {isPaused ? '恢复' : '暂停'}
     </button>
 
     <button
@@ -282,7 +285,8 @@
       aria-label="停止录屏并打开视频导出工作台"
       onclick={handleStop}
     >
-      ⏹ 完成
+      <Icon name="square" size={11} />
+      完成
     </button>
 
     <button
@@ -292,7 +296,7 @@
       aria-label="取消并放弃本次录屏"
       onclick={handleCancel}
     >
-      ✕
+      <Icon name="x" size={13} />
     </button>
   </div>
   {#if errorTip}
@@ -305,7 +309,7 @@
   :global(body) {
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -315,7 +319,8 @@
     position: relative;
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
+    color: var(--text-on-hud);
     display: flex;
     align-items: stretch;
     justify-content: stretch;
@@ -333,7 +338,7 @@
     font-size: 11px;
     text-align: center;
     background: rgba(200, 30, 30, 0.94);
-    color: #ffffff;
+    color: var(--text-on-hud);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -350,8 +355,8 @@
     gap: 8px;
     padding: 0 12px;
     border-radius: 0;
-    background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
+    border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
   }
@@ -416,17 +421,23 @@
   }
 
   .audio-flags {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-hud-muted);
     font-size: 12px;
     white-space: nowrap;
   }
 
   .mic-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     height: 22px;
-    padding: 0 5px;
-    border-radius: 99px;
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
     font-size: 11px;
-    color: #f8fafc;
-    background: rgba(255, 255, 255, 0.14);
+    color: var(--text-on-hud);
+    background: var(--bg-hud-hover);
     white-space: nowrap;
     flex-shrink: 0;
   }
@@ -472,13 +483,17 @@
   }
 
   .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     height: 28px;
     padding: 0 10px;
-    border-radius: 99px;
+    border-radius: var(--radius-pill);
     font-size: 12px;
     font-weight: 600;
-    color: #f8fafc;
-    background: rgba(255, 255, 255, 0.14);
+    color: var(--text-on-hud);
+    background: var(--bg-hud-hover);
     white-space: nowrap;
     flex-shrink: 0;
   }

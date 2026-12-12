@@ -61,13 +61,13 @@
 </script>
 
 <div class="tab-wrap">
-  <div class="top-bar">
-    <div>
-      <h2>桌面贴图与分组管理</h2>
-      <p class="subtitle">当前置顶 {pins.length} 张贴图 · 独立原生无边框窗口，支持跨屏置顶与鼠标穿透</p>
+  <header class="studio-header">
+    <div class="studio-header-main">
+      <h2 class="studio-header-title">桌面贴图与分组管理</h2>
+      <p class="studio-header-sub">当前置顶 {pins.length} 张贴图 · 独立原生无边框窗口，支持跨屏置顶与鼠标穿透</p>
     </div>
 
-    <div class="actions">
+    <div class="studio-header-actions">
       <button
         type="button"
         class="btn btn-primary"
@@ -131,7 +131,7 @@
         </button>
       {/if}
     </div>
-  </div>
+  </header>
 
   <!-- Click-Through Rescue Banner -->
   <div class="rescue-bar card" class:urgent={clickThroughCount > 0}>
@@ -142,7 +142,7 @@
           : '鼠标穿透安全恢复'}
       </strong>
       <p>
-        开启穿透后贴图不拦截底层点击；随时按全局快捷键 <kbd class="mono">Ctrl+Shift+T</kbd> 或点击右侧按钮即可一键恢复交互。
+        开启穿透后贴图不拦截底层点击；随时按全局快捷键 <kbd class="studio-kbd">Ctrl+Shift+T</kbd> 或点击右侧按钮即可一键恢复交互。
       </p>
     </div>
 
@@ -227,7 +227,7 @@
 
     {#if pins.length === 0}
       <div class="empty-inline">
-        暂无置顶贴图。截图后点击「📌 贴图」或按 <kbd class="mono">F3</kbd> 即可将剪贴板图片/文字贴到桌面。
+        暂无置顶贴图。截图后点击「贴图」或按 <kbd class="studio-kbd">F3</kbd> 即可将剪贴板图片/文字贴到桌面。
       </div>
     {:else}
       <div class="pin-list">
@@ -235,7 +235,10 @@
           <div class="pin-row">
             <div class="pin-info">
               <div class="pin-title">
-                <span>{pin.isTextCard ? '📝 文字贴图' : '🖼 图片贴图'}</span>
+                <span class="pin-kind-label">
+                  <Icon name={pin.isTextCard ? 'file-text' : 'image'} size={13} />
+                  {pin.isTextCard ? '文字贴图' : '图片贴图'}
+                </span>
                 <span class="mono tag">{pin.originalWidth}×{pin.originalHeight}</span>
                 <span class="mono tag">{Math.round(pin.scale * 100)}%</span>
                 <span class="mono tag">透明度 {Math.round(pin.opacity * 100)}%</span>
@@ -323,41 +326,21 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 15px;
-    max-width: 1040px;
-  }
-
-  .top-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
   h3 {
     margin: 0;
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 700;
   }
 
-  .subtitle {
-    margin: 3px 0 0;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .actions {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
+  .pin-kind-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 650;
   }
 
   .rescue-bar {

@@ -650,17 +650,47 @@
       .filter((s) => s.length > 0);
     patch('clipboardIgnoredApps', parsed);
   }
+  const SETTINGS_SECTIONS = [
+    { id: 'sec-appearance', label: '外观与集成' },
+    { id: 'sec-clipboard', label: '剪贴板' },
+    { id: 'sec-storage', label: '存储位置' },
+    { id: 'sec-export', label: '导出与 OCR' },
+    { id: 'sec-cloud', label: '云盘 / NAS' },
+    { id: 'sec-recording', label: '录屏与扩展' },
+    { id: 'sec-hotkeys', label: '快捷键' },
+    { id: 'sec-about', label: '关于与更新' },
+  ] as const;
+
+  function scrollToSettingsSection(id: string): void {
+    const el = document.getElementById(id);
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 </script>
 
 <div class="tab-wrap">
-  <div>
-    <h2>设置中心</h2>
-    <p class="subtitle">自定义导出格式、原生硬件录屏、全局快捷键、按需 FFmpeg 插件与隐私选项</p>
-  </div>
+  <header class="studio-header">
+    <div class="studio-header-main">
+      <h2 class="studio-header-title">设置中心</h2>
+      <p class="studio-header-sub">自定义外观主题、导出格式、本地/云盘存储、原生硬件录屏、全局快捷键与隐私选项</p>
+    </div>
+  </header>
+
+  <nav class="settings-jump-nav card" aria-label="设置分区快捷跳转">
+    {#each SETTINGS_SECTIONS as sec (sec.id)}
+      <button
+        type="button"
+        class="jump-pill"
+        aria-label={`跳转到${sec.label}设置`}
+        onclick={() => scrollToSettingsSection(sec.id)}
+      >
+        {sec.label}
+      </button>
+    {/each}
+  </nav>
 
   <!-- Appearance & Startup -->
-  <section class="card block">
-    <h3>外观与系统集成</h3>
+  <section id="sec-appearance" class="card block">
+    <h3 class="heading-with-icon"><Icon name="sliders" size={15} /> 外观与系统集成</h3>
 
     <div class="setting-row">
       <div>
@@ -920,8 +950,8 @@
   </section>
 
   <!-- Clipboard Manager Settings -->
-  <section class="card block">
-    <h3>📋 剪贴板历史管理（100% 本地离线）</h3>
+  <section id="sec-clipboard" class="card block">
+    <h3 class="heading-with-icon"><Icon name="clipboard" size={15} /> 剪贴板历史管理（100% 本地离线）</h3>
 
     <div class="toggles-grid">
       <label class="toggle-item">
@@ -1018,11 +1048,11 @@
   </section>
 
   <!-- Storage Locations (Images / Videos / Clipboard — defaults to current exe sibling directory) -->
-  <section class="card block">
+  <section id="sec-storage" class="card block">
     <div class="setting-row">
       <div>
         <div class="title-with-badge">
-          <h3>📂 存储位置管理（图片 / 视频 / 剪贴板）</h3>
+          <h3 class="heading-with-icon"><Icon name="folder" size={15} /> 存储位置管理（图片 / 视频 / 剪贴板）</h3>
           <span class={storageOverview.isExeSiblingWritable ? 'badge-free' : 'tag-optional'}>
             {storageOverview.isExeSiblingWritable
               ? '默认：当前 exe 同级目录 (绿色便携)'
@@ -1060,14 +1090,17 @@
               aria-label={`一键将图片、视频与剪贴板目录设为 ${target.label}`}
               onclick={() => applyDetectedStorageTarget(target)}
             >
-              <span>
-                {target.kind === 'exe_sibling'
-                  ? '📁'
-                  : target.kind === 'nas_mount'
-                    ? '🗄'
-                    : target.kind === 'cloud_sync'
-                      ? '☁'
-                      : '⬇'}
+              <span class="target-pill-inner">
+                <Icon
+                  name={target.kind === 'exe_sibling'
+                    ? 'folder'
+                    : target.kind === 'nas_mount'
+                      ? 'database'
+                      : target.kind === 'cloud_sync'
+                        ? 'cloud'
+                        : 'download'}
+                  size={13}
+                />
                 {target.label}
               </span>
             </button>
@@ -1080,7 +1113,7 @@
       <div class="storage-dir-row">
         <div class="storage-dir-head">
           <div>
-            <strong>🖼 图片存储位置</strong>
+            <strong class="storage-label"><Icon name="image" size={13} /> 图片存储位置</strong>
             <span class="muted">
               截图、长截图、GIF 与图片历史 · {storageOverview.imagesCount} 个文件（{formatFileSize(storageOverview.imagesBytes)}）
             </span>
@@ -1137,7 +1170,7 @@
       <div class="storage-dir-row">
         <div class="storage-dir-head">
           <div>
-            <strong>🎬 视频存储位置</strong>
+            <strong class="storage-label"><Icon name="video" size={13} /> 视频存储位置</strong>
             <span class="muted">
               高清录屏 MP4、封面帧与视频导出 · {storageOverview.videosCount} 个文件（{formatFileSize(storageOverview.videosBytes)}）
             </span>
@@ -1194,7 +1227,7 @@
       <div class="storage-dir-row">
         <div class="storage-dir-head">
           <div>
-            <strong>📋 剪贴板存储位置</strong>
+            <strong class="storage-label"><Icon name="clipboard" size={13} /> 剪贴板存储位置</strong>
             <span class="muted">
               剪贴板历史索引与图片缓存 · {storageOverview.clipboardCount} 个文件（{formatFileSize(storageOverview.clipboardBytes)}）
             </span>
@@ -1267,15 +1300,16 @@
           aria-label="校验目录写入权限并应用图片、视频与剪贴板存储位置"
           onclick={handleApplyStorageLocations}
         >
-          {savingStorageLocations ? '校验并迁移中…' : '💾 应用存储位置'}
+          <Icon name={savingStorageLocations ? 'loader' : 'save'} size={13} />
+          {savingStorageLocations ? '校验并迁移中…' : '应用存储位置'}
         </button>
       {/if}
     </div>
   </section>
 
   <!-- Export & Filename -->
-  <section class="card block">
-    <h3>图片导出格式与文件名模板</h3>
+  <section id="sec-export" class="card block">
+    <h3 class="heading-with-icon"><Icon name="image" size={15} /> 图片导出格式与文件名模板</h3>
 
     <div class="setting-row">
       <div>
@@ -1575,11 +1609,11 @@
   </section>
 
   <!-- BYO Cloud Drive Accounts, NAS Direct Sync & Image Host (WebDAV / S3-OSS-COS-OBS-Kodo-R2-MinIO / Custom HTTP) -->
-  <section class="card block">
+  <section id="sec-cloud" class="card block">
     <div class="setting-row">
       <div>
         <div class="title-with-badge">
-          <h3>☁ 云盘账号与 NAS 远程存储 / 图床直连</h3>
+          <h3 class="heading-with-icon"><Icon name="cloud" size={15} /> 云盘账号与 NAS 远程存储 / 图床直连</h3>
           {#if uploadDraft.hasSecret}
             <span class="badge-free">密码 / 密钥已安全保存在系统钥匙串</span>
           {/if}
@@ -1645,7 +1679,7 @@
 
       {#if activeCloudPreset}
         <div class="preset-hint-banner">
-          <strong>💡 {activeCloudPreset.name} 配置说明：</strong>
+          <strong class="storage-label"><Icon name="info" size={13} /> {activeCloudPreset.name} 配置说明：</strong>
           <span>{activeCloudPreset.hint}</span>
         </div>
       {/if}
@@ -1936,7 +1970,8 @@
             aria-label="保存云盘账号与 NAS 配置及密钥"
             onclick={() => handleSaveUpload(false)}
           >
-            {savingUploadConfig ? '正在保存…' : '💾 保存云盘 / NAS 配置'}
+            <Icon name={savingUploadConfig ? 'loader' : 'save'} size={13} />
+            {savingUploadConfig ? '正在保存…' : '保存云盘 / NAS 配置'}
           </button>
         {/if}
         {#if onTestUploadConfig}
@@ -1947,7 +1982,8 @@
             aria-label="测试云盘或 NAS 连接是否通畅"
             onclick={handleTestUpload}
           >
-            {testingUploadConfig ? '测试连接中…' : '🧪 测试连接'}
+            <Icon name={testingUploadConfig ? 'loader' : 'refresh'} size={13} />
+            {testingUploadConfig ? '测试连接中…' : '测试连接'}
           </button>
         {/if}
         {#if onSyncCloudNas}
@@ -1958,7 +1994,8 @@
             aria-label="立即将本地图片、视频与剪贴板增量同步到云盘或 NAS"
             onclick={handleSyncNow}
           >
-            {syncingCloudNas ? '正在增量同步…' : '☁ 立即增量同步'}
+            <Icon name={syncingCloudNas ? 'loader' : 'cloud'} size={13} />
+            {syncingCloudNas ? '正在增量同步…' : '立即增量同步'}
           </button>
         {/if}
         {#if onPullCloudClipboard && uploadDraft.provider !== 'custom_http'}
@@ -1969,7 +2006,8 @@
             aria-label="从云盘或 NAS 拉取并合并剪贴板历史记录"
             onclick={handlePullClipboardNow}
           >
-            {pullingCloudClipboard ? '拉取合并中…' : '⬇ 拉取云端剪贴板'}
+            <Icon name={pullingCloudClipboard ? 'loader' : 'download'} size={13} />
+            {pullingCloudClipboard ? '拉取合并中…' : '拉取云端剪贴板'}
           </button>
         {/if}
       </div>
@@ -2126,7 +2164,8 @@
             aria-label="保存屏幕原位翻译配置与密钥"
             onclick={() => handleSaveTranslation(false)}
           >
-            {savingTranslationConfig ? '正在保存…' : '💾 保存翻译配置'}
+            <Icon name={savingTranslationConfig ? 'loader' : 'save'} size={13} />
+          {savingTranslationConfig ? '正在保存…' : '保存翻译配置'}
           </button>
         {/if}
         {#if onTestTranslationConfig}
@@ -2145,8 +2184,8 @@
   </section>
 
   <!-- Native Recording Defaults -->
-  <section class="card block">
-    <h3>原生硬件录屏与 GIF 预设</h3>
+  <section id="sec-recording" class="card block">
+    <h3 class="heading-with-icon"><Icon name="video" size={15} /> 原生硬件录屏与 GIF 预设</h3>
 
     <div class="setting-row">
       <div>
@@ -2479,10 +2518,10 @@
   </section>
 
   <!-- Global Hotkeys -->
-  <section class="card block">
+  <section id="sec-hotkeys" class="card block">
     <div class="setting-row">
       <div>
-        <h3>全局快捷键</h3>
+        <h3 class="heading-with-icon"><Icon name="keyboard" size={15} /> 全局快捷键</h3>
         <p>在任意软件界面一键触发；如与其他应用冲突会显示提醒</p>
       </div>
       <button
@@ -2575,8 +2614,8 @@
   </section>
 
   <!-- About, Support, Updates & Privacy Withdrawal -->
-  <section class="card block">
-    <h3>关于 {APP_DISPLAY_NAME} 与合规支持</h3>
+  <section id="sec-about" class="card block">
+    <h3 class="heading-with-icon"><Icon name="info" size={15} /> 关于 {APP_DISPLAY_NAME} 与合规支持</h3>
 
     <div class="about-grid">
       <div><span class="muted">应用版本</span><strong class="mono">v{APP_VERSION} ({APP_IDENTIFIER})</strong></div>
@@ -2746,27 +2785,54 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 15px;
-    max-width: 1040px;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
-  h2 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
+  .settings-jump-nav {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    padding: 7px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-glass);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+  }
+
+  .jump-pill {
+    height: 26px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    background: var(--bg-input);
+    border: 1px solid transparent;
+  }
+
+  .jump-pill:hover {
+    color: var(--brand-text);
+    background: var(--brand-soft);
+    border-color: var(--brand-ring);
+  }
+
+  .target-pill-inner,
+  .storage-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
   }
 
   h3 {
     margin: 0;
     font-size: 14.5px;
     font-weight: 700;
-  }
-
-  .subtitle {
-    margin: 3px 0 0;
-    font-size: 12px;
-    color: var(--text-muted);
   }
 
   .block {

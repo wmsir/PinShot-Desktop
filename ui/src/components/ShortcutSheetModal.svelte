@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
   import { DEFAULT_HOTKEYS, type HotkeyBinding } from '../lib/types';
 
@@ -89,17 +90,17 @@
 
 <svelte:window onkeydown={handleKeyDown} />
 
-<div class="scrim" role="dialog" aria-modal="true" aria-label="快捷键速查表">
-  <div class="modal card">
+<div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="快捷键速查表">
+  <div class="modal studio-modal-card">
     <div class="header">
-      <h2>快捷键速查表</h2>
+      <h2 class="modal-title"><Icon name="keyboard" size={16} /> 快捷键速查表</h2>
       <button
         type="button"
-        class="btn btn-sm btn-secondary"
+        class="btn-icon"
         aria-label="关闭快捷键速查表"
         onclick={onClose}
       >
-        ✕ 关闭
+        <Icon name="x" size={15} />
       </button>
     </div>
 
@@ -109,7 +110,7 @@
           <h3>{sec.title}</h3>
           {#each sec.items as [keys, label]}
             <div class="row">
-              <kbd class="mono">{keys}</kbd>
+              <kbd class="studio-kbd">{keys}</kbd>
               <span>{label}</span>
             </div>
           {/each}
@@ -121,39 +122,35 @@
 
 <style>
   .scrim {
-    position: fixed;
-    inset: 0;
     z-index: 80;
-    background: var(--bg-modal-scrim);
-    backdrop-filter: blur(6px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
   }
 
   .modal {
     width: 100%;
-    max-width: 720px;
+    max-width: 740px;
     max-height: 85vh;
     padding: 20px 22px;
     display: flex;
     flex-direction: column;
     gap: 14px;
     overflow: hidden;
-    box-shadow: var(--shadow-lg);
   }
 
   .header {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
-  h2 {
+  .modal-title {
     margin: 0;
     font-size: 16px;
     font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .grid {

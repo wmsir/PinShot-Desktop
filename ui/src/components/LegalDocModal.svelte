@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import Icon from './Icon.svelte';
   import { copyTextToClipboard } from '../lib/api';
   import { LEGAL_DOCS, type LegalDocTab } from '../lib/legalDocs';
   import { DEVELOPER_LEGAL_ENTITY, SUPPORT_EMAIL } from '../lib/types';
@@ -77,7 +78,7 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
-  class="legal-scrim"
+  class="legal-scrim studio-modal-scrim"
   role="dialog"
   aria-modal="true"
   tabindex="-1"
@@ -86,7 +87,7 @@
     if (e.target === e.currentTarget) onClose();
   }}
 >
-  <div class="legal-modal card">
+  <div class="legal-modal studio-modal-card">
     <!-- Fixed Header -->
     <div class="lm-header">
       <div class="lm-head-top">
@@ -99,11 +100,11 @@
 
         <button
           type="button"
-          class="btn btn-sm btn-secondary"
+          class="btn-icon"
           aria-label="关闭内置法律条款阅读器"
           onclick={onClose}
         >
-          ✕ 关闭
+          <Icon name="x" size={15} />
         </button>
       </div>
 
@@ -118,7 +119,8 @@
             aria-label="查看瞬贴 PinShot 隐私政策与双清单"
             onclick={() => switchTab('privacy')}
           >
-            🛡 隐私政策与双清单
+            <Icon name="shield-check" size={13} />
+            隐私政策与双清单
           </button>
           <button
             type="button"
@@ -129,7 +131,8 @@
             aria-label="查看瞬贴 PinShot 用户服务协议"
             onclick={() => switchTab('terms')}
           >
-            📄 用户服务协议
+            <Icon name="file-text" size={13} />
+            用户服务协议
           </button>
         </div>
       </div>
@@ -230,7 +233,8 @@
           aria-label="复制官方客服与隐私保护邮箱"
           onclick={handleCopyEmail}
         >
-          📋 复制邮箱
+          <Icon name="copy" size={13} />
+          复制邮箱
         </button>
         <button
           type="button"
@@ -247,25 +251,13 @@
 
 <style>
   .legal-scrim {
-    position: fixed;
-    inset: 0;
     z-index: 120;
-    background: var(--bg-modal-scrim);
-    backdrop-filter: blur(6px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 18px;
   }
 
   .legal-modal {
     width: 100%;
     max-width: 820px;
     max-height: 86vh;
-    background: var(--bg-card);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-lg);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -323,6 +315,9 @@
   }
 
   .lm-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     height: 30px;
     padding: 0 14px;
     border-radius: var(--radius-sm);

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     cancelScrollCapture,
     finishScrollCapture,
@@ -155,7 +156,7 @@
       aria-label="取消并退出滚动长截图"
       onclick={handleCancel}
     >
-      ✕
+      <Icon name="x" size={13} />
     </button>
   </div>
 
@@ -198,7 +199,8 @@
       aria-label={progress.autoScrollActive ? '暂停自动滚轮滚动，切换手动滚动' : '开启自动滚轮滚动'}
       onclick={handleToggleAuto}
     >
-      {progress.autoScrollActive ? '⏸ 暂停自动滚轮' : '▶ 自动滚轮'}
+      <Icon name={progress.autoScrollActive ? 'pause' : 'play'} size={12} />
+      {progress.autoScrollActive ? '暂停自动滚轮' : '自动滚轮'}
     </button>
 
     <div class="finish-row">
@@ -209,6 +211,7 @@
         aria-label="完成拼接并进入标注画布"
         onclick={() => handleFinish('annotate')}
       >
+        <Icon name="edit" size={12} />
         标注
       </button>
       <button
@@ -218,7 +221,8 @@
         aria-label="完成拼接并置顶贴图"
         onclick={() => handleFinish('pin')}
       >
-        📌 贴图
+        <Icon name="pin" size={12} />
+        贴图
       </button>
       <button
         type="button"
@@ -228,7 +232,8 @@
         title="完成并复制 (Enter)"
         onclick={() => handleFinish('copy')}
       >
-        📋 复制
+        <Icon name="copy" size={12} />
+        复制
       </button>
       <button
         type="button"
@@ -237,7 +242,8 @@
         aria-label="完成拼接并保存长截图"
         onclick={() => handleFinish('save')}
       >
-        💾 保存长图
+        <Icon name="save" size={12} />
+        保存长图
       </button>
     </div>
   </div>
@@ -246,7 +252,7 @@
 <style>
   :global(html),
   :global(body) {
-    background: #0f172a;
+    background: var(--hud-surface);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -256,13 +262,13 @@
     width: 100%;
     height: 100%;
     padding: 12px 14px;
-    border-radius: 10px;
-    background: #0f172a;
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: var(--radius-md);
+    background: var(--hud-surface);
+    border: 1px solid var(--hud-border);
     display: flex;
     flex-direction: column;
     gap: 8px;
-    color: #f8fafc;
+    color: var(--text-on-hud);
     box-sizing: border-box;
   }
 
@@ -288,10 +294,13 @@
   }
 
   .close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 24px;
     height: 24px;
     border-radius: 6px;
-    color: #cbd5e1;
+    color: var(--text-hud-muted);
   }
 
   .close-btn:hover {
@@ -367,13 +376,17 @@
   }
 
   .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     height: 30px;
     padding: 0 10px;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     font-size: 12px;
     font-weight: 600;
-    color: #f8fafc;
-    background: rgba(255, 255, 255, 0.14);
+    color: var(--text-on-hud);
+    background: var(--bg-hud-hover);
   }
 
   .hud-btn:hover:not(:disabled) {

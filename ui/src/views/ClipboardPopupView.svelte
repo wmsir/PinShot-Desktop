@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     addItemToSplitDock,
     anonymizeTextWithVault,
@@ -312,7 +313,7 @@
 <div class="popup-shell" role="dialog" aria-label="瞬贴 PinShot 快速剪贴板面板">
   <header class="popup-head" role="presentation" onmousedown={startWindowDragFromEvent}>
     <div class="head-title">
-      <span class="head-icon">📋</span>
+      <span class="head-icon"><Icon name="clipboard" size={14} /></span>
       <strong>剪贴板历史</strong>
       <span class="head-count mono">{status.totalItems}</span>
     </div>
@@ -324,7 +325,8 @@
         aria-label="离线脱敏当前剪贴板文本"
         onclick={handleQuickVaultAnonymize}
       >
-        🛡️脱敏
+        <Icon name="shield-check" size={12} />
+        脱敏
       </button>
       {#if vaultCount > 0}
         <button
@@ -334,7 +336,8 @@
           aria-label="还原剪贴板中的脱敏占位符"
           onclick={handleQuickVaultRestore}
         >
-          🔓还原({vaultCount})
+          <Icon name="unlock" size={12} />
+          还原({vaultCount})
         </button>
       {/if}
       <button
@@ -358,7 +361,8 @@
             await closeClipboardPopup();
           }}
         >
-          ⚡ 出队
+          <Icon name="zap" size={11} />
+          出队
         </button>
       {/if}
       <button
@@ -369,7 +373,8 @@
         aria-label={status.paused ? '恢复剪贴板自动记录' : '暂停剪贴板自动记录'}
         onclick={() => setClipboardPaused(!status.paused).then((st) => (status = st))}
       >
-        {status.paused ? '▶ 恢复' : '⏸ 暂停'}
+        <Icon name={status.paused ? 'play' : 'pause'} size={11} />
+        {status.paused ? '恢复' : '暂停'}
       </button>
       <button
         type="button"
@@ -390,7 +395,7 @@
         aria-label="关闭快速剪贴板面板"
         onclick={() => closeClipboardPopup()}
       >
-        ✕
+        <Icon name="x" size={13} />
       </button>
     </div>
   </header>
@@ -474,7 +479,7 @@
                 <span class="tag-src">{entry.sourceApp}</span>
               {/if}
               {#if entry.isSensitive}
-                <span class="tag-sens">🔒 {entry.sensitiveLabel || '敏感'}</span>
+                <span class="tag-sens"><Icon name="lock" size={10} /> {entry.sensitiveLabel || '敏感'}</span>
               {/if}
               {#if entry.note}
                 <span class="row-note">{entry.note}</span>
@@ -493,7 +498,7 @@
                 void handleEnqueue(entry);
               }}
             >
-              +队
+              <Icon name="layers" size={12} />
             </button>
             {#if entry.kind !== 'image'}
               <button
@@ -506,7 +511,7 @@
                   void handleSendToTeleprompter(entry);
                 }}
               >
-                🎬
+                <Icon name="teleprompter" size={12} />
               </button>
             {/if}
             <button
@@ -519,7 +524,7 @@
                 void handleSendToSplitDock(entry);
               }}
             >
-              ◫
+              <Icon name="split" size={12} />
             </button>
             {#if entry.kind === 'image'}
               <button
@@ -532,7 +537,7 @@
                   void handleCompareEntry(entry);
                 }}
               >
-                ⇄
+                <Icon name="compare" size={12} />
               </button>
             {/if}
             <button
@@ -545,7 +550,7 @@
                 void handlePinEntry(entry);
               }}
             >
-              📌
+              <Icon name="pin" size={12} />
             </button>
             <button
               type="button"
@@ -558,7 +563,7 @@
                 void handleToggleStar(entry);
               }}
             >
-              {entry.pinned ? '★' : '☆'}
+              <Icon name="star" size={12} />
             </button>
             <button
               type="button"
@@ -570,7 +575,7 @@
                 void handleDelete(entry);
               }}
             >
-              ✕
+              <Icon name="x" size={12} />
             </button>
           </div>
         </div>
@@ -595,11 +600,11 @@
   .popup-shell {
     width: 100%;
     height: 100%;
-    background: #0f172a;
-    color: #f8fafc;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
     display: flex;
     flex-direction: column;
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    border: 1px solid var(--border-strong);
     overflow: hidden;
   }
 
@@ -608,8 +613,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: rgba(30, 41, 59, 0.9);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-subtle);
     cursor: grab;
   }
 
@@ -620,12 +625,19 @@
     font-size: 13px;
   }
 
+  .head-icon {
+    color: var(--brand-text);
+    display: inline-flex;
+    align-items: center;
+  }
+
   .head-count {
-    padding: 1px 6px;
-    border-radius: 99px;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
     font-size: 11px;
-    background: rgba(56, 189, 248, 0.2);
-    color: #7dd3fc;
+    font-weight: 600;
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .head-btns {
@@ -635,36 +647,54 @@
   }
 
   .mini-btn {
-    height: 24px;
+    height: 25px;
     padding: 0 8px;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     font-size: 11px;
     font-weight: 600;
-    color: #e2e8f0;
-    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-secondary);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .mini-btn:hover {
-    background: rgba(255, 255, 255, 0.2);
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .mini-btn.warn {
-    background: rgba(245, 158, 11, 0.28);
-    color: #fde68a;
+    background: var(--status-warning-bg);
+    border-color: color-mix(in srgb, var(--status-warning) 35%, transparent);
+    color: var(--status-warning);
   }
 
   .mini-btn.queue-on {
-    background: rgba(16, 185, 129, 0.28);
-    color: #6ee7b7;
+    background: var(--status-success-bg);
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+    color: var(--status-success);
   }
 
   .mini-btn.pop-btn {
-    background: #2563eb;
-    color: #ffffff;
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-on-brand);
   }
 
   .mini-btn.close {
-    color: #fca5a5;
+    width: 25px;
+    padding: 0;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .mini-btn.close:hover {
+    background: var(--status-danger-bg);
+    border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+    color: var(--status-danger);
   }
 
   .search-row {
@@ -672,53 +702,63 @@
     display: flex;
     flex-direction: column;
     gap: 7px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .popup-search {
     width: 100%;
     height: 34px;
-    padding: 0 10px;
-    border-radius: 7px;
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    background: #1e293b;
-    color: #f8fafc;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
     font-size: 12.5px;
   }
 
-  .popup-search:focus {
+  .popup-search:focus,
+  .popup-search:focus-visible {
     outline: none;
-    border-color: #38bdf8;
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 3px var(--brand-ring);
   }
 
   .chips {
     display: flex;
-    gap: 4px;
+    gap: 5px;
     flex-wrap: wrap;
   }
 
   .f-chip {
-    height: 22px;
-    padding: 0 8px;
-    border-radius: 99px;
+    height: 23px;
+    padding: 0 9px;
+    border-radius: var(--radius-pill);
     font-size: 11px;
     font-weight: 600;
-    color: #cbd5e1;
-    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-secondary);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .f-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .f-chip.active {
-    background: #1d5ce0;
-    color: #ffffff;
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-on-brand);
   }
 
   .list-body {
     flex: 1;
     overflow-y: auto;
-    padding: 8px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
   .empty-state {
@@ -729,56 +769,62 @@
     text-align: center;
     padding: 24px;
     font-size: 12.5px;
-    color: #94a3b8;
+    color: var(--text-muted);
   }
 
   .row-item {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 9px;
-    border-radius: 8px;
-    background: rgba(30, 41, 59, 0.65);
-    border: 1px solid transparent;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .row-item:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
   }
 
   .row-item.selected {
-    background: rgba(29, 92, 224, 0.26);
-    border-color: rgba(56, 189, 248, 0.65);
+    background: var(--brand-soft);
+    border-color: color-mix(in srgb, var(--brand-primary) 50%, var(--border-subtle));
   }
 
   .row-item.pinned {
-    border-left: 3px solid #f59e0b;
+    border-color: color-mix(in srgb, var(--status-warning) 44%, var(--border-subtle));
   }
 
   .kind-pill {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
     font-size: 11px;
     font-weight: 700;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    background: rgba(56, 189, 248, 0.18);
-    color: #7dd3fc;
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .kind-pill.kind-image {
-    background: rgba(16, 185, 129, 0.22);
-    color: #6ee7b7;
+    background: var(--status-success-bg);
+    color: var(--status-success);
   }
 
   .kind-pill.kind-color {
-    background: rgba(168, 85, 247, 0.24);
-    color: #d8b4fe;
+    background: var(--pro-badge-bg);
+    color: var(--pro-badge-text);
   }
 
   .kind-pill.kind-code {
-    background: rgba(245, 158, 11, 0.22);
-    color: #fcd34d;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
   }
 
   .row-main {
@@ -792,7 +838,7 @@
   .row-text {
     font-size: 12.5px;
     line-height: 1.4;
-    color: #f1f5f9;
+    color: var(--text-primary);
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
@@ -803,7 +849,7 @@
 
   .row-note {
     font-size: 10.5px;
-    color: #93c5fd;
+    color: var(--brand-text);
   }
 
   .row-sub-tags {
@@ -815,27 +861,31 @@
   }
 
   .tag-src {
-    font-size: 9.5px;
-    padding: 0 5px;
-    border-radius: 4px;
-    background: rgba(148, 163, 184, 0.18);
-    color: #cbd5e1;
+    font-size: 10px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
   }
 
   .tag-ocr {
-    font-size: 9.5px;
-    padding: 0 5px;
-    border-radius: 4px;
-    background: rgba(56, 189, 248, 0.18);
-    color: #7dd3fc;
+    font-size: 10px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .tag-sens {
-    font-size: 9.5px;
-    padding: 0 5px;
-    border-radius: 4px;
-    background: rgba(239, 68, 68, 0.25);
-    color: #fca5a5;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
   }
 
   .row-img-meta {
@@ -854,13 +904,13 @@
     width: 56px;
     height: 36px;
     object-fit: cover;
-    border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
   }
 
   .row-meta {
     font-size: 11px;
-    color: #94a3b8;
+    color: var(--text-muted);
   }
 
   .row-color {
@@ -874,7 +924,7 @@
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 0.5);
+    border: 1px solid var(--border-strong);
   }
 
   .row-actions {
@@ -887,34 +937,39 @@
   .icon-act {
     width: 24px;
     height: 24px;
-    border-radius: 5px;
+    border-radius: var(--radius-xs);
     font-size: 12px;
-    color: #cbd5e1;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    background: var(--bg-input);
+    border: 1px solid transparent;
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
 
   .icon-act:hover {
-    background: rgba(255, 255, 255, 0.2);
-    color: #ffffff;
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .icon-act.starred {
-    color: #fbbf24;
+    color: var(--status-warning);
+    background: var(--status-warning-bg);
   }
 
   .icon-act.del:hover {
-    background: rgba(239, 68, 68, 0.35);
-    color: #fecaca;
+    background: var(--status-danger-bg);
+    border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+    color: var(--status-danger);
   }
 
   .popup-toast {
-    padding: 5px 12px;
-    background: #1d5ce0;
-    color: #ffffff;
+    padding: 6px 12px;
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
     font-size: 11.5px;
+    font-weight: 600;
     text-align: center;
   }
 
@@ -924,8 +979,8 @@
     align-items: center;
     justify-content: space-between;
     font-size: 10.5px;
-    color: #94a3b8;
-    background: rgba(15, 23, 42, 0.96);
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-muted);
+    background: var(--bg-card);
+    border-top: 1px solid var(--border-subtle);
   }
 </style>

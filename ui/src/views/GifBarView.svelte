@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import Icon from '../components/Icon.svelte';
   import {
     cancelGifRecording,
     getAppSettings,
@@ -150,7 +151,8 @@
       aria-label="停止录制并导出 GIF 动图"
       onclick={handleStop}
     >
-      {gifState.status === 'encoding' ? '编码中…' : '⏹ 保存 GIF'}
+      <Icon name={gifState.status === 'encoding' ? 'loader' : 'square'} size={11} />
+      {gifState.status === 'encoding' ? '编码中…' : '保存 GIF'}
     </button>
 
     <button
@@ -160,7 +162,7 @@
       aria-label="取消本次 GIF 动图录制"
       onclick={handleCancel}
     >
-      ✕
+      <Icon name="x" size={13} />
     </button>
   </div>
   {#if errorTip}
@@ -173,7 +175,7 @@
   :global(body) {
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -183,7 +185,8 @@
     position: relative;
     width: 100%;
     height: 100%;
-    background: #0f172a;
+    background: var(--hud-surface);
+    color: var(--text-on-hud);
     display: flex;
     align-items: stretch;
     justify-content: stretch;
@@ -201,7 +204,7 @@
     font-size: 11px;
     text-align: center;
     background: rgba(200, 30, 30, 0.94);
-    color: #ffffff;
+    color: var(--text-on-hud);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -218,8 +221,8 @@
     gap: 8px;
     padding: 0 12px;
     border-radius: 0;
-    background: linear-gradient(180deg, #162033 0%, #0f172a 100%);
-    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
+    border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
   }
@@ -257,13 +260,17 @@
   }
 
   .hud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
     height: 28px;
     padding: 0 10px;
-    border-radius: 99px;
+    border-radius: var(--radius-pill);
     font-size: 12px;
     font-weight: 600;
-    color: #ffffff;
-    background: rgba(255, 255, 255, 0.14);
+    color: var(--text-on-hud);
+    background: var(--bg-hud-hover);
   }
 
   .hud-btn.stop {

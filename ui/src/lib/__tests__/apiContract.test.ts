@@ -302,7 +302,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.6');
+    expect(APP_VERSION).toBe('1.8.7');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -513,5 +513,36 @@ describe('api.ts contract & UI compliance', () => {
     expect(winPlatformRs).toContain('disable_window_dwm_transitions');
     expect(winPlatformRs).toContain('flush_dwm_composition');
     expect(winPlatformRs).not.toContain('AttachThreadInput(');
+  });
+
+  it('enforces Refined Studio Precision UI consistency across main tabs, modals, and theme-aware tool windows', () => {
+    const tokensCss = readFileSync(resolve(__dirname, '../styles/tokens.css'), 'utf8');
+    expect(tokensCss).toContain('.studio-header');
+    expect(tokensCss).toContain('.studio-modal-card');
+    expect(tokensCss).toContain('.studio-kbd');
+    expect(tokensCss).toContain('--hud-surface:');
+    expect(tokensCss).toContain('prefers-reduced-motion: reduce');
+
+    const dashboardSrc = readFileSync(resolve(__dirname, '../../views/DashboardView.svelte'), 'utf8');
+    expect(dashboardSrc).toContain('PRIMARY_CARDS');
+    expect(dashboardSrc).toContain('STUDIO_CARDS');
+    expect(dashboardSrc).toContain('QUICK_CARDS');
+    expect(dashboardSrc).toContain('formatDisplayLabel');
+
+    // Theme-aware independent tool windows must rely on tokens.css rather than hardcoded dark-only root backgrounds
+    for (const rel of ['SplitDockView.svelte', 'SplitCompareView.svelte', 'ClipboardPopupView.svelte']) {
+      const src = readFileSync(resolve(__dirname, `../../views/${rel}`), 'utf8');
+      expect(src, `${rel} must use var(--bg-canvas)`).toContain('var(--bg-canvas)');
+      expect(src, `${rel} must not hardcode dark #0b1120 or #0f172a backgrounds`).not.toMatch(
+        /background\s*:\s*#(0b1120|0f172a|131c31)\b/i
+      );
+    }
+
+    // Floating HUD bars must set explicit foreground text color against dark HUD surface
+    for (const rel of ['RecorderBarView.svelte', 'GifBarView.svelte', 'SopBarView.svelte']) {
+      const src = readFileSync(resolve(__dirname, `../../views/${rel}`), 'utf8');
+      expect(src, `${rel} must use var(--hud-surface)`).toContain('var(--hud-surface)');
+      expect(src, `${rel} must set color: var(--text-on-hud)`).toContain('color: var(--text-on-hud)');
+    }
   });
 });

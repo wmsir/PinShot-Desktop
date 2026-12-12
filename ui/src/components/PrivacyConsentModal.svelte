@@ -10,8 +10,8 @@
   let { onAccept, onDecline, onOpenLegalDoc }: Props = $props();
 </script>
 
-<div class="scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 隐私与使用协议确认">
-  <div class="modal card">
+<div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 隐私与使用协议确认">
+  <div class="modal studio-modal-card">
     <div class="header">
       <div class="logo-dot">瞬</div>
       <div>
@@ -80,15 +80,7 @@
 
 <style>
   .scrim {
-    position: fixed;
-    inset: 0;
     z-index: 90;
-    background: var(--bg-modal-scrim);
-    backdrop-filter: blur(6px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
   }
 
   .modal {
@@ -98,7 +90,6 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    box-shadow: var(--shadow-lg);
   }
 
   .header {
@@ -108,13 +99,16 @@
   }
 
   .logo-dot {
-    width: 40px;
-    height: 40px;
-    border-radius: 10px;
-    background: var(--brand-primary);
-    color: #fff;
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-md);
+    background: linear-gradient(145deg, var(--brand-primary) 0%, var(--brand-hover) 100%);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.24),
+      0 3px 10px color-mix(in srgb, var(--brand-primary) 28%, transparent);
+    color: var(--text-on-brand);
     font-weight: 800;
-    font-size: 18px;
+    font-size: 17px;
     display: flex;
     align-items: center;
     justify-content: center;

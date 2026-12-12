@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import Icon from './Icon.svelte';
   import { thumbUrl } from '../lib/api';
   import {
     formatFileSize,
@@ -387,10 +388,10 @@
 </script>
 
 <div class="tab-wrap">
-  <div class="top-bar">
-    <div>
-      <h2>历史记录与图文操作手册</h2>
-      <p class="subtitle">
+  <header class="studio-header">
+    <div class="studio-header-main">
+      <h2 class="studio-header-title">历史记录与图文操作手册</h2>
+      <p class="studio-header-sub">
         共 {items.length} 条本地记录（支持最多 1,000 条） · 全部存储于您的本机目录
         {#if totalImageCount > 0}
           · 文字索引 <strong class="mono">{indexedImageCount}/{totalImageCount}</strong>
@@ -398,14 +399,15 @@
       </p>
     </div>
 
-    <div class="top-actions">
+    <div class="studio-header-actions">
       <button
         type="button"
         class="btn btn-secondary"
         aria-label="打开本地图片进行标注"
         onclick={onOpenLocalImage}
       >
-        📂 打开本地图片
+        <Icon name="folder" size={14} />
+        打开本地图片
       </button>
 
       {#if onBatchIndexOcr && totalImageCount > 0}
@@ -420,11 +422,14 @@
           onclick={onBatchIndexOcr}
         >
           {#if indexingOcr}
-            ⏳ 正在建立索引…
+            <Icon name="loader" size={13} />
+            正在建立索引…
           {:else if unindexedImageCount === 0}
-            ✓ 文字索引已就绪
+            <Icon name="check" size={13} />
+            文字索引已就绪
           {:else}
-            ⚡ 批量建立文字索引 ({unindexedImageCount})
+            <Icon name="zap" size={13} />
+            批量建立文字索引 ({unindexedImageCount})
           {/if}
           {#if !isPro}<span class="badge-pro">PRO</span>{/if}
         </button>
@@ -438,7 +443,8 @@
           aria-label="开启鼠标点击自动录制 SOP 步骤手册"
           onclick={onStartSopRecording}
         >
-          ● 点击自动录制 SOP
+          <Icon name="camera" size={13} />
+          点击自动录制 SOP
           {#if !isPro}<span class="badge-pro">PRO</span>{/if}
         </button>
       {/if}
@@ -451,7 +457,8 @@
         aria-label="切换多选模式：生成操作手册、多图拼图或导出 PDF"
         onclick={toggleStitchMode}
       >
-        📘 {stitchMode ? '退出多选模式' : '多图手册 / 拼图 / PDF'}
+        <Icon name="book-open" size={13} />
+        {stitchMode ? '退出多选模式' : '多图手册 / 拼图 / PDF'}
         {#if !isPro}<span class="badge-pro">PRO</span>{/if}
       </button>
 
@@ -466,7 +473,7 @@
         </button>
       {/if}
     </div>
-  </div>
+  </header>
 
   {#if stitchMode}
     <div class="stitch-bar card">
@@ -624,20 +631,21 @@
       {/each}
     </div>
 
-    <div class="search-wrap">
-      <input
-        type="search"
-        class="search-input"
-        bind:value={keyword}
-        placeholder="🔍 搜截图里的字、标题或内容…"
-        aria-label="搜索历史截图中的文字、标题或文件路径"
-      />
-      {#if keyword.trim().length > 0}
-        <span class="search-meta mono">
-          {searching ? '搜索中…' : `${displayEntries.length} 条命中`}
-        </span>
-      {/if}
-    </div>
+      <div class="search-wrap">
+        <span class="search-icon"><Icon name="search" size={14} /></span>
+        <input
+          type="search"
+          class="search-input"
+          bind:value={keyword}
+          placeholder="搜截图里的字、标题或内容…"
+          aria-label="搜索历史截图中的文字、标题或文件路径"
+        />
+        {#if keyword.trim().length > 0}
+          <span class="search-meta mono">
+            {searching ? '搜索中…' : `${displayEntries.length} 条命中`}
+          </span>
+        {/if}
+      </div>
   </div>
 
   {#if !isPro && keyword.trim().length > 0}
@@ -1024,39 +1032,31 @@
   .tab-wrap {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
-  .top-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  h2,
   h3 {
     margin: 0;
   }
 
-  h2 {
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
+  .search-wrap {
+    position: relative;
   }
 
-  .subtitle {
-    margin: 3px 0 0;
-    font-size: 12px;
+  .search-icon {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
     color: var(--text-muted);
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
   }
 
-  .top-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+  .search-wrap .search-input {
+    padding-left: 30px;
   }
 
   .stitch-bar {

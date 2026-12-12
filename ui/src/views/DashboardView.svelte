@@ -1659,6 +1659,11 @@
     }
   }
 
+  function formatDisplayLabel(d: DisplayTargetInfo): string {
+    const cleanName = (d.name || '显示器').replace(/\\\\\.\\/g, '').trim();
+    return `${cleanName} · ${d.widthPx}×${d.heightPx}`;
+  }
+
   function getShortcutBadge(action: HotkeyAction, fallback: string): string {
     const found = settings.hotkeys.find((hk) => hk.action === action);
     if (!found) return fallback;
@@ -1666,14 +1671,17 @@
     return formatShortcutForDisplay(found.shortcut || fallback);
   }
 
-  const LAUNCHPAD_CARDS = $derived<Array<{
+  interface LaunchCardSpec {
     id: string;
     icon: IconName;
     title: string;
     desc: string;
     kbd: string;
     pro: boolean;
-  }>>([
+    group: 'primary' | 'studio' | 'quick';
+  }
+
+  const LAUNCHPAD_CARDS = $derived<LaunchCardSpec[]>([
     {
       id: 'capture',
       icon: 'scissors',
@@ -1681,54 +1689,34 @@
       desc: '窗口吸附 · 1px 微调 · 免费马赛克与标尺',
       kbd: getShortcutBadge('capture', 'F1'),
       pro: false,
+      group: 'primary',
     },
     {
-      id: 'delay_capture',
-      icon: 'timer',
-      title: `延时截图 (${settings.defaultDelaySeconds || 3}秒)`,
-      desc: '倒计时自动冻结屏幕，轻松截取右键菜单与悬停弹窗',
-      kbd: getShortcutBadge('delay_capture', 'Ctrl+F1'),
-      pro: false,
+      id: 'record_full',
+      icon: 'video',
+      title: '全屏录屏',
+      desc: '零插件原生 H.264/H.265 高清硬件录制',
+      kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
+      pro: true,
+      group: 'primary',
     },
     {
-      id: 'clipboard_popup',
-      icon: 'clipboard',
-      title: '剪贴板历史',
-      desc: '拼音首字母与图内文字秒搜 · 敏感阅后即焚 · 队列粘贴',
-      kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
-      pro: false,
+      id: 'record_region',
+      icon: 'video-region',
+      title: '区域录屏',
+      desc: '拖拽框选任意区域 · 外置穿透边框不入画',
+      kbd: getShortcutBadge('record_region', 'Alt+Shift+R'),
+      pro: true,
+      group: 'primary',
     },
     {
-      id: 'teleprompter',
-      icon: 'teleprompter',
-      title: '录屏隐形提词器',
-      desc: '悬浮提词滚屏仅自己可见，系统底层过滤绝不录进视频',
-      kbd: getShortcutBadge('toggle_teleprompter', 'Ctrl+Shift+P'),
-      pro: false,
-    },
-    {
-      id: 'paste_stack_next',
-      icon: 'layers',
-      title: '队列粘贴下一条',
-      desc: '多字段连续复制后依次出队填表，告别反复切换窗口',
-      kbd: getShortcutBadge('paste_stack_next', 'Ctrl+Alt+V'),
-      pro: false,
-    },
-    {
-      id: 'repeat_last',
-      icon: 'repeat',
-      title: '重复上次选区',
-      desc: '一键复用上次框选坐标立即截取并复制',
-      kbd: getShortcutBadge('repeat_last_capture', 'Ctrl+Alt+R'),
-      pro: false,
-    },
-    {
-      id: 'open_image',
-      icon: 'image',
-      title: '打开本地图片',
-      desc: '载入 PNG/JPEG/WebP 直接标注与打码',
-      kbd: '支持拖放',
-      pro: false,
+      id: 'scroll',
+      icon: 'scroll-vertical',
+      title: '滚动长截图',
+      desc: '自动滚轮 + 手动兜底 · 剔除固定顶栏',
+      kbd: getShortcutBadge('scroll_capture', 'Ctrl+Shift+L'),
+      pro: true,
+      group: 'primary',
     },
     {
       id: 'pin_clipboard',
@@ -1737,6 +1725,79 @@
       desc: '图片或文字一键生成桌面置顶悬浮贴图',
       kbd: getShortcutBadge('pin_clipboard', 'F3'),
       pro: false,
+      group: 'studio',
+    },
+    {
+      id: 'split_dock',
+      icon: 'split',
+      title: '侧边分屏停靠栏',
+      desc: '单屏划出防遮挡参考区，写代码看图互不遮挡',
+      kbd: getShortcutBadge('toggle_split_dock', 'Ctrl+Shift+D'),
+      pro: false,
+      group: 'studio',
+    },
+    {
+      id: 'split_compare',
+      icon: 'compare',
+      title: '双图分屏 / 卷帘对比',
+      desc: '滑动卷帘、同步缩放与像素差异高亮走查',
+      kbd: '免费对比',
+      pro: false,
+      group: 'studio',
+    },
+    {
+      id: 'gif',
+      icon: 'film',
+      title: '区域 GIF 动图',
+      desc: '高画质自适应 256 色循环动图直接生成',
+      kbd: getShortcutBadge('gif_capture', 'Ctrl+Shift+G'),
+      pro: true,
+      group: 'studio',
+    },
+    {
+      id: 'ocr',
+      icon: 'scan-text',
+      title: '离线识字与表格/翻译',
+      desc: '双引擎离线识字 · 表格直转 Excel · 原位翻译',
+      kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
+      pro: true,
+      group: 'studio',
+    },
+    {
+      id: 'sop_record',
+      icon: 'book-open',
+      title: '点击自动 SOP 手册',
+      desc: '按流程点击自动抓图画红框，生成图文步骤手册',
+      kbd: '自动跟拍',
+      pro: true,
+      group: 'studio',
+    },
+    {
+      id: 'delay_capture',
+      icon: 'timer',
+      title: `延时截图 (${settings.defaultDelaySeconds || 3}秒)`,
+      desc: '倒计时自动冻结屏幕，轻松截取右键菜单与悬停弹窗',
+      kbd: getShortcutBadge('delay_capture', 'Ctrl+F1'),
+      pro: false,
+      group: 'quick',
+    },
+    {
+      id: 'repeat_last',
+      icon: 'repeat',
+      title: '重复上次选区',
+      desc: '一键复用上次框选坐标立即截取并复制',
+      kbd: getShortcutBadge('repeat_last_capture', 'Ctrl+Alt+R'),
+      pro: false,
+      group: 'quick',
+    },
+    {
+      id: 'clipboard_popup',
+      icon: 'clipboard',
+      title: '剪贴板快选',
+      desc: '拼音首字母与图内文字秒搜 · 敏感阅后即焚 · 队列粘贴',
+      kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
+      pro: false,
+      group: 'quick',
     },
     {
       id: 'eyedropper',
@@ -1745,6 +1806,7 @@
       desc: '丝滑放大镜取色 · 连续取色 · WCAG 对比度',
       kbd: getShortcutBadge('color_picker', 'Ctrl+Shift+C'),
       pro: false,
+      group: 'quick',
     },
     {
       id: 'qr',
@@ -1753,72 +1815,40 @@
       desc: '框选屏幕二维码 100% 离线解码网址与 Wi-Fi',
       kbd: getShortcutBadge('qr_scan', 'Ctrl+Shift+Q'),
       pro: false,
+      group: 'quick',
     },
     {
-      id: 'scroll',
-      icon: 'scroll-vertical',
-      title: '滚动长截图',
-      desc: '自动滚轮 + 手动兜底 · 自动剔除固定顶栏',
-      kbd: getShortcutBadge('scroll_capture', 'Ctrl+Shift+L'),
-      pro: true,
-    },
-    {
-      id: 'record_full',
-      icon: 'video',
-      title: '全屏录屏',
-      desc: '多屏切换 + 一键确认 · 零 FFmpeg 硬件 H.264/H.265 录制',
-      kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
-      pro: true,
-    },
-    {
-      id: 'record_region',
-      icon: 'video-region',
-      title: '区域录屏',
-      desc: '拖拽框选任意区域录制 · 外置穿透边框不入画面',
-      kbd: getShortcutBadge('record_region', 'Alt+Shift+R'),
-      pro: true,
-    },
-    {
-      id: 'gif',
-      icon: 'film',
-      title: '区域 GIF 动图',
-      desc: '高画质自适应 256 色 GIF 动图直接生成',
-      kbd: getShortcutBadge('gif_capture', 'Ctrl+Shift+G'),
-      pro: true,
-    },
-    {
-      id: 'ocr',
-      icon: 'scan-text',
-      title: '离线识字与表格/翻译',
-      desc: '双引擎离线识字 · 智能直转 Excel/JSON · 屏幕原位气泡翻译',
-      kbd: getShortcutBadge('ocr_capture', 'Ctrl+Shift+O'),
-      pro: true,
-    },
-    {
-      id: 'sop_record',
-      icon: 'book-open',
-      title: '点击自动 SOP 手册',
-      desc: '正常点一遍操作流程自动抓图画红框，一键生成 Markdown / 长图',
-      kbd: '自动跟拍',
-      pro: true,
-    },
-    {
-      id: 'split_dock',
-      icon: 'split',
-      title: '侧边分屏停靠栏',
-      desc: '单显示器划出防遮挡侧边参考区，最大化写代码/看网页互不遮挡',
-      kbd: getShortcutBadge('toggle_split_dock', 'Ctrl+Shift+D'),
+      id: 'teleprompter',
+      icon: 'teleprompter',
+      title: '录屏隐形提词器',
+      desc: '悬浮提词滚屏仅自己可见，系统底层过滤绝不录进视频',
+      kbd: getShortcutBadge('toggle_teleprompter', 'Ctrl+Shift+P'),
       pro: false,
+      group: 'quick',
     },
     {
-      id: 'split_compare',
-      icon: 'compare',
-      title: '双图分屏 / 卷帘对比',
-      desc: '滑动卷帘、左右同步缩放与像素差异高亮，一眼看清页面变动',
-      kbd: '免费对比',
+      id: 'paste_stack_next',
+      icon: 'layers',
+      title: '队列粘贴下一条',
+      desc: '多字段连续复制后依次出队填表，告别反复切换窗口',
+      kbd: getShortcutBadge('paste_stack_next', 'Ctrl+Alt+V'),
       pro: false,
+      group: 'quick',
+    },
+    {
+      id: 'open_image',
+      icon: 'image',
+      title: '打开本地图片',
+      desc: '载入 PNG/JPEG/WebP 直接标注与打码',
+      kbd: '支持拖放',
+      pro: false,
+      group: 'quick',
     },
   ]);
+
+  const PRIMARY_CARDS = $derived(LAUNCHPAD_CARDS.filter((c) => c.group === 'primary'));
+  const STUDIO_CARDS = $derived(LAUNCHPAD_CARDS.filter((c) => c.group === 'studio'));
+  const QUICK_CARDS = $derived(LAUNCHPAD_CARDS.filter((c) => c.group === 'quick'));
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: IconName; label: string }> = [
     { id: 'launchpad', icon: 'zap', label: '快速开始' },
@@ -1910,7 +1940,7 @@
           </span>
           <span class="account-pill-sub mono">
             {#if loggingInAccount}
-              请在浏览器完成授权
+              正在应用内验证登录…
             {:else if accountProfile.loggedIn || entitlement.accountLoggedIn}
               {entitlement.maxDevices > 0
                 ? `已绑 ${entitlement.boundDevicesCount}/${entitlement.maxDevices} 台`
@@ -1918,7 +1948,7 @@
                   ? 'Pro 已同步'
                   : '同步授权 / 管理设备'}
             {:else}
-              多端同步 · 换机解绑
+              应用内直连登录 · 多端同步
             {/if}
           </span>
         </div>
@@ -1998,34 +2028,51 @@
   <main class="content">
     {#if activeTab === 'launchpad'}
       <div class="launchpad">
-        <div class="hero-header">
-          <div>
+        <header class="studio-header">
+          <div class="studio-header-main">
             <div class="hero-title-row">
-              <h1>瞬贴 PinShot 桌面工作台</h1>
+              <h1 class="studio-header-title">瞬贴 PinShot 桌面工作台</h1>
               {#if entitlement.tier === 'pro_trial'}
                 <span class="trial-pill mono">试用中 · 剩余 {trialRemainingText}</span>
               {/if}
             </div>
-            <p class="subtitle">毫秒级预热截屏 · 独立无边框置顶贴图 · 零 FFmpeg 原生录屏 · 100% 本地离线</p>
+            <p class="studio-header-sub">毫秒级预热截屏 · 独立无边框置顶贴图 · 零插件原生录屏 · 本地离线处理</p>
           </div>
 
-          <button
-            type="button"
-            class="btn btn-primary"
-            aria-label="立即开始区域截图"
-            onclick={() => runQuickAction('capture')}
-          >
-            <Icon name="scissors" size={14} />
-            立即区域截图 (F1)
-          </button>
-        </div>
+          <div class="studio-header-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              aria-label="打开本地图片直接进入标注画布"
+              onclick={handlePickLocalImage}
+            >
+              <Icon name="upload" size={14} />
+              打开图片标注
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary"
+              aria-label="立即开始区域截图"
+              onclick={() => runQuickAction('capture')}
+            >
+              <Icon name="scissors" size={14} />
+              立即区域截图
+              <kbd class="btn-kbd mono">{getShortcutBadge('capture', 'F1')}</kbd>
+            </button>
+          </div>
+        </header>
 
         <!-- 1-Click 7-Day Full-Feature Free Experience Banner -->
         {#if trialEligible}
           <div class="card trial-banner">
-            <div class="trial-banner-text">
-              <strong>开启 {TRIAL_DURATION_DAYS} 天全功能免费体验（解锁录屏 / 长截图 / 离线识字 / 无限贴图 / 美化 / 拼图）</strong>
-              <span>免注册免绑卡一键激活全部专业功能，到期自动恢复免费版，绝不自动扣费。</span>
+            <div class="banner-lead">
+              <span class="banner-icon">
+                <Icon name="gift" size={16} />
+              </span>
+              <div class="trial-banner-text">
+                <strong>开启 {TRIAL_DURATION_DAYS} 天全功能免费体验（录屏 / 长截图 / 离线识字 / 无限贴图 / 美化 / 拼图）</strong>
+                <span>免注册免绑卡一键激活全部专业功能，到期自动恢复免费版，绝不自动扣费。</span>
+              </div>
             </div>
             <button
               type="button"
@@ -2035,7 +2082,7 @@
               onclick={handleStartTrial}
             >
               <Icon name="gift" size={14} />
-              {activatingLicense ? '激活中…' : `立即免费体验 ${TRIAL_DURATION_DAYS} 天`}
+              {activatingLicense ? '激活中…' : `免费体验 ${TRIAL_DURATION_DAYS} 天`}
             </button>
           </div>
         {/if}
@@ -2043,22 +2090,28 @@
         <!-- Gentle 5-Capture Rating Banner -->
         {#if showRatingBanner}
           <div class="card rating-banner">
-            <div>
-              <strong>已为您顺畅完成 {settings.completedCaptureCount} 次捕获！</strong>
-              <span>如果 瞬贴 PinShot 帮您提升了效率，欢迎反馈建议或分享给同事。</span>
+            <div class="banner-lead">
+              <span class="banner-icon subtle">
+                <Icon name="sparkles" size={15} />
+              </span>
+              <div class="rating-copy">
+                <strong>已为您顺畅完成 {settings.completedCaptureCount} 次捕获</strong>
+                <span>如果 瞬贴 PinShot 帮您提升了效率，欢迎反馈建议或分享给同事。</span>
+              </div>
             </div>
             <div class="rating-actions">
               <button
                 type="button"
-                class="btn btn-sm btn-primary"
+                class="btn btn-sm btn-soft"
                 aria-label="前往官网提交反馈与好评"
                 onclick={() => openExternalUrl(LANDING_PAGE_URL)}
               >
-                去官网支持 ↗
+                去官网支持
+                <Icon name="external-link" size={12} />
               </button>
               <button
                 type="button"
-                class="btn btn-sm btn-secondary"
+                class="btn btn-sm btn-ghost"
                 aria-label="关闭此满意度提醒"
                 onclick={async () => {
                   settings = await dismissRatingPrompt();
@@ -2070,116 +2123,191 @@
           </div>
         {/if}
 
-        <!-- Drag-and-Drop Local Image Zone -->
-        <div
-          class="drop-zone card"
-          class:active={dropActive}
-          role="button"
-          tabindex="0"
-          aria-label="拖入本地图片或点击打开文件进入标注画布"
-          ondragover={(e) => {
-            e.preventDefault();
-            dropActive = true;
-          }}
-          ondragleave={() => (dropActive = false)}
-          ondrop={(e) => {
-            e.preventDefault();
-            dropActive = false;
-            const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined;
-            if (file?.path) {
-              void handleOpenDroppedImage(file.path);
-            } else {
-              void handlePickLocalImage();
-            }
-          }}
-          onclick={handlePickLocalImage}
-          onkeydown={(e) => e.key === 'Enter' && handlePickLocalImage()}
-        >
-          <span class="drop-icon-tile">
-            <Icon name="upload" size={18} />
-          </span>
-          <div class="drop-text">
-            <strong>将本地图片拖放到此处，或点击打开 PNG / JPEG / WebP 直接标注与打码</strong>
-            <span>无需重新截屏即可使用 13 种高分标注、免费马赛克/模糊、一键美化与离线 OCR</span>
-          </div>
-          <span class="btn btn-sm btn-soft">选择图片</span>
-        </div>
-
-        <!-- Multi-Monitor Selector Bar -->
-        {#if displays.length > 0}
-          <div class="display-bar card">
-            <span class="bar-label">
-              <Icon name="monitor" size={13} />
-              目标屏幕
-            </span>
-            <div class="display-pills">
-              <button
-                type="button"
-                class="pill"
-                class:active={settings.selectedDisplayId < 0}
-                aria-label="自动跟随鼠标所在显示器"
-                onclick={() => handleSelectDisplay(-1)}
-              >
-                自动（跟随鼠标所在显示器）
-              </button>
-              {#each displays as d (d.displayId)}
+        <!-- Compact Context Row: Display Target + Local Drop Strip -->
+        <div class="context-strip">
+          {#if displays.length > 0}
+            <div class="display-bar card">
+              <span class="bar-label">
+                <Icon name="monitor" size={13} />
+                目标屏幕
+              </span>
+              <div class="display-pills">
                 <button
                   type="button"
                   class="pill"
-                  class:active={settings.selectedDisplayId === d.displayId}
-                  aria-label={`选择目标显示器 ${d.name}`}
-                  onclick={() => handleSelectDisplay(d.displayId)}
+                  class:active={settings.selectedDisplayId < 0}
+                  aria-label="自动跟随鼠标所在显示器"
+                  onclick={() => handleSelectDisplay(-1)}
                 >
-                  {d.name} ({d.widthPx}×{d.heightPx})
+                  自动跟随鼠标
                 </button>
-              {/each}
+                {#each displays as d (d.displayId)}
+                  <button
+                    type="button"
+                    class="pill"
+                    class:active={settings.selectedDisplayId === d.displayId}
+                    title={`${d.name} (${d.widthPx}×${d.heightPx})`}
+                    aria-label={`选择目标显示器 ${d.name}`}
+                    onclick={() => handleSelectDisplay(d.displayId)}
+                  >
+                    {formatDisplayLabel(d)}
+                  </button>
+                {/each}
+              </div>
+              <button
+                type="button"
+                class="btn-icon refresh-disp-btn"
+                title="刷新已连接的显示器列表"
+                aria-label="刷新已连接的显示器列表"
+                onclick={handleRefreshDisplays}
+              >
+                <Icon name="refresh" size={13} />
+              </button>
             </div>
-            <button
-              type="button"
-              class="btn btn-sm btn-secondary refresh-disp-btn"
-              aria-label="刷新已连接的显示器列表"
-              onclick={handleRefreshDisplays}
-            >
-              <Icon name="refresh" size={13} />
-              刷新屏幕
-            </button>
-          </div>
-        {/if}
+          {/if}
 
-        <!-- Launchpad Action Cards -->
-        <div class="cards-grid">
-          {#each LAUNCHPAD_CARDS as card (card.id)}
-            {@const isRepeatDisabled = card.id === 'repeat_last' && !hasSavedRegion}
-            <button
-              type="button"
-              class="launch-card card"
-              class:is-disabled={isRepeatDisabled}
-              disabled={isRepeatDisabled}
-              title={isRepeatDisabled ? '请先完成一次区域截图后再使用重复上次选区' : card.desc}
-              aria-label={`${card.title}：${card.desc}`}
-              onclick={() => runQuickAction(card.id)}
-            >
-              <div class="lc-top">
-                <span class="lc-icon-tile" class:pro-tile={card.pro}>
-                  <Icon name={card.icon} size={17} />
-                </span>
-                <div class="lc-badges">
-                  {#if card.id === 'repeat_last' && lastRegionBadge}
-                    <span class="badge-region mono">{lastRegionBadge}</span>
-                  {/if}
-                  {#if card.pro && !entitlement.isPro}
-                    <span class="badge-pro">PRO</span>
-                  {/if}
-                  <kbd class="mono">{card.kbd}</kbd>
-                </div>
-              </div>
-              <div class="lc-title">{card.title}</div>
-              <div class="lc-desc">
-                {isRepeatDisabled ? '完成首次区域截图后自动激活，一键复刻相同区域' : card.desc}
-              </div>
-            </button>
-          {/each}
+          <div
+            class="drop-zone card"
+            class:active={dropActive}
+            role="button"
+            tabindex="0"
+            aria-label="拖入本地图片或点击打开文件进入标注画布"
+            ondragover={(e) => {
+              e.preventDefault();
+              dropActive = true;
+            }}
+            ondragleave={() => (dropActive = false)}
+            ondrop={(e) => {
+              e.preventDefault();
+              dropActive = false;
+              const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined;
+              if (file?.path) {
+                void handleOpenDroppedImage(file.path);
+              } else {
+                void handlePickLocalImage();
+              }
+            }}
+            onclick={handlePickLocalImage}
+            onkeydown={(e) => e.key === 'Enter' && handlePickLocalImage()}
+          >
+            <span class="drop-icon-tile">
+              <Icon name="upload" size={15} />
+            </span>
+            <div class="drop-text">
+              <strong>拖入 PNG / JPEG / WebP 直接标注、打码或识字</strong>
+              <span>支持 13 种高分标注、免费马赛克与模糊、一键美化</span>
+            </div>
+            <span class="btn btn-sm btn-soft">选择图片</span>
+          </div>
         </div>
+
+        <!-- Tier 1: Core Capture Studio Cards -->
+        <section class="launch-section">
+          <div class="studio-section-head">
+            <h2 class="studio-section-title">
+              <span class="sec-icon"><Icon name="scissors" size={14} /></span>
+              核心捕获与录制
+            </h2>
+          </div>
+          <div class="primary-grid">
+            {#each PRIMARY_CARDS as card (card.id)}
+              <button
+                type="button"
+                class="launch-card launch-card-primary card"
+                class:is-hero={card.id === 'capture'}
+                title={card.desc}
+                aria-label={`${card.title}：${card.desc}`}
+                onclick={() => runQuickAction(card.id)}
+              >
+                <div class="lc-top">
+                  <span class="lc-icon-tile" class:hero-tile={card.id === 'capture'} class:pro-tile={card.pro}>
+                    <Icon name={card.icon} size={17} />
+                  </span>
+                  <div class="lc-badges">
+                    {#if card.pro && !entitlement.isPro}
+                      <span class="badge-pro">PRO</span>
+                    {/if}
+                    <kbd class="studio-kbd">{card.kbd}</kbd>
+                  </div>
+                </div>
+                <div class="lc-title">{card.title}</div>
+                <div class="lc-desc">{card.desc}</div>
+              </button>
+            {/each}
+          </div>
+        </section>
+
+        <!-- Tier 2: Pin, Compare, OCR & SOP Studio Tools -->
+        <section class="launch-section">
+          <div class="studio-section-head">
+            <h2 class="studio-section-title">
+              <span class="sec-icon"><Icon name="layers" size={14} /></span>
+              贴图、分屏对比与专业处理
+            </h2>
+          </div>
+          <div class="studio-grid">
+            {#each STUDIO_CARDS as card (card.id)}
+              <button
+                type="button"
+                class="launch-card card"
+                title={card.desc}
+                aria-label={`${card.title}：${card.desc}`}
+                onclick={() => runQuickAction(card.id)}
+              >
+                <div class="lc-top">
+                  <span class="lc-icon-tile" class:pro-tile={card.pro}>
+                    <Icon name={card.icon} size={16} />
+                  </span>
+                  <div class="lc-badges">
+                    {#if card.pro && !entitlement.isPro}
+                      <span class="badge-pro">PRO</span>
+                    {/if}
+                    <kbd class="studio-kbd">{card.kbd}</kbd>
+                  </div>
+                </div>
+                <div class="lc-title">{card.title}</div>
+                <div class="lc-desc">{card.desc}</div>
+              </button>
+            {/each}
+          </div>
+        </section>
+
+        <!-- Tier 3: Compact Quick Utility Strip -->
+        <section class="launch-section">
+          <div class="studio-section-head">
+            <h2 class="studio-section-title">
+              <span class="sec-icon"><Icon name="zap" size={14} /></span>
+              高频快捷工具
+            </h2>
+          </div>
+          <div class="quick-grid">
+            {#each QUICK_CARDS as card (card.id)}
+              {@const isRepeatDisabled = card.id === 'repeat_last' && !hasSavedRegion}
+              <button
+                type="button"
+                class="quick-tile card"
+                class:is-disabled={isRepeatDisabled}
+                disabled={isRepeatDisabled}
+                title={isRepeatDisabled ? '请先完成一次区域截图后再使用重复上次选区' : card.desc}
+                aria-label={`${card.title}：${card.desc}`}
+                onclick={() => runQuickAction(card.id)}
+              >
+                <span class="qt-icon">
+                  <Icon name={card.icon} size={15} />
+                </span>
+                <span class="qt-body">
+                  <span class="qt-title">{card.title}</span>
+                  {#if card.id === 'repeat_last' && lastRegionBadge}
+                    <span class="qt-sub mono">{lastRegionBadge}</span>
+                  {:else}
+                    <span class="qt-sub">{isRepeatDisabled ? '首次截图后激活' : card.desc}</span>
+                  {/if}
+                </span>
+                <kbd class="studio-kbd">{card.kbd}</kbd>
+              </button>
+            {/each}
+          </div>
+        </section>
 
         <!-- Active QR Decode Result Card -->
         {#if qrResult && qrResult.items.length > 0}
@@ -2244,7 +2372,11 @@
         <!-- 16-Color Swatch Studio -->
         <section class="card sub-panel">
           <div class="sub-head">
-            <h3>屏幕色板库 ({swatches.length}/16)</h3>
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="palette" size={14} /></span>
+              屏幕色板库
+              <span class="studio-count-pill">{swatches.length}/16</span>
+            </h3>
             <div class="swatch-tools">
               <button
                 type="button"
@@ -2252,7 +2384,8 @@
                 aria-label="立即启动屏幕像素取色器"
                 onclick={() => runQuickAction('eyedropper')}
               >
-                🎨 立即屏幕取色
+                <Icon name="palette" size={13} />
+                立即屏幕取色
               </button>
               <div class="seg-mini">
                 {#each SWATCH_FORMAT_OPTS as fmt (fmt.id)}
@@ -2328,7 +2461,7 @@
                     aria-label={`删除色板 ${sw.hex}`}
                     onclick={() => handleDeleteSwatch(sw.id)}
                   >
-                    ✕
+                    <Icon name="x" size={11} />
                   </button>
                 </div>
               {/each}
@@ -2384,7 +2517,8 @@
                     aria-label={`删除当前选中的色值 ${sw.hex}`}
                     onclick={() => handleDeleteSwatch(sw.id)}
                   >
-                    ✕ 删除
+                    <Icon name="trash" size={12} />
+                    删除
                   </button>
                 </div>
 
@@ -2413,7 +2547,11 @@
         <!-- Platform Permission Health Bar -->
         <section class="card sub-panel">
           <div class="sub-head">
-            <h3>系统环境与权限体检 ({permissions.platformName})</h3>
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="shield-check" size={14} /></span>
+              系统环境与权限体检
+              <span class="studio-count-pill">{permissions.platformName}</span>
+            </h3>
             {#if !permissions.screenCaptureGranted}
               <button
                 type="button"
@@ -3121,7 +3259,7 @@
   }
 
   .sidebar {
-    width: 228px;
+    width: var(--sidebar-width);
     flex-shrink: 0;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border-subtle);
@@ -3432,50 +3570,79 @@
     flex: 1;
     height: 100%;
     overflow-y: auto;
-    padding: 24px 28px;
+    padding: 22px 28px 32px;
   }
 
   .launchpad {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-width: 1040px;
+    gap: 18px;
+    max-width: var(--page-max-width);
   }
 
-  .hero-header {
+  .btn-kbd {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.18);
+    color: var(--text-on-brand);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+  }
+
+  .banner-lead {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    gap: 11px;
+    min-width: 0;
+    flex: 1;
   }
 
-  h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 800;
+  .banner-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-sm);
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
-  h3 {
-    margin: 0;
-    font-size: 14px;
-    font-weight: 700;
-  }
-
-  .subtitle {
-    margin: 3px 0 0;
-    font-size: 12.5px;
-    color: var(--text-muted);
+  .banner-icon.subtle {
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .rating-banner {
-    padding: 12px 15px;
+    padding: 11px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
-    border-color: var(--brand-primary);
+    background: var(--bg-card);
+    border-color: var(--border-subtle);
+  }
+
+  .rating-copy {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .rating-copy strong {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .rating-copy span {
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .hero-title-row {
@@ -3501,7 +3668,7 @@
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 30%, var(--border-subtle));
     background: var(--brand-soft);
   }
 
@@ -3522,7 +3689,7 @@
   }
 
   .trial-active-box {
-    border-color: var(--brand-primary);
+    border-color: color-mix(in srgb, var(--brand-primary) 38%, var(--border-subtle));
   }
 
   .refresh-disp-btn {
@@ -3530,23 +3697,27 @@
     flex-shrink: 0;
   }
 
-  .rating-banner span {
-    margin-left: 8px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
   .rating-actions {
     display: flex;
+    align-items: center;
     gap: 6px;
   }
 
+  .context-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
   .drop-zone {
-    padding: 14px 16px;
+    padding: 10px 14px;
     display: flex;
     align-items: center;
-    gap: 14px;
-    border: 1.5px dashed var(--border-strong);
+    gap: 12px;
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-surface-subtle);
+    border-radius: var(--radius-md);
+    box-shadow: none;
     cursor: pointer;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
@@ -3558,10 +3729,11 @@
   }
 
   .drop-icon-tile {
-    width: 38px;
-    height: 38px;
-    border-radius: 10px;
-    background: var(--brand-soft);
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     color: var(--brand-text);
     display: inline-flex;
     align-items: center;
@@ -3571,14 +3743,17 @@
 
   .drop-text {
     flex: 1;
+    min-width: 0;
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .drop-text strong {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 650;
+    color: var(--text-primary);
   }
 
   .drop-text span {
@@ -3587,11 +3762,12 @@
   }
 
   .display-bar {
-    padding: 10px 14px;
+    padding: 8px 12px;
     display: flex;
     align-items: center;
     gap: 10px;
     overflow-x: auto;
+    border-radius: var(--radius-md);
   }
 
   .bar-label {
@@ -3606,58 +3782,93 @@
 
   .display-pills {
     display: flex;
-    gap: 6px;
+    gap: 5px;
   }
 
   .pill {
-    height: 27px;
-    padding: 0 11px;
-    border-radius: 7px;
-    font-size: 12px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    font-size: 11.5px;
+    font-weight: 500;
     white-space: nowrap;
     background: var(--bg-input);
     color: var(--text-secondary);
+    border: 1px solid transparent;
+  }
+
+  .pill:hover:not(.active) {
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
   }
 
   .pill.active {
     background: var(--brand-primary);
-    color: #ffffff;
+    color: var(--text-on-brand);
     font-weight: 600;
   }
 
-  .cards-grid {
+  .launch-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .primary-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(238px, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
   }
 
+  .studio-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 11px;
+  }
+
+  .quick-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+    gap: 9px;
+  }
+
+  @media (max-width: 980px) {
+    .primary-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .studio-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
   .launch-card {
-    padding: 15px 16px;
+    padding: 14px 15px;
     text-align: left;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
+    border-radius: var(--radius-lg);
+  }
+
+  .launch-card-primary.is-hero {
+    border-color: color-mix(in srgb, var(--brand-primary) 34%, var(--border-subtle));
+    background: linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--brand-primary) 5%, var(--bg-card)) 0%,
+      var(--bg-card) 100%
+    );
   }
 
   .launch-card:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--brand-primary) 42%, var(--border-subtle));
     background: var(--bg-card-hover);
     box-shadow: var(--shadow-md);
-    transform: translateY(-2px);
+    transform: translateY(-1px);
   }
 
-  .launch-card.is-disabled {
-    opacity: 0.56;
+  .quick-tile.is-disabled {
+    opacity: 0.54;
     cursor: not-allowed;
-  }
-
-  .badge-region {
-    padding: 1px 6px;
-    border-radius: 5px;
-    font-size: 10px;
-    font-weight: 700;
-    background: var(--brand-soft);
-    color: var(--brand-text);
   }
 
   .lc-top {
@@ -3670,13 +3881,19 @@
   .lc-icon-tile {
     width: 34px;
     height: 34px;
-    border-radius: 9px;
+    border-radius: var(--radius-md);
     background: var(--bg-input);
     color: var(--brand-text);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+  }
+
+  .lc-icon-tile.hero-tile {
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--brand-primary) 26%, transparent);
   }
 
   .lc-icon-tile.pro-tile {
@@ -3690,25 +3907,75 @@
     gap: 5px;
   }
 
-  .lc-badges kbd {
-    padding: 2px 6px;
-    border-radius: 5px;
-    font-size: 10.5px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
   .lc-title {
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 700;
+    letter-spacing: -0.01em;
     color: var(--text-primary);
   }
 
   .lc-desc {
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--text-muted);
     line-height: 1.45;
+  }
+
+  .quick-tile {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    box-shadow: none;
+  }
+
+  .quick-tile:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--brand-primary) 38%, var(--border-subtle));
+    background: var(--bg-card-hover);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .qt-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .quick-tile:hover:not(:disabled) .qt-icon {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .qt-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .qt-title {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .qt-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .sub-panel {
@@ -3986,8 +4253,8 @@
 
   .shelf-drawer {
     position: fixed;
-    left: 244px;
-    right: 18px;
+    left: calc(var(--sidebar-width) + 16px);
+    right: 20px;
     bottom: 16px;
     z-index: 65;
     padding: 14px 16px;
