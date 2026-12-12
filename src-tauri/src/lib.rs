@@ -953,18 +953,23 @@ pub fn run() {
             app.on_menu_event(|handle, event| {
                 commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
             });
+            windows::configure_main_window_dwm(app.handle());
             let _ = windows::prewarm_overlay_window(app.handle());
+            // Stagger secondary HUD window pre-warming asynchronously OFF the Win32 UI thread:
+            // calling WebviewWindowBuilder::build() inside `run_on_main_thread` on Windows can
+            // freeze or deadlock WebView2's STA message loop during concurrent user interactions.
             let prewarm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-                let h = prewarm_handle.clone();
-                let _ = prewarm_handle.run_on_main_thread(move || {
-                    let _ = windows::prewarm_toast_window(&h);
-                    let _ = windows::prewarm_scroll_hud_window(&h);
-                    let _ = windows::prewarm_recording_border_window(&h);
-                    let _ = windows::prewarm_recorder_bar_window(&h);
-                    let _ = windows::prewarm_gif_bar_window(&h);
-                });
+                tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+                let _ = windows::prewarm_toast_window(&prewarm_handle);
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = windows::prewarm_scroll_hud_window(&prewarm_handle);
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = windows::prewarm_recording_border_window(&prewarm_handle);
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = windows::prewarm_recorder_bar_window(&prewarm_handle);
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let _ = windows::prewarm_gif_bar_window(&prewarm_handle);
             });
             commands::tools::spawn_background_ocr_worker(app.handle().clone());
             let _ = std::thread::Builder::new()
@@ -1362,6 +1367,8 @@ pub fn run() {
             commands::license::activate_license_online,
             commands::license::deactivate_device_license,
             commands::license::login_fwpt_account,
+            commands::license::login_fwpt_account_direct,
+            commands::license::register_fwpt_account_direct,
             commands::license::cancel_fwpt_account_login,
             commands::license::logout_fwpt_account,
             commands::license::get_fwpt_account_profile,

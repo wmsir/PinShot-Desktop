@@ -406,8 +406,13 @@ describe('api.ts contract & UI compliance', () => {
     const jargonRe = /Ed25519|PKCE|OneID|验签|租约/i;
     const paywallSrc = readFileSync(resolve(__dirname, '../../views/PaywallView.svelte'), 'utf8');
     const proTabSrc = readFileSync(resolve(__dirname, '../../components/ProMembershipTab.svelte'), 'utf8');
+    const loginModalSrc = readFileSync(
+      resolve(__dirname, '../../components/AccountLoginModal.svelte'),
+      'utf8'
+    );
     expect(paywallSrc, 'Jargon leaked in PaywallView.svelte').not.toMatch(jargonRe);
     expect(proTabSrc, 'Jargon leaked in ProMembershipTab.svelte').not.toMatch(jargonRe);
+    expect(loginModalSrc, 'Jargon leaked in AccountLoginModal.svelte').not.toMatch(jargonRe);
 
     for (const plan of COMMERCIAL_PLANS) {
       expect(plan.desc).not.toMatch(/Linux|Ed25519|租约|OneID/i);
@@ -422,5 +427,47 @@ describe('api.ts contract & UI compliance', () => {
       expect(portalSrc, 'Jargon leaked in index/pinshot.html').not.toMatch(jargonRe);
       expect(portalSrc, 'Linux leaked in index/pinshot.html').not.toMatch(/\bLinux\b/i);
     }
+  });
+
+  it('enforces Windows DWM anti-ghosting, main-thread deadlock guards, and direct in-app login contracts', () => {
+    const apiSrc = readFileSync(resolve(__dirname, '../api.ts'), 'utf8');
+    expect(apiSrc).toContain("'login_fwpt_account_direct'");
+    expect(apiSrc).toContain("'register_fwpt_account_direct'");
+
+    const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
+    expect(libRs).toContain('commands::license::login_fwpt_account_direct');
+    expect(libRs).toContain('commands::license::register_fwpt_account_direct');
+    expect(libRs).toContain('windows::configure_main_window_dwm');
+    expect(libRs).not.toContain('prewarm_handle.run_on_main_thread');
+
+    const clipboardRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/clipboard.rs'),
+      'utf8'
+    );
+    expect(clipboardRs).toMatch(/pub async fn open_clipboard_popup\b/);
+    expect(clipboardRs).toMatch(/pub async fn open_teleprompter_with_text\b/);
+
+    const captureRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/capture.rs'),
+      'utf8'
+    );
+    expect(captureRs).toMatch(/pub async fn focus_overlay_window\b/);
+    expect(captureRs).toContain('CaptureInFlightGuard');
+    expect(captureRs).toContain('hide_windows_for_screen_capture');
+    expect(captureRs).toContain('wait_for_compositor_after_hide');
+
+    const settingsRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/settings.rs'),
+      'utf8'
+    );
+    expect(settingsRs).toMatch(/pub async fn show_main_window\b/);
+
+    const winPlatformRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-platform/src/windows.rs'),
+      'utf8'
+    );
+    expect(winPlatformRs).toContain('disable_window_dwm_transitions');
+    expect(winPlatformRs).toContain('flush_dwm_composition');
+    expect(winPlatformRs).not.toContain('AttachThreadInput(');
   });
 });

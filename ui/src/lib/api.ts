@@ -1216,6 +1216,46 @@ export async function loginFwptAccount(): Promise<AccountEntitlementsSnapshot> {
   return invoke<AccountEntitlementsSnapshot>('login_fwpt_account');
 }
 
+export async function loginFwptAccountDirect(
+  account: string,
+  password: string
+): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('login_fwpt_account_direct', {
+    account,
+    password,
+  });
+}
+
+export async function registerFwptAccountDirect(
+  username: string,
+  password: string,
+  email?: string,
+  phone?: string
+): Promise<AccountEntitlementsSnapshot> {
+  if (!isTauriRuntime()) {
+    return {
+      profile: createDefaultFwptAccountProfile(),
+      licenses: [],
+      entitlement: createDefaultEntitlementStatus(),
+      syncedAt: Date.now(),
+    };
+  }
+  return invoke<AccountEntitlementsSnapshot>('register_fwpt_account_direct', {
+    username,
+    password,
+    email: email || null,
+    phone: phone || null,
+  });
+}
+
 export async function cancelFwptAccountLogin(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('cancel_fwpt_account_login');

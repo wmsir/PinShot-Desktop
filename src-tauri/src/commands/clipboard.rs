@@ -831,10 +831,13 @@ pub fn clear_clipboard_entries(
         state.persist_clipboard_entries(&guard);
         (count, paths, ids)
     };
+    let surviving_ids: std::collections::HashSet<String> = state
+        .clipboard_entries
+        .lock()
+        .map(|entries| entries.iter().map(|e| e.id.clone()).collect())
+        .unwrap_or_default();
     if let Ok(mut q) = state.clipboard_queue.lock() {
-        if let Ok(entries) = state.clipboard_entries.lock() {
-            q.retain(|id| entries.iter().any(|e| e.id == *id));
-        }
+        q.retain(|id| surviving_ids.contains(id));
     }
     for p in removed_paths {
         let _ = fs::remove_file(p);
@@ -847,7 +850,7 @@ pub fn clear_clipboard_entries(
 }
 
 #[tauri::command]
-pub fn open_clipboard_popup(app: AppHandle) -> Result<(), String> {
+pub async fn open_clipboard_popup(app: AppHandle) -> Result<(), String> {
     windows::open_clipboard_popup_window(&app)
 }
 
@@ -860,7 +863,7 @@ pub fn close_clipboard_popup(app: AppHandle) -> Result<(), String> {
 // ---------- Recording-Invisible Floating Teleprompter ----------
 
 #[tauri::command]
-pub fn open_teleprompter_with_text(
+pub async fn open_teleprompter_with_text(
     app: AppHandle,
     state: State<'_, AppState>,
     text: Option<String>,

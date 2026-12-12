@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::webview::Color;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
@@ -82,6 +82,27 @@ pub fn is_fullscreen_capture_region(region: RectArea, display: &DisplayTargetInf
         && region.width.saturating_add(8) >= display.width_px
         && region.height.saturating_add(8) >= display.height_px)
         || (region.width >= display.width_px && region.height >= display.height_px)
+}
+
+/// Disables OS DWM show/hide fade-out animations on `win` so hiding before screen capture
+/// completes instantaneously with zero translucent ghost shadow on Windows 10/11.
+pub fn disable_dwm_transitions(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        let _ = pinshot_platform::disable_window_dwm_transitions(hwnd.0 as isize);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
+/// Configures the `main` window at startup with DWM transitions disabled so it never leaves
+/// semi-transparent fade shadows during screenshots, color picking, or screen recording.
+pub fn configure_main_window_dwm(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        disable_dwm_transitions(&win);
+    }
 }
 
 /// Applies OS-native screen-capture exclusion to a window (`WDA_EXCLUDEFROMCAPTURE` on Windows,
@@ -500,7 +521,7 @@ pub fn prewarm_overlay_window(app: &AppHandle) -> Result<(), String> {
     if app.get_webview_window(WINDOW_OVERLAY).is_some() {
         return Ok(());
     }
-    WebviewWindowBuilder::new(
+    let win = WebviewWindowBuilder::new(
         app,
         WINDOW_OVERLAY,
         WebviewUrl::App("index.html?view=overlay".into()),
@@ -515,6 +536,7 @@ pub fn prewarm_overlay_window(app: &AppHandle) -> Result<(), String> {
     .visible(false)
     .build()
     .map_err(|e| format!("failed to pre-warm overlay window: {e}"))?;
+    disable_dwm_transitions(&win);
     Ok(())
 }
 
@@ -576,12 +598,11 @@ pub fn hide_overlay_window(app: &AppHandle) {
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
-        if app
+        disable_dwm_transitions(&win);
+        let should_exclude = app
             .try_state::<AppState>()
-            .is_some_and(|s| s.should_exclude_self_during_recording())
-        {
-            apply_window_capture_exclusion(&win, true);
-        }
+            .is_some_and(|s| s.should_exclude_self_during_recording());
+        apply_window_capture_exclusion(&win, should_exclude);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -590,7 +611,59 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        disable_dwm_transitions(&win);
         let _ = win.hide();
+    }
+}
+
+/// Hides all interactive PinShot UI chrome that could contaminate a desktop screenshot or
+/// recording (`main`, `overlay`, `clipboard-popup`, `toast`), disables Windows DWM fade-out
+/// animations, and temporarily marks opaque hidden windows with `WDA_EXCLUDEFROMCAPTURE` so
+/// zero ghost shadow ever leaks into captured frames. Returns `true` if any window was visible.
+pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
+    let mut any_visible = false;
+    for label in [
+        WINDOW_MAIN,
+        WINDOW_OVERLAY,
+        WINDOW_CLIPBOARD_POPUP,
+        WINDOW_TOAST,
+    ] {
+        if let Some(win) = app.get_webview_window(label) {
+            disable_dwm_transitions(&win);
+            let was_vis = win.is_visible().unwrap_or(false);
+            if was_vis {
+                any_visible = true;
+            }
+            if !is_transparent_webview_window(label) {
+                apply_window_capture_exclusion(&win, true);
+            }
+            let _ = win.hide();
+        }
+    }
+    any_visible
+}
+
+/// Waits for the OS desktop compositor to completely evict recently hidden PinShot windows
+/// before reading screen pixels. On Windows this executes 2× `DwmFlush()` off the async worker
+/// plus a short minimum settle floor so GPU/RDP drivers never capture mid-hide ghost frames.
+pub async fn wait_for_compositor_after_hide(any_hidden: bool) {
+    if !any_hidden {
+        return;
+    }
+    let started = Instant::now();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = tauri::async_runtime::spawn_blocking(pinshot_platform::flush_dwm_composition).await;
+        const MIN_SETTLE_MS: u64 = 75;
+        let elapsed = started.elapsed();
+        if elapsed < Duration::from_millis(MIN_SETTLE_MS) {
+            tokio::time::sleep(Duration::from_millis(MIN_SETTLE_MS) - elapsed).await;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = started;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
 }
 
@@ -620,9 +693,8 @@ pub fn open_pin_window(app: &AppHandle, meta: &PinWindowMeta) -> Result<WebviewW
         .build()
         .map_err(|e| format!("failed to create pin window '{}': {e}", meta.window_label))?;
 
-    if exclude_self {
-        apply_window_capture_exclusion(&win, true);
-    }
+    disable_dwm_transitions(&win);
+    apply_window_capture_exclusion(&win, exclude_self);
     let _ = win.set_size(PhysicalSize::new(meta.width.max(44), meta.height.max(32)));
     let _ = win.set_position(PhysicalPosition::new(meta.x, meta.y));
     if meta.click_through {
@@ -790,9 +862,8 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("failed to create clipboard popup window: {e}"))?
     };
 
-    if exclude_self {
-        apply_window_capture_exclusion(&win, true);
-    }
+    disable_dwm_transitions(&win);
+    apply_window_capture_exclusion(&win, exclude_self);
 
     let mut positioned = false;
     if let Some((cx, cy)) = pinshot_platform::get_cursor_position_physical() {
@@ -1015,6 +1086,7 @@ pub fn open_or_focus_tool_window(
     let win = builder
         .build()
         .map_err(|e| format!("failed to open tool window '{label}': {e}"))?;
+    disable_dwm_transitions(&win);
     if should_exclude {
         apply_window_capture_exclusion(&win, true);
     }
@@ -1493,6 +1565,7 @@ pub fn prewarm_toast_window(app: &AppHandle) -> Result<(), String> {
     .build()
     .map_err(|e| format!("failed to pre-warm toast window: {e}"))?;
     let _ = win.set_ignore_cursor_events(true);
+    disable_dwm_transitions(&win);
     apply_window_capture_exclusion(&win, true);
     Ok(())
 }

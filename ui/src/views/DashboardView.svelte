@@ -68,7 +68,9 @@
     listPins,
     listStagingShelf,
     loginFwptAccount,
+    loginFwptAccountDirect,
     logoutFwptAccount,
+    registerFwptAccountDirect,
     mergeCopyClipboardEntries,
     openClipboardPopup,
     openExternalUrl,
@@ -289,6 +291,7 @@
   let activatingLicense = $state(false);
   let accountProfile = $state<FwptAccountProfile>(createDefaultFwptAccountProfile());
   let accountSnapshot = $state<AccountEntitlementsSnapshot | null>(null);
+  let loginModalSignal = $state(0);
   let syncingAccount = $state(false);
   let loggingInAccount = $state(false);
   let refreshingLease = $state(false);
@@ -1252,10 +1255,57 @@
     }
   }
 
+  async function handleLoginAccountDirect(
+    account: string,
+    password: string
+  ): Promise<AccountEntitlementsSnapshot> {
+    loggingInAccount = true;
+    syncingAccount = true;
+    try {
+      const snap = await loginFwptAccountDirect(account, password);
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify(
+        snap.message ||
+          (snap.entitlement.isPro
+            ? `已登录 ${snap.profile.name || 'FWPT 账号'}，专业版多端授权已同步生效`
+            : `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权`)
+      );
+      return snap;
+    } finally {
+      loggingInAccount = false;
+      syncingAccount = false;
+    }
+  }
+
+  async function handleRegisterAccountDirect(
+    username: string,
+    password: string,
+    email?: string,
+    phone?: string
+  ): Promise<AccountEntitlementsSnapshot> {
+    loggingInAccount = true;
+    syncingAccount = true;
+    try {
+      const snap = await registerFwptAccountDirect(username, password, email, phone);
+      accountSnapshot = snap;
+      accountProfile = snap.profile;
+      entitlement = snap.entitlement;
+      funnelMetrics = await getLocalFunnelMetrics();
+      notify(`已注册并登录 ${snap.profile.name || username}，FWPT 多端账号已就绪`);
+      return snap;
+    } finally {
+      loggingInAccount = false;
+      syncingAccount = false;
+    }
+  }
+
   function handleSidebarAccountClick(): void {
     activeTab = 'pro';
     if (!accountProfile.loggedIn && !entitlement.accountLoggedIn && !loggingInAccount) {
-      void handleLoginAccount();
+      loginModalSignal += 1;
     }
   }
 
@@ -2756,6 +2806,9 @@
         onActivateLicenseOnline={handleActivateLicenseOnline}
         onDeactivateLicense={handleDeactivateLicense}
         onLoginAccount={handleLoginAccount}
+        onLoginAccountDirect={handleLoginAccountDirect}
+        onRegisterAccountDirect={handleRegisterAccountDirect}
+        openLoginModalSignal={loginModalSignal}
         onCancelLoginAccount={handleCancelLoginAccount}
         onLogoutAccount={handleLogoutAccount}
         onSyncAccount={handleSyncAccount}

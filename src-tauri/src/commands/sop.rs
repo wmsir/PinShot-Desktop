@@ -287,14 +287,17 @@ pub async fn start_sop_recording(
     let active_win_flag = Arc::new(AtomicBool::new(active_win_mode));
     let snapshot = Arc::new(Mutex::new(init_state.clone()));
 
-    let displays = list_displays().unwrap_or_default();
+    let displays = tauri::async_runtime::spawn_blocking(|| list_displays().unwrap_or_default())
+        .await
+        .unwrap_or_default();
     let cursor = get_cursor_position_physical();
     let target_disp_id = select_display_for_cursor(&displays, cursor);
     let target_disp = target_disp_id
         .and_then(|id| displays.iter().find(|d| d.display_id == id))
         .or_else(|| displays.first());
 
-    windows::hide_main_window(&app);
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    windows::wait_for_compositor_after_hide(any_hidden).await;
     windows::open_sop_bar_window(&app, target_disp)?;
 
     let app_bg = app.clone();

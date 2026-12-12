@@ -214,6 +214,7 @@
   let qrOverlay = $state<QrScanResultData | null>(null);
   let hudNotice = $state('');
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let frameLoadWatchdog: ReturnType<typeof setTimeout> | null = null;
   let overlayDisposed = false;
 
   // Non-reactive CPU pixel cache & rAF coalescing handles (zero GPU stalls on 4K mousemove)
@@ -319,6 +320,10 @@
   }
 
   function cancelPendingRafs(): void {
+    if (frameLoadWatchdog !== null) {
+      clearTimeout(frameLoadWatchdog);
+      frameLoadWatchdog = null;
+    }
     if (pendingMoveRaf !== null) {
       cancelAnimationFrame(pendingMoveRaf);
       pendingMoveRaf = null;
@@ -444,7 +449,20 @@
 
     const img = new Image();
     img.crossOrigin = 'anonymous';
+    // Watchdog: if WebView2 ever stalls loading the frame image, never strand the user behind
+    // an invisible fullscreen always-on-top window swallowing mouse clicks.
+    frameLoadWatchdog = setTimeout(() => {
+      frameLoadWatchdog = null;
+      if (!overlayDisposed && session?.sessionId === next.sessionId && !frameLoaded) {
+        showNotice('载入截图画面超时，已自动退出，请重试');
+        void cancelCapture();
+      }
+    }, 5000);
     img.onload = () => {
+      if (frameLoadWatchdog !== null) {
+        clearTimeout(frameLoadWatchdog);
+        frameLoadWatchdog = null;
+      }
       if (!baseCanvas || session?.sessionId !== next.sessionId) return;
       if (typeof window !== 'undefined') {
         viewportW = window.innerWidth;
@@ -489,8 +507,17 @@
       redrawOverlay();
     };
     img.onerror = () => {
+      if (frameLoadWatchdog !== null) {
+        clearTimeout(frameLoadWatchdog);
+        frameLoadWatchdog = null;
+      }
       if (session?.sessionId !== next.sessionId) return;
-      showNotice('载入截图画面失败，请按 Esc 重试');
+      showNotice('载入截图画面失败，已自动取消，请重试');
+      setTimeout(() => {
+        if (!overlayDisposed && session?.sessionId === next.sessionId && !frameLoaded) {
+          void cancelCapture();
+        }
+      }, 900);
     };
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }

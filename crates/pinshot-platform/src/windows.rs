@@ -38,8 +38,8 @@ use windows::{
             Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
             Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ},
             Threading::{
-                AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
         UI::WindowsAndMessaging::{
@@ -169,47 +169,54 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool
     unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
 }
 
-/// Aggressively activates and focuses a Win32 top-level window so keyboard & CJK IME events
-/// reach WebView2 inputs (such as inline text annotation) even when triggered from a global
-/// hotkey or after hiding the dashboard window.
+/// Disables Windows DWM show/hide/minimize transition animations (`DWMWA_TRANSITIONS_FORCEDISABLED`)
+/// on a PinShot window so hiding the main workbench or overlay before screen capture completes
+/// instantaneously with zero semi-transparent fade-out ghosting.
+pub fn disable_window_dwm_transitions(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    let disabled: u32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd_raw,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disabled as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+    }
+}
+
+/// Waits for two DWM composition frames (`DwmFlush`) so recently hidden or capture-excluded
+/// windows are guaranteed to be evicted from the desktop backbuffer before screen pixels are read.
+pub fn flush_dwm_composition() -> bool {
+    unsafe {
+        let r1 = DwmFlush();
+        let r2 = DwmFlush();
+        r1 == 0 && r2 == 0
+    }
+}
+
+/// Activates and brings a Win32 top-level window into foreground focus WITHOUT using cross-process
+/// `AttachThreadInput`, avoiding input-queue deadlocks when external apps are hung, UWP, or elevated.
 pub fn force_window_foreground(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
+    const ASFW_ANY: u32 = u32::MAX;
     let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
     unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if SetForegroundWindow(hwnd).as_bool() {
             let _ = BringWindowToTop(hwnd);
             return true;
         }
-        let fg_hwnd = GetForegroundWindow();
-        let current_tid = GetCurrentThreadId();
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
-        let fg_tid = if !fg_hwnd.0.is_null() {
-            GetWindowThreadProcessId(fg_hwnd, None)
-        } else {
-            0
-        };
-
-        let mut attached_fg = false;
-        let mut attached_target = false;
-        if fg_tid != 0 && fg_tid != current_tid {
-            attached_fg = AttachThreadInput(current_tid, fg_tid, true).as_bool();
-        }
-        if target_tid != 0 && target_tid != current_tid && target_tid != fg_tid {
-            attached_target = AttachThreadInput(current_tid, target_tid, true).as_bool();
-        }
-
+        // Safe shell-level fallback when Windows foreground lock blocks direct SetForegroundWindow
+        // after a global hotkey: never attaches foreign thread input queues and never deadlocks.
+        SwitchToThisWindow(hwnd_raw, 1);
         let _ = BringWindowToTop(hwnd);
-        let focused = SetForegroundWindow(hwnd).as_bool();
-
-        if attached_target {
-            let _ = AttachThreadInput(current_tid, target_tid, false);
-        }
-        if attached_fg {
-            let _ = AttachThreadInput(current_tid, fg_tid, false);
-        }
-        focused
+        SetForegroundWindow(hwnd).as_bool()
     }
 }
 
@@ -786,6 +793,8 @@ extern "system" {
     fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
     fn GetWindowRect(hwnd: isize, lp_rect: *mut RawRect) -> i32;
     fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    fn SwitchToThisWindow(hwnd: isize, f_unknown: i32);
 }
 
 #[link(name = "dwmapi")]
@@ -796,6 +805,13 @@ extern "system" {
         pv_attribute: *mut std::ffi::c_void,
         cb_attribute: u32,
     ) -> i32;
+    fn DwmSetWindowAttribute(
+        hwnd: isize,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+    fn DwmFlush() -> i32;
 }
 
 fn raw_rect_to_area(r: RawRect) -> RectArea {

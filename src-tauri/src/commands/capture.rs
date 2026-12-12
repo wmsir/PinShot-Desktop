@@ -17,9 +17,28 @@ use pinshot_platform::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+/// RAII single-flight guard preventing concurrent re-entrant screen captures from racing
+/// window hide/show state or wedging the Windows overlay compositor.
+struct CaptureInFlightGuard<'a>(&'a AtomicBool);
+
+impl<'a> CaptureInFlightGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for CaptureInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,13 +224,17 @@ pub async fn start_capture(
         None
     });
 
-    let was_visible =
-        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
-    windows::hide_main_window(&app);
-    windows::hide_overlay_window_silent(&app);
-    if was_visible {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-    }
+    let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
+        if let Ok(active) = state.active_capture.lock() {
+            if let Some(existing) = active.clone() {
+                return Ok(existing);
+            }
+        }
+        return Err("正在准备截屏画面，请稍候".to_string());
+    };
+
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    windows::wait_for_compositor_after_hide(any_hidden).await;
 
     let enable_smart_snap = settings.enable_smart_snap
         && !matches!(
@@ -220,34 +243,38 @@ pub async fn start_capture(
         );
     let hdr_tone_map = settings.hdr_tone_mapping_enabled;
     let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let available_displays = platform_list_displays().unwrap_or_default();
-            let (display_info, mut frame) =
-                capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
-            if hdr_tone_map {
-                apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
-            }
-            let window_rects = list_visible_window_rects(
-                display_info.x,
-                display_info.y,
-                display_info.width_px,
-                display_info.height_px,
-                display_info.scale_factor,
-            );
-            let smart_snap_rects = if enable_smart_snap {
-                detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
-            } else {
-                Vec::new()
-            };
-            Ok::<_, String>((
-                display_info,
-                frame,
-                window_rects,
-                smart_snap_rects,
-                available_displays,
-            ))
-        })
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            tauri::async_runtime::spawn_blocking(move || {
+                let available_displays = platform_list_displays().unwrap_or_default();
+                let (display_info, mut frame) =
+                    capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
+                if hdr_tone_map {
+                    apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+                }
+                let window_rects = list_visible_window_rects(
+                    display_info.x,
+                    display_info.y,
+                    display_info.width_px,
+                    display_info.height_px,
+                    display_info.scale_factor,
+                );
+                let smart_snap_rects = if enable_smart_snap {
+                    detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, String>((
+                    display_info,
+                    frame,
+                    window_rects,
+                    smart_snap_rects,
+                    available_displays,
+                ))
+            }),
+        )
         .await
+        .map_err(|_| "截屏超时，请重试（若系统显示驱动繁忙，请稍候再试）".to_string())?
         .map_err(|e| format!("截屏后台线程异常: {e}"))??;
 
     let (frame_id, entry) = state
@@ -319,8 +346,9 @@ pub async fn switch_capture_display(
         })
         .unwrap_or((target_mode != CaptureMode::Eyedropper, false));
 
+    let was_overlay_vis = windows::is_overlay_window_visible(&app);
     windows::hide_overlay_window_silent(&app);
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    windows::wait_for_compositor_after_hide(was_overlay_vis).await;
 
     let capture_result = tauri::async_runtime::spawn_blocking(move || {
         let available_displays = platform_list_displays().unwrap_or_default();
@@ -422,11 +450,8 @@ pub async fn start_window_pick_capture(
     state: State<'_, AppState>,
     window_id: u32,
 ) -> Result<CaptureSessionData, String> {
-    let was_visible = windows::is_main_window_visible(&app);
-    windows::hide_main_window(&app);
-    if was_visible {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-    }
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    windows::wait_for_compositor_after_hide(any_hidden).await;
     let frame = tauri::async_runtime::spawn_blocking(move || {
         capture_window_by_id(window_id).map_err(|e| format!("捕获指定窗口失败: {e}"))
     })
@@ -627,7 +652,7 @@ pub fn cancel_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 /// Explicitly activates OS keyboard & CJK IME foreground focus on the capture overlay window
 /// (called when opening inline text annotation so typing works reliably even after global hotkey activation).
 #[tauri::command]
-pub fn focus_overlay_window(app: AppHandle) -> Result<(), String> {
+pub async fn focus_overlay_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
         windows::focus_window_foreground(&win);
     }
@@ -666,8 +691,10 @@ pub async fn start_delayed_capture(
     }
 
     if let Some(toast_win) = app.get_webview_window(windows::WINDOW_TOAST) {
+        windows::disable_dwm_transitions(&toast_win);
+        let toast_vis = toast_win.is_visible().unwrap_or(false);
         let _ = toast_win.hide();
-        tokio::time::sleep(Duration::from_millis(65)).await;
+        windows::wait_for_compositor_after_hide(toast_vis).await;
     }
 
     start_capture(app, state, mode, display_id).await
@@ -1581,13 +1608,12 @@ pub async fn repeat_last_capture(
         .unwrap_or(None)
         .ok_or_else(|| "尚未记录上次截图选区，请先完成一次区域截图".to_string())?;
 
-    let was_visible =
-        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
-    windows::hide_main_window(&app);
-    windows::hide_overlay_window_silent(&app);
-    if was_visible {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-    }
+    let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
+        return Err("正在准备截屏画面，请稍候".to_string());
+    };
+
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    windows::wait_for_compositor_after_hide(any_hidden).await;
 
     let cropped = tauri::async_runtime::spawn_blocking(move || {
         let displays = platform_list_displays().unwrap_or_default();

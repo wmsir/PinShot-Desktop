@@ -16,9 +16,11 @@
     getPaywallTrigger,
     heartbeatRefreshLease,
     loginFwptAccount,
+    loginFwptAccountDirect,
     logoutFwptAccount,
     openExternalUrl,
     pollInAppOrderStatus,
+    registerFwptAccountDirect,
     startFreeTrial,
     subscribeEvent,
     syncFwptAccountLicense,
@@ -262,6 +264,45 @@
           notice = `解绑失败：${String(err)}`;
         } finally {
           activating = false;
+        }
+      }}
+      onLoginAccountDirect={async (account, password) => {
+        loggingInAccount = true;
+        syncingAccount = true;
+        try {
+          const snap = await loginFwptAccountDirect(account, password);
+          accountSnapshot = snap;
+          accountProfile = snap.profile;
+          entitlement = snap.entitlement;
+          metrics = await getLocalFunnelMetrics();
+          if (snap.entitlement.isPro) {
+            notice = '官方账号专业版授权已自动同步并解锁！正在自动返回继续刚才的操作…';
+            scheduleAutoClose(450);
+          } else {
+            notice =
+              snap.message ||
+              `已登录 ${snap.profile.name || 'FWPT 账号'}，当前账号暂无生效中的专业版授权，可直接免登录快速购买或归集授权码。`;
+          }
+          return snap;
+        } finally {
+          loggingInAccount = false;
+          syncingAccount = false;
+        }
+      }}
+      onRegisterAccountDirect={async (username, password, email, phone) => {
+        loggingInAccount = true;
+        syncingAccount = true;
+        try {
+          const snap = await registerFwptAccountDirect(username, password, email, phone);
+          accountSnapshot = snap;
+          accountProfile = snap.profile;
+          entitlement = snap.entitlement;
+          metrics = await getLocalFunnelMetrics();
+          notice = `已注册并登录 ${snap.profile.name || username}，可直接选购专业版或归集授权码。`;
+          return snap;
+        } finally {
+          loggingInAccount = false;
+          syncingAccount = false;
         }
       }}
       onLoginAccount={async () => {

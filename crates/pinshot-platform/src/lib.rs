@@ -145,6 +145,33 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool
     }
 }
 
+/// Disables OS DWM show/hide fade transitions on a native window so hiding before screen capture
+/// never leaves a semi-transparent ghost shadow in captured frames.
+pub fn disable_window_dwm_transitions(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::disable_window_dwm_transitions(hwnd_raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Synchronizes with the OS desktop compositor (2× `DwmFlush` on Windows) so recently hidden
+/// windows are fully removed from the display backbuffer before capture pixels are sampled.
+pub fn flush_dwm_composition() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::flush_dwm_composition()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Activates and brings a native window (or application on macOS) into OS keyboard foreground
 /// so inline text editing and IME work reliably after global hotkey capture.
 pub fn force_window_foreground(hwnd_raw: isize) -> bool {

@@ -192,10 +192,10 @@ pub async fn start_scroll_capture(
 ) -> Result<ScrollStitchProgress, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::LongScreenshot, "滚动长截图").await?;
 
-    windows::hide_main_window(&app);
-    windows::hide_overlay_window(&app);
+    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    let _ = app.emit("capture-session-cleared", true);
     windows::hide_pins_for_scroll(&app);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    windows::wait_for_compositor_after_hide(any_hidden || true).await;
     let max_h = state
         .settings
         .lock()
@@ -486,10 +486,8 @@ pub async fn start_gif_recording(
     config: Option<GifRecordingConfig>,
 ) -> Result<GifRecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "区域 GIF 录制").await?;
-    let was_ui_visible =
-        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
-    windows::hide_main_window(&app);
-    windows::hide_overlay_window(&app);
+    let was_ui_visible = windows::hide_windows_for_screen_capture(&app);
+    let _ = app.emit("capture-session-cleared", true);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let cfg = config.unwrap_or(GifRecordingConfig {
@@ -505,9 +503,9 @@ pub async fn start_gif_recording(
     if settings.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
         let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
-        if was_ui_visible || hid_transparent {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        windows::wait_for_compositor_after_hide(was_ui_visible || hid_transparent).await;
+    } else {
+        windows::wait_for_compositor_after_hide(was_ui_visible).await;
     }
 
     let (matched_display, displays) = tauri::async_runtime::spawn_blocking(move || {
@@ -756,10 +754,8 @@ pub async fn start_screen_recording(
     config: Option<RecordingConfig>,
 ) -> Result<RecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "高清录屏").await?;
-    let was_ui_visible =
-        windows::is_main_window_visible(&app) || windows::is_overlay_window_visible(&app);
-    windows::hide_main_window(&app);
-    windows::hide_overlay_window(&app);
+    let was_ui_visible = windows::hide_windows_for_screen_capture(&app);
+    let _ = app.emit("capture-session-cleared", true);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let (cfg, requested_display_opt) = match config {
@@ -807,9 +803,9 @@ pub async fn start_screen_recording(
     if cfg.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
         let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
-        if was_ui_visible || hid_transparent {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        windows::wait_for_compositor_after_hide(was_ui_visible || hid_transparent).await;
+    } else {
+        windows::wait_for_compositor_after_hide(was_ui_visible).await;
     }
 
     // Resolve target monitor & border geometry (<1ms, zero BitBlt) and reveal pre-warmed HUD immediately

@@ -454,7 +454,7 @@ pub async fn copy_support_diagnostics(app: AppHandle) -> Result<String, String> 
 }
 
 #[tauri::command]
-pub fn show_main_window(app: AppHandle) -> Result<(), String> {
+pub async fn show_main_window(app: AppHandle) -> Result<(), String> {
     windows::show_main_window(&app);
     Ok(())
 }

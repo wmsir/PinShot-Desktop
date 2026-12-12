@@ -79,6 +79,42 @@ struct OneIdRefreshTokenRequest<'a> {
     refresh_token: &'a str,
 }
 
+#[derive(Serialize)]
+struct DirectLoginSubmitRequest<'a> {
+    account: &'a str,
+    password: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+    state: &'a str,
+    code_challenge: &'a str,
+    scope: &'a str,
+    csrf_token: &'a str,
+}
+
+#[derive(Serialize)]
+struct DirectRegisterSubmitRequest<'a> {
+    username: &'a str,
+    password: &'a str,
+    email: &'a str,
+    phone: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+    state: &'a str,
+    code_challenge: &'a str,
+    scope: &'a str,
+    csrf_token: &'a str,
+}
+
+#[derive(Deserialize, Default)]
+struct DirectAuthSubmitResponse {
+    #[serde(default)]
+    code: i32,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    redirect_to: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 struct OneIdTokenUser {
     #[serde(default)]
@@ -251,6 +287,72 @@ fn sha256_hex(raw: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn build_no_redirect_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+fn extract_cookie_value<'a>(
+    set_cookie_headers: impl Iterator<Item = &'a str>,
+    cookie_name: &str,
+) -> Option<String> {
+    let prefix = format!("{cookie_name}=");
+    for raw in set_cookie_headers {
+        let first_part = raw.split(';').next().unwrap_or("").trim();
+        if let Some(val) = first_part.strip_prefix(&prefix) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_auth_code_from_redirect_url(
+    redirect_url: &str,
+    expected_state: &str,
+) -> Result<String, String> {
+    let trimmed = redirect_url.trim();
+    let query = trimmed
+        .split_once('?')
+        .map(|(_, q)| q.split('#').next().unwrap_or(q))
+        .ok_or_else(|| "FWPT 认证中心未返回有效的回调参数".to_string())?;
+    let mut params = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            params.insert(
+                percent_decode_query_component(k),
+                percent_decode_query_component(v),
+            );
+        }
+    }
+    if let Some(err_code) = params.get("error").filter(|s| !s.trim().is_empty()) {
+        let desc = params
+            .get("error_description")
+            .cloned()
+            .unwrap_or_else(|| err_code.clone());
+        return Err(format!("FWPT 账号登录失败: {desc}"));
+    }
+    let state = params.get("state").map(String::as_str).unwrap_or("");
+    if state != expected_state {
+        return Err("登录状态校验失败，请重试".to_string());
+    }
+    let code = params
+        .get("code")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "FWPT 认证中心未返回授权码，请重试".to_string())?;
+    Ok(code)
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -1305,10 +1407,11 @@ pub async fn deactivate_device_license(
     Ok(status)
 }
 
-/// Launches FWPT OneID 2.0 PKCE S256 login in the system browser via a loopback HTTP callback,
-/// persists the resulting OAuth tokens in OS Keyring, and immediately syncs & activates this device.
-#[tauri::command]
-pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSnapshot, String> {
+const DIRECT_AUTH_REDIRECT_URI: &str = "http://127.0.0.1:18492/callback";
+const DEFAULT_FWPT_SCOPE: &str = "openid profile email offline_access";
+const AUTH_CSRF_COOKIE_NAME: &str = "fwpt_auth_csrf";
+
+async fn ensure_login_privacy_consented(app: &AppHandle) -> Result<(), String> {
     let app_chk = app.clone();
     let consented = tauri::async_runtime::spawn_blocking(move || {
         app_chk
@@ -1323,48 +1426,24 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
     if !consented {
         return Err("请先同意隐私声明后再登录 FWPT 账号".to_string());
     }
+    Ok(())
+}
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("无法绑定本机回环回调端口: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("读取本地回调端口失败: {e}"))?
-        .port();
-    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
-
-    let (code_verifier, code_challenge, state_nonce) = generate_pkce_pair();
-    let auth_url = format!(
-        "{DEFAULT_FWPT_AUTH_ISSUER}/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
-        percent_encode_query_component(DEFAULT_FWPT_CLIENT_ID),
-        percent_encode_query_component(&redirect_uri),
-        percent_encode_query_component("openid profile email offline_access"),
-        percent_encode_query_component(&code_challenge),
-        percent_encode_query_component(&state_nonce),
-    );
-
-    let cancel_token = app.state::<AppState>().begin_fwpt_login_cancel_token();
-
-    if let Err(e) = app.opener().open_url(auth_url, None::<&str>) {
-        app.state::<AppState>()
-            .finish_fwpt_login_cancel_token(&cancel_token);
-        return Err(format!("无法拉起系统浏览器完成 FWPT 账号登录: {e}"));
-    }
-
-    let auth_code_res =
-        wait_for_loopback_auth_code(listener, &state_nonce, Arc::clone(&cancel_token)).await;
-    app.state::<AppState>()
-        .finish_fwpt_login_cancel_token(&cancel_token);
-    let auth_code = auth_code_res?;
-
+async fn exchange_auth_code_and_activate(
+    app: &AppHandle,
+    auth_code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    focus_main: bool,
+) -> Result<AccountEntitlementsSnapshot, String> {
     let client = build_http_client(12)?;
     let token_url = format!("{DEFAULT_FWPT_AUTH_ISSUER}/token");
     let token_req = OneIdAuthCodeTokenRequest {
         grant_type: "authorization_code",
-        code: &auth_code,
+        code: auth_code,
         client_id: DEFAULT_FWPT_CLIENT_ID,
-        redirect_uri: &redirect_uri,
-        code_verifier: &code_verifier,
+        redirect_uri,
+        code_verifier,
     };
 
     let resp = client
@@ -1426,9 +1505,11 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
     .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
 
     let _ = app.emit("entitlement-updated", &saved_entitlement);
-    windows::show_main_window(&app);
+    if focus_main {
+        windows::show_main_window(app);
+    }
 
-    match sync_account_and_auto_activate(&app).await {
+    match sync_account_and_auto_activate(app).await {
         Ok(snap) => Ok(snap),
         Err(sync_err) => Ok(AccountEntitlementsSnapshot {
             profile: public_profile,
@@ -1440,6 +1521,225 @@ pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSna
             )),
         }),
     }
+}
+
+async fn fetch_direct_auth_csrf_token(
+    client: &reqwest::Client,
+    code_challenge: &str,
+    state_nonce: &str,
+) -> Result<String, String> {
+    let auth_url = format!(
+        "{DEFAULT_FWPT_AUTH_ISSUER}/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}&prompt=login",
+        percent_encode_query_component(DEFAULT_FWPT_CLIENT_ID),
+        percent_encode_query_component(DIRECT_AUTH_REDIRECT_URI),
+        percent_encode_query_component(DEFAULT_FWPT_SCOPE),
+        percent_encode_query_component(code_challenge),
+        percent_encode_query_component(state_nonce),
+    );
+    let resp = client
+        .get(auth_url)
+        .send()
+        .await
+        .map_err(|e| format!("连接 FWPT 认证中心失败，请检查网络连接 ({e})"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("FWPT 认证中心暂不可用 (HTTP {status})"));
+    }
+    let csrf = extract_cookie_value(
+        resp.headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        AUTH_CSRF_COOKIE_NAME,
+    )
+    .ok_or_else(|| "获取登录安全会话令牌失败，请重试".to_string())?;
+    Ok(csrf)
+}
+
+/// Direct native in-app FWPT OneID 2.0 PKCE login (zero external browser launch or loopback server).
+#[tauri::command]
+pub async fn login_fwpt_account_direct(
+    app: AppHandle,
+    account: String,
+    password: String,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    ensure_login_privacy_consented(&app).await?;
+    let account_trimmed = account.trim();
+    if account_trimmed.is_empty() {
+        return Err("请输入用户名、邮箱或手机号".to_string());
+    }
+    if password.is_empty() {
+        return Err("请输入登录密码".to_string());
+    }
+
+    let (code_verifier, code_challenge, state_nonce) = generate_pkce_pair();
+    let client = build_no_redirect_http_client(12)?;
+    let csrf_token = fetch_direct_auth_csrf_token(&client, &code_challenge, &state_nonce).await?;
+
+    let submit_body = DirectLoginSubmitRequest {
+        account: account_trimmed,
+        password: &password,
+        client_id: DEFAULT_FWPT_CLIENT_ID,
+        redirect_uri: DIRECT_AUTH_REDIRECT_URI,
+        state: &state_nonce,
+        code_challenge: &code_challenge,
+        scope: DEFAULT_FWPT_SCOPE,
+        csrf_token: &csrf_token,
+    };
+    let resp = client
+        .post(format!("{DEFAULT_FWPT_AUTH_ISSUER}/login"))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{AUTH_CSRF_COOKIE_NAME}={csrf_token}"),
+        )
+        .json(&submit_body)
+        .send()
+        .await
+        .map_err(|e| format!("提交登录请求失败，请检查网络连接 ({e})"))?;
+
+    let status = resp.status();
+    let parsed: DirectAuthSubmitResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析登录响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() || parsed.code != 0 {
+        let msg = parsed
+            .message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| format!("账号或密码验证失败 (HTTP {status})"));
+        return Err(msg);
+    }
+    let redirect_to = parsed
+        .redirect_to
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "FWPT 认证中心未返回授权回调地址，请重试".to_string())?;
+    let auth_code = extract_auth_code_from_redirect_url(&redirect_to, &state_nonce)?;
+
+    exchange_auth_code_and_activate(
+        &app,
+        &auth_code,
+        DIRECT_AUTH_REDIRECT_URI,
+        &code_verifier,
+        false,
+    )
+    .await
+}
+
+/// Direct native in-app FWPT OneID 2.0 account registration + auto login (zero external browser launch).
+#[tauri::command]
+pub async fn register_fwpt_account_direct(
+    app: AppHandle,
+    username: String,
+    password: String,
+    email: Option<String>,
+    phone: Option<String>,
+) -> Result<AccountEntitlementsSnapshot, String> {
+    ensure_login_privacy_consented(&app).await?;
+    let user_trimmed = username.trim();
+    if user_trimmed.len() < 2 {
+        return Err("用户名长度至少为 2 个字符".to_string());
+    }
+    if password.len() < 6 {
+        return Err("登录密码长度至少为 6 位".to_string());
+    }
+    let email_trimmed = email.unwrap_or_default().trim().to_string();
+    let phone_trimmed = phone.unwrap_or_default().trim().to_string();
+
+    let (code_verifier, code_challenge, state_nonce) = generate_pkce_pair();
+    let client = build_no_redirect_http_client(12)?;
+    let csrf_token = fetch_direct_auth_csrf_token(&client, &code_challenge, &state_nonce).await?;
+
+    let submit_body = DirectRegisterSubmitRequest {
+        username: user_trimmed,
+        password: &password,
+        email: &email_trimmed,
+        phone: &phone_trimmed,
+        client_id: DEFAULT_FWPT_CLIENT_ID,
+        redirect_uri: DIRECT_AUTH_REDIRECT_URI,
+        state: &state_nonce,
+        code_challenge: &code_challenge,
+        scope: DEFAULT_FWPT_SCOPE,
+        csrf_token: &csrf_token,
+    };
+    let resp = client
+        .post(format!("{DEFAULT_FWPT_AUTH_ISSUER}/register"))
+        .header(
+            reqwest::header::COOKIE,
+            format!("{AUTH_CSRF_COOKIE_NAME}={csrf_token}"),
+        )
+        .json(&submit_body)
+        .send()
+        .await
+        .map_err(|e| format!("提交注册请求失败，请检查网络连接 ({e})"))?;
+
+    let status = resp.status();
+    let parsed: DirectAuthSubmitResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析注册响应失败 (HTTP {status}): {e}"))?;
+    if !status.is_success() || parsed.code != 0 {
+        let msg = parsed
+            .message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| format!("账号注册失败 (HTTP {status})"));
+        return Err(msg);
+    }
+    let redirect_to = parsed
+        .redirect_to
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "FWPT 认证中心未返回授权回调地址，请重试".to_string())?;
+    let auth_code = extract_auth_code_from_redirect_url(&redirect_to, &state_nonce)?;
+
+    exchange_auth_code_and_activate(
+        &app,
+        &auth_code,
+        DIRECT_AUTH_REDIRECT_URI,
+        &code_verifier,
+        false,
+    )
+    .await
+}
+
+/// Launches FWPT OneID 2.0 PKCE S256 login in the system browser via a loopback HTTP callback,
+/// persists the resulting OAuth tokens in OS Keyring, and immediately syncs & activates this device.
+#[tauri::command]
+pub async fn login_fwpt_account(app: AppHandle) -> Result<AccountEntitlementsSnapshot, String> {
+    ensure_login_privacy_consented(&app).await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法绑定本机回环回调端口: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地回调端口失败: {e}"))?
+        .port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+    let (code_verifier, code_challenge, state_nonce) = generate_pkce_pair();
+    let auth_url = format!(
+        "{DEFAULT_FWPT_AUTH_ISSUER}/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
+        percent_encode_query_component(DEFAULT_FWPT_CLIENT_ID),
+        percent_encode_query_component(&redirect_uri),
+        percent_encode_query_component(DEFAULT_FWPT_SCOPE),
+        percent_encode_query_component(&code_challenge),
+        percent_encode_query_component(&state_nonce),
+    );
+
+    let cancel_token = app.state::<AppState>().begin_fwpt_login_cancel_token();
+
+    if let Err(e) = app.opener().open_url(auth_url, None::<&str>) {
+        app.state::<AppState>()
+            .finish_fwpt_login_cancel_token(&cancel_token);
+        return Err(format!("无法拉起系统浏览器完成 FWPT 账号登录: {e}"));
+    }
+
+    let auth_code_res =
+        wait_for_loopback_auth_code(listener, &state_nonce, Arc::clone(&cancel_token)).await;
+    app.state::<AppState>()
+        .finish_fwpt_login_cancel_token(&cancel_token);
+    let auth_code = auth_code_res?;
+
+    exchange_auth_code_and_activate(&app, &auth_code, &redirect_uri, &code_verifier, true).await
 }
 
 #[tauri::command]
@@ -1970,5 +2270,36 @@ mod tests {
         .expect("stacked OnlineActivateResponse");
         assert!(stacked_resp.ok);
         assert!(stacked_resp.stacked);
+    }
+
+    #[test]
+    fn direct_auth_cookie_and_redirect_code_parsers_work_strictly() {
+        let headers = [
+            "other=1; Path=/",
+            "fwpt_auth_csrf=tok_ABC-123_xyz; Path=/auth; HttpOnly; SameSite=Lax",
+        ];
+        assert_eq!(
+            extract_cookie_value(headers.into_iter(), "fwpt_auth_csrf").as_deref(),
+            Some("tok_ABC-123_xyz")
+        );
+        assert_eq!(extract_cookie_value(headers.into_iter(), "missing"), None);
+
+        let code = extract_auth_code_from_redirect_url(
+            "http://127.0.0.1:18492/callback?code=auth_9988&state=st_ok",
+            "st_ok",
+        )
+        .expect("valid redirect code");
+        assert_eq!(code, "auth_9988");
+
+        assert!(extract_auth_code_from_redirect_url(
+            "http://127.0.0.1:18492/callback?code=auth_9988&state=wrong",
+            "st_ok",
+        )
+        .is_err());
+        assert!(extract_auth_code_from_redirect_url(
+            "http://127.0.0.1:18492/callback?error=access_denied&error_description=denied",
+            "st_ok",
+        )
+        .is_err());
     }
 }

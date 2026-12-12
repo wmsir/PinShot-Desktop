@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
+  import AccountLoginModal from './AccountLoginModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
   import {
     AUTO_UPGRADE_LIFETIME_YEARS,
@@ -34,6 +35,14 @@
     onActivateLicenseOnline?: (licenseKey: string) => void;
     onDeactivateLicense: () => void;
     onLoginAccount?: () => void;
+    onLoginAccountDirect?: (account: string, password: string) => Promise<AccountEntitlementsSnapshot>;
+    onRegisterAccountDirect?: (
+      username: string,
+      password: string,
+      email?: string,
+      phone?: string
+    ) => Promise<AccountEntitlementsSnapshot>;
+    openLoginModalSignal?: number;
     onCancelLoginAccount?: () => void;
     onLogoutAccount?: () => void;
     onSyncAccount?: () => void;
@@ -72,6 +81,9 @@
     onActivateLicenseOnline,
     onDeactivateLicense,
     onLoginAccount,
+    onLoginAccountDirect,
+    onRegisterAccountDirect,
+    openLoginModalSignal = 0,
     onCancelLoginAccount,
     onLogoutAccount,
     onSyncAccount,
@@ -97,6 +109,25 @@
   let copyFeedback = $state('');
   let showDoubleBillingModal = $state(false);
   let pendingPlanForUpgrade = $state<CommercialPlanSpec | null>(null);
+  let loginModalOpen = $state(false);
+  let lastLoginSignal = 0;
+
+  $effect(() => {
+    if (openLoginModalSignal > 0 && openLoginModalSignal !== lastLoginSignal) {
+      lastLoginSignal = openLoginModalSignal;
+      if (!isAccountLoggedIn && onLoginAccountDirect) {
+        loginModalOpen = true;
+      }
+    }
+  });
+
+  function handleTriggerLogin(): void {
+    if (onLoginAccountDirect) {
+      loginModalOpen = true;
+    } else if (onLoginAccount) {
+      onLoginAccount();
+    }
+  }
 
   // In-App Quick Purchase Modal State (guest-friendly, zero login wall)
   let checkoutOpen = $state(false);
@@ -369,7 +400,7 @@
   }
 
   $effect(() => {
-    const hasModal = showDoubleBillingModal || checkoutOpen;
+    const hasModal = showDoubleBillingModal || checkoutOpen || loginModalOpen;
     const hasPaidCode = Boolean(checkoutOpen && checkoutPaidResult?.licenseCode);
     onModalStateChange?.({ hasModal, hasPaidCode });
   });
@@ -377,6 +408,14 @@
   function handleModalKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key !== 'Escape') return;
+    if (loginModalOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!loggingInAccount) {
+        loginModalOpen = false;
+      }
+      return;
+    }
     if (showDoubleBillingModal) {
       e.preventDefault();
       e.stopPropagation();
@@ -518,23 +557,23 @@
             <div class="acct-title-row">
               <h3>FWPT 官方账号</h3>
               {#if loggingInAccount}
-                <span class="status-tag waiting">等待浏览器完成授权…</span>
+                <span class="status-tag waiting">正在登录同步…</span>
               {:else}
                 <span class="status-tag neutral">选填 · 多机同步</span>
               {/if}
             </div>
             <p class="muted">
               {#if loggingInAccount}
-                已在系统浏览器打开 FWPT 登录页，完成登录并授权后将自动返回瞬贴并同步多端权益。
+                正在校验账号并同步多端专业版权益，请稍候…
               {:else}
-                登录 FWPT 账号即可跨 Windows / macOS 自动同步专业版授权、查看已绑电脑与一键远程换机。
+                应用内直接登录 FWPT 账号即可跨 Windows / macOS / 鸿蒙自动同步专业版授权、查看已绑电脑与一键远程换机。
               {/if}
             </p>
           </div>
         </div>
 
         <div class="acct-actions">
-          {#if loggingInAccount && onCancelLoginAccount}
+          {#if loggingInAccount && onCancelLoginAccount && !onLoginAccountDirect}
             <button
               type="button"
               class="btn btn-sm btn-secondary"
@@ -544,16 +583,16 @@
               取消登录
             </button>
           {/if}
-          {#if onLoginAccount}
+          {#if onLoginAccountDirect || onLoginAccount}
             <button
               type="button"
-              class="btn {loggingInAccount ? 'btn-soft' : 'btn-primary'}"
-              disabled={syncingAccount && !loggingInAccount}
+              class="btn btn-primary"
+              disabled={syncingAccount || loggingInAccount}
               aria-label="登录 FWPT 官方账号以同步多台设备授权"
-              onclick={onLoginAccount}
+              onclick={handleTriggerLogin}
             >
-              <Icon name={loggingInAccount ? 'external-link' : 'log-in'} size={14} />
-              {loggingInAccount ? '重新打开登录页' : '登录 FWPT 账号'}
+              <Icon name={loggingInAccount ? 'loader' : 'log-in'} size={14} />
+              {loggingInAccount ? '登录中…' : '登录 FWPT 账号'}
             </button>
           {/if}
         </div>
@@ -1263,6 +1302,15 @@
       {/if}
     </div>
   </div>
+{/if}
+
+{#if onLoginAccountDirect}
+  <AccountLoginModal
+    open={loginModalOpen}
+    onClose={() => (loginModalOpen = false)}
+    onLoginSubmit={onLoginAccountDirect}
+    onRegisterSubmit={onRegisterAccountDirect}
+  />
 {/if}
 
 <style>
