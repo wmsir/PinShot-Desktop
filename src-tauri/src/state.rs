@@ -845,6 +845,57 @@ impl AppState {
         save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
     }
 
+    /// Removes `frame_id` from the in-memory `PixelFrameStore` only when NO active Pin,
+    /// Split-Screen Reference Dock item, Dual-Image Compare slot, active capture session, or open
+    /// OCR window still references it. Prevents premature use-after-free broken images and closes
+    /// pinned-frame RAM leaks when consumers are removed or replaced.
+    pub fn release_frame_if_unreferenced(&self, frame_id: &str) -> bool {
+        let fid = frame_id.trim();
+        if fid.is_empty() {
+            return false;
+        }
+        if self
+            .pins
+            .lock()
+            .is_ok_and(|pins| pins.iter().any(|p| p.frame_id == fid))
+        {
+            return false;
+        }
+        if self
+            .split_dock
+            .lock()
+            .is_ok_and(|dock| dock.items.iter().any(|it| it.frame_id == fid))
+        {
+            return false;
+        }
+        if self.split_compare.lock().is_ok_and(|cmp| {
+            cmp.left.as_ref().is_some_and(|s| s.frame_id == fid)
+                || cmp.right.as_ref().is_some_and(|s| s.frame_id == fid)
+        }) {
+            return false;
+        }
+        if self
+            .active_capture
+            .lock()
+            .is_ok_and(|cap| cap.as_ref().is_some_and(|c| c.frame_id == fid))
+        {
+            return false;
+        }
+        if self
+            .active_ocr
+            .lock()
+            .is_ok_and(|ocr| ocr.as_ref().is_some_and(|o| o.source_frame_id == fid))
+        {
+            return false;
+        }
+        if let Ok(mut frames) = self.frames.lock() {
+            let existed = frames.get(fid).is_some();
+            frames.remove(fid);
+            return existed;
+        }
+        false
+    }
+
     pub fn default_ocr_options(&self) -> OcrRecognizeOptions {
         self.settings
             .lock()
@@ -2529,6 +2580,88 @@ mod tests {
             .expect("decoded clipboard frame");
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 3);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shared_frame_ref_counting_retains_until_last_consumer_releases() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_refcount_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state = AppState::initialize(base.clone());
+        let sample = RgbaFrame::new(2, 2, [10u8, 20, 30, 255].repeat(4)).expect("frame");
+        let fid = state
+            .frames
+            .lock()
+            .expect("frames lock")
+            .insert_pinned(sample, "pin");
+
+        // Shared across Pin + SplitDock + SplitCompare
+        state.pins.lock().expect("pins").push(PinWindowMeta {
+            pin_id: "pin_1".to_string(),
+            window_label: "pin-1".to_string(),
+            frame_id: fid.clone(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            original_width: 2,
+            original_height: 2,
+            scale: 1.0,
+            opacity: 1.0,
+            collapsed: false,
+            topmost: true,
+            created_at: 0,
+            group_id: DEFAULT_PIN_GROUP_ID.to_string(),
+            click_through: false,
+            rotation_deg: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            grayscale: false,
+            thumbnail_mode: false,
+            locked: false,
+            is_text_card: false,
+            card_text: None,
+        });
+        state
+            .split_dock
+            .lock()
+            .expect("dock")
+            .items
+            .push(pinshot_core::SplitDockItem {
+                id: "dock_1".to_string(),
+                kind: pinshot_core::SplitDockItemKind::Image,
+                title: "Ref".to_string(),
+                frame_id: fid.clone(),
+                width: 2,
+                height: 2,
+                text_content: String::new(),
+                created_at: 0,
+            });
+        state.split_compare.lock().expect("cmp").left = Some(pinshot_core::CompareImageSlot {
+            label: "A".to_string(),
+            frame_id: fid.clone(),
+            width: 2,
+            height: 2,
+            source_kind: "pin".to_string(),
+        });
+
+        // Closing Pin must NOT drop frame while Dock & Compare hold it
+        state.pins.lock().expect("pins").clear();
+        assert!(!state.release_frame_if_unreferenced(&fid));
+        assert!(state.frames.lock().expect("frames").get(&fid).is_some());
+
+        // Clearing Dock must NOT drop frame while Compare holds it
+        state.split_dock.lock().expect("dock").items.clear();
+        assert!(!state.release_frame_if_unreferenced(&fid));
+        assert!(state.frames.lock().expect("frames").get(&fid).is_some());
+
+        // Clearing Compare releases the last reference and frees memory immediately
+        state.split_compare.lock().expect("cmp").left = None;
+        assert!(state.release_frame_if_unreferenced(&fid));
+        assert!(state.frames.lock().expect("frames").get(&fid).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

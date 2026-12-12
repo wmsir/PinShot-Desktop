@@ -5,15 +5,20 @@
     addItemToSplitDock,
     clearSplitDockItems,
     closeSplitDock,
+    copySplitDockItem,
     copyTextToClipboard,
     fitActiveWindowBesideDock,
     frameUrl,
+    getAppSettings,
     getSplitDockState,
+    listDisplays,
     openSplitCompare,
     popDockItemToPin,
     removeSplitDockItem,
     reorderSplitDockItem,
+    resolveSaveTargetPath,
     runOcrOnFrame,
+    saveSplitDockItem,
     setSplitDockCollapsed,
     startCapture,
     subscribeEvent,
@@ -21,6 +26,8 @@
   } from '../lib/api';
   import {
     createDefaultSplitDockState,
+    previewFilenameTemplate,
+    type DisplayTargetInfo,
     type SplitDockEdge,
     type SplitDockItem,
     type SplitDockState,
@@ -29,10 +36,13 @@
   const WIDTH_PRESETS = [320, 380, 460, 560] as const;
 
   let dock = $state<SplitDockState>(createDefaultSplitDockState());
+  let displays = $state<DisplayTargetInfo[]>([]);
   let focusedItemId = $state<string | null>(null);
   let focusZoom = $state(1.0);
   let quickNoteOpen = $state(false);
   let quickNoteText = $state('');
+  let widthPopoverOpen = $state(false);
+  let widthDraft = $state(380);
   let statusNotice = $state('');
   let busy = $state(false);
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -53,6 +63,7 @@
   async function refreshDock(): Promise<void> {
     try {
       dock = await getSplitDockState();
+      widthDraft = dock.widthLogical;
       if (focusedItemId && !dock.items.some((it) => it.id === focusedItemId)) {
         focusedItemId = null;
       }
@@ -66,10 +77,16 @@
     let unlisten: (() => void) | null = null;
     void (async () => {
       await refreshDock();
+      try {
+        displays = await listDisplays();
+      } catch {
+        displays = [];
+      }
       if (disposed) return;
       const fn = await subscribeEvent<SplitDockState>('split-dock-updated', (next) => {
         if (!disposed && next && typeof next === 'object') {
           dock = next;
+          widthDraft = next.widthLogical;
           if (focusedItemId && !dock.items.some((it) => it.id === focusedItemId)) {
             focusedItemId = null;
           }
@@ -89,22 +106,55 @@
     };
   });
 
-  async function handleToggleEdge(): Promise<void> {
-    const nextEdge: SplitDockEdge = dock.edge === 'right' ? 'left' : 'right';
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (e.key === 'Escape') {
+      if (focusedItemId) {
+        e.preventDefault();
+        focusedItemId = null;
+        focusZoom = 1.0;
+      } else if (quickNoteOpen) {
+        e.preventDefault();
+        quickNoteOpen = false;
+      } else if (widthPopoverOpen) {
+        e.preventDefault();
+        widthPopoverOpen = false;
+      }
+      return;
+    }
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      void handleAddClipboard();
+    }
+  }
+
+  async function handleSetWidth(nextW: number): Promise<void> {
+    const clamped = Math.max(240, Math.min(760, Math.round(nextW)));
+    widthDraft = clamped;
     try {
-      dock = await updateSplitDockLayout({ edge: nextEdge });
-      flashStatus(nextEdge === 'left' ? '已切换至屏幕左侧分屏' : '已切换至屏幕右侧分屏');
+      dock = await updateSplitDockLayout({ widthLogical: clamped });
+      flashStatus(`分屏宽度 ${clamped}px`);
     } catch (err) {
       flashStatus(String(err));
     }
   }
 
-  async function handleCycleWidth(): Promise<void> {
-    const idx = WIDTH_PRESETS.findIndex((w) => w >= dock.widthLogical);
-    const nextW = WIDTH_PRESETS[(idx + 1) % WIDTH_PRESETS.length];
+  async function handleSelectDisplay(displayId: number): Promise<void> {
+    if (!Number.isFinite(displayId) || displayId <= 0) return;
     try {
-      dock = await updateSplitDockLayout({ widthLogical: nextW });
-      flashStatus(`分屏宽度 ${nextW}px`);
+      dock = await updateSplitDockLayout({ displayId });
+      flashStatus('已将侧边分屏栏切换至目标显示器');
+    } catch (err) {
+      flashStatus(String(err));
+    }
+  }
+
+  async function handleToggleEdge(): Promise<void> {
+    const nextEdge: SplitDockEdge = dock.edge === 'right' ? 'left' : 'right';
+    try {
+      dock = await updateSplitDockLayout({ edge: nextEdge });
+      flashStatus(nextEdge === 'left' ? '已切换至屏幕左侧分屏' : '已切换至屏幕右侧分屏');
     } catch (err) {
       flashStatus(String(err));
     }
@@ -269,6 +319,36 @@
     }
   }
 
+  async function handleCopyImage(item: SplitDockItem): Promise<void> {
+    try {
+      await copySplitDockItem(item.id);
+      flashStatus('已复制参考图到剪贴板');
+    } catch (err) {
+      flashStatus(`复制失败：${String(err)}`);
+    }
+  }
+
+  async function handleSaveImage(item: SplitDockItem): Promise<void> {
+    try {
+      const st = await getAppSettings();
+      const ext = st.exportFormat === 'jpeg' ? 'jpg' : st.exportFormat;
+      const baseName = previewFilenameTemplate(st.filenameTemplate, 'splitdock');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        ext,
+        `${ext.toUpperCase()} 图片`
+      );
+      if (targetPath === null) return;
+      const saved = await saveSplitDockItem(item.id, targetPath);
+      if (saved) {
+        flashStatus('参考图已保存');
+      }
+    } catch (err) {
+      flashStatus(`保存失败：${String(err)}`);
+    }
+  }
+
   async function handleMove(itemId: string, dir: -1 | 1): Promise<void> {
     try {
       dock = await reorderSplitDockItem(itemId, dir);
@@ -303,6 +383,8 @@
     focusZoom = Math.max(0.5, Math.min(3.5, Number((focusZoom + delta).toFixed(2))));
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 {#if dock.collapsed}
   <div class="collapsed-strip" class:is-left={dock.edge === 'left'}>
@@ -356,9 +438,10 @@
           <button
             type="button"
             class="icon-btn mono"
-            title="循环切换分屏宽度 (320 / 380 / 460 / 560px)"
-            aria-label="调整分屏停靠栏宽度"
-            onclick={handleCycleWidth}
+            class:is-open={widthPopoverOpen}
+            title="点击展开分屏宽度调节滑块 (240–760px)"
+            aria-label="展开或收起分屏宽度调节面板"
+            onclick={() => (widthPopoverOpen = !widthPopoverOpen)}
           >
             {dock.widthLogical}
           </button>
@@ -416,7 +499,53 @@
         >
           {dock.excludeFromCapture ? '录屏隐形' : '录屏可见'}
         </button>
+
+        {#if displays.length > 1}
+          <select
+            class="disp-select"
+            value={dock.displayId}
+            title="选择分屏停靠栏所在显示器"
+            aria-label="选择侧边分屏停靠栏所在显示器"
+            onchange={(e) => handleSelectDisplay(Number(e.currentTarget.value))}
+          >
+            {#each displays as d, i (d.displayId)}
+              <option value={d.displayId}>
+                屏{i + 1}{d.isDefault ? '·主' : ''} ({d.widthPx}×{d.heightPx})
+              </option>
+            {/each}
+          </select>
+        {/if}
       </div>
+
+      {#if widthPopoverOpen}
+        <div class="width-panel">
+          <div class="width-presets">
+            {#each WIDTH_PRESETS as preset (preset)}
+              <button
+                type="button"
+                class="mini-btn mono"
+                class:preset-on={dock.widthLogical === preset}
+                aria-label={`设置分屏宽度为 ${preset} 像素`}
+                onclick={() => handleSetWidth(preset)}
+              >
+                {preset}
+              </button>
+            {/each}
+            <span class="spacer"></span>
+            <span class="mono width-val">{widthDraft}px</span>
+          </div>
+          <input
+            type="range"
+            min="240"
+            max="760"
+            step="10"
+            bind:value={widthDraft}
+            class="width-slider"
+            aria-label="平滑拖动调节分屏停靠栏逻辑宽度"
+            onchange={() => handleSetWidth(widthDraft)}
+          />
+        </div>
+      {/if}
 
       <div class="action-bar">
         <button
@@ -523,6 +652,22 @@
           <button
             type="button"
             class="mini-btn"
+            aria-label="复制当前放大查看的参考图"
+            onclick={() => focusedItem && handleCopyImage(focusedItem)}
+          >
+            复制
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
+            aria-label="保存当前放大查看的参考图"
+            onclick={() => focusedItem && handleSaveImage(focusedItem)}
+          >
+            保存
+          </button>
+          <button
+            type="button"
+            class="mini-btn"
             aria-label="重置放大比例为 100%"
             onclick={() => (focusZoom = 1.0)}
           >
@@ -530,7 +675,11 @@
           </button>
         </div>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="focus-stage" onwheel={handleFocusWheel}>
+        <div
+          class="focus-stage"
+          onwheel={handleFocusWheel}
+          ondblclick={() => (focusZoom = 1.0)}
+        >
           <img
             src={frameUrl(focusedItem.frameId)}
             alt={focusedItem.title}
@@ -550,7 +699,7 @@
             </p>
             <div class="empty-tips">
               <span>• 截图工具栏点 <b>「入分屏栏」</b> 或右键任意贴图 <b>「移入侧边分屏停靠栏」</b></span>
-              <span>• 全局快捷键 <kbd class="mono">Ctrl+Shift+D</kbd> 一键贴边折叠 / 展开</span>
+              <span>• 在本栏内直接按 <kbd class="mono">Ctrl+V</kbd> 秒贴剪贴板图/文 · <kbd class="mono">Ctrl+Shift+D</kbd> 一键折叠/展开</span>
             </div>
           </div>
         {:else}
@@ -602,6 +751,24 @@
                       复制文字
                     </button>
                   {:else}
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      title="复制高清原图到剪贴板"
+                      aria-label={`复制参考图 ${item.title} 到剪贴板`}
+                      onclick={() => handleCopyImage(item)}
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-btn"
+                      title="保存参考图到本地文件"
+                      aria-label={`保存参考图 ${item.title} 到本地`}
+                      onclick={() => handleSaveImage(item)}
+                    >
+                      保存
+                    </button>
                     <button
                       type="button"
                       class="mini-btn"
@@ -858,9 +1025,55 @@
     justify-content: center;
   }
 
-  .icon-btn:hover {
+  .icon-btn:hover,
+  .icon-btn.is-open {
     background: rgba(51, 65, 85, 0.95);
     border-color: rgba(56, 189, 248, 0.5);
+  }
+
+  .disp-select {
+    height: 25px;
+    max-width: 150px;
+    padding: 0 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: #1e293b;
+    color: #e2e8f0;
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .width-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+  }
+
+  .width-presets {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .mini-btn.preset-on {
+    background: rgba(37, 99, 235, 0.35);
+    border-color: rgba(56, 189, 248, 0.65);
+    color: #e0f2fe;
+  }
+
+  .width-val {
+    font-size: 11px;
+    color: #7dd3fc;
+  }
+
+  .width-slider {
+    width: 100%;
+    accent-color: #38bdf8;
+    cursor: pointer;
   }
 
   .icon-btn.close-btn:hover {
@@ -1111,6 +1324,7 @@
     padding: 6px 8px;
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 4px;
     background: rgba(15, 23, 42, 0.6);
   }

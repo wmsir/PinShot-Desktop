@@ -76,26 +76,52 @@ pub async fn save_app_settings(
 ) -> Result<AppSettings, String> {
     let app_bg = app.clone();
     let settings_to_save = settings.clone();
-    let (hotkeys_changed, has_secret, has_tr_secret) = tauri::async_runtime::spawn_blocking(move || {
-        let st = app_bg.state::<AppState>();
-        let has_secret = st.has_upload_secret();
-        let has_tr_secret = st.has_translation_secret();
-        let mut next = settings_to_save;
-        next.image_upload.has_secret = has_secret;
-        next.translation_config.has_secret = has_tr_secret;
-        let mut guard = st
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let changed = guard.hotkeys != next.hotkeys;
-        *guard = next;
-        st.persist_settings(&guard);
-        Ok::<(bool, bool, bool), String>((changed, has_secret, has_tr_secret))
-    })
-    .await
-    .map_err(|e| format!("保存设置线程异常: {e}"))??;
+    let (hotkeys_changed, split_dock_changed, has_secret, has_tr_secret) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_bg.state::<AppState>();
+            let has_secret = st.has_upload_secret();
+            let has_tr_secret = st.has_translation_secret();
+            let mut next = settings_to_save;
+            next.image_upload.has_secret = has_secret;
+            next.translation_config.has_secret = has_tr_secret;
+            next.split_dock_config.width_logical = next.split_dock_config.width_logical.clamp(
+                pinshot_core::MIN_SPLIT_DOCK_LOGICAL_WIDTH,
+                pinshot_core::MAX_SPLIT_DOCK_LOGICAL_WIDTH,
+            );
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let changed = guard.hotkeys != next.hotkeys;
+            let dock_changed = guard.split_dock_config != next.split_dock_config;
+            *guard = next;
+            st.persist_settings(&guard);
+            Ok::<(bool, bool, bool, bool), String>((changed, dock_changed, has_secret, has_tr_secret))
+        })
+        .await
+        .map_err(|e| format!("保存设置线程异常: {e}"))??;
     settings.image_upload.has_secret = has_secret;
     settings.translation_config.has_secret = has_tr_secret;
+    settings.split_dock_config.width_logical = settings.split_dock_config.width_logical.clamp(
+        pinshot_core::MIN_SPLIT_DOCK_LOGICAL_WIDTH,
+        pinshot_core::MAX_SPLIT_DOCK_LOGICAL_WIDTH,
+    );
+
+    if split_dock_changed {
+        let dock_is_open = if let Ok(mut dock) = state.split_dock.lock() {
+            dock.edge = settings.split_dock_config.edge;
+            dock.width_logical = settings.split_dock_config.width_logical;
+            dock.reserve_work_area = settings.split_dock_config.reserve_work_area;
+            dock.exclude_from_capture = settings.split_dock_config.exclude_from_capture;
+            dock.open
+        } else {
+            false
+        };
+        if dock_is_open {
+            let _ =
+                crate::commands::split::apply_split_dock_window_and_work_area(&app, &state, false);
+        }
+    }
 
     if hotkeys_changed {
         let updated_hotkeys = crate::apply_registered_hotkeys(&app, &state);

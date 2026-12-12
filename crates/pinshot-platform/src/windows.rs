@@ -736,6 +736,9 @@ struct RawAppBarData {
 struct ActiveWinAppBar {
     hwnd: isize,
     callback_msg: u32,
+    h_monitor: isize,
+    u_edge: u32,
+    base_work_rect: RectArea,
 }
 
 static ACTIVE_SPLIT_APPBAR: Mutex<Option<ActiveWinAppBar>> = Mutex::new(None);
@@ -804,7 +807,7 @@ fn raw_rect_to_area(r: RawRect) -> RectArea {
     }
 }
 
-fn monitor_info_for_display(display: &DisplayTargetInfo) -> Option<RawMonitorInfo> {
+fn monitor_info_for_display(display: &DisplayTargetInfo) -> Option<(isize, RawMonitorInfo)> {
     let center = POINT {
         x: display.x.saturating_add((display.width_px / 2) as i32),
         y: display.y.saturating_add((display.height_px / 2) as i32),
@@ -821,7 +824,7 @@ fn monitor_info_for_display(display: &DisplayTargetInfo) -> Option<RawMonitorInf
             dw_flags: 0,
         };
         if GetMonitorInfoW(hmon, &mut info) != 0 {
-            Some(info)
+            Some((hmon, info))
         } else {
             None
         }
@@ -862,17 +865,33 @@ pub fn record_active_external_window() {
     }
 }
 
-/// Returns the monitor's real OS work area (`rcWork`, excluding the Windows Taskbar).
+/// Returns the monitor's real OS work area (`rcWork`, excluding the Windows Taskbar, and never
+/// double-shrunk by PinShot's own active Split-Dock AppBar reservation).
 pub fn query_display_work_area(display: &DisplayTargetInfo) -> RectArea {
-    monitor_info_for_display(display)
-        .map(|info| raw_rect_to_area(info.rc_work))
-        .filter(|r| r.width > 0 && r.height > 0)
-        .unwrap_or(RectArea {
-            x: display.x,
-            y: display.y,
-            width: display.width_px,
-            height: display.height_px,
-        })
+    if let Some((hmon, info)) = monitor_info_for_display(display) {
+        if let Some(active) = ACTIVE_SPLIT_APPBAR
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|a| {
+                a.h_monitor == hmon
+                    && a.base_work_rect.width > 0
+                    && a.base_work_rect.height > 0
+            })
+        {
+            return active.base_work_rect;
+        }
+        let live = raw_rect_to_area(info.rc_work);
+        if live.width > 0 && live.height > 0 {
+            return live;
+        }
+    }
+    RectArea {
+        x: display.x,
+        y: display.y,
+        width: display.width_px,
+        height: display.height_px,
+    }
 }
 
 /// Reserves a genuine OS Desktop AppBar strip via Win32 `SHAppBarMessage` on `display` so
@@ -887,20 +906,25 @@ pub fn apply_split_dock_work_area(
     if hwnd_raw == 0 || dock_width_px == 0 {
         return None;
     }
-    let info = monitor_info_for_display(display)?;
-    let mon_rc = info.rc_monitor;
-    let mon_w = mon_rc.right.saturating_sub(mon_rc.left).max(1) as u32;
-    let clamped_w = dock_width_px.min((mon_w / 2).max(96)) as i32;
+    let u_edge = match edge {
+        SplitDockEdge::Left => ABE_LEFT,
+        SplitDockEdge::Right => ABE_RIGHT,
+    };
+    let (mut hmon, mut info) = monitor_info_for_display(display)?;
 
     let mut guard = ACTIVE_SPLIT_APPBAR
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = (*guard).filter(|p| p.hwnd != hwnd_raw) {
+    // Unregister and re-read clean work area if HWND, monitor, or docked edge changed so Windows
+    // Explorer immediately clears the old edge inset without leaving ghost gaps.
+    if let Some(prev) =
+        (*guard).filter(|p| p.hwnd != hwnd_raw || p.h_monitor != hmon || p.u_edge != u_edge)
+    {
         let mut rem = RawAppBarData {
             cb_size: std::mem::size_of::<RawAppBarData>() as u32,
             hwnd: prev.hwnd,
             u_callback_message: prev.callback_msg,
-            u_edge: ABE_RIGHT,
+            u_edge: prev.u_edge,
             rc: RawRect::default(),
             l_param: 0,
         };
@@ -908,11 +932,16 @@ pub fn apply_split_dock_work_area(
             let _ = SHAppBarMessage(ABM_REMOVE, &mut rem);
         }
         *guard = None;
+        if let Some(refreshed) = monitor_info_for_display(display) {
+            hmon = refreshed.0;
+            info = refreshed.1;
+        }
     }
 
-    let callback_msg = match *guard {
-        Some(active) => active.callback_msg,
+    let (callback_msg, base_work_rect) = match *guard {
+        Some(active) => (active.callback_msg, active.base_work_rect),
         None => {
+            let clean_work = raw_rect_to_area(info.rc_work);
             let mut wide_name: Vec<u16> = "PinShotSplitDockAppBarMsg"
                 .encode_utf16()
                 .chain(std::iter::once(0))
@@ -922,7 +951,7 @@ pub fn apply_split_dock_work_area(
                 cb_size: std::mem::size_of::<RawAppBarData>() as u32,
                 hwnd: hwnd_raw,
                 u_callback_message: msg_id,
-                u_edge: ABE_RIGHT,
+                u_edge,
                 rc: RawRect::default(),
                 l_param: 0,
             };
@@ -932,15 +961,22 @@ pub fn apply_split_dock_work_area(
             *guard = Some(ActiveWinAppBar {
                 hwnd: hwnd_raw,
                 callback_msg: msg_id,
+                h_monitor: hmon,
+                u_edge,
+                base_work_rect: clean_work,
             });
-            msg_id
+            (msg_id, clean_work)
         }
     };
 
-    let u_edge = match edge {
-        SplitDockEdge::Left => ABE_LEFT,
-        SplitDockEdge::Right => ABE_RIGHT,
+    let mon_rc = info.rc_monitor;
+    let mon_w = mon_rc.right.saturating_sub(mon_rc.left).max(1) as u32;
+    let max_basis_w = if base_work_rect.width > 0 {
+        base_work_rect.width
+    } else {
+        mon_w
     };
+    let clamped_w = dock_width_px.min((max_basis_w / 2).max(96)) as i32;
 
     let mut abd = RawAppBarData {
         cb_size: std::mem::size_of::<RawAppBarData>() as u32,
@@ -982,19 +1018,19 @@ pub fn apply_split_dock_work_area(
     }
 
     let remaining = monitor_info_for_display(display)
-        .map(|updated| raw_rect_to_area(updated.rc_work))
+        .map(|(_, updated)| raw_rect_to_area(updated.rc_work))
         .filter(|r| r.width > 0 && r.height > 0)
         .unwrap_or_else(|| match edge {
             SplitDockEdge::Left => RectArea {
                 x: dock_rect.x.saturating_add(dock_rect.width as i32),
                 y: dock_rect.y,
-                width: mon_w.saturating_sub(dock_rect.width),
+                width: max_basis_w.saturating_sub(dock_rect.width),
                 height: dock_rect.height,
             },
             SplitDockEdge::Right => RectArea {
                 x: mon_rc.left,
                 y: dock_rect.y,
-                width: mon_w.saturating_sub(dock_rect.width),
+                width: max_basis_w.saturating_sub(dock_rect.width),
                 height: dock_rect.height,
             },
         });
@@ -1015,7 +1051,7 @@ pub fn release_split_dock_work_area() -> bool {
         cb_size: std::mem::size_of::<RawAppBarData>() as u32,
         hwnd: active.hwnd,
         u_callback_message: active.callback_msg,
-        u_edge: ABE_RIGHT,
+        u_edge: active.u_edge,
         rc: RawRect::default(),
         l_param: 0,
     };

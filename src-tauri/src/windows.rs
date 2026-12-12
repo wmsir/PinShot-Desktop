@@ -1070,10 +1070,14 @@ pub fn close_sop_bar_window(app: &AppHandle) {
 
 /// Opens or repositions the frameless opaque Split-Screen Reference Dock window at physical `rect`,
 /// returning its native Win32 `HWND` as `isize` on Windows (or `0` on other platforms).
+/// When `apply_geometry_now` is `false` (Windows AppBar reservation path), native `SetWindowPos`
+/// inside `apply_split_dock_work_area` positions and reveals the window in one atomic step so
+/// width slider drags and edge switches never flicker.
 pub fn open_or_position_split_dock_window(
     app: &AppHandle,
     rect: RectArea,
     exclude_from_capture: bool,
+    apply_geometry_now: bool,
 ) -> Result<isize, String> {
     let win = if let Some(existing) = app.get_webview_window(WINDOW_SPLIT_DOCK) {
         existing
@@ -1100,16 +1104,18 @@ pub fn open_or_position_split_dock_window(
         created
     };
 
-    if rect.width > 0 && rect.height > 0 {
-        let pos = PhysicalPosition::new(rect.x, rect.y);
-        let size = PhysicalSize::new(rect.width, rect.height);
-        let _ = win.set_position(pos);
-        let _ = win.set_size(size);
-        let _ = win.set_position(pos);
-    }
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, exclude_from_capture);
-    let _ = win.show();
+    if apply_geometry_now {
+        if rect.width > 0 && rect.height > 0 {
+            let pos = PhysicalPosition::new(rect.x, rect.y);
+            let size = PhysicalSize::new(rect.width, rect.height);
+            let _ = win.set_position(pos);
+            let _ = win.set_size(size);
+            let _ = win.set_position(pos);
+        }
+        let _ = win.show();
+    }
 
     #[cfg(target_os = "windows")]
     let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);

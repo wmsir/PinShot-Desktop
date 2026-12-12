@@ -1,7 +1,10 @@
 //! Single-monitor Split-Screen Reference Dock (with OS work-area reservation & external window
 //! side-by-side fit) and Dual-Image Split / Curtain / Diff Compare Studio commands.
 
-use crate::commands::pin::create_and_open_pin;
+use crate::commands::capture::save_frame_with_policy;
+use crate::commands::pin::{
+    apply_pin_frame_transform, create_and_open_pin, pin_has_visual_transform,
+};
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
@@ -11,11 +14,11 @@ use pinshot_core::{
     DEFAULT_FREE_PIN_LIMIT, MAX_SPLIT_DOCK_LOGICAL_WIDTH, MIN_SPLIT_DOCK_LOGICAL_WIDTH,
 };
 use pinshot_platform::{
-    apply_split_dock_work_area, decode_image_file, fit_external_window_to_rect,
-    get_cursor_position_physical, list_displays, now_epoch_ms, query_display_work_area,
-    read_clipboard_payload, record_active_external_window, release_split_dock_work_area,
-    render_text_card_rgba, restore_fitted_external_window, select_display_for_cursor,
-    ClipboardPayload, RgbaFrame,
+    apply_split_dock_work_area, copy_rgba_to_clipboard, copy_text_to_clipboard, decode_image_file,
+    fit_external_window_to_rect, get_cursor_position_physical, list_displays, now_epoch_ms,
+    query_display_work_area, read_clipboard_payload, record_active_external_window,
+    release_split_dock_work_area, render_text_card_rgba, restore_fitted_external_window,
+    select_display_for_cursor, ClipboardPayload, RgbaFrame,
 };
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -104,10 +107,13 @@ pub fn apply_split_dock_window_and_work_area(
         snap.collapsed,
     );
 
+    let defer_to_win_appbar =
+        cfg!(target_os = "windows") && snap.reserve_work_area && !snap.collapsed;
     let hwnd_raw = windows::open_or_position_split_dock_window(
         app,
         dock_rect,
         snap.exclude_from_capture,
+        !defer_to_win_appbar,
     )?;
 
     let mut reserved_active = false;
@@ -121,8 +127,18 @@ pub fn apply_split_dock_window_and_work_area(
             if auto_fit_external {
                 let _ = fit_external_window_to_rect(remaining_rect, scale);
             }
-        } else if auto_fit_external && fit_external_window_to_rect(remaining_rect, scale) {
-            reserved_active = true;
+        } else {
+            if defer_to_win_appbar {
+                let _ = windows::open_or_position_split_dock_window(
+                    app,
+                    dock_rect,
+                    snap.exclude_from_capture,
+                    true,
+                );
+            }
+            if auto_fit_external && fit_external_window_to_rect(remaining_rect, scale) {
+                reserved_active = true;
+            }
         }
     }
 
@@ -222,6 +238,34 @@ pub fn push_frame_into_split_dock(
     apply_split_dock_window_and_work_area(app, state, true)
 }
 
+fn materialize_pin_frame_for_split(
+    state: &AppState,
+    meta: &PinWindowMeta,
+    prefix: &str,
+) -> Result<(String, u32, u32), String> {
+    if !pin_has_visual_transform(meta) {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?;
+        store.mark_pinned(&meta.frame_id);
+        let (w, h) = store
+            .get(&meta.frame_id)
+            .map(|f| (f.width.max(1), f.height.max(1)))
+            .unwrap_or((meta.original_width.max(1), meta.original_height.max(1)));
+        return Ok((meta.frame_id.clone(), w, h));
+    }
+
+    let source_frame = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .get(&meta.frame_id)
+        .ok_or_else(|| "贴图源图像已释放".to_string())?;
+    let transformed = apply_pin_frame_transform(&source_frame, meta)?;
+    store_frame_pinned(state, transformed, prefix)
+}
+
 fn load_image_slot_from_source(
     state: &AppState,
     source_kind: &str,
@@ -239,24 +283,14 @@ fn load_image_slot_from_source(
                 .find(|p| p.pin_id == pid)
                 .cloned()
                 .ok_or_else(|| "未找到目标置顶贴图".to_string())?;
-            let (w, h) = {
-                let mut store = state
-                    .frames
-                    .lock()
-                    .map_err(|_| "frame store lock poisoned".to_string())?;
-                store.mark_pinned(&meta.frame_id);
-                store
-                    .get(&meta.frame_id)
-                    .map(|f| (f.width, f.height))
-                    .unwrap_or((meta.original_width.max(1), meta.original_height.max(1)))
-            };
+            let (fid, w, h) = materialize_pin_frame_for_split(state, &meta, "cmp")?;
             Ok(CompareImageSlot {
                 label: if meta.is_text_card {
                     "文字贴图".to_string()
                 } else {
                     format!("桌面贴图 ({w}×{h})")
                 },
-                frame_id: meta.frame_id,
+                frame_id: fid,
                 width: w,
                 height: h,
                 source_kind: "pin".to_string(),
@@ -594,17 +628,7 @@ pub async fn add_item_to_split_dock(
                 if !is_feature_unlocked(&status, ProFeatureKey::UnlimitedPin, current_count) {
                     break;
                 }
-                let (w, h) = {
-                    let mut store = state
-                        .frames
-                        .lock()
-                        .map_err(|_| "frame store lock poisoned".to_string())?;
-                    store.mark_pinned(&meta.frame_id);
-                    store
-                        .get(&meta.frame_id)
-                        .map(|f| (f.width, f.height))
-                        .unwrap_or((meta.original_width.max(1), meta.original_height.max(1)))
-                };
+                let (fid, w, h) = materialize_pin_frame_for_split(&state, &meta, "dock")?;
                 let item = SplitDockItem {
                     id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
                     kind: if meta.is_text_card {
@@ -625,7 +649,7 @@ pub async fn add_item_to_split_dock(
                     } else {
                         format!("贴图 ({w}×{h})")
                     },
-                    frame_id: meta.frame_id.clone(),
+                    frame_id: fid.clone(),
                     width: w,
                     height: h,
                     text_content: meta.card_text.clone().unwrap_or_default(),
@@ -636,11 +660,14 @@ pub async fn add_item_to_split_dock(
                     dock.open = true;
                     dock.collapsed = false;
                 }
+                if let Ok(mut pins) = state.pins.lock() {
+                    pins.retain(|p| p.pin_id != meta.pin_id);
+                }
                 if let Some(win) = app.get_webview_window(&meta.window_label) {
                     let _ = win.close();
                 }
-                if let Ok(mut pins) = state.pins.lock() {
-                    pins.retain(|p| p.pin_id != meta.pin_id);
+                if fid != meta.frame_id {
+                    let _ = state.release_frame_if_unreferenced(&meta.frame_id);
                 }
                 moved += 1;
             }
@@ -664,17 +691,7 @@ pub async fn add_item_to_split_dock(
                 .cloned()
                 .ok_or_else(|| "未找到目标置顶贴图".to_string())?;
             record_active_external_window();
-            let (w, h) = {
-                let mut store = state
-                    .frames
-                    .lock()
-                    .map_err(|_| "frame store lock poisoned".to_string())?;
-                store.mark_pinned(&meta.frame_id);
-                store
-                    .get(&meta.frame_id)
-                    .map(|f| (f.width, f.height))
-                    .unwrap_or((meta.original_width.max(1), meta.original_height.max(1)))
-            };
+            let (fid, w, h) = materialize_pin_frame_for_split(&state, &meta, "dock")?;
             let item = SplitDockItem {
                 id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
                 kind: if meta.is_text_card {
@@ -695,7 +712,7 @@ pub async fn add_item_to_split_dock(
                 } else {
                     format!("贴图 ({w}×{h})")
                 },
-                frame_id: meta.frame_id.clone(),
+                frame_id: fid.clone(),
                 width: w,
                 height: h,
                 text_content: meta.card_text.clone().unwrap_or_default(),
@@ -710,11 +727,14 @@ pub async fn add_item_to_split_dock(
                 dock.open = true;
                 dock.collapsed = false;
             }
+            if let Ok(mut pins) = state.pins.lock() {
+                pins.retain(|p| p.pin_id != meta.pin_id);
+            }
             if let Some(win) = app.get_webview_window(&meta.window_label) {
                 let _ = win.close();
             }
-            if let Ok(mut pins) = state.pins.lock() {
-                pins.retain(|p| p.pin_id != meta.pin_id);
+            if fid != meta.frame_id {
+                let _ = state.release_frame_if_unreferenced(&meta.frame_id);
             }
             let _ = app.emit("pins-updated", true);
             apply_split_dock_window_and_work_area(&app, &state, true)
@@ -952,14 +972,21 @@ pub fn remove_split_dock_item(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<SplitDockState, String> {
-    let updated = {
+    let (removed_fid, updated) = {
         let mut dock = state
             .split_dock
             .lock()
             .map_err(|_| "split_dock lock poisoned".to_string())?;
-        dock.items.retain(|it| it.id != item_id);
-        dock.clone()
+        let fid = dock
+            .items
+            .iter()
+            .position(|it| it.id == item_id)
+            .map(|pos| dock.items.remove(pos).frame_id);
+        (fid, dock.clone())
     };
+    if let Some(fid) = removed_fid {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
     let _ = app.emit("split-dock-updated", &updated);
     Ok(updated)
 }
@@ -994,16 +1021,96 @@ pub fn clear_split_dock_items(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SplitDockState, String> {
-    let updated = {
+    let (drained_fids, updated) = {
         let mut dock = state
             .split_dock
             .lock()
             .map_err(|_| "split_dock lock poisoned".to_string())?;
-        dock.items.clear();
-        dock.clone()
+        let fids: Vec<String> = dock.items.drain(..).map(|it| it.frame_id).collect();
+        (fids, dock.clone())
     };
+    for fid in drained_fids {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
     let _ = app.emit("split-dock-updated", &updated);
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn copy_split_dock_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = state
+        .split_dock
+        .lock()
+        .map_err(|_| "split_dock lock poisoned".to_string())?
+        .items
+        .iter()
+        .find(|it| it.id == item_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标分屏参考卡".to_string())?;
+
+    if item.kind == SplitDockItemKind::Text && !item.text_content.trim().is_empty() {
+        let text = item.text_content;
+        tauri::async_runtime::spawn_blocking(move || {
+            copy_text_to_clipboard(&text).map_err(|e| format!("复制便签文字失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("复制便签文字线程异常: {e}"))??;
+        windows::maybe_show_tray_toast(&app, &state, "已复制参考文字", &item.title, "success");
+        return Ok(());
+    }
+
+    let frame = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .get(&item.frame_id)
+        .ok_or_else(|| "分屏参考图源帧已释放".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制分屏参考图失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("复制分屏参考图线程异常: {e}"))??;
+    windows::maybe_show_tray_toast(&app, &state, "已复制分屏参考图", &item.title, "success");
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_split_dock_item(
+    state: State<'_, AppState>,
+    item_id: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    let item = state
+        .split_dock
+        .lock()
+        .map_err(|_| "split_dock lock poisoned".to_string())?
+        .items
+        .iter()
+        .find(|it| it.id == item_id)
+        .cloned()
+        .ok_or_else(|| "未找到目标分屏参考卡".to_string())?;
+
+    let frame = state
+        .frames
+        .lock()
+        .map_err(|_| "frame store lock poisoned".to_string())?
+        .get(&item.frame_id)
+        .ok_or_else(|| "分屏参考图源帧已释放".to_string())?;
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        save_frame_with_policy(&frame, "SplitDock", &settings, target_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("保存分屏参考图线程异常: {e}"))?
 }
 
 // ============================================================================
@@ -1099,21 +1206,34 @@ pub async fn open_split_compare(
             }
         }
 
-        let mut guard = st
-            .split_compare
-            .lock()
-            .map_err(|_| "split_compare lock poisoned".to_string())?;
-        if left_slot.is_some() || left_source_kind.is_some() {
-            guard.left = left_slot;
+        let (replaced_fids, next_session) = {
+            let mut guard = st
+                .split_compare
+                .lock()
+                .map_err(|_| "split_compare lock poisoned".to_string())?;
+            let mut old_fids: Vec<String> = Vec::new();
+            if left_slot.is_some() || left_source_kind.is_some() {
+                if let Some(old) = guard.left.take() {
+                    old_fids.push(old.frame_id);
+                }
+                guard.left = left_slot;
+            }
+            if right_slot.is_some() || right_source_kind.is_some() {
+                if let Some(old) = guard.right.take() {
+                    old_fids.push(old.frame_id);
+                }
+                guard.right = right_slot;
+            }
+            if let Some(m) = mode {
+                guard.default_mode = m;
+            }
+            guard.updated_at = now_epoch_ms();
+            (old_fids, guard.clone())
+        };
+        for fid in replaced_fids {
+            let _ = st.release_frame_if_unreferenced(&fid);
         }
-        if right_slot.is_some() || right_source_kind.is_some() {
-            guard.right = right_slot;
-        }
-        if let Some(m) = mode {
-            guard.default_mode = m;
-        }
-        guard.updated_at = now_epoch_ms();
-        Ok(guard.clone())
+        Ok(next_session)
     })
     .await
     .map_err(|e| format!("初始化双图对比工作台异常: {e}"))??;
@@ -1140,17 +1260,23 @@ pub async fn set_split_compare_slot(
     let updated = tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
         let st = app_bg.state::<AppState>();
         let loaded = load_image_slot_from_source(&st, &source_kind, source_id.as_deref())?;
-        let mut guard = st
-            .split_compare
-            .lock()
-            .map_err(|_| "split_compare lock poisoned".to_string())?;
-        if target_left {
-            guard.left = Some(loaded);
-        } else {
-            guard.right = Some(loaded);
+        let (old_fid, next_session) = {
+            let mut guard = st
+                .split_compare
+                .lock()
+                .map_err(|_| "split_compare lock poisoned".to_string())?;
+            let prev = if target_left {
+                guard.left.replace(loaded)
+            } else {
+                guard.right.replace(loaded)
+            };
+            guard.updated_at = now_epoch_ms();
+            (prev.map(|p| p.frame_id), guard.clone())
+        };
+        if let Some(fid) = old_fid {
+            let _ = st.release_frame_if_unreferenced(&fid);
         }
-        guard.updated_at = now_epoch_ms();
-        Ok(guard.clone())
+        Ok(next_session)
     })
     .await
     .map_err(|e| format!("载入对比图槽位异常: {e}"))??;

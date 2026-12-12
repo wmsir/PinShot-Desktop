@@ -5,12 +5,16 @@
   import {
     copyRenderedPng,
     frameUrl,
+    getAppSettings,
     getSplitCompareSession,
     isTauriRuntime,
     listHistory,
     listPins,
     pickLocalImagePath,
     pinFrame,
+    repeatLastCapture,
+    resolveSaveTargetPath,
+    saveRenderedPng,
     setSplitCompareSlot,
     startCapture,
     storeRenderedPngFrame,
@@ -23,11 +27,12 @@
     computeCompareFitScale,
     computeRgbaPixelDiff,
   } from '../lib/splitCompare';
-  import type {
-    CaptureHistoryItem,
-    CompareViewMode,
-    PinWindowMeta,
-    SplitCompareSession,
+  import {
+    previewFilenameTemplate,
+    type CaptureHistoryItem,
+    type CompareViewMode,
+    type PinWindowMeta,
+    type SplitCompareSession,
   } from '../lib/types';
 
   const MODES: Array<{ id: CompareViewMode; label: string }> = [
@@ -73,17 +78,33 @@
   let imgBLoaded = $state(false);
 
   let pickerSlot = $state<'left' | 'right' | null>(null);
+  let pendingCaptureSlot = $state<'left' | 'right' | null>(null);
+  let preCaptureHistoryTopId = $state<string | null>(null);
+  let stretchMatchB = $state(false);
+  let userAdjustedZoom = $state(false);
   let recentPins = $state<PinWindowMeta[]>([]);
   let recentHistory = $state<CaptureHistoryItem[]>([]);
   let statusNotice = $state('');
   let exporting = $state(false);
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const sizeMismatch = $derived(
+    Boolean(
+      session.left &&
+        session.right &&
+        (session.left.width !== session.right.width ||
+          session.left.height !== session.right.height)
+    )
+  );
   const baseW = $derived(
-    Math.max(session.left?.width ?? 0, session.right?.width ?? 0, 1)
+    stretchMatchB && session.left
+      ? Math.max(session.left.width, 1)
+      : Math.max(session.left?.width ?? 0, session.right?.width ?? 0, 1)
   );
   const baseH = $derived(
-    Math.max(session.left?.height ?? 0, session.right?.height ?? 0, 1)
+    stretchMatchB && session.left
+      ? Math.max(session.left.height, 1)
+      : Math.max(session.left?.height ?? 0, session.right?.height ?? 0, 1)
   );
 
   function flashStatus(msg: string): void {
@@ -119,6 +140,7 @@
   }
 
   function fitZoomToStage(): void {
+    userAdjustedZoom = false;
     if (!stageEl || baseW <= 1 || baseH <= 1) {
       zoom = 1;
       panX = 0;
@@ -138,6 +160,7 @@
     const tol = diffTolerance;
     const ox = rightOffsetX;
     const oy = rightOffsetY;
+    const stretch = stretchMatchB;
     const aOk = imgALoaded;
     const bOk = imgBLoaded;
     const canvas = diffCanvasEl;
@@ -145,15 +168,13 @@
     const imgB = imgBEl;
     if (activeMode !== 'diff' || !canvas || !imgA || !imgB || !aOk || !bOk) return;
 
-    const w = Math.min(2048, Math.max(imgA.naturalWidth, imgB.naturalWidth, 1));
-    const h = Math.min(2048, Math.max(imgA.naturalHeight, imgB.naturalHeight, 1));
-    const scaleDown = Math.min(
-      1,
-      w / Math.max(imgA.naturalWidth, imgB.naturalWidth, 1),
-      h / Math.max(imgA.naturalHeight, imgB.naturalHeight, 1)
-    );
-    const cw = Math.max(1, Math.round(Math.max(imgA.naturalWidth, imgB.naturalWidth) * scaleDown));
-    const ch = Math.max(1, Math.round(Math.max(imgA.naturalHeight, imgB.naturalHeight) * scaleDown));
+    const targetW = stretch ? imgA.naturalWidth : Math.max(imgA.naturalWidth, imgB.naturalWidth, 1);
+    const targetH = stretch ? imgA.naturalHeight : Math.max(imgA.naturalHeight, imgB.naturalHeight, 1);
+    const w = Math.min(2048, Math.max(targetW, 1));
+    const h = Math.min(2048, Math.max(targetH, 1));
+    const scaleDown = Math.min(1, w / Math.max(targetW, 1), h / Math.max(targetH, 1));
+    const cw = Math.max(1, Math.round(targetW * scaleDown));
+    const ch = Math.max(1, Math.round(targetH * scaleDown));
 
     const offA = document.createElement('canvas');
     offA.width = cw;
@@ -165,13 +186,21 @@
     const ctxB = offB.getContext('2d', { willReadFrequently: true });
     if (!ctxA || !ctxB) return;
 
-    ctxA.drawImage(imgA, 0, 0, Math.round(imgA.naturalWidth * scaleDown), Math.round(imgA.naturalHeight * scaleDown));
+    ctxA.drawImage(
+      imgA,
+      0,
+      0,
+      Math.round(imgA.naturalWidth * scaleDown),
+      Math.round(imgA.naturalHeight * scaleDown)
+    );
+    const drawBW = stretch ? imgA.naturalWidth : imgB.naturalWidth;
+    const drawBH = stretch ? imgA.naturalHeight : imgB.naturalHeight;
     ctxB.drawImage(
       imgB,
       Math.round(ox * scaleDown),
       Math.round(oy * scaleDown),
-      Math.round(imgB.naturalWidth * scaleDown),
-      Math.round(imgB.naturalHeight * scaleDown)
+      Math.round(drawBW * scaleDown),
+      Math.round(drawBH * scaleDown)
     );
 
     try {
@@ -194,14 +223,17 @@
 
   onMount(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    let unlistenCompare: (() => void) | null = null;
+    let unlistenHistory: (() => void) | null = null;
+    let resizeObs: ResizeObserver | null = null;
+
     void (async () => {
       await refreshSession();
       await loadPickerSources();
       if (!disposed) {
         requestAnimationFrame(() => fitZoomToStage());
       }
-      const fn = await subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
+      const fn1 = await subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
         if (!disposed && next && typeof next === 'object') {
           session = next;
           if (next.defaultMode) mode = next.defaultMode;
@@ -210,12 +242,48 @@
           requestAnimationFrame(() => fitZoomToStage());
         }
       });
+      const fn2 = await subscribeEvent<unknown>('history-updated', () => {
+        if (disposed) return;
+        void (async () => {
+          await loadPickerSources();
+          if (pendingCaptureSlot) {
+            const slot = pendingCaptureSlot;
+            const newest = recentHistory[0];
+            if (newest && newest.id !== preCaptureHistoryTopId) {
+              pendingCaptureSlot = null;
+              preCaptureHistoryTopId = null;
+              try {
+                session = await setSplitCompareSlot({
+                  slot,
+                  sourceKind: 'history',
+                  sourceId: newest.id,
+                });
+                pickerSlot = null;
+                flashStatus(`新截图已自动载入${slot === 'left' ? '图 A' : '图 B'}`);
+              } catch (err) {
+                flashStatus(`自动载入新截图失败：${String(err)}`);
+              }
+            }
+          }
+        })();
+      });
       if (disposed) {
-        fn();
+        fn1();
+        fn2();
       } else {
-        unlisten = fn;
+        unlistenCompare = fn1;
+        unlistenHistory = fn2;
       }
     })();
+
+    if (typeof ResizeObserver !== 'undefined' && stageEl) {
+      resizeObs = new ResizeObserver(() => {
+        if (!userAdjustedZoom) {
+          fitZoomToStage();
+        }
+      });
+      resizeObs.observe(stageEl);
+    }
 
     const onWindowMove = (e: MouseEvent) => {
       if (draggingCurtain && (stackEl || stageEl)) {
@@ -241,7 +309,9 @@
       disposed = true;
       window.removeEventListener('mousemove', onWindowMove);
       window.removeEventListener('mouseup', onWindowUp);
-      if (unlisten) unlisten();
+      if (resizeObs) resizeObs.disconnect();
+      if (unlistenCompare) unlistenCompare();
+      if (unlistenHistory) unlistenHistory();
       if (noticeTimer) clearTimeout(noticeTimer);
     };
   });
@@ -249,6 +319,17 @@
   function handleKeyDown(e: KeyboardEvent): void {
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      const targetSlot: 'left' | 'right' = pickerSlot ?? (!session.left ? 'left' : 'right');
+      void handlePickClipboard(targetSlot);
+      return;
+    }
+    if (e.key === 'Escape' && pickerSlot) {
+      e.preventDefault();
+      pickerSlot = null;
+      return;
+    }
     if (mode === 'curtain' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const step = e.shiftKey ? 5 : 1;
@@ -256,6 +337,7 @@
     } else if (e.key === '0') {
       fitZoomToStage();
     } else if (e.key === '1') {
+      userAdjustedZoom = true;
       zoom = 1;
       panX = 0;
       panY = 0;
@@ -264,8 +346,50 @@
 
   function handleStageWheel(e: WheelEvent): void {
     e.preventDefault();
+    userAdjustedZoom = true;
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
     zoom = clampCompareZoom(zoom * factor);
+  }
+
+  async function handleCaptureIntoSlot(slot: 'left' | 'right'): Promise<void> {
+    await loadPickerSources();
+    preCaptureHistoryTopId = recentHistory[0]?.id ?? null;
+    pendingCaptureSlot = slot;
+    pickerSlot = null;
+    flashStatus(`请框选并保存/复制新截图，将自动载入${slot === 'left' ? '图 A' : '图 B'}`);
+    try {
+      await startCapture('standard');
+    } catch (err) {
+      pendingCaptureSlot = null;
+      flashStatus(`启动截图失败：${String(err)}`);
+    }
+  }
+
+  async function handleRepeatCaptureIntoSlotB(): Promise<void> {
+    const win = isTauriRuntime() ? getCurrentWindow() : null;
+    try {
+      if (win) {
+        await win.hide();
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await repeatLastCapture(true);
+      session = await setSplitCompareSlot({
+        slot: 'right',
+        sourceKind: 'clipboard',
+      });
+      flashStatus('已按上次同选区重截并自动载入图 B');
+    } catch (err) {
+      flashStatus(`重截同选区失败：${String(err)}`);
+    } finally {
+      if (win) {
+        try {
+          await win.show();
+          await win.setFocus();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   function handleStageMouseDown(e: MouseEvent): void {
@@ -385,8 +509,10 @@
         );
       }
     } else {
-      const w = Math.max(a.naturalWidth, b.naturalWidth);
-      const h = Math.max(a.naturalHeight, b.naturalHeight);
+      const w = stretchMatchB ? a.naturalWidth : Math.max(a.naturalWidth, b.naturalWidth);
+      const h = stretchMatchB ? a.naturalHeight : Math.max(a.naturalHeight, b.naturalHeight);
+      const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
+      const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
       canvas.width = w;
       canvas.height = h;
       ctx.fillStyle = '#0F172A';
@@ -395,7 +521,7 @@
       if (mode === 'onion') {
         ctx.save();
         ctx.globalAlpha = onionOpacity;
-        ctx.drawImage(b, rightOffsetX, rightOffsetY);
+        ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
         ctx.restore();
       } else {
         ctx.save();
@@ -404,7 +530,7 @@
           const splitX = Math.round((w * curtainPercent) / 100);
           ctx.rect(splitX, 0, w - splitX, h);
           ctx.clip();
-          ctx.drawImage(b, rightOffsetX, rightOffsetY);
+          ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
           ctx.restore();
           ctx.fillStyle = '#38BDF8';
           ctx.fillRect(splitX - 1, 0, 2, h);
@@ -412,7 +538,7 @@
           const splitY = Math.round((h * curtainPercent) / 100);
           ctx.rect(0, splitY, w, h - splitY);
           ctx.clip();
-          ctx.drawImage(b, rightOffsetX, rightOffsetY);
+          ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
           ctx.restore();
           ctx.fillStyle = '#38BDF8';
           ctx.fillRect(0, splitY - 1, w, 2);
@@ -453,6 +579,32 @@
       flashStatus('已将当前对比图置顶贴图到桌面');
     } catch (err) {
       flashStatus(`贴图对比图失败：${String(err)}`);
+    } finally {
+      exporting = false;
+    }
+  }
+
+  async function handleSaveCompareImage(): Promise<void> {
+    if (exporting) return;
+    exporting = true;
+    try {
+      const png = await renderComparisonPng();
+      if (!png) return;
+      const st = await getAppSettings();
+      const baseName = previewFilenameTemplate(st.filenameTemplate, 'compare');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        'png',
+        'PNG 图片'
+      );
+      if (targetPath === null) return;
+      const saved = await saveRenderedPng(png, targetPath, 'Compare');
+      if (saved) {
+        flashStatus('对比结果图已保存');
+      }
+    } catch (err) {
+      flashStatus(`保存对比图失败：${String(err)}`);
     } finally {
       exporting = false;
     }
@@ -550,6 +702,7 @@
         class="tool-chip mono"
         aria-label="缩放重置为 100% 原始像素"
         onclick={() => {
+          userAdjustedZoom = true;
           zoom = 1;
           panX = 0;
           panY = 0;
@@ -565,6 +718,15 @@
         onclick={handleToggleAlwaysOnTop}
       >
         {alwaysOnTop ? '已置顶' : '置顶'}
+      </button>
+      <button
+        type="button"
+        class="action-btn"
+        disabled={exporting || !session.left || !session.right}
+        aria-label="保存当前双图对比结果图为 PNG 文件"
+        onclick={handleSaveCompareImage}
+      >
+        保存对比图
       </button>
       <button
         type="button"
@@ -639,6 +801,15 @@
       {#if session.right}
         <span class="mono slot-dim">{session.right.width}×{session.right.height}</span>
       {/if}
+      <button
+        type="button"
+        class="slot-btn"
+        title="按上次截图相同坐标立即重截并载入图 B（UI 改稿对比神技）"
+        aria-label="按上次同选区重截并直接载入图 B"
+        onclick={handleRepeatCaptureIntoSlotB}
+      >
+        重截入 B
+      </button>
       <button
         type="button"
         class="slot-btn"
@@ -726,10 +897,10 @@
           <button
             type="button"
             class="slot-btn"
-            aria-label="启动新截图以添加到历史后再对比"
-            onclick={() => startCapture('standard')}
+            aria-label={`启动新截图并自动载入${pickerSlot === 'left' ? '图 A' : '图 B'}`}
+            onclick={() => pickerSlot && handleCaptureIntoSlot(pickerSlot)}
           >
-            + 新截一张
+            + 新截载入此槽
           </button>
           <button
             type="button"
@@ -766,6 +937,27 @@
           </button>
         {/each}
       </div>
+    </div>
+  {/if}
+
+  {#if sizeMismatch && session.left && session.right}
+    <div class="mismatch-bar">
+      <span>
+        两图分辨率不同（图 A <b class="mono">{session.left.width}×{session.left.height}</b> vs 图 B
+        <b class="mono">{session.right.width}×{session.right.height}</b>）
+      </span>
+      <button
+        type="button"
+        class="slot-btn"
+        class:stretch-on={stretchMatchB}
+        aria-label="切换图 B 是保持 1 比 1 原始像素对齐还是拉伸匹配图 A 尺寸"
+        onclick={() => {
+          stretchMatchB = !stretchMatchB;
+          requestAnimationFrame(() => fitZoomToStage());
+        }}
+      >
+        {stretchMatchB ? '✓ 已按图 A 拉伸对齐（点此切回 1:1）' : '按图 A 尺寸拉伸对齐'}
+      </button>
     </div>
   {/if}
 
@@ -888,6 +1080,8 @@
             class="stack-img"
             class:pixelated={zoom >= 2}
             draggable="false"
+            style:width={stretchMatchB && session.left ? `${session.left.width}px` : undefined}
+            style:height={stretchMatchB && session.left ? `${session.left.height}px` : undefined}
             style:opacity={mode === 'onion' ? onionOpacity : 1}
             style:transform={`translate(${rightOffsetX}px, ${rightOffsetY}px)`}
             style:clip-path={mode === 'curtain'
@@ -904,10 +1098,13 @@
             class:horizontal={!curtainVertical}
             style:left={curtainVertical ? `${curtainPercent}%` : '0'}
             style:top={curtainVertical ? '0' : `${curtainPercent}%`}
+            style:width={curtainVertical ? `${Math.max(1, 2 / zoom)}px` : undefined}
+            style:height={!curtainVertical ? `${Math.max(1, 2 / zoom)}px` : undefined}
           >
             <button
               type="button"
               class="curtain-handle"
+              style:transform={`translate(-50%, -50%) scale(${1 / zoom})`}
               aria-label="拖动卷帘对比分割线"
               onmousedown={(e) => {
                 e.stopPropagation();
@@ -1205,6 +1402,25 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .mismatch-bar {
+    padding: 5px 12px;
+    font-size: 11.5px;
+    background: rgba(245, 158, 11, 0.14);
+    border-bottom: 1px solid rgba(245, 158, 11, 0.32);
+    color: #fde68a;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .slot-btn.stretch-on {
+    background: rgba(245, 158, 11, 0.28);
+    border-color: rgba(251, 191, 36, 0.65);
+    color: #fef3c7;
   }
 
   .toast-line {

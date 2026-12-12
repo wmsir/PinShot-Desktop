@@ -13,6 +13,7 @@
     pinFrame,
     rerunOcrOnActiveFrame,
     resolveSaveTargetPath,
+    saveRenderedPng,
     saveTextFile,
     storeRenderedPngFrame,
     subscribeEvent,
@@ -384,6 +385,32 @@
       showNotice('已复制原位译文图片到剪贴板');
     } catch (err) {
       showNotice(`复制译文图片失败：${String(err)}`);
+    } finally {
+      renderingTranslated = false;
+    }
+  }
+
+  async function handleSaveTranslatedImage(): Promise<void> {
+    if (renderingTranslated) return;
+    renderingTranslated = true;
+    try {
+      const pngBytes = await renderTranslatedOverlayPng();
+      if (!pngBytes) return;
+      const st = await getAppSettings();
+      const baseName = previewFilenameTemplate(st.filenameTemplate, 'translated');
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        baseName,
+        'png',
+        'PNG 图片'
+      );
+      if (targetPath === null) return;
+      const saved = await saveRenderedPng(pngBytes, targetPath, 'Translated');
+      if (saved) {
+        showNotice('原位译文图片已保存');
+      }
+    } catch (err) {
+      showNotice(`保存译文图片失败：${String(err)}`);
     } finally {
       renderingTranslated = false;
     }
@@ -947,6 +974,15 @@
                 }}
               >
                 复制全部译文
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-secondary"
+                disabled={renderingTranslated}
+                aria-label="保存原位译文覆盖截图为 PNG 文件"
+                onclick={handleSaveTranslatedImage}
+              >
+                保存译文图
               </button>
               <button
                 type="button"

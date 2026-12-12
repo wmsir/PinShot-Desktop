@@ -314,8 +314,13 @@ pub async fn close_ocr_result_window(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if let Ok(mut active) = state.active_ocr.lock() {
-        *active = None;
+    let prev_source_id = state
+        .active_ocr
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|o| o.source_frame_id));
+    if let Some(fid) = prev_source_id {
+        let _ = state.release_frame_if_unreferenced(&fid);
     }
     windows::close_window_if_open(&app, windows::WINDOW_OCR_RESULT);
     Ok(())

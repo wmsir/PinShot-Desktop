@@ -1800,6 +1800,18 @@ export async function copyRenderedPng(pngBytes: Uint8Array): Promise<void> {
   await invoke<void>('copy_rendered_png', pngBytes);
 }
 
+export async function saveRenderedPng(
+  pngBytes: Uint8Array,
+  targetPath?: string | null,
+  tag?: string | null
+): Promise<string> {
+  const packed = packBinaryCommandPayload(
+    { targetPath: targetPath ?? null, tag: tag ?? null },
+    pngBytes
+  );
+  return invoke<string>('save_rendered_png', packed);
+}
+
 // ---------- Click-Driven Auto SOP Recorder ----------
 
 export async function startSopRecording(params?: {
@@ -1938,6 +1950,22 @@ export async function reorderSplitDockItem(
 export async function clearSplitDockItems(): Promise<SplitDockState> {
   if (!isTauriRuntime()) return createDefaultSplitDockState();
   return invoke<SplitDockState>('clear_split_dock_items');
+}
+
+export async function copySplitDockItem(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('copy_split_dock_item', { itemId });
+}
+
+export async function saveSplitDockItem(
+  itemId: string,
+  targetPath?: string | null
+): Promise<string> {
+  if (!isTauriRuntime()) return targetPath ?? '';
+  return invoke<string>('save_split_dock_item', {
+    itemId,
+    targetPath: targetPath ?? null,
+  });
 }
 
 export async function getSplitCompareSession(): Promise<SplitCompareSession> {

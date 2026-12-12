@@ -45,7 +45,17 @@ pub fn handle_pin_context_menu_event(app: &AppHandle, raw_id: &str) {
     }
 }
 
-fn apply_pin_frame_transform(frame: &RgbaFrame, meta: &PinWindowMeta) -> Result<RgbaFrame, String> {
+pub(crate) fn pin_has_visual_transform(meta: &PinWindowMeta) -> bool {
+    normalize_quarter_rotation(meta.rotation_deg) != 0
+        || meta.flip_horizontal
+        || meta.flip_vertical
+        || meta.grayscale
+}
+
+pub(crate) fn apply_pin_frame_transform(
+    frame: &RgbaFrame,
+    meta: &PinWindowMeta,
+) -> Result<RgbaFrame, String> {
     let (rgba, w, h) = transform_rgba_pixels(
         &frame.rgba,
         frame.width,
@@ -191,9 +201,7 @@ pub fn replace_existing_pin_frame(
     };
 
     if old_frame_id != updated.frame_id {
-        if let Ok(mut store) = state.frames.lock() {
-            store.remove(&old_frame_id);
-        }
+        let _ = state.release_frame_if_unreferenced(&old_frame_id);
     }
     windows::update_pin_window_geometry(app, &updated);
     let _ = app.emit("pins-updated", true);
@@ -584,9 +592,7 @@ pub async fn close_pin_window(
     };
     if let Some(meta) = removed {
         windows::close_window_if_open(&app, &meta.window_label);
-        if let Ok(mut frames) = state.frames.lock() {
-            frames.remove(&meta.frame_id);
-        }
+        let _ = state.release_frame_if_unreferenced(&meta.frame_id);
     }
     let _ = app.emit("pins-updated", true);
     Ok(())
@@ -603,9 +609,7 @@ pub async fn close_all_pins(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
     for meta in drained {
         windows::close_window_if_open(&app, &meta.window_label);
-        if let Ok(mut frames) = state.frames.lock() {
-            frames.remove(&meta.frame_id);
-        }
+        let _ = state.release_frame_if_unreferenced(&meta.frame_id);
     }
     let _ = app.emit("pins-updated", true);
     Ok(())

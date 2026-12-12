@@ -12,6 +12,7 @@
     SUPPORT_EMAIL,
     createDefaultImageUploadConfig,
     createDefaultOcrEngineStatus,
+    createDefaultSplitDockConfig,
     createDefaultTranslationConfig,
     formatFileSize,
     previewFilenameTemplate,
@@ -29,6 +30,8 @@
     type OcrEngineMode,
     type OcrEngineStatus,
     type RecordingMode,
+    type SplitDockConfig,
+    type SplitDockEdge,
     type ThemeMode,
     type TranslationConfig,
     type TranslationProvider,
@@ -470,6 +473,27 @@
     { id: 'native', label: '系统原生 0-MB' },
   ];
 
+  const SPLIT_DOCK_EDGES: Array<{ id: SplitDockEdge; label: string }> = [
+    { id: 'left', label: '屏幕左侧' },
+    { id: 'right', label: '屏幕右侧' },
+  ];
+
+  const SPLIT_DOCK_WIDTH_PRESETS = [320, 380, 460, 560] as const;
+
+  const currentSplitDockConfig = $derived<SplitDockConfig>(
+    settings.splitDockConfig ?? createDefaultSplitDockConfig()
+  );
+
+  function patchSplitDock<K extends keyof SplitDockConfig>(
+    key: K,
+    value: SplitDockConfig[K]
+  ): void {
+    patch('splitDockConfig', {
+      ...currentSplitDockConfig,
+      [key]: value,
+    });
+  }
+
   let ignoredAppsDraft = $state('');
   $effect(() => {
     ignoredAppsDraft = (settings.clipboardIgnoredApps ?? []).join(', ');
@@ -664,6 +688,90 @@
           </button>
         {/each}
       </div>
+    </div>
+  </section>
+
+  <!-- Single-Monitor Split-Screen Reference Dock Preferences -->
+  <section class="card block">
+    <div class="title-with-badge">
+      <h3 class="heading-with-icon">
+        <Icon name="split" size={16} />
+        <span>单显示器侧边分屏参考栏（Ctrl+Shift+D）</span>
+      </h3>
+      <span class="badge-free">免费开放</span>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认停靠边缘</strong>
+        <p>选择单显示器分屏参考栏优先贴靠屏幕左侧或右侧，已打开时会实时生效</p>
+      </div>
+      <div class="seg" role="group" aria-label="选择侧边分屏参考栏默认停靠边缘">
+        {#each SPLIT_DOCK_EDGES as item (item.id)}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={currentSplitDockConfig.edge === item.id}
+            aria-label={`设置侧边分屏栏默认停靠于${item.label}`}
+            onclick={() => patchSplitDock('edge', item.id)}
+          >
+            {item.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
+        <strong>默认分屏栏宽度（<span class="mono">{currentSplitDockConfig.widthLogical} px</span>）</strong>
+        <p>支持 240–760 px 逻辑宽度，超过当前屏幕一半宽度时自动安全保护</p>
+      </div>
+      <div class="inline-controls">
+        <div class="seg">
+          {#each SPLIT_DOCK_WIDTH_PRESETS as w (w)}
+            <button
+              type="button"
+              class="seg-btn mono"
+              class:active={currentSplitDockConfig.widthLogical === w}
+              aria-label={`设置默认分屏宽度为 ${w} 像素`}
+              onclick={() => patchSplitDock('widthLogical', w)}
+            >
+              {w}
+            </button>
+          {/each}
+        </div>
+        <input
+          type="range"
+          min="240"
+          max="760"
+          step="10"
+          value={currentSplitDockConfig.widthLogical}
+          aria-label="拖动滑块调节默认分屏停靠栏宽度"
+          onchange={(e) => patchSplitDock('widthLogical', Number(e.currentTarget.value))}
+        />
+      </div>
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={currentSplitDockConfig.reserveWorkArea}
+          aria-label="开启防遮挡专属分屏工作区"
+          onchange={(e) => patchSplitDock('reserveWorkArea', e.currentTarget.checked)}
+        />
+        <span>开启专属防遮挡工作区（Windows 系统级 AppBar 保留区 / macOS 智能并排）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={currentSplitDockConfig.excludeFromCapture}
+          aria-label="侧边分屏参考栏在录屏与截图中默认隐形"
+          onchange={(e) => patchSplitDock('excludeFromCapture', e.currentTarget.checked)}
+        />
+        <span>默认录屏与截图隐形（边看参考稿边演示录屏，成片干干净净）</span>
+      </label>
     </div>
   </section>
 

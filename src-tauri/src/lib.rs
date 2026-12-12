@@ -934,7 +934,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == windows::WINDOW_MAIN {
+                let label = window.label();
+                if label == windows::WINDOW_MAIN {
                     let app = window.app_handle();
                     let should_hide = app
                         .try_state::<AppState>()
@@ -956,12 +957,30 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     }
+                } else if label == windows::WINDOW_SPLIT_DOCK {
+                    // Intercept Alt+F4 / OS close on the Split-Screen Reference Dock so the Win32
+                    // AppBar reservation and fitted external window are ALWAYS cleanly restored.
+                    api.prevent_close();
+                    let _ = pinshot_platform::release_split_dock_work_area();
+                    let _ = pinshot_platform::restore_fitted_external_window();
+                    let _ = window.hide();
+                    let app = window.app_handle();
+                    let updated = app.try_state::<AppState>().and_then(|state| {
+                        let mut dock = state.split_dock.lock().ok()?;
+                        dock.open = false;
+                        dock.collapsed = false;
+                        dock.work_area_reserved_active = false;
+                        Some(dock.clone())
+                    });
+                    if let Some(dock_state) = updated {
+                        let _ = app.emit("split-dock-updated", &dock_state);
+                    }
                 }
             }
             WindowEvent::Destroyed => {
                 let label = window.label();
+                let app = window.app_handle();
                 if label.starts_with("pin-") {
-                    let app = window.app_handle();
                     if let Some(state) = app.try_state::<AppState>() {
                         let removed = state.pins.lock().ok().and_then(|mut pins| {
                             pins.iter()
@@ -969,10 +988,48 @@ pub fn run() {
                                 .map(|pos| pins.remove(pos))
                         });
                         if let Some(meta) = removed {
-                            if let Ok(mut frames) = state.frames.lock() {
-                                frames.remove(&meta.frame_id);
-                            }
+                            let _ = state.release_frame_if_unreferenced(&meta.frame_id);
                             let _ = app.emit("pins-updated", true);
+                        }
+                    }
+                } else if label == windows::WINDOW_SPLIT_DOCK {
+                    let _ = pinshot_platform::release_split_dock_work_area();
+                    let _ = pinshot_platform::restore_fitted_external_window();
+                    let updated = app.try_state::<AppState>().and_then(|state| {
+                        let mut dock = state.split_dock.lock().ok()?;
+                        dock.open = false;
+                        dock.collapsed = false;
+                        dock.work_area_reserved_active = false;
+                        Some(dock.clone())
+                    });
+                    if let Some(dock_state) = updated {
+                        let _ = app.emit("split-dock-updated", &dock_state);
+                    }
+                } else if label == windows::WINDOW_SPLIT_COMPARE {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let released = state.split_compare.lock().ok().map(|mut cmp| {
+                            let left = cmp.left.take().map(|s| s.frame_id);
+                            let right = cmp.right.take().map(|s| s.frame_id);
+                            (left, right)
+                        });
+                        if let Some((left_fid, right_fid)) = released {
+                            if let Some(fid) = left_fid {
+                                let _ = state.release_frame_if_unreferenced(&fid);
+                            }
+                            if let Some(fid) = right_fid {
+                                let _ = state.release_frame_if_unreferenced(&fid);
+                            }
+                        }
+                    }
+                } else if label == windows::WINDOW_OCR_RESULT {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let prev = state
+                            .active_ocr
+                            .lock()
+                            .ok()
+                            .and_then(|mut active| active.take().map(|o| o.source_frame_id));
+                        if let Some(fid) = prev {
+                            let _ = state.release_frame_if_unreferenced(&fid);
                         }
                     }
                 }
@@ -1128,6 +1185,7 @@ pub fn run() {
             commands::translate::translate_ocr_blocks,
             commands::translate::store_rendered_png_frame,
             commands::translate::copy_rendered_png,
+            commands::translate::save_rendered_png,
             // Click-Driven Auto SOP Recorder
             commands::sop::start_sop_recording,
             commands::sop::get_sop_recording_state,
@@ -1147,6 +1205,8 @@ pub fn run() {
             commands::split::remove_split_dock_item,
             commands::split::reorder_split_dock_item,
             commands::split::clear_split_dock_items,
+            commands::split::copy_split_dock_item,
+            commands::split::save_split_dock_item,
             commands::split::get_split_compare_session,
             commands::split::open_split_compare,
             commands::split::set_split_compare_slot,

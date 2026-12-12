@@ -1,7 +1,9 @@
 //! BYO-endpoint in-place screen translation (Local Ollama / OpenAI-compatible / DeepL)
 //! and rendered translated-image Pin/Clipboard helpers.
 
-use crate::commands::capture::extract_raw_ipc_bytes;
+use crate::commands::capture::{
+    extract_raw_ipc_bytes, parse_framed_binary_payload, save_frame_with_policy,
+};
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
@@ -9,6 +11,7 @@ use pinshot_core::{
     TranslationProvider, APP_VERSION,
 };
 use pinshot_platform::{copy_rgba_to_clipboard, decode_image_bytes};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -533,6 +536,47 @@ pub async fn copy_rendered_png(request: tauri::ipc::Request<'_>) -> Result<(), S
     })
     .await
     .map_err(|e| format!("复制译文图片线程异常: {e}"))?
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SaveRenderedPngMeta {
+    target_path: Option<String>,
+    tag: Option<String>,
+}
+
+/// Saves a rendered PNG image (such as a Split-Compare composite or in-place translated overlay)
+/// sent via zero-JSON binary framing `[u32_le meta_len][json_meta][png_bytes]` using the user's
+/// save policy (`explicit_target_path` or `Download/PinShot/<filename_template>`).
+#[tauri::command]
+pub async fn save_rendered_png(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let raw = extract_raw_ipc_bytes(request)?;
+    let (meta_bytes, png_slice) = parse_framed_binary_payload(&raw)?;
+    let meta: SaveRenderedPngMeta =
+        serde_json::from_slice(meta_bytes).map_err(|e| format!("解析保存参数失败: {e}"))?;
+    let png_bytes = png_slice.to_vec();
+    let settings = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let tag = meta
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Compare")
+        .to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let frame = decode_image_bytes(&png_bytes).map_err(|e| format!("解码导出图像失败: {e}"))?;
+        save_frame_with_policy(&frame, &tag, &settings, meta.target_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("保存导出图像线程异常: {e}"))?
 }
 
 #[cfg(test)]
