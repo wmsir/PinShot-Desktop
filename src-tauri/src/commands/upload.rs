@@ -68,8 +68,8 @@ fn format_ext_and_mime(format: ImageExportFormat) -> (&'static str, &'static str
 }
 
 fn join_remote_prefix(base_prefix: &str, sub_prefix: &str) -> String {
-    let base = base_prefix.trim().trim_matches(|c| c == '/' || c == '\\');
-    let sub = sub_prefix.trim().trim_matches(|c| c == '/' || c == '\\');
+    let base = base_prefix.trim().trim_matches(['/', '\\']);
+    let sub = sub_prefix.trim().trim_matches(['/', '\\']);
     match (base.is_empty(), sub.is_empty()) {
         (true, true) => String::new(),
         (false, true) => base.to_string(),
@@ -1209,8 +1209,7 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
             let fname = entry
                 .image_path
                 .as_deref()
-                .and_then(|p| Path::new(p).file_name())
-                .and_then(|s| s.to_str())
+                .and_then(crate::state::extract_cross_platform_file_name)
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{}.png", entry.id));
             let local_path = cb_images_dir.join(&fname);

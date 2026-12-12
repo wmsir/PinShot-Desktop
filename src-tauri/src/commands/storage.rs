@@ -64,11 +64,7 @@ fn migrate_managed_subdir_files(src_dir: &Path, dst_dir: &Path) {
 }
 
 fn rewrite_path_into_dir(old_path: &str, new_dir: &Path) -> Option<String> {
-    let trimmed = old_path.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let fname = Path::new(trimmed).file_name()?;
+    let fname = crate::state::extract_cross_platform_file_name(old_path)?;
     let candidate = new_dir.join(fname);
     if candidate.is_file() {
         Some(candidate.to_string_lossy().into_owned())

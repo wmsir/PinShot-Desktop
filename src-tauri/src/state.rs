@@ -128,7 +128,22 @@ impl PixelFrameStore {
         }
     }
 
-    #[cfg(test)]
+    /// Extracts the leaf filename from a stored path regardless of whether it was serialized on
+/// Windows (`\`) or macOS/Linux (`/`), enabling cross-OS Cloud/NAS folder synchronization.
+pub(crate) fn extract_cross_platform_file_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        None
+    } else {
+        Some(leaf)
+    }
+}
+
+#[cfg(test)]
     fn with_budget(max_frames: usize, max_bytes: usize) -> Self {
         Self {
             frames: HashMap::new(),
@@ -1041,7 +1056,7 @@ impl AppState {
         if direct.is_file() {
             return Some(direct);
         }
-        let file_name = direct.file_name()?;
+        let file_name = extract_cross_platform_file_name(trimmed)?;
         let candidates: Vec<PathBuf> = match kind {
             CaptureHistoryKind::Recording => vec![
                 self.effective_videos_recordings_dir().join(file_name),
@@ -1074,7 +1089,7 @@ impl AppState {
         if direct.is_file() {
             return Some(direct);
         }
-        let file_name = direct.file_name()?;
+        let file_name = extract_cross_platform_file_name(trimmed)?;
         let candidates = [
             self.effective_clipboard_images_dir().join(file_name),
             self.effective_clipboard_dir().join(file_name),
@@ -1979,7 +1994,7 @@ impl AppState {
         let now_sys = std::time::SystemTime::now();
         let mut live_filenames: HashSet<String> = HashSet::new();
         for p in &live_paths {
-            if let Some(fname) = Path::new(p).file_name().and_then(|s| s.to_str()) {
+            if let Some(fname) = extract_cross_platform_file_name(p) {
                 live_filenames.insert(fname.to_string());
             }
         }
@@ -2690,6 +2705,21 @@ fn save_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) {
         return;
     };
     write_bytes_atomic(path, json.as_bytes());
+}
+
+/// Extracts the leaf filename from a stored path regardless of whether it was serialized on
+/// Windows (`\`) or macOS/Linux (`/`), enabling cross-OS Cloud/NAS folder synchronization.
+pub(crate) fn extract_cross_platform_file_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        None
+    } else {
+        Some(leaf)
+    }
 }
 
 #[cfg(test)]

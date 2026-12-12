@@ -2623,6 +2623,7 @@ mod tests {
         let upload_cfg = ImageUploadConfig {
             enabled: true,
             provider: ImageUploadProvider::S3Compatible,
+            preset_id: "nutstore_webdav".to_string(),
             endpoint: "https://s3.example.com".to_string(),
             bucket: "shots".to_string(),
             region: "ap-shanghai".to_string(),
@@ -2635,6 +2636,11 @@ mod tests {
             path_style: false,
             link_format: UploadLinkFormat::Html,
             auto_upload_on_capture: true,
+            sync_images: true,
+            sync_videos: true,
+            sync_clipboard: false,
+            auto_sync_videos: false,
+            auto_sync_clipboard: false,
             has_secret: true,
         };
         let cfg_json = serde_json::to_string(&upload_cfg).expect("serialize ImageUploadConfig");
