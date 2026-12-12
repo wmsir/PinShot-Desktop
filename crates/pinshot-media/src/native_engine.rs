@@ -797,8 +797,9 @@ pub fn resample_pcm16_stereo_bytes_speed(pcm_bytes: &[u8], speed_factor: f64) ->
         return pcm_bytes[..usable].to_vec();
     }
     let mut samples = Vec::with_capacity(usable / 2);
-    for chunk in pcm_bytes[..usable].chunks_exact(2) {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    let (chunks, _) = pcm_bytes[..usable].as_chunks::<2>();
+    for &chunk in chunks {
+        samples.push(i16::from_le_bytes(chunk));
     }
     let resampled = resample_pcm16_stereo_speed(&samples, speed);
     let mut out = Vec::with_capacity(resampled.len() * 2);
