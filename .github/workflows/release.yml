@@ -209,6 +209,9 @@ jobs:
           name: pinshot-windows-x64
           path: dist-release/*
           if-no-files-found: error
+          # Only needed until publish-release copies the files into the GitHub Release; keeping the
+          # default 90 days filled the Actions artifact storage quota and blocked every build.
+          retention-days: 2
 
   build-macos:
     name: Build macOS (arm64 + x64 DMG)
@@ -315,6 +318,9 @@ jobs:
           name: pinshot-macos-all
           path: dist-release/*
           if-no-files-found: error
+          # Only needed until publish-release copies the files into the GitHub Release; keeping the
+          # default 90 days filled the Actions artifact storage quota and blocked every build.
+          retention-days: 2
 
   publish-release:
     name: Generate latest.json, SHA256SUMS & Publish Release
