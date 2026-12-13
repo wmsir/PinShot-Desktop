@@ -301,6 +301,10 @@
   let checkingUpdate = $state(false);
   let installingUpdate = $state(false);
   let updateResult = $state<UpdateCheckResult | null>(null);
+  let startupUpdateNotice = $state<UpdateCheckResult | null>(null);
+  let startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupUpdateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupUpdateScheduled = false;
   let activatingLicense = $state(false);
   let accountProfile = $state<FwptAccountProfile>(createDefaultFwptAccountProfile());
   let accountSnapshot = $state<AccountEntitlementsSnapshot | null>(null);
@@ -473,6 +477,10 @@
           });
       }
 
+      if (consent.accepted && settings.autoCheckUpdates !== false) {
+        scheduleStartupUpdateCheck(() => disposed);
+      }
+
       const subs = await Promise.all([
         subscribeEvent('pins-updated', async () => {
           if (!disposed) pins = await listPins();
@@ -596,6 +604,8 @@
       disposed = true;
       for (const fn of unlisteners) fn();
       if (toastTimer) clearTimeout(toastTimer);
+      if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
+      if (startupUpdateRetryTimer) clearTimeout(startupUpdateRetryTimer);
     };
   });
 
@@ -1114,6 +1124,55 @@
     } finally {
       refreshingAudioDevices = false;
     }
+  }
+
+  function scheduleStartupUpdateCheck(isDisposed: () => boolean = () => false): void {
+    if (startupUpdateScheduled || !isTauriRuntime() || settings.autoCheckUpdates === false) {
+      return;
+    }
+    startupUpdateScheduled = true;
+    const runQuietCheck = async (allowRetry: boolean): Promise<void> => {
+      if (isDisposed() || settings.autoCheckUpdates === false) return;
+      try {
+        const res = await checkForUpdates();
+        if (isDisposed()) return;
+        updateResult = res;
+        const skipped = (settings.skippedUpdateVersion ?? '').trim();
+        if (res.hasUpdate && res.latestVersion !== skipped) {
+          startupUpdateNotice = res;
+        }
+      } catch {
+        if (!isDisposed() && allowRetry) {
+          startupUpdateRetryTimer = setTimeout(() => {
+            void runQuietCheck(false);
+          }, 12000);
+        }
+      }
+    };
+    startupUpdateTimer = setTimeout(() => {
+      void runQuietCheck(true);
+    }, 1800);
+  }
+
+  async function handleSkipStartupUpdate(version: string): Promise<void> {
+    startupUpdateNotice = null;
+    try {
+      settings = await saveAppSettings({
+        ...settings,
+        skippedUpdateVersion: version,
+      });
+      notify(`已跳过 v${version} 更新提示`);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function handleOpenUpdateDetails(): void {
+    startupUpdateNotice = null;
+    activeTab = 'settings';
+    requestAnimationFrame(() => {
+      document.getElementById('sec-about')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
   }
 
   async function handleCheckUpdate(): Promise<void> {
@@ -3203,6 +3262,76 @@
   </aside>
 {/if}
 
+{#if startupUpdateNotice}
+  <aside
+    class="ps-update-toast hud-glass"
+    role="status"
+    aria-live="polite"
+    aria-label="瞬贴 PinShot 新版本更新提示"
+  >
+    <div class="ps-update-head">
+      <div class="ps-update-title-wrap">
+        <strong>瞬贴 PinShot v{startupUpdateNotice.latestVersion} 已发布</strong>
+        <span class="ps-update-sub">当前版本 v{startupUpdateNotice.currentVersion}</span>
+      </div>
+      <button
+        type="button"
+        class="ps-update-close"
+        aria-label="关闭新版本更新提示"
+        onclick={() => (startupUpdateNotice = null)}
+      >
+        ✕
+      </button>
+    </div>
+    <div class="ps-update-actions">
+      <button
+        type="button"
+        class="btn btn-sm btn-primary"
+        disabled={installingUpdate}
+        aria-label="一键自动更新瞬贴 PinShot 到最新版本"
+        onclick={() => {
+          startupUpdateNotice = null;
+          void handleInstallUpdate();
+        }}
+      >
+        {installingUpdate ? '更新中…' : '一键自动更新'}
+      </button>
+      {#if startupUpdateNotice.assetUrl || startupUpdateNotice.releaseUrl}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="下载瞬贴 PinShot 最新安装包"
+          onclick={() => {
+            const target = startupUpdateNotice?.assetUrl || startupUpdateNotice?.releaseUrl || LANDING_PAGE_URL;
+            startupUpdateNotice = null;
+            void openExternalUrl(target);
+          }}
+        >
+          下载安装包
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-sm btn-secondary"
+        aria-label="查看瞬贴 PinShot 新版本详情与更新日志"
+        onclick={handleOpenUpdateDetails}
+      >
+        详情
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm btn-ghost"
+        aria-label="跳过此版本更新提示"
+        onclick={() => {
+          if (startupUpdateNotice) void handleSkipStartupUpdate(startupUpdateNotice.latestVersion);
+        }}
+      >
+        跳过此版本
+      </button>
+    </div>
+  </aside>
+{/if}
+
 {#if toastMessage}
   <div class="toast hud-glass" role="status" aria-live="polite">{toastMessage}</div>
 {/if}
@@ -3236,6 +3365,9 @@
       entitlement = await getEntitlementStatus();
       funnelMetrics = await getLocalFunnelMetrics();
       showOnboarding = !settings.onboardingCompleted;
+      if (settings.autoCheckUpdates !== false) {
+        scheduleStartupUpdateCheck();
+      }
     }}
     onDecline={exitApplication}
     onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
@@ -4364,5 +4496,69 @@
 
   .shelf-del:hover {
     color: var(--status-danger);
+  }
+
+  .ps-update-toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 90;
+    width: 348px;
+    max-width: calc(100vw - 32px);
+    padding: 14px 16px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong, rgba(59, 130, 246, 0.35));
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ps-update-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ps-update-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .ps-update-title-wrap strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ps-update-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .ps-update-close {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 13px;
+    padding: 2px 5px;
+    border-radius: 6px;
+    line-height: 1;
+  }
+
+  .ps-update-close:hover {
+    background: var(--bg-hover, rgba(148, 163, 184, 0.16));
+    color: var(--text-primary);
+  }
+
+  .ps-update-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
   }
 </style>

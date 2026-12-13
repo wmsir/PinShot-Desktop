@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.8.7';
+export const APP_VERSION = '1.8.8';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -276,6 +276,9 @@ export interface UpdateCheckResult {
   releaseUrl: string;
   notes: string;
   checkedAt: number;
+  assetUrl?: string;
+  assetName?: string;
+  assetSize?: number;
 }
 
 export type PdfPageSizeMode = 'fit_image' | 'a4_portrait';
@@ -1347,6 +1350,8 @@ export interface AppSettings {
   ocrEnhancePreprocessing?: boolean;
   translationConfig?: TranslationConfig;
   splitDockConfig?: SplitDockConfig;
+  autoCheckUpdates?: boolean;
+  skippedUpdateVersion?: string;
 }
 
 export type CaptureHistoryKind =
@@ -1608,6 +1613,8 @@ export function createDefaultAppSettings(): AppSettings {
     ocrEnhancePreprocessing: true,
     translationConfig: createDefaultTranslationConfig(),
     splitDockConfig: createDefaultSplitDockConfig(),
+    autoCheckUpdates: true,
+    skippedUpdateVersion: '',
   };
 }
 

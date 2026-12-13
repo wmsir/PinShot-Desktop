@@ -2646,6 +2646,18 @@
       />
     </div>
 
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.autoCheckUpdates !== false}
+          aria-label="启动时自动检查瞬贴 PinShot 新版本更新"
+          onchange={(e) => patch('autoCheckUpdates', e.currentTarget.checked)}
+        />
+        <span>启动时自动检查新版本更新（优先国内镜像 fwpt.cn）</span>
+      </label>
+    </div>
+
     <div class="about-actions">
       <button
         type="button"

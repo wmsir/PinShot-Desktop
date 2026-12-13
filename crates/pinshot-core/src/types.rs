@@ -392,6 +392,12 @@ pub struct UpdateCheckResult {
     pub release_url: String,
     pub notes: String,
     pub checked_at: u64,
+    #[serde(default)]
+    pub asset_url: String,
+    #[serde(default)]
+    pub asset_name: String,
+    #[serde(default)]
+    pub asset_size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1879,6 +1885,10 @@ pub struct AppSettings {
     pub split_dock_config: SplitDockConfig,
     #[serde(default)]
     pub storage_locations: StorageLocationsConfig,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
 }
 
 fn default_ocr_language() -> String {
@@ -1947,6 +1957,8 @@ impl Default for AppSettings {
             translation_config: TranslationConfig::default(),
             split_dock_config: SplitDockConfig::default(),
             storage_locations: StorageLocationsConfig::default(),
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -2164,7 +2176,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.8.7");
+        assert_eq!(APP_VERSION, "1.8.8");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2475,6 +2487,7 @@ mod tests {
             release_url: "https://fwpt.cn/pinshot.html".to_string(),
             notes: "新版本发布".to_string(),
             checked_at: 1_700_000_000_000,
+            ..Default::default()
         };
         let upd_json = serde_json::to_string(&upd).expect("serialize UpdateCheckResult");
         assert!(upd_json.contains("\"hasUpdate\":true"));

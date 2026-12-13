@@ -20,6 +20,22 @@ const UPDATE_MANIFEST_URL: &str = "https://fwpt.cn/downloads/pinshot-desktop/lat
 const DEFAULT_RELEASE_URL: &str = "https://fwpt.cn/pinshot.html";
 
 #[derive(Deserialize)]
+struct RemotePlatformEntry {
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemoteAssetEntry {
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Deserialize)]
 struct RemoteLatestManifest {
     version: Option<String>,
     notes: Option<String>,
@@ -31,6 +47,95 @@ struct RemoteLatestManifest {
         alias = "download_url"
     )]
     release_url: Option<String>,
+    #[serde(default)]
+    platforms: std::collections::HashMap<String, RemotePlatformEntry>,
+    #[serde(default)]
+    assets: Vec<RemoteAssetEntry>,
+}
+
+fn is_running_portable_exe() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
+        .is_some_and(|name| name.contains("portable"))
+}
+
+fn asset_arch_matches(lower: &str, arch: &str) -> bool {
+    if arch == "aarch64" || arch == "arm64" {
+        lower.contains("arm64") || lower.contains("aarch64")
+    } else {
+        lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64")
+    }
+}
+
+fn pick_pinshot_update_asset(manifest: &RemoteLatestManifest) -> (String, String, u64) {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let prefer_portable = is_running_portable_exe();
+
+    let find_asset = |pred: &dyn Fn(&str) -> bool| {
+        manifest
+            .assets
+            .iter()
+            .find(|a| pred(&a.name.to_ascii_lowercase()))
+    };
+
+    let picked = match os {
+        "windows" => {
+            if prefer_portable {
+                find_asset(&|n| n.ends_with("-portable.exe") && asset_arch_matches(n, arch))
+                    .or_else(|| find_asset(&|n| n.ends_with("-setup.exe") && asset_arch_matches(n, arch)))
+                    .or_else(|| find_asset(&|n| n.ends_with("-portable.exe")))
+                    .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
+            } else {
+                find_asset(&|n| n.ends_with("-setup.exe") && asset_arch_matches(n, arch))
+                    .or_else(|| find_asset(&|n| n.ends_with(".msi") && asset_arch_matches(n, arch)))
+                    .or_else(|| find_asset(&|n| n.ends_with("-portable.exe") && asset_arch_matches(n, arch)))
+                    .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
+            }
+        }
+        "macos" => find_asset(&|n| n.ends_with(".dmg") && asset_arch_matches(n, arch))
+            .or_else(|| find_asset(&|n| n.ends_with(".dmg"))),
+        _ => find_asset(&|n| n.ends_with(".deb") && asset_arch_matches(n, arch))
+            .or_else(|| find_asset(&|n| n.ends_with(".appimage") && asset_arch_matches(n, arch)))
+            .or_else(|| find_asset(&|n| n.ends_with(".rpm") && asset_arch_matches(n, arch))),
+    };
+
+    if let Some(a) = picked {
+        let raw_url = if !a.browser_download_url.trim().is_empty() {
+            a.browser_download_url.trim()
+        } else {
+            a.url.trim()
+        };
+        if is_safe_http_url(raw_url) {
+            return (raw_url.to_string(), a.name.clone(), a.size);
+        }
+    }
+
+    let platform_key = match (os, arch) {
+        ("windows", "aarch64") => "windows-aarch64",
+        ("windows", _) => "windows-x86_64",
+        ("macos", "aarch64") => "darwin-aarch64",
+        ("macos", _) => "darwin-x86_64",
+        (_, "aarch64") => "linux-aarch64",
+        _ => "linux-x86_64",
+    };
+    if let Some(entry) = manifest.platforms.get(platform_key) {
+        if let Some(raw_url) = entry.url.as_deref().map(str::trim) {
+            if is_safe_http_url(raw_url) {
+                let name = raw_url
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                return (raw_url.to_string(), name, 0);
+            }
+        }
+    }
+    (String::new(), String::new(), 0)
 }
 
 /// Parses a semantic version string (`v1.0.3`, `1.2.0-beta.1`, `1.2`) into `(major, minor, patch)`.
@@ -482,8 +587,11 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         .build()
         .map_err(|e| format!("初始化更新检查客户端失败: {e}"))?;
 
+    let request_url = format!("{UPDATE_MANIFEST_URL}?t={}", checked_at / 1000);
     let resp = client
-        .get(UPDATE_MANIFEST_URL)
+        .get(&request_url)
+        .header("Cache-Control", "no-cache")
+        .header("Pragma", "no-cache")
         .send()
         .await
         .map_err(|e| format!("检查更新失败，请确认网络连接正常 ({e})"))?;
@@ -496,6 +604,9 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
             release_url: DEFAULT_RELEASE_URL.to_string(),
             notes: format!("当前已是最新版本 v{APP_VERSION}"),
             checked_at,
+            asset_url: String::new(),
+            asset_name: String::new(),
+            asset_size: 0,
         });
     }
 
@@ -507,6 +618,8 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         .json()
         .await
         .map_err(|e| format!("解析远端更新清单失败: {e}"))?;
+
+    let (asset_url, asset_name, asset_size) = pick_pinshot_update_asset(&manifest);
 
     let latest_version = manifest
         .version
@@ -546,6 +659,9 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         release_url,
         notes,
         checked_at,
+        asset_url,
+        asset_name,
+        asset_size,
     })
 }
 
