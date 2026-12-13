@@ -539,11 +539,65 @@ pub fn capture_display(display_id: Option<u32>) -> PlatformResult<(DisplayTarget
     Ok((info, frame))
 }
 
-/// Captures an arbitrary rectangular region on a monitor safely via bounds-clamped RGBA cropping.
+/// Captures an arbitrary rectangular region on a monitor safely via bounds-clamped capture.
+/// On Windows uses direct region BitBlt (`Monitor::capture_region`) so capturing a small region
+/// on a 2K/4K display avoids grabbing and cropping the entire monitor every frame.
 pub fn capture_display_region(
     display_id: Option<u32>,
     region: RectArea,
 ) -> PlatformResult<RgbaFrame> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(monitors) = Monitor::all() {
+            if !monitors.is_empty() {
+                let resolved_id = display_id.or_else(|| {
+                    let infos: Vec<DisplayTargetInfo> = monitors
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, m)| DisplayTargetInfo {
+                            display_id: m.id().unwrap_or(idx as u32),
+                            name: String::new(),
+                            x: m.x().unwrap_or(0),
+                            y: m.y().unwrap_or(0),
+                            width_px: m.width().unwrap_or(1920),
+                            height_px: m.height().unwrap_or(1080),
+                            scale_factor: f64::from(m.scale_factor().unwrap_or(1.0)).max(0.5),
+                            is_default: m.is_primary().unwrap_or(idx == 0),
+                        })
+                        .collect();
+                    select_display_for_cursor(&infos, crate::get_cursor_position_physical())
+                });
+                let selected_idx = if let Some(target_id) = resolved_id {
+                    monitors
+                        .iter()
+                        .enumerate()
+                        .position(|(idx, m)| m.id().unwrap_or(idx as u32) == target_id)
+                        .unwrap_or(0)
+                } else {
+                    monitors
+                        .iter()
+                        .position(|m| m.is_primary().unwrap_or(false))
+                        .unwrap_or(0)
+                };
+                let mon = &monitors[selected_idx];
+                if let (Ok(mw), Ok(mh)) = (mon.width(), mon.height()) {
+                    if mw > 0 && mh > 0 {
+                        let start_x = region.x.clamp(0, mw.saturating_sub(1) as i32) as u32;
+                        let start_y = region.y.clamp(0, mh.saturating_sub(1) as i32) as u32;
+                        let crop_w = region.width.clamp(1, mw.saturating_sub(start_x).max(1));
+                        let crop_h = region.height.clamp(1, mh.saturating_sub(start_y).max(1));
+                        if let Ok(img) = mon.capture_region(start_x, start_y, crop_w, crop_h) {
+                            if let Ok(frame) =
+                                RgbaFrame::new(img.width(), img.height(), img.into_raw())
+                            {
+                                return Ok(frame);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let (_, full) = capture_display(display_id)?;
     crop_rgba(&full, region)
 }

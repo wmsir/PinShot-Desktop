@@ -348,6 +348,17 @@
     basePixels = null;
     basePixelW = 0;
     basePixelH = 0;
+    // Shrink hidden prewarmed 4K GPU/CPU canvas backing stores immediately so idle overlay RAM stays tiny.
+    if (baseCanvas) {
+      baseCanvas.width = 1;
+      baseCanvas.height = 1;
+    }
+    if (overlayCanvas) {
+      overlayCanvas.width = 1;
+      overlayCanvas.height = 1;
+    }
+    historyItems = [];
+    historyCursor = -1;
     session = null;
     frameLoaded = false;
     imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
@@ -434,7 +445,7 @@
           ? next.scaleFactor
           : 1;
     dpr = nativeDpr;
-    if (!next.sessionId.startsWith('hist_nav_')) {
+    if (next.mode === 'standard' && !next.sessionId.startsWith('hist_nav_')) {
       historyCursor = -1;
       void listHistory()
         .then((list) => {
@@ -474,14 +485,25 @@
       if (ctx) {
         ctx.clearRect(0, 0, img.naturalWidth, img.naturalHeight);
         ctx.drawImage(img, 0, 0);
-        try {
-          basePixels = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight).data;
+        // Only perform eager full-frame GPU->CPU pixel readback when pixel sampling is immediately active
+        // (standard/eyedropper with magnifier); region recording/GIF/scroll/OCR skip the 33 MB 4K readback!
+        const eagerPixels =
+          next.mode === 'eyedropper' ||
+          ((next.mode === 'standard' || next.mode === 're_annotate') && settings.showMagnifier);
+        if (eagerPixels) {
+          try {
+            basePixels = ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight).data;
+            basePixelW = img.naturalWidth;
+            basePixelH = img.naturalHeight;
+          } catch {
+            basePixels = null;
+            basePixelW = 0;
+            basePixelH = 0;
+          }
+        } else {
+          basePixels = null;
           basePixelW = img.naturalWidth;
           basePixelH = img.naturalHeight;
-        } catch {
-          basePixels = null;
-          basePixelW = 0;
-          basePixelH = 0;
         }
       }
       frameLoaded = true;
@@ -522,8 +544,29 @@
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }
 
+  function ensureBasePixels(): boolean {
+    if (basePixels && basePixelW > 0 && basePixelH > 0) return true;
+    if (!baseCanvas || !frameLoaded || baseCanvas.width <= 1 || baseCanvas.height <= 1) return false;
+    try {
+      const ctx = baseCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return false;
+      basePixels = ctx.getImageData(0, 0, baseCanvas.width, baseCanvas.height).data;
+      basePixelW = baseCanvas.width;
+      basePixelH = baseCanvas.height;
+      return true;
+    } catch {
+      basePixels = null;
+      return false;
+    }
+  }
+
   function sampleColorAt(cssX: number, cssY: number): void {
-    if (!basePixels || basePixelW <= 0 || basePixelH <= 0 || !frameLoaded) return;
+    if (!frameLoaded) return;
+    if (!basePixels) {
+      if (!settings.showMagnifier && !isEyedropper && activeTool !== 'eraser') return;
+      if (!ensureBasePixels()) return;
+    }
+    if (!basePixels || basePixelW <= 0 || basePixelH <= 0) return;
     const relX = imageStageRect.width > 0 ? (cssX - imageStageRect.x) / imageStageRect.width : 0;
     const relY = imageStageRect.height > 0 ? (cssY - imageStageRect.y) / imageStageRect.height : 0;
     const px = Math.max(0, Math.min(basePixelW - 1, Math.round(relX * basePixelW)));

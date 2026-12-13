@@ -224,6 +224,122 @@ pub fn format_file_size_label(bytes: u64) -> String {
     }
 }
 
+/// Precomputed fixed-point bilinear resize LUT for zero-allocation BGRA (`MFVideoFormat_RGB32`)
+/// scaling directly into locked Media Foundation sample buffers during 30–60 FPS screen recording.
+pub struct BgraResizePlan {
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    x_tab: Vec<(usize, usize, u32)>,
+    y_tab: Vec<(usize, usize, u32)>,
+}
+
+impl BgraResizePlan {
+    pub fn new(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Self {
+        let sw = src_w.max(1) as usize;
+        let sh = src_h.max(1) as usize;
+        let ow = dst_w.max(1) as usize;
+        let oh = dst_h.max(1) as usize;
+
+        if sw == ow && sh == oh {
+            return Self {
+                src_w: sw,
+                src_h: sh,
+                dst_w: ow,
+                dst_h: oh,
+                x_tab: Vec::new(),
+                y_tab: Vec::new(),
+            };
+        }
+
+        let x_ratio = if ow > 1 {
+            (sw.saturating_sub(1)) as f64 / (ow - 1) as f64
+        } else {
+            0.0
+        };
+        let y_ratio = if oh > 1 {
+            (sh.saturating_sub(1)) as f64 / (oh - 1) as f64
+        } else {
+            0.0
+        };
+        let max_x = sw.saturating_sub(1);
+        let max_y = sh.saturating_sub(1);
+
+        let mut x_tab = Vec::with_capacity(ow);
+        for x in 0..ow {
+            let sx = (x as f64) * x_ratio;
+            let x0 = (sx.floor() as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let fx = ((sx - x0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+            x_tab.push((x0 * 4, x1 * 4, fx));
+        }
+
+        let mut y_tab = Vec::with_capacity(oh);
+        for y in 0..oh {
+            let sy = (y as f64) * y_ratio;
+            let y0 = (sy.floor() as usize).min(max_y);
+            let y1 = (y0 + 1).min(max_y);
+            let fy = ((sy - y0 as f64) * 256.0).round().clamp(0.0, 256.0) as u32;
+            y_tab.push((y0, y1, fy));
+        }
+
+        Self {
+            src_w: sw,
+            src_h: sh,
+            dst_w: ow,
+            dst_h: oh,
+            x_tab,
+            y_tab,
+        }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.src_w == self.dst_w && self.src_h == self.dst_h
+    }
+
+    /// Writes `src_bgra` (`src_w * src_h * 4`) directly into `dst_bgra` (`dst_w * dst_h * 4`)
+    /// with zero heap allocations and opaque alpha (`255`).
+    pub fn scale_into(&self, src_bgra: &[u8], dst_bgra: &mut [u8]) {
+        let expected_src = self.src_w * self.src_h * 4;
+        let expected_dst = self.dst_w * self.dst_h * 4;
+        if src_bgra.len() < expected_src || dst_bgra.len() < expected_dst {
+            return;
+        }
+        if self.is_identity() {
+            dst_bgra[..expected_dst].copy_from_slice(&src_bgra[..expected_dst]);
+            return;
+        }
+
+        let src_stride = self.src_w * 4;
+        let dst_stride = self.dst_w * 4;
+        for (y, &(y0, y1, fy)) in self.y_tab.iter().enumerate() {
+            let inv_fy = 256 - fy;
+            let row0 = &src_bgra[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &src_bgra[y1 * src_stride..(y1 + 1) * src_stride];
+            let dst_row = &mut dst_bgra[y * dst_stride..(y + 1) * dst_stride];
+
+            for (x, &(x0_off, x1_off, fx)) in self.x_tab.iter().enumerate() {
+                let inv_fx = 256 - fx;
+                let w00 = inv_fx * inv_fy;
+                let w10 = fx * inv_fy;
+                let w01 = inv_fx * fy;
+                let w11 = fx * fy;
+                let dst_x = x * 4;
+
+                for c in 0..3 {
+                    let sum = u32::from(row0[x0_off + c]) * w00
+                        + u32::from(row0[x1_off + c]) * w10
+                        + u32::from(row1[x0_off + c]) * w01
+                        + u32::from(row1[x1_off + c]) * w11;
+                    dst_row[dst_x + c] = ((sum + 32_768) >> 16) as u8;
+                }
+                dst_row[dst_x + 3] = 255;
+            }
+        }
+    }
+}
+
 /// Zero-copy fast path for recording loops: borrows `frame` directly when dimensions already
 /// match `(dst_w, dst_h)` (avoiding an 8.3 MB clone per 1080p frame) and downscales via fixed-point
 /// bilinear LUT only when resizing is genuinely needed.
@@ -435,5 +551,17 @@ mod tests {
         assert!(matches!(owned, Cow::Owned(_)));
         assert_eq!(owned.width, 2);
         assert_eq!(&owned.rgba[0..4], &[100, 150, 200, 255]);
+
+        let id_plan = BgraResizePlan::new(4, 4, 4, 4);
+        assert!(id_plan.is_identity());
+        let mut id_out = vec![0u8; 4 * 4 * 4];
+        id_plan.scale_into(&frame.rgba, &mut id_out);
+        assert_eq!(id_out, frame.rgba);
+
+        let down_plan = BgraResizePlan::new(4, 4, 2, 2);
+        assert!(!down_plan.is_identity());
+        let mut down_out = vec![0u8; 2 * 2 * 4];
+        down_plan.scale_into(&frame.rgba, &mut down_out);
+        assert_eq!(&down_out[0..4], &[100, 150, 200, 255]);
     }
 }

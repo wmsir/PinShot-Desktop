@@ -746,6 +746,14 @@ export async function startScreenRecording(config?: RecordingConfig): Promise<Re
   return invoke<RecordingState>('start_screen_recording', { config: config ?? null });
 }
 
+export async function hideRecorderBar(): Promise<void> {
+  await invoke<void>('hide_recorder_bar');
+}
+
+export async function showRecorderBar(): Promise<boolean> {
+  return invoke<boolean>('show_recorder_bar');
+}
+
 export async function pauseOrResumeRecording(paused: boolean): Promise<RecordingState> {
   return invoke<RecordingState>('pause_or_resume_recording', { paused });
 }

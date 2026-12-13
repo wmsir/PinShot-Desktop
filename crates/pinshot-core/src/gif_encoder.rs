@@ -179,6 +179,8 @@ pub fn encode_gif89a(
     ]);
 
     let mut indices = vec![0u8; pixel_count];
+    let mut lzw_keys = vec![u32::MAX; LZW_TABLE_SIZE];
+    let mut lzw_vals = vec![0u16; LZW_TABLE_SIZE];
 
     for frame in frames_rgba {
         for (px, slot) in frame[..expected_bytes]
@@ -213,7 +215,7 @@ pub fn encode_gif89a(
         out.extend_from_slice(&height.to_le_bytes());
         out.push(0x00); // no local color table, not interlaced
 
-        lzw_encode_frame(&indices, &mut out);
+        lzw_encode_frame(&indices, &mut lzw_keys, &mut lzw_vals, &mut out);
 
         if out.len() > MAX_GIF_OUTPUT_BYTES {
             return Err("GIF 输出体积超过 32 MB 安全上限，请缩短时长或降低分辨率".to_string());
@@ -252,17 +254,23 @@ fn nearest_palette_index(key: u16, palette: &[[u8; 3]]) -> u8 {
     best_i
 }
 
-fn lzw_encode_frame(indices: &[u8], out: &mut Vec<u8>) {
+const LZW_TABLE_SIZE: usize = 8192; // power-of-2 hash table for bitmask LZW lookup (zero div)
+const LZW_TABLE_MASK: usize = LZW_TABLE_SIZE - 1;
+
+fn lzw_encode_frame(
+    indices: &[u8],
+    hash_keys: &mut [u32],
+    hash_vals: &mut [u16],
+    out: &mut Vec<u8>,
+) {
     const MIN_CODE_SIZE: u8 = 8;
     const CLEAR_CODE: u16 = 256;
     const EOI_CODE: u16 = 257;
     const MAX_CODE: u16 = 4095;
-    const TABLE_SIZE: usize = 5003; // prime hash table for fast LZW lookup
 
     out.push(MIN_CODE_SIZE);
 
-    let mut hash_keys = vec![u32::MAX; TABLE_SIZE];
-    let mut hash_vals = vec![0u16; TABLE_SIZE];
+    hash_keys.fill(u32::MAX);
 
     let mut next_code = EOI_CODE + 1;
     let mut code_size = u32::from(MIN_CODE_SIZE) + 1;
@@ -295,7 +303,7 @@ fn lzw_encode_frame(indices: &[u8], out: &mut Vec<u8>) {
 
         for &pixel in rest {
             let key = (u32::from(prefix) << 8) | u32::from(pixel);
-            let mut slot = ((key.wrapping_mul(2654435761)) as usize) % TABLE_SIZE;
+            let mut slot = ((key.wrapping_mul(2654435761) >> 19) as usize) & LZW_TABLE_MASK;
             let mut found = None;
             loop {
                 let existing = hash_keys[slot];
@@ -306,10 +314,7 @@ fn lzw_encode_frame(indices: &[u8], out: &mut Vec<u8>) {
                 if existing == u32::MAX {
                     break;
                 }
-                slot += 1;
-                if slot == TABLE_SIZE {
-                    slot = 0;
-                }
+                slot = (slot + 1) & LZW_TABLE_MASK;
             }
 
             if let Some(code) = found {

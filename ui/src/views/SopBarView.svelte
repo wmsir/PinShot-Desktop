@@ -36,12 +36,30 @@
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPolling = (): void => {
+      if (disposed || timer !== null) return;
+      timer = setInterval(() => {
+        void refresh();
+      }, 1000);
+    };
+
     const refresh = async (): Promise<void> => {
       if (disposed) return;
       try {
         const next = await getSopRecordingState();
-        if (!disposed && next.status !== 'idle') {
+        if (disposed) return;
+        if (next.status !== 'idle') {
           sopState = next;
+          startPolling();
+        } else {
+          stopPolling();
         }
       } catch {
         // Non-fatal poll skip
@@ -55,6 +73,8 @@
         subscribeEvent<SopRecorderState>('sop-recorder-updated', (payload) => {
           if (!disposed && payload && typeof payload === 'object') {
             sopState = payload;
+            if (payload.status === 'idle') stopPolling();
+            else startPolling();
           }
         }),
         subscribeEvent('sop-bar-updated', () => {
@@ -65,14 +85,11 @@
         if (disposed) fn();
         else unlisteners.push(fn);
       }
-      if (!disposed) {
-        timer = setInterval(refresh, 1000);
-      }
     })();
 
     return () => {
       disposed = true;
-      if (timer) clearInterval(timer);
+      stopPolling();
       for (const fn of unlisteners) fn();
     };
   });

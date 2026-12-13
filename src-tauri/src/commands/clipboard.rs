@@ -70,6 +70,19 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                 thread::sleep(Duration::from_millis(if token_supported { 650 } else { 1200 }));
 
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    burn_tick = burn_tick.wrapping_add(1);
+                    let run_burn_check = burn_tick.is_multiple_of(8);
+                    let current_token = clipboard_change_token();
+
+                    // Fast zero-lock, zero-allocation idle path:
+                    // When the OS clipboard sequence number has not changed and it is not
+                    // time for the ~5s sensitive-entry TTL sweep, skip all mutex locks and clones.
+                    if let Some(tok) = current_token {
+                        if last_token == Some(tok) && !run_burn_check {
+                            return;
+                        }
+                    }
+
                     let Some(state) = app.try_state::<AppState>() else {
                         return;
                     };
@@ -79,16 +92,25 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                         .map(|c| c.accepted)
                         .unwrap_or(false);
                     if !consented {
-                        last_token = clipboard_change_token();
+                        last_token = current_token;
                         return;
                     }
 
                     // Periodically enforce sensitive auto-burn TTL (~every 5s)
-                    burn_tick = burn_tick.wrapping_add(1);
-                    if burn_tick.is_multiple_of(8)
-                        && state.purge_expired_sensitive_clipboard_entries() > 0
-                    {
+                    if run_burn_check && state.purge_expired_sensitive_clipboard_entries() > 0 {
                         let _ = app.emit("clipboard-updated", true);
+                    }
+
+                    if let Some(tok) = current_token {
+                        if last_token == Some(tok) {
+                            return;
+                        }
+                    }
+
+                    let paused = state.clipboard_paused.load(Ordering::SeqCst);
+                    if paused {
+                        last_token = current_token;
+                        return;
                     }
 
                     let (enabled, capture_images, auto_ocr_images, ignored_apps, auto_sync_cb) =
@@ -112,18 +134,13 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                                 )
                             })
                             .unwrap_or((true, true, true, Vec::new(), false));
-                    let paused = state.clipboard_paused.load(Ordering::SeqCst);
-                    let current_token = clipboard_change_token();
 
-                    if !enabled || paused {
+                    if !enabled {
                         last_token = current_token;
                         return;
                     }
 
                     if let Some(tok) = current_token {
-                        if last_token == Some(tok) {
-                            return;
-                        }
                         last_token = Some(tok);
                     }
 

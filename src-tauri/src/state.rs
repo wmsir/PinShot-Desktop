@@ -34,8 +34,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const MAX_IN_MEMORY_FRAMES: usize = 48;
-const MAX_IN_MEMORY_FRAME_BYTES: usize = 640 * 1024 * 1024;
+const MAX_IN_MEMORY_FRAMES: usize = 24;
+const MAX_IN_MEMORY_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const THUMBNAIL_MAX_SIDE_PX: u32 = 480;
 const MAX_HISTORY_ITEMS: usize = 1000;
 const MAX_COLOR_SWATCHES: usize = 16;

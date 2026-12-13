@@ -429,6 +429,14 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    let item_toggle_rec_bar = MenuItem::with_id(
+        app,
+        "tray_toggle_recorder_bar",
+        "显示/隐藏后台录屏控制栏",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_gif = MenuItem::with_id(
         app,
         "tray_gif",
@@ -478,6 +486,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .separator()
         .item(&item_record_full)
         .item(&item_record_region)
+        .item(&item_toggle_rec_bar)
         .item(&item_gif)
         .item(&item_color)
         .item(&item_qr)
@@ -563,6 +572,24 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
             "tray_record_full" => dispatch_record_direct(handle, false),
             "tray_record_region" => dispatch_record_direct(handle, true),
+            "tray_toggle_recorder_bar" => {
+                let app_owned = handle.clone();
+                let is_recording = app_owned
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.video_recorder.lock().is_ok_and(|g| g.is_some()));
+                if is_recording {
+                    let bar_visible = app_owned
+                        .get_webview_window(windows::WINDOW_RECORDER_BAR)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if bar_visible {
+                        let _ = commands::media::hide_recorder_bar(app_owned.clone());
+                    } else {
+                        let st = app_owned.state::<AppState>();
+                        let _ = commands::media::show_recorder_bar(app_owned.clone(), st);
+                    }
+                }
+            }
             "tray_gif" => dispatch_hotkey_action(handle, HotkeyAction::GifCapture),
             "tray_color" => dispatch_hotkey_action(handle, HotkeyAction::ColorPicker),
             "tray_qr" => dispatch_hotkey_action(handle, HotkeyAction::QrScan),
@@ -586,6 +613,13 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             {
                 let handle = tray.app_handle();
                 let state = handle.state::<AppState>();
+                // If recording silently in background with the control bar hidden, clicking the tray
+                // restores the control bar instead of interrupting the recording with a capture overlay.
+                let is_recording = state.video_recorder.lock().is_ok_and(|g| g.is_some());
+                if is_recording {
+                    let _ = commands::media::show_recorder_bar(handle.clone(), state);
+                    return;
+                }
                 let action = state
                     .settings
                     .lock()
@@ -980,21 +1014,14 @@ pub fn run() {
             });
             windows::configure_main_window_dwm(app.handle());
             let _ = windows::prewarm_overlay_window(app.handle());
-            // Stagger secondary HUD window pre-warming asynchronously OFF the Win32 UI thread:
-            // calling WebviewWindowBuilder::build() inside `run_on_main_thread` on Windows can
-            // freeze or deadlock WebView2's STA message loop during concurrent user interactions.
+            // Pre-warm ONLY the latency-critical capture overlay + recorder bar off the UI thread.
+            // Recording border uses a ~16 KB native Win32 hollow HWND (0 WebView2 processes), while
+            // secondary HUDs (toast, scroll-hud, gif-bar) initialize lazily on first use, saving
+            // ~150-220 MB of idle WebView2 RAM and eliminating background startup CPU spikes.
             let prewarm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-                let _ = windows::prewarm_toast_window(&prewarm_handle);
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                let _ = windows::prewarm_scroll_hud_window(&prewarm_handle);
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                let _ = windows::prewarm_recording_border_window(&prewarm_handle);
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
                 let _ = windows::prewarm_recorder_bar_window(&prewarm_handle);
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                let _ = windows::prewarm_gif_bar_window(&prewarm_handle);
             });
             commands::tools::spawn_background_ocr_worker(app.handle().clone());
             let _ = std::thread::Builder::new()
@@ -1287,6 +1314,8 @@ pub fn run() {
             commands::media::stop_gif_recording,
             commands::media::cancel_gif_recording,
             commands::media::start_screen_recording,
+            commands::media::hide_recorder_bar,
+            commands::media::show_recorder_bar,
             commands::media::list_audio_input_devices,
             commands::media::set_recording_mic_muted,
             commands::media::pause_or_resume_recording,
@@ -1445,6 +1474,7 @@ pub fn run() {
         .expect("error while building 瞬贴 PinShot Desktop")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                pinshot_platform::destroy_native_recording_border();
                 let _ = pinshot_platform::release_split_dock_work_area();
                 let _ = pinshot_platform::restore_fitted_external_window();
                 if let Some(st) = app.try_state::<AppState>() {

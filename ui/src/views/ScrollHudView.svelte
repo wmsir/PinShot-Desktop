@@ -44,6 +44,20 @@
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
 
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPolling = (): void => {
+      if (disposed || timer !== null) return;
+      timer = setInterval(() => {
+        void refresh();
+      }, 400);
+    };
+
     const refresh = async (): Promise<void> => {
       if (disposed) return;
       try {
@@ -53,6 +67,11 @@
           previewSeq += 1;
         }
         progress = next;
+        if (next.sessionId && next.status === 'capturing') {
+          startPolling();
+        } else {
+          stopPolling();
+        }
       } catch {
         // Ignore poll warning
       }
@@ -69,12 +88,11 @@
         return;
       }
       unlisten = fn;
-      timer = setInterval(refresh, 400);
     })();
 
     return () => {
       disposed = true;
-      if (timer) clearInterval(timer);
+      stopPolling();
       if (unlisten) unlisten();
     };
   });

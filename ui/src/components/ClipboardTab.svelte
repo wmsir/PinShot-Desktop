@@ -292,6 +292,17 @@
     code: '代码',
   };
 
+  const CLIPBOARD_PAGE_SIZE = 60;
+  let visibleLimit = $state(CLIPBOARD_PAGE_SIZE);
+
+  $effect(() => {
+    void searchQuery;
+    void kindFilter;
+    void sourceAppFilter;
+    void pinnedOnly;
+    visibleLimit = CLIPBOARD_PAGE_SIZE;
+  });
+
   const filteredEntries = $derived.by(() => {
     if (remoteFiltered !== null) {
       return remoteFiltered;
@@ -312,6 +323,9 @@
       return terms.every((t) => hay.includes(t));
     });
   });
+
+  const visibleEntries = $derived(filteredEntries.slice(0, visibleLimit));
+  const remainingEntryCount = $derived(Math.max(0, filteredEntries.length - visibleEntries.length));
 
   function formatRelativeTime(epochMs: number): string {
     if (!epochMs) return '刚刚';
@@ -770,7 +784,7 @@
     </div>
   {:else}
     <div class="entries-list">
-      {#each filteredEntries as entry (entry.id)}
+      {#each visibleEntries as entry (entry.id)}
         <article class="card entry-card" class:is-pinned={entry.pinned}>
           <div class="entry-top">
             <div class="entry-badges">
@@ -1058,6 +1072,26 @@
         </article>
       {/each}
     </div>
+    {#if remainingEntryCount > 0}
+      <div class="load-more-row">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label={`再加载 ${Math.min(CLIPBOARD_PAGE_SIZE, remainingEntryCount)} 条剪贴板记录`}
+          onclick={() => (visibleLimit += CLIPBOARD_PAGE_SIZE)}
+        >
+          加载更多（剩余 {remainingEntryCount} 条）
+        </button>
+        <button
+          type="button"
+          class="btn btn-soft"
+          aria-label={`展开全部 ${filteredEntries.length} 条剪贴板记录`}
+          onclick={() => (visibleLimit = filteredEntries.length)}
+        >
+          全部展开
+        </button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -1661,5 +1695,13 @@
 
   .v-arrow {
     color: var(--text-muted);
+  }
+
+  .load-more-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 8px 0 4px;
   }
 </style>

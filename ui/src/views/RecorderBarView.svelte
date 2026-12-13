@@ -5,6 +5,7 @@
     cancelScreenRecording,
     closeTeleprompterWindow,
     getRecordingState,
+    hideRecorderBar,
     listDisplays,
     openTeleprompterWithText,
     pauseOrResumeRecording,
@@ -22,7 +23,7 @@
   } from '../lib/types';
 
   let stateData = $state<RecordingState>({
-    status: 'recording',
+    status: 'idle',
     elapsedSec: 0,
     countdownSec: 0,
     config: {
@@ -82,13 +83,31 @@
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPolling = (): void => {
+      if (disposed || timer !== null) return;
+      timer = setInterval(() => {
+        void refresh();
+      }, 300);
+    };
+
     const refresh = async (): Promise<void> => {
       if (disposed) return;
       try {
         const next = await getRecordingState();
-        if (!disposed) {
-          stateData = next;
-          if (next.errorMessage) errorTip = next.errorMessage;
+        if (disposed) return;
+        stateData = next;
+        if (next.errorMessage) errorTip = next.errorMessage;
+        if (next.status === 'idle') {
+          stopPolling();
+        } else {
+          startPolling();
         }
       } catch {
         // Ignore transient poll errors
@@ -96,15 +115,22 @@
     };
 
     void (async () => {
-      const [, dispList] = await Promise.all([
-        refresh(),
-        listDisplays().catch(() => [] as DisplayTargetInfo[]),
-      ]);
+      await refresh();
       if (disposed) return;
-      displays = dispList;
       const subs = await Promise.all([
         subscribeEvent('recorder-bar-updated', () => {
-          if (!disposed) void refresh();
+          if (disposed) return;
+          if (displays.length === 0) {
+            void listDisplays()
+              .then((list) => {
+                if (!disposed) displays = list;
+              })
+              .catch(() => {});
+          }
+          void refresh();
+        }),
+        subscribeEvent('recorder-bar-hidden', () => {
+          stopPolling();
         }),
         subscribeEvent<AudioLevelPayload>('recording-audio-level', (payload) => {
           if (!disposed && payload && typeof payload === 'object') {
@@ -120,14 +146,11 @@
         if (disposed) fn();
         else unlisteners.push(fn);
       }
-      if (!disposed) {
-        timer = setInterval(refresh, 200);
-      }
     })();
 
     return () => {
       disposed = true;
-      if (timer) clearInterval(timer);
+      stopPolling();
       for (const fn of unlisteners) fn();
     };
   });
@@ -188,6 +211,14 @@
     }
   }
 
+  async function handleHideToBackground(): Promise<void> {
+    try {
+      await hideRecorderBar();
+    } catch (err) {
+      errorTip = String(err);
+    }
+  }
+
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -211,7 +242,7 @@
       role="presentation"
       onmousedown={startWindowDragFromEvent}
     >
-      <span class="rec-dot" class:paused={isPaused || stateData.status === 'preparing' || stateData.status === 'countdown'}></span>
+      <span class="rec-dot" class:paused={isPaused || stateData.status === 'preparing' || stateData.status === 'countdown' || stateData.status === 'idle'}></span>
       {#if stateData.status === 'countdown'}
         <span class="mono timer">准备 {stateData.countdownSec}s</span>
       {:else if stateData.status === 'preparing'}
@@ -254,6 +285,17 @@
         {/each}
       </span>
     </span>
+
+    <button
+      type="button"
+      class="hud-btn"
+      title="隐藏控制栏并继续后台静默录屏（单击系统托盘图标可重新呼出，或按 Ctrl+Shift+R 随时停止）"
+      aria-label="隐藏录屏控制栏转入后台静默录屏"
+      onclick={() => void handleHideToBackground()}
+    >
+      <Icon name="eye-off" size={12} />
+      后台
+    </button>
 
     <button
       type="button"

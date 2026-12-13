@@ -218,6 +218,15 @@
     }
   });
 
+  const HISTORY_PAGE_SIZE = 60;
+  let visibleLimit = $state(HISTORY_PAGE_SIZE);
+
+  $effect(() => {
+    void activeFilter;
+    void keyword;
+    visibleLimit = HISTORY_PAGE_SIZE;
+  });
+
   const displayEntries = $derived.by<Array<{ item: CaptureHistoryItem; snippet: string }>>(() => {
     const q = keyword.trim();
     if (q.length > 0 && remoteHits !== null) {
@@ -242,6 +251,9 @@
         snippet: item.ocrPreview || '',
       }));
   });
+
+  const visibleEntries = $derived(displayEntries.slice(0, visibleLimit));
+  const remainingEntryCount = $derived(Math.max(0, displayEntries.length - visibleEntries.length));
 
   function highlightSnippetTokens(text: string, query: string): HighlightSegment[] {
     if (!text) return [];
@@ -678,7 +690,7 @@
     </div>
   {:else}
     <div class="grid">
-      {#each displayEntries as entry (entry.item.id)}
+      {#each visibleEntries as entry (entry.item.id)}
         {@const item = entry.item}
         {@const selectIdx = selectedIds.indexOf(item.id)}
         <article
@@ -860,6 +872,26 @@
         </article>
       {/each}
     </div>
+    {#if remainingEntryCount > 0}
+      <div class="load-more-row">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          aria-label={`再加载 ${Math.min(HISTORY_PAGE_SIZE, remainingEntryCount)} 条历史记录`}
+          onclick={() => (visibleLimit += HISTORY_PAGE_SIZE)}
+        >
+          加载更多（剩余 {remainingEntryCount} 条）
+        </button>
+        <button
+          type="button"
+          class="btn btn-soft"
+          aria-label={`展开全部 ${displayEntries.length} 条历史记录`}
+          onclick={() => (visibleLimit = displayEntries.length)}
+        >
+          全部展开
+        </button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -1604,5 +1636,13 @@
   .gm-foot-btns {
     display: flex;
     gap: 8px;
+  }
+
+  .load-more-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 8px 0 4px;
   }
 </style>

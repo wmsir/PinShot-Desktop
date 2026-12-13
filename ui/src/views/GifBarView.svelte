@@ -19,7 +19,7 @@
   } from '../lib/types';
 
   let gifState = $state<GifRecordingState>({
-    status: 'recording',
+    status: 'idle',
     region: { x: 0, y: 0, width: 640, height: 480 },
     frameCount: 0,
     elapsedMs: 0,
@@ -37,6 +37,20 @@
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
+    const stopPolling = (): void => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+
+    const startPolling = (): void => {
+      if (disposed || timer !== null) return;
+      timer = setInterval(() => {
+        void refresh();
+      }, 300);
+    };
+
     const refresh = async (): Promise<void> => {
       if (disposed) return;
       try {
@@ -45,9 +59,15 @@
         gifState = next;
         if (next.status === 'recording') {
           autoStopTriggered = false;
-        } else if (next.status === 'encoding' && !busy && !autoStopTriggered) {
-          autoStopTriggered = true;
-          void handleStop();
+          startPolling();
+        } else if (next.status === 'encoding') {
+          startPolling();
+          if (!busy && !autoStopTriggered) {
+            autoStopTriggered = true;
+            void handleStop();
+          }
+        } else {
+          stopPolling();
         }
       } catch {
         // Ignore poll error
@@ -70,12 +90,11 @@
         if (disposed) fn();
         else unlisteners.push(fn);
       }
-      timer = setInterval(refresh, 250);
     })();
 
     return () => {
       disposed = true;
-      if (timer) clearInterval(timer);
+      stopPolling();
       for (const fn of unlisteners) fn();
     };
   });

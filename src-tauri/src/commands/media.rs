@@ -116,6 +116,21 @@ fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
+            // Skip VU meter IPC emissions while the recorder bar is hidden (silent background mode).
+            let bar_visible = app_clone
+                .get_webview_window(windows::WINDOW_RECORDER_BAR)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !bar_visible {
+                let still_active = app_clone
+                    .try_state::<AppState>()
+                    .and_then(|st| st.video_recorder.lock().ok().map(|g| g.is_some()))
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+                continue;
+            }
             let sample = app_clone.try_state::<AppState>().and_then(|st| {
                 let guard = st.video_recorder.lock().ok()?;
                 let rec = guard.as_ref()?;
@@ -190,10 +205,10 @@ pub async fn start_scroll_capture(
 ) -> Result<ScrollStitchProgress, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::LongScreenshot, "滚动长截图").await?;
 
-    let any_hidden = windows::hide_windows_for_screen_capture(&app);
+    let _ = windows::hide_windows_for_screen_capture(&app);
     let _ = app.emit("capture-session-cleared", true);
     windows::hide_pins_for_scroll(&app);
-    windows::wait_for_compositor_after_hide(any_hidden || true).await;
+    windows::wait_for_compositor_after_hide(true).await;
     let max_h = state
         .settings
         .lock()
@@ -316,6 +331,7 @@ pub async fn finish_scroll_capture(
 
     windows::hide_scroll_hud(&app);
     windows::hide_recording_border(&app);
+    let _ = app.emit("scroll-hud-updated", true);
     let compose_res =
         tauri::async_runtime::spawn_blocking(move || session.finish_and_compose()).await;
     windows::restore_pins_after_scroll(&app);
@@ -459,6 +475,7 @@ pub async fn cancel_scroll_capture(
     windows::hide_scroll_hud(&app);
     windows::hide_recording_border(&app);
     windows::restore_pins_after_scroll(&app);
+    let _ = app.emit("scroll-hud-updated", true);
     Ok(())
 }
 
@@ -486,7 +503,7 @@ pub async fn start_gif_recording(
     config: Option<GifRecordingConfig>,
 ) -> Result<GifRecordingState, String> {
     ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "区域 GIF 录制").await?;
-    let was_ui_visible = windows::hide_windows_for_screen_capture(&app);
+    let _ = windows::hide_windows_for_screen_capture(&app);
     let _ = app.emit("capture-session-cleared", true);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
@@ -502,11 +519,10 @@ pub async fn start_gif_recording(
 
     if settings.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
-        let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
-        windows::wait_for_compositor_after_hide(was_ui_visible || hid_transparent).await;
-    } else {
-        windows::wait_for_compositor_after_hide(was_ui_visible).await;
+        let _ = windows::set_self_windows_excluded_for_recording(&app, true);
     }
+    // Always flush compositor after region overlay hide (`cancelCapture()` ran 1ms earlier).
+    windows::wait_for_compositor_after_hide(true).await;
 
     let (matched_display, displays) =
         tauri::async_runtime::spawn_blocking(move || resolve_display_and_all(display_id))
@@ -728,6 +744,7 @@ pub async fn stop_gif_recording(
     let exported = stop_res.map_err(|e| format!("编码 GIF 线程异常: {e}"))??;
 
     let _ = app.emit("history-updated", true);
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
     windows::maybe_show_tray_toast(&app, &state, "GIF 动图已导出", &exported, "success");
     Ok(exported)
 }
@@ -751,6 +768,7 @@ pub async fn cancel_gif_recording(
     windows::hide_gif_bar_window(&app);
     windows::hide_recording_border(&app);
     restore_self_window_exclusion_if_idle(&app, &state);
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
     Ok(())
 }
 
@@ -812,9 +830,12 @@ pub async fn start_screen_recording(
     if cfg.exclude_self_from_recording {
         state.exclude_self_active.store(true, Ordering::SeqCst);
         let hid_transparent = windows::set_self_windows_excluded_for_recording(&app, true);
-        windows::wait_for_compositor_after_hide(was_ui_visible || hid_transparent).await;
+        // When starting region recording right after `cancelCapture()`, the overlay was just hidden
+        // a millisecond ago; force a DWM flush so frame 0 never catches the fading capture overlay.
+        windows::wait_for_compositor_after_hide(was_ui_visible || hid_transparent || cfg.is_region)
+            .await;
     } else {
-        windows::wait_for_compositor_after_hide(was_ui_visible).await;
+        windows::wait_for_compositor_after_hide(was_ui_visible || cfg.is_region).await;
     }
 
     // Resolve target monitor & border geometry (<1ms, zero BitBlt) and reveal pre-warmed HUD immediately
@@ -872,7 +893,14 @@ pub async fn start_screen_recording(
     } else {
         windows::hide_recording_border(&app);
     }
-    if let Err(err) = windows::open_recorder_bar_on_display(&app, target_display.as_ref()) {
+    let avoid_region = if cfg.is_region && cfg.region.width >= 32 && cfg.region.height >= 32 {
+        Some(cfg.region)
+    } else {
+        None
+    };
+    if let Err(err) =
+        windows::open_recorder_bar_on_display(&app, target_display.as_ref(), avoid_region)
+    {
         if let Ok(mut rs) = state.recording_state.lock() {
             *rs = RecordingState::default();
         }
@@ -947,9 +975,48 @@ pub async fn start_screen_recording(
     if let Ok(mut rs) = state.recording_state.lock() {
         *rs = st.clone();
     }
+    windows::update_tray_recording_tooltip(&app, true);
     spawn_recording_vu_emitter(&app, &state);
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     Ok(st)
+}
+
+#[tauri::command]
+pub fn hide_recorder_bar(app: AppHandle) -> Result<(), String> {
+    windows::hide_recorder_bar_window(&app);
+    let _ = app.emit("recorder-bar-hidden", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn show_recorder_bar(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let active = state
+        .video_recorder
+        .lock()
+        .is_ok_and(|g| g.is_some());
+    if !active {
+        return Ok(false);
+    }
+    let (disp_id, avoid_region) = state
+        .recording_state
+        .lock()
+        .map(|rs| {
+            let reg = if rs.config.is_region && rs.config.region.width >= 32 && rs.config.region.height >= 32 {
+                Some(rs.config.region)
+            } else {
+                None
+            };
+            (Some(rs.config.display_id), reg)
+        })
+        .unwrap_or((None, None));
+    let (matched, displays) = resolve_display_and_all(disp_id);
+    let target = if displays.is_empty() {
+        None
+    } else {
+        Some(matched)
+    };
+    windows::open_recorder_bar_on_display(&app, target.as_ref(), avoid_region)?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -1025,6 +1092,7 @@ pub async fn stop_screen_recording(
     state.stop_recording_vu_emitter();
     windows::hide_recorder_bar_window(&app);
     windows::hide_recording_border(&app);
+    windows::update_tray_recording_tooltip(&app, false);
     let _ = app.emit(
         "recording-audio-level",
         &AudioLevelPayload {
@@ -1140,6 +1208,7 @@ pub async fn stop_screen_recording(
     let (session, sync_rec_id) = stop_res.map_err(|e| format!("结束录屏线程异常: {e}"))??;
 
     windows::open_video_preview_window(&app)?;
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     let _ = app.emit("history-updated", true);
     if let Some(rec_id) = sync_rec_id {
         let app_sync = app.clone();
@@ -1169,7 +1238,9 @@ pub async fn cancel_screen_recording(
     }
     windows::hide_recorder_bar_window(&app);
     windows::hide_recording_border(&app);
+    windows::update_tray_recording_tooltip(&app, false);
     restore_self_window_exclusion_if_idle(&app, &state);
+    let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     let _ = app.emit(
         "recording-audio-level",
         &AudioLevelPayload {

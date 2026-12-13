@@ -35,7 +35,7 @@ pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
-pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 592.0;
+pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 652.0;
 pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 pub const GIF_BAR_LOGICAL_WIDTH: f64 = 430.0;
 pub const GIF_BAR_LOGICAL_HEIGHT: f64 = 56.0;
@@ -82,6 +82,33 @@ pub fn is_fullscreen_capture_region(region: RectArea, display: &DisplayTargetInf
         && region.width.saturating_add(8) >= display.width_px
         && region.height.saturating_add(8) >= display.height_px)
         || (region.width >= display.width_px && region.height >= display.height_px)
+}
+
+/// Reveals a floating HUD window without stealing keyboard/mouse focus from the user's active
+/// desktop application (`SW_SHOWNOACTIVATE` on Windows).
+pub fn show_window_without_focus(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            if pinshot_platform::show_window_no_activate(hwnd.0 as isize) {
+                return;
+            }
+        }
+    }
+    let _ = win.show();
+}
+
+/// Updates the system tray tooltip so users recording silently in the background can always see
+/// recording state at a glance and click the tray to restore controls or stop.
+pub fn update_tray_recording_tooltip(app: &AppHandle, recording: bool) {
+    if let Some(tray) = app.tray_by_id("pinshot_tray") {
+        let tip = if recording {
+            "瞬贴 PinShot · 正在后台录屏（单击托盘显示控制栏，或按 Ctrl+Shift+R 停止）"
+        } else {
+            "瞬贴 PinShot"
+        };
+        let _ = tray.set_tooltip(Some(tip));
+    }
 }
 
 /// Disables OS DWM show/hide fade-out animations on `win` so hiding before screen capture
@@ -509,7 +536,7 @@ pub fn open_scroll_hud_for_region(
     let _ = win.set_position(target_pos);
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
-    let _ = win.show();
+    show_window_without_focus(&win);
     let _ = app.emit("scroll-hud-updated", true);
     Ok(())
 }
@@ -1136,10 +1163,86 @@ pub fn hide_recorder_bar_window(app: &AppHandle) {
     }
 }
 
-/// Opens or repositions the opaque dark recording control bar cleanly at top-center of `display`.
+/// Computes a physical `(x, y)` position for a horizontal recording HUD bar (`recorder-bar` or
+/// `gif-bar`) on `display` that stays strictly OUTSIDE `avoid_region` whenever possible so it
+/// never covers tabs, toolbars, or controls inside the user's selected recording area.
+pub fn compute_recording_bar_position(
+    display: &DisplayTargetInfo,
+    bar_w_px: u32,
+    bar_h_px: u32,
+    avoid_region: Option<RectArea>,
+) -> (i32, i32) {
+    let scale = if display.scale_factor.is_finite() {
+        display.scale_factor.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let bw = i32::try_from(bar_w_px.max(200)).unwrap_or(540);
+    let bh = i32::try_from(bar_h_px.max(40)).unwrap_or(56);
+    let (mut rx, mut ry) = compute_recorder_bar_top_center(display, bar_w_px);
+    let Some(reg) = avoid_region else {
+        return (rx, ry);
+    };
+
+    let disp_left = display.x;
+    let disp_top = display.y;
+    let disp_right = disp_left.saturating_add(display.width_px as i32);
+    let disp_bottom = disp_top.saturating_add(display.height_px as i32);
+    let edge_pad = (12.0 * scale).round() as i32;
+    let gap = (16.0 * scale).round() as i32;
+
+    let reg_x0 = disp_left.saturating_add(reg.x);
+    let reg_y0 = disp_top.saturating_add(reg.y);
+    let reg_x1 = reg_x0.saturating_add(reg.width as i32);
+    let reg_y1 = reg_y0.saturating_add(reg.height as i32);
+
+    let overlaps = |cx: i32, cy: i32| -> bool {
+        cx < reg_x1
+            && cx.saturating_add(bw) > reg_x0
+            && cy < reg_y1
+            && cy.saturating_add(bh) > reg_y0
+    };
+
+    if !overlaps(rx, ry) {
+        return (rx, ry);
+    }
+
+    let max_x = disp_right
+        .saturating_sub(bw.saturating_add(edge_pad))
+        .max(disp_left.saturating_add(edge_pad));
+    let centered_on_region_x = reg_x0
+        .saturating_add(((reg.width as i32) - bw) / 2)
+        .clamp(disp_left.saturating_add(edge_pad), max_x);
+
+    // (1) Strictly below the selected region
+    let below_y = reg_y1.saturating_add(gap);
+    if below_y.saturating_add(bh) <= disp_bottom.saturating_sub(edge_pad) {
+        return (centered_on_region_x, below_y);
+    }
+
+    // (2) Strictly above the selected region
+    let above_y = reg_y0.saturating_sub(gap).saturating_sub(bh);
+    if above_y >= disp_top.saturating_add(edge_pad) {
+        return (centered_on_region_x, above_y);
+    }
+
+    // (3) Fallback: bottom-center of display (away from top tabs/titlebars)
+    rx = disp_left
+        .saturating_add(((display.width_px as i32).saturating_sub(bw)) / 2)
+        .clamp(disp_left.saturating_add(edge_pad), max_x);
+    ry = disp_bottom
+        .saturating_sub(bh)
+        .saturating_sub((24.0 * scale).round() as i32)
+        .max(disp_top.saturating_add(edge_pad));
+    (rx, ry)
+}
+
+/// Opens or repositions the opaque dark recording control bar cleanly outside `avoid_region`
+/// without stealing keyboard/mouse focus from the user's active desktop apps.
 pub fn open_recorder_bar_on_display(
     app: &AppHandle,
     display: Option<&DisplayTargetInfo>,
+    avoid_region: Option<RectArea>,
 ) -> Result<(), String> {
     if app.get_webview_window(WINDOW_RECORDER_BAR).is_none() {
         prewarm_recorder_bar_window(app)?;
@@ -1155,7 +1258,8 @@ pub fn open_recorder_bar_on_display(
             1.0
         };
         let bar_w_px = (RECORDER_BAR_LOGICAL_WIDTH * scale).round().max(200.0) as u32;
-        let (rx, ry) = compute_recorder_bar_top_center(disp, bar_w_px);
+        let bar_h_px = (RECORDER_BAR_LOGICAL_HEIGHT * scale).round().max(40.0) as u32;
+        let (rx, ry) = compute_recording_bar_position(disp, bar_w_px, bar_h_px, avoid_region);
         let pos = PhysicalPosition::new(rx, ry);
         let _ = win.set_position(pos);
         let _ = win.set_size(LogicalSize::new(
@@ -1168,13 +1272,13 @@ pub fn open_recorder_bar_on_display(
     }
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
-    let _ = win.show();
+    show_window_without_focus(&win);
     let _ = app.emit(&format!("{WINDOW_RECORDER_BAR}-updated"), true);
     Ok(())
 }
 
 pub fn open_recorder_bar(app: &AppHandle) -> Result<(), String> {
-    open_recorder_bar_on_display(app, None)
+    open_recorder_bar_on_display(app, None, None)
 }
 
 /// Pre-warms a hidden opaque dark GIF control bar at startup so starting GIF recording never
@@ -1234,30 +1338,8 @@ pub fn open_gif_bar_on_display(
             1.0
         };
         let bar_w_px = (GIF_BAR_LOGICAL_WIDTH * scale).round().max(200.0) as u32;
-        let bar_h_px = (GIF_BAR_LOGICAL_HEIGHT * scale).round().max(40.0) as i32;
-        let (rx, mut ry) = compute_recorder_bar_top_center(disp, bar_w_px);
-        if let Some(reg) = avoid_region {
-            let reg_x0 = disp.x.saturating_add(reg.x);
-            let reg_y0 = disp.y.saturating_add(reg.y);
-            let reg_x1 = reg_x0.saturating_add(reg.width as i32);
-            let reg_y1 = reg_y0.saturating_add(reg.height as i32);
-            let bar_x1 = rx.saturating_add(bar_w_px as i32);
-            let bar_y1 = ry.saturating_add(bar_h_px);
-            let overlaps = rx < reg_x1 && bar_x1 > reg_x0 && ry < reg_y1 && bar_y1 > reg_y0;
-            if overlaps {
-                let gap = (14.0 * scale).round() as i32;
-                let disp_bottom = disp.y.saturating_add(disp.height_px as i32);
-                let below_y = reg_y1.saturating_add(gap);
-                if below_y.saturating_add(bar_h_px) <= disp_bottom.saturating_sub(12) {
-                    ry = below_y;
-                } else {
-                    ry = disp_bottom
-                        .saturating_sub(bar_h_px)
-                        .saturating_sub(24)
-                        .max(disp.y + 12);
-                }
-            }
-        }
+        let bar_h_px = (GIF_BAR_LOGICAL_HEIGHT * scale).round().max(40.0) as u32;
+        let (rx, ry) = compute_recording_bar_position(disp, bar_w_px, bar_h_px, avoid_region);
         let pos = PhysicalPosition::new(rx, ry);
         let _ = win.set_position(pos);
         let _ = win.set_size(LogicalSize::new(
@@ -1270,7 +1352,7 @@ pub fn open_gif_bar_on_display(
     }
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
-    let _ = win.show();
+    show_window_without_focus(&win);
     let _ = app.emit(&format!("{WINDOW_GIF_BAR}-updated"), true);
     Ok(())
 }
@@ -1329,7 +1411,7 @@ pub fn open_sop_bar_window(
     }
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
-    let _ = win.show();
+    show_window_without_focus(&win);
     let _ = app.emit(&format!("{WINDOW_SOP_BAR}-updated"), true);
     Ok(())
 }
@@ -1562,7 +1644,8 @@ pub fn prewarm_toast_window(app: &AppHandle) -> Result<(), String> {
     .title("瞬贴 PinShot Toast")
     .inner_size(320.0, 76.0)
     .decorations(false)
-    .transparent(true)
+    .transparent(!cfg!(target_os = "windows"))
+    .background_color(HUD_DARK_BG)
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(false)
@@ -1610,7 +1693,8 @@ pub fn show_corner_toast(
             .title("瞬贴 PinShot Toast")
             .inner_size(toast_w_logical, toast_h_logical)
             .decorations(false)
-            .transparent(true)
+            .transparent(!cfg!(target_os = "windows"))
+            .background_color(HUD_DARK_BG)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -1620,6 +1704,7 @@ pub fn show_corner_toast(
             .visible(false)
             .build()
             .map_err(|e| format!("failed to create toast window: {e}"))?;
+        disable_dwm_transitions(&created);
         apply_window_capture_exclusion(&created, true);
         created
     };
@@ -1641,7 +1726,7 @@ pub fn show_corner_toast(
         let _ = win.set_position(PhysicalPosition::new(x, y));
     }
 
-    let _ = win.show();
+    show_window_without_focus(&win);
     let _ = app.emit("toast-show", payload);
 
     let seq = generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
@@ -1686,37 +1771,62 @@ pub fn maybe_show_tray_toast(
     let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
 }
 
+/// Maps `(mode, paused)` to a crisp exterior border RGB hex color for the native Win32 hollow border.
+pub fn recording_border_color_rgb(mode: &str, paused: bool) -> u32 {
+    if paused {
+        return 0xF59E0B;
+    }
+    match mode {
+        "gif" => 0x0EA5E9,
+        "scroll" => 0x38BDF8,
+        _ => 0xEF4444,
+    }
+}
+
 /// Pre-warms a hidden click-through transparent exterior recording border window at startup
-/// so regional MP4/GIF/scroll sessions show the highlight frame immediately without cold-boot lag.
+/// on platforms that use the WebView fallback; on Windows the native hollow `SetWindowRgn` border
+/// requires zero WebView2 processes and creates lazily in <1ms.
 pub fn prewarm_recording_border_window(app: &AppHandle) -> Result<(), String> {
-    if app.get_webview_window(WINDOW_RECORDING_BORDER).is_some() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
         return Ok(());
     }
-    let win = WebviewWindowBuilder::new(
-        app,
-        WINDOW_RECORDING_BORDER,
-        WebviewUrl::App("index.html?view=recording-border&mode=mp4&paused=false".into()),
-    )
-    .title("瞬贴 PinShot 录制区域边框")
-    .inner_size(320.0, 200.0)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .shadow(false)
-    .focused(false)
-    .focusable(false)
-    .visible(false)
-    .build()
-    .map_err(|e| format!("failed to pre-warm recording border window: {e}"))?;
-    let _ = win.set_ignore_cursor_events(true);
-    apply_window_capture_exclusion(&win, true);
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        if app.get_webview_window(WINDOW_RECORDING_BORDER).is_some() {
+            return Ok(());
+        }
+        let win = WebviewWindowBuilder::new(
+            app,
+            WINDOW_RECORDING_BORDER,
+            WebviewUrl::App("index.html?view=recording-border&mode=mp4&paused=false".into()),
+        )
+        .title("瞬贴 PinShot 录制区域边框")
+        .inner_size(320.0, 200.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .focused(false)
+        .focusable(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to pre-warm recording border window: {e}"))?;
+        let _ = win.set_ignore_cursor_events(true);
+        apply_window_capture_exclusion(&win, true);
+        Ok(())
+    }
 }
 
 /// Shows a non-focusable, click-through exterior recording frame strictly outside the
 /// captured region so recorded MP4/GIF pixels are never contaminated by the border stroke.
+///
+/// On Windows, uses a pure native Win32 hollow-region (`SetWindowRgn(RGN_DIFF)`) window with
+/// ZERO WebView2 interior pixels and native `WDA_EXCLUDEFROMCAPTURE` — permanently eliminating
+/// the WebView2 `WS_EX_LAYERED` black-box bug and guaranteeing 100% unobstructed desktop operation.
 pub fn show_recording_border(
     app: &AppHandle,
     display_origin_x: i32,
@@ -1729,6 +1839,16 @@ pub fn show_recording_border(
         compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, scale_factor);
     let (wx, wy, ww, wh) =
         compute_exterior_border_window_rect(region, display_origin_x, display_origin_y, outset_px);
+
+    // Strictly exterior stroke thickness (leaves >=1px buffer outside recorded interior pixels).
+    let stroke_px = outset_px.saturating_sub(1).max(2);
+    let color_rgb = recording_border_color_rgb(mode, false);
+    if pinshot_platform::show_native_recording_border(wx, wy, ww, wh, stroke_px, color_rgb) {
+        if let Some(legacy_win) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
+            let _ = legacy_win.hide();
+        }
+        return Ok(());
+    }
 
     let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
         existing
@@ -1760,12 +1880,12 @@ pub fn show_recording_border(
     let _ = win.set_ignore_cursor_events(true);
     let _ = win.set_position(target_pos);
     let _ = win.set_size(target_size);
-    // Double-apply position & size to neutralize Windows mixed-DPI WM_DPICHANGED drift/shrinkage.
+    // Double-apply position & size to neutralize mixed-DPI drift/shrinkage.
     let _ = win.set_position(target_pos);
     let _ = win.set_size(target_size);
     let _ = win.set_always_on_top(true);
     apply_window_capture_exclusion(&win, true);
-    let _ = win.show();
+    show_window_without_focus(&win);
 
     let payload = RecordingBorderPayload {
         active: true,
@@ -1780,6 +1900,10 @@ pub fn show_recording_border(
 }
 
 pub fn set_recording_border_paused(app: &AppHandle, paused: bool, mode: &str) {
+    let color_rgb = recording_border_color_rgb(mode, paused);
+    if pinshot_platform::update_native_recording_border_color(color_rgb) {
+        return;
+    }
     if app.get_webview_window(WINDOW_RECORDING_BORDER).is_none() {
         return;
     }
@@ -1795,6 +1919,7 @@ pub fn set_recording_border_paused(app: &AppHandle, paused: bool, mode: &str) {
 }
 
 pub fn hide_recording_border(app: &AppHandle) {
+    let _ = pinshot_platform::hide_native_recording_border();
     if let Some(win) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
         let _ = win.hide();
     }
@@ -2112,5 +2237,43 @@ mod tests {
             y = ry;
         }
         assert_eq!((x, y), (420, 260));
+    }
+
+    #[test]
+    fn recording_bar_avoids_selected_region_and_border_colors_match_modes() {
+        let mon = DisplayTargetInfo {
+            display_id: 1,
+            name: "Primary".to_string(),
+            x: 0,
+            y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            scale_factor: 1.0,
+            is_default: true,
+        };
+        // Region at top overlaps top-center -> bar moves strictly below region
+        let top_reg = RectArea {
+            x: 400,
+            y: 10,
+            width: 1000,
+            height: 400,
+        };
+        let (_, by) = compute_recording_bar_position(&mon, 652, 56, Some(top_reg));
+        assert!(by >= top_reg.y + top_reg.height as i32);
+
+        // Region at bottom does not overlap top-center -> bar stays at top-center
+        let bot_reg = RectArea {
+            x: 400,
+            y: 500,
+            width: 1000,
+            height: 500,
+        };
+        let (_, ty) = compute_recording_bar_position(&mon, 652, 56, Some(bot_reg));
+        assert!(ty + 56 <= bot_reg.y);
+
+        assert_eq!(recording_border_color_rgb("mp4", false), 0xEF4444);
+        assert_eq!(recording_border_color_rgb("gif", false), 0x0EA5E9);
+        assert_eq!(recording_border_color_rgb("scroll", false), 0x38BDF8);
+        assert_eq!(recording_border_color_rgb("mp4", true), 0xF59E0B);
     }
 }

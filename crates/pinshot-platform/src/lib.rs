@@ -161,6 +161,76 @@ pub fn disable_window_dwm_transitions(hwnd_raw: isize) -> bool {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub use windows::Win32FastScreenCapturer;
+
+/// Reveals a native window without stealing keyboard/mouse focus (`SW_SHOWNOACTIVATE` on Windows).
+pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_window_no_activate(hwnd_raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Shows a pure native hollow exterior recording border (`SetWindowRgn` on Windows, zero WebView2).
+/// Returns `true` when handled natively by the OS; `false` instructs callers to use fallback UI.
+pub fn show_native_recording_border(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    stroke_px: u32,
+    color_rgb: u32,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::show_native_recording_border(x, y, width, height, stroke_px, color_rgb)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y, width, height, stroke_px, color_rgb);
+        false
+    }
+}
+
+/// Updates the stroke color of the active native hollow recording border (Windows).
+pub fn update_native_recording_border_color(color_rgb: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::update_native_recording_border_color(color_rgb)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = color_rgb;
+        false
+    }
+}
+
+/// Hides the native hollow recording border (Windows).
+pub fn hide_native_recording_border() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hide_native_recording_border()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Destroys the native hollow recording border cleanly on exit (Windows).
+pub fn destroy_native_recording_border() {
+    #[cfg(target_os = "windows")]
+    {
+        windows::destroy_native_recording_border();
+    }
+}
+
 /// Synchronizes with the OS desktop compositor (2× `DwmFlush` on Windows) so recently hidden
 /// windows are fully removed from the display backbuffer before capture pixels are sampled.
 pub fn flush_dwm_composition() -> bool {

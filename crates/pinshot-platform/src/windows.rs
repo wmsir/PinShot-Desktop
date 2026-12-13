@@ -1166,3 +1166,571 @@ pub fn restore_fitted_external_window() -> bool {
         SetWindowPos(hwnd_raw, 0, rc.left, rc.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE) != 0
     }
 }
+
+/// Reveals a Win32 window with `SW_SHOWNOACTIVATE` so recording HUD bars never steal keyboard or
+/// mouse focus from the user's active desktop window.
+pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    const SW_SHOWNOACTIVATE_RAW: i32 = 4;
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 {
+            return false;
+        }
+        let _ = ShowWindow(hwnd_raw, SW_SHOWNOACTIVATE_RAW);
+        true
+    }
+}
+
+pub use native_border_and_capture::{
+    destroy_native_recording_border, hide_native_recording_border, show_native_recording_border,
+    update_native_recording_border_color, Win32FastScreenCapturer,
+};
+
+mod native_border_and_capture {
+    use crate::common::{PlatformError, PlatformResult, RgbaFrame};
+    use std::ffi::c_void;
+    use std::mem;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+    use std::thread;
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::{
+            Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            Graphics::Gdi::{
+                BeginPaint, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection,
+                CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect,
+                GdiFlush, GetDC, InvalidateRect, ReleaseDC, SelectObject, SetWindowRgn,
+                BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+                HGDIOBJ, PAINTSTRUCT, RGN_DIFF, SRCCOPY,
+            },
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
+                GetCursorInfo, GetIconInfo, GetMessageW, PostMessageW, RegisterClassExW,
+                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+                TranslateMessage, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, HMENU,
+                HTTRANSPARENT, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MA_NOACTIVATEANDEAT, MSG, SWP_HIDEWINDOW,
+                SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+                WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
+            },
+        },
+    };
+
+    const WM_APP_SYNC_BORDER: u32 = WM_APP + 1;
+    const WM_APP_DESTROY_BORDER: u32 = WM_APP + 2;
+
+    #[derive(Debug, Clone, Copy)]
+    struct NativeBorderDesired {
+        visible: bool,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        stroke_px: i32,
+        color_rgb: u32,
+    }
+
+    static BORDER_STATE: Mutex<NativeBorderDesired> = Mutex::new(NativeBorderDesired {
+        visible: false,
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 200,
+        stroke_px: 3,
+        color_rgb: 0xEF4444,
+    });
+    static BORDER_HWND: AtomicIsize = AtomicIsize::new(0);
+    static BORDER_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    #[inline]
+    fn rgb_to_colorref(rgb: u32) -> COLORREF {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        COLORREF(r | (g << 8) | (b << 16))
+    }
+
+    unsafe fn apply_desired_border(hwnd: HWND) {
+        let desired = *BORDER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !desired.visible || desired.width < 8 || desired.height < 8 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+
+        let w = desired.width;
+        let h = desired.height;
+        let stroke = desired.stroke_px.clamp(2, (w.min(h) / 3).max(2));
+
+        // Hide briefly before resizing + applying the hollow SetWindowRgn so the solid rectangle
+        // is never visible for even a single compositor frame.
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            desired.x,
+            desired.y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
+
+        let outer = CreateRectRgn(0, 0, w, h);
+        let inner = CreateRectRgn(stroke, stroke, (w - stroke).max(stroke), (h - stroke).max(stroke));
+        if !outer.is_invalid() && !inner.is_invalid() {
+            let _ = CombineRgn(outer, outer, inner, RGN_DIFF);
+            let _ = DeleteObject(HGDIOBJ(inner.0));
+            // On success, Windows takes ownership of `outer`; only delete if SetWindowRgn fails.
+            if SetWindowRgn(hwnd, outer, false) == 0 {
+                let _ = DeleteObject(HGDIOBJ(outer.0));
+            }
+        } else {
+            if !outer.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(outer.0));
+            }
+            if !inner.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(inner.0));
+            }
+        }
+
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            desired.x,
+            desired.y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(hwnd, None, true);
+    }
+
+    unsafe extern "system" fn border_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATEANDEAT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_invalid() {
+                    let color_rgb = BORDER_STATE
+                        .lock()
+                        .map(|s| s.color_rgb)
+                        .unwrap_or(0xEF4444);
+                    let brush = CreateSolidBrush(rgb_to_colorref(color_rgb));
+                    if !brush.is_invalid() {
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                        let _ = DeleteObject(HGDIOBJ(brush.0));
+                    }
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_APP_SYNC_BORDER => {
+                apply_desired_border(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_DESTROY_BORDER => {
+                BORDER_HWND.store(0, Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn ensure_native_border_hwnd() -> Option<HWND> {
+        let existing = BORDER_HWND.load(Ordering::SeqCst);
+        if existing != 0 {
+            return Some(HWND(existing as *mut c_void));
+        }
+        let _guard = BORDER_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let recheck = BORDER_HWND.load(Ordering::SeqCst);
+        if recheck != 0 {
+            return Some(HWND(recheck as *mut c_void));
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<isize>(1);
+        let spawned = thread::Builder::new()
+            .name("pinshot-win-border".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
+                let hinst = HINSTANCE(hinstance.0);
+                let class_name = w!("PinShotHollowRecordingBorderWnd");
+                let wc = WNDCLASSEXW {
+                    cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(border_wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+
+                let ex_style = WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_LAYERED;
+                let Ok(hwnd) = CreateWindowExW(
+                    ex_style,
+                    class_name,
+                    w!("PinShot Native Recording Border"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    320,
+                    200,
+                    HWND::default(),
+                    HMENU::default(),
+                    hinst,
+                    None,
+                ) else {
+                    let _ = tx.send(0);
+                    return;
+                };
+
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 228, LWA_ALPHA);
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let raw = hwnd.0 as isize;
+                BORDER_HWND.store(raw, Ordering::SeqCst);
+                let _ = tx.send(raw);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                    if BORDER_HWND.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                }
+            });
+
+        if spawned.is_err() {
+            return None;
+        }
+        let raw = rx.recv().unwrap_or(0);
+        if raw == 0 {
+            None
+        } else {
+            Some(HWND(raw as *mut c_void))
+        }
+    }
+
+    /// Displays a pure native Win32 hollow-region exterior border (`SetWindowRgn(RGN_DIFF)`)
+    /// strictly outside the recorded area: zero WebView2, zero interior pixels (100% click-through
+    /// and impossible to turn black), and excluded from screen capture via `WDA_EXCLUDEFROMCAPTURE`.
+    pub fn show_native_recording_border(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        stroke_px: u32,
+        color_rgb: u32,
+    ) -> bool {
+        if width < 8 || height < 8 {
+            return false;
+        }
+        {
+            let mut st = BORDER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.visible = true;
+            st.x = x;
+            st.y = y;
+            st.width = i32::try_from(width).unwrap_or(1920);
+            st.height = i32::try_from(height).unwrap_or(1080);
+            st.stroke_px = i32::try_from(stroke_px.clamp(2, 16)).unwrap_or(3);
+            st.color_rgb = color_rgb;
+        }
+        let Some(hwnd) = ensure_native_border_hwnd() else {
+            return false;
+        };
+        unsafe { PostMessageW(hwnd, WM_APP_SYNC_BORDER, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    /// Updates the stroke color of the active native hollow border (e.g., red -> amber on pause).
+    pub fn update_native_recording_border_color(color_rgb: u32) -> bool {
+        let was_visible = {
+            let mut st = BORDER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.color_rgb = color_rgb;
+            st.visible
+        };
+        if !was_visible {
+            return true;
+        }
+        let raw = BORDER_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe { InvalidateRect(hwnd, None, true).as_bool() }
+    }
+
+    /// Hides the native hollow recording border without destroying its idle-sleeping message thread.
+    pub fn hide_native_recording_border() -> bool {
+        {
+            let mut st = BORDER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.visible = false;
+        }
+        let raw = BORDER_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return true;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe { PostMessageW(hwnd, WM_APP_SYNC_BORDER, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    /// Destroys the native hollow border window cleanly on process shutdown.
+    pub fn destroy_native_recording_border() {
+        {
+            let mut st = BORDER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.visible = false;
+        }
+        let raw = BORDER_HWND.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_DESTROY_BORDER, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// Persistent zero-churn Win32 GDI `CreateDIBSection` capturer for 30–60 FPS MP4/GIF recording.
+    ///
+    /// Compared to per-frame `xcap::Monitor::all() + capture_image() + crop_rgba()`:
+    /// - Resolves target coordinates once (zero per-frame monitor enumeration)
+    /// - Captures strictly `(width × height)` instead of the entire 2K/4K display
+    /// - Reuses a single `HDC` + top-down 32-bit BGRA `HBITMAP` mapped directly into CPU memory
+    ///   (zero per-frame GDI allocations, zero `GetDIBits` copies, zero BGRA↔RGBA double swizzle)
+    pub struct Win32FastScreenCapturer {
+        screen_dc: HDC,
+        mem_dc: HDC,
+        bitmap: HBITMAP,
+        old_obj: HGDIOBJ,
+        bits_ptr: *const u8,
+        byte_len: usize,
+        abs_x: i32,
+        abs_y: i32,
+        width: u32,
+        height: u32,
+        draw_cursor: bool,
+    }
+
+    impl Win32FastScreenCapturer {
+        pub fn new(
+            abs_x: i32,
+            abs_y: i32,
+            width: u32,
+            height: u32,
+            draw_cursor: bool,
+        ) -> PlatformResult<Self> {
+            let w = width.max(2);
+            let h = height.max(2);
+            let byte_len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| PlatformError::Capture("capture dimensions overflow".to_string()))?;
+
+            unsafe {
+                let screen_dc = GetDC(HWND::default());
+                if screen_dc.is_invalid() {
+                    return Err(PlatformError::Capture("GetDC(NULL) failed".to_string()));
+                }
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_invalid() {
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                    return Err(PlatformError::Capture("CreateCompatibleDC failed".to_string()));
+                }
+
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w as i32,
+                        biHeight: -(h as i32), // top-down BGRA directly compatible with MFVideoFormat_RGB32
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        biSizeImage: byte_len as u32,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let bitmap = match CreateDIBSection(
+                    mem_dc,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    HANDLE::default(),
+                    0,
+                ) {
+                    Ok(bmp) if !bmp.is_invalid() && !bits.is_null() => bmp,
+                    Ok(bmp) => {
+                        if !bmp.is_invalid() {
+                            let _ = DeleteObject(HGDIOBJ(bmp.0));
+                        }
+                        let _ = DeleteDC(mem_dc);
+                        let _ = ReleaseDC(HWND::default(), screen_dc);
+                        return Err(PlatformError::Capture(
+                            "CreateDIBSection returned null pixel pointer".to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = DeleteDC(mem_dc);
+                        let _ = ReleaseDC(HWND::default(), screen_dc);
+                        return Err(PlatformError::Capture(format!(
+                            "CreateDIBSection failed: {err}"
+                        )));
+                    }
+                };
+
+                let old_obj = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+                Ok(Self {
+                    screen_dc,
+                    mem_dc,
+                    bitmap,
+                    old_obj,
+                    bits_ptr: bits.cast::<u8>(),
+                    byte_len,
+                    abs_x,
+                    abs_y,
+                    width: w,
+                    height: h,
+                    draw_cursor,
+                })
+            }
+        }
+
+        pub fn width(&self) -> u32 {
+            self.width
+        }
+
+        pub fn height(&self) -> u32 {
+            self.height
+        }
+
+        /// Captures the locked screen region into the persistent top-down BGRA DIB buffer with
+        /// zero heap allocations.
+        pub fn capture_bgra(&mut self) -> PlatformResult<&[u8]> {
+            unsafe {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    self.screen_dc,
+                    self.abs_x,
+                    self.abs_y,
+                    SRCCOPY,
+                )
+                .map_err(|e| PlatformError::Capture(format!("BitBlt failed: {e}")))?;
+
+                if self.draw_cursor {
+                    self.overlay_live_cursor();
+                }
+
+                let _ = GdiFlush();
+                Ok(std::slice::from_raw_parts(self.bits_ptr, self.byte_len))
+            }
+        }
+
+        /// Captures the locked region as an owned `RgbaFrame` (used by region GIF recording).
+        pub fn capture_rgba(&mut self) -> PlatformResult<RgbaFrame> {
+            let w = self.width;
+            let h = self.height;
+            let bgra = self.capture_bgra()?;
+            let mut rgba = vec![0u8; bgra.len()];
+            for (src, dst) in bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            RgbaFrame::new(w, h, rgba)
+        }
+
+        unsafe fn overlay_live_cursor(&self) {
+            let mut ci = CURSORINFO {
+                cbSize: mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_err()
+                || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+                || ci.hCursor.is_invalid()
+            {
+                return;
+            }
+            let rel_x = ci.ptScreenPos.x - self.abs_x;
+            let rel_y = ci.ptScreenPos.y - self.abs_y;
+            if rel_x < -64
+                || rel_y < -64
+                || rel_x > (self.width as i32) + 64
+                || rel_y > (self.height as i32) + 64
+            {
+                return;
+            }
+
+            let hicon = HICON(ci.hCursor.0);
+            let mut icon_info = ICONINFO::default();
+            let (hot_x, hot_y) = if GetIconInfo(hicon, &mut icon_info).is_ok() {
+                let hx = icon_info.xHotspot as i32;
+                let hy = icon_info.yHotspot as i32;
+                if !icon_info.hbmMask.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+                }
+                if !icon_info.hbmColor.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+                }
+                (hx, hy)
+            } else {
+                (0, 0)
+            };
+
+            let _ = DrawIconEx(
+                self.mem_dc,
+                rel_x - hot_x,
+                rel_y - hot_y,
+                hicon,
+                0,
+                0,
+                0,
+                HBRUSH::default(),
+                DI_NORMAL,
+            );
+        }
+    }
+
+    impl Drop for Win32FastScreenCapturer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_invalid() {
+                    if !self.old_obj.is_invalid() {
+                        let _ = SelectObject(self.mem_dc, self.old_obj);
+                    }
+                    let _ = DeleteDC(self.mem_dc);
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+                }
+                if !self.screen_dc.is_invalid() {
+                    let _ = ReleaseDC(HWND::default(), self.screen_dc);
+                }
+            }
+        }
+    }
+}

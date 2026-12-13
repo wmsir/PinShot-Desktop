@@ -82,31 +82,43 @@
 </div>
 
 <style>
+  :global(html),
+  :global(body) {
+    background: var(--hud-surface);
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
   .toast-stage {
     width: 100%;
     height: 100%;
     display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 6px;
+    align-items: stretch;
+    justify-content: stretch;
+    padding: 0;
+    background: var(--hud-surface);
     pointer-events: none;
   }
 
   .toast-card {
     width: 100%;
+    height: 100%;
     padding: 10px 14px;
-    border-radius: 12px;
+    border-radius: 0;
+    background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
+    border: 1px solid var(--hud-border);
     display: flex;
     align-items: center;
     gap: 11px;
     opacity: 0;
-    transform: translateY(8px) scale(0.98);
-    transition: opacity 180ms ease, transform 180ms ease;
+    transform: translateY(4px);
+    transition: opacity 160ms ease, transform 160ms ease;
   }
 
   .toast-card.visible {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 
   .icon-badge {

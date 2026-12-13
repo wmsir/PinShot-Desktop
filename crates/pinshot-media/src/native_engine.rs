@@ -1,3 +1,5 @@
+#[cfg(target_os = "windows")]
+use crate::presets::BgraResizePlan;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::presets::resize_rgba_cow;
 use crate::presets::{
@@ -306,6 +308,43 @@ pub fn compute_effective_gif_fps(frame_count: usize, span_ms: u64, requested_fps
     (actual as u32).clamp(1, max_fps)
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_capture_rect_physical(
+    display_opt: Option<u32>,
+    is_region: bool,
+    region: RectArea,
+) -> Option<(i32, i32, u32, u32)> {
+    let displays = list_displays().ok()?;
+    let disp = display_opt
+        .and_then(|id| displays.iter().find(|d| d.display_id == id))
+        .or_else(|| {
+            let cursor_id = select_display_for_cursor(&displays, get_cursor_position_physical());
+            cursor_id.and_then(|id| displays.iter().find(|d| d.display_id == id))
+        })
+        .or_else(|| displays.iter().find(|d| d.is_default))
+        .or_else(|| displays.first())?;
+    if disp.width_px < 16 || disp.height_px < 16 {
+        return None;
+    }
+    if is_region && region.width >= 16 && region.height >= 16 {
+        let max_x = disp.width_px.saturating_sub(1) as i32;
+        let max_y = disp.height_px.saturating_sub(1) as i32;
+        let start_x = region.x.clamp(0, max_x) as u32;
+        let start_y = region.y.clamp(0, max_y) as u32;
+        let max_w = disp.width_px.saturating_sub(start_x);
+        let max_h = disp.height_px.saturating_sub(start_y);
+        let crop_w = region.width.clamp(1, max_w.max(1));
+        let crop_h = region.height.clamp(1, max_h.max(1));
+        return Some((
+            disp.x.saturating_add(start_x as i32),
+            disp.y.saturating_add(start_y as i32),
+            crop_w,
+            crop_h,
+        ));
+    }
+    Some((disp.x, disp.y, disp.width_px, disp.height_px))
+}
+
 /// Resolves recording target display & source dimensions in <0.5ms using OS monitor metadata
 /// (zero wasted BitBlt screen grab before recording starts) and locks the concrete `display_id`
 /// so moving the cursor across monitors mid-recording never causes live monitor hopping.
@@ -511,6 +550,12 @@ pub fn start_region_gif_recording(
         let mut target_w: u32 = 0;
         let mut target_h: u32 = 0;
 
+        #[cfg(target_os = "windows")]
+        let mut fast_gif_capturer = resolve_capture_rect_physical(locked_display, true, region)
+            .and_then(|(ax, ay, cw, ch)| {
+                pinshot_platform::Win32FastScreenCapturer::new(ax, ay, cw, ch, true).ok()
+            });
+
         while !stop_c.load(Ordering::SeqCst) {
             if paused_c.load(Ordering::SeqCst) {
                 if pause_started.is_none() {
@@ -530,7 +575,17 @@ pub fn start_region_gif_recording(
                 break;
             }
 
-            if let Ok(raw) = capture_display_region(locked_display, region) {
+            #[cfg(target_os = "windows")]
+            let captured_gif = match fast_gif_capturer.as_mut() {
+                Some(cap) => cap
+                    .capture_rgba()
+                    .or_else(|_| capture_display_region(locked_display, region)),
+                None => capture_display_region(locked_display, region),
+            };
+            #[cfg(not(target_os = "windows"))]
+            let captured_gif = capture_display_region(locked_display, region);
+
+            if let Ok(raw) = captured_gif {
                 if target_w == 0 {
                     if raw.width > max_w {
                         let scale = f64::from(max_w) / f64::from(raw.width);
@@ -2727,6 +2782,55 @@ mod windows_impl {
         Ok(duration_hns)
     }
 
+    /// Zero-swizzle direct path: writes top-down BGRA bytes from `Win32FastScreenCapturer`
+    /// straight into a locked `IMFSample` (`MFVideoFormat_RGB32`) using `BgraResizePlan` with
+    /// zero intermediate `Vec<u8>` allocations and zero BGRA↔RGBA channel swaps.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn write_bgra_sample(
+        writer: &IMFSinkWriter,
+        stream_index: u32,
+        src_bgra: &[u8],
+        out_w: u32,
+        out_h: u32,
+        resize_plan: &BgraResizePlan,
+        pts_hns: i64,
+        duration_hns: i64,
+    ) -> MediaResult<()> {
+        let byte_len = (out_w as usize) * (out_h as usize) * 4;
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+            .map_err(|e| MediaError::Recording(format!("MFCreateMemoryBuffer failed: {e}")))?;
+
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        buffer
+            .Lock(&mut dst_ptr, None, None)
+            .map_err(|e| MediaError::Recording(format!("IMFMediaBuffer::Lock failed: {e}")))?;
+
+        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
+        resize_plan.scale_into(src_bgra, dst_slice);
+
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(byte_len as u32)
+            .map_err(|e| MediaError::Recording(format!("SetCurrentLength failed: {e}")))?;
+
+        let sample: IMFSample = MFCreateSample()
+            .map_err(|e| MediaError::Recording(format!("MFCreateSample failed: {e}")))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleTime(pts_hns)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(|e| MediaError::Recording(e.to_string()))?;
+
+        writer
+            .WriteSample(stream_index, &sample)
+            .map_err(|e| MediaError::Recording(format!("WriteSample failed: {e}")))?;
+        Ok(())
+    }
+
     /// Writes an RGBA frame into an `IMFSample` formatted as top-down RGB32 (BGRA, positive stride).
     unsafe fn write_rgba_sample(
         writer: &IMFSinkWriter,
@@ -2880,6 +2984,19 @@ mod windows_impl {
         let mut smooth_mic: f32 = 0.0;
         let mut smooth_sys: f32 = 0.0;
         let display_opt = locked_display.or_else(|| normalize_recording_display_id(config.display_id));
+        let mut fast_capturer = resolve_capture_rect_physical(
+            display_opt,
+            config.is_region,
+            config.region,
+        )
+        .and_then(|(ax, ay, cw, ch)| {
+            pinshot_platform::Win32FastScreenCapturer::new(ax, ay, cw, ch, true)
+                .ok()
+                .map(|cap| {
+                    let plan = BgraResizePlan::new(cap.width(), cap.height(), out_w, out_h);
+                    (cap, plan)
+                })
+        });
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
@@ -2917,19 +3034,44 @@ mod windows_impl {
             last_pts_ms = active_ms;
             elapsed_ms.store(active_ms as u64, Ordering::Relaxed);
 
-            let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
-                capture_display_region(display_opt, config.region)
-            } else {
-                capture_display(display_opt).map(|(_, f)| f)
-            };
-
-            if let Ok(raw) = captured {
-                let scaled = resize_rgba_cow(&raw, out_w, out_h);
-                let pts_hns = active_ms * 10_000;
-                unsafe {
-                    write_rgba_sample(&writer, stream_index, scaled.as_ref(), pts_hns, frame_dur_hns)?;
+            let pts_hns = active_ms * 10_000;
+            let mut wrote_fast = false;
+            if let Some((cap, plan)) = fast_capturer.as_mut() {
+                if let Ok(bgra) = cap.capture_bgra() {
+                    unsafe {
+                        write_bgra_sample(
+                            &writer,
+                            stream_index,
+                            bgra,
+                            out_w,
+                            out_h,
+                            plan,
+                            pts_hns,
+                            frame_dur_hns,
+                        )?;
+                    }
+                    frames_written = frames_written.saturating_add(1);
+                    wrote_fast = true;
                 }
-                frames_written = frames_written.saturating_add(1);
+            }
+
+            if !wrote_fast {
+                let captured = if config.is_region
+                    && config.region.width >= 16
+                    && config.region.height >= 16
+                {
+                    capture_display_region(display_opt, config.region)
+                } else {
+                    capture_display(display_opt).map(|(_, f)| f)
+                };
+
+                if let Ok(raw) = captured {
+                    let scaled = resize_rgba_cow(&raw, out_w, out_h);
+                    unsafe {
+                        write_rgba_sample(&writer, stream_index, scaled.as_ref(), pts_hns, frame_dur_hns)?;
+                    }
+                    frames_written = frames_written.saturating_add(1);
+                }
             }
 
             if let Some(a_idx) = audio_stream_idx {
