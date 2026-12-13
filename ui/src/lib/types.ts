@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.8.8';
+export const APP_VERSION = '1.8.9';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -1749,4 +1749,35 @@ export function previewFilenameTemplate(template: string, typeTag: string = 'sho
     .replaceAll('{seq}', '001')
     .replace(/[\\/:*?"<>|]/g, '_');
   return base.length > 0 ? base : 'PinShot_shot';
+}
+
+export interface FwptFeedbackInput {
+  category: 'bug' | 'feature' | 'ux' | 'license' | 'other';
+  rating: number;
+  title: string;
+  content: string;
+  contact: string;
+  includeDiagnostics: boolean;
+  diagnosticsSummary?: Record<string, unknown>;
+}
+
+export interface FwptFeedbackTicket {
+  id: number;
+  ticket_no: string;
+  app_key: string;
+  app_name: string;
+  category: string;
+  rating: number;
+  title: string;
+  content: string;
+  status: string;
+  admin_reply: string;
+  replied_at: string;
+  user_read: boolean;
+  created_at: string;
+}
+
+export interface FwptFeedbackMineResponse {
+  items: FwptFeedbackTicket[];
+  unread_count: number;
 }

@@ -204,9 +204,8 @@ impl PixelFrameStore {
             {
                 if let Some(evicted) = self.order.remove(pos) {
                     if let Some(removed) = self.frames.remove(&evicted) {
-                        self.total_bytes = self
-                            .total_bytes
-                            .saturating_sub(removed.frame.rgba.len());
+                        self.total_bytes =
+                            self.total_bytes.saturating_sub(removed.frame.rgba.len());
                     }
                     continue;
                 }
@@ -436,7 +435,8 @@ impl ActiveScrollSession {
                             auto_c.store(false, Ordering::SeqCst);
                             if let Ok(mut p) = prog_c.lock() {
                                 p.auto_scroll_active = false;
-                                p.status_message = "已滚动至页面底部，点击「完成」导出长图".to_string();
+                                p.status_message =
+                                    "已滚动至页面底部，点击「完成」导出长图".to_string();
                             }
                         }
                     }
@@ -472,15 +472,16 @@ impl ActiveScrollSession {
     }
 
     pub fn progress_snapshot(&self) -> ScrollStitchProgress {
-        self.progress
-            .lock()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        self.progress.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
     pub fn set_auto_scroll(&self, enabled: bool) -> ScrollStitchProgress {
         if enabled {
-            let _ = move_cursor_physical(self.target_center.0, self.target_center.1, self.scale_factor);
+            let _ = move_cursor_physical(
+                self.target_center.0,
+                self.target_center.1,
+                self.scale_factor,
+            );
         }
         self.auto_scroll_flag.store(enabled, Ordering::SeqCst);
         if let Ok(mut p) = self.progress.lock() {
@@ -511,7 +512,10 @@ impl ActiveScrollSession {
         }
         let width = list[0].0.width;
         let frame_h = list[0].0.height;
-        let refs: Vec<(&[u8], u32)> = list.iter().map(|(f, dy)| (f.rgba.as_slice(), *dy)).collect();
+        let refs: Vec<(&[u8], u32)> = list
+            .iter()
+            .map(|(f, dy)| (f.rgba.as_slice(), *dy))
+            .collect();
         let (rgba, out_w, out_h) = compose_scroll_rgba(
             &refs,
             width,
@@ -549,8 +553,14 @@ impl ActiveScrollSession {
 
 /// Background offline OCR job routed through a single bounded worker thread.
 pub enum BgOcrJob {
-    Clipboard { entry_id: String, frame: RgbaFrame },
-    History { history_id: String, frame: RgbaFrame },
+    Clipboard {
+        entry_id: String,
+        frame: RgbaFrame,
+    },
+    History {
+        history_id: String,
+        frame: RgbaFrame,
+    },
 }
 
 struct DebouncedWriterInner {
@@ -1005,10 +1015,8 @@ impl AppState {
             .lock()
             .map(|s| s.storage_locations.clipboard_dir.clone())
             .unwrap_or_default();
-        let dir = resolve_storage_dir_from_setting(
-            &custom,
-            &self.default_storage_root.join("clipboard"),
-        );
+        let dir =
+            resolve_storage_dir_from_setting(&custom, &self.default_storage_root.join("clipboard"));
         let _ = fs::create_dir_all(&dir);
         dir
     }
@@ -1256,23 +1264,13 @@ impl AppState {
     /// active GIF / scroll sessions before process exit so no corrupt media files remain on disk.
     pub fn finalize_active_media_on_exit(&self) {
         self.stop_recording_vu_emitter();
-        if let Some(rec) = self
-            .video_recorder
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-        {
+        if let Some(rec) = self.video_recorder.lock().ok().and_then(|mut g| g.take()) {
             let _ = rec.stop();
         }
         if let Some(gif) = self.gif_recorder.lock().ok().and_then(|mut g| g.take()) {
             gif.cancel();
         }
-        if let Some(scroll) = self
-            .scroll_session
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-        {
+        if let Some(scroll) = self.scroll_session.lock().ok().and_then(|mut g| g.take()) {
             scroll.cancel();
         }
     }
@@ -1409,22 +1407,16 @@ impl AppState {
             return None;
         }
         let hash = compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba);
-        let existing_file: Option<(String, String, u64)> = self
-            .clipboard_entries
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard
-                    .iter()
-                    .find(|e| e.content_hash == hash)
-                    .and_then(|e| {
-                        let p = e.image_path.as_deref()?;
-                        if Path::new(p).is_file() {
-                            Some((e.id.clone(), p.to_string(), e.byte_size))
-                        } else {
-                            None
-                        }
-                    })
+        let existing_file: Option<(String, String, u64)> =
+            self.clipboard_entries.lock().ok().and_then(|guard| {
+                guard.iter().find(|e| e.content_hash == hash).and_then(|e| {
+                    let p = e.image_path.as_deref()?;
+                    if Path::new(p).is_file() {
+                        Some((e.id.clone(), p.to_string(), e.byte_size))
+                    } else {
+                        None
+                    }
+                })
             });
 
         let (id, image_path, byte_size) = if let Some((eid, epath, esize)) = existing_file {
@@ -1436,7 +1428,11 @@ impl AppState {
                 .join(format!("{new_id}.png"));
             let png = encode_rgba_png_fast(frame).ok()?;
             fs::write(&path, &png).ok()?;
-            (new_id, path.to_string_lossy().into_owned(), png.len() as u64)
+            (
+                new_id,
+                path.to_string_lossy().into_owned(),
+                png.len() as u64,
+            )
         };
 
         let now = now_epoch_ms();
@@ -1593,7 +1589,10 @@ impl AppState {
     }
 
     pub fn add_color_swatch(&self, swatch: ColorSwatchItem) -> Vec<ColorSwatchItem> {
-        let mut guard = self.color_swatches.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .color_swatches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| !s.hex.eq_ignore_ascii_case(&swatch.hex));
         guard.insert(0, swatch);
         guard.truncate(MAX_COLOR_SWATCHES);
@@ -1818,9 +1817,7 @@ impl AppState {
 
         let source = {
             let hist_lookup = self.history.lock().ok().and_then(|guard| {
-                let item = guard
-                    .iter()
-                    .find(|h| h.frame_id == id || h.id == id)?;
+                let item = guard.iter().find(|h| h.frame_id == id || h.id == id)?;
                 if let Some(t) = item
                     .thumbnail_path
                     .as_deref()
@@ -1828,7 +1825,10 @@ impl AppState {
                 {
                     return Some(Some((t.to_string(), item.kind, true)));
                 }
-                if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
+                if matches!(
+                    item.kind,
+                    CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+                ) {
                     return Some(None);
                 }
                 if !item.file_path.is_empty() {
@@ -1998,10 +1998,7 @@ impl AppState {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_file() {
-                        let fname = p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or_default();
+                        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
                         // Safety guard: NEVER delete non-PinShot user files inside a custom/shared directory.
                         if !is_pinshot_managed_cache_filename(fname) {
                             continue;
@@ -2082,7 +2079,8 @@ impl AppState {
             }
             *g
         };
-        let mut status = resolve_entitlement(verified_license.as_ref(), prev_yearly_seen, trial, now);
+        let mut status =
+            resolve_entitlement(verified_license.as_ref(), prev_yearly_seen, trial, now);
 
         if (status.tier == EntitlementTier::ProYearly || status.lease_expires_at > 0)
             && !status.clock_tampered
@@ -2166,12 +2164,7 @@ impl AppState {
             m.purchase_attempts = m.purchase_attempts.saturating_add(1);
         });
 
-        let verified = verify_license_token(
-            raw_token,
-            &DEFAULT_LICENSE_PUBLIC_KEY,
-            &dev_id,
-            now,
-        )?;
+        let verified = verify_license_token(raw_token, &DEFAULT_LICENSE_PUBLIC_KEY, &dev_id, now)?;
         keyring_set_secret(
             KEYRING_LICENSE_TOKEN,
             raw_token.trim(),
@@ -2201,15 +2194,13 @@ impl AppState {
         Ok(self.resolve_entitlement_status())
     }
 
-    pub fn apply_refreshed_lease_token(&self, raw_token: &str) -> Result<EntitlementStatus, String> {
+    pub fn apply_refreshed_lease_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<EntitlementStatus, String> {
         let dev_id = self.get_or_init_device_id();
         let now = now_epoch_ms();
-        let verified = verify_license_token(
-            raw_token,
-            &DEFAULT_LICENSE_PUBLIC_KEY,
-            &dev_id,
-            now,
-        )?;
+        let verified = verify_license_token(raw_token, &DEFAULT_LICENSE_PUBLIC_KEY, &dev_id, now)?;
         keyring_set_secret(
             KEYRING_LICENSE_TOKEN,
             raw_token.trim(),
@@ -2277,9 +2268,14 @@ impl AppState {
         if !consented {
             return Err("请先同意隐私声明后再保存 FWPT 账号凭据".to_string());
         }
-        let json = serde_json::to_string(session).map_err(|e| format!("序列化账号会话失败: {e}"))?;
-        keyring_set_secret(KEYRING_FWPT_ACCOUNT_SESSION, &json, Some(&self.app_data_dir))
-            .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))
+        let json =
+            serde_json::to_string(session).map_err(|e| format!("序列化账号会话失败: {e}"))?;
+        keyring_set_secret(
+            KEYRING_FWPT_ACCOUNT_SESSION,
+            &json,
+            Some(&self.app_data_dir),
+        )
+        .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))
     }
 
     pub fn clear_fwpt_account_session(&self) {
@@ -2310,10 +2306,7 @@ impl AppState {
     /// Clears the stored login cancel token only if it still matches `token`.
     pub fn finish_fwpt_login_cancel_token(&self, token: &Arc<tokio::sync::Notify>) {
         if let Ok(mut guard) = self.fwpt_login_cancel.lock() {
-            if guard
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, token))
-            {
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, token)) {
                 *guard = None;
             }
         }
@@ -2487,7 +2480,10 @@ impl AppState {
     }
 
     pub fn track_funnel<F: FnOnce(&mut LocalFunnelMetrics)>(&self, updater: F) {
-        let mut guard = self.funnel_metrics.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .funnel_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         updater(&mut guard);
         guard.updated_at = now_epoch_ms();
         self.persist_funnel_metrics(&guard);
@@ -2575,7 +2571,9 @@ pub fn sanitize_crash_text(raw: &str) -> String {
             if w.contains('@') && w.contains('.') {
                 "<email>".to_string()
             } else if w.starts_with('/')
-                || (w.len() > 3 && w.as_bytes()[1] == b':' && (w.as_bytes()[2] == b'\\' || w.as_bytes()[2] == b'/'))
+                || (w.len() > 3
+                    && w.as_bytes()[1] == b':'
+                    && (w.as_bytes()[2] == b'\\' || w.as_bytes()[2] == b'/'))
             {
                 "<path>".to_string()
             } else {
@@ -2676,10 +2674,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data.bin");
-    let tmp = path.with_file_name(format!(
-        "{file_name}.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tmp = path.with_file_name(format!("{file_name}.{}.tmp", uuid::Uuid::new_v4().simple()));
     if fs::write(&tmp, bytes).is_err() || fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -2878,7 +2873,12 @@ mod tests {
         .expect("write legacy settings.json");
 
         let state = AppState::initialize(base.clone());
-        let migrated = state.settings.lock().expect("settings lock").hotkeys.clone();
+        let migrated = state
+            .settings
+            .lock()
+            .expect("settings lock")
+            .hotkeys
+            .clone();
         assert_eq!(migrated.len(), default_hotkeys().len());
         let repeat = migrated
             .iter()
@@ -2974,7 +2974,9 @@ mod tests {
         assert_eq!(txt.color_hex.as_deref(), Some("#2563EB"));
 
         let sample_frame = RgbaFrame::new(4, 3, [20u8, 80, 200, 255].repeat(12)).expect("frame");
-        let img = state.ingest_clipboard_image(&sample_frame).expect("img entry");
+        let img = state
+            .ingest_clipboard_image(&sample_frame)
+            .expect("img entry");
         assert_eq!(img.kind, ClipboardItemKind::Image);
         assert_eq!(img.image_width, 4);
         assert_eq!(img.image_height, 3);
@@ -3086,14 +3088,17 @@ mod tests {
         ));
         let app_data = base.join("appdata");
         let exe_root = base.join("portable_exe").join("PinShot_Data");
-        let state = AppState::initialize_with_storage_root(app_data.clone(), exe_root.clone(), true);
+        let state =
+            AppState::initialize_with_storage_root(app_data.clone(), exe_root.clone(), true);
 
         assert_eq!(state.effective_images_dir(), exe_root.join("images"));
         assert_eq!(state.effective_videos_dir(), exe_root.join("videos"));
         assert_eq!(state.effective_clipboard_dir(), exe_root.join("clipboard"));
 
         // Non-PinShot user files inside custom/default dirs must NEVER be removed by orphan pruning
-        let user_file = state.effective_images_captures_dir().join("my_family_photo.png");
+        let user_file = state
+            .effective_images_captures_dir()
+            .join("my_family_photo.png");
         fs::write(&user_file, b"keep-me").expect("write user file");
         let orphan_cache = state
             .effective_images_captures_dir()
@@ -3101,8 +3106,14 @@ mod tests {
         fs::write(&orphan_cache, b"orphan").expect("write orphan");
         let removed = state.prune_orphaned_history_files();
         assert_eq!(removed, 1);
-        assert!(user_file.is_file(), "non-PinShot user file must be preserved");
-        assert!(!orphan_cache.is_file(), "orphan hist_* cache file must be pruned");
+        assert!(
+            user_file.is_file(),
+            "non-PinShot user file must be preserved"
+        );
+        assert!(
+            !orphan_cache.is_file(),
+            "orphan hist_* cache file must be pruned"
+        );
 
         // Portable relative-filename fallback resolves clipboard image even if old path had another drive/user
         let frame = RgbaFrame::new(2, 2, [40u8, 80, 120, 255].repeat(4)).expect("frame");

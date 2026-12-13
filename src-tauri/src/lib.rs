@@ -226,8 +226,8 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                         .map(|s| s.auto_save_to_download_dir)
                         .unwrap_or(false);
                     if auto_save {
-                        let _ =
-                            commands::media::stop_gif_recording(app_owned.clone(), state, None).await;
+                        let _ = commands::media::stop_gif_recording(app_owned.clone(), state, None)
+                            .await;
                     } else {
                         let _ = app_owned.emit("gif-bar-request-stop", true);
                     }
@@ -341,9 +341,8 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let item_capture = MenuItem::with_id(app, "tray_capture", "区域截图 (F1)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_delay =
-        MenuItem::with_id(app, "tray_delay", "延时截图 (Ctrl+F1)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
+    let item_delay = MenuItem::with_id(app, "tray_delay", "延时截图 (Ctrl+F1)", true, None::<&str>)
+        .map_err(|e| e.to_string())?;
     let item_repeat = MenuItem::with_id(app, "tray_repeat", "重复上次选区", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_pin = MenuItem::with_id(app, "tray_pin", "剪贴板置顶贴图 (F3)", true, None::<&str>)
@@ -396,12 +395,22 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_scroll =
-        MenuItem::with_id(app, "tray_scroll", "滚动长截图 (Ctrl+Shift+L)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
-    let item_ocr =
-        MenuItem::with_id(app, "tray_ocr", "离线 OCR 识字 (Ctrl+Shift+O)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
+    let item_scroll = MenuItem::with_id(
+        app,
+        "tray_scroll",
+        "滚动长截图 (Ctrl+Shift+L)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_ocr = MenuItem::with_id(
+        app,
+        "tray_ocr",
+        "离线 OCR 识字 (Ctrl+Shift+O)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_sop = MenuItem::with_id(app, "tray_sop", "自动录制 SOP 手册", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_record_full = MenuItem::with_id(
@@ -420,9 +429,14 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_gif =
-        MenuItem::with_id(app, "tray_gif", "区域 GIF 动图 (Ctrl+Shift+G)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
+    let item_gif = MenuItem::with_id(
+        app,
+        "tray_gif",
+        "区域 GIF 动图 (Ctrl+Shift+G)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_color = MenuItem::with_id(
         app,
         "tray_color",
@@ -431,9 +445,14 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_qr =
-        MenuItem::with_id(app, "tray_qr", "离线屏幕扫码 (Ctrl+Shift+Q)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
+    let item_qr = MenuItem::with_id(
+        app,
+        "tray_qr",
+        "离线屏幕扫码 (Ctrl+Shift+Q)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_rescue =
         MenuItem::with_id(app, "tray_clear_ct", "解除全部鼠标穿透", true, None::<&str>)
             .map_err(|e| e.to_string())?;
@@ -532,13 +551,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                         windows::show_main_window(&app_owned);
                         return;
                     }
-                    let _ = commands::sop::start_sop_recording(
-                        app_owned.clone(),
-                        st,
-                        None,
-                        Some(true),
-                    )
-                    .await;
+                    let _ =
+                        commands::sop::start_sop_recording(app_owned.clone(), st, None, Some(true))
+                            .await;
                 });
             }
             "tray_clipboard" => dispatch_hotkey_action(handle, HotkeyAction::ClipboardHistory),
@@ -1101,8 +1116,8 @@ pub fn run() {
                         let st = app_owned.state::<AppState>();
                         let active = st.gif_recorder.lock().is_ok_and(|g| g.is_some());
                         if active {
-                            let _ = commands::media::cancel_gif_recording(app_owned.clone(), st)
-                                .await;
+                            let _ =
+                                commands::media::cancel_gif_recording(app_owned.clone(), st).await;
                         }
                     });
                 } else if label == windows::WINDOW_SCROLL_HUD {
@@ -1113,8 +1128,8 @@ pub fn run() {
                         let st = app_owned.state::<AppState>();
                         let active = st.scroll_session.lock().is_ok_and(|g| g.is_some());
                         if active {
-                            let _ = commands::media::cancel_scroll_capture(app_owned.clone(), st)
-                                .await;
+                            let _ =
+                                commands::media::cancel_scroll_capture(app_owned.clone(), st).await;
                         }
                     });
                 }
@@ -1399,6 +1414,10 @@ pub fn run() {
             commands::license::close_paywall,
             commands::license::get_paywall_trigger,
             commands::license::get_local_funnel_metrics,
+            commands::license::submit_fwpt_feedback,
+            commands::license::list_fwpt_feedbacks,
+            commands::license::mark_fwpt_feedback_read,
+            commands::license::delete_fwpt_account_direct,
             // Settings, Hotkeys, Autostart, Privacy, Permissions & Diagnostics
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
@@ -1464,7 +1483,10 @@ mod tests {
             extract_thumb_id_from_uri("http://pinshot.localhost/thumb/cb_abc99"),
             Some("cb_abc99".to_string())
         );
-        assert_eq!(extract_thumb_id_from_uri("pinshot://localhost/frame/cap_1"), None);
+        assert_eq!(
+            extract_thumb_id_from_uri("pinshot://localhost/frame/cap_1"),
+            None
+        );
     }
 
     #[test]
@@ -1477,7 +1499,10 @@ mod tests {
             extract_media_id_from_uri("http://pinshot.localhost/media/rec_42"),
             Some("rec_42".to_string())
         );
-        assert_eq!(extract_media_id_from_uri("pinshot://localhost/frame/cap_1"), None);
+        assert_eq!(
+            extract_media_id_from_uri("pinshot://localhost/frame/cap_1"),
+            None
+        );
 
         let tmp = std::env::temp_dir().join(format!(
             "pinshot_http206_{}.mp4",
@@ -1490,11 +1515,15 @@ mod tests {
         assert_eq!(full.status(), 200);
         assert_eq!(full.body().as_slice(), b"0123456789ABCDEF");
         assert_eq!(
-            full.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
+            full.headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
             Some("bytes")
         );
         assert_eq!(
-            full.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            full.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
             Some("16")
         );
         assert!(full.headers().get("content-range").is_none());
@@ -1504,7 +1533,9 @@ mod tests {
         assert_eq!(head.status(), 200);
         assert!(head.body().is_empty());
         assert_eq!(
-            head.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            head.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
             Some("16")
         );
 
@@ -1513,7 +1544,9 @@ mod tests {
         assert_eq!(part.status(), 206);
         assert_eq!(part.body().as_slice(), b"0123");
         assert_eq!(
-            part.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            part.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
             Some("bytes 0-3/16")
         );
 
@@ -1521,7 +1554,9 @@ mod tests {
         let bad = serve_media_range_response(&tmp, Some("bytes=999-1000"), false);
         assert_eq!(bad.status(), 416);
         assert_eq!(
-            bad.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            bad.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
             Some("bytes */16")
         );
 

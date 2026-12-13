@@ -25,9 +25,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
     let displays = list_displays().unwrap_or_default();
-    if let Some(found) =
-        preferred_id.and_then(|id| displays.iter().find(|d| d.display_id == id))
-    {
+    if let Some(found) = preferred_id.and_then(|id| displays.iter().find(|d| d.display_id == id)) {
         return found.clone();
     }
     let cursor = get_cursor_position_physical();
@@ -161,7 +159,11 @@ pub fn apply_split_dock_window_and_work_area(
     Ok(updated)
 }
 
-fn store_frame_pinned(state: &AppState, frame: RgbaFrame, prefix: &str) -> Result<(String, u32, u32), String> {
+fn store_frame_pinned(
+    state: &AppState,
+    frame: RgbaFrame,
+    prefix: &str,
+) -> Result<(String, u32, u32), String> {
     let (w, h) = (frame.width.max(1), frame.height.max(1));
     let (fid, entry) = {
         let mut store = state
@@ -374,7 +376,8 @@ fn load_image_slot_from_source(
                 }
                 return Err("该剪贴板条目不是图片".to_string());
             }
-            match read_clipboard_payload().map_err(|e| format!("读取系统剪贴板失败: {e}"))? {
+            match read_clipboard_payload().map_err(|e| format!("读取系统剪贴板失败: {e}"))?
+            {
                 ClipboardPayload::Image(frame) => {
                     let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
                     Ok(CompareImageSlot {
@@ -568,9 +571,7 @@ pub async fn update_split_dock_layout(
 }
 
 #[tauri::command]
-pub async fn fit_active_window_beside_dock(
-    state: State<'_, AppState>,
-) -> Result<bool, String> {
+pub async fn fit_active_window_beside_dock(state: State<'_, AppState>) -> Result<bool, String> {
     let (open, collapsed, remaining, disp_id) = {
         let guard = state
             .split_dock
@@ -592,11 +593,10 @@ pub async fn fit_active_window_beside_dock(
     } else {
         1.0
     };
-    let fitted = tauri::async_runtime::spawn_blocking(move || {
-        fit_external_window_to_rect(remaining, scale)
-    })
-    .await
-    .map_err(|e| format!("调整主窗口分屏布局异常: {e}"))?;
+    let fitted =
+        tauri::async_runtime::spawn_blocking(move || fit_external_window_to_rect(remaining, scale))
+            .await
+            .map_err(|e| format!("调整主窗口分屏布局异常: {e}"))?;
     Ok(fitted)
 }
 
@@ -1115,15 +1115,17 @@ pub async fn save_split_dock_item(
         .map_err(|_| "frame store lock poisoned".to_string())?
         .get(&item.frame_id)
         .ok_or_else(|| "分屏参考图源帧已释放".to_string())?;
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "SplitDock", &settings, target_path.as_deref(), &default_dir)
+        save_frame_with_policy(
+            &frame,
+            "SplitDock",
+            &settings,
+            target_path.as_deref(),
+            &default_dir,
+        )
     })
     .await
     .map_err(|e| format!("保存分屏参考图线程异常: {e}"))?
@@ -1156,131 +1158,134 @@ pub async fn open_split_compare(
     mode: Option<CompareViewMode>,
 ) -> Result<SplitCompareSession, String> {
     let app_bg = app.clone();
-    let updated = tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
-        let st = app_bg.state::<AppState>();
-        let (existing_left_fid, existing_right_fid) = st
-            .split_compare
-            .lock()
-            .ok()
-            .map(|g| {
-                (
-                    g.left.as_ref().map(|s| s.frame_id.clone()),
-                    g.right.as_ref().map(|s| s.frame_id.clone()),
-                )
-            })
-            .unwrap_or((None, None));
-        let mut left_slot = match left_source_kind.as_deref() {
-            Some(k) if !k.trim().is_empty() => {
-                Some(load_image_slot_from_source(&st, k, left_source_id.as_deref())?)
-            }
-            _ => None,
-        };
-        let mut right_slot = match right_source_kind.as_deref() {
-            Some(k) if !k.trim().is_empty() => {
-                match load_image_slot_from_source(&st, k, right_source_id.as_deref()) {
-                    Ok(slot) => Some(slot),
-                    Err(err) => {
-                        if let Some(ref l) = left_slot {
-                            let _ = st.release_frame_if_unreferenced(&l.frame_id);
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            _ => None,
-        };
-
-        // Smart auto-pairing: only fill slot(s) that are empty both in this request AND in the existing compare session
-        let need_auto_left = left_slot.is_none() && existing_left_fid.is_none();
-        let need_auto_right = right_slot.is_none() && existing_right_fid.is_none();
-        if need_auto_left || need_auto_right {
-            let mut candidates: Vec<(String, String)> = Vec::new();
-            if let Ok(pins) = st.pins.lock() {
-                for p in pins.iter().rev() {
-                    candidates.push(("pin".to_string(), p.pin_id.clone()));
-                }
-            }
-            if let Ok(dock) = st.split_dock.lock() {
-                for it in &dock.items {
-                    candidates.push(("dock".to_string(), it.id.clone()));
-                }
-            }
-            if let Ok(hist) = st.history.lock() {
-                for h in hist
-                    .iter()
-                    .filter(|h| h.kind != CaptureHistoryKind::Recording)
-                    .take(8)
-                {
-                    candidates.push(("history".to_string(), h.id.clone()));
-                }
-            }
-
-            let skip_left = left_source_id.as_deref().unwrap_or("");
-            let skip_right = right_source_id.as_deref().unwrap_or("");
-            for (ck, cid) in candidates {
-                let still_need_left = need_auto_left && left_slot.is_none();
-                let still_need_right = need_auto_right && right_slot.is_none();
-                if !still_need_left && !still_need_right {
-                    break;
-                }
-                if cid == skip_left || cid == skip_right {
-                    continue;
-                }
-                if let Ok(slot) = load_image_slot_from_source(&st, &ck, Some(&cid)) {
-                    let dup_left = left_slot
-                        .as_ref()
-                        .is_some_and(|l| l.frame_id == slot.frame_id)
-                        || existing_left_fid.as_deref() == Some(slot.frame_id.as_str());
-                    let dup_right = right_slot
-                        .as_ref()
-                        .is_some_and(|r| r.frame_id == slot.frame_id)
-                        || existing_right_fid.as_deref() == Some(slot.frame_id.as_str());
-                    if dup_left || dup_right {
-                        let _ = st.release_frame_if_unreferenced(&slot.frame_id);
-                        continue;
-                    }
-                    if still_need_left {
-                        left_slot = Some(slot);
-                    } else if still_need_right {
-                        right_slot = Some(slot);
-                    } else {
-                        let _ = st.release_frame_if_unreferenced(&slot.frame_id);
-                    }
-                }
-            }
-        }
-
-        let (replaced_fids, next_session) = {
-            let mut guard = st
+    let updated =
+        tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
+            let st = app_bg.state::<AppState>();
+            let (existing_left_fid, existing_right_fid) = st
                 .split_compare
                 .lock()
-                .map_err(|_| "split_compare lock poisoned".to_string())?;
-            let mut old_fids: Vec<String> = Vec::new();
-            if left_slot.is_some() || left_source_kind.is_some() {
-                if let Some(old) = guard.left.take() {
-                    old_fids.push(old.frame_id);
+                .ok()
+                .map(|g| {
+                    (
+                        g.left.as_ref().map(|s| s.frame_id.clone()),
+                        g.right.as_ref().map(|s| s.frame_id.clone()),
+                    )
+                })
+                .unwrap_or((None, None));
+            let mut left_slot = match left_source_kind.as_deref() {
+                Some(k) if !k.trim().is_empty() => Some(load_image_slot_from_source(
+                    &st,
+                    k,
+                    left_source_id.as_deref(),
+                )?),
+                _ => None,
+            };
+            let mut right_slot = match right_source_kind.as_deref() {
+                Some(k) if !k.trim().is_empty() => {
+                    match load_image_slot_from_source(&st, k, right_source_id.as_deref()) {
+                        Ok(slot) => Some(slot),
+                        Err(err) => {
+                            if let Some(ref l) = left_slot {
+                                let _ = st.release_frame_if_unreferenced(&l.frame_id);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                guard.left = left_slot;
-            }
-            if right_slot.is_some() || right_source_kind.is_some() {
-                if let Some(old) = guard.right.take() {
-                    old_fids.push(old.frame_id);
+                _ => None,
+            };
+
+            // Smart auto-pairing: only fill slot(s) that are empty both in this request AND in the existing compare session
+            let need_auto_left = left_slot.is_none() && existing_left_fid.is_none();
+            let need_auto_right = right_slot.is_none() && existing_right_fid.is_none();
+            if need_auto_left || need_auto_right {
+                let mut candidates: Vec<(String, String)> = Vec::new();
+                if let Ok(pins) = st.pins.lock() {
+                    for p in pins.iter().rev() {
+                        candidates.push(("pin".to_string(), p.pin_id.clone()));
+                    }
                 }
-                guard.right = right_slot;
+                if let Ok(dock) = st.split_dock.lock() {
+                    for it in &dock.items {
+                        candidates.push(("dock".to_string(), it.id.clone()));
+                    }
+                }
+                if let Ok(hist) = st.history.lock() {
+                    for h in hist
+                        .iter()
+                        .filter(|h| h.kind != CaptureHistoryKind::Recording)
+                        .take(8)
+                    {
+                        candidates.push(("history".to_string(), h.id.clone()));
+                    }
+                }
+
+                let skip_left = left_source_id.as_deref().unwrap_or("");
+                let skip_right = right_source_id.as_deref().unwrap_or("");
+                for (ck, cid) in candidates {
+                    let still_need_left = need_auto_left && left_slot.is_none();
+                    let still_need_right = need_auto_right && right_slot.is_none();
+                    if !still_need_left && !still_need_right {
+                        break;
+                    }
+                    if cid == skip_left || cid == skip_right {
+                        continue;
+                    }
+                    if let Ok(slot) = load_image_slot_from_source(&st, &ck, Some(&cid)) {
+                        let dup_left = left_slot
+                            .as_ref()
+                            .is_some_and(|l| l.frame_id == slot.frame_id)
+                            || existing_left_fid.as_deref() == Some(slot.frame_id.as_str());
+                        let dup_right = right_slot
+                            .as_ref()
+                            .is_some_and(|r| r.frame_id == slot.frame_id)
+                            || existing_right_fid.as_deref() == Some(slot.frame_id.as_str());
+                        if dup_left || dup_right {
+                            let _ = st.release_frame_if_unreferenced(&slot.frame_id);
+                            continue;
+                        }
+                        if still_need_left {
+                            left_slot = Some(slot);
+                        } else if still_need_right {
+                            right_slot = Some(slot);
+                        } else {
+                            let _ = st.release_frame_if_unreferenced(&slot.frame_id);
+                        }
+                    }
+                }
             }
-            if let Some(m) = mode {
-                guard.default_mode = m;
+
+            let (replaced_fids, next_session) = {
+                let mut guard = st
+                    .split_compare
+                    .lock()
+                    .map_err(|_| "split_compare lock poisoned".to_string())?;
+                let mut old_fids: Vec<String> = Vec::new();
+                if left_slot.is_some() || left_source_kind.is_some() {
+                    if let Some(old) = guard.left.take() {
+                        old_fids.push(old.frame_id);
+                    }
+                    guard.left = left_slot;
+                }
+                if right_slot.is_some() || right_source_kind.is_some() {
+                    if let Some(old) = guard.right.take() {
+                        old_fids.push(old.frame_id);
+                    }
+                    guard.right = right_slot;
+                }
+                if let Some(m) = mode {
+                    guard.default_mode = m;
+                }
+                guard.updated_at = now_epoch_ms();
+                (old_fids, guard.clone())
+            };
+            for fid in replaced_fids {
+                let _ = st.release_frame_if_unreferenced(&fid);
             }
-            guard.updated_at = now_epoch_ms();
-            (old_fids, guard.clone())
-        };
-        for fid in replaced_fids {
-            let _ = st.release_frame_if_unreferenced(&fid);
-        }
-        Ok(next_session)
-    })
-    .await
-    .map_err(|e| format!("初始化双图对比工作台异常: {e}"))??;
+            Ok(next_session)
+        })
+        .await
+        .map_err(|e| format!("初始化双图对比工作台异常: {e}"))??;
 
     windows::open_split_compare_window(&app)?;
     let _ = app.emit("split-compare-updated", &updated);
@@ -1301,29 +1306,30 @@ pub async fn set_split_compare_slot(
         other => return Err(format!("无效的对比槽位: {other}")),
     };
     let app_bg = app.clone();
-    let updated = tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
-        let st = app_bg.state::<AppState>();
-        let loaded = load_image_slot_from_source(&st, &source_kind, source_id.as_deref())?;
-        let (old_fid, next_session) = {
-            let mut guard = st
-                .split_compare
-                .lock()
-                .map_err(|_| "split_compare lock poisoned".to_string())?;
-            let prev = if target_left {
-                guard.left.replace(loaded)
-            } else {
-                guard.right.replace(loaded)
+    let updated =
+        tauri::async_runtime::spawn_blocking(move || -> Result<SplitCompareSession, String> {
+            let st = app_bg.state::<AppState>();
+            let loaded = load_image_slot_from_source(&st, &source_kind, source_id.as_deref())?;
+            let (old_fid, next_session) = {
+                let mut guard = st
+                    .split_compare
+                    .lock()
+                    .map_err(|_| "split_compare lock poisoned".to_string())?;
+                let prev = if target_left {
+                    guard.left.replace(loaded)
+                } else {
+                    guard.right.replace(loaded)
+                };
+                guard.updated_at = now_epoch_ms();
+                (prev.map(|p| p.frame_id), guard.clone())
             };
-            guard.updated_at = now_epoch_ms();
-            (prev.map(|p| p.frame_id), guard.clone())
-        };
-        if let Some(fid) = old_fid {
-            let _ = st.release_frame_if_unreferenced(&fid);
-        }
-        Ok(next_session)
-    })
-    .await
-    .map_err(|e| format!("载入对比图槽位异常: {e}"))??;
+            if let Some(fid) = old_fid {
+                let _ = st.release_frame_if_unreferenced(&fid);
+            }
+            Ok(next_session)
+        })
+        .await
+        .map_err(|e| format!("载入对比图槽位异常: {e}"))??;
 
     let _ = app.emit("split-compare-updated", &updated);
     Ok(updated)

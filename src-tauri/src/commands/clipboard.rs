@@ -1028,9 +1028,7 @@ pub fn clear_staging_shelf(
 // ---------- Local In-Memory Bidirectional Privacy Redaction Vault ----------
 
 #[tauri::command]
-pub fn get_privacy_vault_status(
-    state: State<'_, AppState>,
-) -> Result<PrivacyVaultStatus, String> {
+pub fn get_privacy_vault_status(state: State<'_, AppState>) -> Result<PrivacyVaultStatus, String> {
     let guard = state
         .privacy_vault
         .lock()

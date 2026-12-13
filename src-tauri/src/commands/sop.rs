@@ -37,11 +37,7 @@ pub struct ActiveSopRecorder {
 
 impl ActiveSopRecorder {
     fn current_state(&self) -> SopRecorderState {
-        let mut st = self
-            .snapshot
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let mut st = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
         if matches!(
             st.status,
             SopRecordingStatus::Recording | SopRecordingStatus::Paused
@@ -328,14 +324,15 @@ pub async fn start_sop_recording(
                 if started_instant.elapsed() < Duration::from_millis(INITIAL_GRACE_MS) {
                     continue;
                 }
-                if last_capture
-                    .is_some_and(|prev| prev.elapsed() < Duration::from_millis(MIN_STEP_DEBOUNCE_MS))
-                {
+                if last_capture.is_some_and(|prev| {
+                    prev.elapsed() < Duration::from_millis(MIN_STEP_DEBOUNCE_MS)
+                }) {
                     continue;
                 }
 
                 let cursor_xy = get_cursor_position_physical();
-                if cursor_xy.is_some_and(|xy| windows::is_cursor_on_visible_pinshot_window(&app_bg, xy))
+                if cursor_xy
+                    .is_some_and(|xy| windows::is_cursor_on_visible_pinshot_window(&app_bg, xy))
                 {
                     continue;
                 }

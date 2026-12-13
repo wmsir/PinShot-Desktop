@@ -87,13 +87,17 @@ fn pick_pinshot_update_asset(manifest: &RemoteLatestManifest) -> (String, String
         "windows" => {
             if prefer_portable {
                 find_asset(&|n| n.ends_with("-portable.exe") && asset_arch_matches(n, arch))
-                    .or_else(|| find_asset(&|n| n.ends_with("-setup.exe") && asset_arch_matches(n, arch)))
+                    .or_else(|| {
+                        find_asset(&|n| n.ends_with("-setup.exe") && asset_arch_matches(n, arch))
+                    })
                     .or_else(|| find_asset(&|n| n.ends_with("-portable.exe")))
                     .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
             } else {
                 find_asset(&|n| n.ends_with("-setup.exe") && asset_arch_matches(n, arch))
                     .or_else(|| find_asset(&|n| n.ends_with(".msi") && asset_arch_matches(n, arch)))
-                    .or_else(|| find_asset(&|n| n.ends_with("-portable.exe") && asset_arch_matches(n, arch)))
+                    .or_else(|| {
+                        find_asset(&|n| n.ends_with("-portable.exe") && asset_arch_matches(n, arch))
+                    })
                     .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
             }
         }
@@ -126,11 +130,7 @@ fn pick_pinshot_update_asset(manifest: &RemoteLatestManifest) -> (String, String
     if let Some(entry) = manifest.platforms.get(platform_key) {
         if let Some(raw_url) = entry.url.as_deref().map(str::trim) {
             if is_safe_http_url(raw_url) {
-                let name = raw_url
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
+                let name = raw_url.rsplit('/').next().unwrap_or_default().to_string();
                 return (raw_url.to_string(), name, 0);
             }
         }
@@ -202,7 +202,12 @@ pub async fn save_app_settings(
             let dock_changed = guard.split_dock_config != next.split_dock_config;
             *guard = next;
             st.persist_settings(&guard);
-            Ok::<(bool, bool, bool, bool), String>((changed, dock_changed, has_secret, has_tr_secret))
+            Ok::<(bool, bool, bool, bool), String>((
+                changed,
+                dock_changed,
+                has_secret,
+                has_tr_secret,
+            ))
         })
         .await
         .map_err(|e| format!("保存设置线程异常: {e}"))??;
@@ -712,7 +717,12 @@ fn format_diagnostics_report(state: &AppState) -> String {
     } else {
         displays
             .iter()
-            .map(|d| format!("#{} {}x{}@{:.1}x", d.display_id, d.width_px, d.height_px, d.scale_factor))
+            .map(|d| {
+                format!(
+                    "#{} {}x{}@{:.1}x",
+                    d.display_id, d.width_px, d.height_px, d.scale_factor
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -720,7 +730,11 @@ fn format_diagnostics_report(state: &AppState) -> String {
     [
         format!("{APP_DISPLAY_NAME} Desktop Diagnostics (v{APP_VERSION})"),
         format!("Identifier: {APP_IDENTIFIER}"),
-        format!("Platform: {} ({})", std::env::consts::OS, std::env::consts::ARCH),
+        format!(
+            "Platform: {} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
         format!("Displays: {} ({})", displays.len(), display_summary),
         format!(
             "Permissions: screenCapture={}, accessibility={}, nativeOcr={}",

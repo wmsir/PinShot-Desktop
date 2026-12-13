@@ -399,13 +399,17 @@ pub async fn test_translation_config(
         .to_string();
 
     let started = Instant::now();
-    let sample = vec![("probe_1".to_string(), "Capture screen and translate in place.".to_string())];
+    let sample = vec![(
+        "probe_1".to_string(),
+        "Capture screen and translate in place.".to_string(),
+    )];
     let target = if config.target_lang.trim().is_empty() {
         "zh-CN"
     } else {
         config.target_lang.trim()
     };
-    let (items, label) = call_translation_provider(&config, &effective_secret, &sample, target).await?;
+    let (items, label) =
+        call_translation_provider(&config, &effective_secret, &sample, target).await?;
     let elapsed = started.elapsed().as_millis();
     let translated = items
         .first()
@@ -556,11 +560,7 @@ pub async fn save_rendered_png(
     let meta: SaveRenderedPngMeta =
         serde_json::from_slice(meta_bytes).map_err(|e| format!("解析保存参数失败: {e}"))?;
     let png_bytes = png_slice.to_vec();
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let tag = meta
         .tag
         .as_deref()
@@ -591,7 +591,9 @@ mod tests {
     #[test]
     fn translation_endpoint_policy_allows_https_and_loopback_only() {
         assert!(is_safe_translation_endpoint("https://api.openai.com/v1"));
-        assert!(is_safe_translation_endpoint("https://api-free.deepl.com/v2/translate"));
+        assert!(is_safe_translation_endpoint(
+            "https://api-free.deepl.com/v2/translate"
+        ));
         assert!(is_safe_translation_endpoint("http://127.0.0.1:11434/v1"));
         assert!(is_safe_translation_endpoint("http://localhost:1234/v1"));
         assert!(is_safe_translation_endpoint("http://[::1]:11434/v1"));

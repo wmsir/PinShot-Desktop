@@ -222,7 +222,10 @@ async fn put_bytes_to_remote(
             })?;
             let resp = client
                 .put(signed.url.clone())
-                .header(reqwest::header::AUTHORIZATION, signed.authorization.as_str())
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    signed.authorization.as_str(),
+                )
                 .header("x-amz-date", signed.amz_date.as_str())
                 .header("x-amz-content-sha256", signed.payload_hash.as_str())
                 .header(reqwest::header::CONTENT_TYPE, mime)
@@ -453,7 +456,10 @@ fn ensure_upload_configured_fast(state: &AppState) -> Result<(), String> {
         .map(|s| s.image_upload.clone())
         .unwrap_or_default();
     if !cfg.enabled {
-        return Err("尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
+        return Err(
+            "尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置"
+                .to_string(),
+        );
     }
     if cfg.provider == ImageUploadProvider::None {
         return Err("请先在「设置 → 云盘账号与 NAS」中选择存储服务类型".to_string());
@@ -483,7 +489,10 @@ async fn upload_rgba_internal(
 
     let cfg = settings.image_upload;
     if require_enabled && !cfg.enabled {
-        return Err("尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
+        return Err(
+            "尚未开启云盘/NAS 直连或图床上传，请先在「设置 → 云盘账号与 NAS」中开启并保存配置"
+                .to_string(),
+        );
     }
     if cfg.provider == ImageUploadProvider::None {
         return Err("请先在「设置 → 云盘账号与 NAS」中选择存储服务类型".to_string());
@@ -503,7 +512,8 @@ async fn upload_rgba_internal(
     .await
     .map_err(|e| format!("编码待上传图片线程异常: {e}"))??;
 
-    let base_stem = format_export_file_name(&settings.filename_template, file_name_hint, None, None);
+    let base_stem =
+        format_export_file_name(&settings.filename_template, file_name_hint, None, None);
     let uid = uuid::Uuid::new_v4().simple().to_string();
     let file_name = format!("{base_stem}_{}.{ext}", &uid[..6]);
     let byte_size = image_bytes.len() as u64;
@@ -642,8 +652,16 @@ pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String
     let Ok(client) = build_upload_client(180) else {
         return;
     };
-    match put_bytes_to_remote(&client, &cfg, &secret, "videos", &file_name, "video/mp4", &bytes)
-        .await
+    match put_bytes_to_remote(
+        &client,
+        &cfg,
+        &secret,
+        "videos",
+        &file_name,
+        "video/mp4",
+        &bytes,
+    )
+    .await
     {
         Ok(_) => {
             let key = format!("vid:{id}");
@@ -778,7 +796,10 @@ pub async fn upload_history_item(
     ensure_cloud_upload_pro(&app, false).await?;
 
     enum HistoryUploadSource {
-        Image { frame: RgbaFrame, title: String },
+        Image {
+            frame: RgbaFrame,
+            title: String,
+        },
         RawFile {
             kind: CaptureHistoryKind,
             path: PathBuf,
@@ -824,7 +845,12 @@ pub async fn upload_history_item(
                     }
                 }
             };
-            Ok((src, settings.image_upload, secret, settings.filename_template))
+            Ok((
+                src,
+                settings.image_upload,
+                secret,
+                settings.filename_template,
+            ))
         })
         .await
         .map_err(|e| format!("读取历史记录线程异常: {e}"))??;
@@ -835,7 +861,10 @@ pub async fn upload_history_item(
         }
         HistoryUploadSource::RawFile { kind, path, title } => {
             if !cfg.enabled {
-                return Err("尚未开启云盘/NAS 直连，请先在「设置 → 云盘账号与 NAS」中开启并保存配置".to_string());
+                return Err(
+                    "尚未开启云盘/NAS 直连，请先在「设置 → 云盘账号与 NAS」中开启并保存配置"
+                        .to_string(),
+                );
             }
             if cfg.provider == ImageUploadProvider::None {
                 return Err("请先在「设置 → 云盘账号与 NAS」中选择存储协议".to_string());
@@ -853,16 +882,19 @@ pub async fn upload_history_item(
                 ("gifs", "gif", "image/gif", 60)
             };
 
-            let raw_bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                let meta =
-                    fs::metadata(&path).map_err(|e| format!("读取媒体文件信息失败: {e}"))?;
-                if meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
-                    return Err("单个视频文件超过 512 MB 同步上限，请先压缩后再上传".to_string());
-                }
-                fs::read(&path).map_err(|e| format!("读取媒体文件失败: {e}"))
-            })
-            .await
-            .map_err(|e| format!("读取媒体文件线程异常: {e}"))??;
+            let raw_bytes =
+                tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                    let meta =
+                        fs::metadata(&path).map_err(|e| format!("读取媒体文件信息失败: {e}"))?;
+                    if meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
+                        return Err(
+                            "单个视频文件超过 512 MB 同步上限，请先压缩后再上传".to_string()
+                        );
+                    }
+                    fs::read(&path).map_err(|e| format!("读取媒体文件失败: {e}"))
+                })
+                .await
+                .map_err(|e| format!("读取媒体文件线程异常: {e}"))??;
 
             let base_stem = format_export_file_name(
                 &filename_template,
@@ -876,13 +908,7 @@ pub async fn upload_history_item(
 
             let client = build_upload_client(timeout_secs)?;
             let uploaded_url = put_bytes_to_remote(
-                &client,
-                &cfg,
-                &secret,
-                sub_prefix,
-                &file_name,
-                mime,
-                &raw_bytes,
+                &client, &cfg, &secret, sub_prefix, &file_name, mime, &raw_bytes,
             )
             .await?;
 
@@ -997,7 +1023,10 @@ pub async fn sync_storage_to_cloud_nas(
         return Err("请至少勾选一项要同步的数据类型（图片 / 视频 / 剪贴板）".to_string());
     }
     if cfg.provider == ImageUploadProvider::CustomHttp && !do_images {
-        return Err("自定义 HTTP 图床仅支持图片同步，请使用 WebDAV 或 S3 兼容协议同步视频与剪贴板".to_string());
+        return Err(
+            "自定义 HTTP 图床仅支持图片同步，请使用 WebDAV 或 S3 兼容协议同步视频与剪贴板"
+                .to_string(),
+        );
     }
 
     let client = build_upload_client(180)?;
@@ -1077,8 +1106,16 @@ pub async fn sync_storage_to_cloud_nas(
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{id}.mp4"));
-            put_bytes_to_remote(&client, &cfg, &secret, "videos", &fname, "video/mp4", &bytes)
-                .await?;
+            put_bytes_to_remote(
+                &client,
+                &cfg,
+                &secret,
+                "videos",
+                &fname,
+                "video/mp4",
+                &bytes,
+            )
+            .await?;
             manifest.insert(key);
             videos_uploaded = videos_uploaded.saturating_add(1);
             bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
@@ -1168,17 +1205,16 @@ pub async fn sync_storage_to_cloud_nas(
 #[tauri::command]
 pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyncReport, String> {
     let app_prep = app.clone();
-    let (cfg, secret, cb_images_dir, max_items) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let st = app_prep.state::<AppState>();
-            let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
-            let secret = st.load_upload_secret().unwrap_or_default();
-            let cb_images_dir = st.effective_clipboard_images_dir();
-            let max_items = clamp_clipboard_max_items(settings.clipboard_max_items as usize);
-            (settings.image_upload, secret, cb_images_dir, max_items)
-        })
-        .await
-        .map_err(|e| format!("读取剪贴板同步配置异常: {e}"))?;
+    let (cfg, secret, cb_images_dir, max_items) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_prep.state::<AppState>();
+        let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let secret = st.load_upload_secret().unwrap_or_default();
+        let cb_images_dir = st.effective_clipboard_images_dir();
+        let max_items = clamp_clipboard_max_items(settings.clipboard_max_items as usize);
+        (settings.image_upload, secret, cb_images_dir, max_items)
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板同步配置异常: {e}"))?;
 
     if cfg.provider == ImageUploadProvider::None {
         return Err("请先在「设置 → 云盘账号与 NAS」中选择 WebDAV 或 S3 存储协议".to_string());
@@ -1199,8 +1235,8 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
     };
 
     let mut bytes_transferred = raw_json.len() as u64;
-    let mut remote_entries: Vec<ClipboardEntry> = serde_json::from_slice(&raw_json)
-        .map_err(|e| format!("解析云端剪贴板记录失败: {e}"))?;
+    let mut remote_entries: Vec<ClipboardEntry> =
+        serde_json::from_slice(&raw_json).map_err(|e| format!("解析云端剪贴板记录失败: {e}"))?;
     remote_entries.sort_by_key(|e| e.updated_at);
 
     let mut images_downloaded = 0u32;
@@ -1214,20 +1250,15 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
                 .unwrap_or_else(|| format!("{}.png", entry.id));
             let local_path = cb_images_dir.join(&fname);
             if !local_path.is_file() {
-                if let Ok(Some(img_bytes)) = get_bytes_from_remote(
-                    &client,
-                    &cfg,
-                    &secret,
-                    "clipboard/images",
-                    &fname,
-                )
-                .await
+                if let Ok(Some(img_bytes)) =
+                    get_bytes_from_remote(&client, &cfg, &secret, "clipboard/images", &fname).await
                 {
                     if !img_bytes.is_empty() {
                         let lp = local_path.clone();
                         let sz = img_bytes.len() as u64;
                         let wrote = tauri::async_runtime::spawn_blocking(move || {
-                            let _ = fs::create_dir_all(lp.parent().unwrap_or_else(|| Path::new(".")));
+                            let _ =
+                                fs::create_dir_all(lp.parent().unwrap_or_else(|| Path::new(".")));
                             fs::write(&lp, &img_bytes).is_ok()
                         })
                         .await

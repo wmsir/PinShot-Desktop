@@ -203,11 +203,7 @@ pub async fn start_capture(
         }
     }
 
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     // Warm up PP-OCRv5 ONNX sessions in the background while the user drags the OCR selection box
     if target_mode == CaptureMode::Ocr && settings.ocr_engine_mode != OcrEngineMode::Native {
@@ -1032,11 +1028,7 @@ async fn execute_capture_action(
         }
     }
 
-    let active_session = state
-        .active_capture
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
+    let active_session = state.active_capture.lock().ok().and_then(|g| g.clone());
 
     // Update `last_capture_region` in memory immediately (<1us) and persist in background task.
     let mut updated_settings_for_emit: Option<AppSettings> = None;
@@ -1052,11 +1044,7 @@ async fn execute_capture_action(
         }
     }
 
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     let frame = Arc::new(frame);
     let act = action.trim().to_ascii_lowercase();
@@ -1667,7 +1655,8 @@ pub async fn repeat_last_capture(
             pin_meta: None,
         })
     } else {
-        let sess = open_frame_in_reannotate_overlay_async(&app, &state, cropped, "repeat", None).await?;
+        let sess =
+            open_frame_in_reannotate_overlay_async(&app, &state, cropped, "repeat", None).await?;
         Ok(CaptureActionResponse {
             action: "overlay".to_string(),
             success: true,
@@ -1730,8 +1719,14 @@ pub fn save_frame_with_policy(
     }
 
     let base_name = format_export_file_name(&settings.filename_template, type_tag, None, None);
-    let saved = save_rgba_to_dir(default_dir, frame, &base_name, format, settings.jpeg_quality)
-        .map_err(|e| format!("保存到图片存储目录失败: {e}"))?;
+    let saved = save_rgba_to_dir(
+        default_dir,
+        frame,
+        &base_name,
+        format,
+        settings.jpeg_quality,
+    )
+    .map_err(|e| format!("保存到图片存储目录失败: {e}"))?;
     Ok(saved.to_string_lossy().into_owned())
 }
 
@@ -1936,7 +1931,10 @@ mod tests {
         assert_eq!(format_swatch_copy_value(&swatch, "hex_no_hash"), "2563EB");
         assert_eq!(format_swatch_copy_value(&swatch, "HexNoHash"), "2563EB");
         assert_eq!(format_swatch_copy_value(&swatch, "rgb"), "rgb(37, 99, 235)");
-        assert_eq!(format_swatch_copy_value(&swatch, "hsl"), "hsl(221, 83%, 53%)");
+        assert_eq!(
+            format_swatch_copy_value(&swatch, "hsl"),
+            "hsl(221, 83%, 53%)"
+        );
         assert_eq!(format_swatch_copy_value(&swatch, "unknown"), "#2563EB");
     }
 
@@ -1956,7 +1954,9 @@ mod tests {
         );
         // macOS file:/// URI and file://localhost/ authority
         assert_eq!(
-            normalize_local_image_path("file:///Users/alice/%E6%A1%8C%E9%9D%A2/a+b%20%E5%9B%BE.png"),
+            normalize_local_image_path(
+                "file:///Users/alice/%E6%A1%8C%E9%9D%A2/a+b%20%E5%9B%BE.png"
+            ),
             "/Users/alice/桌面/a+b 图.png"
         );
         assert_eq!(

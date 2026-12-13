@@ -407,9 +407,10 @@ fn percent_decode_query_component(input: &str) -> String {
                 i += 1;
             }
             b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) =
-                    (decode_hex_nibble(bytes[i + 1]), decode_hex_nibble(bytes[i + 2]))
-                {
+                if let (Some(hi), Some(lo)) = (
+                    decode_hex_nibble(bytes[i + 1]),
+                    decode_hex_nibble(bytes[i + 2]),
+                ) {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -689,7 +690,8 @@ async fn ensure_fresh_access_token(app: &AppHandle) -> Result<StoredFwptAccountS
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| session.refresh_token.clone());
-    let expires_at = now_epoch_ms().saturating_add(parsed.expires_in.unwrap_or(900).saturating_mul(1000));
+    let expires_at =
+        now_epoch_ms().saturating_add(parsed.expires_in.unwrap_or(900).saturating_mul(1000));
     let user = parsed.user.unwrap_or_default();
 
     let updated = StoredFwptAccountSession {
@@ -738,7 +740,10 @@ async fn sync_account_and_auto_activate(
     let app_ctx = app.clone();
     let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
         let st = app_ctx.state::<AppState>();
-        (st.effective_license_server_url(), st.get_or_init_device_id())
+        (
+            st.effective_license_server_url(),
+            st.get_or_init_device_id(),
+        )
     })
     .await
     .map_err(|e| format!("读取本地设备标识线程异常: {e}"))?;
@@ -808,7 +813,9 @@ async fn sync_account_and_auto_activate(
                         )
                         .ok()
                     })
-                    .is_some_and(|ver| ver.payload.account_id.as_deref() == Some(sub_owned.as_str()));
+                    .is_some_and(|ver| {
+                        ver.payload.account_id.as_deref() == Some(sub_owned.as_str())
+                    });
                 if belongs_to_account {
                     let _ = st.revoke_local_license_from_server();
                 }
@@ -905,11 +912,12 @@ pub fn get_feature_tier_matrix() -> Result<Vec<FeatureTierSpec>, String> {
 #[tauri::command]
 pub async fn start_free_trial(app: AppHandle) -> Result<EntitlementStatus, String> {
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
-        app_bg.state::<AppState>().start_trial()
-    })
-    .await
-    .map_err(|e| format!("开启试用线程异常: {e}"))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
+            app_bg.state::<AppState>().start_trial()
+        })
+        .await
+        .map_err(|e| format!("开启试用线程异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
@@ -920,11 +928,12 @@ pub async fn activate_license_key(
     license_key: String,
 ) -> Result<EntitlementStatus, String> {
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
-        app_bg.state::<AppState>().activate_license(&license_key)
-    })
-    .await
-    .map_err(|e| format!("激活授权线程异常: {e}"))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
+            app_bg.state::<AppState>().activate_license(&license_key)
+        })
+        .await
+        .map_err(|e| format!("激活授权线程异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
@@ -980,7 +989,10 @@ async fn activate_license_online_internal(
         return Err("授权服务器地址必须使用安全的 http:// 或 https:// 协议".to_string());
     }
 
-    let endpoint = format!("{}/api/v1/license/activate", server_url.trim_end_matches('/'));
+    let endpoint = format!(
+        "{}/api/v1/license/activate",
+        server_url.trim_end_matches('/')
+    );
     let device_label = describe_local_device_label();
     let client = build_http_client(10)?;
 
@@ -1022,17 +1034,18 @@ async fn activate_license_online_internal(
 
     // Always verify cryptographic signature & device binding locally against DEFAULT_LICENSE_PUBLIC_KEY
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
-        let st = app_bg.state::<AppState>();
-        let status = st.activate_license(&signed_token)?;
-        // Preserve the primary license code in keyring when a guest stacks a secondary code onto it.
-        if !stacked {
-            st.save_online_license_code(&trimmed);
-        }
-        Ok(status)
-    })
-    .await
-    .map_err(|e| format!("保存授权信息异常: {e}"))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
+            let st = app_bg.state::<AppState>();
+            let status = st.activate_license(&signed_token)?;
+            // Preserve the primary license code in keyring when a guest stacks a secondary code onto it.
+            if !stacked {
+                st.save_online_license_code(&trimmed);
+            }
+            Ok(status)
+        })
+        .await
+        .map_err(|e| format!("保存授权信息异常: {e}"))??;
     let _ = app.emit("entitlement-updated", &status);
     Ok(status)
 }
@@ -1210,10 +1223,7 @@ pub async fn poll_in_app_order_status(
     };
     let order_status = order.status;
     let paid = order_status == "paid";
-    let license_code = body
-        .license_code
-        .or(order.license_code)
-        .unwrap_or_default();
+    let license_code = body.license_code.or(order.license_code).unwrap_or_default();
 
     if paid {
         if maybe_session.is_some() {
@@ -1280,7 +1290,9 @@ pub async fn poll_in_app_order_status(
                         paid: true,
                         auto_activated: false,
                         license_code,
-                        message: format!("支付已确认，自动激活暂未完成（{err}），您可复制授权码手动激活"),
+                        message: format!(
+                            "支付已确认，自动激活暂未完成（{err}），您可复制授权码手动激活"
+                        ),
                         entitlement: ent,
                     });
                 }
@@ -1333,11 +1345,9 @@ pub async fn poll_in_app_order_status(
 #[tauri::command]
 pub async fn get_device_request_code(app: AppHandle) -> Result<String, String> {
     let app_bg = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        app_bg.state::<AppState>().get_or_init_device_id()
-    })
-    .await
-    .map_err(|e| format!("获取本机识别码异常: {e}"))
+    tauri::async_runtime::spawn_blocking(move || app_bg.state::<AppState>().get_or_init_device_id())
+        .await
+        .map_err(|e| format!("获取本机识别码异常: {e}"))
 }
 
 /// Unbinds the current device from the online license server (best-effort) and clears
@@ -1494,15 +1504,14 @@ async fn exchange_auth_code_and_activate(
     let public_profile = session.to_public_profile();
 
     let app_save = app.clone();
-    let saved_entitlement = tauri::async_runtime::spawn_blocking(
-        move || -> Result<EntitlementStatus, String> {
+    let saved_entitlement =
+        tauri::async_runtime::spawn_blocking(move || -> Result<EntitlementStatus, String> {
             let st = app_save.state::<AppState>();
             st.save_fwpt_account_session(&session)?;
             Ok(st.resolve_entitlement_status())
-        },
-    )
-    .await
-    .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
+        })
+        .await
+        .map_err(|e| format!("保存 FWPT 账号会话线程异常: {e}"))??;
 
     let _ = app.emit("entitlement-updated", &saved_entitlement);
     if focus_main {
@@ -1856,7 +1865,10 @@ pub async fn unbind_account_device(
     let app_ctx = app.clone();
     let (server_url, device_id) = tauri::async_runtime::spawn_blocking(move || {
         let st = app_ctx.state::<AppState>();
-        (st.effective_license_server_url(), st.get_or_init_device_id())
+        (
+            st.effective_license_server_url(),
+            st.get_or_init_device_id(),
+        )
     })
     .await
     .map_err(|e| format!("读取本地设备信息线程异常: {e}"))?;
@@ -2067,7 +2079,9 @@ pub async fn heartbeat_refresh_lease(app: AppHandle) -> Result<LeaseHeartbeatRes
                 .unwrap_or_else(|| "该设备授权已在服务端撤销或远程解绑".to_string());
             let app_rev = app.clone();
             let entitlement = tauri::async_runtime::spawn_blocking(move || {
-                app_rev.state::<AppState>().revoke_local_license_from_server()
+                app_rev
+                    .state::<AppState>()
+                    .revoke_local_license_from_server()
             })
             .await
             .map_err(|e| format!("更新本地撤销状态异常: {e}"))?;
@@ -2185,6 +2199,163 @@ pub fn get_local_funnel_metrics(state: State<'_, AppState>) -> Result<LocalFunne
     Ok(guard.clone())
 }
 
+const FEEDBACK_API_BASE: &str = "https://fwpt.cn/api/v1/inquiry/feedback";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FwptFeedbackInput {
+    pub category: String,
+    pub rating: u8,
+    pub title: String,
+    pub content: String,
+    pub contact: String,
+    pub include_diagnostics: bool,
+    pub diagnostics_summary: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+pub async fn submit_fwpt_feedback(
+    app: AppHandle,
+    input: FwptFeedbackInput,
+) -> Result<serde_json::Value, String> {
+    let session = ensure_fresh_access_token(&app).await?;
+    let content = input.content.trim();
+    if content.chars().count() < 4 {
+        return Err("反馈内容请至少填写 4 个字".to_string());
+    }
+    let client = build_http_client(15)?;
+    let payload = serde_json::json!({
+        "app_key": "pinshot",
+        "app_name": "瞬贴 PinShot",
+        "category": input.category,
+        "rating": input.rating.clamp(1, 5),
+        "title": input.title.trim(),
+        "content": content,
+        "contact": input.contact.trim(),
+        "app_version": APP_VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "channel": "desktop",
+        "diagnostics": if input.include_diagnostics {
+            input.diagnostics_summary.unwrap_or_else(|| serde_json::json!({
+                "app": "PinShot Desktop",
+                "version": APP_VERSION,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH
+            }))
+        } else {
+            serde_json::json!("")
+        }
+    });
+    let resp = client
+        .post(format!("{FEEDBACK_API_BASE}/submit"))
+        .bearer_auth(&session.access_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("提交意见反馈失败，请检查网络连接 ({e})"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() || val.get("code").and_then(|v| v.as_str()) != Some("00000") {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("提交反馈失败，请确认登录状态后重试");
+        return Err(msg.to_string());
+    }
+    Ok(val)
+}
+
+#[tauri::command]
+pub async fn list_fwpt_feedbacks(app: AppHandle) -> Result<serde_json::Value, String> {
+    let session = ensure_fresh_access_token(&app).await?;
+    let client = build_http_client(12)?;
+    let resp = client
+        .get(format!("{FEEDBACK_API_BASE}/mine?app_key=pinshot"))
+        .bearer_auth(&session.access_token)
+        .send()
+        .await
+        .map_err(|e| format!("查询反馈记录失败 ({e})"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() || val.get("code").and_then(|v| v.as_str()) != Some("00000") {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("查询反馈列表失败");
+        return Err(msg.to_string());
+    }
+    Ok(val
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "items": [], "unread_count": 0 })))
+}
+
+#[tauri::command]
+pub async fn mark_fwpt_feedback_read(
+    app: AppHandle,
+    feedback_id: Option<i64>,
+    all: Option<bool>,
+) -> Result<(), String> {
+    let session = ensure_fresh_access_token(&app).await?;
+    let client = build_http_client(12)?;
+    let _ = client
+        .post(format!("{FEEDBACK_API_BASE}/mark-read"))
+        .bearer_auth(&session.access_token)
+        .json(&serde_json::json!({
+            "id": feedback_id,
+            "all": all.unwrap_or(false),
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("标记已读失败 ({e})"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_fwpt_account_direct(
+    app: AppHandle,
+    password: String,
+) -> Result<String, String> {
+    if password.is_empty() {
+        return Err("请输入当前登录密码以确认注销".to_string());
+    }
+    let session = ensure_fresh_access_token(&app).await?;
+    let client = build_http_client(15)?;
+    let resp = client
+        .post(format!("{DEFAULT_FWPT_AUTH_ISSUER}/delete-account"))
+        .bearer_auth(&session.access_token)
+        .json(&serde_json::json!({ "password": password, "confirm": "DELETE" }))
+        .send()
+        .await
+        .map_err(|e| format!("连接账号服务失败 ({e})"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    if !status.is_success() || val.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("注销账号失败，请核对当前密码");
+        return Err(msg.to_string());
+    }
+    let app_clr = app.clone();
+    let ent = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_clr.state::<AppState>();
+        st.clear_fwpt_account_session();
+        st.resolve_entitlement_status()
+    })
+    .await
+    .ok();
+    if let Some(ent_status) = ent {
+        let _ = app.emit("entitlement-updated", &ent_status);
+    }
+    Ok(val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("账号已永久注销")
+        .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2235,7 +2406,10 @@ mod tests {
     fn format_amount_yuan_handles_numbers_and_strings() {
         assert_eq!(format_amount_yuan(Some(&serde_json::json!(30))), "30.00");
         assert_eq!(format_amount_yuan(Some(&serde_json::json!(11.5))), "11.50");
-        assert_eq!(format_amount_yuan(Some(&serde_json::json!(" 30.00 "))), "30.00");
+        assert_eq!(
+            format_amount_yuan(Some(&serde_json::json!(" 30.00 "))),
+            "30.00"
+        );
         assert_eq!(format_amount_yuan(None), "");
     }
 

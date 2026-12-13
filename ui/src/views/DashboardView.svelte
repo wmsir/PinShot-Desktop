@@ -64,6 +64,7 @@
     listAudioInputDevices,
     listClipboardEntries,
     listDisplays,
+    listFwptFeedbacks,
     listHistory,
     listPinGroups,
     listPins,
@@ -213,6 +214,7 @@
   import LegalDocModal from '../components/LegalDocModal.svelte';
   import OnboardingModal from '../components/OnboardingModal.svelte';
   import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
+  import FeedbackModal from '../components/FeedbackModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
   type NavTab = 'launchpad' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
@@ -277,6 +279,8 @@
   let selectedSwatchId = $state<string | null>(null);
   let dropActive = $state(false);
   let showShortcutSheet = $state(false);
+  let showFeedbackModal = $state(false);
+  let feedbackUnreadCount = $state(0);
   let showOnboarding = $state(false);
   let activeLegalDoc = $state<LegalDocTab | null>(null);
   let stitching = $state(false);
@@ -578,6 +582,12 @@
 
       // Native Tauri v2 OS file drag-and-drop listener
       if (!disposed && isTauriRuntime()) {
+        void getFwptAccountProfile()
+          .then((p) => (p.loggedIn ? listFwptFeedbacks() : null))
+          .then((res) => {
+            if (!disposed && res) feedbackUnreadCount = res.unread_count || 0;
+          })
+          .catch(() => {});
         try {
           const unDrop = await getCurrentWindow().onDragDropEvent((event) => {
             if (disposed) return;
@@ -2036,6 +2046,20 @@
           <Icon name="keyboard" size={15} />
           <span>快捷键速查表</span>
         </button>
+
+        <button
+          type="button"
+          class="util-btn"
+          class:has-items={feedbackUnreadCount > 0}
+          aria-label="打开在线意见反馈与官方回复"
+          onclick={() => (showFeedbackModal = true)}
+        >
+          <Icon name="edit" size={15} />
+          <span>意见反馈</span>
+          {#if feedbackUnreadCount > 0}
+            <span class="util-count mono">{feedbackUnreadCount}</span>
+          {/if}
+        </button>
       </div>
 
       {#if !entitlement.isPro}
@@ -2162,11 +2186,10 @@
               <button
                 type="button"
                 class="btn btn-sm btn-soft"
-                aria-label="前往官网提交反馈与好评"
-                onclick={() => openExternalUrl(LANDING_PAGE_URL)}
+                aria-label="打开应用内意见反馈与官方回复窗口"
+                onclick={() => (showFeedbackModal = true)}
               >
-                去官网支持
-                <Icon name="external-link" size={12} />
+                提交建议与反馈
               </button>
               <button
                 type="button"
@@ -3085,6 +3108,7 @@
           }
         }}
         onDiagnosticEmailFeedback={handleDiagnosticEmailFeedback}
+        onOpenFeedback={() => (showFeedbackModal = true)}
         onWithdrawConsent={async () => {
           await withdrawPrivacyConsent();
           consent = await getPrivacyConsent();
@@ -3338,6 +3362,33 @@
 
 {#if showShortcutSheet}
   <ShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
+{/if}
+
+{#if showFeedbackModal}
+  <FeedbackModal
+    {accountProfile}
+    platformName={permissions.platformName}
+    onClose={() => (showFeedbackModal = false)}
+    onOpenLogin={() => {
+      activeTab = 'pro';
+      loginModalSignal += 1;
+    }}
+    onAccountDeleted={async () => {
+      accountProfile = await getFwptAccountProfile().catch(() => ({
+        loggedIn: false,
+        sub: '',
+        name: '',
+        email: '',
+        role: '',
+        expiresAt: 0,
+      }));
+      entitlement = await getEntitlementStatus().catch(() => entitlement);
+      accountSnapshot = null;
+      feedbackUnreadCount = 0;
+    }}
+    onUnreadChange={(n) => (feedbackUnreadCount = n)}
+    onNotify={notify}
+  />
 {/if}
 
 {#if consent.accepted && showOnboarding}

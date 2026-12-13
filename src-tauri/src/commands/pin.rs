@@ -44,7 +44,10 @@ pub fn decode_pin_menu_id(raw_id: &str) -> Option<(String, String)> {
 /// Dispatches native OS pin context menu clicks to the matching pin window via event bus.
 pub fn handle_pin_context_menu_event(app: &AppHandle, raw_id: &str) {
     if let Some((pin_id, action)) = decode_pin_menu_id(raw_id) {
-        let _ = app.emit("pin-context-action", PinContextActionEvent { pin_id, action });
+        let _ = app.emit(
+            "pin-context-action",
+            PinContextActionEvent { pin_id, action },
+        );
     }
 }
 
@@ -123,16 +126,11 @@ pub fn create_and_open_pin(
         let raw_w = r.width.max(44);
         let raw_h = r.height.max(32);
         if raw_w > mon_max_w || raw_h > mon_max_h {
-            let (tw, th) = clamp_pin_dimensions_preserving_aspect(raw_w, raw_h, mon_max_w, mon_max_h);
+            let (tw, th) =
+                clamp_pin_dimensions_preserving_aspect(raw_w, raw_h, mon_max_w, mon_max_h);
             let sc = (f64::from(tw) / f64::from(width.max(1))).clamp(0.2, 1.0);
             let (mx, my) = active_disp.map_or((0, 0), |d| (d.x, d.y));
-            (
-                r.x.max(mx + 16),
-                r.y.max(my + 16),
-                tw,
-                th,
-                sc,
-            )
+            (r.x.max(mx + 16), r.y.max(my + 16), tw, th, sc)
         } else {
             (r.x, r.y, raw_w, raw_h, 1.0)
         }
@@ -633,11 +631,7 @@ pub async fn toggle_all_pins_visibility(
         *hidden
     };
 
-    let pins = state
-        .pins
-        .lock()
-        .map(|p| p.clone())
-        .unwrap_or_default();
+    let pins = state.pins.lock().map(|p| p.clone()).unwrap_or_default();
     for meta in &pins {
         if let Some(win) = app.get_webview_window(&meta.window_label) {
             if next_hidden || !state.is_pin_group_visible(&meta.group_id) {
@@ -741,11 +735,7 @@ pub async fn save_pin_image(
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
     let want_beautify = beautify.as_ref().is_some_and(|c| c.enabled);
     if want_beautify {
@@ -784,7 +774,13 @@ pub async fn save_pin_image(
                 frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
             }
         }
-        save_frame_with_policy(&frame, "Pin", &settings, target_path.as_deref(), &default_dir)
+        save_frame_with_policy(
+            &frame,
+            "Pin",
+            &settings,
+            target_path.as_deref(),
+            &default_dir,
+        )
     })
     .await
     .map_err(|e| format!("保存贴图线程异常: {e}"))?
@@ -812,11 +808,10 @@ pub async fn ocr_pin_image(
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
-    let transformed = tauri::async_runtime::spawn_blocking(move || {
-        apply_pin_frame_transform(&arc_frame, &meta)
-    })
-    .await
-    .map_err(|e| format!("准备贴图识别画面失败: {e}"))??;
+    let transformed =
+        tauri::async_runtime::spawn_blocking(move || apply_pin_frame_transform(&arc_frame, &meta))
+            .await
+            .map_err(|e| format!("准备贴图识别画面失败: {e}"))??;
     finish_ocr_on_frame(app, &state, transformed).await
 }
 
@@ -920,11 +915,22 @@ pub fn show_pin_context_menu(
         .map_err(|e| e.to_string())?;
     let item_save = MenuItem::with_id(&app, id("save"), "保存文件 (Ctrl+S)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_beautify = MenuItem::with_id(&app, id("save_beautify"), "一键美化保存", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_reannotate =
-        MenuItem::with_id(&app, id("re_annotate"), "重新进入标注画布 (E)", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
+    let item_beautify = MenuItem::with_id(
+        &app,
+        id("save_beautify"),
+        "一键美化保存",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_reannotate = MenuItem::with_id(
+        &app,
+        id("re_annotate"),
+        "重新进入标注画布 (E)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_ocr = MenuItem::with_id(&app, id("ocr"), "离线 OCR 识字 (O)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_qr = MenuItem::with_id(&app, id("qr"), "离线扫码 (Q)", true, None::<&str>)
@@ -1015,10 +1021,22 @@ pub fn show_pin_context_menu(
         .build()
         .map_err(|e| e.to_string())?;
 
-    let item_zoom_in = MenuItem::with_id(&app, id("zoom_in"), "放大 +10% (+)", can_transform, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_zoom_out = MenuItem::with_id(&app, id("zoom_out"), "缩小 -10% (-)", can_transform, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_zoom_in = MenuItem::with_id(
+        &app,
+        id("zoom_in"),
+        "放大 +10% (+)",
+        can_transform,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_zoom_out = MenuItem::with_id(
+        &app,
+        id("zoom_out"),
+        "缩小 -10% (-)",
+        can_transform,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_op_100 = CheckMenuItemBuilder::with_id(id("opacity_100"), "不透明度 100%")
         .checked((meta.opacity - 1.0).abs() < 0.05)
         .build(&app)
@@ -1066,10 +1084,11 @@ pub fn show_pin_context_menu(
         .checked(meta.grayscale)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_collapse = CheckMenuItemBuilder::with_id(id("toggle_collapse"), "折叠为标题条 (Space)")
-        .checked(meta.collapsed)
-        .build(&app)
-        .map_err(|e| e.to_string())?;
+    let item_collapse =
+        CheckMenuItemBuilder::with_id(id("toggle_collapse"), "折叠为标题条 (Space)")
+            .checked(meta.collapsed)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
     let item_ct = MenuItem::with_id(
         &app,
         id("enable_click_through"),
@@ -1078,8 +1097,14 @@ pub fn show_pin_context_menu(
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_reset = MenuItem::with_id(&app, id("reset"), "恢复 100% 与原始方向 (0)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_reset = MenuItem::with_id(
+        &app,
+        id("reset"),
+        "恢复 100% 与原始方向 (0)",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_close = MenuItem::with_id(&app, id("close"), "关闭贴图 (Esc)", true, None::<&str>)
         .map_err(|e| e.to_string())?;
 
@@ -1176,11 +1201,7 @@ pub async fn assign_pin_to_group(
                 .unwrap_or(true)
         })
         .unwrap_or(true);
-    let all_hidden = state
-        .all_pins_hidden
-        .lock()
-        .map(|h| *h)
-        .unwrap_or(false);
+    let all_hidden = state.all_pins_hidden.lock().map(|h| *h).unwrap_or(false);
 
     let updated = {
         let mut pins = state

@@ -338,8 +338,14 @@ pub fn compute_exterior_border_window_rect(
     let y = display_origin_y
         .saturating_add(region.y)
         .saturating_sub(outset_i32);
-    let width = region.width.max(16).saturating_add(border_px.saturating_mul(2));
-    let height = region.height.max(16).saturating_add(border_px.saturating_mul(2));
+    let width = region
+        .width
+        .max(16)
+        .saturating_add(border_px.saturating_mul(2));
+    let height = region
+        .height
+        .max(16)
+        .saturating_add(border_px.saturating_mul(2));
     (x, y, width, height)
 }
 
@@ -801,13 +807,7 @@ pub fn update_pin_window_geometry(
         } else if let (Some(pos), Some(sz)) = (old_pos, old_size) {
             if sz.width != target_w || sz.height != target_h {
                 let (nx, ny) = compute_centered_resized_position(
-                    pos.x,
-                    pos.y,
-                    sz.width,
-                    sz.height,
-                    target_w,
-                    target_h,
-                    mon_bounds,
+                    pos.x, pos.y, sz.width, sz.height, target_w, target_h, mon_bounds,
                 );
                 let _ = win.set_position(PhysicalPosition::new(nx, ny));
                 final_pos = Some((nx, ny));
@@ -848,7 +848,10 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
             WebviewUrl::App("index.html?view=clipboard".into()),
         )
         .title("瞬贴 PinShot 剪贴板")
-        .inner_size(CLIPBOARD_POPUP_LOGICAL_WIDTH, CLIPBOARD_POPUP_LOGICAL_HEIGHT)
+        .inner_size(
+            CLIPBOARD_POPUP_LOGICAL_WIDTH,
+            CLIPBOARD_POPUP_LOGICAL_HEIGHT,
+        )
         .decorations(false)
         .transparent(false)
         .background_color(HUD_DARK_BG)
@@ -882,16 +885,14 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
                 let pw = (CLIPBOARD_POPUP_LOGICAL_WIDTH * scale).round() as i32;
                 let ph = (CLIPBOARD_POPUP_LOGICAL_HEIGHT * scale).round() as i32;
                 let margin = (24.0 * scale).round() as i32;
-                let max_x = mp
-                    .x
-                    .saturating_add(ms.width as i32)
-                    .saturating_sub(pw.saturating_add(margin))
-                    .max(mp.x.saturating_add(margin));
-                let max_y = mp
-                    .y
-                    .saturating_add(ms.height as i32)
-                    .saturating_sub(ph.saturating_add(margin))
-                    .max(mp.y.saturating_add(margin));
+                let max_x =
+                    mp.x.saturating_add(ms.width as i32)
+                        .saturating_sub(pw.saturating_add(margin))
+                        .max(mp.x.saturating_add(margin));
+                let max_y =
+                    mp.y.saturating_add(ms.height as i32)
+                        .saturating_sub(ph.saturating_add(margin))
+                        .max(mp.y.saturating_add(margin));
                 let px = cx
                     .saturating_sub(pw / 2)
                     .clamp(mp.x.saturating_add(margin), max_x);
@@ -1017,7 +1018,11 @@ pub fn toggle_teleprompter_window(app: &AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
-pub fn set_pin_window_click_through(app: &AppHandle, window_label: &str, enabled: bool) -> Result<(), String> {
+pub fn set_pin_window_click_through(
+    app: &AppHandle,
+    window_label: &str,
+    enabled: bool,
+) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(window_label) {
         win.set_ignore_cursor_events(enabled)
             .map_err(|e| format!("set_ignore_cursor_events({enabled}) failed: {e}"))?;
@@ -1246,7 +1251,10 @@ pub fn open_gif_bar_on_display(
                 if below_y.saturating_add(bar_h_px) <= disp_bottom.saturating_sub(12) {
                     ry = below_y;
                 } else {
-                    ry = disp_bottom.saturating_sub(bar_h_px).saturating_sub(24).max(disp.y + 12);
+                    ry = disp_bottom
+                        .saturating_sub(bar_h_px)
+                        .saturating_sub(24)
+                        .max(disp.y + 12);
                 }
             }
         }
@@ -1717,16 +1725,10 @@ pub fn show_recording_border(
     scale_factor: f64,
     mode: &str,
 ) -> Result<(), String> {
-    let outset_px = compute_exterior_border_outset_px(
-        RECORDING_BORDER_LOGICAL_OUTSET_PX,
-        scale_factor,
-    );
-    let (wx, wy, ww, wh) = compute_exterior_border_window_rect(
-        region,
-        display_origin_x,
-        display_origin_y,
-        outset_px,
-    );
+    let outset_px =
+        compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, scale_factor);
+    let (wx, wy, ww, wh) =
+        compute_exterior_border_window_rect(region, display_origin_x, display_origin_y, outset_px);
 
     let win = if let Some(existing) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
         existing
@@ -1735,19 +1737,20 @@ pub fn show_recording_border(
             "index.html?view=recording-border&mode={}&paused=false",
             encode_query_component(mode)
         );
-        let created = WebviewWindowBuilder::new(app, WINDOW_RECORDING_BORDER, WebviewUrl::App(url.into()))
-            .title("瞬贴 PinShot 录制区域边框")
-            .decorations(false)
-            .transparent(true)
-            .always_on_top(true)
-            .skip_taskbar(true)
-            .resizable(false)
-            .shadow(false)
-            .focused(false)
-            .focusable(false)
-            .visible(false)
-            .build()
-            .map_err(|e| format!("failed to create recording border window: {e}"))?;
+        let created =
+            WebviewWindowBuilder::new(app, WINDOW_RECORDING_BORDER, WebviewUrl::App(url.into()))
+                .title("瞬贴 PinShot 录制区域边框")
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false)
+                .shadow(false)
+                .focused(false)
+                .focusable(false)
+                .visible(false)
+                .build()
+                .map_err(|e| format!("failed to create recording border window: {e}"))?;
         apply_window_capture_exclusion(&created, true);
         created
     };
@@ -1838,8 +1841,7 @@ mod tests {
         // Negative secondary Retina display (-1920, -1080) @ 2.0x
         let outset_2x = compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, 2.0);
         assert_eq!(outset_2x, 8);
-        let (nx, ny, nw, nh) =
-            compute_exterior_border_window_rect(region, -1920, -1080, outset_2x);
+        let (nx, ny, nw, nh) = compute_exterior_border_window_rect(region, -1920, -1080, outset_2x);
         assert_eq!(nx, -1828);
         assert_eq!(ny, -888);
         assert_eq!(nw, 656);
@@ -1917,8 +1919,13 @@ mod tests {
         assert_eq!(oy, secondary.y + 32);
 
         // (5) Single-monitor fullscreen fallback -> bottom-right inside primary
-        let (fx, fy) =
-            compute_scroll_hud_position(full_reg, &primary, std::slice::from_ref(&primary), 360, 340);
+        let (fx, fy) = compute_scroll_hud_position(
+            full_reg,
+            &primary,
+            std::slice::from_ref(&primary),
+            360,
+            340,
+        );
         assert_eq!(fx, 1920 - 360 - 16);
         assert_eq!(fy, 1080 - 340 - 16);
 

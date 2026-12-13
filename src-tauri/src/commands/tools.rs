@@ -80,11 +80,7 @@ fn native_ocr_display_name() -> &'static str {
 fn build_ocr_engine_status_sync(state: &AppState) -> OcrEngineStatus {
     let install = inspect_ppocr_install(&state.app_data_dir);
     let native_languages = list_native_ocr_languages();
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let perms = check_permissions();
     OcrEngineStatus {
         active_mode: settings.ocr_engine_mode,
@@ -342,13 +338,7 @@ pub async fn rerun_ocr_on_active_frame(
     language: Option<String>,
     enhance_preprocessing: Option<bool>,
 ) -> Result<OcrResultData, String> {
-    ensure_ocr_pro_or_paywall(
-        &app,
-        &state,
-        false,
-        "离线 OCR 识字为 Pro 专业版功能",
-    )
-    .await?;
+    ensure_ocr_pro_or_paywall(&app, &state, false, "离线 OCR 识字为 Pro 专业版功能").await?;
 
     let source_frame_id = state
         .active_ocr
@@ -468,7 +458,9 @@ pub async fn download_ppocr_engine(
 ) -> Result<OcrEngineStatus, String> {
     let pack_key = current_ocr_platform_pack_key();
     if pack_key == "unsupported" {
-        return Err("当前系统架构暂未提供预编译的高精度 OCR 引擎包，请继续使用系统原生增强引擎".to_string());
+        return Err(
+            "当前系统架构暂未提供预编译的高精度 OCR 引擎包，请继续使用系统原生增强引擎".to_string(),
+        );
     }
 
     if state
@@ -480,7 +472,14 @@ pub async fn download_ppocr_engine(
     }
     let _guard = AtomicFlagResetGuard(&state.ppocr_downloading);
 
-    emit_ocr_progress(&app, "manifest", 0, 0, 2.0, "正在获取高精度离线 OCR 引擎清单...");
+    emit_ocr_progress(
+        &app,
+        "manifest",
+        0,
+        0,
+        2.0,
+        "正在获取高精度离线 OCR 引擎清单...",
+    );
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
@@ -505,9 +504,10 @@ pub async fn download_ppocr_engine(
         .await
         .map_err(|e| format!("解析引擎清单失败: {e}"))?;
 
-    let pack = manifest.platforms.get(pack_key).ok_or_else(|| {
-        format!("远端清单未包含当前平台 ({pack_key}) 的高精度 OCR 引擎包")
-    })?;
+    let pack = manifest
+        .platforms
+        .get(pack_key)
+        .ok_or_else(|| format!("远端清单未包含当前平台 ({pack_key}) 的高精度 OCR 引擎包"))?;
     if !is_safe_http_url(&pack.url) || !pack.url.starts_with("https://") {
         return Err("引擎包下载地址不安全，已拒绝下载".to_string());
     }
@@ -592,27 +592,28 @@ pub async fn download_ppocr_engine(
     let expected_sha = pack.sha256.clone();
     let version_label = manifest.version.clone();
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
-        let st = app_bg.state::<AppState>();
-        install_ppocr_pack_from_zip_bytes(
-            &st.app_data_dir,
-            &zip_bytes,
-            if expected_sha.trim().is_empty() {
-                None
-            } else {
-                Some(expected_sha.as_str())
-            },
-            if version_label.trim().is_empty() {
-                None
-            } else {
-                Some(version_label.as_str())
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(build_ocr_engine_status_sync(&st))
-    })
-    .await
-    .map_err(|e| format!("安装 OCR 引擎线程异常: {e}"))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
+            let st = app_bg.state::<AppState>();
+            install_ppocr_pack_from_zip_bytes(
+                &st.app_data_dir,
+                &zip_bytes,
+                if expected_sha.trim().is_empty() {
+                    None
+                } else {
+                    Some(expected_sha.as_str())
+                },
+                if version_label.trim().is_empty() {
+                    None
+                } else {
+                    Some(version_label.as_str())
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(build_ocr_engine_status_sync(&st))
+        })
+        .await
+        .map_err(|e| format!("安装 OCR 引擎线程异常: {e}"))??;
 
     emit_ocr_progress(
         &app,
@@ -644,23 +645,24 @@ pub async fn install_ppocr_engine_from_zip(
         return Err("请选择本地高精度 OCR 引擎 ZIP 压缩包".to_string());
     }
     let app_bg = app.clone();
-    let status = tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
-        let path = Path::new(&trimmed);
-        let meta = fs::metadata(path).map_err(|e| format!("无法读取选中的引擎包: {e}"))?;
-        if !meta.is_file() {
-            return Err("选中的路径不是有效文件".to_string());
-        }
-        if meta.len() > MAX_PPOCR_ZIP_BYTES {
-            return Err("选中的压缩包体积超过 64 MB 限制".to_string());
-        }
-        let bytes = fs::read(path).map_err(|e| format!("读取本地引擎包失败: {e}"))?;
-        let st = app_bg.state::<AppState>();
-        install_ppocr_pack_from_zip_bytes(&st.app_data_dir, &bytes, None, None)
-            .map_err(|e| e.to_string())?;
-        Ok(build_ocr_engine_status_sync(&st))
-    })
-    .await
-    .map_err(|e| format!("导入本地 OCR 引擎线程异常: {e}"))??;
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<OcrEngineStatus, String> {
+            let path = Path::new(&trimmed);
+            let meta = fs::metadata(path).map_err(|e| format!("无法读取选中的引擎包: {e}"))?;
+            if !meta.is_file() {
+                return Err("选中的路径不是有效文件".to_string());
+            }
+            if meta.len() > MAX_PPOCR_ZIP_BYTES {
+                return Err("选中的压缩包体积超过 64 MB 限制".to_string());
+            }
+            let bytes = fs::read(path).map_err(|e| format!("读取本地引擎包失败: {e}"))?;
+            let st = app_bg.state::<AppState>();
+            install_ppocr_pack_from_zip_bytes(&st.app_data_dir, &bytes, None, None)
+                .map_err(|e| e.to_string())?;
+            Ok(build_ocr_engine_status_sync(&st))
+        })
+        .await
+        .map_err(|e| format!("导入本地 OCR 引擎线程异常: {e}"))??;
 
     let _ = app.emit("ocr-engine-updated", &status);
     windows::maybe_show_tray_toast(
@@ -676,8 +678,8 @@ pub async fn install_ppocr_engine_from_zip(
 #[tauri::command]
 pub async fn uninstall_ppocr_engine(app: AppHandle) -> Result<OcrEngineStatus, String> {
     let app_bg = app.clone();
-    let (status, updated_settings) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(OcrEngineStatus, Option<pinshot_core::AppSettings>), String> {
+    let (status, updated_settings) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(OcrEngineStatus, Option<pinshot_core::AppSettings>), String> {
             let st = app_bg.state::<AppState>();
             uninstall_ppocr_pack(&st.app_data_dir).map_err(|e| e.to_string())?;
             let updated_settings = if let Ok(mut guard) = st.settings.lock() {
@@ -692,9 +694,10 @@ pub async fn uninstall_ppocr_engine(app: AppHandle) -> Result<OcrEngineStatus, S
                 None
             };
             Ok((build_ocr_engine_status_sync(&st), updated_settings))
-        })
-        .await
-        .map_err(|e| format!("卸载 OCR 引擎线程异常: {e}"))??;
+        },
+    )
+    .await
+    .map_err(|e| format!("卸载 OCR 引擎线程异常: {e}"))??;
 
     if let Some(cfg) = updated_settings {
         let _ = app.emit("settings-updated", &cfg);
@@ -725,7 +728,11 @@ pub async fn run_smart_auto_redact(
         let ocr = app_bg
             .state::<AppState>()
             .recognize_frame_ocr(&frame, "pii_scan", None)?;
-        Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
+        Ok(detect_pii_in_ocr_blocks(
+            &ocr.blocks,
+            frame.width,
+            frame.height,
+        ))
     })
     .await
     .map_err(|e| format!("智能脱敏扫描线程异常: {e}"))?
@@ -753,7 +760,11 @@ pub async fn run_smart_auto_redact_region(
         let ocr = app_bg
             .state::<AppState>()
             .recognize_frame_ocr(&frame, "pii_scan", None)?;
-        Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
+        Ok(detect_pii_in_ocr_blocks(
+            &ocr.blocks,
+            frame.width,
+            frame.height,
+        ))
     })
     .await
     .map_err(|e| format!("智能脱敏扫描线程异常: {e}"))?
@@ -781,7 +792,11 @@ pub async fn run_smart_auto_redact_binary(
         let ocr = app_bg
             .state::<AppState>()
             .recognize_frame_ocr(&frame, "pii_scan", None)?;
-        Ok(detect_pii_in_ocr_blocks(&ocr.blocks, frame.width, frame.height))
+        Ok(detect_pii_in_ocr_blocks(
+            &ocr.blocks,
+            frame.width,
+            frame.height,
+        ))
     })
     .await
     .map_err(|e| format!("智能脱敏扫描线程异常: {e}"))?
@@ -876,7 +891,9 @@ pub async fn scan_qr_on_binary(
 }
 
 #[tauri::command]
-pub fn get_active_qr_result(state: State<'_, AppState>) -> Result<Option<QrScanResultData>, String> {
+pub fn get_active_qr_result(
+    state: State<'_, AppState>,
+) -> Result<Option<QrScanResultData>, String> {
     let guard = state
         .active_qr
         .lock()
@@ -913,11 +930,7 @@ pub async fn save_text_file(
     target_path: Option<String>,
     prefix: Option<String>,
 ) -> Result<String, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(path_str) = target_path {
@@ -1074,7 +1087,10 @@ pub async fn re_edit_history_item(
         .cloned()
         .ok_or_else(|| "未找到目标历史记录".to_string())?;
 
-    if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
+    if matches!(
+        item.kind,
+        CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+    ) {
         return Err("视频或 GIF 记录不支持图片标注重编辑".to_string());
     }
     let path = state
@@ -1206,7 +1222,10 @@ pub async fn stitch_history_items(
         .iter()
         .filter_map(|id| {
             let item = items.iter().find(|h| h.id == *id)?;
-            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif) {
+            if matches!(
+                item.kind,
+                CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+            ) {
                 return None;
             }
             state
@@ -1269,7 +1288,8 @@ pub async fn stitch_history_items(
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = entry.encoded_png();
             });
-            let meta = match create_and_open_pin(&app, &state, fid.clone(), w, h, None, false, None) {
+            let meta = match create_and_open_pin(&app, &state, fid.clone(), w, h, None, false, None)
+            {
                 Ok(m) => m,
                 Err(err) => {
                     let _ = state.release_frame_if_unreferenced(&fid);
@@ -1489,69 +1509,72 @@ pub async fn index_history_ocr_batch(
 
     let limit = max_items.unwrap_or(30).clamp(1, 100) as usize;
     let app_bg = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || -> Result<BatchOcrIndexResult, String> {
-        let st = app_bg.state::<AppState>();
-        let items = st
-            .history
-            .lock()
-            .map_err(|_| "history lock poisoned".to_string())?
-            .clone();
+    let result =
+        tauri::async_runtime::spawn_blocking(move || -> Result<BatchOcrIndexResult, String> {
+            let st = app_bg.state::<AppState>();
+            let items = st
+                .history
+                .lock()
+                .map_err(|_| "history lock poisoned".to_string())?
+                .clone();
 
-        let mut indexed_count: u32 = 0;
-        let mut skipped_count: u32 = 0;
-        let mut failed_count: u32 = 0;
-        let mut processed: usize = 0;
+            let mut indexed_count: u32 = 0;
+            let mut skipped_count: u32 = 0;
+            let mut failed_count: u32 = 0;
+            let mut processed: usize = 0;
 
-        for item in items {
-            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
-                || item.file_path.is_empty()
-            {
-                continue;
-            }
-            if item.ocr_indexed {
-                skipped_count = skipped_count.saturating_add(1);
-                continue;
-            }
-            if processed >= limit {
-                break;
-            }
-            processed += 1;
+            for item in items {
+                if matches!(
+                    item.kind,
+                    CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+                ) || item.file_path.is_empty()
+                {
+                    continue;
+                }
+                if item.ocr_indexed {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+                if processed >= limit {
+                    break;
+                }
+                processed += 1;
 
-            let resolved_item_path = st
-                .resolve_existing_media_path(&item.file_path, item.kind)
-                .unwrap_or_else(|| PathBuf::from(&item.file_path));
-            match decode_image_file(&resolved_item_path)
-                .map_err(|e| e.to_string())
-                .and_then(|frame| st.recognize_frame_ocr(&frame, &item.id, None))
-            {
-                Ok(ocr) => {
-                    if st.update_history_ocr_text(&item.id, &ocr.full_text) {
-                        indexed_count = indexed_count.saturating_add(1);
-                    } else {
+                let resolved_item_path = st
+                    .resolve_existing_media_path(&item.file_path, item.kind)
+                    .unwrap_or_else(|| PathBuf::from(&item.file_path));
+                match decode_image_file(&resolved_item_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|frame| st.recognize_frame_ocr(&frame, &item.id, None))
+                {
+                    Ok(ocr) => {
+                        if st.update_history_ocr_text(&item.id, &ocr.full_text) {
+                            indexed_count = indexed_count.saturating_add(1);
+                        } else {
+                            failed_count = failed_count.saturating_add(1);
+                        }
+                    }
+                    Err(_) => {
                         failed_count = failed_count.saturating_add(1);
                     }
                 }
-                Err(_) => {
-                    failed_count = failed_count.saturating_add(1);
-                }
             }
-        }
 
-        let total_indexed = st
-            .history
-            .lock()
-            .map(|guard| guard.iter().filter(|h| h.ocr_indexed).count() as u32)
-            .unwrap_or(0);
+            let total_indexed = st
+                .history
+                .lock()
+                .map(|guard| guard.iter().filter(|h| h.ocr_indexed).count() as u32)
+                .unwrap_or(0);
 
-        Ok(BatchOcrIndexResult {
-            indexed_count,
-            skipped_count,
-            failed_count,
-            total_indexed,
+            Ok(BatchOcrIndexResult {
+                indexed_count,
+                skipped_count,
+                failed_count,
+                total_indexed,
+            })
         })
-    })
-    .await
-    .map_err(|e| format!("批量建立文字索引线程异常: {e}"))??;
+        .await
+        .map_err(|e| format!("批量建立文字索引线程异常: {e}"))??;
 
     if result.indexed_count > 0 {
         let _ = app.emit("history-updated", true);
@@ -1611,8 +1634,10 @@ pub async fn export_operation_guide(
         .into_iter()
         .filter_map(|step_in| {
             let item = items.iter().find(|h| h.id == step_in.history_id)?;
-            if matches!(item.kind, CaptureHistoryKind::Recording | CaptureHistoryKind::Gif)
-                || item.file_path.is_empty()
+            if matches!(
+                item.kind,
+                CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+            ) || item.file_path.is_empty()
             {
                 return None;
             }
@@ -1767,7 +1792,13 @@ pub async fn export_operation_guide(
                         .unwrap_or("guide");
                     let clean_stem: String = sanitize_filename_segment(raw_stem)
                         .chars()
-                        .map(|c| if c.is_whitespace() || c == '.' { '_' } else { c })
+                        .map(|c| {
+                            if c.is_whitespace() || c == '.' {
+                                '_'
+                            } else {
+                                c
+                            }
+                        })
                         .collect();
                     let safe_stem = if clean_stem.is_empty() {
                         "guide".to_string()

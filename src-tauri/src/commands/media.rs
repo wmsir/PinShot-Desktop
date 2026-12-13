@@ -12,8 +12,8 @@ use pinshot_core::{
     VideoExportSession, VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
 use pinshot_platform::{
-    copy_file_to_dir, copy_rgba_to_clipboard, encode_rgba_png_fast,
-    get_cursor_position_physical, list_displays, now_epoch_ms, select_display_for_cursor,
+    copy_file_to_dir, copy_rgba_to_clipboard, encode_rgba_png_fast, get_cursor_position_physical,
+    list_displays, now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
 use std::path::Path;
@@ -140,9 +140,7 @@ fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
 // --- Audio Input Enumeration & Live Mic Mute ---
 
 #[tauri::command]
-pub async fn list_audio_input_devices(
-    app: AppHandle,
-) -> Result<Vec<AudioInputDeviceInfo>, String> {
+pub async fn list_audio_input_devices(app: AppHandle) -> Result<Vec<AudioInputDeviceInfo>, String> {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         app_bg
@@ -472,11 +470,7 @@ fn restore_self_window_exclusion_if_idle(app: &AppHandle, state: &AppState) {
         .lock()
         .ok()
         .is_some_and(|g| g.is_some());
-    let gif_active = state
-        .gif_recorder
-        .lock()
-        .ok()
-        .is_some_and(|g| g.is_some());
+    let gif_active = state.gif_recorder.lock().ok().is_some_and(|g| g.is_some());
     if !video_active && !gif_active {
         state.exclude_self_active.store(false, Ordering::SeqCst);
         let _ = windows::set_self_windows_excluded_for_recording(app, false);
@@ -514,26 +508,29 @@ pub async fn start_gif_recording(
         windows::wait_for_compositor_after_hide(was_ui_visible).await;
     }
 
-    let (matched_display, displays) = tauri::async_runtime::spawn_blocking(move || {
-        resolve_display_and_all(display_id)
-    })
-    .await
-    .map_err(|e| format!("查询 GIF 目标显示器失败: {e}"))?;
+    let (matched_display, displays) =
+        tauri::async_runtime::spawn_blocking(move || resolve_display_and_all(display_id))
+            .await
+            .map_err(|e| format!("查询 GIF 目标显示器失败: {e}"))?;
     let target_display_opt = if displays.is_empty() {
         None
     } else {
         Some(matched_display.clone())
     };
-    let locked_display_id = target_display_opt.as_ref().map(|d| d.display_id).or(display_id);
-    let border_geom = if show_border && !windows::is_fullscreen_capture_region(region, &matched_display) {
-        Some((
-            matched_display.x,
-            matched_display.y,
-            matched_display.scale_factor,
-        ))
-    } else {
-        None
-    };
+    let locked_display_id = target_display_opt
+        .as_ref()
+        .map(|d| d.display_id)
+        .or(display_id);
+    let border_geom =
+        if show_border && !windows::is_fullscreen_capture_region(region, &matched_display) {
+            Some((
+                matched_display.x,
+                matched_display.y,
+                matched_display.scale_factor,
+            ))
+        } else {
+            None
+        };
 
     let initial_state = GifRecordingState {
         status: GifRecordingStatus::Recording,
@@ -1131,7 +1128,11 @@ pub async fn stop_screen_recording(
         if let Ok(mut active) = st.active_video_export.lock() {
             *active = Some(session.clone());
         }
-        let sync_id = if auto_sync_video { created_rec_id } else { None };
+        let sync_id = if auto_sync_video {
+            created_rec_id
+        } else {
+            None
+        };
         Ok::<(VideoExportSession, Option<String>), String>((session, sync_id))
     })
     .await;
@@ -1343,7 +1344,13 @@ pub async fn extract_active_video_cover(
 
     let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref(), &default_dir)
+        save_frame_with_policy(
+            &frame,
+            "Cover",
+            &settings,
+            target_path.as_deref(),
+            &default_dir,
+        )
     })
     .await
     .map_err(|e| format!("保存封面线程异常: {e}"))?
@@ -1397,7 +1404,13 @@ pub async fn extract_video_cover_at(
 
     let default_dir = state.effective_images_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        save_frame_with_policy(&frame, "Cover", &settings, target_path.as_deref(), &default_dir)
+        save_frame_with_policy(
+            &frame,
+            "Cover",
+            &settings,
+            target_path.as_deref(),
+            &default_dir,
+        )
     })
     .await
     .map_err(|e| format!("保存视频帧线程异常: {e}"))?
@@ -1429,42 +1442,44 @@ pub async fn extract_video_sop_frames(
     }
 
     let app_bg = app.clone();
-    let created = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<CaptureHistoryItem>, String> {
-        let st = app_bg.state::<AppState>();
-        let mut items = Vec::with_capacity(safe_times.len());
-        for (idx, ts_ms) in safe_times.into_iter().enumerate() {
-            let frame = st
-                .media_manager
-                .extract_cover_rgba(Path::new(&resolved_path), ts_ms, 1600)
-                .map_err(|e| format!("提取第 {} 步关键帧失败: {e}", idx + 1))?;
-            let sec_label = format!("{:.1}s", (ts_ms as f64) / 1000.0);
-            let title = format!("录屏步骤 {} ({sec_label})", idx + 1);
-            let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
-            let path = st.effective_images_captures_dir().join(format!("{id}.png"));
-            let png = encode_rgba_png_fast(&frame).map_err(|e| format!("编码关键帧失败: {e}"))?;
-            fs::write(&path, &png).map_err(|e| format!("保存关键帧失败: {e}"))?;
-            let item = CaptureHistoryItem {
-                id: id.clone(),
-                frame_id: id,
-                file_path: path.to_string_lossy().into_owned(),
-                title,
-                kind: CaptureHistoryKind::Screenshot,
-                width: frame.width,
-                height: frame.height,
-                created_at: now_epoch_ms(),
-                file_size_bytes: png.len() as u64,
-                ocr_preview: String::new(),
-                ocr_full_text: String::new(),
-                ocr_indexed: false,
-                thumbnail_path: None,
-            };
-            st.record_history_item(item.clone());
-            items.push(item);
-        }
-        Ok(items)
-    })
-    .await
-    .map_err(|e| format!("录屏生成 SOP 关键帧线程异常: {e}"))??;
+    let created =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Vec<CaptureHistoryItem>, String> {
+            let st = app_bg.state::<AppState>();
+            let mut items = Vec::with_capacity(safe_times.len());
+            for (idx, ts_ms) in safe_times.into_iter().enumerate() {
+                let frame = st
+                    .media_manager
+                    .extract_cover_rgba(Path::new(&resolved_path), ts_ms, 1600)
+                    .map_err(|e| format!("提取第 {} 步关键帧失败: {e}", idx + 1))?;
+                let sec_label = format!("{:.1}s", (ts_ms as f64) / 1000.0);
+                let title = format!("录屏步骤 {} ({sec_label})", idx + 1);
+                let id = format!("hist_{}", uuid::Uuid::new_v4().simple());
+                let path = st.effective_images_captures_dir().join(format!("{id}.png"));
+                let png =
+                    encode_rgba_png_fast(&frame).map_err(|e| format!("编码关键帧失败: {e}"))?;
+                fs::write(&path, &png).map_err(|e| format!("保存关键帧失败: {e}"))?;
+                let item = CaptureHistoryItem {
+                    id: id.clone(),
+                    frame_id: id,
+                    file_path: path.to_string_lossy().into_owned(),
+                    title,
+                    kind: CaptureHistoryKind::Screenshot,
+                    width: frame.width,
+                    height: frame.height,
+                    created_at: now_epoch_ms(),
+                    file_size_bytes: png.len() as u64,
+                    ocr_preview: String::new(),
+                    ocr_full_text: String::new(),
+                    ocr_indexed: false,
+                    thumbnail_path: None,
+                };
+                st.record_history_item(item.clone());
+                items.push(item);
+            }
+            Ok(items)
+        })
+        .await
+        .map_err(|e| format!("录屏生成 SOP 关键帧线程异常: {e}"))??;
 
     let _ = app.emit("history-updated", true);
     Ok(created)
@@ -1741,9 +1756,7 @@ pub async fn get_ffmpeg_plugin_status(app: AppHandle) -> Result<FfmpegPluginStat
 }
 
 #[tauri::command]
-pub async fn detect_system_ffmpeg(
-    app: AppHandle,
-) -> Result<Vec<FfmpegDetectedCandidate>, String> {
+pub async fn detect_system_ffmpeg(app: AppHandle) -> Result<Vec<FfmpegDetectedCandidate>, String> {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         app_bg

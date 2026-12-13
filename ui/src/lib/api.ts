@@ -44,6 +44,8 @@ import {
   type FfmpegDetectedCandidate,
   type FfmpegPluginStatus,
   type FwptAccountProfile,
+  type FwptFeedbackInput,
+  type FwptFeedbackMineResponse,
   type GifRecordingConfig,
   type GifRecordingState,
   type HistorySearchHit,
@@ -2168,4 +2170,40 @@ export async function pullClipboardFromCloudNas(): Promise<CloudNasSyncReport> {
     };
   }
   return invoke<CloudNasSyncReport>('pull_clipboard_from_cloud_nas');
+}
+
+// ---------- Authenticated Feedback & Self-Service Account Cancellation ----------
+
+export async function submitFwptFeedback(
+  input: FwptFeedbackInput
+): Promise<{ data?: { ticket_no?: string } }> {
+  if (!isTauriRuntime()) {
+    throw new Error('请先登录 FWPT 账号后再提交意见反馈');
+  }
+  return invoke<{ data?: { ticket_no?: string } }>('submit_fwpt_feedback', { input });
+}
+
+export async function listFwptFeedbacks(): Promise<FwptFeedbackMineResponse> {
+  if (!isTauriRuntime()) {
+    return { items: [], unread_count: 0 };
+  }
+  return invoke<FwptFeedbackMineResponse>('list_fwpt_feedbacks');
+}
+
+export async function markFwptFeedbackRead(
+  feedbackId: number | null,
+  all: boolean = false
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('mark_fwpt_feedback_read', {
+    feedbackId,
+    all,
+  });
+}
+
+export async function deleteFwptAccountDirect(password: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('请在桌面客户端登录账号后执行注销');
+  }
+  return invoke<string>('delete_fwpt_account_direct', { password });
 }

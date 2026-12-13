@@ -208,6 +208,11 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('open_storage_directory');
     expect(invoked).toContain('sync_storage_to_cloud_nas');
     expect(invoked).toContain('pull_clipboard_from_cloud_nas');
+    // v1.8.9 Authenticated Feedback & Self-Service Account Cancellation
+    expect(invoked).toContain('submit_fwpt_feedback');
+    expect(invoked).toContain('list_fwpt_feedbacks');
+    expect(invoked).toContain('mark_fwpt_feedback_read');
+    expect(invoked).toContain('delete_fwpt_account_direct');
   });
 
   it('provides exe-sibling default storage settings and built-in Cloud Drive / NAS presets', () => {
@@ -302,7 +307,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.8');
+    expect(APP_VERSION).toBe('1.8.9');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

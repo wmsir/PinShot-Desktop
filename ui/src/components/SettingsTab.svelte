@@ -115,6 +115,7 @@
     onReplayOnboarding: () => void;
     onCopyDiagnostics: () => void;
     onDiagnosticEmailFeedback?: () => void;
+    onOpenFeedback?: () => void;
     onWithdrawConsent: () => void;
     onOpenLegalDoc: (tab: LegalDocTab) => void;
     onOpenUrl: (url: string) => void;
@@ -170,6 +171,7 @@
     onReplayOnboarding,
     onCopyDiagnostics,
     onDiagnosticEmailFeedback,
+    onOpenFeedback,
     onWithdrawConsent,
     onOpenLegalDoc,
     onOpenUrl,
@@ -2708,6 +2710,16 @@
       >
         复制脱敏诊断报告
       </button>
+      {#if onOpenFeedback}
+        <button
+          type="button"
+          class="btn btn-primary"
+          aria-label="打开在线意见反馈与官方回复窗口"
+          onclick={onOpenFeedback}
+        >
+          在线意见反馈与工单
+        </button>
+      {/if}
       {#if onDiagnosticEmailFeedback}
         <button
           type="button"
