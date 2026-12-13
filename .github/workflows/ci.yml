@@ -38,14 +38,6 @@ jobs:
           npm test
           npm run build
 
-      - name: Upload built UI dist for Rust matrix
-        uses: actions/upload-artifact@v4
-        with:
-          name: pinshot-ui-dist
-          path: ui/dist
-          if-no-files-found: error
-          retention-days: 1
-
   rust-check-matrix:
     name: Rust Test & Clippy (${{ matrix.label }})
     needs: frontend-and-static
@@ -66,11 +58,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download built UI dist (for tauri::generate_context!)
-        uses: actions/download-artifact@v4
+      # Build ui/dist in each job (needed by tauri::generate_context!) instead of
+      # passing it through artifact storage, so CI keeps working when the
+      # repository's Actions artifact quota is full.
+      - uses: actions/setup-node@v4
         with:
-          name: pinshot-ui-dist
-          path: ui/dist
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build UI dist (for tauri::generate_context!)
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
 
       - name: Install Linux Tauri & native capture dependencies
         if: runner.os == 'Linux'
