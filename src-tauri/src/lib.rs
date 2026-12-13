@@ -4,8 +4,8 @@ pub mod state;
 pub mod windows;
 
 use pinshot_core::{
-    parse_byte_range_capped, CaptureMode, HotkeyAction, HotkeyBinding, HotkeyRegistrationReport,
-    RangeParseError, RecordingMode, TrayLeftClickAction,
+    parse_byte_range_capped, tray_menu_label, CaptureMode, HotkeyAction, HotkeyBinding,
+    HotkeyRegistrationReport, RangeParseError, RecordingMode, TrayLeftClickAction,
 };
 use state::{install_crash_guard_hook, AppState};
 use std::fs::File;
@@ -86,6 +86,7 @@ pub fn rebind_global_shortcuts(app: &AppHandle, state: &AppState) -> Vec<HotkeyR
         }
     }
 
+    refresh_tray_hotkey_labels(&bindings);
     if let Ok(mut guard) = state.settings.lock() {
         guard.hotkeys = bindings;
         state.persist_settings(&guard);
@@ -338,31 +339,87 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
     });
 }
 
+/// Tray menu items whose label shows the user's current global hotkey, refreshed on rebinding.
+type TrayHotkeyItem = (HotkeyAction, &'static str, MenuItem<tauri::Wry>);
+static TRAY_HOTKEY_ITEMS: std::sync::Mutex<Vec<TrayHotkeyItem>> = std::sync::Mutex::new(Vec::new());
+
+fn tray_hotkey_item(
+    app: &AppHandle,
+    id: &str,
+    base: &'static str,
+    action: HotkeyAction,
+    hotkeys: &[HotkeyBinding],
+) -> Result<MenuItem<tauri::Wry>, String> {
+    let label = tray_menu_label(base, action, hotkeys, cfg!(target_os = "macos"));
+    let item = MenuItem::with_id(app, id, label, true, None::<&str>).map_err(|e| e.to_string())?;
+    if let Ok(mut registry) = TRAY_HOTKEY_ITEMS.lock() {
+        registry.push((action, base, item.clone()));
+    }
+    Ok(item)
+}
+
+/// Re-labels tray menu entries so they always show the hotkeys that are actually bound
+/// (labels used to be hard-coded to the defaults and went stale after rebinding).
+fn refresh_tray_hotkey_labels(hotkeys: &[HotkeyBinding]) {
+    let Ok(registry) = TRAY_HOTKEY_ITEMS.lock() else {
+        return;
+    };
+    for (action, base, item) in registry.iter() {
+        let label = tray_menu_label(base, *action, hotkeys, cfg!(target_os = "macos"));
+        let _ = item.set_text(label);
+    }
+}
+
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
-    let item_capture = MenuItem::with_id(app, "tray_capture", "区域截图 (F1)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_delay = MenuItem::with_id(app, "tray_delay", "延时截图 (Ctrl+F1)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_repeat = MenuItem::with_id(app, "tray_repeat", "重复上次选区", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_pin = MenuItem::with_id(app, "tray_pin", "剪贴板置顶贴图 (F3)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_toggle_pins = MenuItem::with_id(
+    let hotkeys = app
+        .try_state::<AppState>()
+        .and_then(|st| st.settings.lock().ok().map(|s| s.hotkeys.clone()))
+        .unwrap_or_default();
+    if let Ok(mut registry) = TRAY_HOTKEY_ITEMS.lock() {
+        registry.clear();
+    }
+    let item_capture = tray_hotkey_item(
+        app,
+        "tray_capture",
+        "区域截图",
+        HotkeyAction::Capture,
+        &hotkeys,
+    )?;
+    let item_delay = tray_hotkey_item(
+        app,
+        "tray_delay",
+        "延时截图",
+        HotkeyAction::DelayCapture,
+        &hotkeys,
+    )?;
+    let item_repeat = tray_hotkey_item(
+        app,
+        "tray_repeat",
+        "重复上次选区",
+        HotkeyAction::RepeatLastCapture,
+        &hotkeys,
+    )?;
+    let item_pin = tray_hotkey_item(
+        app,
+        "tray_pin",
+        "剪贴板置顶贴图",
+        HotkeyAction::PinClipboard,
+        &hotkeys,
+    )?;
+    let item_toggle_pins = tray_hotkey_item(
         app,
         "tray_toggle_pins",
-        "隐藏/显示全部贴图 (Shift+F3)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_split_dock = MenuItem::with_id(
+        "隐藏/显示全部贴图",
+        HotkeyAction::ToggleAllPins,
+        &hotkeys,
+    )?;
+    let item_split_dock = tray_hotkey_item(
         app,
         "tray_split_dock",
-        "侧边分屏停靠栏 (Ctrl+Shift+D)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+        "侧边分屏停靠栏",
+        HotkeyAction::ToggleSplitDock,
+        &hotkeys,
+    )?;
     let item_split_compare = MenuItem::with_id(
         app,
         "tray_split_compare",
@@ -371,64 +428,57 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_clipboard = MenuItem::with_id(
+    let item_clipboard = tray_hotkey_item(
         app,
         "tray_clipboard",
-        "剪贴板历史 (Ctrl+Shift+V)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_paste_stack = MenuItem::with_id(
+        "剪贴板历史",
+        HotkeyAction::ClipboardHistory,
+        &hotkeys,
+    )?;
+    let item_paste_stack = tray_hotkey_item(
         app,
         "tray_paste_stack",
-        "队列粘贴下一条 (Ctrl+Alt+V)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_teleprompter = MenuItem::with_id(
+        "队列粘贴下一条",
+        HotkeyAction::PasteStackNext,
+        &hotkeys,
+    )?;
+    let item_teleprompter = tray_hotkey_item(
         app,
         "tray_teleprompter",
-        "录屏隐形提词器 (Ctrl+Shift+P)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_scroll = MenuItem::with_id(
+        "录屏隐形提词器",
+        HotkeyAction::ToggleTeleprompter,
+        &hotkeys,
+    )?;
+    let item_scroll = tray_hotkey_item(
         app,
         "tray_scroll",
-        "滚动长截图 (Ctrl+Shift+L)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_ocr = MenuItem::with_id(
+        "滚动长截图",
+        HotkeyAction::ScrollCapture,
+        &hotkeys,
+    )?;
+    let item_ocr = tray_hotkey_item(
         app,
         "tray_ocr",
-        "离线 OCR 识字 (Ctrl+Shift+O)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+        "离线 OCR 识字",
+        HotkeyAction::OcrCapture,
+        &hotkeys,
+    )?;
     let item_sop = MenuItem::with_id(app, "tray_sop", "自动录制 SOP 手册", true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_record_full = MenuItem::with_id(
+    let item_record_full = tray_hotkey_item(
         app,
         "tray_record_full",
-        "全屏录屏 (Ctrl+Shift+R)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_record_region = MenuItem::with_id(
+        "全屏录屏",
+        HotkeyAction::RecordScreen,
+        &hotkeys,
+    )?;
+    let item_record_region = tray_hotkey_item(
         app,
         "tray_record_region",
-        "区域录屏 (Alt+Shift+R)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+        "区域录屏",
+        HotkeyAction::RecordRegion,
+        &hotkeys,
+    )?;
     let item_toggle_rec_bar = MenuItem::with_id(
         app,
         "tray_toggle_recorder_bar",
@@ -437,30 +487,27 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_gif = MenuItem::with_id(
+    let item_gif = tray_hotkey_item(
         app,
         "tray_gif",
-        "区域 GIF 动图 (Ctrl+Shift+G)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_color = MenuItem::with_id(
+        "区域 GIF 动图",
+        HotkeyAction::GifCapture,
+        &hotkeys,
+    )?;
+    let item_color = tray_hotkey_item(
         app,
         "tray_color",
-        "屏幕像素取色 (Ctrl+Shift+C)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_qr = MenuItem::with_id(
+        "屏幕像素取色",
+        HotkeyAction::ColorPicker,
+        &hotkeys,
+    )?;
+    let item_qr = tray_hotkey_item(
         app,
         "tray_qr",
-        "离线屏幕扫码 (Ctrl+Shift+Q)",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+        "离线屏幕扫码",
+        HotkeyAction::QrScan,
+        &hotkeys,
+    )?;
     let item_rescue =
         MenuItem::with_id(app, "tray_clear_ct", "解除全部鼠标穿透", true, None::<&str>)
             .map_err(|e| e.to_string())?;
@@ -833,6 +880,53 @@ fn serve_media_range_response(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+/// Sweeps orphaned capture / recording / clipboard / thumbnail cache files on a low-priority
+/// background thread a few seconds after launch, so app startup never waits on directory scans.
+/// Files touched in the last 10 minutes are left alone to avoid racing with fresh captures.
+fn spawn_deferred_orphan_prune(app: AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("pinshot-orphan-prune".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            if let Some(st) = app.try_state::<AppState>() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    st.prune_orphaned_history_files_older_than(std::time::Duration::from_secs(
+                        10 * 60,
+                    ))
+                }));
+            }
+            // History auto-cleanup ("delete screenshots older than N days"): once shortly after
+            // startup, then every few hours for long-running sessions.
+            loop {
+                apply_history_retention(&app);
+                std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+            }
+        });
+}
+
+/// Deletes screenshot history older than the configured retention (if enabled) and refreshes
+/// any open history list.
+pub fn apply_history_retention(app: &AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let days = st
+        .settings
+        .lock()
+        .map(|s| s.history_retention_days)
+        .unwrap_or(0);
+    if days == 0 {
+        return;
+    }
+    let removed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        st.prune_history_older_than_days(days)
+    }))
+    .unwrap_or(0);
+    if removed > 0 {
+        let _ = app.emit("history-updated", true);
+    }
+}
+
 /// Resolves `/media/<id>` and `/frame/<id>` requests off the main UI thread (inside `spawn_blocking`).
 fn build_pinshot_protocol_response(
     app: &AppHandle,
@@ -1031,6 +1125,7 @@ pub fn run() {
                     let _ = pinshot_platform::unload_ppocr_sessions_if_idle(10 * 60 * 1000);
                 });
             commands::clipboard::spawn_clipboard_watcher(app.handle().clone());
+            spawn_deferred_orphan_prune(app.handle().clone());
 
             if consented {
                 let managed = app.state::<AppState>();

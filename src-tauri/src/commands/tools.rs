@@ -1019,13 +1019,20 @@ pub async fn beautify_binary_preview(
 
 // --- History & Multi-Image Collage Stitching ---
 
+/// Returns the capture history list. Async so cloning and serializing up to 1,000 items (with
+/// their OCR full text) happens off the main UI thread.
 #[tauri::command]
-pub fn list_history(state: State<'_, AppState>) -> Result<Vec<CaptureHistoryItem>, String> {
-    let guard = state
-        .history
-        .lock()
-        .map_err(|_| "history lock poisoned".to_string())?;
-    Ok(guard.clone())
+pub async fn list_history(app: AppHandle) -> Result<Vec<CaptureHistoryItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let guard = state
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        Ok(guard.clone())
+    })
+    .await
+    .map_err(|e| format!("读取历史记录线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1047,23 +1054,23 @@ pub async fn clear_all_history(app: AppHandle) -> Result<u32, String> {
     let app_bg = app.clone();
     let count = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut count = 0u32;
-        {
+        // Take the items out under the lock, then delete files without holding it so list /
+        // capture commands are not blocked behind slow disk IO.
+        let removed: Vec<CaptureHistoryItem> = {
             let mut guard = st
                 .history
                 .lock()
                 .map_err(|_| "history lock poisoned".to_string())?;
-            for item in guard.drain(..) {
-                if !item.file_path.is_empty() && fs::remove_file(&item.file_path).is_ok() {
-                    count = count.saturating_add(1);
-                }
-                if let Some(thumb) = &item.thumbnail_path {
-                    let _ = fs::remove_file(thumb);
-                }
-            }
+            let removed: Vec<CaptureHistoryItem> = guard.drain(..).collect();
             st.persist_history(&guard);
+            removed
+        };
+        for item in &removed {
+            st.delete_history_item_files(item);
         }
-        Ok::<u32, String>(count.saturating_add(st.prune_orphaned_history_files()))
+        let _ = st.prune_orphaned_history_files();
+        // Report the number of history records removed (what the UI message says).
+        Ok::<u32, String>(u32::try_from(removed.len()).unwrap_or(u32::MAX))
     })
     .await
     .map_err(|e| format!("清空历史记录线程异常: {e}"))??;
@@ -1543,10 +1550,18 @@ pub async fn index_history_ocr_batch(
                 let resolved_item_path = st
                     .resolve_existing_media_path(&item.file_path, item.kind)
                     .unwrap_or_else(|| PathBuf::from(&item.file_path));
-                match decode_image_file(&resolved_item_path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|frame| st.recognize_frame_ocr(&frame, &item.id, None))
-                {
+                // A missing or undecodable file can never be indexed. Mark it as indexed (with no
+                // text) so it stops occupying the front of every later batch and starving the
+                // remaining screenshots.
+                let frame = match decode_image_file(&resolved_item_path) {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        st.update_history_ocr_text(&item.id, "");
+                        failed_count = failed_count.saturating_add(1);
+                        continue;
+                    }
+                };
+                match st.recognize_frame_ocr(&frame, &item.id, None) {
                     Ok(ocr) => {
                         if st.update_history_ocr_text(&item.id, &ocr.full_text) {
                             indexed_count = indexed_count.saturating_add(1);
@@ -1576,7 +1591,7 @@ pub async fn index_history_ocr_batch(
         .await
         .map_err(|e| format!("批量建立文字索引线程异常: {e}"))??;
 
-    if result.indexed_count > 0 {
+    if result.indexed_count > 0 || result.failed_count > 0 {
         let _ = app.emit("history-updated", true);
     }
     Ok(result)

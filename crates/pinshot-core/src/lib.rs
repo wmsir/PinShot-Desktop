@@ -4,6 +4,7 @@ pub mod filename;
 pub mod gif_encoder;
 pub mod guide_export;
 pub mod history_search;
+pub mod hotkey_label;
 pub mod http_range;
 pub mod license;
 pub mod ocr_text;
@@ -22,17 +23,18 @@ pub mod upload;
 
 pub use beautifier::{
     compute_beautify_layout, compute_multi_stitch_layout, extract_edge_dominant_gradient,
-    render_beautified_rgba, stitch_rgba_frames, BeautifyLayout, MultiStitchLayout,
-    StitchImageSize, StitchPlacement, MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
+    render_beautified_rgba, stitch_rgba_frames, BeautifyLayout, MultiStitchLayout, StitchImageSize,
+    StitchPlacement, MAX_OUTPUT_DIMENSION_PX, MAX_OUTPUT_PIXELS,
 };
 pub use clipboard_store::{
     clamp_clipboard_max_items, classify_clipboard_text, compute_clipboard_rgba_hash,
     compute_clipboard_text_hash, detect_color_hex_from_text, detect_sensitive_clipboard_text,
     expand_snippet_variables, filter_clipboard_entries, is_ignored_clipboard_source,
     make_clipboard_preview, mask_sensitive_clipboard_preview, merge_pdf_broken_lines,
-    prune_clipboard_entries, purge_expired_clipboard_entries, transform_clipboard_text,
-    upsert_clipboard_entry, CLIPBOARD_PREVIEW_CHARS, DEFAULT_CLIPBOARD_MAX_ITEMS,
-    MAX_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_TEXT_CHARS, MIN_CLIPBOARD_MAX_ITEMS,
+    prune_clipboard_entries, purge_expired_clipboard_entries, sensitive_burn_deadline,
+    transform_clipboard_text, upsert_clipboard_entry, CLIPBOARD_PREVIEW_CHARS,
+    DEFAULT_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_MAX_ITEMS, MAX_CLIPBOARD_TEXT_CHARS,
+    MIN_CLIPBOARD_MAX_ITEMS,
 };
 pub use filename::{format_export_file_name, sanitize_filename_segment};
 pub use gif_encoder::{encode_gif89a, MAX_GIF_OUTPUT_BYTES};
@@ -41,6 +43,7 @@ pub use guide_export::{
     GuideStepRenderInput,
 };
 pub use history_search::{extract_search_snippet, match_history_item};
+pub use hotkey_label::{format_shortcut_for_menu, tray_menu_label};
 pub use http_range::{parse_byte_range, parse_byte_range_capped, HttpByteRange, RangeParseError};
 pub use license::{
     evaluate_trial_record, is_feature_unlocked, mask_sensitive_id, resolve_entitlement,

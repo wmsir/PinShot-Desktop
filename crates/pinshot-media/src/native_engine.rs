@@ -207,6 +207,12 @@ impl ActiveVideoRecorder {
     }
 }
 
+/// Upper bound on raw RGBA frames a region GIF recording keeps in memory before encoding.
+/// 20 fps x 60 s at 1280 px wide used to buffer up to ~2.2 GB; once this budget is reached the
+/// recording finishes early exactly like hitting the max duration (the encoded GIF would also
+/// exceed the 32 MB output cap long before this point).
+pub const MAX_GIF_RAW_FRAME_BUFFER_BYTES: usize = 512 * 1024 * 1024;
+
 pub type GifWorkerOutput = (PathBuf, u32, u32, u32);
 type GifWorkerHandle = JoinHandle<MediaResult<GifWorkerOutput>>;
 
@@ -547,6 +553,7 @@ pub fn start_region_gif_recording(
         let mut pause_started: Option<Instant> = None;
 
         let mut frames: Vec<RgbaFrame> = Vec::new();
+        let mut buffered_bytes: usize = 0;
         let mut target_w: u32 = 0;
         let mut target_h: u32 = 0;
 
@@ -571,7 +578,10 @@ pub fn start_region_gif_recording(
             let tick = Instant::now();
             let now_ms = started.elapsed().saturating_sub(paused_accum).as_millis() as u64;
             elapsed_c.store(now_ms, Ordering::Relaxed);
-            if now_ms >= max_ms || frames.len() >= max_frames {
+            if now_ms >= max_ms
+                || frames.len() >= max_frames
+                || buffered_bytes >= MAX_GIF_RAW_FRAME_BUFFER_BYTES
+            {
                 break;
             }
 
@@ -597,6 +607,7 @@ pub fn start_region_gif_recording(
                     }
                 }
                 let scaled = resize_rgba_bilinear(&raw, target_w, target_h);
+                buffered_bytes = buffered_bytes.saturating_add(scaled.rgba.len());
                 frames.push(scaled);
                 count_c.store(frames.len() as u32, Ordering::Relaxed);
             }
@@ -623,12 +634,16 @@ pub fn start_region_gif_recording(
             .max(1) as u64;
         let effective_fps = compute_effective_gif_fps(frames.len(), actual_elapsed_ms, safe_fps);
         let refs: Vec<&[u8]> = frames.iter().map(|f| f.rgba.as_slice()).collect();
-        let gif_bytes = encode_gif89a(&refs, target_w as u16, target_h as u16, effective_fps)
-            .map_err(MediaError::Gif)?;
-        fs::write(&out_c, &gif_bytes)
-            .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))?;
-
+        // Always raise the finished flag, also when encoding or writing fails, so callers that
+        // poll `is_finished()` do not wait forever on a recorder that has already given up.
+        let written = encode_gif89a(&refs, target_w as u16, target_h as u16, effective_fps)
+            .map_err(MediaError::Gif)
+            .and_then(|gif_bytes| {
+                fs::write(&out_c, &gif_bytes)
+                    .map_err(|e| MediaError::Gif(format!("write GIF failed: {e}")))
+            });
         finished_c.store(true, Ordering::SeqCst);
+        written?;
         Ok((out_c, target_w, target_h, frames.len() as u32))
     });
 

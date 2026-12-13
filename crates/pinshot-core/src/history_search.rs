@@ -102,7 +102,10 @@ pub fn match_history_item(
     }
 
     let title_l = title.to_lowercase();
-    let path_l = file_path.to_lowercase();
+    // Only the file name is searchable: matching the full absolute path would make words such as
+    // "users", "pictures" or the storage folder name hit every single history item.
+    let file_name = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path);
+    let path_l = file_name.to_lowercase();
     let ocr_preview_l = if include_ocr_text {
         ocr_preview.to_lowercase()
     } else {
@@ -161,7 +164,7 @@ pub fn match_history_item(
     } else if !title.trim().is_empty() {
         extract_search_snippet(title, &terms, DEFAULT_SNIPPET_RADIUS)
     } else {
-        extract_search_snippet(file_path, &terms, DEFAULT_SNIPPET_RADIUS)
+        extract_search_snippet(file_name, &terms, DEFAULT_SNIPPET_RADIUS)
     };
 
     Some((score, snippet))
@@ -228,7 +231,8 @@ mod tests {
     #[test]
     fn snippet_extraction_handles_unicode_cjk_emoji_and_case_folding_safely() {
         // Includes CJK, 4-byte emoji, and Turkish dotted capital I ('İ' expands on to_lowercase)
-        let tricky = "前缀一二三四五六七八九十🚀İstanbul核心关键词TARGET在这里结尾一二三四五六七八九十";
+        let tricky =
+            "前缀一二三四五六七八九十🚀İstanbul核心关键词TARGET在这里结尾一二三四五六七八九十";
         let terms = vec!["target".to_string()];
         let snippet = extract_search_snippet(tricky, &terms, 6);
         assert!(snippet.starts_with('…'));
@@ -241,8 +245,31 @@ mod tests {
         assert_eq!(empty, (1, "预览文本".to_string()));
 
         // No match falls back to first 2 * radius_chars characters with ellipsis
-        let fallback = extract_search_snippet("一二三四五六七八九十甲乙丙丁", &["zzz".to_string()], 4);
+        let fallback =
+            extract_search_snippet("一二三四五六七八九十甲乙丙丁", &["zzz".to_string()], 4);
         assert_eq!(fallback, "一二三四五六七八…");
+    }
+
+    #[test]
+    fn directory_names_in_the_storage_path_do_not_match_every_item() {
+        assert!(match_history_item(
+            "普通截图",
+            "",
+            "",
+            "C:\\Users\\demo\\Pictures\\PinShot\\shot_01.png",
+            "pictures",
+            false,
+        )
+        .is_none());
+        assert!(match_history_item(
+            "普通截图",
+            "",
+            "",
+            "/home/demo/Pictures/PinShot/shot_01.png",
+            "shot_01",
+            false,
+        )
+        .is_some());
     }
 
     #[test]
@@ -256,15 +283,9 @@ mod tests {
             true,
         )
         .expect("ocr hit");
-        let (path_only, _) = match_history_item(
-            "普通截图",
-            "",
-            "",
-            "/shots/error_502.png",
-            "502",
-            true,
-        )
-        .expect("path hit");
+        let (path_only, _) =
+            match_history_item("普通截图", "", "", "/shots/error_502.png", "502", true)
+                .expect("path hit");
 
         assert!(ocr_hit > path_only);
         assert_eq!(ocr_hit, 30);

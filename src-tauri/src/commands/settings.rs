@@ -246,6 +246,13 @@ pub async fn save_app_settings(
         let _ = app.emit("hotkeys-updated", &updated_hotkeys);
     }
     let _ = app.emit("settings-updated", &settings);
+    if settings.history_retention_days > 0 {
+        // Apply a newly chosen auto-cleanup period right away, off the UI thread.
+        let app_retention = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::apply_history_retention(&app_retention);
+        });
+    }
     Ok(settings)
 }
 

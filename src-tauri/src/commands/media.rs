@@ -144,7 +144,13 @@ fn spawn_recording_vu_emitter(app: &AppHandle, state: &AppState) {
             });
             match sample {
                 Some(payload) => {
-                    let _ = app_clone.emit("recording-audio-level", &payload);
+                    // ~12 Hz: send only to the recorder bar (the sole listener) instead of
+                    // waking every open webview with an IPC message.
+                    let _ = app_clone.emit_to(
+                        windows::WINDOW_RECORDER_BAR,
+                        "recording-audio-level",
+                        &payload,
+                    );
                 }
                 None => break,
             }
@@ -990,10 +996,7 @@ pub fn hide_recorder_bar(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn show_recorder_bar(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
-    let active = state
-        .video_recorder
-        .lock()
-        .is_ok_and(|g| g.is_some());
+    let active = state.video_recorder.lock().is_ok_and(|g| g.is_some());
     if !active {
         return Ok(false);
     }
@@ -1001,7 +1004,10 @@ pub fn show_recorder_bar(app: AppHandle, state: State<'_, AppState>) -> Result<b
         .recording_state
         .lock()
         .map(|rs| {
-            let reg = if rs.config.is_region && rs.config.region.width >= 32 && rs.config.region.height >= 32 {
+            let reg = if rs.config.is_region
+                && rs.config.region.width >= 32
+                && rs.config.region.height >= 32
+            {
                 Some(rs.config.region)
             } else {
                 None
@@ -1104,12 +1110,14 @@ pub async fn stop_screen_recording(
 
     let app_bg = app.clone();
     let stop_res = tauri::async_runtime::spawn_blocking(move || {
-        let probe = recorder.stop().map_err(|e| e.to_string())?;
         let st = app_bg.state::<AppState>();
-
+        // The recorder session has already been taken out of the state, so reset the status
+        // whether or not finalizing succeeded; otherwise the UI stays stuck in "Recording".
+        let stop_result = recorder.stop();
         if let Ok(mut rs) = st.recording_state.lock() {
             rs.status = RecordingStatus::Idle;
         }
+        let probe = stop_result.map_err(|e| e.to_string())?;
 
         let mut cover_path_str = String::new();
         let mut cover_frame_id = String::new();
@@ -1205,7 +1213,27 @@ pub async fn stop_screen_recording(
     })
     .await;
     restore_self_window_exclusion_if_idle(&app, &state);
-    let (session, sync_rec_id) = stop_res.map_err(|e| format!("结束录屏线程异常: {e}"))??;
+    let stop_outcome = stop_res
+        .map_err(|e| format!("结束录屏线程异常: {e}"))
+        .and_then(|inner| inner);
+    let (session, sync_rec_id) = match stop_outcome {
+        Ok(v) => v,
+        Err(err) => {
+            // Stopping is often triggered from a hotkey or the tray where nothing shows the
+            // returned error, so tell the user directly instead of failing silently.
+            if let Ok(mut rs) = state.recording_state.lock() {
+                rs.status = RecordingStatus::Idle;
+            }
+            let payload = pinshot_core::CornerToastPayload {
+                title: "录屏保存失败".to_string(),
+                subtitle: err.chars().take(80).collect(),
+                kind: "warning".to_string(),
+            };
+            let _ = windows::show_corner_toast(&app, Arc::clone(&state.toast_generation), &payload);
+            let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
+            return Err(err);
+        }
+    };
 
     windows::open_video_preview_window(&app)?;
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);

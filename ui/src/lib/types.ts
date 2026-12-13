@@ -1295,6 +1295,8 @@ export interface AppSettings {
   jpegQuality: number;
   autoCopyAfterCapture: boolean;
   autoSaveToHistory: boolean;
+  /** Auto-delete screenshot history older than N days (0 = keep forever; recordings/GIFs kept). */
+  historyRetentionDays?: number;
   autoSaveToDownloadDir: boolean;
   minimizeToTrayOnClose: boolean;
   launchAtStartup: boolean;
@@ -1558,6 +1560,7 @@ export function createDefaultAppSettings(): AppSettings {
     jpegQuality: 92,
     autoCopyAfterCapture: true,
     autoSaveToHistory: true,
+    historyRetentionDays: 0,
     autoSaveToDownloadDir: false,
     minimizeToTrayOnClose: true,
     launchAtStartup: false,

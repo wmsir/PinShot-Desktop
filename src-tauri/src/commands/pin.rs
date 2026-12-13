@@ -209,6 +209,16 @@ pub fn replace_existing_pin_frame(
     pin_id: &str,
     new_frame: RgbaFrame,
 ) -> Result<PinWindowMeta, String> {
+    // Check before storing the new frame: if the pin was closed while it was being re-annotated,
+    // a stored frame would stay marked as pinned (and in memory) for the rest of the session.
+    let pin_found = state
+        .pins
+        .lock()
+        .map(|pins| pins.iter().any(|p| p.pin_id == pin_id))
+        .unwrap_or(false);
+    if !pin_found {
+        return Err("原置顶贴图已关闭，请重新贴图".to_string());
+    }
     let (new_w, new_h) = (new_frame.width.max(1), new_frame.height.max(1));
     let (new_frame_id, entry) = {
         let mut store = state

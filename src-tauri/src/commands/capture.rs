@@ -242,24 +242,37 @@ pub async fn start_capture(
         tokio::time::timeout(
             Duration::from_secs(12),
             tauri::async_runtime::spawn_blocking(move || {
-                let available_displays = platform_list_displays().unwrap_or_default();
                 let (display_info, mut frame) =
                     capture_display(chosen_display).map_err(|e| format!("截屏失败: {e}"))?;
                 if hdr_tone_map {
                     apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
                 }
-                let window_rects = list_visible_window_rects(
-                    display_info.x,
-                    display_info.y,
-                    display_info.width_px,
-                    display_info.height_px,
-                    display_info.scale_factor,
-                );
-                let smart_snap_rects = if enable_smart_snap {
-                    detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
-                } else {
-                    Vec::new()
-                };
+                // Smart-snap edge analysis scans every pixel (~8M on 4K); run it in parallel with
+                // window-rect enumeration and display listing so the overlay appears sooner.
+                let frame_ref = &frame;
+                let (window_rects, smart_snap_rects, available_displays) =
+                    std::thread::scope(|scope| {
+                        let snap_job = enable_smart_snap.then(|| {
+                            scope.spawn(move || {
+                                detect_smart_snap_regions(
+                                    &frame_ref.rgba,
+                                    frame_ref.width,
+                                    frame_ref.height,
+                                )
+                            })
+                        });
+                        let window_rects = list_visible_window_rects(
+                            display_info.x,
+                            display_info.y,
+                            display_info.width_px,
+                            display_info.height_px,
+                            display_info.scale_factor,
+                        );
+                        let available_displays = platform_list_displays().unwrap_or_default();
+                        let smart_snap_rects =
+                            snap_job.and_then(|job| job.join().ok()).unwrap_or_default();
+                        (window_rects, smart_snap_rects, available_displays)
+                    });
                 Ok::<_, String>((
                     display_info,
                     frame,

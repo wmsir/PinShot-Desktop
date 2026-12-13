@@ -210,11 +210,37 @@
     }, 150);
   });
 
+  // Clearing deletes every screenshot and recording file, so it takes a second click to confirm.
+  let clearArmed = $state(false);
+  let clearArmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleClearClick(): void {
+    if (!clearArmed) {
+      clearArmed = true;
+      if (clearArmTimer) clearTimeout(clearArmTimer);
+      clearArmTimer = setTimeout(() => {
+        clearArmed = false;
+        clearArmTimer = null;
+      }, 4000);
+      return;
+    }
+    clearArmed = false;
+    if (clearArmTimer) {
+      clearTimeout(clearArmTimer);
+      clearArmTimer = null;
+    }
+    onClearAll();
+  }
+
   onDestroy(() => {
     searchSeq += 1;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
+    }
+    if (clearArmTimer) {
+      clearTimeout(clearArmTimer);
+      clearArmTimer = null;
     }
   });
 
@@ -478,10 +504,13 @@
         <button
           type="button"
           class="btn btn-danger"
-          aria-label="清空全部本地历史记录与缓存"
-          onclick={onClearAll}
+          aria-label={clearArmed
+            ? `再次点击确认删除全部 ${items.length} 条历史记录及其文件`
+            : '清空全部本地历史记录与缓存'}
+          title="会删除全部截图与录屏文件，需再次点击确认"
+          onclick={handleClearClick}
         >
-          清空历史
+          {clearArmed ? `确认删除 ${items.length} 条？` : '清空历史'}
         </button>
       {/if}
     </div>

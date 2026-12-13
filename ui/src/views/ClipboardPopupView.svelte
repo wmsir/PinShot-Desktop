@@ -50,6 +50,14 @@
   let toastText = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let vaultCount = $state(0);
+  let listBodyEl = $state<HTMLDivElement | null>(null);
+  // Ignores results of older refreshes that resolve after a newer one (fast typing / event storms).
+  let refreshSeq = 0;
+
+  const IS_MAC =
+    typeof navigator !== 'undefined' && /mac|darwin/i.test(navigator.platform || navigator.userAgent);
+  const QUICK_KEY_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
+  const QUICK_PASTE_SLOTS = 9;
 
   const FILTERS: Array<{ id: ClipboardItemKind | 'all' | 'pinned'; label: string }> = [
     { id: 'all', label: '全部' },
@@ -77,7 +85,9 @@
     }, 1500);
   }
 
-  async function refreshData(): Promise<void> {
+  async function refreshData(keepSelection = true): Promise<void> {
+    const seq = ++refreshSeq;
+    const activeId = keepSelection ? (entries[activeIndex]?.id ?? null) : null;
     try {
       const [list, st, vst] = await Promise.all([
         listClipboardEntries({
@@ -88,10 +98,17 @@
         getClipboardStatus(),
         getPrivacyVaultStatus(),
       ]);
+      if (seq !== refreshSeq) return;
       entries = list;
       status = st;
       vaultCount = vst.activeMappingCount;
-      if (activeIndex >= entries.length) {
+      // Keep the same item selected when the list reorders (e.g. a new copy lands on top).
+      const keptIndex = activeId ? list.findIndex((item) => item.id === activeId) : -1;
+      if (keptIndex >= 0) {
+        activeIndex = keptIndex;
+      } else if (!keepSelection) {
+        activeIndex = 0;
+      } else if (activeIndex >= entries.length) {
         activeIndex = Math.max(0, entries.length - 1);
       }
     } catch {
@@ -100,9 +117,21 @@
   }
 
   $effect(() => {
-    void searchQuery;
+    const query = searchQuery;
     void kindFilter;
-    void refreshData();
+    // A new query or filter starts from the best match at the top; typing is debounced so a
+    // burst of keystrokes triggers one backend search instead of one per key.
+    activeIndex = 0;
+    const timer = setTimeout(() => void refreshData(false), query ? 90 : 0);
+    return () => clearTimeout(timer);
+  });
+
+  // Keep the keyboard-selected row visible while moving with the arrow keys.
+  $effect(() => {
+    const idx = activeIndex;
+    void entries.length;
+    const row = listBodyEl?.querySelector<HTMLElement>(`[data-row-index="${idx}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
   });
 
   onMount(() => {
@@ -118,7 +147,7 @@
     };
 
     void (async () => {
-      await refreshData();
+      await refreshData(false);
       focusSearch();
       const subs = await Promise.all([
         subscribeEvent('clipboard-updated', () => {
@@ -127,7 +156,7 @@
         subscribeEvent('clipboard-popup-opened', () => {
           if (!disposed) {
             activeIndex = 0;
-            void refreshData();
+            void refreshData(false);
             focusSearch();
           }
         }),
@@ -284,6 +313,16 @@
       }
       return;
     }
+    // Ctrl/Cmd + 1..9 copies the Nth visible item straight away (Shift = plain text).
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^Digit[1-9]$/.test(e.code)) {
+      const slot = Number(e.code.slice(5)) - 1;
+      const target = entries[slot];
+      e.preventDefault();
+      if (target) {
+        void handleCopyAndHide(target, e.shiftKey);
+      }
+      return;
+    }
     const active = entries[activeIndex];
     if (!active) return;
 
@@ -427,7 +466,7 @@
     </div>
   </div>
 
-  <div class="list-body" role="listbox" aria-label="剪贴板条目列表">
+  <div class="list-body" role="listbox" aria-label="剪贴板条目列表" bind:this={listBodyEl}>
     {#if entries.length === 0}
       <div class="empty-state">
         <p>{searchQuery ? '未找到匹配记录' : '剪贴板历史为空，复制任意内容即自动收录'}</p>
@@ -436,6 +475,7 @@
       {#each entries as entry, idx (entry.id)}
         <div
           class="row-item"
+          data-row-index={idx}
           class:selected={idx === activeIndex}
           class:pinned={entry.pinned}
           role="option"
@@ -455,6 +495,11 @@
           }}
         >
           <span class="kind-pill kind-{entry.kind}">{KIND_TAG[entry.kind]}</span>
+          {#if idx < QUICK_PASTE_SLOTS}
+            <span class="quick-key mono" title={`${QUICK_KEY_LABEL}${idx + 1} 直接复制`}
+              >{QUICK_KEY_LABEL}{idx + 1}</span
+            >
+          {/if}
           <div class="row-main">
             {#if entry.kind === 'image'}
               <div class="row-img-wrap">
@@ -590,6 +635,7 @@
   <footer class="popup-foot mono">
     <span>↑↓ 选择</span>
     <span>Enter 复制</span>
+    <span>{QUICK_KEY_LABEL}1-9 直选</span>
     <span>Shift 纯文本</span>
     <span>Alt 去断行</span>
     <span>Ctrl+Alt+V 出队</span>
@@ -810,6 +856,22 @@
     flex-shrink: 0;
     background: var(--brand-soft);
     color: var(--brand-text);
+  }
+
+  .quick-key {
+    flex-shrink: 0;
+    min-width: 30px;
+    padding: 1px 4px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    font-size: 10px;
+    text-align: center;
+    color: var(--text-muted);
+  }
+
+  .row-item.selected .quick-key {
+    color: var(--brand-text);
+    border-color: color-mix(in srgb, var(--brand-primary) 40%, var(--border-subtle));
   }
 
   .kind-pill.kind-image {

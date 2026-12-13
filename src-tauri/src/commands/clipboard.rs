@@ -6,10 +6,10 @@ use pinshot_core::{
     classify_clipboard_text, compute_clipboard_rgba_hash, compute_clipboard_text_hash,
     detect_sensitive_clipboard_text, expand_snippet_variables, filter_clipboard_entries,
     is_ignored_clipboard_source, make_clipboard_preview, mask_sensitive_clipboard_preview,
-    transform_clipboard_text, CaptureSessionData, ClipboardEntry, ClipboardItemKind,
-    ClipboardMonitorStatus, ClipboardTextTransform, ImageUploadProvider, PinWindowMeta,
-    PrivacyVaultStatus, ProFeatureKey, StagingShelfItem, VaultAnonymizeResult, VaultRestoreResult,
-    CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
+    sensitive_burn_deadline, transform_clipboard_text, CaptureSessionData, ClipboardEntry,
+    ClipboardItemKind, ClipboardMonitorStatus, ClipboardTextTransform, ImageUploadProvider,
+    PinWindowMeta, PrivacyVaultStatus, ProFeatureKey, StagingShelfItem, VaultAnonymizeResult,
+    VaultRestoreResult, CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
 };
 use pinshot_platform::{
     active_foreground_app_info, clipboard_change_token, copy_rgba_to_clipboard,
@@ -52,6 +52,23 @@ fn build_status(state: &AppState) -> ClipboardMonitorStatus {
         queue_mode: state.clipboard_queue_mode.load(Ordering::SeqCst),
         queue_length,
         auto_burn_seconds: settings.2,
+    }
+}
+
+/// Records the content hash of what PinShot itself is about to write to the OS clipboard so the
+/// watcher does not ingest it again as a new entry. For text this must be the hash of the exact
+/// text written (after snippet variables are expanded / formatting stripped), clipped the same way
+/// the watcher clips what it reads back.
+fn remember_written_clipboard_hash(state: &AppState, entry: &ClipboardEntry, text: Option<&str>) {
+    let hash = match text {
+        Some(t) => {
+            let clipped: String = t.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+            compute_clipboard_text_hash(&clipped)
+        }
+        None => entry.content_hash.clone(),
+    };
+    if let Ok(mut last) = state.clipboard_last_hash.lock() {
+        *last = Some(hash);
     }
 }
 
@@ -199,11 +216,14 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                             if last_hash.as_deref() == Some(hash.as_str()) {
                                 return;
                             }
-                            if let Some(entry) = state.ingest_clipboard_image_with_source(
-                                &frame,
-                                source_app,
-                                source_title,
-                            ) {
+                            if let Some(entry) = state
+                                .ingest_clipboard_image_with_source_and_hash(
+                                    &frame,
+                                    source_app,
+                                    source_title,
+                                    Some(hash),
+                                )
+                            {
                                 let _ = app.emit("clipboard-updated", true);
                                 if auto_ocr_images && entry.ocr_text.trim().is_empty() {
                                     let _ = state.enqueue_background_ocr(
@@ -231,26 +251,34 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
         });
 }
 
+/// Lists / searches clipboard history. Runs on a blocking worker instead of the main UI thread:
+/// with up to 1,000 entries of up to 64K chars each, search (including Pinyin initials) and JSON
+/// serialization can take long enough to stall every PinShot window if done synchronously.
 #[tauri::command]
-pub fn list_clipboard_entries(
-    state: State<'_, AppState>,
+pub async fn list_clipboard_entries(
+    app: AppHandle,
     query: Option<String>,
     kind: Option<ClipboardItemKind>,
     pinned_only: Option<bool>,
     source_app: Option<String>,
 ) -> Result<Vec<ClipboardEntry>, String> {
-    let _ = state.purge_expired_sensitive_clipboard_entries();
-    let guard = state
-        .clipboard_entries
-        .lock()
-        .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
-    Ok(filter_clipboard_entries(
-        &guard,
-        query.as_deref().unwrap_or(""),
-        kind,
-        pinned_only.unwrap_or(false),
-        source_app.as_deref(),
-    ))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _ = state.purge_expired_sensitive_clipboard_entries();
+        let guard = state
+            .clipboard_entries
+            .lock()
+            .map_err(|_| "clipboard_entries lock poisoned".to_string())?;
+        Ok(filter_clipboard_entries(
+            &guard,
+            query.as_deref().unwrap_or(""),
+            kind,
+            pinned_only.unwrap_or(false),
+            source_app.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("读取剪贴板历史线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -403,22 +431,23 @@ pub async fn pop_paste_stack_next(
         return Ok(None);
     };
 
-    if let Ok(mut last) = state.clipboard_last_hash.lock() {
-        *last = Some(entry.content_hash.clone());
-    }
+    // Remember the hash of the exact text we write (snippet variables expanded), otherwise the
+    // watcher sees "new" text and adds a duplicate entry (and re-queues it in queue mode).
+    let text_to_write = (entry.kind != ClipboardItemKind::Image)
+        .then(|| expand_snippet_variables(&entry.text_content));
+    remember_written_clipboard_hash(&state, &entry, text_to_write.as_deref());
 
     let app_bg = app.clone();
     let entry_clone = entry.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if entry_clone.kind == ClipboardItemKind::Image {
+        if let Some(text) = text_to_write {
+            copy_text_to_clipboard(&text).map_err(|e| format!("队列写入文本失败: {e}"))?;
+        } else {
             let st = app_bg.state::<AppState>();
             let frame = st
                 .load_clipboard_frame(&entry_clone.id)
                 .ok_or_else(|| "队列图片文件已不存在".to_string())?;
             copy_rgba_to_clipboard(&frame).map_err(|e| format!("队列写入图片失败: {e}"))?;
-        } else {
-            let expanded = expand_snippet_variables(&entry_clone.text_content);
-            copy_text_to_clipboard(&expanded).map_err(|e| format!("队列写入文本失败: {e}"))?;
         }
         Ok(())
     })
@@ -452,28 +481,28 @@ pub async fn copy_clipboard_entry(
         .cloned()
         .ok_or_else(|| "剪贴板记录不存在或已被清理".to_string())?;
 
-    if let Ok(mut last) = state.clipboard_last_hash.lock() {
-        *last = Some(entry.content_hash.clone());
-    }
+    let strip_format = plain_text.unwrap_or(false);
+    let text_to_write = (entry.kind != ClipboardItemKind::Image).then(|| {
+        let expanded = expand_snippet_variables(&entry.text_content);
+        if strip_format {
+            expanded.replace("\r\n", "\n").trim().to_string()
+        } else {
+            expanded
+        }
+    });
+    remember_written_clipboard_hash(&state, &entry, text_to_write.as_deref());
 
     let app_bg = app.clone();
     let entry_clone = entry.clone();
-    let strip_format = plain_text.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-        if entry_clone.kind == ClipboardItemKind::Image {
+        if let Some(text) = text_to_write {
+            copy_text_to_clipboard(&text).map_err(|e| format!("复制文本到剪贴板失败: {e}"))?;
+        } else {
             let st = app_bg.state::<AppState>();
             let frame = st
                 .load_clipboard_frame(&entry_clone.id)
                 .ok_or_else(|| "剪贴板图片文件已不存在".to_string())?;
             copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制图片到剪贴板失败: {e}"))?;
-        } else {
-            let expanded = expand_snippet_variables(&entry_clone.text_content);
-            let text = if strip_format {
-                expanded.replace("\r\n", "\n").trim().to_string()
-            } else {
-                expanded
-            };
-            copy_text_to_clipboard(&text).map_err(|e| format!("复制文本到剪贴板失败: {e}"))?;
         }
         Ok(())
     })
@@ -718,6 +747,7 @@ pub fn toggle_clipboard_entry_pinned(
     state: State<'_, AppState>,
     entry_id: String,
 ) -> Result<ClipboardEntry, String> {
+    let burn_secs = state.clipboard_sensitive_burn_secs();
     let updated = {
         let mut guard = state
             .clipboard_entries
@@ -728,9 +758,9 @@ pub fn toggle_clipboard_entry_pinned(
             .find(|e| e.id == entry_id)
             .ok_or_else(|| "剪贴板记录不存在".to_string())?;
         item.pinned = !item.pinned;
-        if item.pinned {
-            item.expires_at = None;
-        }
+        // Pinning stops the auto-burn countdown; unpinning a secret starts a fresh one.
+        item.expires_at =
+            sensitive_burn_deadline(item.is_sensitive, item.pinned, burn_secs, now_epoch_ms());
         let cloned = item.clone();
         state.persist_clipboard_entries(&guard);
         cloned
@@ -747,6 +777,7 @@ pub fn update_clipboard_entry_note(
     note: String,
     text_content: Option<String>,
 ) -> Result<ClipboardEntry, String> {
+    let burn_secs = state.clipboard_sensitive_burn_secs();
     let updated = {
         let mut guard = state
             .clipboard_entries
@@ -764,9 +795,19 @@ pub fn update_clipboard_entry_note(
                         next_text.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
                     let (next_kind, next_color) = classify_clipboard_text(&clipped);
                     let sensitive = detect_sensitive_clipboard_text(&clipped);
+                    let was_sensitive = item.is_sensitive;
                     item.kind = next_kind;
                     item.color_hex = next_color;
                     item.is_sensitive = sensitive.is_some();
+                    if item.is_sensitive != was_sensitive {
+                        // Edited into / out of a secret: arm or clear the auto-burn countdown.
+                        item.expires_at = sensitive_burn_deadline(
+                            item.is_sensitive,
+                            item.pinned,
+                            burn_secs,
+                            now_epoch_ms(),
+                        );
+                    }
                     item.sensitive_label = sensitive.unwrap_or("").to_string();
                     item.content_hash = compute_clipboard_text_hash(&clipped);
                     item.preview_text = if item.is_sensitive {

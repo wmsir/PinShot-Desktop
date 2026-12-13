@@ -1416,6 +1416,33 @@
 
     <div class="setting-row">
       <div>
+        <strong>自动清理旧截图</strong>
+        <p>定期删除超过所选天数的历史截图及其文件，录屏与 GIF 不会被自动删除</p>
+      </div>
+      <div class="seg">
+        {#each [
+          { days: 0, label: '不清理' },
+          { days: 7, label: '7 天' },
+          { days: 30, label: '30 天' },
+          { days: 90, label: '90 天' },
+        ] as opt (opt.days)}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={(settings.historyRetentionDays ?? 0) === opt.days}
+            aria-label={opt.days === 0
+              ? '关闭历史截图自动清理'
+              : `自动删除超过 ${opt.label} 的历史截图`}
+            onclick={() => patch('historyRetentionDays', opt.days)}
+          >
+            {opt.label}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
         <strong>滚动长截图最大拼接高度</strong>
         <p>控制单次长截图的像素上限，防止超长页面占用过多内存</p>
       </div>

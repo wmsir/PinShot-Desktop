@@ -153,6 +153,7 @@
     formatUpdateSummary,
   } from '../lib/studioHelpers';
   import { applyThemePreference } from '../lib/theme';
+  import { mergeSettingsPreservingRefs } from '../lib/settingsMerge';
   import {
     APP_DISPLAY_NAME,
     APP_VERSION,
@@ -495,7 +496,10 @@
         subscribeEvent('history-updated', async () => {
           if (disposed) return;
           history = await listHistory();
-          if (!disposed) settings = await getAppSettings();
+          if (disposed) return;
+          // Keep unchanged sub-objects so open settings drafts are not wiped after each capture.
+          const fresh = await getAppSettings();
+          if (!disposed) settings = mergeSettingsPreservingRefs(settings, fresh);
         }),
         subscribeEvent('swatches-updated', async () => {
           if (!disposed) swatches = await getColorSwatches();
@@ -878,10 +882,13 @@
     try {
       const res = await indexHistoryOcrBatch(50);
       history = await listHistory();
+      const failedNote = res.failedCount > 0 ? `，${res.failedCount} 张无法识别已跳过` : '';
       notify(
         res.indexedCount > 0
-          ? `已为 ${res.indexedCount} 张截图建立文字索引（累计已索引 ${res.totalIndexed} 张）`
-          : `所有历史截图文字索引已就绪（共 ${res.totalIndexed} 张）`
+          ? `已为 ${res.indexedCount} 张截图建立文字索引（累计已索引 ${res.totalIndexed} 张${failedNote}）`
+          : res.failedCount > 0
+            ? `本次没有新建索引${failedNote}（累计已索引 ${res.totalIndexed} 张）`
+            : `所有历史截图文字索引已就绪（共 ${res.totalIndexed} 张）`
       );
     } catch (err) {
       notify(errText(err));

@@ -731,9 +731,18 @@
     void beautifyConfig;
     void isPro;
     void frameLoaded;
-    void cursorX;
-    void cursorY;
-    void settings.showCrosshairGuides;
+    // The cursor position only affects the picture while the pre-selection crosshair guides are
+    // drawn. Tracking it unconditionally repainted the whole (often 4K) frame plus every
+    // annotation on each mouse move, which made hovering and annotating sluggish.
+    const crosshairVisible =
+      settings.showCrosshairGuides &&
+      !isEyedropper &&
+      !selecting &&
+      !(selection && selection.width > 1 && selection.height > 1);
+    if (crosshairVisible) {
+      void cursorX;
+      void cursorY;
+    }
     scheduleRedraw();
   });
 

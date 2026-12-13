@@ -1809,6 +1809,10 @@ pub struct AppSettings {
     pub jpeg_quality: u8,
     pub auto_copy_after_capture: bool,
     pub auto_save_to_history: bool,
+    /// Automatically delete screenshot history older than this many days (0 = keep forever).
+    /// Recordings and GIFs are never auto-deleted.
+    #[serde(default)]
+    pub history_retention_days: u32,
     pub auto_save_to_download_dir: bool,
     pub minimize_to_tray_on_close: bool,
     pub launch_at_startup: bool,
@@ -1902,6 +1906,7 @@ impl Default for AppSettings {
             jpeg_quality: 92,
             auto_copy_after_capture: true,
             auto_save_to_history: true,
+            history_retention_days: 0,
             auto_save_to_download_dir: false,
             minimize_to_tray_on_close: true,
             launch_at_startup: false,
@@ -2247,7 +2252,8 @@ mod tests {
         assert!(decoded_sess.available_displays.is_empty());
 
         // Legacy AppSettings JSON missing rightClickExitsCapture, recordingMode & eyedropperDefaultFormat
-        let legacy_v105: AppSettings = serde_json::from_str("{}").expect("legacy v1.0.5 AppSettings");
+        let legacy_v105: AppSettings =
+            serde_json::from_str("{}").expect("legacy v1.0.5 AppSettings");
         assert!(legacy_v105.right_click_exits_capture);
         assert_eq!(legacy_v105.recording_mode, RecordingMode::Fullscreen);
         assert_eq!(legacy_v105.eyedropper_default_format, ColorCopyFormat::Hex);
@@ -2288,7 +2294,8 @@ mod tests {
 
         // VideoExportSession includes mediaId + hasAudio with safe defaults on legacy JSON
         let legacy_video: VideoExportSession =
-            serde_json::from_str("{\"videoPath\":\"/tmp/a.mp4\"}").expect("legacy VideoExportSession");
+            serde_json::from_str("{\"videoPath\":\"/tmp/a.mp4\"}")
+                .expect("legacy VideoExportSession");
         assert!(legacy_video.media_id.is_empty());
         assert!(!legacy_video.has_audio);
 
@@ -2303,9 +2310,10 @@ mod tests {
         assert!(video_json.contains("\"hasAudio\":true"));
 
         // VideoSegmentRequest & VideoTrimSpeedRequest serde defaults + roundtrip
-        let seg: VideoSegmentRequest =
-            serde_json::from_str("{\"videoPath\":\"/tmp/demo.mp4\",\"startSec\":1.5,\"endSec\":5.0}")
-                .expect("partial VideoSegmentRequest");
+        let seg: VideoSegmentRequest = serde_json::from_str(
+            "{\"videoPath\":\"/tmp/demo.mp4\",\"startSec\":1.5,\"endSec\":5.0}",
+        )
+        .expect("partial VideoSegmentRequest");
         assert_eq!(seg.fps, 10);
         assert_eq!(seg.max_width_px, 960);
         assert!((seg.start_sec - 1.5).abs() < f64::EPSILON);
@@ -2883,6 +2891,7 @@ mod tests {
             "\"toggle_teleprompter\""
         );
         let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.5");
+        assert_eq!(legacy.history_retention_days, 0);
         assert!(legacy.clipboard_auto_ocr_images);
         assert_eq!(legacy.clipboard_sensitive_auto_burn_secs, 300);
         assert!(!legacy.clipboard_ignored_apps.is_empty());
@@ -2893,7 +2902,10 @@ mod tests {
     fn v170_translation_vault_and_sop_dtos_roundtrip() {
         let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.7");
         assert!(!legacy.translation_config.enabled);
-        assert_eq!(legacy.translation_config.provider, TranslationProvider::None);
+        assert_eq!(
+            legacy.translation_config.provider,
+            TranslationProvider::None
+        );
         assert_eq!(legacy.translation_config.target_lang, "zh-CN");
         assert!(!legacy.translation_config.has_secret);
 

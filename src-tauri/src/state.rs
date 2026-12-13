@@ -3,17 +3,17 @@ use pinshot_core::{
     compute_clipboard_rgba_hash, compute_clipboard_text_hash, default_hotkeys,
     detect_sensitive_clipboard_text, evaluate_trial_record, is_feature_unlocked,
     is_pinshot_managed_cache_filename, make_clipboard_preview, mask_sensitive_clipboard_preview,
-    mask_sensitive_id, purge_expired_clipboard_entries, resolve_entitlement, start_new_trial,
-    upsert_clipboard_entry, verify_license_token, AppSettings, CaptureHistoryItem,
-    CaptureHistoryKind, CaptureSessionData, ClipboardEntry, ClipboardItemKind, ColorSwatchItem,
-    EntitlementStatus, EntitlementTier, FwptAccountProfile, GifRecordingState, HotkeyBinding,
-    HotkeyRegistrationReport, ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions,
-    OcrResultData, PinGroupInfo, PinWindowMeta, PrivacyConsentState, PrivacyVaultSession,
-    ProFeatureKey, QrScanResultData, RecordingState, RectArea, ScrollStitchProgress,
-    ScrollStitchStatus, SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord,
-    TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS, DEFAULT_LICENSE_PUBLIC_KEY,
-    DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX, DEFAULT_PIN_GROUP_ID,
-    MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
+    mask_sensitive_id, purge_expired_clipboard_entries, resolve_entitlement,
+    sensitive_burn_deadline, start_new_trial, upsert_clipboard_entry, verify_license_token,
+    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ClipboardEntry,
+    ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile,
+    GifRecordingState, HotkeyBinding, HotkeyRegistrationReport, ImageExportFormat,
+    LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo, PinWindowMeta,
+    PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData, RecordingState,
+    RectArea, ScrollStitchProgress, ScrollStitchStatus, SplitCompareSession, SplitDockState,
+    StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS,
+    DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
+    DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
     SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
 };
 use pinshot_media::{ActiveGifRecorder, ActiveVideoRecorder, MediaEngineManager};
@@ -49,6 +49,9 @@ const KEYRING_FWPT_ACCOUNT_SESSION: &str = "fwpt_account_session_v1";
 const KEYRING_ACCOUNT_SYNC_META: &str = "fwpt_account_sync_meta_v1";
 const KEYRING_UPLOAD_SECRET: &str = "image_upload_secret_v1";
 const KEYRING_TRANSLATE_SECRET: &str = "translation_api_secret_v1";
+
+/// Upper bound on raw RGBA kept in memory for one scrolling-screenshot session.
+const MAX_SCROLL_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -312,6 +315,9 @@ impl ActiveScrollSession {
             let mut max_sticky_footer: u32 = 0;
             let mut consecutive_static: u32 = 0;
             let mut last_preview_id = initial_preview_id;
+            // Every matched frame is kept in full until export, so bound the raw buffer: a slow
+            // scroll on a 4K region could otherwise pile up several GB of RGBA in RAM.
+            let mut buffered_bytes: usize = prev.rgba.len();
 
             while !stop_c.load(Ordering::SeqCst) {
                 if auto_c.load(Ordering::SeqCst) {
@@ -361,6 +367,7 @@ impl ActiveScrollSession {
                         max_sticky_footer = max_sticky_footer.max(res.sticky_footer_px);
                         accumulated_h = accumulated_h.saturating_add(dy).min(cap_h);
 
+                        buffered_bytes = buffered_bytes.saturating_add(curr.rgba.len());
                         let preview_frame_opt = if let Ok(mut list) = frames_c.lock() {
                             list.push((curr.clone(), dy));
                             // Compose a bounded live preview (capped at 2400px height) for ScrollHudView
@@ -420,6 +427,16 @@ impl ActiveScrollSession {
                             if let Ok(mut p) = prog_c.lock() {
                                 p.status_message =
                                     format!("已达到最大安全高度 {} px，点击完成导出", cap_h);
+                            }
+                            break;
+                        }
+                        if buffered_bytes >= MAX_SCROLL_BUFFER_BYTES {
+                            auto_c.store(false, Ordering::SeqCst);
+                            if let Ok(mut p) = prog_c.lock() {
+                                p.auto_scroll_active = false;
+                                p.status_message =
+                                    "长截图缓存已达内存上限，点击完成导出（可分段继续截取）"
+                                        .to_string();
                             }
                             break;
                         }
@@ -940,7 +957,9 @@ impl AppState {
             history_writer,
             clipboard_writer,
         };
-        state.prune_orphaned_history_files();
+        // Orphan pruning walks every capture/recording/clipboard/thumbnail directory, which can hold
+        // thousands of files on slow or network disks. It now runs on a background thread shortly
+        // after startup (see `spawn_deferred_orphan_prune` in lib.rs) instead of blocking app launch.
         state
     }
 
@@ -1235,6 +1254,13 @@ impl AppState {
             self.persist_history(&guard);
             item
         };
+        self.delete_history_item_files(&removed);
+        true
+    }
+
+    /// Deletes the media file, cover and cached thumbnails of a history item that has already
+    /// been taken out of the history list, and releases its in-memory frame.
+    pub fn delete_history_item_files(&self, removed: &CaptureHistoryItem) {
         if !removed.file_path.is_empty() {
             let _ = fs::remove_file(&removed.file_path);
         }
@@ -1246,7 +1272,38 @@ impl AppState {
             self.remove_cached_thumbnail(&removed.frame_id);
         }
         let _ = self.release_frame_if_unreferenced(&removed.frame_id);
-        true
+    }
+
+    /// Auto-cleanup: removes screenshot history items (and their files) older than `days` days.
+    /// Recordings and GIFs are kept, since they are usually saved on purpose. `days == 0` is off.
+    pub fn prune_history_older_than_days(&self, days: u32) -> usize {
+        if days == 0 {
+            return 0;
+        }
+        let cutoff = now_epoch_ms().saturating_sub(u64::from(days).saturating_mul(86_400_000));
+        let removed: Vec<CaptureHistoryItem> = {
+            let Ok(mut guard) = self.history.lock() else {
+                return 0;
+            };
+            let (expired, kept): (Vec<CaptureHistoryItem>, Vec<CaptureHistoryItem>) =
+                std::mem::take(&mut *guard).into_iter().partition(|item| {
+                    item.created_at > 0
+                        && item.created_at < cutoff
+                        && !matches!(
+                            item.kind,
+                            CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
+                        )
+                });
+            *guard = kept;
+            if !expired.is_empty() {
+                self.persist_history(&guard);
+            }
+            expired
+        };
+        for item in &removed {
+            self.delete_history_item_files(item);
+        }
+        removed.len()
     }
 
     pub fn persist_clipboard_entries(&self, entries: &[ClipboardEntry]) {
@@ -1283,6 +1340,14 @@ impl AppState {
         self.bg_ocr_tx
             .get()
             .is_some_and(|tx| tx.try_send(job).is_ok())
+    }
+
+    /// Current "auto-burn sensitive clipboard text after N seconds" setting (0 = off).
+    pub fn clipboard_sensitive_burn_secs(&self) -> u32 {
+        self.settings
+            .lock()
+            .map(|s| s.clipboard_sensitive_auto_burn_secs)
+            .unwrap_or(300)
     }
 
     pub fn ingest_clipboard_text(
@@ -1322,11 +1387,7 @@ impl AppState {
                 )
             })
             .unwrap_or((pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS, 300));
-        let expires_at = if is_sensitive && !pinned && burn_secs > 0 {
-            Some(now.saturating_add(u64::from(burn_secs).saturating_mul(1000)))
-        } else {
-            None
-        };
+        let expires_at = sensitive_burn_deadline(is_sensitive, pinned, burn_secs, now);
         let preview_text = if is_sensitive {
             mask_sensitive_clipboard_preview(&text)
         } else {
@@ -1365,9 +1426,8 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
-            let snapshot = guard.clone();
             let top = guard.first().cloned();
-            self.persist_clipboard_entries(&snapshot);
+            self.persist_clipboard_entries(&guard);
             (top, evicted)
         };
 
@@ -1403,10 +1463,25 @@ impl AppState {
         source_app: String,
         source_title: String,
     ) -> Option<ClipboardEntry> {
+        self.ingest_clipboard_image_with_source_and_hash(frame, source_app, source_title, None)
+    }
+
+    /// Same as [`Self::ingest_clipboard_image_with_source`], but reuses a content hash the caller
+    /// already computed (the clipboard watcher hashes every new image for dedup), so a 4K
+    /// screenshot is not SHA-256 hashed twice per copy.
+    pub fn ingest_clipboard_image_with_source_and_hash(
+        &self,
+        frame: &RgbaFrame,
+        source_app: String,
+        source_title: String,
+        precomputed_hash: Option<String>,
+    ) -> Option<ClipboardEntry> {
         if frame.width == 0 || frame.height == 0 {
             return None;
         }
-        let hash = compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba);
+        let hash = precomputed_hash
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba));
         let existing_file: Option<(String, String, u64)> =
             self.clipboard_entries.lock().ok().and_then(|guard| {
                 guard.iter().find(|e| e.content_hash == hash).and_then(|e| {
@@ -1475,9 +1550,8 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
-            let snapshot = guard.clone();
             let top = guard.first().cloned();
-            self.persist_clipboard_entries(&snapshot);
+            self.persist_clipboard_entries(&guard);
             (top, evicted)
         };
 
@@ -1516,8 +1590,7 @@ impl AppState {
             return false;
         };
         item.ocr_text = trimmed;
-        let snapshot = guard.clone();
-        self.persist_clipboard_entries(&snapshot);
+        self.persist_clipboard_entries(&guard);
         true
     }
 
@@ -1530,8 +1603,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             let removed = purge_expired_clipboard_entries(&mut guard, now);
             if !removed.is_empty() {
-                let snapshot = guard.clone();
-                self.persist_clipboard_entries(&snapshot);
+                self.persist_clipboard_entries(&guard);
             }
             removed
         };
@@ -1621,8 +1693,7 @@ impl AppState {
                 self.remove_cached_thumbnail(&removed.id);
             }
         }
-        let snapshot = guard.clone();
-        self.persist_history(&snapshot);
+        self.persist_history(&guard);
     }
 
     pub fn save_capture_to_history_if_enabled(
@@ -1690,8 +1761,7 @@ impl AppState {
         item.ocr_full_text = full;
         item.ocr_preview = preview;
         item.ocr_indexed = true;
-        let snapshot = guard.clone();
-        self.persist_history(&snapshot);
+        self.persist_history(&guard);
         true
     }
 
@@ -1869,7 +1939,10 @@ impl AppState {
             }
         }?;
 
-        let frame = match source {
+        // Borrow in-memory frames instead of deep-copying them: a 4K capture is ~33 MB of RGBA.
+        let decoded_holder: RgbaFrame;
+        let in_memory_holder: Arc<RgbaFrame>;
+        let frame: &RgbaFrame = match source {
             ThumbSource::PrebuiltFile(path) => {
                 let bytes = fs::read(&path).ok()?;
                 let lower = path.to_string_lossy().to_ascii_lowercase();
@@ -1884,30 +1957,45 @@ impl AppState {
                 };
                 return Some((bytes, mime));
             }
-            ThumbSource::DecodeFile(path) => decode_image_file(&path).ok()?,
-            ThumbSource::InMemory(arc_frame) => (*arc_frame).clone(),
+            ThumbSource::DecodeFile(path) => {
+                decoded_holder = decode_image_file(&path).ok()?;
+                &decoded_holder
+            }
+            ThumbSource::InMemory(arc_frame) => {
+                in_memory_holder = arc_frame;
+                &in_memory_holder
+            }
         };
 
         if frame.width == 0 || frame.height == 0 {
             return None;
         }
         let max_side = frame.width.max(frame.height);
-        let thumb_frame = if max_side > THUMBNAIL_MAX_SIDE_PX {
+        let resized_holder: RgbaFrame;
+        let thumb_frame: &RgbaFrame = if max_side > THUMBNAIL_MAX_SIDE_PX {
             let scale = f64::from(THUMBNAIL_MAX_SIDE_PX) / f64::from(max_side);
             let tw = ((f64::from(frame.width) * scale).round() as u32).max(1);
             let th = ((f64::from(frame.height) * scale).round() as u32).max(1);
-            resize_rgba_bilinear_platform(&frame, tw, th)
+            resized_holder = resize_rgba_bilinear_platform(frame, tw, th);
+            &resized_holder
         } else {
             frame
         };
 
-        let jpeg = encode_rgba_image(&thumb_frame, ImageExportFormat::Jpeg, 82).ok()?;
+        let jpeg = encode_rgba_image(thumb_frame, ImageExportFormat::Jpeg, 82).ok()?;
         let _ = fs::create_dir_all(&thumb_dir);
         write_bytes_atomic(&cache_path, &jpeg);
         Some((jpeg, "image/jpeg"))
     }
 
     pub fn prune_orphaned_history_files(&self) -> u32 {
+        self.prune_orphaned_history_files_older_than(Duration::ZERO)
+    }
+
+    /// Like [`Self::prune_orphaned_history_files`], but never deletes files modified within
+    /// `min_age`. Used by the deferred startup sweep so a capture, clipboard image or thumbnail that
+    /// is being written while the sweep runs (file written before its list entry) is never removed.
+    pub fn prune_orphaned_history_files_older_than(&self, min_age: Duration) -> u32 {
         let mut live_paths: HashSet<String> = HashSet::new();
         let mut live_ids: HashSet<String> = HashSet::new();
         if let Ok(items) = self.history.lock() {
@@ -1977,6 +2065,17 @@ impl AppState {
         }
         let mut removed = 0u32;
         let now_sys = std::time::SystemTime::now();
+        let is_too_recent = |entry: &fs::DirEntry| -> bool {
+            if min_age.is_zero() {
+                return false;
+            }
+            entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mt| now_sys.duration_since(mt).ok())
+                .is_none_or(|age| age < min_age)
+        };
         let mut live_filenames: HashSet<String> = HashSet::new();
         for p in &live_paths {
             if let Some(fname) = extract_cross_platform_file_name(p) {
@@ -2013,7 +2112,9 @@ impl AppState {
                                 .and_then(|mt| now_sys.duration_since(mt).ok())
                                 .is_some_and(|age| age > Duration::from_secs(30 * 60))
                         } else {
-                            !live_paths.contains(&s) && !live_filenames.contains(fname)
+                            !live_paths.contains(&s)
+                                && !live_filenames.contains(fname)
+                                && !is_too_recent(&entry)
                         };
                         if should_remove && fs::remove_file(&p).is_ok() {
                             removed = removed.saturating_add(1);
@@ -2031,7 +2132,7 @@ impl AppState {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .is_some_and(|stem| live_ids.contains(stem));
-                    if !keep && fs::remove_file(&p).is_ok() {
+                    if !keep && !is_too_recent(&entry) && fs::remove_file(&p).is_ok() {
                         removed = removed.saturating_add(1);
                     }
                 }

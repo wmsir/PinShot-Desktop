@@ -4,7 +4,7 @@
 //! across Windows, macOS, and Linux CI matrices.
 
 use crate::pii_redact::{is_valid_cn_id_card, is_valid_luhn_card};
-use crate::pinyin_initials::pinyin_initials_contain;
+use crate::pinyin_initials::{extract_pinyin_initials, extract_pinyin_initials_alt};
 use crate::types::{ClipboardEntry, ClipboardItemKind, ClipboardTextTransform};
 use base64::Engine as _;
 use chrono::{Datelike as _, Local, TimeZone as _, Utc};
@@ -181,6 +181,10 @@ pub fn upsert_clipboard_entry(
         }
         incoming.created_at = existing.created_at;
         incoming.copy_count = existing.copy_count.saturating_add(1);
+        // A pinned entry is never auto-burned, even when the same secret is copied again.
+        if incoming.pinned {
+            incoming.expires_at = None;
+        }
     }
 
     entries.insert(0, incoming);
@@ -282,6 +286,18 @@ pub fn mask_sensitive_clipboard_preview(text: &str) -> String {
     let head: String = chars.iter().take(4).collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{head}••••••••{tail}")
+}
+
+/// Auto-burn deadline for a clipboard entry: only unpinned sensitive entries expire, and only when
+/// the "burn after N seconds" setting is on (`burn_secs > 0`).
+pub fn sensitive_burn_deadline(
+    is_sensitive: bool,
+    pinned: bool,
+    burn_secs: u32,
+    now_ms: u64,
+) -> Option<u64> {
+    (is_sensitive && !pinned && burn_secs > 0)
+        .then(|| now_ms.saturating_add(u64::from(burn_secs).saturating_mul(1000)))
 }
 
 /// Evicts any unpinned clipboard entries whose `expires_at` auto-burn timestamp has elapsed.
@@ -484,6 +500,23 @@ pub fn prune_clipboard_entries(
     removed
 }
 
+/// ASCII case-insensitive substring test without allocating a lowercased copy of `hay`.
+/// `needle_lower` must already be ASCII-lowercased; non-ASCII bytes are compared exactly.
+fn contains_ascii_case_insensitive(hay: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = hay.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    hay.windows(needle.len())
+        .any(|w| (w[0] == first || w[0] == first_upper) && w.eq_ignore_ascii_case(needle))
+}
+
 /// Filters clipboard entries by multi-term query (with Chinese Pinyin initials & image OCR text),
 /// optional kind, optional pinned-only flag, and optional source-app filter.
 /// Pinned items appear first, followed by recency (`updated_at` descending).
@@ -522,20 +555,40 @@ pub fn filter_clipboard_entries(
             if terms.is_empty() {
                 return true;
             }
-            let raw_hay = format!(
-                "{} {} {} {} {} {} {}",
-                item.text_content,
-                item.preview_text,
-                item.note,
-                item.ocr_text,
-                item.source_app,
-                item.source_title,
-                item.color_hex.as_deref().unwrap_or("")
-            );
-            let hay_low = raw_hay.to_ascii_lowercase();
-            terms
-                .iter()
-                .all(|term| hay_low.contains(term) || pinyin_initials_contain(&raw_hay, term))
+            // Match field by field instead of concatenating + lowercasing a combined copy of every
+            // entry (up to 64K chars each) on every keystroke. Terms never contain whitespace, so
+            // no match can span two fields and results are unchanged.
+            let fields: [&str; 7] = [
+                &item.text_content,
+                &item.preview_text,
+                &item.note,
+                &item.ocr_text,
+                &item.source_app,
+                &item.source_title,
+                item.color_hex.as_deref().unwrap_or(""),
+            ];
+            let mut initials: Option<Vec<(String, String)>> = None;
+            terms.iter().all(|term| {
+                if fields
+                    .iter()
+                    .any(|f| contains_ascii_case_insensitive(f, term))
+                {
+                    return true;
+                }
+                if term.is_empty() || !term.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return false;
+                }
+                let computed = initials.get_or_insert_with(|| {
+                    fields
+                        .iter()
+                        .filter(|f| !f.is_empty())
+                        .map(|f| (extract_pinyin_initials(f), extract_pinyin_initials_alt(f)))
+                        .collect()
+                });
+                computed.iter().any(|(primary, alt)| {
+                    primary.contains(term.as_str()) || alt.contains(term.as_str())
+                })
+            })
         })
         .cloned()
         .collect();
@@ -617,7 +670,11 @@ mod tests {
         let mut first = sample_text_entry("cb_1", "hello world", 100, true);
         first.note = "常用语".to_string();
         upsert_clipboard_entry(&mut list, first, 20);
-        upsert_clipboard_entry(&mut list, sample_text_entry("cb_2", "second", 200, false), 20);
+        upsert_clipboard_entry(
+            &mut list,
+            sample_text_entry("cb_2", "second", 200, false),
+            20,
+        );
 
         // Re-copying "hello world" moves to top, increments copy_count, preserves pin & note
         let dup = sample_text_entry("cb_dup", "hello world", 300, false);
@@ -655,7 +712,13 @@ mod tests {
         assert_eq!(all[1].id, "cb_c");
 
         // Multi-term search matches across text + note
-        let hit = filter_clipboard_entries(&list, "fwpt 文档", Some(ClipboardItemKind::Link), false, None);
+        let hit = filter_clipboard_entries(
+            &list,
+            "fwpt 文档",
+            Some(ClipboardItemKind::Link),
+            false,
+            None,
+        );
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].id, "cb_a");
 
@@ -672,8 +735,14 @@ mod tests {
     #[test]
     fn sensitive_detection_ignore_list_auto_burn_and_transforms_work() {
         let ignored = vec!["1Password".to_string(), "Bitwarden".to_string()];
-        assert!(is_ignored_clipboard_source("1Password.exe", "Vault", &ignored));
-        assert!(!is_ignored_clipboard_source("Code.exe", "main.rs", &ignored));
+        assert!(is_ignored_clipboard_source(
+            "1Password.exe",
+            "Vault",
+            &ignored
+        ));
+        assert!(!is_ignored_clipboard_source(
+            "Code.exe", "main.rs", &ignored
+        ));
 
         assert_eq!(
             detect_sensitive_clipboard_text("sk-proj-1234567890abcdef123456"),
@@ -690,12 +759,17 @@ mod tests {
 
         let pdf = "这 是 一 段 跨 行\n的 PDF 文 本。\n\nEnglish infor-\nmation line.";
         let merged = merge_pdf_broken_lines(pdf);
-        assert!(merged.contains("这是一段跨行的 PDF 文本。") || merged.contains("这是一段跨行的PDF文本。"));
+        assert!(
+            merged.contains("这是一段跨行的 PDF 文本。")
+                || merged.contains("这是一段跨行的PDF文本。")
+        );
         assert!(merged.contains("information line."));
 
-        let pretty = transform_clipboard_text("{\"a\":1}", ClipboardTextTransform::JsonPretty).unwrap();
+        let pretty =
+            transform_clipboard_text("{\"a\":1}", ClipboardTextTransform::JsonPretty).unwrap();
         assert!(pretty.contains('\n'));
-        let b64 = transform_clipboard_text("pinshot", ClipboardTextTransform::Base64Encode).unwrap();
+        let b64 =
+            transform_clipboard_text("pinshot", ClipboardTextTransform::Base64Encode).unwrap();
         assert_eq!(
             transform_clipboard_text(&b64, ClipboardTextTransform::Base64Decode).unwrap(),
             "pinshot"
@@ -724,5 +798,57 @@ mod tests {
         let h3 = compute_clipboard_rgba_hash(2, 1, &[1, 2, 3, 255, 4, 5, 7, 255]);
         assert_ne!(h1, h2);
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn sensitive_burn_deadline_only_for_unpinned_sensitive_entries() {
+        assert_eq!(
+            sensitive_burn_deadline(true, false, 60, 1_000),
+            Some(61_000)
+        );
+        assert_eq!(sensitive_burn_deadline(true, true, 60, 1_000), None);
+        assert_eq!(sensitive_burn_deadline(false, false, 60, 1_000), None);
+        assert_eq!(sensitive_burn_deadline(true, false, 0, 1_000), None);
+    }
+
+    #[test]
+    fn recopying_a_pinned_secret_does_not_arm_auto_burn() {
+        let mut entries = vec![sample_text_entry("a", "secret-token-123456", 1, true)];
+        let mut again = sample_text_entry("b", "secret-token-123456", 2, false);
+        again.expires_at = Some(5_000);
+        upsert_clipboard_entry(&mut entries, again, 50);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].pinned);
+        assert_eq!(entries[0].expires_at, None);
+    }
+
+    #[test]
+    fn search_matches_each_field_case_insensitively_and_by_pinyin_beyond_long_text() {
+        let mut long = sample_text_entry("long", &"x".repeat(10_000), 10, false);
+        long.note = "发票抬头".to_string();
+        long.source_app = "WeChat".to_string();
+        let mut short = sample_text_entry("short", "Hello PinShot World", 20, false);
+        short.source_title = "报错日志 - Notepad".to_string();
+        let list = vec![short, long];
+
+        let ids = |q: &str| -> Vec<String> {
+            filter_clipboard_entries(&list, q, None, false, None)
+                .into_iter()
+                .map(|e| e.id)
+                .collect()
+        };
+        // Case-insensitive ASCII match in text and in source app
+        assert_eq!(ids("pinshot"), vec!["short".to_string()]);
+        assert_eq!(ids("WECHAT"), vec!["long".to_string()]);
+        // Pinyin initials found in a note that sits after 10K chars of text
+        assert_eq!(ids("fptt"), vec!["long".to_string()]);
+        // Pinyin initials in window title, combined with an ASCII term in another field
+        assert_eq!(ids("bcrz hello"), vec!["short".to_string()]);
+        // All terms must match
+        assert!(ids("pinshot fptt").is_empty());
+        // Chinese substring still matches directly
+        assert_eq!(ids("抬头"), vec!["long".to_string()]);
+        assert!(contains_ascii_case_insensitive("AbC", "abc"));
+        assert!(!contains_ascii_case_insensitive("ab", "abc"));
     }
 }
