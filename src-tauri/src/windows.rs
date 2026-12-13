@@ -1790,7 +1790,7 @@ pub fn prewarm_recording_border_window(app: &AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let _ = app;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {

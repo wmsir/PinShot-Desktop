@@ -352,26 +352,21 @@ jobs:
 
           platforms = {}
 
-          win_setup = f"PinShot-{version}-windows-x64-setup.exe"
-          if os.path.isfile(os.path.join(assets_dir, win_setup)):
-              platforms["windows-x86_64"] = {
-                  "signature": read_sig(f"{win_setup}.sig"),
-                  "url": f"{base_url}/{win_setup}",
-              }
+          # The Tauri updater rejects entries without a Minisign signature (and cannot install a
+          # .dmg), so only signed installer bundles are advertised. Unsigned builds simply do not
+          # offer an in-app update instead of failing after the download.
+          def add_signed(tauri_platform, fname):
+              if not os.path.isfile(os.path.join(assets_dir, fname)):
+                  return
+              sig = read_sig(f"{fname}.sig")
+              if not sig:
+                  print(f"::warning::{fname} has no updater signature; skipping {tauri_platform} in latest.json")
+                  return
+              platforms[tauri_platform] = {"signature": sig, "url": f"{base_url}/{fname}"}
 
+          add_signed("windows-x86_64", f"PinShot-{version}-windows-x64-setup.exe")
           for arch_label, tauri_platform in [("arm64", "darwin-aarch64"), ("x64", "darwin-x86_64")]:
-              tar_name = f"PinShot-{version}-macos-{arch_label}.app.tar.gz"
-              dmg_name = f"PinShot-{version}-macos-{arch_label}.dmg"
-              if os.path.isfile(os.path.join(assets_dir, tar_name)):
-                  platforms[tauri_platform] = {
-                      "signature": read_sig(f"{tar_name}.sig"),
-                      "url": f"{base_url}/{tar_name}",
-                  }
-              elif os.path.isfile(os.path.join(assets_dir, dmg_name)):
-                  platforms[tauri_platform] = {
-                      "signature": "",
-                      "url": f"{base_url}/{dmg_name}",
-                  }
+              add_signed(tauri_platform, f"PinShot-{version}-macos-{arch_label}.app.tar.gz")
 
           manifest = {
               "version": version,

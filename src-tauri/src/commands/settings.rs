@@ -127,6 +127,12 @@ fn pick_pinshot_update_asset(manifest: &RemoteLatestManifest) -> (String, String
         (_, "aarch64") => "linux-aarch64",
         _ => "linux-x86_64",
     };
+    // The Tauri updater manifest only lists the NSIS installer for Windows. A portable build must
+    // never be pointed at that installer (it would install a second copy beside the portable exe
+    // and leave the portable one outdated), so portable users fall back to the official download page.
+    if os == "windows" && prefer_portable {
+        return (String::new(), String::new(), 0);
+    }
     if let Some(entry) = manifest.platforms.get(platform_key) {
         if let Some(raw_url) = entry.url.as_deref().map(str::trim) {
             if is_safe_http_url(raw_url) {
@@ -468,8 +474,7 @@ pub fn withdraw_privacy_consent(app: AppHandle, state: State<'_, AppState>) -> R
         *guard = reset;
         state.persist_privacy_consent(&guard);
     }
-    state.finalize_active_media_on_exit();
-    state.flush_pending_persistence();
+    prepare_for_process_exit(&app);
     app.exit(0);
     Ok(())
 }
@@ -571,12 +576,7 @@ pub async fn show_main_window(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn exit_application(app: AppHandle) -> Result<(), String> {
-    let _ = pinshot_platform::release_split_dock_work_area();
-    let _ = pinshot_platform::restore_fitted_external_window();
-    if let Some(st) = app.try_state::<AppState>() {
-        st.finalize_active_media_on_exit();
-        st.flush_pending_persistence();
-    }
+    prepare_for_process_exit(&app);
     app.exit(0);
     Ok(())
 }
@@ -674,6 +674,20 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 /// `tauri-plugin-updater`, and restarts the application into the new version.
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle) -> Result<String, String> {
+    if cfg!(target_os = "windows") && is_running_portable_exe() {
+        return Err(
+            "便携版不支持一键自动更新，请下载最新便携版后替换当前程序（截图历史与设置会自动保留）"
+                .to_string(),
+        );
+    }
+    {
+        let st = app.state::<AppState>();
+        let recording = st.video_recorder.lock().is_ok_and(|g| g.is_some())
+            || st.gif_recorder.lock().is_ok_and(|g| g.is_some());
+        if recording {
+            return Err("正在录屏或录制 GIF，请先结束录制再更新，以免录制文件损坏".to_string());
+        }
+    }
     let updater = app
         .updater()
         .map_err(|e| format!("初始化自动更新组件失败: {e}"))?;
@@ -682,13 +696,33 @@ pub async fn install_app_update(app: AppHandle) -> Result<String, String> {
         .await
         .map_err(|e| format!("检查远端更新失败，请确认网络畅通后重试 ({e})"))?;
     if let Some(update) = maybe_update {
-        update
-            .download_and_install(|_, _| {}, || {})
+        let bytes = update
+            .download(|_, _| {}, || {})
             .await
-            .map_err(|e| format!("下载并安装更新失败: {e}"))?;
+            .map_err(|e| format!("下载更新包失败: {e}"))?;
+        // On Windows the updater launches the installer and terminates this process right away,
+        // so `RunEvent::Exit` never fires. Release the split-dock work area, restore fitted windows,
+        // finalize media and flush debounced history/clipboard writes BEFORE installing.
+        prepare_for_process_exit(&app);
+        update
+            .install(bytes)
+            .map_err(|e| format!("安装更新失败: {e}"))?;
         app.restart();
     }
     Ok(format!("当前已是最新版本 v{APP_VERSION}"))
+}
+
+/// Runs every shutdown side effect that must happen before the process goes away: restores the
+/// desktop work area reserved by the split dock, restores any fitted external window, removes the
+/// native recording border, finalizes active recordings and flushes pending persistence.
+pub(crate) fn prepare_for_process_exit(app: &AppHandle) {
+    pinshot_platform::destroy_native_recording_border();
+    let _ = pinshot_platform::release_split_dock_work_area();
+    let _ = pinshot_platform::restore_fitted_external_window();
+    if let Some(st) = app.try_state::<AppState>() {
+        st.finalize_active_media_on_exit();
+        st.flush_pending_persistence();
+    }
 }
 
 fn format_diagnostics_report(state: &AppState) -> String {

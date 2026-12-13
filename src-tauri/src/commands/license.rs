@@ -2299,7 +2299,7 @@ pub async fn mark_fwpt_feedback_read(
 ) -> Result<(), String> {
     let session = ensure_fresh_access_token(&app).await?;
     let client = build_http_client(12)?;
-    let _ = client
+    let resp = client
         .post(format!("{FEEDBACK_API_BASE}/mark-read"))
         .bearer_auth(&session.access_token)
         .json(&serde_json::json!({
@@ -2309,6 +2309,21 @@ pub async fn mark_fwpt_feedback_read(
         .send()
         .await
         .map_err(|e| format!("标记已读失败 ({e})"))?;
+    let status = resp.status();
+    let val: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+    // Only report success when the server actually recorded it; otherwise the UI would clear the
+    // unread badge locally while the official replies stay unread on the server.
+    let code_ok = val
+        .get("code")
+        .and_then(|v| v.as_str())
+        .is_none_or(|code| code == "00000");
+    if !status.is_success() || !code_ok {
+        let msg = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("标记已读失败，请确认登录状态后重试");
+        return Err(msg.to_string());
+    }
     Ok(())
 }
 

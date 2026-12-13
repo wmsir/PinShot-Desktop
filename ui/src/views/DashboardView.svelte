@@ -1205,7 +1205,12 @@
       const msg = await installAppUpdate();
       notify(msg || '更新已完成');
     } catch (err) {
-      notify(`自动更新失败（便携版可点击「去官网手动下载」）：${errText(err)}`);
+      const reason = errText(err);
+      notify(
+        reason.includes('便携版') || reason.includes('录制')
+          ? reason
+          : `自动更新失败（便携版可点击「去官网手动下载」）：${reason}`
+      );
     } finally {
       installingUpdate = false;
     }
