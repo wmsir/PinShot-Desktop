@@ -131,12 +131,3 @@ jobs:
 
       - name: Run Clippy strict lint
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # TEMPORARY (removed in the next commit): print the resolved lockfile so it can be committed.
-      - name: Print resolved Cargo.lock
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          echo "=====CARGO_LOCK_BEGIN====="
-          cat Cargo.lock
-          echo "=====CARGO_LOCK_END====="
