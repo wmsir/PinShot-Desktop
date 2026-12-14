@@ -378,12 +378,9 @@ pub async fn update_storage_locations(
 
             st.set_storage_writer_paths(&new_images, &new_clipboard);
 
-            if let Ok(hist) = st.history.lock() {
-                st.persist_history(&hist);
-            }
-            if let Ok(entries) = st.clipboard_entries.lock() {
-                st.persist_clipboard_entries(&entries);
-            }
+            // Rewrite both lists at their new locations right away.
+            st.persist_history();
+            st.persist_clipboard_entries();
             st.flush_pending_persistence();
 
             let _ = app_clone.emit("settings-updated", &updated_settings);

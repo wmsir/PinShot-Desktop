@@ -26,6 +26,7 @@ import {
   UNBIND_LIMIT_30D,
   YEARLY_PRICE_YUAN,
   YEAR_DURATION_DAYS,
+  LicenseLedgerStore,
   computeEffectiveStatus,
   createLicenseServer,
   ed25519KeysFromSeed,
@@ -2421,5 +2422,61 @@ test('v1.8.4 security: unconfigured Huawei IAP verifier rejects with 503 and mer
     assert.equal(srv.app.store.getById(primaryLicId).activeDevices.length, 0);
   } finally {
     await srv.close();
+  }
+});
+
+test('ledger: touch() coalesces heartbeat writes, flushPending() persists them, orders indexed by account', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pinshot-ledger-touch-'));
+  const storePath = path.join(dir, 'licenses.json');
+  try {
+    const store = new LicenseLedgerStore(storePath, () => 1_765_000_000_000, { deferredSaveMs: 60_000 });
+    const record = {
+      licenseId: 'lic_touch_1',
+      tier: 'pro_lifetime',
+      status: 'active',
+      codeHash: 'hash_touch_1',
+      activeDevices: [{ deviceIdHash: 'a'.repeat(64), deviceIdMasked: 'dev***1', lastSeenAt: 1 }],
+      updatedAt: 1,
+    };
+    store.upsert(record);
+    const writtenAfterUpsert = fs.readFileSync(storePath, 'utf8');
+
+    // Heartbeat-style bookkeeping: memory updated, disk untouched until flush.
+    record.activeDevices[0].lastSeenAt = 42;
+    store.touch(record);
+    assert.equal(store.hasPendingSave(), true);
+    assert.equal(fs.readFileSync(storePath, 'utf8'), writtenAfterUpsert);
+
+    store.flushPending();
+    assert.equal(store.hasPendingSave(), false);
+    const reloaded = new LicenseLedgerStore(storePath);
+    assert.equal(reloaded.getById('lic_touch_1').activeDevices[0].lastSeenAt, 42);
+
+    // A full save (any grant/revoke) also covers held-back bookkeeping and cancels the timer.
+    record.activeDevices[0].lastSeenAt = 43;
+    store.touch(record);
+    store.upsertOrder({ orderId: 'ord_a1', accountId: 'acct_a', createdAt: 10, status: 'pending' });
+    assert.equal(store.hasPendingSave(), false);
+    assert.equal(new LicenseLedgerStore(storePath).getById('lic_touch_1').activeDevices[0].lastSeenAt, 43);
+
+    // Per-account order index: new, moved and reloaded orders.
+    store.upsertOrder({ orderId: 'ord_a2', accountId: 'acct_a', createdAt: 20, status: 'pending' });
+    store.upsertOrder({ orderId: 'ord_b1', accountId: 'acct_b', createdAt: 15, status: 'pending' });
+    assert.deepEqual(store.listOrdersByAccountId('acct_a').map((o) => o.orderId), ['ord_a2', 'ord_a1']);
+    store.upsertOrder({ orderId: 'ord_b1', accountId: 'acct_a', createdAt: 15, status: 'paid' });
+    assert.deepEqual(store.listOrdersByAccountId('acct_a').map((o) => o.orderId), ['ord_a2', 'ord_b1', 'ord_a1']);
+    assert.deepEqual(store.listOrdersByAccountId('acct_b'), []);
+    const inPlace = store.getOrderById('ord_a2');
+    inPlace.accountId = 'acct_c';
+    store.setOrder(inPlace);
+    assert.deepEqual(store.listOrdersByAccountId('acct_a').map((o) => o.orderId), ['ord_b1', 'ord_a1']);
+    assert.deepEqual(store.listOrdersByAccountId('acct_c').map((o) => o.orderId), ['ord_a2']);
+    store.saveAtomic();
+    const reloadedOrders = new LicenseLedgerStore(storePath);
+    assert.deepEqual(reloadedOrders.listOrdersByAccountId('acct_a').map((o) => o.orderId), ['ord_b1', 'ord_a1']);
+    assert.deepEqual(reloadedOrders.listOrdersByAccountId('acct_c').map((o) => o.orderId), ['ord_a2']);
+    assert.deepEqual(reloadedOrders.listOrdersByAccountId(''), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

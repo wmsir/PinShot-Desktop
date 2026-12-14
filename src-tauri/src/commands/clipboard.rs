@@ -12,9 +12,9 @@ use pinshot_core::{
     VaultRestoreResult, CLIPBOARD_PREVIEW_CHARS, MAX_CLIPBOARD_TEXT_CHARS,
 };
 use pinshot_platform::{
-    active_foreground_app_info, clipboard_change_token, copy_rgba_to_clipboard,
-    copy_text_to_clipboard, now_epoch_ms, read_clipboard_payload, render_text_card_rgba,
-    ClipboardPayload,
+    active_foreground_app_info, clipboard_change_token, clipboard_content_is_concealed,
+    copy_rgba_to_clipboard, copy_text_to_clipboard, now_epoch_ms, read_clipboard_payload,
+    render_text_card_rgba, ClipboardPayload,
 };
 use std::fs;
 use std::sync::atomic::Ordering;
@@ -164,6 +164,11 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
                     let (source_app, source_title) =
                         active_foreground_app_info().unwrap_or_default();
                     if is_ignored_clipboard_source(&source_app, &source_title, &ignored_apps) {
+                        return;
+                    }
+                    // Password managers mark copied secrets as concealed even when another app is
+                    // in front (auto-type, quick-access popups), so the app-name rule alone misses them.
+                    if clipboard_content_is_concealed() {
                         return;
                     }
 
@@ -520,7 +525,7 @@ pub async fn copy_clipboard_entry(
             item.copy_count = item.copy_count.saturating_add(1);
             let cloned = item.clone();
             guard.insert(0, item);
-            state.persist_clipboard_entries(&guard);
+            state.persist_clipboard_entries();
             cloned
         } else {
             entry
@@ -762,7 +767,7 @@ pub fn toggle_clipboard_entry_pinned(
         item.expires_at =
             sensitive_burn_deadline(item.is_sensitive, item.pinned, burn_secs, now_epoch_ms());
         let cloned = item.clone();
-        state.persist_clipboard_entries(&guard);
+        state.persist_clipboard_entries();
         cloned
     };
     let _ = app.emit("clipboard-updated", true);
@@ -824,7 +829,7 @@ pub fn update_clipboard_entry_note(
         }
         item.updated_at = now_epoch_ms();
         let cloned = item.clone();
-        state.persist_clipboard_entries(&guard);
+        state.persist_clipboard_entries();
         cloned
     };
     let _ = app.emit("clipboard-updated", true);
@@ -864,7 +869,7 @@ pub fn delete_clipboard_entry(
             .iter()
             .position(|e| e.id == entry_id)
             .map(|pos| guard.remove(pos));
-        state.persist_clipboard_entries(&guard);
+        state.persist_clipboard_entries();
         removed.and_then(|e| e.image_path)
     };
     if let Ok(mut q) = state.clipboard_queue.lock() {
@@ -910,7 +915,7 @@ pub fn clear_clipboard_entries(
             }
         }
         *guard = kept;
-        state.persist_clipboard_entries(&guard);
+        state.persist_clipboard_entries();
         (count, paths, ids)
     };
     let surviving_ids: std::collections::HashSet<String> = state
@@ -921,12 +926,20 @@ pub fn clear_clipboard_entries(
     if let Ok(mut q) = state.clipboard_queue.lock() {
         q.retain(|id| surviving_ids.contains(id));
     }
-    for p in removed_paths {
-        let _ = fs::remove_file(p);
-    }
-    for id in removed_ids {
-        state.remove_cached_thumbnail(&id);
-    }
+    // Up to 1000 image files may go; delete them off the UI thread (this command is sync).
+    let app_bg = app.clone();
+    let _ = thread::Builder::new()
+        .name("pinshot-clipboard-clear".to_string())
+        .spawn(move || {
+            for p in removed_paths {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(st) = app_bg.try_state::<AppState>() {
+                for id in removed_ids {
+                    st.remove_cached_thumbnail(&id);
+                }
+            }
+        });
     let _ = app.emit("clipboard-updated", true);
     Ok(removed_count)
 }

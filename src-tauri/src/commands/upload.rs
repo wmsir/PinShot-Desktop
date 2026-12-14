@@ -1316,8 +1316,7 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
             for entry in remote_entries {
                 let _ = upsert_clipboard_entry(&mut guard, entry, max_items);
             }
-            let snap = guard.clone();
-            st.persist_clipboard_entries(&snap);
+            st.persist_clipboard_entries();
         }
         st.flush_pending_persistence();
     })

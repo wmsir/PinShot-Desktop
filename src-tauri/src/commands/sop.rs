@@ -397,8 +397,11 @@ pub async fn start_sop_recording(
     Ok(init_state)
 }
 
+/// Polled by its HUD a few times a second; async so the poll never queues on the UI thread.
 #[tauri::command]
-pub fn get_sop_recording_state(state: State<'_, AppState>) -> Result<SopRecorderState, String> {
+pub async fn get_sop_recording_state(
+    state: State<'_, AppState>,
+) -> Result<SopRecorderState, String> {
     let guard = state
         .sop_recorder
         .lock()

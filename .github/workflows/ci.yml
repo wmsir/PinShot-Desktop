@@ -6,9 +6,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # Also run as a gate by release.yml, so a tag whose Windows/macOS/Linux clippy or tests fail
+  # never gets published or offered through the updater.
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # github.workflow is the caller's name when run from release.yml, so a release gate never
+  # cancels (or is cancelled by) an ordinary push run on the same ref.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

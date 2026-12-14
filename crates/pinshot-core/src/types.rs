@@ -2002,6 +2002,29 @@ pub struct CaptureHistoryItem {
     pub thumbnail_path: Option<String>,
 }
 
+impl CaptureHistoryItem {
+    /// Copy for list views and search results. Leaves out `ocr_full_text` (up to 4000 chars per
+    /// item), which only backend search reads, so a full 1000-item history crosses IPC as a few
+    /// hundred KB instead of several MB on every refresh.
+    pub fn list_view(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            frame_id: self.frame_id.clone(),
+            file_path: self.file_path.clone(),
+            title: self.title.clone(),
+            kind: self.kind,
+            width: self.width,
+            height: self.height,
+            created_at: self.created_at,
+            file_size_bytes: self.file_size_bytes,
+            ocr_preview: self.ocr_preview.clone(),
+            ocr_full_text: String::new(),
+            ocr_indexed: self.ocr_indexed,
+            thumbnail_path: self.thumbnail_path.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistorySearchHit {
@@ -2956,5 +2979,31 @@ mod tests {
             serde_json::to_string(&HotkeyAction::ToggleSplitDock).unwrap(),
             "\"toggle_split_dock\""
         );
+    }
+
+    #[test]
+    fn history_list_view_drops_only_ocr_full_text() {
+        let item = CaptureHistoryItem {
+            id: "hist_9".to_string(),
+            frame_id: "frame_9".to_string(),
+            file_path: "/tmp/b.png".to_string(),
+            title: "会议纪要".to_string(),
+            kind: CaptureHistoryKind::LongScreenshot,
+            width: 1200,
+            height: 4000,
+            created_at: 1_765_000_000_123,
+            file_size_bytes: 2048,
+            ocr_preview: "第一段".to_string(),
+            ocr_full_text: "第一段……很长的全文".repeat(200),
+            ocr_indexed: true,
+            thumbnail_path: Some("/tmp/b.jpg".to_string()),
+        };
+        let view = item.list_view();
+        assert!(view.ocr_full_text.is_empty());
+        let expected = CaptureHistoryItem {
+            ocr_full_text: String::new(),
+            ..item
+        };
+        assert_eq!(view, expected);
     }
 }

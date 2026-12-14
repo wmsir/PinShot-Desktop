@@ -226,6 +226,24 @@ pub fn clipboard_change_token() -> Option<u64> {
     Some(u64::from(seq))
 }
 
+/// Returns `true` when the clipboard carries a "do not record" marker format set by password
+/// managers. Only checks format availability, so the clipboard is never opened or locked.
+pub fn clipboard_content_is_concealed() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        #[link_name = "IsClipboardFormatAvailable"]
+        fn pinshot_is_clipboard_format_available(format: u32) -> i32;
+    }
+    let markers = [
+        w!("ExcludeClipboardContentFromMonitorProcessing"),
+        w!("Clipboard Viewer Ignore"),
+    ];
+    markers.iter().any(|name| {
+        let fmt = unsafe { RegisterClipboardFormatW(*name) };
+        fmt != 0 && unsafe { pinshot_is_clipboard_format_available(fmt) } != 0
+    })
+}
+
 /// Polls whether the primary mouse button (`VK_LBUTTON`) is currently depressed without
 /// installing a global WH_MOUSE_LL hook.
 pub fn is_primary_mouse_button_down() -> bool {
