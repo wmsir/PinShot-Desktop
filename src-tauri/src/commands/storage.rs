@@ -35,16 +35,49 @@ fn dir_size_and_file_count(dir: &Path, max_depth: usize) -> (u64, u32) {
     (total_bytes, total_files)
 }
 
-fn migrate_managed_subdir_files(src_dir: &Path, dst_dir: &Path) {
-    if src_dir == dst_dir || !src_dir.is_dir() {
-        return;
+/// Moves one managed file without ever leaving a truncated copy behind: a rename when both
+/// directories are on the same volume, otherwise copy to a temp name, check the size, then
+/// rename into place and delete the source. Returns `true` when the file now lives only at `dst`.
+fn move_file_safely(src: &Path, dst: &Path) -> bool {
+    let Ok(src_len) = fs::metadata(src).map(|m| m.len()) else {
+        return false;
+    };
+    if let Ok(dst_meta) = fs::metadata(dst) {
+        // Same name already in the target (e.g. an earlier, interrupted move). Only treat it as
+        // done when it is a complete copy; otherwise keep the source where it is.
+        if dst_meta.is_file() && dst_meta.len() == src_len {
+            let _ = fs::remove_file(src);
+            return true;
+        }
+        return false;
     }
-    if fs::create_dir_all(dst_dir).is_err() {
-        return;
+    if fs::rename(src, dst).is_ok() {
+        return true;
+    }
+    let Some(fname) = dst.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let tmp = dst.with_file_name(format!(".{fname}.pinshot-move.tmp"));
+    let copied = fs::copy(src, &tmp).is_ok_and(|n| n == src_len);
+    if !copied || fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    let _ = fs::remove_file(src);
+    true
+}
+
+/// Moves PinShot-managed files from `src_dir` to `dst_dir`. Returns `(moved, failed)`.
+fn migrate_managed_subdir_files(src_dir: &Path, dst_dir: &Path) -> (u32, u32) {
+    if src_dir == dst_dir || !src_dir.is_dir() {
+        return (0, 0);
     }
     let Ok(entries) = fs::read_dir(src_dir) else {
-        return;
+        return (0, 0);
     };
+    let mut moved = 0u32;
+    let mut failed = 0u32;
+    let mut dir_ready = false;
     for entry in entries.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -56,14 +89,28 @@ fn migrate_managed_subdir_files(src_dir: &Path, dst_dir: &Path) {
         if !is_pinshot_managed_cache_filename(fname) {
             continue;
         }
-        let dst = dst_dir.join(fname);
-        if !dst.exists() && fs::copy(&src, &dst).is_ok() {
-            let _ = fs::remove_file(&src);
+        if !dir_ready {
+            if fs::create_dir_all(dst_dir).is_err() {
+                failed = failed.saturating_add(1);
+                continue;
+            }
+            dir_ready = true;
+        }
+        if move_file_safely(&src, &dst_dir.join(fname)) {
+            moved = moved.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
         }
     }
+    (moved, failed)
 }
 
+/// Points a record at the copy in `new_dir`, but only when the file really left its old place;
+/// a file that could not be moved keeps its original (still valid) path.
 fn rewrite_path_into_dir(old_path: &str, new_dir: &Path) -> Option<String> {
+    if Path::new(old_path).is_file() {
+        return None;
+    }
     let fname = crate::state::extract_cross_platform_file_name(old_path)?;
     let candidate = new_dir.join(fname);
     if candidate.is_file() {
@@ -173,14 +220,29 @@ pub async fn update_storage_locations(
             let old_videos = st.effective_videos_dir();
             let old_clipboard = st.effective_clipboard_dir();
 
+            let mut moved_total = 0u32;
+            let mut failed_total = 0u32;
+            let mut tally = |(m, f): (u32, u32)| {
+                moved_total = moved_total.saturating_add(m);
+                failed_total = failed_total.saturating_add(f);
+            };
             if do_migrate {
                 if new_images != old_images {
                     let new_captures = new_images.join("captures");
                     let new_gifs = new_images.join("gifs");
                     let new_thumbs = new_images.join("thumbs");
-                    migrate_managed_subdir_files(&old_images.join("captures"), &new_captures);
-                    migrate_managed_subdir_files(&old_images.join("gifs"), &new_gifs);
-                    migrate_managed_subdir_files(&old_images.join("thumbs"), &new_thumbs);
+                    tally(migrate_managed_subdir_files(
+                        &old_images.join("captures"),
+                        &new_captures,
+                    ));
+                    tally(migrate_managed_subdir_files(
+                        &old_images.join("gifs"),
+                        &new_gifs,
+                    ));
+                    tally(migrate_managed_subdir_files(
+                        &old_images.join("thumbs"),
+                        &new_thumbs,
+                    ));
 
                     if let Ok(mut history) = st.history.lock() {
                         for item in history.iter_mut() {
@@ -209,8 +271,14 @@ pub async fn update_storage_locations(
                 if new_videos != old_videos {
                     let new_recordings = new_videos.join("recordings");
                     let new_covers = new_videos.join("covers");
-                    migrate_managed_subdir_files(&old_videos.join("recordings"), &new_recordings);
-                    migrate_managed_subdir_files(&old_videos.join("covers"), &new_covers);
+                    tally(migrate_managed_subdir_files(
+                        &old_videos.join("recordings"),
+                        &new_recordings,
+                    ));
+                    tally(migrate_managed_subdir_files(
+                        &old_videos.join("covers"),
+                        &new_covers,
+                    ));
 
                     if let Ok(mut history) = st.history.lock() {
                         for item in history.iter_mut() {
@@ -235,7 +303,10 @@ pub async fn update_storage_locations(
 
                 if new_clipboard != old_clipboard {
                     let new_cb_images = new_clipboard.join("images");
-                    migrate_managed_subdir_files(&old_clipboard.join("images"), &new_cb_images);
+                    tally(migrate_managed_subdir_files(
+                        &old_clipboard.join("images"),
+                        &new_cb_images,
+                    ));
 
                     if let Ok(mut entries) = st.clipboard_entries.lock() {
                         for entry in entries.iter_mut() {
@@ -318,6 +389,18 @@ pub async fn update_storage_locations(
             let _ = app_clone.emit("settings-updated", &updated_settings);
             let _ = app_clone.emit("history-updated", true);
             let _ = app_clone.emit("clipboard-updated", true);
+
+            if failed_total > 0 {
+                crate::windows::show_action_result_toast(
+                    &app_clone,
+                    &st,
+                    "部分文件未能迁移",
+                    &format!(
+                        "已移动 {moved_total} 个，{failed_total} 个仍留在原目录（记录仍指向原位置，可稍后重试）"
+                    ),
+                    "warning",
+                );
+            }
 
             Ok(build_storage_overview(&st))
         })

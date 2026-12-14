@@ -1035,6 +1035,9 @@ pub async fn sync_storage_to_cloud_nas(
     let mut clipboard_entries_synced = 0u32;
     let mut clipboard_images_uploaded = 0u32;
     let mut bytes_transferred = 0u64;
+    // A failed upload stops the batch, but the manifest is still saved below so the files that
+    // did reach the remote are not uploaded again on the next attempt.
+    let mut sync_err: Option<String> = None;
 
     if do_images {
         for (id, kind, path) in &history_snapshot {
@@ -1068,14 +1071,19 @@ pub async fn sync_storage_to_cloud_nas(
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{id}.{default_ext}"));
-            put_bytes_to_remote(&client, &cfg, &secret, sub_prefix, &fname, mime, &bytes).await?;
+            if let Err(e) =
+                put_bytes_to_remote(&client, &cfg, &secret, sub_prefix, &fname, mime, &bytes).await
+            {
+                sync_err = Some(e);
+                break;
+            }
             manifest.insert(key);
             images_uploaded = images_uploaded.saturating_add(1);
             bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
         }
     }
 
-    if do_videos && cfg.provider != ImageUploadProvider::CustomHttp {
+    if sync_err.is_none() && do_videos && cfg.provider != ImageUploadProvider::CustomHttp {
         for (id, kind, path) in &history_snapshot {
             if *kind != CaptureHistoryKind::Recording {
                 continue;
@@ -1106,7 +1114,7 @@ pub async fn sync_storage_to_cloud_nas(
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{id}.mp4"));
-            put_bytes_to_remote(
+            if let Err(e) = put_bytes_to_remote(
                 &client,
                 &cfg,
                 &secret,
@@ -1115,14 +1123,18 @@ pub async fn sync_storage_to_cloud_nas(
                 "video/mp4",
                 &bytes,
             )
-            .await?;
+            .await
+            {
+                sync_err = Some(e);
+                break;
+            }
             manifest.insert(key);
             videos_uploaded = videos_uploaded.saturating_add(1);
             bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
         }
     }
 
-    if do_clipboard && cfg.provider != ImageUploadProvider::CustomHttp {
+    if sync_err.is_none() && do_clipboard && cfg.provider != ImageUploadProvider::CustomHttp {
         let mut portable_entries: Vec<ClipboardEntry> =
             Vec::with_capacity(clipboard_snapshot.len());
         for (mut entry, resolved_img) in clipboard_snapshot {
@@ -1140,7 +1152,7 @@ pub async fn sync_storage_to_cloud_nas(
                             tauri::async_runtime::spawn_blocking(move || fs::read(&p_clone)).await
                         {
                             if !bytes.is_empty() {
-                                put_bytes_to_remote(
+                                if let Err(e) = put_bytes_to_remote(
                                     &client,
                                     &cfg,
                                     &secret,
@@ -1149,7 +1161,11 @@ pub async fn sync_storage_to_cloud_nas(
                                     "image/png",
                                     &bytes,
                                 )
-                                .await?;
+                                .await
+                                {
+                                    sync_err = Some(e);
+                                    break;
+                                }
                                 manifest.insert(key);
                                 clipboard_images_uploaded =
                                     clipboard_images_uploaded.saturating_add(1);
@@ -1165,20 +1181,29 @@ pub async fn sync_storage_to_cloud_nas(
             portable_entries.push(entry);
         }
 
-        let json_bytes = serde_json::to_vec_pretty(&portable_entries)
-            .map_err(|e| format!("序列化剪贴板数据失败: {e}"))?;
-        put_bytes_to_remote(
-            &client,
-            &cfg,
-            &secret,
-            "clipboard",
-            "clipboard.json",
-            "application/json",
-            &json_bytes,
-        )
-        .await?;
-        clipboard_entries_synced = portable_entries.len() as u32;
-        bytes_transferred = bytes_transferred.saturating_add(json_bytes.len() as u64);
+        if sync_err.is_none() {
+            match serde_json::to_vec_pretty(&portable_entries) {
+                Err(e) => sync_err = Some(format!("序列化剪贴板数据失败: {e}")),
+                Ok(json_bytes) => match put_bytes_to_remote(
+                    &client,
+                    &cfg,
+                    &secret,
+                    "clipboard",
+                    "clipboard.json",
+                    "application/json",
+                    &json_bytes,
+                )
+                .await
+                {
+                    Err(e) => sync_err = Some(e),
+                    Ok(_) => {
+                        clipboard_entries_synced = portable_entries.len() as u32;
+                        bytes_transferred =
+                            bytes_transferred.saturating_add(json_bytes.len() as u64);
+                    }
+                },
+            }
+        }
     }
 
     let root_save = root.clone();
@@ -1186,6 +1211,15 @@ pub async fn sync_storage_to_cloud_nas(
         save_sync_manifest(&root_save, &manifest);
     })
     .await;
+
+    if let Some(err) = sync_err {
+        let done = images_uploaded + videos_uploaded + clipboard_images_uploaded;
+        return Err(if done > 0 {
+            format!("{err}（本次已传完的 {done} 个文件已记录，下次同步会从中断处继续）")
+        } else {
+            err
+        });
+    }
 
     let message = format!(
         "同步完成：图片/GIF {images_uploaded} 个，视频 {videos_uploaded} 个，剪贴板 {clipboard_entries_synced} 条（含图片 {clipboard_images_uploaded} 张）"
@@ -1317,8 +1351,26 @@ async fn finish_overlay_upload(
     windows::hide_overlay_window(&app);
 
     let frame_arc = Arc::new(frame);
+    let (saves_history, success_toast) = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| (s.auto_save_to_history, s.show_corner_toast))
+        .unwrap_or((true, true));
     match upload_rgba_with_active_config(&app, &frame_arc, "Shot").await {
         Ok(result) => {
+            // The overlay that started the upload is already gone, so report the result here
+            // even while the main window is open (failures below are always shown).
+            if success_toast {
+                let st = app.state::<AppState>();
+                windows::show_action_result_toast(
+                    &app,
+                    &st,
+                    "已上传云端并复制链接",
+                    &result.formatted_link,
+                    "success",
+                );
+            }
             spawn_post_capture_housekeeping(
                 app,
                 frame_arc,
@@ -1326,16 +1378,21 @@ async fn finish_overlay_upload(
                 CaptureHistoryKind::Screenshot,
                 String::new(),
                 None,
-                Some((
-                    "已上传云端并复制链接".to_string(),
-                    result.formatted_link.clone(),
-                    "success".to_string(),
-                )),
+                None,
                 false,
             );
             Ok(result)
         }
         Err(err) => {
+            {
+                let st = app.state::<AppState>();
+                let title = if saves_history {
+                    "云端上传失败（截图已保存到历史记录）"
+                } else {
+                    "云端上传失败（截图未保存，可重新截图）"
+                };
+                windows::show_action_result_toast(&app, &st, title, &err, "warning");
+            }
             spawn_post_capture_housekeeping(
                 app,
                 frame_arc,
@@ -1343,11 +1400,7 @@ async fn finish_overlay_upload(
                 CaptureHistoryKind::Screenshot,
                 String::new(),
                 None,
-                Some((
-                    "云端上传失败（截图已保存到历史记录）".to_string(),
-                    err.clone(),
-                    "warning".to_string(),
-                )),
+                None,
                 false,
             );
             Err(err)

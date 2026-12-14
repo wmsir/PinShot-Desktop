@@ -287,6 +287,13 @@ pub async fn update_hotkey_binding(
     Ok(updated)
 }
 
+/// Releases (or restores) PinShot's global shortcuts while the settings page records a new one.
+#[tauri::command]
+pub async fn suspend_global_hotkeys(app: AppHandle, suspend: bool) -> Result<(), String> {
+    crate::set_global_hotkeys_suspended(&app, suspend);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn rebind_hotkeys(
     app: AppHandle,

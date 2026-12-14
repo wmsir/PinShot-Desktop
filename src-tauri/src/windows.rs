@@ -1760,12 +1760,37 @@ pub fn maybe_show_tray_toast(
         .lock()
         .map(|s| s.show_corner_toast)
         .unwrap_or(true);
-    if !enabled || is_main_window_visible(app) {
+    // Warnings (a failed upload, sync or export) are shown even while the main window is open:
+    // the action usually ran from a hotkey, the tray or the capture overlay, where nothing else
+    // would tell the user it did not work.
+    if !enabled || (kind != "warning" && is_main_window_visible(app)) {
         return;
     }
     let payload = CornerToastPayload {
         title: title.to_string(),
         subtitle: subtitle.to_string(),
+        kind: kind.to_string(),
+    };
+    let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
+}
+
+/// Always shows a corner toast for the result of an action the user just started from a window
+/// that has already closed (e.g. "upload" in the capture overlay), regardless of whether the
+/// main window is visible or the passive-toast preference is off.
+pub fn show_action_result_toast(
+    app: &AppHandle,
+    state: &AppState,
+    title: &str,
+    subtitle: &str,
+    kind: &str,
+) {
+    #[cfg(target_os = "windows")]
+    if state.should_exclude_self_during_recording() {
+        return;
+    }
+    let payload = CornerToastPayload {
+        title: title.to_string(),
+        subtitle: subtitle.chars().take(120).collect(),
         kind: kind.to_string(),
     };
     let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);

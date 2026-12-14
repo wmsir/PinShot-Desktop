@@ -19,9 +19,54 @@ use tauri::{
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+/// Serializes every change to the OS-level shortcut registrations (rebind, suspend, resume).
+static HOTKEY_REGISTRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Bumped on every suspend/resume so a stale auto-resume timer never re-arms shortcuts early.
+static HOTKEY_SUSPEND_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// While the settings page records a new shortcut, PinShot's own global shortcuts are released
+/// so pressing an existing combination is captured as text instead of starting a screenshot.
+/// They come back on resume, or by themselves after this long if the page never resumes them.
+const HOTKEY_SUSPEND_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn set_global_hotkeys_suspended(app: &AppHandle, suspend: bool) {
+    use std::sync::atomic::Ordering;
+    let generation = HOTKEY_SUSPEND_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if !suspend {
+        let state = app.state::<AppState>();
+        rebind_global_shortcuts(app, &state);
+        return;
+    }
+    {
+        let _serial = HOTKEY_REGISTRATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = app.global_shortcut().unregister_all();
+    }
+    let app_timer = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(HOTKEY_SUSPEND_MAX).await;
+        if HOTKEY_SUSPEND_GENERATION
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let state = app_timer.state::<AppState>();
+            rebind_global_shortcuts(&app_timer, &state);
+        }
+    });
+}
+
 /// Dynamically unregisters old shortcuts and registers each enabled hotkey independently,
 /// recording per-key conflict status into both `AppSettings` and `AppState::hotkey_reports`.
 pub fn rebind_global_shortcuts(app: &AppHandle, state: &AppState) -> Vec<HotkeyRegistrationReport> {
+    let _serial = HOTKEY_REGISTRATION_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -107,6 +152,20 @@ pub fn apply_registered_hotkeys(app: &AppHandle, state: &AppState) -> Vec<Hotkey
         .unwrap_or_default()
 }
 
+/// Hotkey and tray actions have no window to show an error in, so a failure that would otherwise
+/// vanish (capture backend error, timeout, empty clipboard...) is reported as a corner toast.
+/// Busy repeats and Pro-gated actions (which already open the upgrade window) stay quiet.
+fn report_hotkey_failure<T>(app: &AppHandle, title: &str, result: Result<T, String>) {
+    let Err(err) = result else {
+        return;
+    };
+    if err.contains("正在准备截屏画面") || err.contains("Pro 专业版功能") {
+        return;
+    }
+    let state = app.state::<AppState>();
+    windows::show_action_result_toast(app, &state, title, &err, "warning");
+}
+
 /// Dispatches global hotkey & tray callbacks asynchronously onto `tauri::async_runtime`
 /// so the OS UI message pump never blocks or deadlocks on Windows WebView2.
 fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
@@ -125,16 +184,24 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
 
         match action {
             HotkeyAction::Capture => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::Standard),
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "截屏未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::Standard),
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::PinClipboard => {
-                let _ = commands::pin::pin_from_clipboard(app_owned.clone(), state).await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "没能贴出剪贴板内容",
+                    commands::pin::pin_from_clipboard(app_owned.clone(), state).await,
+                );
             }
             HotkeyAction::ScrollCapture => {
                 let is_scrolling = state.scroll_session.lock().is_ok_and(|g| g.is_some());
@@ -147,23 +214,31 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                     )
                     .await;
                 } else {
-                    let _ = commands::capture::start_capture(
-                        app_owned.clone(),
-                        state,
-                        Some(CaptureMode::Scroll),
-                        None,
-                    )
-                    .await;
+                    report_hotkey_failure(
+                        &app_owned,
+                        "截屏未能启动",
+                        commands::capture::start_capture(
+                            app_owned.clone(),
+                            state,
+                            Some(CaptureMode::Scroll),
+                            None,
+                        )
+                        .await,
+                    );
                 }
             }
             HotkeyAction::OcrCapture => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::Ocr),
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "截屏未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::Ocr),
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::RecordScreen => {
                 let is_recording = state
@@ -181,21 +256,29 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                         .unwrap_or_default();
                     match rec_mode {
                         RecordingMode::Fullscreen => {
-                            let _ = commands::media::start_screen_recording(
-                                app_owned.clone(),
-                                state,
-                                None,
-                            )
-                            .await;
+                            report_hotkey_failure(
+                                &app_owned,
+                                "录屏未能启动",
+                                commands::media::start_screen_recording(
+                                    app_owned.clone(),
+                                    state,
+                                    None,
+                                )
+                                .await,
+                            );
                         }
                         RecordingMode::Region => {
-                            let _ = commands::capture::start_capture(
-                                app_owned.clone(),
-                                state,
-                                Some(CaptureMode::RecordRegion),
-                                None,
-                            )
-                            .await;
+                            report_hotkey_failure(
+                                &app_owned,
+                                "截屏未能启动",
+                                commands::capture::start_capture(
+                                    app_owned.clone(),
+                                    state,
+                                    Some(CaptureMode::RecordRegion),
+                                    None,
+                                )
+                                .await,
+                            );
                         }
                     }
                 }
@@ -209,13 +292,17 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 if is_recording {
                     let _ = commands::media::stop_screen_recording(app_owned.clone(), state).await;
                 } else {
-                    let _ = commands::capture::start_capture(
-                        app_owned.clone(),
-                        state,
-                        Some(CaptureMode::RecordRegion),
-                        None,
-                    )
-                    .await;
+                    report_hotkey_failure(
+                        &app_owned,
+                        "截屏未能启动",
+                        commands::capture::start_capture(
+                            app_owned.clone(),
+                            state,
+                            Some(CaptureMode::RecordRegion),
+                            None,
+                        )
+                        .await,
+                    );
                 }
             }
             HotkeyAction::GifCapture => {
@@ -233,35 +320,47 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                         let _ = app_owned.emit("gif-bar-request-stop", true);
                     }
                 } else {
-                    let _ = commands::capture::start_capture(
-                        app_owned.clone(),
-                        state,
-                        Some(CaptureMode::GifRegion),
-                        None,
-                    )
-                    .await;
+                    report_hotkey_failure(
+                        &app_owned,
+                        "截屏未能启动",
+                        commands::capture::start_capture(
+                            app_owned.clone(),
+                            state,
+                            Some(CaptureMode::GifRegion),
+                            None,
+                        )
+                        .await,
+                    );
                 }
             }
             HotkeyAction::ToggleClickThrough => {
                 let _ = commands::pin::clear_all_pin_click_through(app_owned.clone(), state).await;
             }
             HotkeyAction::ColorPicker => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::Eyedropper),
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "截屏未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::Eyedropper),
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::QrScan => {
-                let _ = commands::capture::start_capture(
-                    app_owned.clone(),
-                    state,
-                    Some(CaptureMode::QrScan),
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "截屏未能启动",
+                    commands::capture::start_capture(
+                        app_owned.clone(),
+                        state,
+                        Some(CaptureMode::QrScan),
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::RepeatLastCapture => {
                 let _ =
@@ -1547,6 +1646,7 @@ pub fn run() {
             commands::settings::save_app_settings,
             commands::settings::update_hotkey_binding,
             commands::settings::rebind_hotkeys,
+            commands::settings::suspend_global_hotkeys,
             commands::settings::reset_default_hotkeys,
             commands::settings::get_hotkey_statuses,
             commands::settings::show_corner_toast,

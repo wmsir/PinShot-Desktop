@@ -328,6 +328,25 @@ pub async fn finish_scroll_capture(
     action: String,
     target_path: Option<String>,
 ) -> Result<CaptureActionResponse, String> {
+    let had_session = state.is_scroll_capture_active();
+    let result = finish_scroll_capture_inner(app.clone(), state, action, target_path).await;
+    if let Err(err) = &result {
+        // The scroll HUD is hidden before stitching starts, so without this the user would see
+        // the long screenshot silently vanish when stitching, saving or copying fails.
+        if had_session {
+            let st = app.state::<AppState>();
+            windows::show_action_result_toast(&app, &st, "长截图未完成", err, "warning");
+        }
+    }
+    result
+}
+
+async fn finish_scroll_capture_inner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    target_path: Option<String>,
+) -> Result<CaptureActionResponse, String> {
     let session = state
         .scroll_session
         .lock()

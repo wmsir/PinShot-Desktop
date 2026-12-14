@@ -727,19 +727,46 @@
     }
   }
 
+  // Settings saves are serialized and coalesced: the UI updates at once (so a second quick change
+  // builds on the first instead of reverting it), only the newest pending snapshot is sent after
+  // the in-flight save returns, and a stale response never overwrites a newer local change.
+  let settingsSaveRunning = false;
+  let queuedSettingsSave: AppSettings | null = null;
+  let lastSavedSettings: AppSettings | null = null;
+
   async function handleUpdateSettings(next: AppSettings): Promise<void> {
-    const autostartChanged = next.launchAtStartup !== settings.launchAtStartup;
+    if (!lastSavedSettings) lastSavedSettings = settings;
+    settings = next;
+    queuedSettingsSave = next;
+    if (settingsSaveRunning) return;
+    settingsSaveRunning = true;
     try {
-      if (autostartChanged) {
-        const actualAutostart = await setAutostartEnabled(next.launchAtStartup);
-        next = { ...next, launchAtStartup: actualAutostart };
+      while (queuedSettingsSave) {
+        let target: AppSettings = queuedSettingsSave;
+        queuedSettingsSave = null;
+        const before: AppSettings = lastSavedSettings ?? target;
+        try {
+          if (target.launchAtStartup !== before.launchAtStartup) {
+            const actualAutostart = await setAutostartEnabled(target.launchAtStartup);
+            target = { ...target, launchAtStartup: actualAutostart };
+          }
+          const saved = await saveAppSettings(target);
+          lastSavedSettings = saved;
+          if (!queuedSettingsSave) {
+            settings = saved;
+            applyThemePreference(saved.themeMode);
+            notify('设置已保存');
+          }
+        } catch (err) {
+          const fresh = await getAppSettings().catch(() => before);
+          lastSavedSettings = fresh;
+          if (!queuedSettingsSave) settings = fresh;
+          notify(`保存设置失败：${errText(err)}`);
+        }
       }
-      settings = await saveAppSettings(next);
-      applyThemePreference(settings.themeMode);
-      notify('设置已保存');
-    } catch (err) {
-      settings = await getAppSettings().catch(() => settings);
-      notify(`保存设置失败：${errText(err)}`);
+    } finally {
+      settingsSaveRunning = false;
+      lastSavedSettings = null;
     }
   }
 

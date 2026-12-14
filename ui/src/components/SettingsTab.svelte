@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
+  import { suspendGlobalHotkeys } from '../lib/api';
   import type { LegalDocTab } from '../lib/legalDocs';
   import { formatUpdateSummary } from '../lib/studioHelpers';
   import {
@@ -192,6 +193,17 @@
   let licenseServerUrlDraft = $state('');
   let lastSyncedLicenseServerUrl: string | null = null;
   let pendingLicenseServerUrl: string | null = null;
+
+  // Release PinShot's own global shortcuts while recording so pressing an existing combination
+  // (e.g. the capture hotkey) is captured into the field instead of starting a screenshot.
+  const isRecordingHotkey = $derived(editingHotkeyAction !== null);
+  $effect(() => {
+    if (!isRecordingHotkey) return;
+    void suspendGlobalHotkeys(true).catch(() => {});
+    return () => {
+      void suspendGlobalHotkeys(false).catch(() => {});
+    };
+  });
 
   $effect(() => {
     if (!editingHotkeyAction) return;

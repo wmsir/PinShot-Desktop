@@ -1488,6 +1488,12 @@ export async function rebindHotkeys(
   return invoke<HotkeyRegistrationReport[]>('rebind_hotkeys', { bindings });
 }
 
+/** Releases PinShot's own global shortcuts while a new one is being recorded (auto-restores after 60s). */
+export async function suspendGlobalHotkeys(suspend: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('suspend_global_hotkeys', { suspend });
+}
+
 export async function resetDefaultHotkeys(): Promise<HotkeyRegistrationReport[]> {
   if (!isTauriRuntime()) return [];
   return invoke<HotkeyRegistrationReport[]>('reset_default_hotkeys');
