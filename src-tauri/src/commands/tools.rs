@@ -1029,7 +1029,7 @@ pub async fn list_history(app: AppHandle) -> Result<Vec<CaptureHistoryItem>, Str
             .history
             .lock()
             .map_err(|_| "history lock poisoned".to_string())?;
-        Ok(guard.clone())
+        Ok(guard.iter().map(CaptureHistoryItem::list_view).collect())
     })
     .await
     .map_err(|e| format!("读取历史记录线程异常: {e}"))?
@@ -1062,7 +1062,7 @@ pub async fn clear_all_history(app: AppHandle) -> Result<u32, String> {
                 .lock()
                 .map_err(|_| "history lock poisoned".to_string())?;
             let removed: Vec<CaptureHistoryItem> = guard.drain(..).collect();
-            st.persist_history(&guard);
+            st.persist_history();
             removed
         };
         for item in &removed {
@@ -1481,7 +1481,7 @@ pub async fn search_history(
                 include_ocr_text,
             ) {
                 hits.push(HistorySearchHit {
-                    item,
+                    item: item.list_view(),
                     score,
                     snippet,
                 });

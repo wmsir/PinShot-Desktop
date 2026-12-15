@@ -581,33 +581,79 @@ pub enum BgOcrJob {
     },
 }
 
+/// Serializes the current contents of a persisted list. Called on the writer thread, so the
+/// (possibly large) JSON encoding never runs on the thread that changed the list.
+type JsonSnapshotFn = Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
 struct DebouncedWriterInner {
     path: Mutex<PathBuf>,
-    pending: Mutex<Option<Vec<u8>>>,
+    dirty: Mutex<bool>,
     write_lock: Mutex<()>,
     cv: Condvar,
     closed: AtomicBool,
+    snapshot: JsonSnapshotFn,
+}
+
+impl DebouncedWriterInner {
+    /// Clears the dirty flag and, if it was set, serializes the latest list state and writes it.
+    /// The flag is cleared *before* the snapshot, so a change made while encoding marks the file
+    /// dirty again and is written on the next pass instead of being lost.
+    fn write_if_dirty(&self) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_dirty = {
+            let mut dirty = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *dirty)
+        };
+        if !was_dirty {
+            return;
+        }
+        if let Some(bytes) = (self.snapshot)() {
+            let target = self.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            write_bytes_atomic(&target, &bytes);
+        }
+    }
 }
 
 /// Coalesces rapid JSON file rewrites (such as clipboard/history bursts) into a single atomic write
 /// after a 350ms quiet window, while supporting synchronous flush on exit, dynamic path switches, or tests.
+///
+/// Callers only mark the list dirty; the writer thread serializes the shared list once per burst.
+/// Before, every pin/note/delete encoded the whole list (up to 1000 clipboard entries) on the
+/// calling thread while holding the list lock, which for sync commands meant the UI thread.
+///
+/// Never call `flush_now` / `set_path` while holding the list's own mutex: the snapshot locks it.
 struct DebouncedJsonWriter {
     inner: Arc<DebouncedWriterInner>,
     started: AtomicBool,
 }
 
 impl DebouncedJsonWriter {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, snapshot: JsonSnapshotFn) -> Self {
         Self {
             inner: Arc::new(DebouncedWriterInner {
                 path: Mutex::new(path),
-                pending: Mutex::new(None),
+                dirty: Mutex::new(false),
                 write_lock: Mutex::new(()),
                 cv: Condvar::new(),
                 closed: AtomicBool::new(false),
+                snapshot,
             }),
             started: AtomicBool::new(false),
         }
+    }
+
+    /// Writer for a shared list persisted as a JSON array.
+    fn for_list<T>(path: PathBuf, list: Arc<Mutex<Vec<T>>>) -> Self
+    where
+        T: Serialize + Send + 'static,
+    {
+        Self::new(
+            path,
+            Box::new(move || {
+                let guard = list.lock().unwrap_or_else(|e| e.into_inner());
+                serde_json::to_vec(&*guard).ok()
+            }),
+        )
     }
 
     fn ensure_worker_started(&self) {
@@ -621,56 +667,32 @@ impl DebouncedJsonWriter {
                 .name("pinshot-json-writer".to_string())
                 .spawn(move || loop {
                     {
-                        let mut guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-                        while guard.is_none() && !inner.closed.load(Ordering::SeqCst) {
-                            guard = inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        let mut dirty = inner.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*dirty && !inner.closed.load(Ordering::SeqCst) {
+                            dirty = inner.cv.wait(dirty).unwrap_or_else(|e| e.into_inner());
                         }
-                        if guard.is_none() && inner.closed.load(Ordering::SeqCst) {
+                        if !*dirty && inner.closed.load(Ordering::SeqCst) {
                             break;
                         }
                     }
                     if !inner.closed.load(Ordering::SeqCst) {
                         thread::sleep(Duration::from_millis(350));
                     }
-                    let _write_guard = inner.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let payload = {
-                        let mut guard = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.take()
-                    };
-                    if let Some(bytes) = payload {
-                        let target = inner.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        write_bytes_atomic(&target, &bytes);
-                    }
+                    inner.write_if_dirty();
                 });
         }
     }
 
-    fn schedule(&self, bytes: Vec<u8>) {
+    /// Marks the list as changed; the writer thread persists it after the quiet window.
+    fn mark_dirty(&self) {
         self.ensure_worker_started();
-        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(bytes);
+        let mut dirty = self.inner.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        *dirty = true;
         self.inner.cv.notify_one();
     }
 
     fn flush_now(&self) {
-        let _write_guard = self
-            .inner
-            .write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let payload = {
-            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(bytes) = payload {
-            let target = self
-                .inner
-                .path
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            write_bytes_atomic(&target, &bytes);
-        }
+        self.inner.write_if_dirty();
     }
 
     fn set_path(&self, next_path: PathBuf) {
@@ -713,8 +735,10 @@ pub struct AppState {
     pub all_pins_hidden: Mutex<bool>,
     pub settings: Mutex<AppSettings>,
     pub privacy_consent: Mutex<PrivacyConsentState>,
-    pub history: Mutex<Vec<CaptureHistoryItem>>,
-    pub clipboard_entries: Mutex<Vec<ClipboardEntry>>,
+    /// Shared with `history_writer`, which serializes it off the caller's thread.
+    pub history: Arc<Mutex<Vec<CaptureHistoryItem>>>,
+    /// Shared with `clipboard_writer`, which serializes it off the caller's thread.
+    pub clipboard_entries: Arc<Mutex<Vec<ClipboardEntry>>>,
     pub clipboard_paused: AtomicBool,
     pub clipboard_queue_mode: AtomicBool,
     pub clipboard_queue: Mutex<Vec<String>>,
@@ -895,8 +919,12 @@ impl AppState {
             (None, 0)
         };
 
-        let history_writer = DebouncedJsonWriter::new(primary_history_path);
-        let clipboard_writer = DebouncedJsonWriter::new(primary_clipboard_path);
+        let history = Arc::new(Mutex::new(history));
+        let clipboard_entries = Arc::new(Mutex::new(clipboard_entries));
+        let history_writer =
+            DebouncedJsonWriter::for_list(primary_history_path, Arc::clone(&history));
+        let clipboard_writer =
+            DebouncedJsonWriter::for_list(primary_clipboard_path, Arc::clone(&clipboard_entries));
         let initial_split_dock = SplitDockState {
             edge: settings.split_dock_config.edge,
             width_logical: settings.split_dock_config.width_logical,
@@ -928,8 +956,8 @@ impl AppState {
             all_pins_hidden: Mutex::new(false),
             settings: Mutex::new(settings),
             privacy_consent: Mutex::new(privacy_consent),
-            history: Mutex::new(history),
-            clipboard_entries: Mutex::new(clipboard_entries),
+            history,
+            clipboard_entries,
             clipboard_paused: AtomicBool::new(false),
             clipboard_queue_mode: AtomicBool::new(false),
             clipboard_queue: Mutex::new(Vec::new()),
@@ -1243,10 +1271,10 @@ impl AppState {
         save_json_atomic(&self.app_data_dir.join("privacy.json"), consent);
     }
 
-    pub fn persist_history(&self, items: &[CaptureHistoryItem]) {
-        if let Ok(bytes) = serde_json::to_vec(items) {
-            self.history_writer.schedule(bytes);
-        }
+    /// Schedules `history.json` to be rewritten from the current `history` list. Cheap: the
+    /// JSON encoding happens later on the writer thread. Safe to call while holding the lock.
+    pub fn persist_history(&self) {
+        self.history_writer.mark_dirty();
     }
 
     /// Removes a history entry by ID, persists the updated list, deletes its disk image and
@@ -1260,7 +1288,7 @@ impl AppState {
                 return false;
             };
             let item = guard.remove(pos);
-            self.persist_history(&guard);
+            self.persist_history();
             item
         };
         self.delete_history_item_files(&removed);
@@ -1305,7 +1333,7 @@ impl AppState {
                 });
             *guard = kept;
             if !expired.is_empty() {
-                self.persist_history(&guard);
+                self.persist_history();
             }
             expired
         };
@@ -1315,10 +1343,11 @@ impl AppState {
         removed.len()
     }
 
-    pub fn persist_clipboard_entries(&self, entries: &[ClipboardEntry]) {
-        if let Ok(bytes) = serde_json::to_vec(entries) {
-            self.clipboard_writer.schedule(bytes);
-        }
+    /// Schedules `clipboard.json` to be rewritten from the current `clipboard_entries` list.
+    /// Cheap: the JSON encoding happens later on the writer thread. Safe to call while holding
+    /// the lock.
+    pub fn persist_clipboard_entries(&self) {
+        self.clipboard_writer.mark_dirty();
     }
 
     pub fn flush_pending_persistence(&self) {
@@ -1436,7 +1465,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
             let top = guard.first().cloned();
-            self.persist_clipboard_entries(&guard);
+            self.persist_clipboard_entries();
             (top, evicted)
         };
 
@@ -1560,7 +1589,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             let evicted = upsert_clipboard_entry(&mut guard, incoming, max_items);
             let top = guard.first().cloned();
-            self.persist_clipboard_entries(&guard);
+            self.persist_clipboard_entries();
             (top, evicted)
         };
 
@@ -1599,7 +1628,7 @@ impl AppState {
             return false;
         };
         item.ocr_text = trimmed;
-        self.persist_clipboard_entries(&guard);
+        self.persist_clipboard_entries();
         true
     }
 
@@ -1612,7 +1641,7 @@ impl AppState {
                 .unwrap_or_else(|e| e.into_inner());
             let removed = purge_expired_clipboard_entries(&mut guard, now);
             if !removed.is_empty() {
-                self.persist_clipboard_entries(&guard);
+                self.persist_clipboard_entries();
             }
             removed
         };
@@ -1702,7 +1731,7 @@ impl AppState {
                 self.remove_cached_thumbnail(&removed.id);
             }
         }
-        self.persist_history(&guard);
+        self.persist_history();
     }
 
     pub fn save_capture_to_history_if_enabled(
@@ -1770,7 +1799,7 @@ impl AppState {
         item.ocr_full_text = full;
         item.ocr_preview = preview;
         item.ocr_indexed = true;
-        self.persist_history(&guard);
+        self.persist_history();
         true
     }
 

@@ -1010,20 +1010,61 @@ class SlidingWindowRateLimiter {
  * Never writes raw plaintext license codes, raw device IDs, raw purchase tokens, or admin secrets to disk.
  */
 export class LicenseLedgerStore {
-  constructor(storePath, nowFn = () => Date.now()) {
+  /**
+   * @param {string} storePath
+   * @param {() => number} [nowFn]
+   * @param {{ deferredSaveMs?: number }} [options] deferredSaveMs: how long `touch()` may hold
+   *   bookkeeping-only changes (heartbeat lastSeenAt / device label) in memory before writing.
+   */
+  constructor(storePath, nowFn = () => Date.now(), options = {}) {
     this.storePath = path.resolve(storePath);
     this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.records = new Map(); // licenseId -> record
     this.codeHashIndex = new Map(); // codeHash -> licenseId
     this.orders = new Map(); // orderId -> order
+    this.ordersByAccount = new Map(); // accountId -> Set<orderId>
     this.huaweiPurchaseIndex = new Map(); // purchaseTokenHash -> licenseId
+    const deferredMs = Number(options?.deferredSaveMs);
+    this.deferredSaveMs = Number.isFinite(deferredMs) && deferredMs >= 0 ? deferredMs : 5000;
+    this._deferredSaveTimer = null;
     this.load();
+  }
+
+  _indexOrder(order, previous = null) {
+    const prevAccount = previous?.accountId || '';
+    const nextAccount = order?.accountId || '';
+    if (prevAccount && prevAccount !== nextAccount) {
+      const set = this.ordersByAccount.get(prevAccount);
+      if (set) {
+        set.delete(order.orderId);
+        if (set.size === 0) this.ordersByAccount.delete(prevAccount);
+      }
+    }
+    if (nextAccount) {
+      let set = this.ordersByAccount.get(nextAccount);
+      if (!set) {
+        set = new Set();
+        this.ordersByAccount.set(nextAccount, set);
+      }
+      set.add(order.orderId);
+    }
+  }
+
+  _indexRecord(record) {
+    this.records.set(record.licenseId, record);
+    if (record.codeHash) {
+      this.codeHashIndex.set(record.codeHash, record.licenseId);
+    }
+    if (record.huaweiPurchaseHash) {
+      this.huaweiPurchaseIndex.set(record.huaweiPurchaseHash, record.licenseId);
+    }
   }
 
   load() {
     this.records.clear();
     this.codeHashIndex.clear();
     this.orders.clear();
+    this.ordersByAccount.clear();
     this.huaweiPurchaseIndex.clear();
     if (!fs.existsSync(this.storePath)) {
       return;
@@ -1165,6 +1206,7 @@ export class LicenseLedgerStore {
         updatedAt: Number(ord.updatedAt || ord.createdAt || 0),
       };
       this.orders.set(normalizedOrder.orderId, normalizedOrder);
+      this._indexOrder(normalizedOrder);
     }
   }
 
@@ -1213,6 +1255,8 @@ export class LicenseLedgerStore {
   }
 
   saveAtomic() {
+    // A full write also covers anything `touch()` was holding back.
+    this._cancelDeferredSave();
     const dir = path.dirname(this.storePath);
     fs.mkdirSync(dir, { recursive: true });
     const nowMs = this.nowFn();
@@ -1283,15 +1327,56 @@ export class LicenseLedgerStore {
   }
 
   upsert(record) {
-    this.records.set(record.licenseId, record);
-    if (record.codeHash) {
-      this.codeHashIndex.set(record.codeHash, record.licenseId);
-    }
-    if (record.huaweiPurchaseHash) {
-      this.huaweiPurchaseIndex.set(record.huaweiPurchaseHash, record.licenseId);
-    }
+    this._indexRecord(record);
     this.saveAtomic();
     return record;
+  }
+
+  /**
+   * Stores a record whose change is bookkeeping only (heartbeat lastSeenAt, device label /
+   * platform) and coalesces the disk write. Every desktop and HarmonyOS client heartbeats, and
+   * each one used to rewrite (pretty-printed, synchronously) the whole ledger, blocking the event
+   * loop for every other request. Anything that grants, revokes or binds must still use
+   * `upsert()` so it is on disk before the response goes out.
+   */
+  touch(record) {
+    this._indexRecord(record);
+    this._scheduleDeferredSave();
+    return record;
+  }
+
+  hasPendingSave() {
+    return this._deferredSaveTimer !== null;
+  }
+
+  /** Writes changes held back by `touch()` now (server close, SIGTERM). */
+  flushPending() {
+    if (this._deferredSaveTimer !== null) {
+      this.saveAtomic();
+    }
+  }
+
+  _scheduleDeferredSave() {
+    if (this._deferredSaveTimer !== null) return;
+    this._deferredSaveTimer = setTimeout(() => {
+      this._deferredSaveTimer = null;
+      try {
+        this.saveAtomic();
+      } catch (err) {
+        console.error('[pinshot-license-server] deferred ledger save failed:', err?.message || err);
+        this._scheduleDeferredSave();
+      }
+    }, this.deferredSaveMs);
+    if (typeof this._deferredSaveTimer?.unref === 'function') {
+      this._deferredSaveTimer.unref();
+    }
+  }
+
+  _cancelDeferredSave() {
+    if (this._deferredSaveTimer !== null) {
+      clearTimeout(this._deferredSaveTimer);
+      this._deferredSaveTimer = null;
+    }
   }
 
   getOrderById(orderId) {
@@ -1301,14 +1386,28 @@ export class LicenseLedgerStore {
   listOrdersByAccountId(accountId, limit = 20) {
     const sub = String(accountId || '').trim();
     if (!sub) return [];
-    return Array.from(this.orders.values())
-      .filter((o) => o.accountId === sub)
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, limit);
+    const ids = this.ordersByAccount.get(sub);
+    if (!ids) return [];
+    const list = [];
+    for (const id of ids) {
+      const order = this.orders.get(id);
+      // Orders are sometimes edited in place (accountId bound after checkout) before upsertOrder;
+      // re-check so a stale index entry never leaks another account's order.
+      if (order && order.accountId === sub) list.push(order);
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
+  }
+
+  /** Puts an order in memory (and the per-account index) without writing; pair with saveAtomic(). */
+  setOrder(order) {
+    const previous = this.orders.get(order.orderId) || null;
+    this.orders.set(order.orderId, order);
+    this._indexOrder(order, previous === order ? null : previous);
+    return order;
   }
 
   upsertOrder(order) {
-    this.orders.set(order.orderId, order);
+    this.setOrder(order);
     this.saveAtomic();
     return order;
   }
@@ -1625,7 +1724,9 @@ export function createLicenseServer(options = {}) {
         .map((s) => s.trim())
         .filter(Boolean);
   const storePath = options.storePath || path.join(__dirname, 'data', 'licenses.json');
-  const store = new LicenseLedgerStore(storePath, nowFn);
+  const store = new LicenseLedgerStore(storePath, nowFn, {
+    deferredSaveMs: options.ledgerDeferredSaveMs ?? process.env.PINSHOT_LEDGER_DEFERRED_SAVE_MS,
+  });
 
   // Derive a deterministic AES-256-GCM key from the server private key so paid guest order
   // license codes can survive restarts for authorized polling without ever storing plaintext on disk.
@@ -1979,7 +2080,7 @@ export function createLicenseServer(options = {}) {
         order.updatedAt = nowMs;
 
         store.records.set(existingYearly.licenseId, existingYearly);
-        store.orders.set(order.orderId, order);
+        store.setOrder(order);
         store.saveAtomic();
 
         const safeOrder = sanitizeOrderForResponse(order, { includeLicenseCode: true });
@@ -2068,7 +2169,7 @@ export function createLicenseServer(options = {}) {
 
     store.records.set(record.licenseId, record);
     store.codeHashIndex.set(record.codeHash, record.licenseId);
-    store.orders.set(order.orderId, order);
+    store.setOrder(order);
     store.saveAtomic();
 
     const safeOrder = sanitizeOrderForResponse(order, { includeLicenseCode: true });
@@ -2181,7 +2282,7 @@ export function createLicenseServer(options = {}) {
         }
       }
     }
-    store.orders.set(order.orderId, order);
+    store.setOrder(order);
     store.saveAtomic();
 
     return {
@@ -3760,7 +3861,8 @@ export function createLicenseServer(options = {}) {
         if (deviceLabel) bound.deviceLabel = deviceLabel;
         if (platform) bound.platform = platform;
         record.updatedAt = nowMs;
-        store.upsert(record);
+        // Bookkeeping only (nothing granted or revoked): coalesce the ledger write.
+        store.touch(record);
 
         const leaseExpiresAt = computeLeaseExpiresAt(record, nowMs);
         const refreshedToken = signLicenseToken(
@@ -4973,6 +5075,8 @@ export function createLicenseServer(options = {}) {
 
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
+  // Heartbeat bookkeeping is written lazily; make sure it reaches disk when the server stops.
+  server.on('close', () => store.flushPending());
 
   return {
     server,
@@ -5029,6 +5133,21 @@ function runCli() {
     !keyOpts.privateKeyPem && !keyOpts.privateKeyPath && !keyOpts.seedHex && !keyOpts.seedB64;
 
   const app = createLicenseServer(keyOpts);
+  let shuttingDown = false;
+  const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[pinshot-license-server] ${signal} received, flushing ledger and closing`);
+    try {
+      app.store.flushPending();
+    } catch (err) {
+      console.error('[pinshot-license-server] ledger flush on shutdown failed:', err?.message || err);
+    }
+    app.server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
   app.server.listen(port, host, () => {
     console.log(
       `[pinshot-license-server] v${SERVER_VERSION} listening on http://${host}:${port} (records=${app.store.size()}, orders=${app.store.orderCount()}, pubkey=${app.publicKeyHex.slice(0, 16)}...)`

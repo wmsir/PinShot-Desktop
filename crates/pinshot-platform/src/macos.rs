@@ -21,6 +21,7 @@ extern "C" {
     fn pinshot_macos_is_primary_mouse_down() -> bool;
     fn pinshot_macos_activate_app() -> bool;
     fn pinshot_macos_clipboard_change_count() -> i64;
+    fn pinshot_macos_clipboard_is_concealed() -> bool;
     fn pinshot_macos_frontmost_app_name() -> *mut c_char;
     fn pinshot_macos_ocr_rgba_lang(
         rgba_bytes: *const u8,
@@ -78,6 +79,12 @@ pub fn activate_app_foreground() -> bool {
 pub fn clipboard_change_token() -> Option<u64> {
     let count = unsafe { pinshot_macos_clipboard_change_count() };
     u64::try_from(count).ok()
+}
+
+/// Returns `true` when the general pasteboard carries a concealed / transient marker type
+/// (nspasteboard.org conventions used by password managers and OTP tools).
+pub fn clipboard_content_is_concealed() -> bool {
+    unsafe { pinshot_macos_clipboard_is_concealed() }
 }
 
 /// Polls whether the primary mouse button is currently depressed via CoreGraphics without an event tap.

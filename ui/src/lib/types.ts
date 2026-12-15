@@ -1604,6 +1604,10 @@ export interface CaptureHistoryItem {
   createdAt: number;
   fileSizeBytes: number;
   ocrPreview: string;
+  /**
+   * Always empty in `listHistory()` / `searchHistory()` results: the full OCR text stays in the
+   * backend (search matches it there and returns a snippet) so list refreshes stay small.
+   */
   ocrFullText?: string;
   ocrIndexed?: boolean;
   thumbnailPath?: string;

@@ -1070,6 +1070,46 @@ pub fn apply_history_retention(app: &AppHandle) {
     }
 }
 
+/// Origins of PinShot's own webviews: Tauri v2 serves the UI from `tauri://localhost`
+/// (macOS / Linux) or `http(s)://tauri.localhost` (Windows), plus the Vite dev server in debug builds.
+fn is_app_webview_origin(origin: &str) -> bool {
+    let origin = origin.trim_end_matches('/');
+    if matches!(
+        origin,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    cfg!(debug_assertions)
+        && (origin.starts_with("http://localhost:") || origin.starts_with("http://127.0.0.1:"))
+}
+
+/// `Access-Control-Allow-Origin` for `pinshot://` responses (screenshots, clipboard images,
+/// recordings). Browsers attach `Origin` to every cross-origin script read, so:
+/// - no `Origin` header: a same-origin or no-cors load such as a plain `<img>`, whose bytes other
+///   origins cannot read anyway, so the permissive `*` stays;
+/// - one of PinShot's own webview origins: echoed back;
+/// - any other origin (for example a remote page opened in a webview): no header, so the browser
+///   refuses to hand it the user's screenshots.
+fn pinshot_cors_allow_origin(request_origin: Option<&str>) -> Option<String> {
+    match request_origin {
+        None => Some("*".to_string()),
+        Some(origin) if is_app_webview_origin(origin) => Some(origin.to_string()),
+        Some(_) => None,
+    }
+}
+
+fn apply_pinshot_cors(resp: &mut tauri::http::Response<Vec<u8>>, allow_origin: Option<&str>) {
+    use tauri::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, VARY};
+    use tauri::http::HeaderValue;
+    let headers = resp.headers_mut();
+    let _ = headers.remove(ACCESS_CONTROL_ALLOW_ORIGIN);
+    if let Some(value) = allow_origin.and_then(|o| HeaderValue::from_str(o).ok()) {
+        let _ = headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    let _ = headers.insert(VARY, HeaderValue::from_static("Origin"));
+}
+
 /// Resolves `/media/<id>` and `/frame/<id>` requests off the main UI thread (inside `spawn_blocking`).
 fn build_pinshot_protocol_response(
     app: &AppHandle,
@@ -1189,8 +1229,14 @@ pub fn run() {
         //   pinshot://localhost/frame/<id> | http://pinshot.localhost/frame/<id>
         //   pinshot://localhost/media/<id> | http://pinshot.localhost/media/<id>
         .register_asynchronous_uri_scheme_protocol("pinshot", |ctx, request, responder| {
+            let allow_origin = pinshot_cors_allow_origin(
+                request
+                    .headers()
+                    .get(tauri::http::header::ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+            );
             if request.method() == tauri::http::Method::OPTIONS {
-                let resp = tauri::http::Response::builder()
+                let mut resp = tauri::http::Response::builder()
                     .status(204)
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
@@ -1201,6 +1247,7 @@ pub fn run() {
                     )
                     .body(Vec::new())
                     .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                apply_pinshot_cors(&mut resp, allow_origin.as_deref());
                 responder.respond(resp);
                 return;
             }
@@ -1215,8 +1262,9 @@ pub fn run() {
             let app = ctx.app_handle().clone();
 
             tauri::async_runtime::spawn_blocking(move || {
-                let resp =
+                let mut resp =
                     build_pinshot_protocol_response(&app, &uri, range_hdr.as_deref(), head_only);
+                apply_pinshot_cors(&mut resp, allow_origin.as_deref());
                 responder.respond(resp);
             });
         })
@@ -1750,6 +1798,49 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinshot_protocol_cors_only_trusts_app_webviews() {
+        assert_eq!(pinshot_cors_allow_origin(None), Some("*".to_string()));
+        for origin in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://tauri.localhost/",
+        ] {
+            assert_eq!(
+                pinshot_cors_allow_origin(Some(origin)),
+                Some(origin.to_string()),
+                "{origin}"
+            );
+        }
+        for origin in [
+            "https://fwpt.cn",
+            "https://evil.example",
+            "null",
+            "http://tauri.localhost.evil.example",
+        ] {
+            assert_eq!(pinshot_cors_allow_origin(Some(origin)), None, "{origin}");
+        }
+
+        let mut resp = tauri::http::Response::builder()
+            .header("Access-Control-Allow-Origin", "*")
+            .body(Vec::new())
+            .expect("response");
+        apply_pinshot_cors(&mut resp, None);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+        assert_eq!(
+            resp.headers().get("vary").map(|v| v.as_bytes()),
+            Some(&b"Origin"[..])
+        );
+        apply_pinshot_cors(&mut resp, Some("tauri://localhost"));
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .map(|v| v.as_bytes()),
+            Some(&b"tauri://localhost"[..])
+        );
+    }
 
     #[test]
     fn extract_frame_id_supports_both_macos_scheme_and_windows_localhost() {

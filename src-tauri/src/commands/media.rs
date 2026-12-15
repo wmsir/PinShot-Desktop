@@ -302,8 +302,11 @@ pub async fn start_scroll_capture(
     Ok(progress)
 }
 
+/// Polled by its HUD a few times a second; async so the poll never queues on the UI thread.
 #[tauri::command]
-pub fn get_scroll_progress(state: State<'_, AppState>) -> Result<ScrollStitchProgress, String> {
+pub async fn get_scroll_progress(
+    state: State<'_, AppState>,
+) -> Result<ScrollStitchProgress, String> {
     let guard = state
         .scroll_session
         .lock()
@@ -1101,8 +1104,9 @@ pub fn pause_or_resume_recording(
     Ok(rs.clone())
 }
 
+/// Polled by its HUD a few times a second; async so the poll never queues on the UI thread.
 #[tauri::command]
-pub fn get_recording_state(state: State<'_, AppState>) -> Result<RecordingState, String> {
+pub async fn get_recording_state(state: State<'_, AppState>) -> Result<RecordingState, String> {
     let mut rs = state
         .recording_state
         .lock()

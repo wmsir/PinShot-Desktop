@@ -141,6 +141,12 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           fi
 
+  ci:
+    name: Full CI gate (clippy + tests on Windows / macOS / Linux)
+    # Runs alongside the installer builds; publishing waits for it, so a red CI leaves the
+    # release as an unpublished draft and latest.json is never updated.
+    uses: ./.github/workflows/ci.yml
+
   build-windows:
     name: Build Windows x64 (NSIS + MSI + Portable)
     needs: verify
@@ -359,7 +365,7 @@ jobs:
 
   publish-release:
     name: Generate latest.json, SHA256SUMS & Publish Release
-    needs: [verify, build-windows, build-macos]
+    needs: [verify, ci, build-windows, build-macos]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
