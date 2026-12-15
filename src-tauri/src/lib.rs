@@ -305,6 +305,24 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                     );
                 }
             }
+            HotkeyAction::RecordingMarker => {
+                let is_recording = state
+                    .video_recorder
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+                if is_recording {
+                    let _ = commands::media::add_recording_marker(app_owned.clone(), state, None);
+                } else {
+                    windows::maybe_show_tray_toast(
+                        &app_owned,
+                        &state,
+                        "录屏打点标记",
+                        "请先开始录屏，录屏过程中按此快捷键可随时标记重点时间点",
+                        "info",
+                    );
+                }
+            }
             HotkeyAction::GifCapture => {
                 let is_gif_recording = state.gif_recorder.lock().is_ok_and(|g| g.is_some());
                 if is_gif_recording {
@@ -548,6 +566,14 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::ToggleTeleprompter,
         &hotkeys,
     )?;
+    let item_camera_bubble = MenuItem::with_id(
+        app,
+        "tray_camera_bubble",
+        "摄像头画中画悬浮窗",
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| e.to_string())?;
     let item_scroll = tray_hotkey_item(
         app,
         "tray_scroll",
@@ -626,6 +652,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_clipboard)
         .item(&item_paste_stack)
         .item(&item_teleprompter)
+        .item(&item_camera_bubble)
         .item(&item_scroll)
         .item(&item_ocr)
         .item(&item_sop)
@@ -714,6 +741,23 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_clipboard" => dispatch_hotkey_action(handle, HotkeyAction::ClipboardHistory),
             "tray_paste_stack" => dispatch_hotkey_action(handle, HotkeyAction::PasteStackNext),
             "tray_teleprompter" => dispatch_hotkey_action(handle, HotkeyAction::ToggleTeleprompter),
+            "tray_camera_bubble" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_owned.state::<AppState>();
+                    let is_open = st
+                        .camera_bubble_config
+                        .lock()
+                        .map(|c| c.enabled)
+                        .unwrap_or(false);
+                    if is_open {
+                        let _ = commands::media::close_camera_bubble(app_owned.clone(), st);
+                    } else {
+                        let _ = commands::media::open_camera_bubble(app_owned.clone(), st, None)
+                            .await;
+                    }
+                });
+            }
             "tray_scroll" => dispatch_hotkey_action(handle, HotkeyAction::ScrollCapture),
             "tray_ocr" => dispatch_hotkey_action(handle, HotkeyAction::OcrCapture),
             "tray_record_full" => dispatch_record_direct(handle, false),
@@ -1311,6 +1355,16 @@ pub fn run() {
                 {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if label == windows::WINDOW_CAMERA_BUBBLE {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app = window.app_handle();
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if let Ok(mut cfg) = st.camera_bubble_config.lock() {
+                            cfg.enabled = false;
+                            let _ = app.emit("camera-bubble-updated", &*cfg);
+                        }
+                    }
                 } else if label == windows::WINDOW_SOP_BAR {
                     api.prevent_close();
                     let _ = window.hide();
@@ -1508,6 +1562,13 @@ pub fn run() {
             commands::media::stop_gif_recording,
             commands::media::cancel_gif_recording,
             commands::media::start_screen_recording,
+            commands::media::list_recordable_windows,
+            commands::media::restart_screen_recording,
+            commands::media::add_recording_marker,
+            commands::media::get_camera_bubble_config,
+            commands::media::open_camera_bubble,
+            commands::media::close_camera_bubble,
+            commands::media::update_camera_bubble,
             commands::media::hide_recorder_bar,
             commands::media::show_recorder_bar,
             commands::media::list_audio_input_devices,
@@ -1519,6 +1580,12 @@ pub fn run() {
             commands::media::get_active_video_export,
             commands::media::open_video_export_studio,
             commands::media::close_video_export_studio,
+            commands::media::load_video_studio_project,
+            commands::media::save_video_studio_project,
+            commands::media::generate_studio_auto_zooms,
+            commands::media::export_studio_video,
+            commands::media::import_srt_captions,
+            commands::media::export_srt_captions,
             commands::media::export_active_video_raw,
             commands::media::extract_active_video_cover,
             commands::media::extract_video_cover_at,

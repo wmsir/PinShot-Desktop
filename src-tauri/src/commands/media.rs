@@ -5,15 +5,23 @@ use crate::commands::pin::create_and_open_pin;
 use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
 use pinshot_core::{
-    format_export_file_name, AudioInputDeviceInfo, AudioLevelPayload, CaptureHistoryItem,
-    CaptureHistoryKind, DisplayTargetInfo, FfmpegDetectedCandidate, FfmpegPluginStatus,
-    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ImageUploadProvider, ProFeatureKey,
-    RecordingConfig, RecordingState, RecordingStatus, RectArea, ScrollStitchProgress,
-    VideoExportSession, VideoSegmentRequest, VideoTranscodeProfile, VideoTrimSpeedRequest,
+    build_default_studio_project, export_srt_captions as core_export_srt_captions,
+    format_export_file_name, generate_auto_zoom_segments,
+    parse_srt_captions as core_parse_srt_captions, AudioInputDeviceInfo, AudioLevelPayload,
+    CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, DisplayTargetInfo,
+    FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig, GifRecordingState,
+    GifRecordingStatus, ImageUploadProvider, ProFeatureKey, RecordableWindowInfo, RecordingConfig,
+    RecordingMarker, RecordingState, RecordingStatus, RecordingTargetKind,
+    RecordingTelemetrySidecar, RecordingWorkflowMode, RectArea, ScrollStitchProgress,
+    StudioCaptionCue, StudioExportFormat, StudioExportRequest, StudioExportResult,
+    StudioZoomSegment, VideoExportSession, VideoSegmentRequest, VideoStudioProject,
+    VideoTranscodeProfile, VideoTrimSpeedRequest,
 };
+use pinshot_media::{studio_project_path, telemetry_sidecar_path};
 use pinshot_platform::{
-    copy_file_to_dir, copy_rgba_to_clipboard, encode_rgba_png_fast, get_cursor_position_physical,
-    list_displays, now_epoch_ms, select_display_for_cursor,
+    copy_file_to_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, encode_rgba_png_fast,
+    get_cursor_position_physical, list_displays, list_recordable_windows as platform_list_windows,
+    now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
 use std::path::Path;
@@ -810,12 +818,16 @@ pub async fn start_screen_recording(
     let _ = app.emit("capture-session-cleared", true);
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
-    let (cfg, requested_display_opt) = match config {
+    let (mut cfg, requested_display_opt) = match config {
         Some(mut custom) => {
             if custom.microphone_device_id.is_none() {
                 custom.microphone_device_id = settings.preferred_mic_device_id.clone();
             }
-            let req_disp = Some(custom.display_id);
+            let req_disp = if custom.display_id > 0 {
+                Some(custom.display_id)
+            } else {
+                None
+            };
             (custom, req_disp)
         }
         None => {
@@ -841,11 +853,29 @@ pub async fn start_screen_recording(
                     codec_preset: settings.video_codec_preset,
                     quality_preset: settings.video_quality_preset,
                     countdown_seconds: settings.record_countdown_seconds,
+                    workflow_mode: settings.recording_workflow_mode,
+                    target_kind: RecordingTargetKind::Display,
+                    target_window_id: None,
+                    target_window_title: String::new(),
+                    auto_zoom_enabled: settings.recording_auto_zoom,
+                    hide_os_cursor_for_studio: false,
                 },
                 req_disp,
             )
         }
     };
+    // Normalize target_kind <-> is_region consistency for both legacy and Studio Launcher callers
+    if cfg.target_kind == RecordingTargetKind::Window && cfg.target_window_id.is_some() {
+        cfg.is_region = false;
+    } else if cfg.is_region {
+        cfg.target_kind = RecordingTargetKind::Region;
+    } else if cfg.target_kind == RecordingTargetKind::Region {
+        cfg.is_region = true;
+    }
+
+    if let Ok(mut last_cfg) = state.last_recording_config.lock() {
+        *last_cfg = Some(cfg.clone());
+    }
 
     let file_name = format!("rec_{}.mp4", uuid::Uuid::new_v4().simple());
     let output_path = state.effective_videos_recordings_dir().join(file_name);
@@ -909,6 +939,7 @@ pub async fn start_screen_recording(
         output_file_path: output_path_str,
         error_message: String::new(),
         started_at: now_epoch_ms(),
+        marker_count: 0,
     };
     if let Ok(mut rs) = state.recording_state.lock() {
         *rs = st.clone();
@@ -1082,6 +1113,7 @@ pub fn get_recording_state(state: State<'_, AppState>) -> Result<RecordingState,
             rs.elapsed_sec = rec.elapsed_ms() / 1000;
             let cd_rem = rec.countdown_remaining();
             rs.countdown_sec = cd_rem;
+            rs.marker_count = rec.marker_count();
             rs.status = if rec.is_paused() {
                 RecordingStatus::Paused
             } else if rec.is_recording_active() {
@@ -1108,11 +1140,21 @@ pub async fn stop_screen_recording(
         .take()
         .ok_or_else(|| "当前没有正在进行的录屏会话".to_string())?;
 
-    let codec_preset = state
+    let (codec_preset, workflow_mode, rec_target_title) = state
         .recording_state
         .lock()
-        .map(|rs| rs.config.codec_preset)
-        .unwrap_or_default();
+        .map(|rs| {
+            (
+                rs.config.codec_preset,
+                rs.config.workflow_mode,
+                rs.config.target_window_title.clone(),
+            )
+        })
+        .unwrap_or((
+            pinshot_core::VideoCodecPreset::H264Mp4,
+            RecordingWorkflowMode::Studio,
+            String::new(),
+        ));
 
     state.stop_recording_vu_emitter();
     windows::hide_recorder_bar_window(&app);
@@ -1172,6 +1214,13 @@ pub async fn stop_screen_recording(
                 (s.auto_save_to_history, sync_vid)
             })
             .unwrap_or((true, false));
+        let title_prefix = if !rec_target_title.trim().is_empty() {
+            format!("窗口录屏 · {}", rec_target_title.trim())
+        } else if workflow_mode == RecordingWorkflowMode::Instant {
+            "极速录屏".to_string()
+        } else {
+            "演播室录屏".to_string()
+        };
         let mut created_rec_id: Option<String> = None;
         if save_hist {
             let rec_id = format!("rec_{}", uuid::Uuid::new_v4().simple());
@@ -1184,7 +1233,7 @@ pub async fn stop_screen_recording(
                     rec_id
                 },
                 file_path: video_path_str.clone(),
-                title: format!("高清录屏 ({}×{})", probe.width, probe.height),
+                title: format!("{title_prefix} ({}×{})", probe.width, probe.height),
                 kind: CaptureHistoryKind::Recording,
                 width: probe.width,
                 height: probe.height,
@@ -1203,6 +1252,28 @@ pub async fn stop_screen_recording(
         }
         st.increment_completed_capture_count();
 
+        let sidecar_p = telemetry_sidecar_path(&probe.path);
+        let (has_telemetry, marker_count) = if sidecar_p.is_file() {
+            let parsed = fs::read_to_string(&sidecar_p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<RecordingTelemetrySidecar>(&raw).ok());
+            match parsed {
+                Some(sc) => (
+                    !sc.cursor_samples.is_empty() || !sc.clicks.is_empty(),
+                    sc.markers.len(),
+                ),
+                None => (false, 0),
+            }
+        } else {
+            (false, 0)
+        };
+        let proj_p = studio_project_path(&probe.path);
+        let studio_proj_str = if proj_p.is_file() {
+            proj_p.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+
         let media_id = st.register_media_file(&probe.path);
         let session = VideoExportSession {
             video_path: video_path_str,
@@ -1219,6 +1290,9 @@ pub async fn stop_screen_recording(
             transcoding: false,
             transcode_progress: 0.0,
             transcode_label: String::new(),
+            has_telemetry,
+            marker_count,
+            studio_project_path: studio_proj_str,
         };
         if let Ok(mut active) = st.active_video_export.lock() {
             *active = Some(session.clone());
@@ -1253,6 +1327,74 @@ pub async fn stop_screen_recording(
             return Err(err);
         }
     };
+
+    if workflow_mode == RecordingWorkflowMode::Instant {
+        let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
+        let _ = app.emit("history-updated", true);
+        let video_p = Path::new(&session.video_path).to_path_buf();
+        let app_share = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let upload_enabled = app_share
+                .state::<AppState>()
+                .settings
+                .lock()
+                .map(|s| s.image_upload.enabled && s.image_upload.provider != ImageUploadProvider::None)
+                .unwrap_or(false);
+            if upload_enabled {
+                match crate::commands::upload::upload_media_file_for_share(
+                    &app_share,
+                    &video_p,
+                    "video/mp4",
+                )
+                .await
+                {
+                    Ok(url) => {
+                        let st = app_share.state::<AppState>();
+                        windows::show_action_result_toast(
+                            &app_share,
+                            &st,
+                            "极速录屏已上传并复制链接",
+                            &url,
+                            "success",
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        let path_s = video_p.to_string_lossy().into_owned();
+                        let path_copy = path_s.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let _ = copy_text_to_clipboard(&path_copy);
+                        })
+                        .await;
+                        let st = app_share.state::<AppState>();
+                        windows::show_action_result_toast(
+                            &app_share,
+                            &st,
+                            "极速录屏已存本地（上传未完成，路径已复制）",
+                            &err,
+                            "warning",
+                        );
+                        return;
+                    }
+                }
+            }
+            let path_s = video_p.to_string_lossy().into_owned();
+            let path_copy = path_s.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                let _ = copy_text_to_clipboard(&path_copy);
+            })
+            .await;
+            let st = app_share.state::<AppState>();
+            windows::show_action_result_toast(
+                &app_share,
+                &st,
+                "极速录屏已保存并复制路径",
+                &path_s,
+                "success",
+            );
+        });
+        return Ok(session);
+    }
 
     windows::open_video_preview_window(&app)?;
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
@@ -1342,6 +1484,28 @@ pub async fn open_video_export_studio(
             }
         }
 
+        let sidecar_p = telemetry_sidecar_path(path);
+        let (has_telemetry, marker_count) = if sidecar_p.is_file() {
+            let parsed = fs::read_to_string(&sidecar_p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<RecordingTelemetrySidecar>(&raw).ok());
+            match parsed {
+                Some(sc) => (
+                    !sc.cursor_samples.is_empty() || !sc.clicks.is_empty(),
+                    sc.markers.len(),
+                ),
+                None => (false, 0),
+            }
+        } else {
+            (false, 0)
+        };
+        let proj_p = studio_project_path(path);
+        let studio_proj_str = if proj_p.is_file() {
+            proj_p.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+
         let media_id = st.register_media_file(path);
         let session = VideoExportSession {
             video_path: resolved_path.to_string_lossy().into_owned(),
@@ -1358,6 +1522,9 @@ pub async fn open_video_export_studio(
             transcoding: false,
             transcode_progress: 0.0,
             transcode_label: String::new(),
+            has_telemetry,
+            marker_count,
+            studio_project_path: studio_proj_str,
         };
         if let Ok(mut active) = st.active_video_export.lock() {
             *active = Some(session.clone());
@@ -1980,4 +2147,347 @@ fn export_media_file_with_policy(
     let dst = copy_file_to_dir(default_dir, src_path, &file_name)
         .map_err(|e| format!("保存到存储目录失败: {e}"))?;
     Ok(dst.to_string_lossy().into_owned())
+}
+
+// --- Studio Recording Extensions: Window Picker, Restart, Live Markers, Camera Bubble & Video Studio ---
+
+#[tauri::command]
+pub async fn list_recordable_windows() -> Result<Vec<RecordableWindowInfo>, String> {
+    tauri::async_runtime::spawn_blocking(platform_list_windows)
+        .await
+        .map_err(|e| format!("枚举可录制窗口线程异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn restart_screen_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingState, String> {
+    let saved_cfg = state
+        .last_recording_config
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| {
+            state
+                .recording_state
+                .lock()
+                .ok()
+                .map(|rs| rs.config.clone())
+        });
+    let _ = cancel_screen_recording(app.clone(), state.clone()).await;
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    start_screen_recording(app, state, saved_cfg).await
+}
+
+#[tauri::command]
+pub fn add_recording_marker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    label: Option<String>,
+) -> Result<RecordingMarker, String> {
+    let marker = {
+        let guard = state
+            .video_recorder
+            .lock()
+            .map_err(|_| "video_recorder lock poisoned".to_string())?;
+        let rec = guard
+            .as_ref()
+            .ok_or_else(|| "当前没有正在进行的录屏会话，无法打点标记".to_string())?;
+        rec.add_marker(label.unwrap_or_default())
+    };
+    if let Ok(mut rs) = state.recording_state.lock() {
+        rs.marker_count = rs.marker_count.saturating_add(1);
+    }
+    let _ = app.emit("recording-marker-added", &marker);
+    let sec = (marker.t_ms as f64) / 1000.0;
+    windows::maybe_show_tray_toast(
+        &app,
+        &state,
+        &format!("已标记 · {}", marker.label),
+        &format!("时间点 {:.1}s（停止录屏后可在演播室一键跳转）", sec),
+        "info",
+    );
+    Ok(marker)
+}
+
+#[tauri::command]
+pub fn get_camera_bubble_config(state: State<'_, AppState>) -> Result<CameraBubbleConfig, String> {
+    state
+        .camera_bubble_config
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "camera_bubble_config lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn open_camera_bubble(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: Option<CameraBubbleConfig>,
+) -> Result<CameraBubbleConfig, String> {
+    let next_cfg = {
+        let mut guard = state
+            .camera_bubble_config
+            .lock()
+            .map_err(|_| "camera_bubble_config lock poisoned".to_string())?;
+        if let Some(mut incoming) = config {
+            incoming.enabled = true;
+            *guard = incoming;
+        } else {
+            guard.enabled = true;
+        }
+        guard.clone()
+    };
+    if let Ok(mut settings) = state.settings.lock() {
+        settings.camera_bubble = next_cfg.clone();
+        state.persist_settings(&settings);
+    }
+    let disp_opt = state
+        .settings
+        .lock()
+        .ok()
+        .and_then(|s| (s.selected_display_id >= 0).then_some(s.selected_display_id as u32));
+    let (matched, displays) =
+        tauri::async_runtime::spawn_blocking(move || resolve_display_and_all(disp_opt))
+            .await
+            .map_err(|e| format!("查询显示器失败: {e}"))?;
+    let target_disp = (!displays.is_empty()).then_some(matched);
+    windows::open_camera_bubble_window(&app, &next_cfg, target_disp.as_ref())?;
+    Ok(next_cfg)
+}
+
+#[tauri::command]
+pub fn close_camera_bubble(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CameraBubbleConfig, String> {
+    let next_cfg = {
+        let mut guard = state
+            .camera_bubble_config
+            .lock()
+            .map_err(|_| "camera_bubble_config lock poisoned".to_string())?;
+        guard.enabled = false;
+        guard.clone()
+    };
+    if let Ok(mut settings) = state.settings.lock() {
+        settings.camera_bubble = next_cfg.clone();
+        state.persist_settings(&settings);
+    }
+    windows::close_camera_bubble_window(&app);
+    let _ = app.emit("camera-bubble-updated", &next_cfg);
+    Ok(next_cfg)
+}
+
+#[tauri::command]
+pub async fn update_camera_bubble(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: CameraBubbleConfig,
+) -> Result<CameraBubbleConfig, String> {
+    if !config.enabled {
+        return close_camera_bubble(app, state);
+    }
+    open_camera_bubble(app, state, Some(config)).await
+}
+
+#[tauri::command]
+pub async fn load_video_studio_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+) -> Result<VideoStudioProject, String> {
+    let resolved_path = resolve_target_video_path(&state, video_path.as_deref())?;
+    let auto_zoom_default = state
+        .settings
+        .lock()
+        .map(|s| s.recording_auto_zoom)
+        .unwrap_or(true);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&resolved_path);
+        let proj_p = studio_project_path(path);
+        let sidecar_p = telemetry_sidecar_path(path);
+        let telemetry: RecordingTelemetrySidecar = if sidecar_p.is_file() {
+            fs::read_to_string(&sidecar_p)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            RecordingTelemetrySidecar::default()
+        };
+
+        if proj_p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&proj_p) {
+                if let Ok(mut existing) = serde_json::from_str::<VideoStudioProject>(&raw) {
+                    existing.video_path = resolved_path.clone();
+                    if existing.telemetry.cursor_samples.is_empty()
+                        && !telemetry.cursor_samples.is_empty()
+                    {
+                        existing.telemetry = telemetry;
+                    }
+                    return Ok(existing);
+                }
+            }
+        }
+
+        let st = app_bg.state::<AppState>();
+        let probe = st
+            .media_manager
+            .probe_video(path)
+            .map_err(|e| e.to_string())?;
+        Ok(build_default_studio_project(
+            resolved_path,
+            probe.width,
+            probe.height,
+            probe.duration_ms,
+            telemetry,
+            auto_zoom_default,
+        ))
+    })
+    .await
+    .map_err(|e| format!("加载演播室工程线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn save_video_studio_project(
+    project: VideoStudioProject,
+) -> Result<String, String> {
+    if project.video_path.trim().is_empty() {
+        return Err("演播室工程缺少源视频路径".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let proj_p = studio_project_path(Path::new(project.video_path.trim()));
+        let json = serde_json::to_string_pretty(&project)
+            .map_err(|e| format!("序列化演播室工程失败: {e}"))?;
+        fs::write(&proj_p, json).map_err(|e| format!("写入演播室工程失败: {e}"))?;
+        Ok::<String, String>(proj_p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("保存演播室工程线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn generate_studio_auto_zooms(
+    project: VideoStudioProject,
+    default_scale: Option<f32>,
+) -> Result<Vec<StudioZoomSegment>, String> {
+    let dur = project
+        .duration_ms
+        .max(project.telemetry.duration_ms)
+        .max(500);
+    Ok(generate_auto_zoom_segments(
+        &project.telemetry,
+        dur,
+        default_scale.unwrap_or(1.85),
+    ))
+}
+
+#[tauri::command]
+pub async fn export_studio_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: StudioExportRequest,
+) -> Result<StudioExportResult, String> {
+    ensure_pro_or_paywall_async(&app, &state, ProFeatureKey::ScreenRecord, "演播室成片导出")
+        .await?;
+    if request.project.video_path.trim().is_empty() {
+        return Err("缺少源录屏文件路径，无法导出".to_string());
+    }
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let ext = match request.format {
+        StudioExportFormat::Gif => "gif",
+        StudioExportFormat::Mp4H264 | StudioExportFormat::Mp4H265 => "mp4",
+    };
+    let mime = if ext == "gif" { "image/gif" } else { "video/mp4" };
+    let tmp_out = state
+        .app_data_dir
+        .join("transcode_tmp")
+        .join(format!("studio_{}.{ext}", uuid::Uuid::new_v4().simple()));
+
+    let app_bg = app.clone();
+    let req_bg = request.clone();
+    let tmp_bg = tmp_out.clone();
+    let (final_path, probe) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        // Persist latest project state alongside source recording automatically
+        if !req_bg.project.video_path.trim().is_empty() {
+            if let Ok(json) = serde_json::to_string_pretty(&req_bg.project) {
+                let _ = fs::write(
+                    studio_project_path(Path::new(req_bg.project.video_path.trim())),
+                    json,
+                );
+            }
+        }
+        let app_emit = app_bg.clone();
+        let probe = st
+            .media_manager
+            .export_studio_video(&req_bg, &tmp_bg, move |prog| {
+                let _ = app_emit.emit_to(
+                    windows::WINDOW_VIDEO_PREVIEW,
+                    "studio-export-progress",
+                    &prog,
+                );
+            })
+            .map_err(|e| e.to_string())?;
+
+        let default_dir = if ext == "gif" {
+            st.effective_images_dir()
+        } else {
+            st.effective_videos_dir()
+        };
+        let final_path = export_media_file_with_policy(
+            &tmp_bg,
+            "Studio",
+            ext,
+            &settings,
+            req_bg.target_path.as_deref(),
+            &default_dir,
+        )?;
+        let _ = fs::remove_file(&tmp_bg);
+        Ok::<_, String>((final_path, probe))
+    })
+    .await
+    .map_err(|e| format!("演播室导出线程异常: {e}"))??;
+
+    let mut uploaded_url = String::new();
+    if request.upload_after {
+        uploaded_url = crate::commands::upload::upload_media_file_for_share(
+            &app,
+            Path::new(&final_path),
+            mime,
+        )
+        .await?;
+    }
+
+    let toast_title = if !uploaded_url.is_empty() {
+        "演播室成片已导出并复制分享链接"
+    } else {
+        "演播室成片导出成功"
+    };
+    let toast_sub = if !uploaded_url.is_empty() {
+        uploaded_url.as_str()
+    } else {
+        final_path.as_str()
+    };
+    windows::show_action_result_toast(&app, &state, toast_title, toast_sub, "success");
+
+    Ok(StudioExportResult {
+        output_path: final_path,
+        width: probe.width,
+        height: probe.height,
+        duration_ms: probe.duration_ms,
+        file_size_bytes: probe.file_size_bytes,
+        uploaded_url,
+    })
+}
+
+#[tauri::command]
+pub fn import_srt_captions(srt_text: String) -> Result<Vec<StudioCaptionCue>, String> {
+    Ok(core_parse_srt_captions(&srt_text))
+}
+
+#[tauri::command]
+pub fn export_srt_captions(cues: Vec<StudioCaptionCue>) -> Result<String, String> {
+    Ok(core_export_srt_captions(&cues))
 }

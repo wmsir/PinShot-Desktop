@@ -82,6 +82,9 @@
     openStorageDirectory,
     openTeleprompterWithText,
     openVideoExportStudio,
+    openCameraBubble,
+    closeCameraBubble,
+    getCameraBubbleConfig,
     pickDirectoryPath,
     pickLocalExecutablePath,
     pickLocalImagePath,
@@ -197,6 +200,7 @@
     type PinWindowMeta,
     type PrivacyConsentState,
     type QrScanResultData,
+    type RecordingConfig,
     type SopRecorderState,
     type StagingShelfItem,
     type StorageLocationsConfig,
@@ -216,6 +220,7 @@
   import OnboardingModal from '../components/OnboardingModal.svelte';
   import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
   import FeedbackModal from '../components/FeedbackModal.svelte';
+  import StudioRecorderModal from '../components/StudioRecorderModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
   type NavTab = 'launchpad' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
@@ -234,6 +239,7 @@
   let clipboardQueue = $state<ClipboardEntry[]>([]);
   let stagingShelf = $state<StagingShelfItem[]>([]);
   let showStagingShelf = $state(false);
+  let showStudioRecorder = $state(false);
   let shelfUploading = $state(false);
   let clipboardStatus = $state<ClipboardMonitorStatus>({
     enabled: true,
@@ -666,6 +672,17 @@
         notify('已将剪贴板内容置顶贴图');
       } else if (actionId === 'scroll') {
         await startCapture('scroll', disp);
+      } else if (actionId === 'studio_recorder') {
+        showStudioRecorder = true;
+      } else if (actionId === 'camera_bubble') {
+        const curCam = await getCameraBubbleConfig();
+        if (curCam.enabled) {
+          await closeCameraBubble();
+          notify('已关闭悬浮摄像头画中画');
+        } else {
+          await openCameraBubble();
+          notify('已开启悬浮摄像头画中画（悬停可切换形状、尺寸与停靠角）');
+        }
       } else if (actionId === 'record_full' || actionId === 'record') {
         await startScreenRecording();
       } else if (actionId === 'record_region') {
@@ -1800,10 +1817,19 @@
       group: 'primary',
     },
     {
-      id: 'record_full',
+      id: 'studio_recorder',
       icon: 'video',
-      title: '全屏录屏',
-      desc: '零插件原生 H.264/H.265 高清硬件录制',
+      title: '演播室录屏 / 极速分享',
+      desc: '全屏 / 独占窗口 / 区域 · 摄像头画中画 · 自动聚焦剪辑',
+      kbd: '多轨演播室',
+      pro: true,
+      group: 'primary',
+    },
+    {
+      id: 'record_full',
+      icon: 'monitor',
+      title: '一键全屏录屏',
+      desc: '零插件原生 H.264/H.265 高清硬件直录',
       kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
       pro: true,
       group: 'primary',
@@ -1904,6 +1930,15 @@
       title: '剪贴板快选',
       desc: '拼音首字母与图内文字秒搜 · 敏感阅后即焚 · 队列粘贴',
       kbd: getShortcutBadge('clipboard_history', 'Ctrl+Shift+V'),
+      pro: false,
+      group: 'quick',
+    },
+    {
+      id: 'camera_bubble',
+      icon: 'camera',
+      title: '摄像头画中画气泡',
+      desc: '圆形/圆角/宽屏自由悬浮讲解，支持镜像与贴角吸附',
+      kbd: '画中画',
       pro: false,
       group: 'quick',
     },
@@ -3397,6 +3432,36 @@
 
 {#if toastMessage}
   <div class="toast hud-glass" role="status" aria-live="polite">{toastMessage}</div>
+{/if}
+
+{#if showStudioRecorder}
+  <StudioRecorderModal
+    {settings}
+    {displays}
+    {audioInputDevices}
+    onClose={() => (showStudioRecorder = false)}
+    onStartRecording={async (cfg: RecordingConfig) => {
+      try {
+        await startScreenRecording(cfg);
+      } catch (err) {
+        notify(errText(err));
+      }
+    }}
+    onStartRegionSelect={async (dispId?: number) => {
+      try {
+        await startCapture('record_region', dispId);
+      } catch (err) {
+        notify(errText(err));
+      }
+    }}
+    onSaveDefaults={async (partial) => {
+      try {
+        settings = await saveAppSettings({ ...settings, ...partial });
+      } catch {
+        // Non-fatal
+      }
+    }}
+  />
 {/if}
 
 {#if showShortcutSheet}

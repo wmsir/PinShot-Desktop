@@ -2230,6 +2230,26 @@
 
     <div class="setting-row">
       <div>
+        <strong>录屏完成后工作流（演播室精编 / 极速分享）</strong>
+        <p>演播室模式自动进入多轨剪辑台并生成点击缩放；极速分享模式停止后直接上传图床或复制文件路径</p>
+      </div>
+      <div class="seg">
+        {#each [['studio', '演播室精编'], ['instant', '极速分享']] as [wfId, wfLabel]}
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={(settings.recordingWorkflowMode ?? 'studio') === wfId}
+            aria-label={`设置录屏工作流为 ${wfLabel}`}
+            onclick={() => patch('recordingWorkflowMode', wfId as 'studio' | 'instant')}
+          >
+            {wfLabel}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="setting-row">
+      <div>
         <strong>默认录屏模式（快捷键 Ctrl+Shift+R）</strong>
         <p>可随时选择立即全屏录屏，或先框选指定屏幕区域再开始录制</p>
       </div>

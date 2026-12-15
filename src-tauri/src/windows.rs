@@ -1,5 +1,6 @@
 use crate::state::AppState;
 use pinshot_core::{
+    CameraBubbleConfig, CameraBubbleCorner, CameraBubbleShape, CameraBubbleSize,
     CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, RectArea,
 };
 use serde::Serialize;
@@ -29,13 +30,14 @@ pub const WINDOW_TELEPROMPTER: &str = "teleprompter";
 pub const WINDOW_SOP_BAR: &str = "sop-bar";
 pub const WINDOW_SPLIT_DOCK: &str = "split-dock";
 pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
+pub const WINDOW_CAMERA_BUBBLE: &str = "camera-bubble";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
 const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
-pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 652.0;
+pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 780.0;
 pub const RECORDER_BAR_LOGICAL_HEIGHT: f64 = 56.0;
 pub const GIF_BAR_LOGICAL_WIDTH: f64 = 430.0;
 pub const GIF_BAR_LOGICAL_HEIGHT: f64 = 56.0;
@@ -164,6 +166,17 @@ fn resolve_split_dock_capture_excluded(app: &AppHandle) -> bool {
         .unwrap_or(true)
 }
 
+fn resolve_camera_bubble_capture_excluded(app: &AppHandle) -> bool {
+    app.try_state::<AppState>()
+        .and_then(|s| {
+            s.camera_bubble_config
+                .lock()
+                .ok()
+                .map(|c| c.exclude_from_capture)
+        })
+        .unwrap_or(false)
+}
+
 /// Updates capture exclusion across all live PinShot windows:
 /// - Opaque windows (`recorder-bar`, `gif-bar`, `scroll-hud`, `main`, tool windows) receive OS
 ///   capture exclusion directly.
@@ -179,6 +192,8 @@ pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) 
         if !is_transparent_webview_window(&label) {
             let should_exclude = if label == WINDOW_SPLIT_DOCK {
                 resolve_split_dock_capture_excluded(app)
+            } else if label == WINDOW_CAMERA_BUBBLE {
+                resolve_camera_bubble_capture_excluded(app)
             } else {
                 is_capture_chrome_window(&label) || excluded
             };
@@ -1562,14 +1577,110 @@ pub fn open_scroll_hud(app: &AppHandle) -> Result<(), String> {
     )
 }
 
+pub fn compute_camera_bubble_logical_size(
+    shape: CameraBubbleShape,
+    size: CameraBubbleSize,
+) -> (f64, f64) {
+    match (shape, size) {
+        (CameraBubbleShape::Circle, CameraBubbleSize::Small) => (164.0, 164.0),
+        (CameraBubbleShape::Circle, CameraBubbleSize::Medium) => (216.0, 216.0),
+        (CameraBubbleShape::Circle, CameraBubbleSize::Large) => (272.0, 272.0),
+        (CameraBubbleShape::Rounded, CameraBubbleSize::Small) => (184.0, 184.0),
+        (CameraBubbleShape::Rounded, CameraBubbleSize::Medium) => (236.0, 236.0),
+        (CameraBubbleShape::Rounded, CameraBubbleSize::Large) => (296.0, 296.0),
+        (CameraBubbleShape::Wide, CameraBubbleSize::Small) => (240.0, 152.0),
+        (CameraBubbleShape::Wide, CameraBubbleSize::Medium) => (304.0, 188.0),
+        (CameraBubbleShape::Wide, CameraBubbleSize::Large) => (372.0, 228.0),
+    }
+}
+
+/// Opens or updates the always-on-top Webcam PiP Camera Bubble window snapped to the chosen corner.
+/// By default (`exclude_from_capture: false`), the bubble is visible inside screen recordings;
+/// toggling `exclude_from_capture: true` makes it invisible to OS capture APIs.
+pub fn open_camera_bubble_window(
+    app: &AppHandle,
+    config: &CameraBubbleConfig,
+    display: Option<&DisplayTargetInfo>,
+) -> Result<(), String> {
+    let (lw, lh) = compute_camera_bubble_logical_size(config.shape, config.size);
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_CAMERA_BUBBLE) {
+        existing
+    } else {
+        let created = WebviewWindowBuilder::new(
+            app,
+            WINDOW_CAMERA_BUBBLE,
+            WebviewUrl::App("index.html?view=camera-bubble".into()),
+        )
+        .title("瞬贴 PinShot 摄像头画中画")
+        .inner_size(lw, lh)
+        .decorations(false)
+        .transparent(false)
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(true)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to open camera bubble window: {e}"))?;
+        disable_dwm_transitions(&created);
+        created
+    };
+
+    let _ = win.set_size(LogicalSize::new(lw, lh));
+    if let Some(disp) = display {
+        let scale = if disp.scale_factor.is_finite() {
+            disp.scale_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let work = pinshot_platform::query_display_work_area(disp);
+        let bw_px = (lw * scale).round() as i32;
+        let bh_px = (lh * scale).round() as i32;
+        let margin = (24.0 * scale).round() as i32;
+        let (px, py) = match config.corner {
+            CameraBubbleCorner::BottomLeft => (
+                work.x + margin,
+                work.y + (work.height as i32) - bh_px - margin,
+            ),
+            CameraBubbleCorner::BottomRight => (
+                work.x + (work.width as i32) - bw_px - margin,
+                work.y + (work.height as i32) - bh_px - margin,
+            ),
+            CameraBubbleCorner::TopLeft => (work.x + margin, work.y + margin),
+            CameraBubbleCorner::TopRight => (
+                work.x + (work.width as i32) - bw_px - margin,
+                work.y + margin,
+            ),
+        };
+        let pos = PhysicalPosition::new(px, py);
+        let _ = win.set_position(pos);
+        let _ = win.set_size(LogicalSize::new(lw, lh));
+        let _ = win.set_position(pos);
+    }
+
+    let _ = win.set_always_on_top(true);
+    apply_window_capture_exclusion(&win, config.exclude_from_capture);
+    show_window_without_focus(&win);
+    let _ = app.emit("camera-bubble-updated", config);
+    Ok(())
+}
+
+pub fn close_camera_bubble_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_CAMERA_BUBBLE) {
+        let _ = win.hide();
+    }
+}
+
 pub fn open_video_preview_window(app: &AppHandle) -> Result<(), String> {
     open_or_focus_tool_window(
         app,
         WINDOW_VIDEO_PREVIEW,
         "video",
-        "瞬贴 PinShot 视频导出工作台",
-        880.0,
-        640.0,
+        "瞬贴 PinShot 演播室视频工作台",
+        1220.0,
+        780.0,
         true,
         false,
         false,

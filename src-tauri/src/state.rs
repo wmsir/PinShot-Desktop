@@ -5,13 +5,14 @@ use pinshot_core::{
     is_pinshot_managed_cache_filename, make_clipboard_preview, mask_sensitive_clipboard_preview,
     mask_sensitive_id, purge_expired_clipboard_entries, resolve_entitlement,
     sensitive_burn_deadline, start_new_trial, upsert_clipboard_entry, verify_license_token,
-    AppSettings, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, ClipboardEntry,
-    ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier, FwptAccountProfile,
-    GifRecordingState, HotkeyBinding, HotkeyRegistrationReport, ImageExportFormat,
-    LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo, PinWindowMeta,
-    PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData, RecordingState,
-    RectArea, ScrollStitchProgress, ScrollStitchStatus, SplitCompareSession, SplitDockState,
-    StagingShelfItem, StoredTrialRecord, TrialStatus, VideoExportSession, CLIPBOARD_PREVIEW_CHARS,
+    AppSettings, CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
+    ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
+    FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
+    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
+    PinWindowMeta, PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData,
+    RecordingConfig, RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus,
+    SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord, TrialStatus,
+    VideoExportSession, CLIPBOARD_PREVIEW_CHARS,
     DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
     DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
     SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
@@ -728,6 +729,8 @@ pub struct AppState {
     pub active_video_export: Mutex<Option<VideoExportSession>>,
     pub active_paywall_trigger: Mutex<Option<ProFeatureKey>>,
     pub recording_state: Mutex<RecordingState>,
+    pub last_recording_config: Mutex<Option<RecordingConfig>>,
+    pub camera_bubble_config: Mutex<CameraBubbleConfig>,
     pub video_recorder: Mutex<Option<ActiveVideoRecorder>>,
     pub recording_vu_stop: Mutex<Option<Arc<AtomicBool>>>,
     pub exclude_self_active: AtomicBool,
@@ -902,6 +905,10 @@ impl AppState {
             ..SplitDockState::default()
         };
 
+        let initial_camera_bubble = CameraBubbleConfig {
+            enabled: false,
+            ..settings.camera_bubble.clone()
+        };
         let state = Self {
             app_data_dir,
             default_storage_root,
@@ -939,6 +946,8 @@ impl AppState {
             active_video_export: Mutex::new(None),
             active_paywall_trigger: Mutex::new(None),
             recording_state: Mutex::new(RecordingState::default()),
+            last_recording_config: Mutex::new(None),
+            camera_bubble_config: Mutex::new(initial_camera_bubble),
             video_recorder: Mutex::new(None),
             recording_vu_stop: Mutex::new(None),
             exclude_self_active: AtomicBool::new(false),
@@ -2951,6 +2960,7 @@ mod tests {
                     h.action,
                     pinshot_core::HotkeyAction::RepeatLastCapture
                         | pinshot_core::HotkeyAction::RecordRegion
+                        | pinshot_core::HotkeyAction::RecordingMarker
                         | pinshot_core::HotkeyAction::DelayCapture
                         | pinshot_core::HotkeyAction::ToggleAllPins
                         | pinshot_core::HotkeyAction::ToggleSplitDock
@@ -2961,7 +2971,7 @@ mod tests {
             })
             .collect();
         assert_eq!(legacy_hotkeys.len(), 9);
-        assert_eq!(default_hotkeys().len(), 17);
+        assert_eq!(default_hotkeys().len(), 18);
         let legacy_settings = AppSettings {
             hotkeys: legacy_hotkeys.clone(),
             ..AppSettings::default()

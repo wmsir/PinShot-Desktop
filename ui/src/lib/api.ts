@@ -16,6 +16,7 @@ import {
   LANDING_PAGE_URL,
   PRIVACY_POLICY_VERSION,
   createDefaultAppSettings,
+  createDefaultCameraBubbleConfig,
   createDefaultEntitlementStatus,
   createDefaultFwptAccountProfile,
   createDefaultOcrEngineStatus,
@@ -26,6 +27,7 @@ import {
   type AudioInputDeviceInfo,
   type BatchOcrIndexResult,
   type BeautifyConfig,
+  type CameraBubbleConfig,
   type CaptureHistoryItem,
   type CaptureHistoryKind,
   type CaptureMode,
@@ -74,7 +76,9 @@ import {
   type PrivacyVaultStatus,
   type ProFeatureKey,
   type QrScanResultData,
+  type RecordableWindowInfo,
   type RecordingConfig,
+  type RecordingMarker,
   type RecordingState,
   type RectArea,
   type ScreenTranslationResult,
@@ -86,8 +90,13 @@ import {
   type StagingShelfItem,
   type StorageLocationsConfig,
   type StorageOverviewStatus,
+  type StudioCaptionCue,
+  type StudioExportRequest,
+  type StudioExportResult,
+  type StudioZoomSegment,
   type TranslationConfig,
   type UpdateCheckResult,
+  type VideoStudioProject,
   type VaultAnonymizeResult,
   type VaultRestoreResult,
   type VideoExportSession,
@@ -746,6 +755,45 @@ export async function startScreenRecording(config?: RecordingConfig): Promise<Re
   return invoke<RecordingState>('start_screen_recording', { config: config ?? null });
 }
 
+export async function listRecordableWindows(): Promise<RecordableWindowInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<RecordableWindowInfo[]>('list_recordable_windows');
+}
+
+export async function restartScreenRecording(): Promise<RecordingState> {
+  return invoke<RecordingState>('restart_screen_recording');
+}
+
+export async function addRecordingMarker(label?: string | null): Promise<RecordingMarker> {
+  return invoke<RecordingMarker>('add_recording_marker', { label: label ?? null });
+}
+
+export async function getCameraBubbleConfig(): Promise<CameraBubbleConfig> {
+  if (!isTauriRuntime()) return createDefaultCameraBubbleConfig();
+  return invoke<CameraBubbleConfig>('get_camera_bubble_config');
+}
+
+export async function openCameraBubble(
+  config?: CameraBubbleConfig | null
+): Promise<CameraBubbleConfig> {
+  if (!isTauriRuntime()) {
+    return { ...(config ?? createDefaultCameraBubbleConfig()), enabled: true };
+  }
+  return invoke<CameraBubbleConfig>('open_camera_bubble', { config: config ?? null });
+}
+
+export async function closeCameraBubble(): Promise<CameraBubbleConfig> {
+  if (!isTauriRuntime()) {
+    return createDefaultCameraBubbleConfig();
+  }
+  return invoke<CameraBubbleConfig>('close_camera_bubble');
+}
+
+export async function updateCameraBubble(config: CameraBubbleConfig): Promise<CameraBubbleConfig> {
+  if (!isTauriRuntime()) return config;
+  return invoke<CameraBubbleConfig>('update_camera_bubble', { config });
+}
+
 export async function hideRecorderBar(): Promise<void> {
   await invoke<void>('hide_recorder_bar');
 }
@@ -782,6 +830,43 @@ export async function openVideoExportStudio(videoPath: string): Promise<VideoExp
 export async function closeVideoExportStudio(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('close_video_export_studio');
+}
+
+export async function loadVideoStudioProject(
+  videoPath?: string | null
+): Promise<VideoStudioProject> {
+  return invoke<VideoStudioProject>('load_video_studio_project', {
+    videoPath: videoPath ?? null,
+  });
+}
+
+export async function saveVideoStudioProject(project: VideoStudioProject): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('save_video_studio_project', { project });
+}
+
+export async function generateStudioAutoZooms(
+  project: VideoStudioProject,
+  defaultScale?: number | null
+): Promise<StudioZoomSegment[]> {
+  return invoke<StudioZoomSegment[]>('generate_studio_auto_zooms', {
+    project,
+    defaultScale: defaultScale ?? null,
+  });
+}
+
+export async function exportStudioVideo(
+  request: StudioExportRequest
+): Promise<StudioExportResult> {
+  return invoke<StudioExportResult>('export_studio_video', { request });
+}
+
+export async function importSrtCaptions(srtText: string): Promise<StudioCaptionCue[]> {
+  return invoke<StudioCaptionCue[]>('import_srt_captions', { srtText });
+}
+
+export async function exportSrtCaptions(cues: StudioCaptionCue[]): Promise<string> {
+  return invoke<string>('export_srt_captions', { cues });
 }
 
 export async function exportActiveVideoRaw(targetPath?: string): Promise<string> {

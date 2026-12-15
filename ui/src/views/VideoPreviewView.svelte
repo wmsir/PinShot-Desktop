@@ -6,22 +6,29 @@
     addToStagingShelf,
     closeVideoExportStudio,
     convertVideoSegmentToGif,
+    copyTextToClipboard,
     exportActiveVideoRaw,
     exportOperationGuide,
+    exportSrtCaptions,
+    exportStudioVideo,
     extractVideoCoverAt,
     extractVideoSopFrames,
     frameUrl,
+    generateStudioAutoZooms,
     getActiveVideoExport,
     getAppSettings,
     getEntitlementStatus,
     getFfmpegPluginStatus,
+    importSrtCaptions,
     isTauriRuntime,
+    loadVideoStudioProject,
     mediaUrl,
     openPaywall,
     resolveSaveTargetPath,
+    saveTextFile,
+    saveVideoStudioProject,
     subscribeEvent,
     transcodeActiveVideo,
-    trimSpeedVideoWithFfmpeg,
   } from '../lib/api';
   import {
     createDefaultEntitlementStatus,
@@ -30,12 +37,36 @@
     type EntitlementStatus,
     type FfmpegPluginStatus,
     type OperationGuideFormat,
+    type StudioAnnotationKind,
+    type StudioAspectRatio,
+    type StudioCaptionCue,
+    type StudioCaptionStyle,
+    type StudioCursorStyle,
+    type StudioExportFormat,
+    type StudioExportProgress,
+    type StudioExportResolution,
+    type StudioVoiceEqPreset,
     type VideoExportSession,
+    type VideoStudioProject,
     type VideoTranscodeProfile,
   } from '../lib/types';
+  import {
+    STUDIO_BACKGROUND_PRESETS,
+    StudioTimelineMapper,
+    createDefaultStudioAnnotation,
+    createDefaultStudioZoom,
+    formatMsPrecise,
+    renderStudioOverlayStampsForExport,
+    renderStudioPreviewFrame,
+    splitClipSegmentsAtMs,
+    type StudioCanvasLayout,
+  } from '../lib/videoStudio';
   import { clampVideoSegment, formatSecondsPrecise } from '../lib/videoSegment';
 
+  type InspectorTab = 'canvas' | 'camera' | 'annotate' | 'audio' | 'export';
+
   let session = $state<VideoExportSession | null>(null);
+  let project = $state<VideoStudioProject | null>(null);
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
   let ffmpegStatus = $state<FfmpegPluginStatus>({
     installed: false,
@@ -47,56 +78,192 @@
     detectedSystemCandidates: [],
     sourceKind: 'none',
   });
-  let busyLabel = $state('');
-  let statusMsg = $state('');
 
-  // Interactive HTML5 video playback, non-occluding transport controls & native OS fullscreen
+  let inspectorTab = $state<InspectorTab>('canvas');
+  let previewStudioMode = $state(true);
+  let busyLabel = $state('');
+  let exportProgress = $state<StudioExportProgress | null>(null);
+  let statusMsg = $state('');
+  let lastExportedUrl = $state('');
+  let savingProject = $state(false);
+
+  // Media & 60fps Canvas preview refs
   let videoEl = $state<HTMLVideoElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let coverImgEl: HTMLImageElement | null = null;
+  let lastCanvasLayout: StudioCanvasLayout | null = null;
   let videoFallbackToCover = $state(false);
   let isPlaying = $state(false);
-  let isMuted = $state(false);
   let isPlayerFullscreen = $state(false);
-  let immersiveFill = $state(false);
   let wasWinFullscreen = false;
   let wasWinMaximized = false;
-  let currentTimeSec = $state(0);
-  let detectedDurationSec = $state(0);
-  let durationKnownAtInit = $state(false);
+  let currentSrcMs = $state(0);
+  let detectedDurationMs = $state(1000);
+  let durationKnownAtInit = false;
   let segStartSec = $state(0);
-  let segEndSec = $state(6);
-  let speedMultiplier = $state<1.0 | 1.5 | 2.0 | 4.0 | 8.0>(1.0);
+  let segEndSec = $state(8);
+
+  // Timeline selection state
+  let selectedSegId = $state<string | null>(null);
+  let selectedZoomId = $state<string | null>(null);
+  let selectedAnnId = $state<string | null>(null);
+  let selectedCueId = $state<string | null>(null);
+
+  // Studio export options
+  let exportFormat = $state<StudioExportFormat>('mp4_h264');
+  let exportResolution = $state<StudioExportResolution>('1080p');
+  let exportFps = $state<number>(30);
+  let exportUploadAfter = $state(false);
+
+  // SRT quick import dialog
+  let showSrtModal = $state(false);
+  let srtDraft = $state('');
+
+  // SOP helper state
   let sopMarksSec = $state<number[]>([]);
   let sopFormat = $state<OperationGuideFormat>('html');
   let sopTitle = $state('录屏操作步骤指南');
 
   const isPro = $derived(entitlement.isPro);
   const ffmpegReady = $derived(ffmpegStatus.installed && ffmpegStatus.verified);
-  const totalDurationSec = $derived.by(() => {
-    const fromSession = (session?.durationMs ?? 0) / 1000;
-    return Math.max(0.1, detectedDurationSec > 0 ? detectedDurationSec : fromSession);
-  });
-  const clampedSegment = $derived(
-    clampVideoSegment(segStartSec, segEndSec, totalDurationSec, 0.5)
-  );
   const videoStreamSrc = $derived(session?.mediaId ? mediaUrl(session.mediaId) : '');
+  const totalSrcMs = $derived(Math.max(500, project?.durationMs ?? detectedDurationMs));
 
-  function syncSegmentDefaults(next: VideoExportSession | null): void {
+  const timelineMapper = $derived.by(() => {
+    if (!project) return new StudioTimelineMapper([], totalSrcMs);
+    return new StudioTimelineMapper(project.segments, totalSrcMs);
+  });
+
+  const totalOutMs = $derived(Math.max(200, timelineMapper.totalOutputMs));
+  const currentOutMs = $derived(
+    timelineMapper.sourceToOutput(currentSrcMs)?.outMs ?? 0
+  );
+
+  const selectedSeg = $derived(
+    project?.segments.find((s) => s.id === selectedSegId) ?? null
+  );
+  const selectedZoom = $derived(
+    project?.zoomSegments.find((z) => z.id === selectedZoomId) ?? null
+  );
+  const selectedAnn = $derived(
+    project?.annotations.find((a) => a.id === selectedAnnId) ?? null
+  );
+  const selectedCue = $derived(
+    project?.captions.cues.find((c) => c.id === selectedCueId) ?? null
+  );
+
+  function errText(err: unknown): string {
+    return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+  }
+
+  function mutateProject(updater: (draft: VideoStudioProject) => VideoStudioProject): void {
+    if (!project) return;
+    project = updater(project);
+    renderOnce();
+  }
+
+  function renderOnce(): void {
+    if (!canvasEl || !project || !previewStudioMode) return;
+    const ctx = canvasEl.getContext('2d');
+    if (!ctx) return;
+    const hasVideoFrame =
+      videoEl && !videoFallbackToCover && videoEl.readyState >= 2 && videoEl.videoWidth > 0;
+    const mediaSrc = hasVideoFrame ? videoEl : coverImgEl;
+    const sw = hasVideoFrame ? videoEl!.videoWidth : project.sourceWidth || session?.width || 1920;
+    const sh = hasVideoFrame ? videoEl!.videoHeight : project.sourceHeight || session?.height || 1080;
+    lastCanvasLayout = renderStudioPreviewFrame(
+      ctx,
+      mediaSrc,
+      sw,
+      sh,
+      project,
+      currentSrcMs,
+      '720p'
+    );
+  }
+
+  async function loadProjectForSession(next: VideoExportSession | null): Promise<void> {
     videoFallbackToCover = false;
     isPlaying = false;
-    isMuted = false;
-    currentTimeSec = 0;
+    currentSrcMs = 0;
     sopMarksSec = [];
-    const rawDurSec = (next?.durationMs ?? 0) / 1000;
-    durationKnownAtInit = Number.isFinite(rawDurSec) && rawDurSec > 0;
-    const dur = Math.max(0.5, rawDurSec);
-    detectedDurationSec = dur;
-    segStartSec = 0;
-    segEndSec = Math.round(Math.min(dur, 12) * 10) / 10;
+    lastExportedUrl = '';
+    selectedSegId = null;
+    selectedZoomId = null;
+    selectedAnnId = null;
+    selectedCueId = null;
+    if (!next) {
+      project = null;
+      return;
+    }
+    detectedDurationMs = Math.max(500, next.durationMs || 1000);
+    durationKnownAtInit = Boolean(next.durationMs && next.durationMs > 0);
+    const initSec = detectedDurationMs / 1000;
+    const initSeg = clampVideoSegment(0, Math.min(8, initSec), initSec, 0.5, 15);
+    segStartSec = initSeg.startSec;
+    segEndSec = initSeg.endSec;
+    if (next.coverFrameId) {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        coverImgEl = img;
+        renderOnce();
+      };
+      img.src = frameUrl(next.coverFrameId);
+    }
+    try {
+      const loaded = await loadVideoStudioProject(next.videoPath);
+      project = loaded;
+      detectedDurationMs = Math.max(500, loaded.durationMs || next.durationMs || 1000);
+      selectedSegId = loaded.segments[0]?.id ?? null;
+      selectedZoomId = loaded.zoomSegments[0]?.id ?? null;
+      renderOnce();
+    } catch (err) {
+      statusMsg = `初始化演播室工程失败：${errText(err)}`;
+    }
   }
 
   onMount(() => {
     let disposed = false;
+    let rafId = 0;
     const unlisteners: Array<() => void> = [];
+
+    const tick = (): void => {
+      if (disposed) return;
+      if (videoEl && !videoFallbackToCover && project) {
+        const ms = Math.round(videoEl.currentTime * 1000);
+        if (!videoEl.paused && !videoEl.ended) {
+          const active = timelineMapper.sourceToOutput(ms);
+          if (!active) {
+            const nextActive = timelineMapper.nextActiveSourceMs(ms);
+            if (nextActive && nextActive.srcMs < totalSrcMs - 40) {
+              videoEl.currentTime = nextActive.srcMs / 1000;
+              currentSrcMs = nextActive.srcMs;
+            } else {
+              videoEl.pause();
+              isPlaying = false;
+            }
+          } else {
+            currentSrcMs = ms;
+            const targetRate = Math.min(8, Math.max(0.25, active.speed));
+            if (Math.abs(videoEl.playbackRate - targetRate) > 0.02) {
+              videoEl.playbackRate = targetRate;
+            }
+            const shouldMute = project.audio.muted || active.muted || project.audio.gain <= 0.01;
+            if (videoEl.muted !== shouldMute) {
+              videoEl.muted = shouldMute;
+            }
+            const targetVol = Math.min(1, Math.max(0, project.audio.gain));
+            if (Math.abs(videoEl.volume - targetVol) > 0.02) {
+              videoEl.volume = targetVol;
+            }
+          }
+        }
+        renderOnce();
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
 
     const refresh = async (): Promise<void> => {
       if (disposed) return;
@@ -106,12 +273,12 @@
         getFfmpegPluginStatus(),
       ]);
       if (disposed) return;
-      const changedPath = s?.videoPath !== session?.videoPath;
+      const changed = s?.videoPath !== session?.videoPath;
       session = s;
       entitlement = e;
       ffmpegStatus = f;
-      if (changedPath) {
-        syncSegmentDefaults(s);
+      if (changed) {
+        await loadProjectForSession(s);
       }
     };
 
@@ -128,6 +295,11 @@
         subscribeEvent('ffmpeg-status-updated', async () => {
           if (!disposed) ffmpegStatus = await getFfmpegPluginStatus();
         }),
+        subscribeEvent<StudioExportProgress>('studio-export-progress', (prog) => {
+          if (!disposed && prog) {
+            exportProgress = prog;
+          }
+        }),
       ]);
       for (const fn of subs) {
         if (disposed) fn();
@@ -137,6 +309,7 @@
 
     return () => {
       disposed = true;
+      cancelAnimationFrame(rafId);
       for (const fn of unlisteners) fn();
       if (isPlayerFullscreen && isTauriRuntime() && !wasWinFullscreen) {
         void getCurrentWindow()
@@ -146,141 +319,263 @@
     };
   });
 
+  function seekToSrcMs(ms: number): void {
+    const clamped = Math.max(0, Math.min(totalSrcMs, Math.round(ms)));
+    currentSrcMs = clamped;
+    if (videoEl) {
+      videoEl.currentTime = clamped / 1000;
+    }
+    renderOnce();
+  }
+
   function togglePlayPause(): void {
     if (!videoEl) return;
     if (videoEl.paused || videoEl.ended) {
+      const next = timelineMapper.nextActiveSourceMs(currentSrcMs);
+      if (!next || currentSrcMs >= totalSrcMs - 80) {
+        const first = timelineMapper.outputToSource(0);
+        if (first) seekToSrcMs(first.srcMs);
+      } else if (next.srcMs !== currentSrcMs) {
+        seekToSrcMs(next.srcMs);
+      }
       void videoEl.play().catch(() => {});
     } else {
       videoEl.pause();
     }
   }
 
-  function handleSeekInput(e: Event & { currentTarget: HTMLInputElement }): void {
-    const rawVal = Number(e.currentTarget.value);
-    const nextSec = Number.isFinite(rawVal)
-      ? Math.max(0, Math.min(totalDurationSec, rawVal))
-      : 0;
-    currentTimeSec = nextSec;
-    if (videoEl) {
-      videoEl.currentTime = nextSec;
+  function handleCanvasClick(e: MouseEvent): void {
+    if (!canvasEl || !project || !lastCanvasLayout) return;
+    const rect = canvasEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const cx = ((e.clientX - rect.left) / rect.width) * canvasEl.width;
+    const cy = ((e.clientY - rect.top) / rect.height) * canvasEl.height;
+    const nx = Math.max(0.05, Math.min(0.95, (cx - lastCanvasLayout.videoX) / lastCanvasLayout.videoWidth));
+    const ny = Math.max(0.05, Math.min(0.95, (cy - lastCanvasLayout.videoY) / lastCanvasLayout.videoHeight));
+
+    if (selectedZoom) {
+      mutateProject((p) => ({
+        ...p,
+        zoomSegments: p.zoomSegments.map((z) =>
+          z.id === selectedZoom.id ? { ...z, focusX: nx, focusY: ny, autoFollow: false } : z
+        ),
+      }));
+      statusMsg = `已将缩放聚焦点设至 (${Math.round(nx * 100)}%, ${Math.round(ny * 100)}%)`;
+      return;
+    }
+
+    if (selectedAnn && (selectedAnn.kind === 'step_badge' || selectedAnn.kind === 'text')) {
+      mutateProject((p) => ({
+        ...p,
+        annotations: p.annotations.map((a) =>
+          a.id === selectedAnn.id ? { ...a, x: nx, y: ny, x2: nx, y2: ny } : a
+        ),
+      }));
+      statusMsg = '已移动标注落点位置';
     }
   }
 
-  function toggleMute(): void {
-    if (!videoEl) return;
-    videoEl.muted = !videoEl.muted;
-    isMuted = videoEl.muted;
+  function handleSplitAtPlayhead(): void {
+    if (!project) return;
+    const nextSegs = splitClipSegmentsAtMs(project.segments, currentSrcMs, 250);
+    if (nextSegs.length === project.segments.length) {
+      statusMsg = '请将播放头移至片段内部（距两端至少 0.3 秒）再分割';
+      return;
+    }
+    mutateProject((p) => ({ ...p, segments: nextSegs }));
+    statusMsg = `已在 ${formatMsPrecise(currentSrcMs)} 处分割片段（共 ${nextSegs.length} 段）`;
   }
 
-  async function enterPlayerFullscreen(): Promise<void> {
-    if (isPlayerFullscreen) return;
-    isPlayerFullscreen = true;
-    immersiveFill = false;
-    if (isTauriRuntime()) {
-      try {
-        const win = getCurrentWindow();
-        wasWinFullscreen = await win.isFullscreen().catch(() => false);
-        wasWinMaximized = await win.isMaximized().catch(() => false);
-        if (!wasWinFullscreen) {
-          await win.setFullscreen(true);
-        }
-      } catch {
-        // Keep in-window fullscreen stage cleanly if OS call fails
+  function handleToggleSegmentDeleted(segId: string): void {
+    if (!project) return;
+    const keptCount = project.segments.filter((s) => !s.deleted).length;
+    const target = project.segments.find((s) => s.id === segId);
+    if (target && !target.deleted && keptCount <= 1) {
+      statusMsg = '至少需要保留 1 个有效视频片段';
+      return;
+    }
+    mutateProject((p) => ({
+      ...p,
+      segments: p.segments.map((s) => (s.id === segId ? { ...s, deleted: !s.deleted } : s)),
+    }));
+  }
+
+  function handleSegmentSpeed(segId: string, speed: number): void {
+    mutateProject((p) => ({
+      ...p,
+      segments: p.segments.map((s) => (s.id === segId ? { ...s, speed } : s)),
+    }));
+  }
+
+  function handleToggleSegmentMuted(segId: string): void {
+    mutateProject((p) => ({
+      ...p,
+      segments: p.segments.map((s) => (s.id === segId ? { ...s, muted: !s.muted } : s)),
+    }));
+  }
+
+  function handleAddZoomAtPlayhead(): void {
+    if (!project) return;
+    const z = createDefaultStudioZoom(currentSrcMs, totalSrcMs, 1.85);
+    mutateProject((p) => ({
+      ...p,
+      zoomSegments: [...p.zoomSegments, z].sort((a, b) => a.startMs - b.startMs),
+    }));
+    selectedZoomId = z.id;
+    inspectorTab = 'camera';
+  }
+
+  async function handleAutoGenerateZooms(): Promise<void> {
+    if (!project) return;
+    if (project.telemetry.clicks.length === 0) {
+      statusMsg = '当前视频没有记录到鼠标点击轨迹（可点击「+ 新增缩放」手动添加聚焦片段）';
+      return;
+    }
+    try {
+      const zooms = await generateStudioAutoZooms(project, 1.85);
+      mutateProject((p) => ({ ...p, zoomSegments: zooms }));
+      selectedZoomId = zooms[0]?.id ?? null;
+      statusMsg = `已根据 ${project.telemetry.clicks.length} 次鼠标点击自动生成 ${zooms.length} 个平滑缩放片段`;
+    } catch (err) {
+      statusMsg = `自动生成缩放失败：${errText(err)}`;
+    }
+  }
+
+  function handleAddAnnotation(kind: StudioAnnotationKind): void {
+    if (!project) return;
+    const nextStep =
+      project.annotations.filter((a) => a.kind === 'step_badge').length + 1;
+    const ann = createDefaultStudioAnnotation(kind, currentSrcMs, totalSrcMs, nextStep);
+    mutateProject((p) => ({ ...p, annotations: [...p.annotations, ann] }));
+    selectedAnnId = ann.id;
+    inspectorTab = 'annotate';
+  }
+
+  function handleAddCaptionAtPlayhead(): void {
+    if (!project) return;
+    const startMs = Math.round(currentSrcMs);
+    const endMs = Math.min(totalSrcMs, startMs + 2500);
+    const cue: StudioCaptionCue = {
+      id: `cap_${Date.now()}`,
+      startMs,
+      endMs: Math.max(startMs + 400, endMs),
+      text: '输入字幕内容',
+    };
+    mutateProject((p) => ({
+      ...p,
+      captions: {
+        ...p.captions,
+        enabled: true,
+        cues: [...p.captions.cues, cue].sort((a, b) => a.startMs - b.startMs),
+      },
+    }));
+    selectedCueId = cue.id;
+    inspectorTab = 'annotate';
+  }
+
+  async function handleImportSrt(): Promise<void> {
+    if (!project || !srtDraft.trim()) return;
+    try {
+      const cues = await importSrtCaptions(srtDraft);
+      if (cues.length === 0) {
+        statusMsg = '未能识别有效 SRT/VTT 字幕条目，请检查时间码格式（如 00:00:01,000 --> 00:00:03,500）';
+        return;
       }
+      mutateProject((p) => ({
+        ...p,
+        captions: { ...p.captions, enabled: true, cues },
+      }));
+      selectedCueId = cues[0]?.id ?? null;
+      showSrtModal = false;
+      srtDraft = '';
+      statusMsg = `已成功导入 ${cues.length} 条时间轴字幕`;
+    } catch (err) {
+      statusMsg = `导入字幕失败：${errText(err)}`;
     }
   }
 
-  async function exitPlayerFullscreen(): Promise<void> {
-    if (!isPlayerFullscreen) return;
-    isPlayerFullscreen = false;
-    immersiveFill = false;
-    if (isTauriRuntime()) {
-      try {
-        const win = getCurrentWindow();
-        if (!wasWinFullscreen) {
-          await win.setFullscreen(false);
-          if (wasWinMaximized) {
-            await win.maximize().catch(() => {});
-          }
-        }
-      } catch {
-        // Ignore window restore errors
+  async function handleExportSrt(): Promise<void> {
+    if (!project || project.captions.cues.length === 0) {
+      statusMsg = '当前字幕轨为空，请先添加或导入字幕';
+      return;
+    }
+    try {
+      const srt = await exportSrtCaptions(project.captions.cues);
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'captions'),
+        'srt',
+        'SRT 字幕文件'
+      );
+      if (targetPath === null) return;
+      const saved = await saveTextFile(srt, targetPath, 'captions');
+      statusMsg = saved ? `SRT 字幕已导出：${saved}` : 'SRT 字幕已复制';
+    } catch (err) {
+      statusMsg = `导出字幕失败：${errText(err)}`;
+    }
+  }
+
+  async function handleSaveProject(): Promise<void> {
+    if (!project || savingProject) return;
+    savingProject = true;
+    try {
+      await saveVideoStudioProject(project);
+      statusMsg = '演播室非破坏工程已保存（下次打开该录屏可继续无缝精编）';
+    } catch (err) {
+      statusMsg = `保存工程失败：${errText(err)}`;
+    } finally {
+      savingProject = false;
+    }
+  }
+
+  async function handleExportStudio(): Promise<void> {
+    if (!project || !session) return;
+    if (!isPro) {
+      await openPaywall('screen_record', false);
+      return;
+    }
+    const ext = exportFormat === 'gif' ? 'gif' : 'mp4';
+    const filterName = ext === 'gif' ? '演播室 GIF 动图' : '演播室高清 MP4';
+    busyLabel = '正在硬件渲染演播室成片…';
+    exportProgress = { percent: 2, stage: '正在准备画布与字幕图层…', currentFrame: 0, totalFrames: 1 };
+    lastExportedUrl = '';
+    try {
+      const st = await getAppSettings();
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, 'studio'),
+        ext,
+        filterName
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        exportProgress = null;
+        return;
       }
+      const stamps = renderStudioOverlayStampsForExport(
+        project,
+        exportFormat === 'gif' ? '720p' : exportResolution
+      );
+      const res = await exportStudioVideo({
+        project,
+        format: exportFormat,
+        resolution: exportFormat === 'gif' ? '720p' : exportResolution,
+        fps: exportFormat === 'gif' ? Math.min(15, exportFps) : exportFps,
+        targetPath: targetPath ?? null,
+        uploadAfter: exportUploadAfter,
+        overlayStamps: stamps,
+      });
+      lastExportedUrl = res.uploadedUrl || '';
+      statusMsg = res.uploadedUrl
+        ? `成片已导出并上传云端（分享链接已复制）：${res.uploadedUrl}`
+        : `演播室成片已导出（${res.width}×${res.height} · ${formatFileSize(res.fileSizeBytes)}）：${res.outputPath}`;
+    } catch (err) {
+      statusMsg = `演播室导出失败：${errText(err)}`;
+    } finally {
+      busyLabel = '';
+      exportProgress = null;
     }
-  }
-
-  async function togglePlayerFullscreen(): Promise<void> {
-    if (isPlayerFullscreen) {
-      await exitPlayerFullscreen();
-    } else {
-      await enterPlayerFullscreen();
-    }
-  }
-
-  async function handleCloseStudio(): Promise<void> {
-    if (isPlayerFullscreen) {
-      await exitPlayerFullscreen();
-    }
-    await closeVideoExportStudio();
-  }
-
-  function errText(err: unknown): string {
-    return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-  }
-
-  function handleVideoTimeUpdate(): void {
-    if (videoEl) {
-      currentTimeSec = videoEl.currentTime;
-    }
-  }
-
-  function handleVideoMetadata(): void {
-    if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
-      detectedDurationSec = videoEl.duration;
-      if (!durationKnownAtInit) {
-        durationKnownAtInit = true;
-        segStartSec = 0;
-        segEndSec = Math.round(Math.min(videoEl.duration, 12) * 10) / 10;
-      } else if (segEndSec <= segStartSec || segEndSec > videoEl.duration) {
-        segEndSec = Math.round(Math.min(videoEl.duration, 15) * 10) / 10;
-      }
-    }
-  }
-
-  function handleSegStartInput(e: Event & { currentTarget: HTMLInputElement }): void {
-    const rawVal = Number(e.currentTarget.value);
-    const minSpan = Math.min(0.5, totalDurationSec);
-    const maxStart = Math.max(0, Math.round((totalDurationSec - minSpan) * 10) / 10);
-    const nextStart = Math.max(0, Math.min(maxStart, Math.round(rawVal * 10) / 10));
-    segStartSec = nextStart;
-    if (segEndSec < nextStart + minSpan) {
-      segEndSec = Math.min(totalDurationSec, Math.round((nextStart + minSpan) * 10) / 10);
-    }
-    e.currentTarget.value = String(segStartSec);
-  }
-
-  function handleSegEndInput(e: Event & { currentTarget: HTMLInputElement }): void {
-    const rawVal = Number(e.currentTarget.value);
-    const minSpan = Math.min(0.5, totalDurationSec);
-    const minEnd = Math.min(totalDurationSec, minSpan);
-    const nextEnd = Math.max(minEnd, Math.min(totalDurationSec, Math.round(rawVal * 10) / 10));
-    segEndSec = nextEnd;
-    if (segStartSec > nextEnd - minSpan) {
-      segStartSec = Math.max(0, Math.round((nextEnd - minSpan) * 10) / 10);
-    }
-    e.currentTarget.value = String(segEndSec);
-  }
-
-  function setStartFromPlayhead(): void {
-    const next = clampVideoSegment(currentTimeSec, Math.max(currentTimeSec + 0.5, segEndSec), totalDurationSec, 0.5);
-    segStartSec = next.startSec;
-    segEndSec = next.endSec;
-  }
-
-  function setEndFromPlayhead(): void {
-    const next = clampVideoSegment(Math.min(segStartSec, Math.max(0, currentTimeSec - 0.5)), currentTimeSec, totalDurationSec, 0.5);
-    segStartSec = next.startSec;
-    segEndSec = next.endSec;
   }
 
   async function handleExportRaw(): Promise<void> {
@@ -308,10 +603,7 @@
 
   async function handleExtractCurrentFrame(pinAfter: boolean): Promise<void> {
     if (!session) return;
-    const timeMs = Math.max(0, Math.round(currentTimeSec * 1000));
-    busyLabel = pinAfter
-      ? `正在截取 ${formatSecondsPrecise(currentTimeSec)} 播放帧并贴图…`
-      : `正在导出 ${formatSecondsPrecise(currentTimeSec)} 播放帧 PNG…`;
+    busyLabel = pinAfter ? '正在截取当前帧并置顶贴图…' : '正在保存当前帧 PNG…';
     try {
       let targetPath: string | undefined = undefined;
       if (!pinAfter) {
@@ -330,28 +622,81 @@
       }
       const out = await extractVideoCoverAt({
         videoPath: session.videoPath,
-        timeMs,
+        timeMs: Math.round(currentSrcMs),
         pinAfter,
         targetPath,
       });
       statusMsg = pinAfter
-        ? `已将 ${formatSecondsPrecise(currentTimeSec)} 帧置顶贴图`
-        : `当前播放帧已保存：${out}`;
+        ? `已将 ${formatMsPrecise(currentSrcMs)} 帧置顶贴图`
+        : `当前帧已保存：${out}`;
     } catch (err) {
-      statusMsg = `截取播放帧失败：${errText(err)}`;
+      statusMsg = `截取帧失败：${errText(err)}`;
     } finally {
       busyLabel = '';
     }
   }
 
-  async function handleExportSegmentGif(): Promise<void> {
+  async function handleQuickTranscode(profile: VideoTranscodeProfile, title: string): Promise<void> {
+    if (!isPro) {
+      await openPaywall('screen_record', false);
+      return;
+    }
+    busyLabel = `正在执行 ${title}…`;
+    try {
+      const st = await getAppSettings();
+      const ext =
+        profile === 'ffmpeg_webm_vp9' ? 'webm' : profile === 'ffmpeg_audio_mp3' ? 'mp3' : 'mp4';
+      const targetPath = await resolveSaveTargetPath(
+        st.autoSaveToDownloadDir,
+        previewFilenameTemplate(st.filenameTemplate, profile),
+        ext,
+        ext.toUpperCase()
+      );
+      if (targetPath === null) {
+        busyLabel = '';
+        return;
+      }
+      const out = await transcodeActiveVideo(profile, targetPath);
+      statusMsg = `${title} 已完成：${out}`;
+    } catch (err) {
+      statusMsg = `${title} 失败：${errText(err)}`;
+    } finally {
+      busyLabel = '';
+    }
+  }
+
+  function handleSegStartInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    const raw = Number(e.currentTarget.value);
+    const maxSec = Math.max(1, totalSrcMs / 1000);
+    const clamped = clampVideoSegment(Number.isFinite(raw) ? raw : 0, segEndSec, maxSec, 0.5, 15);
+    segStartSec = clamped.startSec;
+    segEndSec = clamped.endSec;
+    e.currentTarget.value = String(segStartSec);
+  }
+
+  function handleSegEndInput(e: Event & { currentTarget: HTMLInputElement }): void {
+    const raw = Number(e.currentTarget.value);
+    const maxSec = Math.max(1, totalSrcMs / 1000);
+    const clamped = clampVideoSegment(segStartSec, Number.isFinite(raw) ? raw : maxSec, maxSec, 0.5, 15);
+    segStartSec = clamped.startSec;
+    segEndSec = clamped.endSec;
+    e.currentTarget.value = String(segEndSec);
+  }
+
+  async function handleQuickSegmentGif(): Promise<void> {
     if (!session) return;
     if (!isPro) {
       await openPaywall('screen_record', false);
       return;
     }
-    const seg = clampVideoSegment(segStartSec, segEndSec, totalDurationSec, 0.5, 15);
-    busyLabel = `正在将 ${formatSecondsPrecise(seg.startSec)}–${formatSecondsPrecise(seg.endSec)} 转为循环 GIF…`;
+    const seg = clampVideoSegment(
+      segStartSec,
+      segEndSec,
+      totalSrcMs / 1000,
+      0.5,
+      15
+    );
+    busyLabel = '正在导出快捷片段 GIF…';
     try {
       const st = await getAppSettings();
       const targetPath = await resolveSaveTargetPath(
@@ -374,152 +719,66 @@
         },
         targetPath
       );
-      statusMsg = `片段 GIF 已导出（零 FFmpeg）：${out}`;
+      statusMsg = `快捷 GIF 已导出：${out}`;
     } catch (err) {
-      statusMsg = `片段转 GIF 失败：${errText(err)}`;
+      statusMsg = `转 GIF 失败：${errText(err)}`;
     } finally {
       busyLabel = '';
     }
   }
 
-  async function handleTrimAndSpeedMp4(): Promise<void> {
-    if (!session) return;
-    if (!isPro) {
-      await openPaywall('screen_record', false);
-      return;
-    }
-    const seg = clampedSegment;
-    busyLabel = ffmpegReady
-      ? `正在裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4…`
-      : `正在使用原生硬件引擎裁剪并按 ${speedMultiplier.toFixed(1)}× 导出 MP4（零 FFmpeg）…`;
-    try {
-      const st = await getAppSettings();
-      const targetPath = await resolveSaveTargetPath(
-        st.autoSaveToDownloadDir,
-        previewFilenameTemplate(st.filenameTemplate, `trim_${speedMultiplier}x`),
-        'mp4',
-        'MP4 视频'
-      );
-      if (targetPath === null) {
-        busyLabel = '';
-        return;
-      }
-      const out = await trimSpeedVideoWithFfmpeg({
-        videoPath: session.videoPath,
-        startSec: seg.startSec,
-        endSec: seg.endSec,
-        speedMultiplier,
-        targetPath,
-      });
-      statusMsg = `裁剪倍速 MP4 已导出：${out}`;
-    } catch (err) {
-      statusMsg = `裁剪倍速失败：${errText(err)}`;
-    } finally {
-      busyLabel = '';
-    }
-  }
-
-  async function handleTranscode(profile: VideoTranscodeProfile, title: string): Promise<void> {
-    if (!isPro) {
-      await openPaywall('screen_record', false);
-      return;
-    }
-    busyLabel = `正在执行 ${title}…`;
-    try {
-      const st = await getAppSettings();
-      const ext =
-        profile === 'ffmpeg_webm_vp9'
-          ? 'webm'
-          : profile === 'ffmpeg_audio_mp3'
-            ? 'mp3'
-            : 'mp4';
-      const filterName =
-        ext === 'webm' ? 'WebM 视频' : ext === 'mp3' ? 'MP3 音频' : 'MP4 视频';
-      const targetPath = await resolveSaveTargetPath(
-        st.autoSaveToDownloadDir,
-        previewFilenameTemplate(st.filenameTemplate, profile),
-        ext,
-        filterName
-      );
-      if (targetPath === null) {
-        busyLabel = '';
-        return;
-      }
-      const out = await transcodeActiveVideo(profile, targetPath);
-      statusMsg = `${title} 已完成：${out}`;
-    } catch (err) {
-      statusMsg = `${title} 失败：${errText(err)}`;
-    } finally {
-      busyLabel = '';
-    }
-  }
-
-  function addCurrentSopMark(): void {
-    const rounded = Math.round(currentTimeSec * 10) / 10;
-    if (sopMarksSec.some((s) => Math.abs(s - rounded) < 0.25)) {
-      statusMsg = `时间点 ${formatSecondsPrecise(rounded)} 已在步骤列表中`;
-      return;
-    }
-    sopMarksSec = [...sopMarksSec, rounded].sort((a, b) => a - b).slice(0, 16);
-    statusMsg = `已标记第 ${sopMarksSec.length} 步关键帧 (${formatSecondsPrecise(rounded)})`;
-  }
-
-  function removeSopMark(sec: number): void {
-    sopMarksSec = sopMarksSec.filter((s) => s !== sec);
-  }
-
-  async function handleExportVideoToSop(): Promise<void> {
+  async function handleExportVideoSop(): Promise<void> {
     if (!session) return;
     if (!isPro) {
       await openPaywall('guide_export', false);
       return;
     }
+    // Prefer recorded markers or clicks or evenly spaced frames
+    const markerSecs = (project?.markers ?? []).map((m) => m.tMs / 1000);
+    const fallbackSopCount = Math.min(6, Math.max(3, Math.ceil(totalSrcMs / 4000)));
+    const chosenSecs: number[] =
+      sopMarksSec.length > 0
+        ? sopMarksSec
+        : markerSecs.length > 0
+          ? markerSecs.slice(0, 12)
+          : Array.from({ length: fallbackSopCount }, (_, i) =>
+              ((totalSrcMs / 1000) * (i + 0.5)) / fallbackSopCount
+            );
+    busyLabel = `正在截取 ${chosenSecs.length} 步关键帧生成 SOP 手册…`;
     try {
+      const items = await extractVideoSopFrames({
+        videoPath: session.videoPath,
+        timestampsMs: chosenSecs.map((s) => Math.round(s * 1000)),
+      });
+      if (items.length === 0) throw new Error('未能提取有效关键帧');
       const st = await getAppSettings();
       const ext =
-        sopFormat === 'markdown' ? 'md' : sopFormat === 'long_image' ? 'png' : sopFormat;
-      const filterName =
-        sopFormat === 'html'
-          ? 'HTML 图文手册'
-          : sopFormat === 'markdown'
-            ? 'Markdown 手册'
-            : sopFormat === 'long_image'
-              ? '竖版长图 SOP (PNG)'
-              : 'PDF 手册';
+        sopFormat === 'markdown' ? 'md' : sopFormat === 'pdf' ? 'pdf' : sopFormat === 'long_image' ? 'png' : 'html';
       const targetPath = await resolveSaveTargetPath(
         st.autoSaveToDownloadDir,
-        previewFilenameTemplate(st.filenameTemplate, 'video_sop'),
+        previewFilenameTemplate(st.filenameTemplate, 'sop_guide'),
         ext,
-        filterName
+        'SOP 步骤手册'
       );
       if (targetPath === null) {
-        return;
-      }
-      busyLabel = '正在抽取录屏关键帧并生成图文 SOP 步骤手册…';
-      const timestampsMs = sopMarksSec.map((s) => Math.round(s * 1000));
-      const frames = await extractVideoSopFrames({
-        videoPath: session.videoPath,
-        timestampsMs,
-      });
-      if (frames.length === 0) {
-        statusMsg = '未能从视频中抽取到步骤关键帧';
+        busyLabel = '';
         return;
       }
       const res = await exportOperationGuide({
         title: sopTitle.trim() || '录屏操作步骤指南',
-        subtitle: `由瞬贴 PinShot 自动抽取 ${frames.length} 步关键画面生成`,
+        subtitle: `由瞬贴演播室提取 ${items.length} 个操作关键帧生成`,
         format: sopFormat,
-        steps: frames.map((item, idx) => ({
-          historyId: item.id,
-          title: `步骤 ${idx + 1}：${item.title}`,
-          note: '根据录屏关键画面自动生成，可直接用于操作文档或工单复现说明。',
+        steps: items.map((it, idx) => ({
+          historyId: it.id,
+          title: `步骤 ${idx + 1} · ${formatSecondsPrecise(chosenSecs[idx] ?? 0)}`,
+          note: '',
         })),
         uploadImages: false,
         targetPath: targetPath ?? null,
       });
-      statusMsg = `图文步骤 SOP（共 ${res.stepCount} 步）已生成：${res.outputPath}`;
+      statusMsg = `图文 SOP 手册已导出（${res.stepCount} 步）：${res.outputPath}`;
     } catch (err) {
-      statusMsg = `生成图文 SOP 失败：${errText(err)}`;
+      statusMsg = `导出 SOP 手册失败：${errText(err)}`;
     } finally {
       busyLabel = '';
     }
@@ -531,918 +790,2378 @@
       await addToStagingShelf({
         id: '',
         kind: 'video',
-        title: `录屏 ${session.width}×${session.height} (${formatFileSize(session.fileSizeBytes)})`,
+        title: `演播室录屏 (${session.width}×${session.height})`,
         previewText: session.videoPath,
         frameId: session.coverFrameId || '',
         filePath: session.videoPath,
-        textContent: '',
+        textContent: session.videoPath,
         createdAt: Date.now(),
       });
-      statusMsg = '已将当前录屏加入「中转暂存篮」，可在主窗口统一整理分发';
+      statusMsg = '已放入中转暂存篮';
     } catch (err) {
       statusMsg = `加入暂存篮失败：${errText(err)}`;
     }
   }
 
-  function handleKeyDown(e: KeyboardEvent): void {
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') {
-      if (isPlayerFullscreen) {
-        e.preventDefault();
-        void exitPlayerFullscreen();
-        return;
+  async function toggleFullscreen(): Promise<void> {
+    if (isPlayerFullscreen) {
+      isPlayerFullscreen = false;
+      if (isTauriRuntime() && !wasWinFullscreen) {
+        const win = getCurrentWindow();
+        await win.setFullscreen(false).catch(() => {});
+        if (wasWinMaximized) await win.maximize().catch(() => {});
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
       }
-      if (typeof document !== 'undefined' && document.fullscreenElement) return;
-      if (busyLabel) return;
-      void handleCloseStudio();
-      return;
+    } else {
+      isPlayerFullscreen = true;
+      if (isTauriRuntime()) {
+        const win = getCurrentWindow();
+        wasWinFullscreen = await win.isFullscreen().catch(() => false);
+        wasWinMaximized = await win.isMaximized().catch(() => false);
+        if (!wasWinFullscreen) await win.setFullscreen(true).catch(() => {});
+      } else if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.().catch(() => {});
+      }
     }
-    const target = e.target;
-    const isTextEditable =
-      (target instanceof HTMLInputElement && target.type !== 'range' && target.type !== 'checkbox') ||
-      target instanceof HTMLTextAreaElement ||
-      target instanceof HTMLSelectElement;
-    if (isTextEditable || !videoEl || !videoStreamSrc || videoFallbackToCover) return;
-    if (e.key === ' ') {
+  }
+
+  async function handleClose(): Promise<void> {
+    if (busyLabel) return;
+    if (isPlayerFullscreen) await toggleFullscreen();
+    if (project) {
+      await saveVideoStudioProject(project).catch(() => {});
+    }
+    await closeVideoExportStudio();
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent): void {
+    const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.key === 'Escape' && isPlayerFullscreen) {
+      e.preventDefault();
+      void toggleFullscreen();
+    } else if (e.key === ' ') {
       e.preventDefault();
       togglePlayPause();
-    } else if (e.key.toLowerCase() === 'f') {
+    } else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
-      void togglePlayerFullscreen();
+      handleSplitAtPlayhead();
+    } else if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      handleAddZoomAtPlayhead();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      seekToSrcMs(currentSrcMs - 1000);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      seekToSrcMs(currentSrcMs + 1000);
     }
+  }
+
+  function handleRulerClick(e: MouseEvent): void {
+    const el = e.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    seekToSrcMs(ratio * totalSrcMs);
+  }
+
+  function pct(ms: number): string {
+    return `${Math.max(0, Math.min(100, (ms / totalSrcMs) * 100)).toFixed(2)}%`;
+  }
+
+  function widthPct(startMs: number, endMs: number): string {
+    return `${Math.max(1.2, Math.min(100, ((endMs - startMs) / totalSrcMs) * 100)).toFixed(2)}%`;
   }
 </script>
 
-<svelte:window onkeydown={handleKeyDown} />
+<svelte:window onkeydown={handleWindowKeydown} />
 
-<div class="studio">
-  <header class="head studio-header">
-    <div class="studio-header-main">
-      <h1 class="studio-header-title">
-        <span class="title-icon-badge"><Icon name="video" size={16} /></span>
-        录屏导出与视频工作台
-      </h1>
-      <p class="studio-header-sub">HTTP 206 实时流畅回放 · 任意播放帧截取 · 零 FFmpeg 片段转 GIF 与硬件转码</p>
-    </div>
-    <button
-      type="button"
-      class="btn btn-secondary"
-      aria-label="关闭视频工作台窗口"
-      onclick={() => void handleCloseStudio()}
-    >
-      <Icon name="x" size={14} />
-      关闭
-    </button>
-  </header>
+<div class="studio-shell" class:is-fullscreen={isPlayerFullscreen}>
+  <!-- Top Studio Header -->
+  {#if !isPlayerFullscreen}
+    <header class="studio-top">
+      <div class="brand-left">
+        <span class="brand-badge"><Icon name="film" size={15} /></span>
+        <div class="brand-copy">
+          <strong>演播室多轨视频工作台</strong>
+          {#if session}
+            <span class="mono meta-line">
+              {session.width}×{session.height} · 成片 {formatMsPrecise(totalOutMs)}（原片 {formatMsPrecise(totalSrcMs)}）· {formatFileSize(session.fileSizeBytes)}
+              {#if project && project.telemetry.clicks.length > 0}
+                · 采集 {project.telemetry.clicks.length} 次点击
+              {/if}
+              {#if project && project.markers.length > 0}
+                · {project.markers.length} 个打点
+              {/if}
+            </span>
+          {/if}
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <div class="seg" role="group" aria-label="切换演播室预览与原始画面">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={previewStudioMode}
+            aria-label="切换为演播室合成预览"
+            onclick={() => {
+              previewStudioMode = true;
+              renderOnce();
+            }}
+          >
+            演播室合成
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={!previewStudioMode}
+            aria-label="切换为原始录屏画面"
+            onclick={() => (previewStudioMode = false)}
+          >
+            原始视频
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={savingProject || !project}
+          aria-label="保存演播室非破坏编辑工程"
+          onclick={() => void handleSaveProject()}
+        >
+          <Icon name="save" size={13} />
+          {savingProject ? '保存中…' : '保存工程'}
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={Boolean(busyLabel) || !project}
+          aria-label="一键导出高清演播室成片"
+          onclick={() => {
+            inspectorTab = 'export';
+            void handleExportStudio();
+          }}
+        >
+          <Icon name="download" size={13} />
+          导出成片
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="关闭演播室视频工作台"
+          onclick={() => void handleClose()}
+        >
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+    </header>
+  {/if}
 
   {#if !session}
-    <div class="empty card">未检测到活动录屏会话，请从历史记录或新录屏打开。</div>
+    <div class="empty-stage">
+      <Icon name="video" size={32} />
+      <p>当前没有打开的视频会话，请先完成一次录屏或在历史记录中选择视频进入演播室。</p>
+    </div>
   {:else}
-    <div class="workspace">
-      <!-- Left: Unobstructed HTML5 Video Stage + Dedicated Non-Occluding Transport Bar + True Native Fullscreen -->
-      <section
-        class="preview-pane card"
-        class:is-fullscreen={isPlayerFullscreen}
-        class:immersive-fill={isPlayerFullscreen && immersiveFill}
-      >
-        <div class="cover-box">
-          {#if videoStreamSrc && !videoFallbackToCover}
-            <video
-              bind:this={videoEl}
-              class="video-player"
-              src={videoStreamSrc}
-              poster={session.coverFrameId ? frameUrl(session.coverFrameId) : undefined}
-              playsinline
-              preload="metadata"
-              aria-label="录制视频交互预览播放器"
-              onclick={togglePlayPause}
-              ondblclick={() => void togglePlayerFullscreen()}
-              onplay={() => (isPlaying = true)}
-              onpause={() => (isPlaying = false)}
-              onended={() => (isPlaying = false)}
-              onvolumechange={() => {
-                if (videoEl) isMuted = videoEl.muted;
-              }}
-              ontimeupdate={handleVideoTimeUpdate}
-              onloadedmetadata={handleVideoMetadata}
-              onerror={() => (videoFallbackToCover = true)}
+    <div class="workspace-grid">
+      <!-- Left: Live Stage + Multi-Track Timeline -->
+      <main class="stage-column">
+        <div class="canvas-stage">
+          <!-- Hidden source video stream driving Canvas 2D compositor (shown directly in Raw mode) -->
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            bind:this={videoEl}
+            class="raw-video"
+            class:hidden-src={previewStudioMode}
+            src={videoStreamSrc}
+            playsinline
+            preload="auto"
+            onloadedmetadata={() => {
+              if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+                const durMs = Math.round(videoEl.duration * 1000);
+                detectedDurationMs = durMs;
+                if (!durationKnownAtInit) {
+                  durationKnownAtInit = true;
+                  const clamped = clampVideoSegment(0, Math.min(8, durMs / 1000), durMs / 1000, 0.5, 15);
+                  segStartSec = clamped.startSec;
+                  segEndSec = clamped.endSec;
+                }
+                if (project && project.durationMs < durMs) {
+                  project = { ...project, durationMs: durMs };
+                }
+              }
+              renderOnce();
+            }}
+            onplay={() => (isPlaying = true)}
+            onpause={() => (isPlaying = false)}
+            onended={() => (isPlaying = false)}
+            onseeked={() => renderOnce()}
+            onerror={() => {
+              videoFallbackToCover = true;
+              renderOnce();
+            }}
+          ></video>
+
+          {#if previewStudioMode}
+            <canvas
+              bind:this={canvasEl}
+              class="studio-canvas"
+              class:pick-focus={Boolean(selectedZoom)}
+              title={selectedZoom ? '点击画面任意位置即可设置当前缩放片段的聚焦中心' : '演播室实时合成画布'}
+              onclick={handleCanvasClick}
+            ></canvas>
+          {/if}
+
+          {#if isPlayerFullscreen}
+            <button
+              type="button"
+              class="fs-exit-btn"
+              aria-label="退出全屏预览"
+              onclick={() => void toggleFullscreen()}
             >
-              <track kind="captions" />
-            </video>
-            {#if isPlayerFullscreen && immersiveFill}
-              <div class="fs-floating-pill">
-                <button
-                  type="button"
-                  class="transport-btn"
-                  aria-label="恢复显示底部播放控制栏"
-                  onclick={() => (immersiveFill = false)}
-                >
-                  显示控制栏
-                </button>
-                <button
-                  type="button"
-                  class="transport-btn"
-                  aria-label="退出全屏视频预览"
-                  onclick={() => void exitPlayerFullscreen()}
-                >
-                  <Icon name="minimize" size={13} />
-                  退出全屏 (Esc)
-                </button>
-              </div>
-            {/if}
-          {:else if session.coverFrameId}
-            <img src={frameUrl(session.coverFrameId)} alt="录屏视频封面预览" class="cover-img" />
-          {:else}
-            <div class="cover-placeholder"><Icon name="video" size={20} /> {session.width}×{session.height}</div>
+              <Icon name="minimize" size={14} />
+              退出全屏 (Esc)
+            </button>
           {/if}
         </div>
 
-        {#if videoStreamSrc && !videoFallbackToCover && !(isPlayerFullscreen && immersiveFill)}
-          <div class="transport-bar" role="toolbar" aria-label="录屏视频播放控制栏">
+        <!-- Transport & Quick Edit Bar -->
+        <div class="transport-bar">
+          <div class="transport-left">
             <button
               type="button"
-              class="transport-btn play-btn"
-              aria-label={isPlaying ? '暂停视频播放' : '开始播放视频'}
-              title={isPlaying ? '暂停 (Space)' : '播放 (Space)'}
+              class="icon-pill primary"
+              aria-label={isPlaying ? '暂停播放' : '开始播放预览'}
               onclick={togglePlayPause}
             >
-              <Icon name={isPlaying ? 'pause' : 'play'} size={13} />
+              <Icon name={isPlaying ? 'pause' : 'play'} size={14} />
             </button>
-            <input
-              type="range"
-              class="transport-seek"
-              min="0"
-              max={totalDurationSec}
-              step="0.05"
-              value={Math.min(currentTimeSec, totalDurationSec)}
-              aria-label="拖动调整录屏回放进度"
-              oninput={handleSeekInput}
-            />
-            <span class="transport-time mono">
-              {formatSecondsPrecise(currentTimeSec)} / {formatSecondsPrecise(totalDurationSec)}
+            <span class="mono time-readout" title={`成片进度 ${formatMsPrecise(currentOutMs)} / ${formatMsPrecise(totalOutMs)}`}>
+              {formatMsPrecise(currentSrcMs)} / {formatMsPrecise(totalSrcMs)}
             </span>
+          </div>
+
+          <div class="transport-tools">
             <button
               type="button"
-              class="transport-btn"
-              disabled={!session.hasAudio}
-              aria-label={!session.hasAudio ? '当前录屏无音轨' : isMuted ? '取消视频静音' : '视频静音'}
-              title={!session.hasAudio ? '当前录屏未包含音轨' : isMuted ? '取消静音' : '静音'}
-              onclick={toggleMute}
+              class="tool-chip"
+              title="在播放头位置分割视频片段（快捷键 S）"
+              aria-label="在当前播放头分割视频片段"
+              onclick={handleSplitAtPlayhead}
             >
-              <Icon name={!session.hasAudio || isMuted ? 'volume-x' : 'volume-2'} size={13} />
+              <Icon name="scissors" size={13} />
+              分割
             </button>
-            {#if isPlayerFullscreen}
-              <button
-                type="button"
-                class="transport-btn"
-                aria-label="隐藏底部控制栏并铺满全屏画面"
-                title="隐藏底部控制栏铺满屏幕"
-                onclick={() => (immersiveFill = true)}
-              >
-                铺满
-              </button>
-            {/if}
             <button
               type="button"
-              class="transport-btn fs-btn"
-              aria-label={isPlayerFullscreen ? '退出全屏视频预览' : '全屏预览录制视频'}
-              title={isPlayerFullscreen ? '退出全屏 (Esc / F)' : '全屏播放 (F / 双击画面)'}
-              onclick={() => void togglePlayerFullscreen()}
+              class="tool-chip"
+              title="在当前播放头添加平滑缩放聚焦片段（快捷键 Z）"
+              aria-label="在当前播放头添加缩放聚焦"
+              onclick={handleAddZoomAtPlayhead}
+            >
+              <Icon name="search" size={13} />
+              + 缩放
+            </button>
+            <button
+              type="button"
+              class="tool-chip"
+              title="在当前播放头添加箭头/打码/文字标注"
+              aria-label="在当前播放头添加时间轴标注"
+              onclick={() => handleAddAnnotation('arrow')}
+            >
+              <Icon name="edit" size={13} />
+              + 标注
+            </button>
+            <button
+              type="button"
+              class="tool-chip"
+              title="在当前播放头添加一条字幕"
+              aria-label="在当前播放头添加字幕"
+              onclick={handleAddCaptionAtPlayhead}
+            >
+              <Icon name="file-text" size={13} />
+              + 字幕
+            </button>
+            <button
+              type="button"
+              class="tool-chip"
+              title="截取当前画面保存为高清 PNG"
+              aria-label="保存当前播放帧为 PNG 图片"
+              onclick={() => void handleExtractCurrentFrame(false)}
+            >
+              <Icon name="image" size={13} />
+              截帧
+            </button>
+            <button
+              type="button"
+              class="tool-chip"
+              title="将当前播放帧直接置顶贴图"
+              aria-label="将当前播放帧置顶贴图"
+              onclick={() => void handleExtractCurrentFrame(true)}
+            >
+              <Icon name="pin" size={13} />
+              贴图
+            </button>
+            <button
+              type="button"
+              class="tool-chip"
+              aria-label={isPlayerFullscreen ? '退出全屏' : '全屏播放预览'}
+              onclick={() => void toggleFullscreen()}
             >
               <Icon name={isPlayerFullscreen ? 'minimize' : 'maximize'} size={13} />
-              {isPlayerFullscreen ? '退出全屏' : '全屏'}
             </button>
           </div>
+        </div>
+
+        <!-- Multi-Track Visual Timeline -->
+        {#if !isPlayerFullscreen && project}
+          <section class="timeline-dock" aria-label="演播室多轨时间轴">
+            <!-- Ruler + Live Markers -->
+            <div
+              class="timeline-ruler"
+              role="slider"
+              tabindex="0"
+              aria-label="时间轴播放进度标尺"
+              aria-valuemin={0}
+              aria-valuemax={totalSrcMs}
+              aria-valuenow={currentSrcMs}
+              onclick={handleRulerClick}
+              onkeydown={(e) => {
+                if (e.key === 'ArrowLeft') seekToSrcMs(currentSrcMs - 500);
+                else if (e.key === 'ArrowRight') seekToSrcMs(currentSrcMs + 500);
+              }}
+            >
+              <div class="ruler-ticks mono">
+                <span>00:00</span>
+                <span>{formatMsPrecise(totalSrcMs * 0.25)}</span>
+                <span>{formatMsPrecise(totalSrcMs * 0.5)}</span>
+                <span>{formatMsPrecise(totalSrcMs * 0.75)}</span>
+                <span>{formatMsPrecise(totalSrcMs)}</span>
+              </div>
+              {#each project.markers as mk (mk.id)}
+                <button
+                  type="button"
+                  class="marker-pin"
+                  style:left={pct(mk.tMs)}
+                  title={`${mk.label} (${formatMsPrecise(mk.tMs)}) · 点击跳转`}
+                  aria-label={`跳转到录屏打点 ${mk.label}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    seekToSrcMs(mk.tMs);
+                  }}
+                >
+                  ★
+                </button>
+              {/each}
+              <div class="playhead-line" style:left={pct(currentSrcMs)}></div>
+            </div>
+
+            <!-- Track 1: Video Clip Segments (Split / Cut / Speed / Mute) -->
+            <div class="track-row">
+              <div class="track-label">视频片段</div>
+              <div class="track-lane">
+                {#each project.segments as seg, idx (seg.id)}
+                  <button
+                    type="button"
+                    class="clip-block"
+                    class:deleted={seg.deleted}
+                    class:selected={selectedSegId === seg.id}
+                    style:left={pct(seg.startMs)}
+                    style:width={widthPct(seg.startMs, seg.endMs)}
+                    aria-label={`视频片段 ${idx + 1} ${seg.deleted ? '已删减' : `${seg.speed}倍速`}`}
+                    onclick={() => {
+                      selectedSegId = seg.id;
+                      seekToSrcMs(seg.startMs + 50);
+                    }}
+                  >
+                    <span class="block-text">
+                      #{idx + 1}
+                      {#if seg.deleted}
+                        已删减
+                      {:else}
+                        {seg.speed !== 1 ? `${seg.speed}×` : ''}
+                        {seg.muted ? ' 🔇' : ''}
+                      {/if}
+                    </span>
+                  </button>
+                {/each}
+                <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
+              </div>
+            </div>
+
+            <!-- Selected Segment Quick Bar -->
+            {#if selectedSeg}
+              <div class="seg-toolbar">
+                <span class="mono seg-meta">
+                  选中片段：{formatMsPrecise(selectedSeg.startMs)} – {formatMsPrecise(selectedSeg.endMs)}
+                </span>
+                <div class="seg-btns">
+                  {#each [0.5, 1, 1.5, 2, 4, 8] as sp}
+                    <button
+                      type="button"
+                      class="mini-chip mono"
+                      class:active={Math.abs(selectedSeg.speed - sp) < 0.05}
+                      aria-label={`将选中片段设为 ${sp} 倍速`}
+                      onclick={() => handleSegmentSpeed(selectedSeg.id, sp)}
+                    >
+                      {sp}×
+                    </button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="mini-chip"
+                    class:active={selectedSeg.muted}
+                    aria-label={selectedSeg.muted ? '取消选中片段静音' : '静音选中片段'}
+                    onclick={() => handleToggleSegmentMuted(selectedSeg.id)}
+                  >
+                    {selectedSeg.muted ? '已静音' : '静音'}
+                  </button>
+                  <button
+                    type="button"
+                    class="mini-chip danger"
+                    aria-label={selectedSeg.deleted ? '恢复已删减片段' : '删减跳过该片段'}
+                    onclick={() => handleToggleSegmentDeleted(selectedSeg.id)}
+                  >
+                    {selectedSeg.deleted ? '恢复片段' : '删减该段'}
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            <!-- Track 2: Auto-Zoom Segments -->
+            <div class="track-row">
+              <div class="track-label">智能缩放</div>
+              <div class="track-lane">
+                {#each project.zoomSegments as z (z.id)}
+                  <button
+                    type="button"
+                    class="zoom-block"
+                    class:selected={selectedZoomId === z.id}
+                    style:left={pct(z.startMs)}
+                    style:width={widthPct(z.startMs, z.endMs)}
+                    aria-label={`缩放片段 ${z.scale.toFixed(1)} 倍`}
+                    onclick={() => {
+                      selectedZoomId = z.id;
+                      inspectorTab = 'camera';
+                      seekToSrcMs((z.startMs + z.endMs) / 2);
+                    }}
+                  >
+                    <span class="block-text">{z.scale.toFixed(1)}×</span>
+                  </button>
+                {/each}
+                <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
+              </div>
+            </div>
+
+            <!-- Track 3: Annotations & Captions -->
+            <div class="track-row">
+              <div class="track-label">标注/字幕</div>
+              <div class="track-lane">
+                {#each project.annotations as a (a.id)}
+                  <button
+                    type="button"
+                    class="ann-block"
+                    class:selected={selectedAnnId === a.id}
+                    style:left={pct(a.startMs)}
+                    style:width={widthPct(a.startMs, a.endMs)}
+                    aria-label={`时间轴标注 ${a.kind}`}
+                    onclick={() => {
+                      selectedAnnId = a.id;
+                      inspectorTab = 'annotate';
+                      seekToSrcMs(a.startMs + 80);
+                    }}
+                  >
+                    <span class="block-text">{a.kind === 'blur' ? '打码' : a.kind === 'text' ? (a.text || '文字') : a.kind === 'step_badge' ? `①${a.stepNumber}` : a.kind}</span>
+                  </button>
+                {/each}
+                {#each project.captions.cues as c (c.id)}
+                  <button
+                    type="button"
+                    class="cap-block"
+                    class:selected={selectedCueId === c.id}
+                    style:left={pct(c.startMs)}
+                    style:width={widthPct(c.startMs, c.endMs)}
+                    aria-label={`字幕条目 ${c.text}`}
+                    onclick={() => {
+                      selectedCueId = c.id;
+                      inspectorTab = 'annotate';
+                      seekToSrcMs(c.startMs + 80);
+                    }}
+                  >
+                    <span class="block-text">{c.text}</span>
+                  </button>
+                {/each}
+                <div class="playhead-hair" style:left={pct(currentSrcMs)}></div>
+              </div>
+            </div>
+          </section>
         {/if}
+      </main>
 
-        <div class="meta-chips mono">
-          <span class="chip">{session.codecPreset === 'h265_mp4' ? 'H.265 / HEVC' : 'H.264 / AVC'}</span>
-          <span class="chip">{session.width}×{session.height}</span>
-          <span class="chip chip-inline" class:audio-on={session.hasAudio}>
-            <Icon name={session.hasAudio ? 'volume-2' : 'volume-x'} size={11} />
-            {session.hasAudio ? '有声音 (AAC)' : '纯画面'}
-          </span>
-          <span class="chip">{formatSecondsPrecise(currentTimeSec)} / {formatSecondsPrecise(totalDurationSec)}</span>
-          <span class="chip">{formatFileSize(session.fileSizeBytes)}</span>
-        </div>
-
-        <div class="frame-strip">
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            disabled={Boolean(busyLabel)}
-            aria-label="截取当前播放时间点帧并保存为 PNG"
-            onclick={() => handleExtractCurrentFrame(false)}
-          >
-            <Icon name="camera" size={13} />
-            截取当前播放帧 ({formatSecondsPrecise(currentTimeSec)})
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            disabled={Boolean(busyLabel)}
-            aria-label="截取当前播放帧并置顶贴图"
-            onclick={() => handleExtractCurrentFrame(true)}
-          >
-            <Icon name="pin" size={13} />
-            当前帧贴图
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            disabled={Boolean(busyLabel)}
-            aria-label="将当前录屏视频加入中转暂存篮"
-            onclick={handleAddVideoToShelf}
-          >
-            <Icon name="inbox" size={13} />
-            存入暂存篮
-          </button>
-        </div>
-
-        <div class="path-box mono selectable">{session.videoPath}</div>
-      </section>
-
-      <!-- Right: Free + Segment GIF/Trim + Pro Native + Optional FFmpeg Actions -->
-      <section class="actions-pane">
-        <div class="card group">
-          <div class="group-title">
-            <strong>基础导出</strong>
-            <span class="badge-free">永久免费</span>
-          </div>
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={Boolean(busyLabel)}
-            aria-label="导出原始无损录制的 MP4 视频文件"
-            onclick={handleExportRaw}
-          >
-            <Icon name="save" size={14} />
-            导出原始 MP4
-          </button>
-        </div>
-
-        <!-- Segment Selector for Zero-FFmpeg GIF & FFmpeg Trim/Speed -->
-        <div class="card group">
-          <div class="group-title">
-            <strong>区间片段选择（GIF / 裁剪倍速）</strong>
-            <span class="mono range-pill">
-              {formatSecondsPrecise(clampedSegment.startSec)} → {formatSecondsPrecise(clampedSegment.endSec)}（{clampedSegment.durationSec.toFixed(1)}s）
-            </span>
-          </div>
-
-          <div class="seg-sliders">
-            <label class="slider-line">
-              <span>起点</span>
-              <input
-                type="range"
-                min="0"
-                max={totalDurationSec}
-                step="0.1"
-                value={segStartSec}
-                oninput={handleSegStartInput}
-                aria-label="选择片段起始时间（秒）"
-              />
+      <!-- Right Studio Inspector Sidebar -->
+      {#if !isPlayerFullscreen && project}
+        <aside class="inspector-panel" aria-label="演播室参数面板">
+          <div class="insp-tabs" role="tablist" aria-label="切换演播室编辑分类">
+            {#each [
+              ['canvas', '画布'],
+              ['camera', '缩放/光标'],
+              ['annotate', '标注/字幕'],
+              ['audio', '音频'],
+              ['export', '导出'],
+            ] as [id, label]}
               <button
                 type="button"
-                class="btn btn-sm btn-secondary"
-                aria-label="将当前播放位置设为片段起点"
-                onclick={setStartFromPlayhead}
+                role="tab"
+                aria-selected={inspectorTab === id}
+                class="insp-tab"
+                class:active={inspectorTab === id}
+                aria-label={`切换到${label}编辑面板`}
+                onclick={() => (inspectorTab = id as InspectorTab)}
               >
-                当前点
+                {label}
               </button>
-            </label>
-
-            <label class="slider-line">
-              <span>终点</span>
-              <input
-                type="range"
-                min="0"
-                max={totalDurationSec}
-                step="0.1"
-                value={segEndSec}
-                oninput={handleSegEndInput}
-                aria-label="选择片段结束时间（秒）"
-              />
-              <button
-                type="button"
-                class="btn btn-sm btn-secondary"
-                aria-label="将当前播放位置设为片段终点"
-                onclick={setEndFromPlayhead}
-              >
-                当前点
-              </button>
-            </label>
+            {/each}
           </div>
 
-          <button
-            type="button"
-            class="btn btn-soft"
-            disabled={Boolean(busyLabel)}
-            aria-label="将选中的视频片段无 FFmpeg 转为循环 GIF 动图"
-            onclick={handleExportSegmentGif}
-          >
-            🎞 将选中片段转为循环 GIF（零 FFmpeg）{#if !isPro} · PRO{/if}
-          </button>
+          <div class="insp-body">
+            <!-- TAB 1: Canvas & Background -->
+            {#if inspectorTab === 'canvas'}
+              <div class="ctrl-group">
+                <span class="ctrl-title">精选背景预设</span>
+                <div class="preset-grid">
+                  {#each STUDIO_BACKGROUND_PRESETS as p (p.id)}
+                    <button
+                      type="button"
+                      class="bg-swatch"
+                      class:active={project.background.presetId === p.id}
+                      style:background={p.kind === 'none'
+                        ? '#1e293b'
+                        : p.kind === 'solid'
+                          ? p.colorStart
+                          : `linear-gradient(${p.angleDeg}deg, ${p.colorStart}, ${p.colorEnd})`}
+                      title={p.name}
+                      aria-label={`应用演播室背景预设 ${p.name}`}
+                      onclick={() =>
+                        mutateProject((pr) => ({
+                          ...pr,
+                          background: {
+                            ...pr.background,
+                            kind: p.kind,
+                            presetId: p.id,
+                            colorStart: p.colorStart,
+                            colorEnd: p.colorEnd,
+                            angleDeg: p.angleDeg,
+                          },
+                        }))}
+                    >
+                      <span>{p.name}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
 
-          <div class="trim-bar">
-            <div class="speed-seg" role="group" aria-label="选择视频导出倍速">
-              {#each [1.0, 1.5, 2.0, 4.0, 8.0] as spd}
+              <div class="ctrl-group">
+                <span class="ctrl-title">画幅比例</span>
+                <div class="ratio-grid">
+                  {#each [
+                    ['auto', '自动'],
+                    ['16_9', '16:9'],
+                    ['9_16', '9:16 竖屏'],
+                    ['4_3', '4:3'],
+                    ['1_1', '1:1 方形'],
+                    ['4_5', '4:5 社媒'],
+                  ] as [ratio, label]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={project.background.aspectRatio === ratio}
+                      aria-label={`画幅比例设为 ${label}`}
+                      onclick={() =>
+                        mutateProject((pr) => ({
+                          ...pr,
+                          background: {
+                            ...pr.background,
+                            aspectRatio: ratio as StudioAspectRatio,
+                          },
+                        }))}
+                    >
+                      {label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="ctrl-group">
+                <label class="slider-row">
+                  <span>四周留白（{project.background.paddingPx}px）</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="160"
+                    step="4"
+                    value={project.background.paddingPx}
+                    aria-label="调整画面四周留白边距"
+                    oninput={(e) =>
+                      mutateProject((pr) => ({
+                        ...pr,
+                        background: { ...pr.background, paddingPx: Number(e.currentTarget.value) },
+                      }))}
+                  />
+                </label>
+                <label class="slider-row">
+                  <span>卡片圆角（{project.background.cornerRadiusPx}px）</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="42"
+                    step="2"
+                    value={project.background.cornerRadiusPx}
+                    aria-label="调整视频卡片圆角大小"
+                    oninput={(e) =>
+                      mutateProject((pr) => ({
+                        ...pr,
+                        background: {
+                          ...pr.background,
+                          cornerRadiusPx: Number(e.currentTarget.value),
+                        },
+                      }))}
+                  />
+                </label>
+                <label class="slider-row">
+                  <span>弥散阴影（{Math.round(project.background.shadowStrength * 100)}%）</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={project.background.shadowStrength}
+                    aria-label="调整阴影浓度"
+                    oninput={(e) =>
+                      mutateProject((pr) => ({
+                        ...pr,
+                        background: {
+                          ...pr.background,
+                          shadowStrength: Number(e.currentTarget.value),
+                        },
+                      }))}
+                  />
+                </label>
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={project.background.showWindowChrome}
+                    aria-label="显示精致窗口标题栏装饰"
+                    onchange={(e) =>
+                      mutateProject((pr) => ({
+                        ...pr,
+                        background: { ...pr.background, showWindowChrome: e.currentTarget.checked },
+                      }))}
+                  />
+                  <span>显示顶部精致窗口栏装饰（红黄绿三点）</span>
+                </label>
+              </div>
+
+              {#if project.background.kind !== 'none'}
+                <div class="ctrl-group color-pair">
+                  <label class="color-item">
+                    <span>主色</span>
+                    <input
+                      type="color"
+                      value={project.background.colorStart}
+                      aria-label="选择背景起始颜色"
+                      oninput={(e) =>
+                        mutateProject((pr) => ({
+                          ...pr,
+                          background: {
+                            ...pr.background,
+                            presetId: 'custom',
+                            colorStart: e.currentTarget.value,
+                          },
+                        }))}
+                    />
+                  </label>
+                  {#if project.background.kind === 'gradient'}
+                    <label class="color-item">
+                      <span>渐变尾色</span>
+                      <input
+                        type="color"
+                        value={project.background.colorEnd}
+                        aria-label="选择背景结束颜色"
+                        oninput={(e) =>
+                          mutateProject((pr) => ({
+                            ...pr,
+                            background: {
+                              ...pr.background,
+                              presetId: 'custom',
+                              colorEnd: e.currentTarget.value,
+                            },
+                          }))}
+                      />
+                    </label>
+                  {/if}
+                </div>
+              {/if}
+
+            <!-- TAB 2: Auto-Zoom & Smooth Cursor -->
+            {:else if inspectorTab === 'camera'}
+              <div class="ctrl-group">
+                <div class="row-between">
+                  <span class="ctrl-title">智能聚焦缩放（{project.zoomSegments.length} 段）</span>
+                  <div class="inline-row">
+                    <button
+                      type="button"
+                      class="mini-chip primary"
+                      aria-label="根据录屏点击轨迹自动生成缩放片段"
+                      onclick={() => void handleAutoGenerateZooms()}
+                    >
+                      ✨ 按点击自动生成
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="新增手动缩放片段"
+                      onclick={handleAddZoomAtPlayhead}
+                    >
+                      + 新增
+                    </button>
+                  </div>
+                </div>
+
+                {#if selectedZoom}
+                  <div class="sub-box">
+                    <div class="row-between">
+                      <strong>当前缩放片段（点击左侧画面可定点）</strong>
+                      <button
+                        type="button"
+                        class="mini-chip danger"
+                        aria-label="删除选中的缩放片段"
+                        onclick={() => {
+                          const id = selectedZoom.id;
+                          mutateProject((p) => ({
+                            ...p,
+                            zoomSegments: p.zoomSegments.filter((z) => z.id !== id),
+                          }));
+                          selectedZoomId = null;
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <label class="slider-row">
+                      <span>放大倍率（{selectedZoom.scale.toFixed(2)}×）</span>
+                      <input
+                        type="range"
+                        min="1.15"
+                        max="3.0"
+                        step="0.05"
+                        value={selectedZoom.scale}
+                        aria-label="调整缩放放大倍率"
+                        oninput={(e) => {
+                          const val = Number(e.currentTarget.value);
+                          mutateProject((p) => ({
+                            ...p,
+                            zoomSegments: p.zoomSegments.map((z) =>
+                              z.id === selectedZoom.id ? { ...z, scale: val } : z
+                            ),
+                          }));
+                        }}
+                      />
+                    </label>
+                    <div class="time-pair">
+                      <label>
+                        <span>开始 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max={totalSrcMs / 1000}
+                          value={(selectedZoom.startMs / 1000).toFixed(1)}
+                          aria-label="设置缩放开始秒数"
+                          onchange={(e) => {
+                            const ms = Math.max(0, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              zoomSegments: p.zoomSegments.map((z) =>
+                                z.id === selectedZoom.id
+                                  ? { ...z, startMs: Math.min(ms, z.endMs - 300) }
+                                  : z
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span>结束 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.3"
+                          max={totalSrcMs / 1000}
+                          value={(selectedZoom.endMs / 1000).toFixed(1)}
+                          aria-label="设置缩放结束秒数"
+                          onchange={(e) => {
+                            const ms = Math.min(totalSrcMs, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              zoomSegments: p.zoomSegments.map((z) =>
+                                z.id === selectedZoom.id
+                                  ? { ...z, endMs: Math.max(ms, z.startMs + 300) }
+                                  : z
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <label class="chk-row">
+                      <input
+                        type="checkbox"
+                        checked={selectedZoom.autoFollow}
+                        aria-label="缩放镜头自动平滑跟随鼠标"
+                        onchange={(e) =>
+                          mutateProject((p) => ({
+                            ...p,
+                            zoomSegments: p.zoomSegments.map((z) =>
+                              z.id === selectedZoom.id ? { ...z, autoFollow: e.currentTarget.checked } : z
+                            ),
+                          }))}
+                      />
+                      <span>镜头自动平滑跟随鼠标光标</span>
+                    </label>
+                  </div>
+                {:else}
+                  <p class="hint-sm">点击时间轴上的缩放条或点击「+ 新增」以微调放大倍率与聚焦中心。</p>
+                {/if}
+              </div>
+
+              <div class="ctrl-group">
+                <span class="ctrl-title">演播室平滑光标与点击涟漪</span>
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={project.cursor.enabled}
+                    aria-label="启用演播室平滑光标渲染"
+                    onchange={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        cursor: { ...p.cursor, enabled: e.currentTarget.checked },
+                      }))}
+                  />
+                  <span>启用平滑高清矢量光标（{project.telemetry.cursorSamples.length} 个采样点）</span>
+                </label>
+
+                {#if project.cursor.enabled}
+                  <div class="ratio-grid">
+                    {#each [
+                      ['arrow', '经典指针'],
+                      ['ring', '极简光环'],
+                      ['spotlight', '聚光光晕'],
+                    ] as [st, lbl]}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        class:active={project.cursor.style === st}
+                        aria-label={`光标样式设为 ${lbl}`}
+                        onclick={() =>
+                          mutateProject((p) => ({
+                            ...p,
+                            cursor: { ...p.cursor, style: st as StudioCursorStyle },
+                          }))}
+                      >
+                        {lbl}
+                      </button>
+                    {/each}
+                  </div>
+                  <label class="slider-row">
+                    <span>光标尺寸（{project.cursor.scale.toFixed(1)}×）</span>
+                    <input
+                      type="range"
+                      min="0.8"
+                      max="2.5"
+                      step="0.1"
+                      value={project.cursor.scale}
+                      aria-label="调整光标缩放倍数"
+                      oninput={(e) =>
+                        mutateProject((p) => ({
+                          ...p,
+                          cursor: { ...p.cursor, scale: Number(e.currentTarget.value) },
+                        }))}
+                    />
+                  </label>
+                  <label class="slider-row">
+                    <span>移动平滑度（{Math.round(project.cursor.smoothing * 100)}%）</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value={project.cursor.smoothing}
+                      aria-label="调整光标轨迹平滑程度"
+                      oninput={(e) =>
+                        mutateProject((p) => ({
+                          ...p,
+                          cursor: { ...p.cursor, smoothing: Number(e.currentTarget.value) },
+                        }))}
+                    />
+                  </label>
+                  <label class="chk-row">
+                    <input
+                      type="checkbox"
+                      checked={project.cursor.clickRipple}
+                      aria-label="鼠标点击时显示涟漪动画"
+                      onchange={(e) =>
+                        mutateProject((p) => ({
+                          ...p,
+                          cursor: { ...p.cursor, clickRipple: e.currentTarget.checked },
+                        }))}
+                    />
+                    <span>点击扩散波纹涟漪</span>
+                  </label>
+                  <label class="chk-row">
+                    <input
+                      type="checkbox"
+                      checked={project.cursor.hideWhenIdle}
+                      aria-label="鼠标静止超过两秒后自动隐藏"
+                      onchange={(e) =>
+                        mutateProject((p) => ({
+                          ...p,
+                          cursor: { ...p.cursor, hideWhenIdle: e.currentTarget.checked },
+                        }))}
+                    />
+                    <span>静止 2 秒后自动隐去光标</span>
+                  </label>
+                {/if}
+              </div>
+
+            <!-- TAB 3: Timed Annotations & Captions -->
+            {:else if inspectorTab === 'annotate'}
+              <div class="ctrl-group">
+                <span class="ctrl-title">时间轴标注与隐私打码</span>
+                <div class="ratio-grid">
+                  {#each [
+                    ['arrow', '箭头'],
+                    ['rect', '方框'],
+                    ['ellipse', '圆圈'],
+                    ['highlight', '高亮'],
+                    ['blur', '马赛克打码'],
+                    ['step_badge', '步骤序号'],
+                    ['text', '文字说明'],
+                  ] as [k, lbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label={`在当前时间点添加${lbl}标注`}
+                      onclick={() => handleAddAnnotation(k as StudioAnnotationKind)}
+                    >
+                      + {lbl}
+                    </button>
+                  {/each}
+                </div>
+
+                {#if selectedAnn}
+                  <div class="sub-box">
+                    <div class="row-between">
+                      <strong>编辑选中标注（{selectedAnn.kind}）</strong>
+                      <button
+                        type="button"
+                        class="mini-chip danger"
+                        aria-label="删除选中的时间轴标注"
+                        onclick={() => {
+                          const id = selectedAnn.id;
+                          mutateProject((p) => ({
+                            ...p,
+                            annotations: p.annotations.filter((a) => a.id !== id),
+                          }));
+                          selectedAnnId = null;
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                    {#if selectedAnn.kind === 'text'}
+                      <input
+                        type="text"
+                        class="text-input"
+                        value={selectedAnn.text}
+                        placeholder="输入标注文字"
+                        aria-label="编辑时间轴文字标注内容"
+                        oninput={(e) => {
+                          const val = e.currentTarget.value;
+                          mutateProject((p) => ({
+                            ...p,
+                            annotations: p.annotations.map((a) =>
+                              a.id === selectedAnn.id ? { ...a, text: val } : a
+                            ),
+                          }));
+                        }}
+                      />
+                    {/if}
+                    <div class="time-pair">
+                      <label>
+                        <span>出现 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={(selectedAnn.startMs / 1000).toFixed(1)}
+                          aria-label="标注开始秒数"
+                          onchange={(e) => {
+                            const ms = Math.max(0, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              annotations: p.annotations.map((a) =>
+                                a.id === selectedAnn.id ? { ...a, startMs: ms } : a
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span>消失 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={(selectedAnn.endMs / 1000).toFixed(1)}
+                          aria-label="标注结束秒数"
+                          onchange={(e) => {
+                            const ms = Math.min(totalSrcMs, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              annotations: p.annotations.map((a) =>
+                                a.id === selectedAnn.id ? { ...a, endMs: Math.max(ms, a.startMs + 200) } : a
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <div class="time-pair">
+                      <label>
+                        <span>X1 ({Math.round(selectedAnn.x * 100)}%)</span>
+                        <input
+                          type="range"
+                          min="0.02"
+                          max="0.98"
+                          step="0.01"
+                          value={selectedAnn.x}
+                          aria-label="调整标注起点横坐标"
+                          oninput={(e) => {
+                            const v = Number(e.currentTarget.value);
+                            mutateProject((p) => ({
+                              ...p,
+                              annotations: p.annotations.map((a) =>
+                                a.id === selectedAnn.id ? { ...a, x: v } : a
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span>Y1 ({Math.round(selectedAnn.y * 100)}%)</span>
+                        <input
+                          type="range"
+                          min="0.02"
+                          max="0.98"
+                          step="0.01"
+                          value={selectedAnn.y}
+                          aria-label="调整标注起点纵坐标"
+                          oninput={(e) => {
+                            const v = Number(e.currentTarget.value);
+                            mutateProject((p) => ({
+                              ...p,
+                              annotations: p.annotations.map((a) =>
+                                a.id === selectedAnn.id ? { ...a, y: v } : a
+                              ),
+                            }));
+                          }}
+                        />
+                      </label>
+                    </div>
+                    {#if selectedAnn.kind !== 'step_badge' && selectedAnn.kind !== 'text'}
+                      <div class="time-pair">
+                        <label>
+                          <span>X2 ({Math.round(selectedAnn.x2 * 100)}%)</span>
+                          <input
+                            type="range"
+                            min="0.02"
+                            max="0.98"
+                            step="0.01"
+                            value={selectedAnn.x2}
+                            aria-label="调整标注终点横坐标"
+                            oninput={(e) => {
+                              const v = Number(e.currentTarget.value);
+                              mutateProject((p) => ({
+                                ...p,
+                                annotations: p.annotations.map((a) =>
+                                  a.id === selectedAnn.id ? { ...a, x2: v } : a
+                                ),
+                              }));
+                            }}
+                          />
+                        </label>
+                        <label>
+                          <span>Y2 ({Math.round(selectedAnn.y2 * 100)}%)</span>
+                          <input
+                            type="range"
+                            min="0.02"
+                            max="0.98"
+                            step="0.01"
+                            value={selectedAnn.y2}
+                            aria-label="调整标注终点纵坐标"
+                            oninput={(e) => {
+                              const v = Number(e.currentTarget.value);
+                              mutateProject((p) => ({
+                                ...p,
+                                annotations: p.annotations.map((a) =>
+                                  a.id === selectedAnn.id ? { ...a, y2: v } : a
+                                ),
+                              }));
+                            }}
+                          />
+                        </label>
+                      </div>
+                    {/if}
+                    <label class="color-item">
+                      <span>颜色</span>
+                      <input
+                        type="color"
+                        value={selectedAnn.color}
+                        aria-label="选择标注颜色"
+                        oninput={(e) => {
+                          const v = e.currentTarget.value;
+                          mutateProject((p) => ({
+                            ...p,
+                            annotations: p.annotations.map((a) =>
+                              a.id === selectedAnn.id ? { ...a, color: v } : a
+                            ),
+                          }));
+                        }}
+                      />
+                    </label>
+                  </div>
+                {/if}
+              </div>
+
+              <!-- Captions Section -->
+              <div class="ctrl-group">
+                <div class="row-between">
+                  <span class="ctrl-title">字幕与 SRT / VTT 导入导出</span>
+                  <div class="inline-row">
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="导入 SRT 或 VTT 字幕文件"
+                      onclick={() => (showSrtModal = true)}
+                    >
+                      导入 SRT
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="导出当前字幕为 SRT 文件"
+                      onclick={() => void handleExportSrt()}
+                    >
+                      导出 SRT
+                    </button>
+                  </div>
+                </div>
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={project.captions.enabled}
+                    aria-label="在演播室画面中显示字幕"
+                    onchange={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        captions: { ...p.captions, enabled: e.currentTarget.checked },
+                      }))}
+                  />
+                  <span>显示字幕层（共 {project.captions.cues.length} 条）</span>
+                </label>
+
+                <div class="ratio-grid">
+                  {#each [
+                    ['pill', '深色胶囊'],
+                    ['bold_outline', '粗描边'],
+                    ['minimal', '极简透明'],
+                    ['karaoke', '高亮蓝底'],
+                  ] as [cs, lbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={project.captions.style === cs}
+                      aria-label={`字幕样式设为 ${lbl}`}
+                      onclick={() =>
+                        mutateProject((p) => ({
+                          ...p,
+                          captions: { ...p.captions, style: cs as StudioCaptionStyle },
+                        }))}
+                    >
+                      {lbl}
+                    </button>
+                  {/each}
+                </div>
+
+                <label class="slider-row">
+                  <span>字幕字号（{project.captions.fontSizePx}px）</span>
+                  <input
+                    type="range"
+                    min="18"
+                    max="56"
+                    step="2"
+                    value={project.captions.fontSizePx}
+                    aria-label="调整字幕字号"
+                    oninput={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        captions: { ...p.captions, fontSizePx: Number(e.currentTarget.value) },
+                      }))}
+                  />
+                </label>
+
                 <button
                   type="button"
-                  class="spd-btn mono"
-                  class:active={speedMultiplier === spd}
-                  aria-label={`导出倍速 ${spd} 倍`}
-                  onclick={() => (speedMultiplier = spd as 1.0 | 1.5 | 2.0 | 4.0 | 8.0)}
+                  class="btn btn-sm btn-secondary"
+                  aria-label="在当前时间点添加一条新字幕"
+                  onclick={handleAddCaptionAtPlayhead}
                 >
-                  {spd === 4 || spd === 8 ? `${spd}×` : `${spd.toFixed(1)}×`}
+                  + 在 {formatMsPrecise(currentSrcMs)} 添加字幕
                 </button>
-              {/each}
-            </div>
-            <button
-              type="button"
-              class="btn btn-secondary trim-btn"
-              disabled={Boolean(busyLabel)}
-              aria-label="精准裁剪并按倍速导出 MP4（支持零 FFmpeg 原生硬件加速）"
-              onclick={handleTrimAndSpeedMp4}
-            >
-              ✂ 裁剪倍速导出 MP4 ({speedMultiplier.toFixed(1)}×){ffmpegReady ? '' : ' · 零 FFmpeg'}
-            </button>
-          </div>
-        </div>
 
-        <div class="card group">
-          <div class="group-title">
-            <strong>原生硬件压缩转码（零 FFmpeg）</strong>
-            {#if !isPro}<span class="badge-pro">PRO</span>{/if}
-          </div>
-          <div class="two-col">
-            <button
-              type="button"
-              class="btn btn-soft"
-              disabled={Boolean(busyLabel)}
-              aria-label="极限压缩至约 5MB 以内，适配微信与工单附件限制"
-              onclick={() => handleTranscode('target_5mb_h264', '≤5MB 微信/工单极限压缩')}
-            >
-              💬 ≤5MB 微信/工单版
-            </button>
-            <button
-              type="button"
-              class="btn btn-soft"
-              disabled={Boolean(busyLabel)}
-              aria-label="智能压缩至约 10MB 以内，适配飞书与文档直传"
-              onclick={() => handleTranscode('target_10mb_h264', '≤10MB 飞书/文档压缩')}
-            >
-              🚀 ≤10MB 飞书/文档版
-            </button>
-            <button
-              type="button"
-              class="btn btn-soft"
-              disabled={Boolean(busyLabel)}
-              aria-label="硬件压缩为 720p H.264 轻量分享版"
-              onclick={() => handleTranscode('compact720p_h264', '720p 轻量压缩版')}
-            >
-              📦 720p 轻量分享
-            </button>
-            <button
-              type="button"
-              class="btn btn-soft"
-              disabled={Boolean(busyLabel)}
-              aria-label="硬件转码为 1080p H.265 HEVC 高压缩版"
-              onclick={() => handleTranscode('hevc1080p_h265', '1080p H.265 省体积')}
-            >
-              ⚡ 1080p H.265
-            </button>
-          </div>
-        </div>
+                {#if selectedCue}
+                  <div class="sub-box">
+                    <div class="row-between">
+                      <strong>编辑选中字幕</strong>
+                      <button
+                        type="button"
+                        class="mini-chip danger"
+                        aria-label="删除选中的字幕条目"
+                        onclick={() => {
+                          const id = selectedCue.id;
+                          mutateProject((p) => ({
+                            ...p,
+                            captions: {
+                              ...p.captions,
+                              cues: p.captions.cues.filter((c) => c.id !== id),
+                            },
+                          }));
+                          selectedCueId = null;
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <textarea
+                      rows="2"
+                      class="text-input"
+                      value={selectedCue.text}
+                      aria-label="编辑字幕正文内容"
+                      oninput={(e) => {
+                        const val = e.currentTarget.value;
+                        mutateProject((p) => ({
+                          ...p,
+                          captions: {
+                            ...p.captions,
+                            cues: p.captions.cues.map((c) =>
+                              c.id === selectedCue.id ? { ...c, text: val } : c
+                            ),
+                          },
+                        }));
+                      }}
+                    ></textarea>
+                    <div class="time-pair">
+                      <label>
+                        <span>开始 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={(selectedCue.startMs / 1000).toFixed(1)}
+                          aria-label="字幕开始秒数"
+                          onchange={(e) => {
+                            const ms = Math.max(0, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              captions: {
+                                ...p.captions,
+                                cues: p.captions.cues.map((c) =>
+                                  c.id === selectedCue.id ? { ...c, startMs: ms } : c
+                                ),
+                              },
+                            }));
+                          }}
+                        />
+                      </label>
+                      <label>
+                        <span>结束 (秒)</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={(selectedCue.endMs / 1000).toFixed(1)}
+                          aria-label="字幕结束秒数"
+                          onchange={(e) => {
+                            const ms = Math.min(totalSrcMs, Math.round(Number(e.currentTarget.value) * 1000));
+                            mutateProject((p) => ({
+                              ...p,
+                              captions: {
+                                ...p.captions,
+                                cues: p.captions.cues.map((c) =>
+                                  c.id === selectedCue.id ? { ...c, endMs: Math.max(ms, c.startMs + 200) } : c
+                                ),
+                              },
+                            }));
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
+                {/if}
+              </div>
 
-        <div class="card group">
-          <div class="group-title">
-            <strong>📖 录屏一键转图文步骤 SOP</strong>
-            {#if !isPro}<span class="badge-pro">PRO</span>{/if}
-          </div>
-          <div class="sop-row">
-            <input
-              type="text"
-              class="sop-title-input"
-              bind:value={sopTitle}
-              placeholder="输入 SOP 文档标题…"
-              aria-label="录屏转图文 SOP 文档标题"
-            />
-            <button
-              type="button"
-              class="btn btn-sm btn-secondary"
-              disabled={Boolean(busyLabel)}
-              aria-label="标记当前视频播放帧作为 SOP 步骤"
-              onclick={addCurrentSopMark}
-            >
-              ＋ 标记步骤 ({formatSecondsPrecise(currentTimeSec)})
-            </button>
-          </div>
-          {#if sopMarksSec.length > 0}
-            <div class="sop-marks">
-              {#each sopMarksSec as sec, idx (sec)}
+            <!-- TAB 4: Voice EQ & Audio Enhancement -->
+            {:else if inspectorTab === 'audio'}
+              <div class="ctrl-group">
+                <span class="ctrl-title">音频增益与人声均衡器（零依赖内置 DSP）</span>
+                {#if !session.hasAudio}
+                  <p class="hint-sm">当前源视频未包含音轨，以下设置仅对含系统音/麦克风录屏生效。</p>
+                {/if}
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={project.audio.muted}
+                    aria-label="静音导出整个视频音轨"
+                    onchange={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        audio: { ...p.audio, muted: e.currentTarget.checked },
+                      }))}
+                  />
+                  <span>全局静音（导出无声演示视频）</span>
+                </label>
+
+                <label class="slider-row">
+                  <span>主音量增益（{Math.round(project.audio.gain * 100)}%）</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={project.audio.gain}
+                    aria-label="调整主音轨增益音量"
+                    oninput={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        audio: { ...p.audio, gain: Number(e.currentTarget.value) },
+                      }))}
+                  />
+                </label>
+
+                <span class="ctrl-title">人声均衡预设（导出实时处理）</span>
+                <div class="ratio-grid">
+                  {#each [
+                    ['natural', '自然原声'],
+                    ['clear_voice', '清晰人声'],
+                    ['warm_broadcast', '播音暖声'],
+                    ['bright', '清亮通透'],
+                  ] as [eq, lbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={project.audio.voiceEq === eq}
+                      aria-label={`设置人声均衡预设为 ${lbl}`}
+                      onclick={() =>
+                        mutateProject((p) => ({
+                          ...p,
+                          audio: { ...p.audio, voiceEq: eq as StudioVoiceEqPreset },
+                        }))}
+                    >
+                      {lbl}
+                    </button>
+                  {/each}
+                </div>
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    checked={project.audio.normalize}
+                    aria-label="启用广播级响度标准化与防破音限幅"
+                    onchange={(e) =>
+                      mutateProject((p) => ({
+                        ...p,
+                        audio: { ...p.audio, normalize: e.currentTarget.checked },
+                      }))}
+                  />
+                  <span>自动响度提升 + 软限幅防破音（适合解说教程）</span>
+                </label>
+              </div>
+
+            <!-- TAB 5: Studio Export & Legacy Quick Tools -->
+            {:else}
+              <div class="ctrl-group export-hero">
+                <span class="ctrl-title">演播室高清成片导出（零 FFmpeg 硬件直出）</span>
+                <div class="ratio-grid">
+                  {#each [
+                    ['mp4_h264', 'MP4 H.264'],
+                    ['mp4_h265', 'MP4 H.265'],
+                    ['gif', '优化 GIF'],
+                  ] as [fmt, lbl]}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={exportFormat === fmt}
+                      aria-label={`选择导出格式 ${lbl}`}
+                      onclick={() => (exportFormat = fmt as StudioExportFormat)}
+                    >
+                      {lbl}
+                    </button>
+                  {/each}
+                </div>
+
+                {#if exportFormat !== 'gif'}
+                  <div class="ratio-grid">
+                    {#each [
+                      ['source', '原画'],
+                      ['720p', '720p'],
+                      ['1080p', '1080p'],
+                      ['4k', '4K 超清'],
+                    ] as [res, lbl]}
+                      <button
+                        type="button"
+                        class="mini-chip mono"
+                        class:active={exportResolution === res}
+                        aria-label={`选择导出分辨率 ${lbl}`}
+                        onclick={() => (exportResolution = res as StudioExportResolution)}
+                      >
+                        {lbl}
+                      </button>
+                    {/each}
+                  </div>
+                  <div class="ratio-grid">
+                    {#each [30, 60] as fps}
+                      <button
+                        type="button"
+                        class="mini-chip mono"
+                        class:active={exportFps === fps}
+                        aria-label={`选择导出帧率 ${fps} FPS`}
+                        onclick={() => (exportFps = fps)}
+                      >
+                        {fps} FPS
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+
+                <label class="chk-row">
+                  <input
+                    type="checkbox"
+                    bind:checked={exportUploadAfter}
+                    aria-label="导出成片后自动上传至云盘图床并复制分享链接"
+                  />
+                  <span>导出后自动上传云盘 / NAS 并复制分享链接</span>
+                </label>
+
+                {#if exportProgress}
+                  <div class="prog-box">
+                    <div class="row-between">
+                      <span>{exportProgress.stage}</span>
+                      <span class="mono">{Math.round(exportProgress.percent)}%</span>
+                    </div>
+                    <div class="prog-bar">
+                      <div class="prog-fill" style:width="{Math.min(100, exportProgress.percent)}%"></div>
+                    </div>
+                  </div>
+                {/if}
+
                 <button
                   type="button"
-                  class="mark-chip mono"
-                  title="点击移除该步骤时间点"
-                  aria-label={`移除第 ${idx + 1} 步关键帧时间点 ${formatSecondsPrecise(sec)}`}
-                  onclick={() => removeSopMark(sec)}
+                  class="btn btn-primary export-main-btn"
+                  disabled={Boolean(busyLabel)}
+                  aria-label="开始渲染并导出最终演播室视频"
+                  onclick={() => void handleExportStudio()}
                 >
-                  #{idx + 1} {formatSecondsPrecise(sec)} ✕
+                  <Icon name="sparkles" size={15} />
+                  {busyLabel || '渲染导出演播室成片'}
                 </button>
-              {/each}
-            </div>
-          {:else}
-            <div class="mini-tag">未手动标记时，将自动按时间均匀抽取 5 步关键操作截图生成手册</div>
-          {/if}
-          <div class="sop-export-row">
-            <div class="speed-seg" role="group" aria-label="选择图文 SOP 导出格式">
-              {#each ['html', 'markdown', 'pdf', 'long_image'] as fmt}
-                <button
-                  type="button"
-                  class="spd-btn"
-                  class:active={sopFormat === fmt}
-                  aria-label={`选择导出 ${fmt === 'long_image' ? '竖版长图' : fmt.toUpperCase()} 格式 SOP 手册`}
-                  onclick={() => (sopFormat = fmt as OperationGuideFormat)}
-                >
-                  {fmt === 'markdown' ? 'MD' : fmt === 'long_image' ? '长图' : fmt.toUpperCase()}
-                </button>
-              {/each}
-            </div>
-            <button
-              type="button"
-              class="btn btn-primary trim-btn"
-              disabled={Boolean(busyLabel)}
-              aria-label="根据录屏关键帧一键导出图文操作步骤 SOP 文档"
-              onclick={handleExportVideoToSop}
-            >
-              <Icon name="sparkles" size={14} />
-              一键生成图文 SOP ({sopMarksSec.length || 5} 步)
-            </button>
-          </div>
-        </div>
 
-        <div class="card group">
-          <div class="group-title">
-            <strong>按需 FFmpeg 专业扩展</strong>
-            <span class="mini-tag">
-              {ffmpegReady
-                ? `${ffmpegStatus.sourceKind === 'system' ? '本机 FFmpeg 已就绪' : '插件已就绪'}`
-                : '未启用（可在设置中一键检测本机 FFmpeg）'}
-            </span>
-          </div>
-          <div class="two-col">
-            <button
-              type="button"
-              class="btn btn-secondary"
-              disabled={Boolean(busyLabel) || !ffmpegReady}
-              aria-label="使用可选 FFmpeg 插件转码为 WebM VP9 视频"
-              onclick={() => handleTranscode('ffmpeg_webm_vp9', 'WebM (VP9) 导出')}
-            >
-              <Icon name="globe" size={13} />
-              导出 WebM (VP9)
-            </button>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              disabled={Boolean(busyLabel) || !ffmpegReady}
-              aria-label="使用可选 FFmpeg 插件提取纯 MP3 音频"
-              onclick={() => handleTranscode('ffmpeg_audio_mp3', 'MP3 音频提取')}
-            >
-              <Icon name="music" size={13} />
-              提取 MP3 音频
-            </button>
-          </div>
-        </div>
+                {#if lastExportedUrl}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label="重新复制云端视频分享链接"
+                    onclick={() => {
+                      void copyTextToClipboard(lastExportedUrl);
+                      statusMsg = '已重新复制云端分享链接';
+                    }}
+                  >
+                    <Icon name="copy" size={13} />
+                    复制云端链接
+                  </button>
+                {/if}
+              </div>
 
-        {#if busyLabel || session.transcoding}
-          <div class="progress card">
-            <span>{busyLabel || session.transcodeLabel || '正在处理中…'}</span>
-            {#if session.transcodeProgress > 0}
-              <span class="mono">{Math.round(session.transcodeProgress * 100)}%</span>
+              <div class="ctrl-group">
+                <span class="ctrl-title">原片快捷工具与体积压缩</span>
+                <div class="time-pair">
+                  <label>
+                    <span>GIF 起点 (秒)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max={Math.max(1, totalSrcMs / 1000)}
+                      value={segStartSec}
+                      aria-label="设置快捷 GIF 起始秒数"
+                      onchange={handleSegStartInput}
+                    />
+                  </label>
+                  <label>
+                    <span>GIF 终点 (秒)</span>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.5"
+                      max={Math.max(1, totalSrcMs / 1000)}
+                      value={segEndSec}
+                      aria-label="设置快捷 GIF 结束秒数"
+                      onchange={handleSegEndInput}
+                    />
+                  </label>
+                </div>
+                <div class="quick-grid">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="免费导出原始 MP4 录屏文件"
+                    onclick={() => void handleExportRaw()}
+                  >
+                    导出原片 MP4（免费）
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="压缩视频至 5MB 内适配微信发送"
+                    onclick={() => void handleQuickTranscode('target_5mb_h264', '微信 5MB 极限压缩')}
+                  >
+                    压缩 ≤5MB（微信）
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="压缩视频至 10MB 内适配飞书钉钉"
+                    onclick={() => void handleQuickTranscode('target_10mb_h264', '飞书 10MB 压缩')}
+                  >
+                    压缩 ≤10MB（飞书）
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="将当前时间起 8 秒原片快速转为 GIF"
+                    onclick={() => void handleQuickSegmentGif()}
+                  >
+                    快捷片段转 GIF
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="将当前录屏视频加入中转暂存篮"
+                    onclick={() => void handleAddVideoToShelf()}
+                  >
+                    加入中转暂存篮
+                  </button>
+                  {#if ffmpegReady}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={Boolean(busyLabel)}
+                      aria-label="导出 WebM VP9 视频"
+                      onclick={() => void handleQuickTranscode('ffmpeg_webm_vp9', 'WebM VP9 导出')}
+                    >
+                      导出 WebM
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={Boolean(busyLabel)}
+                      aria-label="提取视频 MP3 音频"
+                      onclick={() => void handleQuickTranscode('ffmpeg_audio_mp3', 'MP3 音频提取')}
+                    >
+                      提取 MP3
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="ctrl-group">
+                <span class="ctrl-title">录屏一键转图文 SOP 步骤手册</span>
+                <input
+                  type="text"
+                  class="text-input"
+                  bind:value={sopTitle}
+                  placeholder="SOP 指南标题"
+                  aria-label="输入 SOP 操作手册标题"
+                />
+                <div class="inline-row">
+                  <select
+                    class="text-input"
+                    bind:value={sopFormat}
+                    aria-label="选择 SOP 手册导出格式"
+                  >
+                    <option value="html">网页 HTML</option>
+                    <option value="markdown">Markdown 文档</option>
+                    <option value="pdf">分页 PDF</option>
+                    <option value="long_image">竖版长图 PNG</option>
+                  </select>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    disabled={Boolean(busyLabel)}
+                    aria-label="从录屏提取关键帧生成图文 SOP 手册"
+                    onclick={() => void handleExportVideoSop()}
+                  >
+                    生成 SOP 手册
+                  </button>
+                </div>
+              </div>
             {/if}
           </div>
-        {/if}
-
-        {#if statusMsg}
-          <div class="status card selectable">{statusMsg}</div>
-        {/if}
-      </section>
+        </aside>
+      {/if}
     </div>
+  {/if}
+
+  {#if statusMsg && !isPlayerFullscreen}
+    <footer class="status-strip" role="status" aria-live="polite">{statusMsg}</footer>
   {/if}
 </div>
 
+{#if showSrtModal}
+  <div
+    class="srt-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) showSrtModal = false;
+    }}
+  >
+    <div class="srt-modal" role="dialog" aria-modal="true" aria-label="导入 SRT 或 VTT 字幕">
+      <h4>粘贴 SRT / WebVTT 字幕内容</h4>
+      <textarea
+        rows="8"
+        class="text-input mono"
+        bind:value={srtDraft}
+        placeholder={"1\n00:00:01,000 --> 00:00:03,500\n欢迎使用瞬贴演播室"}
+        aria-label="粘贴 SRT 或 VTT 格式字幕文本"
+      ></textarea>
+      <div class="row-between">
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="取消导入字幕"
+          onclick={() => (showSrtModal = false)}
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          aria-label="解析并导入字幕到时间轴"
+          onclick={() => void handleImportSrt()}
+        >
+          解析并导入
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
-  .studio {
-    width: 100%;
-    height: 100%;
-    background: var(--bg-canvas);
-    color: var(--text-primary);
-    padding: 16px 20px;
+  .studio-shell {
+    width: 100vw;
+    height: 100vh;
     display: flex;
     flex-direction: column;
-    gap: 14px;
     overflow: hidden;
+    background: #0b1120;
+    color: #f1f5f9;
   }
 
-  .head {
+  .studio-shell.is-fullscreen .canvas-stage {
+    padding: 0;
+    background: #020617;
+  }
+
+  .studio-top {
+    height: 52px;
+    padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #0f172a;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
     flex-shrink: 0;
   }
 
-  .title-icon-badge {
+  .brand-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand-badge {
     width: 30px;
     height: 30px;
-    border-radius: var(--radius-sm);
-    background: var(--brand-soft);
-    color: var(--brand-text);
+    border-radius: 8px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+    color: #fff;
+    flex-shrink: 0;
   }
 
-  .chip-inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .workspace {
-    display: grid;
-    grid-template-columns: minmax(0, 1.22fr) minmax(320px, 1fr);
-    gap: 12px;
-    flex: 1;
-    min-height: 0;
-    align-items: stretch;
-  }
-
-  .preview-pane {
-    padding: 12px;
+  .brand-copy {
     display: flex;
     flex-direction: column;
+    min-width: 0;
+  }
+
+  .brand-copy strong {
+    font-size: 13.5px;
+    line-height: 1.2;
+  }
+
+  .meta-line {
+    font-size: 11px;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .top-actions {
+    display: flex;
+    align-items: center;
     gap: 8px;
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
+    flex-shrink: 0;
   }
 
-  .preview-pane.is-fullscreen {
-    position: fixed;
-    inset: 0;
-    z-index: 9999;
-    width: 100vw;
-    height: 100vh;
-    padding: 0;
-    gap: 0;
-    border-radius: 0;
-    border: none;
-    background: #000000;
-  }
-
-  .cover-box {
+  .empty-stage {
     flex: 1;
-    min-height: 160px;
-    border-radius: 10px;
-    background: #0b0f17;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    color: #94a3b8;
+  }
+
+  .workspace-grid {
+    flex: 1;
+    min-height: 0;
+    display: flex;
     overflow: hidden;
+  }
+
+  .stage-column {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .canvas-stage {
+    position: relative;
+    flex: 1;
+    min-height: 220px;
     display: flex;
     align-items: center;
     justify-content: center;
-    position: relative;
+    padding: 14px;
+    background: radial-gradient(circle at 50% 45%, #162033 0%, #090e1a 100%);
+    overflow: hidden;
   }
 
-  .preview-pane.is-fullscreen .cover-box {
-    min-height: 0;
-    width: 100%;
-    border-radius: 0;
-    background: #000000;
-  }
-
-  .video-player,
-  .cover-img {
-    display: block;
-    width: 100%;
-    height: 100%;
+  .studio-canvas,
+  .raw-video {
     max-width: 100%;
     max-height: 100%;
+    border-radius: 10px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
     object-fit: contain;
-    background: #0b0f17;
-    cursor: pointer;
   }
 
-  .preview-pane.is-fullscreen .video-player,
-  .preview-pane.is-fullscreen .cover-img {
-    background: #000000;
+  .studio-canvas.pick-focus {
+    cursor: crosshair;
+  }
+
+  .hidden-src {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .fs-exit-btn {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 99px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(15, 23, 42, 0.85);
+    color: #fff;
+    font-size: 12px;
+    cursor: pointer;
   }
 
   .transport-bar {
+    height: 44px;
+    padding: 0 14px;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--hud-surface);
-    border: 1px solid var(--hud-border);
-    color: var(--text-on-hud);
+    justify-content: space-between;
+    gap: 10px;
+    background: #111827;
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
     flex-shrink: 0;
   }
 
-  .preview-pane.is-fullscreen .transport-bar {
-    border-radius: 0;
-    border-left: none;
-    border-right: none;
-    border-bottom: none;
-    padding: 8px 16px;
-    background: #0b1120;
+  .transport-left,
+  .transport-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  .transport-btn {
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 6px;
-    background: rgba(255, 255, 255, 0.12);
-    color: #f8fafc;
-    font-size: 12px;
-    font-weight: 600;
+  .icon-pill {
+    width: 30px;
+    height: 30px;
+    border-radius: 99px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .transport-btn:hover {
-    background: rgba(255, 255, 255, 0.22);
-  }
-
-  .transport-btn.play-btn {
-    min-width: 32px;
-    background: var(--brand-primary);
-    color: #ffffff;
-  }
-
-  .transport-btn.play-btn:hover {
-    background: var(--brand-hover);
-  }
-
-  .transport-seek {
-    flex: 1;
-    min-width: 60px;
-    accent-color: #38bdf8;
+    border: none;
     cursor: pointer;
   }
 
-  .transport-time {
-    font-size: 11px;
-    color: #cbd5e1;
-    white-space: nowrap;
+  .icon-pill.primary {
+    background: #2563eb;
+    color: #fff;
+  }
+
+  .time-readout {
+    font-size: 12px;
+    color: #e2e8f0;
+    margin-left: 4px;
+  }
+
+  .tool-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e2e8f0;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .tool-chip:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .timeline-dock {
+    padding: 10px 14px 12px;
+    background: #0f172a;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
     flex-shrink: 0;
   }
 
-  .fs-floating-pill {
-    position: absolute;
-    top: 14px;
-    right: 16px;
-    display: flex;
-    gap: 8px;
-    padding: 6px 8px;
-    border-radius: 10px;
-    background: rgba(15, 23, 42, 0.82);
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    backdrop-filter: blur(8px);
+  .timeline-ruler {
+    position: relative;
+    height: 24px;
+    margin-left: 68px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.05);
+    cursor: pointer;
+    user-select: none;
   }
 
-  .preview-pane.is-fullscreen .meta-chips,
-  .preview-pane.is-fullscreen .frame-strip,
-  .preview-pane.is-fullscreen .path-box {
-    display: none;
-  }
-
-  .cover-placeholder {
-    color: #94a3b8;
-    font-size: 14px;
-  }
-
-  .meta-chips {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .chip {
-    padding: 2px 8px;
-    border-radius: 5px;
-    font-size: 11px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
-  .chip.audio-on {
-    background: var(--status-success-bg);
-    color: var(--status-success);
-    border-color: transparent;
-    font-weight: 600;
-  }
-
-  .frame-strip {
-    display: flex;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-
-  .path-box {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    word-break: break-all;
-  }
-
-  .actions-pane {
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
+  .ruler-ticks {
     height: 100%;
-    min-height: 0;
-    overflow-y: auto;
-    padding-right: 2px;
-  }
-
-  .group {
-    padding: 12px 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .group-title {
+    padding: 0 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    font-size: 13px;
+    font-size: 10px;
+    color: #94a3b8;
   }
 
-  .range-pill {
+  .marker-pin {
+    position: absolute;
+    top: -2px;
+    transform: translateX(-50%);
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: #f59e0b;
+    font-size: 12px;
+    cursor: pointer;
+    z-index: 3;
+  }
+
+  .playhead-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: #ef4444;
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .playhead-hair {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1.5px;
+    background: rgba(239, 68, 68, 0.85);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .track-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 30px;
+  }
+
+  .track-label {
+    width: 60px;
     font-size: 11px;
-    color: var(--brand-text);
     font-weight: 600;
+    color: #94a3b8;
+    text-align: right;
+    flex-shrink: 0;
   }
 
-  .seg-sliders {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .slider-line {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-  }
-
-  .slider-line input[type='range'] {
+  .track-lane {
+    position: relative;
     flex: 1;
-    accent-color: var(--brand-primary);
+    height: 100%;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    overflow: hidden;
   }
 
-  .trim-bar {
+  .clip-block,
+  .zoom-block,
+  .ann-block,
+  .cap-block {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    border-radius: 5px;
+    border: 1.5px solid transparent;
+    padding: 0 6px;
     display: flex;
     align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-
-  .speed-seg {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: 6px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .spd-btn {
-    height: 26px;
-    padding: 0 8px;
-    border-radius: 4px;
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .spd-btn.active {
-    background: var(--brand-primary);
-    color: #ffffff;
+    overflow: hidden;
+    cursor: pointer;
+    color: #fff;
+    font-size: 10.5px;
     font-weight: 700;
   }
 
-  .trim-btn {
-    flex: 1;
+  .clip-block {
+    background: rgba(37, 99, 235, 0.72);
   }
 
-  .mini-tag {
-    font-size: 11px;
-    color: var(--text-muted);
+  .clip-block.deleted {
+    background: repeating-linear-gradient(
+      -45deg,
+      rgba(100, 116, 139, 0.25),
+      rgba(100, 116, 139, 0.25) 6px,
+      rgba(30, 41, 59, 0.45) 6px,
+      rgba(30, 41, 59, 0.45) 12px
+    );
+    color: #94a3b8;
   }
 
-  .two-col {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 7px;
+  .zoom-block {
+    background: rgba(168, 85, 247, 0.78);
   }
 
-  .sop-row {
+  .ann-block {
+    background: rgba(245, 158, 11, 0.78);
+    color: #0f172a;
+  }
+
+  .cap-block {
+    background: rgba(16, 185, 129, 0.78);
+    color: #022c22;
+  }
+
+  .clip-block.selected,
+  .zoom-block.selected,
+  .ann-block.selected,
+  .cap-block.selected {
+    border-color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.45);
+  }
+
+  .block-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .seg-toolbar {
+    margin-left: 68px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: rgba(30, 41, 59, 0.85);
     display: flex;
-    gap: 6px;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
-  .sop-title-input {
+  .seg-meta {
+    font-size: 11px;
+    color: #cbd5e1;
+  }
+
+  .seg-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .inspector-panel {
+    width: 340px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #111827;
+    border-left: 1px solid rgba(148, 163, 184, 0.16);
+    overflow: hidden;
+  }
+
+  .insp-tabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 2px;
+    padding: 6px;
+    background: #0f172a;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .insp-tab {
+    padding: 6px 4px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .insp-tab.active {
+    background: #2563eb;
+    color: #fff;
+  }
+
+  .insp-body {
     flex: 1;
-    height: 30px;
-    padding: 0 9px;
-    border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-size: 12px;
+    overflow-y: auto;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
 
-  .sop-marks {
+  .ctrl-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  }
+
+  .ctrl-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .bg-swatch {
+    height: 44px;
+    border-radius: 9px;
+    border: 2px solid transparent;
+    display: flex;
+    align-items: flex-end;
+    padding: 4px 6px;
+    cursor: pointer;
+    overflow: hidden;
+  }
+
+  .bg-swatch.active {
+    border-color: #ffffff;
+    box-shadow: 0 0 0 2px #2563eb;
+  }
+
+  .bg-swatch span {
+    font-size: 10px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75);
+  }
+
+  .ratio-grid,
+  .quick-grid {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 6px;
   }
 
-  .mark-chip {
-    padding: 2px 7px;
-    border-radius: 99px;
-    font-size: 10.5px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-  }
-
-  .mark-chip:hover {
-    border-color: var(--status-danger);
-    color: var(--status-danger);
-  }
-
-  .sop-export-row {
-    display: flex;
-    gap: 7px;
-    align-items: center;
-  }
-
-  .progress {
-    padding: 9px 12px;
-    display: flex;
-    justify-content: space-between;
-    border-color: var(--brand-primary);
-    color: var(--brand-text);
+  .mini-chip {
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(255, 255, 255, 0.06);
+    color: #e2e8f0;
+    font-size: 11px;
     font-weight: 600;
+    cursor: pointer;
   }
 
-  .status {
-    padding: 9px 12px;
+  .mini-chip.active,
+  .mini-chip.primary {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: #fff;
+  }
+
+  .mini-chip.danger {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fecaca;
+  }
+
+  .slider-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.5px;
+    color: #cbd5e1;
+  }
+
+  .chk-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
     font-size: 12px;
-    color: var(--status-success);
-    border-color: var(--status-success);
-    word-break: break-all;
+    color: #e2e8f0;
+    cursor: pointer;
   }
 
-  .empty {
-    padding: 40px;
-    text-align: center;
-    color: var(--text-muted);
+  .color-pair {
+    flex-direction: row;
+    gap: 14px;
   }
 
-  @media (max-height: 600px) {
-    .preview-pane:not(.is-fullscreen) {
-      overflow-y: auto;
-    }
+  .color-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: #cbd5e1;
   }
 
-  @media (max-width: 760px) {
-    .studio {
-      overflow-y: auto;
-    }
+  .sub-box {
+    padding: 10px;
+    border-radius: 10px;
+    background: rgba(30, 41, 59, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 11.5px;
+  }
 
-    .workspace {
-      grid-template-columns: 1fr;
-      flex: none;
-    }
+  .row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
 
-    .preview-pane {
-      height: auto;
-    }
+  .inline-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
 
-    .cover-box {
-      height: 46vh;
-    }
+  .time-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
 
-    .actions-pane {
-      height: auto;
-      overflow-y: visible;
-    }
+  .time-pair label {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: #94a3b8;
+  }
+
+  .time-pair input[type='number'],
+  .text-input {
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 12px;
+    box-sizing: border-box;
+  }
+
+  .hint-sm {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #94a3b8;
+  }
+
+  .export-hero {
+    padding: 10px;
+    border-radius: 12px;
+    background: rgba(37, 99, 235, 0.1);
+    border: 1px solid rgba(59, 130, 246, 0.35);
+  }
+
+  .export-main-btn {
+    width: 100%;
+    justify-content: center;
+    padding: 10px 14px;
+    font-weight: 700;
+  }
+
+  .prog-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    color: #93c5fd;
+  }
+
+  .prog-bar {
+    height: 7px;
+    border-radius: 99px;
+    background: rgba(15, 23, 42, 0.8);
+    overflow: hidden;
+  }
+
+  .prog-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #38bdf8, #2563eb);
+    transition: width 120ms ease;
+  }
+
+  .seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .seg-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .seg-btn.active {
+    background: #2563eb;
+    color: #fff;
+  }
+
+  .status-strip {
+    padding: 6px 16px;
+    background: #0f172a;
+    border-top: 1px solid rgba(148, 163, 184, 0.16);
+    font-size: 12px;
+    color: #93c5fd;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+  }
+
+  .srt-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(2, 6, 23, 0.65);
+  }
+
+  .srt-modal {
+    width: min(520px, 92vw);
+    padding: 16px;
+    border-radius: 14px;
+    background: #1e293b;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .srt-modal h4 {
+    margin: 0;
+    font-size: 14px;
   }
 </style>

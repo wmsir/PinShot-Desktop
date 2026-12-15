@@ -1,6 +1,6 @@
 # 瞬贴 PinShot Desktop 技术架构说明
 
-> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.8.12）  
+> **产品名称**：瞬贴 PinShot 桌面版（`cn.fwpt.pinshot.desktop`，v1.9.0）  
 > **目标平台**：Windows 10/11 (x64)、macOS 12+ (Apple Silicon arm64 & Intel x64)（Linux 用于云端 CI 编译与单测）  
 > **开发与维护**：FWPT.CN（`admin@fwpt.cn`）  
 > **产品主页**：https://fwpt.cn/pinshot.html ｜ **隐私政策**：https://fwpt.cn/pinshot-privacy.html ｜ **用户协议**：https://fwpt.cn/pinshot-terms.html
@@ -30,6 +30,7 @@ pinshot-desktop/
 │   │       ├── history_search.rs # 纯 Rust Unicode 安全全文搜字引擎与关键词上下文片段提取
 │   │       ├── upload.rs       # 纯 Rust RFC 2104 HMAC-SHA256 / AWS SigV4 (S3/OSS/COS/R2) / WebDAV / 自定义图床与链接格式化
 │   │       ├── guide_export.rs # 纯 Rust 图文操作手册生成器（响应式单文件 HTML5 + Markdown SOP + XSS/URL 安全过滤）
+│   │       ├── video_studio.rs # 纯 Rust 演播室非破坏视频工程、点击聚类自动缩放、平滑光标、多段变速、Voice EQ 与 SRT/VTT 解析
 │   │       └── license.rs      # Ed25519 离线授权验签 + 7 天自动防回拨试用评估 + 日志脱敏 mask_sensitive_id
 │   ├── pinshot-platform/       # OS 原生能力适配层（按 target_os 条件编译）
 │   │   └── src/

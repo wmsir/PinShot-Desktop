@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.8.12';
+export const APP_VERSION = '1.9.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -228,6 +228,222 @@ export type VideoTranscodeProfile =
   | 'ffmpeg_webm_vp9'
   | 'ffmpeg_audio_mp3';
 
+export type RecordingWorkflowMode = 'studio' | 'instant';
+export type RecordingTargetKind = 'display' | 'window' | 'region';
+
+export interface RecordableWindowInfo {
+  windowId: number;
+  title: string;
+  appName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  displayId: number;
+}
+
+export type CameraBubbleShape = 'circle' | 'rounded' | 'wide';
+export type CameraBubbleSize = 'small' | 'medium' | 'large';
+export type CameraBubbleCorner = 'bottom_left' | 'bottom_right' | 'top_left' | 'top_right';
+
+export interface CameraBubbleConfig {
+  enabled: boolean;
+  shape: CameraBubbleShape;
+  size: CameraBubbleSize;
+  corner: CameraBubbleCorner;
+  mirrored: boolean;
+  excludeFromCapture: boolean;
+  deviceId?: string | null;
+}
+
+export interface CursorSample {
+  tMs: number;
+  x: number;
+  y: number;
+  pressed: boolean;
+}
+
+export interface ClickEvent {
+  tMs: number;
+  x: number;
+  y: number;
+  button: string;
+}
+
+export interface RecordingMarker {
+  id: string;
+  tMs: number;
+  label: string;
+}
+
+export interface RecordingTelemetrySidecar {
+  version: number;
+  videoWidth: number;
+  videoHeight: number;
+  durationMs: number;
+  fps: number;
+  cursorSamples: CursorSample[];
+  clicks: ClickEvent[];
+  markers: RecordingMarker[];
+}
+
+export type StudioAspectRatio = 'auto' | '16_9' | '9_16' | '4_3' | '1_1' | '4_5';
+export type StudioBackgroundKind = 'gradient' | 'solid' | 'none';
+
+export interface StudioBackgroundConfig {
+  kind: StudioBackgroundKind;
+  presetId: string;
+  colorStart: string;
+  colorEnd: string;
+  angleDeg: number;
+  paddingPx: number;
+  cornerRadiusPx: number;
+  shadowStrength: number;
+  aspectRatio: StudioAspectRatio;
+  showWindowChrome: boolean;
+}
+
+export type StudioCursorStyle = 'arrow' | 'ring' | 'spotlight';
+
+export interface StudioCursorConfig {
+  enabled: boolean;
+  scale: number;
+  style: StudioCursorStyle;
+  smoothing: number;
+  clickRipple: boolean;
+  rippleColor: string;
+  hideWhenIdle: boolean;
+}
+
+export interface StudioClipSegment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  speed: number;
+  muted: boolean;
+  deleted: boolean;
+}
+
+export interface StudioZoomSegment {
+  id: string;
+  startMs: number;
+  endMs: number;
+  scale: number;
+  focusX: number;
+  focusY: number;
+  autoFollow: boolean;
+  easingMs: number;
+}
+
+export type StudioAnnotationKind =
+  | 'arrow'
+  | 'rect'
+  | 'ellipse'
+  | 'highlight'
+  | 'blur'
+  | 'step_badge'
+  | 'text';
+
+export interface StudioAnnotation {
+  id: string;
+  kind: StudioAnnotationKind;
+  startMs: number;
+  endMs: number;
+  x: number;
+  y: number;
+  x2: number;
+  y2: number;
+  color: string;
+  strokeWidth: number;
+  text: string;
+  stepNumber: number;
+}
+
+export type StudioCaptionStyle = 'pill' | 'bold_outline' | 'minimal' | 'karaoke';
+
+export interface StudioCaptionCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  text: string;
+}
+
+export interface StudioCaptionConfig {
+  enabled: boolean;
+  style: StudioCaptionStyle;
+  fontSizePx: number;
+  textColor: string;
+  bgColor: string;
+  positionY: number;
+  cues: StudioCaptionCue[];
+}
+
+export type StudioVoiceEqPreset = 'natural' | 'clear_voice' | 'warm_broadcast' | 'bright';
+
+export interface StudioAudioConfig {
+  muted: boolean;
+  gain: number;
+  voiceEq: StudioVoiceEqPreset;
+  normalize: boolean;
+}
+
+export interface VideoStudioProject {
+  version: number;
+  videoPath: string;
+  sourceWidth: number;
+  sourceHeight: number;
+  durationMs: number;
+  background: StudioBackgroundConfig;
+  cursor: StudioCursorConfig;
+  segments: StudioClipSegment[];
+  zoomSegments: StudioZoomSegment[];
+  annotations: StudioAnnotation[];
+  captions: StudioCaptionConfig;
+  audio: StudioAudioConfig;
+  markers: RecordingMarker[];
+  telemetry: RecordingTelemetrySidecar;
+}
+
+export type StudioExportFormat = 'mp4_h264' | 'mp4_h265' | 'gif';
+export type StudioExportResolution = 'source' | '720p' | '1080p' | '4k';
+
+export interface StudioOverlayStamp {
+  id: string;
+  startMs: number;
+  endMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pngBase64: string;
+}
+
+export interface StudioExportRequest {
+  project: VideoStudioProject;
+  format: StudioExportFormat;
+  resolution: StudioExportResolution;
+  fps: number;
+  targetPath?: string | null;
+  uploadAfter: boolean;
+  overlayStamps: StudioOverlayStamp[];
+}
+
+export interface StudioExportProgress {
+  percent: number;
+  stage: string;
+  currentFrame: number;
+  totalFrames: number;
+}
+
+export interface StudioExportResult {
+  outputPath: string;
+  width: number;
+  height: number;
+  durationMs: number;
+  fileSizeBytes: number;
+  uploadedUrl: string;
+}
+
 export interface RecordingConfig {
   isRegion: boolean;
   region: RectArea;
@@ -244,6 +460,12 @@ export interface RecordingConfig {
   codecPreset: VideoCodecPreset;
   qualityPreset: VideoQualityPreset;
   countdownSeconds: number;
+  workflowMode?: RecordingWorkflowMode;
+  targetKind?: RecordingTargetKind;
+  targetWindowId?: number | null;
+  targetWindowTitle?: string;
+  autoZoomEnabled?: boolean;
+  hideOsCursorForStudio?: boolean;
 }
 
 export interface AudioInputDeviceInfo {
@@ -300,6 +522,7 @@ export interface RecordingState {
   outputFilePath: string;
   errorMessage: string;
   startedAt: number;
+  markerCount?: number;
 }
 
 export interface VideoExportSession {
@@ -317,6 +540,9 @@ export interface VideoExportSession {
   transcoding: boolean;
   transcodeProgress: number;
   transcodeLabel: string;
+  hasTelemetry?: boolean;
+  markerCount?: number;
+  studioProjectPath?: string;
 }
 
 export interface VideoSegmentRequest {
@@ -847,6 +1073,7 @@ export type HotkeyAction =
   | 'ocr_capture'
   | 'record_screen'
   | 'record_region'
+  | 'recording_marker'
   | 'gif_capture'
   | 'toggle_click_through'
   | 'color_picker'
@@ -1354,6 +1581,9 @@ export interface AppSettings {
   splitDockConfig?: SplitDockConfig;
   autoCheckUpdates?: boolean;
   skippedUpdateVersion?: string;
+  recordingWorkflowMode?: RecordingWorkflowMode;
+  recordingAutoZoom?: boolean;
+  cameraBubble?: CameraBubbleConfig;
 }
 
 export type CaptureHistoryKind =
@@ -1406,6 +1636,18 @@ export interface PrivacyConsentState {
   accepted: boolean;
   version: string;
   acceptedAt: number;
+}
+
+export function createDefaultCameraBubbleConfig(): CameraBubbleConfig {
+  return {
+    enabled: false,
+    shape: 'circle',
+    size: 'medium',
+    corner: 'bottom_left',
+    mirrored: true,
+    excludeFromCapture: false,
+    deviceId: null,
+  };
 }
 
 export function createDefaultTranslationConfig(): TranslationConfig {
@@ -1548,6 +1790,7 @@ export const DEFAULT_HOTKEYS: readonly HotkeyBinding[] = [
   { action: 'ocr_capture', label: '离线 OCR 识字', shortcut: 'CommandOrControl+Shift+O', enabled: true, conflictMessage: '' },
   { action: 'record_screen', label: '全屏录屏（开始/停止）', shortcut: 'CommandOrControl+Shift+R', enabled: true, conflictMessage: '' },
   { action: 'record_region', label: '区域录屏', shortcut: 'Alt+Shift+R', enabled: true, conflictMessage: '' },
+  { action: 'recording_marker', label: '录屏实时打点标记', shortcut: 'CommandOrControl+Shift+M', enabled: true, conflictMessage: '' },
   { action: 'gif_capture', label: '区域 GIF 动图', shortcut: 'CommandOrControl+Shift+G', enabled: true, conflictMessage: '' },
   { action: 'toggle_click_through', label: '解除贴图鼠标穿透', shortcut: 'CommandOrControl+Shift+T', enabled: true, conflictMessage: '' },
   { action: 'color_picker', label: '屏幕取色器', shortcut: 'CommandOrControl+Shift+C', enabled: true, conflictMessage: '' },
@@ -1618,6 +1861,9 @@ export function createDefaultAppSettings(): AppSettings {
     splitDockConfig: createDefaultSplitDockConfig(),
     autoCheckUpdates: true,
     skippedUpdateVersion: '',
+    recordingWorkflowMode: 'studio',
+    recordingAutoZoom: true,
+    cameraBubble: createDefaultCameraBubbleConfig(),
   };
 }
 

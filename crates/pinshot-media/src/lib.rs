@@ -6,6 +6,7 @@ use pinshot_core::types::{
     AudioInputDeviceInfo, FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig,
     RecordingConfig, RectArea, VideoTranscodeProfile,
 };
+use pinshot_core::{StudioExportProgress, StudioExportRequest};
 use pinshot_platform::RgbaFrame;
 use std::path::{Path, PathBuf};
 
@@ -15,12 +16,13 @@ pub use ffmpeg_plugin::{
 };
 pub use native_engine::{
     compute_effective_gif_fps, compute_pcm16_bytes_rms_level, compute_pcm16_rms_level,
-    convert_video_segment_to_gif_native, convert_video_to_gif_native, extract_cover_rgba_native,
-    list_audio_input_devices_native, mix_pcm16_stereo_buffers, probe_video_native,
-    resample_pcm16_stereo_bytes_speed, resample_pcm16_stereo_speed,
+    convert_video_segment_to_gif_native, convert_video_to_gif_native, export_studio_video_native,
+    extract_cover_rgba_native, list_audio_input_devices_native, mix_pcm16_stereo_buffers,
+    probe_video_native, resample_pcm16_stereo_bytes_speed, resample_pcm16_stereo_speed,
     start_native_video_recording, start_native_video_recording_on_display,
-    start_region_gif_recording, transcode_mp4_native, trim_and_speed_mp4_native,
-    ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult, VideoProbeInfo,
+    start_region_gif_recording, studio_project_path, telemetry_sidecar_path, transcode_mp4_native,
+    trim_and_speed_mp4_native, ActiveGifRecorder, ActiveVideoRecorder, MediaError, MediaResult,
+    VideoProbeInfo,
 };
 pub use presets::{
     compute_gif_sample_timestamps_ms, compute_gif_segment_timestamps_ms, compute_transcode_spec,
@@ -190,5 +192,17 @@ impl MediaEngineManager {
             }
         }
         trim_and_speed_mp4_native(input_path, output_path, start_sec, end_sec, speed_factor)
+    }
+
+    pub fn export_studio_video<F>(
+        &self,
+        req: &StudioExportRequest,
+        output_path: &Path,
+        progress_cb: F,
+    ) -> MediaResult<VideoProbeInfo>
+    where
+        F: FnMut(StudioExportProgress),
+    {
+        export_studio_video_native(req, output_path, progress_cb)
     }
 }

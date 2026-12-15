@@ -213,6 +213,20 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('list_fwpt_feedbacks');
     expect(invoked).toContain('mark_fwpt_feedback_read');
     expect(invoked).toContain('delete_fwpt_account_direct');
+    // v1.9.0 Studio Recording, Exclusive Window Capture, Camera Bubble, Live Markers & Multi-Track Video Studio
+    expect(invoked).toContain('list_recordable_windows');
+    expect(invoked).toContain('restart_screen_recording');
+    expect(invoked).toContain('add_recording_marker');
+    expect(invoked).toContain('get_camera_bubble_config');
+    expect(invoked).toContain('open_camera_bubble');
+    expect(invoked).toContain('close_camera_bubble');
+    expect(invoked).toContain('update_camera_bubble');
+    expect(invoked).toContain('load_video_studio_project');
+    expect(invoked).toContain('save_video_studio_project');
+    expect(invoked).toContain('generate_studio_auto_zooms');
+    expect(invoked).toContain('export_studio_video');
+    expect(invoked).toContain('import_srt_captions');
+    expect(invoked).toContain('export_srt_captions');
     // v1.8.10 Native Win32 Hollow Recording Border, Background Recording Mode & Perf Hardening
     expect(invoked).toContain('hide_recorder_bar');
     expect(invoked).toContain('show_recorder_bar');
@@ -310,7 +324,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.8.12');
+    expect(APP_VERSION).toBe('1.9.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);
@@ -429,10 +443,10 @@ describe('api.ts contract & UI compliance', () => {
     expect(formatEpochDate(Date.UTC(2026, 4, 15))).toMatch(/^2026-05-1[45]$/);
   });
 
-  it('defines all 17 default hotkeys including split dock, delayed capture, paste stack, teleprompter, and clipboard history', () => {
+  it('defines all 18 default hotkeys including split dock, delayed capture, paste stack, teleprompter, recording marker, and clipboard history', () => {
     const defaults = createDefaultAppSettings().hotkeys;
-    expect(DEFAULT_HOTKEYS).toHaveLength(17);
-    expect(defaults).toHaveLength(17);
+    expect(DEFAULT_HOTKEYS).toHaveLength(18);
+    expect(defaults).toHaveLength(18);
 
     const recordFull = defaults.find((h) => h.action === 'record_screen');
     const recordRegion = defaults.find((h) => h.action === 'record_region');
@@ -442,6 +456,7 @@ describe('api.ts contract & UI compliance', () => {
     const cbHist = defaults.find((h) => h.action === 'clipboard_history');
     const pasteStack = defaults.find((h) => h.action === 'paste_stack_next');
     const teleprompter = defaults.find((h) => h.action === 'toggle_teleprompter');
+    const recMarker = defaults.find((h) => h.action === 'recording_marker');
     expect(recordFull?.shortcut).toBe('CommandOrControl+Shift+R');
     expect(recordFull?.label).toBe('全屏录屏（开始/停止）');
     expect(recordRegion?.shortcut).toBe('Alt+Shift+R');
@@ -452,6 +467,7 @@ describe('api.ts contract & UI compliance', () => {
     expect(cbHist?.shortcut).toBe('CommandOrControl+Shift+V');
     expect(pasteStack?.shortcut).toBe('CommandOrControl+Alt+V');
     expect(teleprompter?.shortcut).toBe('CommandOrControl+Shift+P');
+    expect(recMarker?.shortcut).toBe('CommandOrControl+Shift+M');
   });
 
   it('keeps consumer purchase & paywall surfaces free of cryptographic/protocol jargon', () => {

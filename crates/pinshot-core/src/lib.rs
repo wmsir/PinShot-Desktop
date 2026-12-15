@@ -20,6 +20,7 @@ pub mod split_screen;
 pub mod stitch;
 pub mod types;
 pub mod upload;
+pub mod video_studio;
 
 pub use beautifier::{
     compute_beautify_layout, compute_multi_stitch_layout, extract_edge_dominant_gradient,
@@ -91,3 +92,4 @@ pub use upload::{
     format_uploaded_link, hmac_sha256, is_pinshot_managed_cache_filename, normalize_object_key,
     sha256_hex, sign_s3_put_request, S3SigV4Input, S3SignedRequest,
 };
+pub use video_studio::*;

@@ -951,3 +951,144 @@ void pinshot_macos_free_bytes(uint8_t *ptr) {
         free(ptr);
     }
 }
+
+int pinshot_macos_mux_studio_audio(
+    const char *video_only_path,
+    const char *audio_source_path,
+    const char *output_path,
+    const uint64_t *seg_start_ms,
+    const uint64_t *seg_end_ms,
+    const double *seg_speed,
+    const uint8_t *seg_muted,
+    size_t seg_count,
+    float master_gain,
+    char *err_buf,
+    size_t err_len
+) {
+    @autoreleasepool {
+        if (video_only_path == NULL || audio_source_path == NULL || output_path == NULL) {
+            pinshot_media_write_err(err_buf, err_len, @"Invalid studio mux paths");
+            return -1;
+        }
+        NSString *vidStr = [NSString stringWithUTF8String:video_only_path];
+        NSString *audStr = [NSString stringWithUTF8String:audio_source_path];
+        NSString *outStr = [NSString stringWithUTF8String:output_path];
+        if (vidStr == nil || audStr == nil || outStr == nil) {
+            pinshot_media_write_err(err_buf, err_len, @"Invalid UTF-8 studio mux paths");
+            return -1;
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:outStr]) {
+            [fm removeItemAtPath:outStr error:nil];
+        }
+
+        AVURLAsset *vidAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:vidStr] options:nil];
+        AVURLAsset *audAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:audStr] options:nil];
+        AVAssetTrack *vidTrack = [[vidAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
+        AVAssetTrack *audTrack = [[audAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+        if (vidTrack == nil) {
+            pinshot_media_write_err(err_buf, err_len, @"Missing rendered video track");
+            return -2;
+        }
+        if (audTrack == nil || seg_count == 0 || master_gain <= 0.001f) {
+            NSError *copyErr = nil;
+            if (![fm copyItemAtPath:vidStr toPath:outStr error:&copyErr]) {
+                pinshot_media_write_err(err_buf, err_len, copyErr.localizedDescription ?: @"Copy rendered video failed");
+                return -3;
+            }
+            return 0;
+        }
+
+        AVMutableComposition *comp = [AVMutableComposition composition];
+        AVMutableCompositionTrack *compVideo = [comp addMutableTrackWithMediaType:AVMediaTypeVideo
+                                                                 preferredTrackID:kCMPersistentTrackID_Invalid];
+        NSError *err = nil;
+        CMTime vidDur = vidAsset.duration;
+        if (![compVideo insertTimeRange:CMTimeRangeMake(kCMTimeZero, vidDur)
+                                ofTrack:vidTrack
+                                 atTime:kCMTimeZero
+                                  error:&err]) {
+            pinshot_media_write_err(err_buf, err_len, err.localizedDescription ?: @"Insert video track failed");
+            return -4;
+        }
+
+        AVMutableCompositionTrack *compAudio = [comp addMutableTrackWithMediaType:AVMediaTypeAudio
+                                                                 preferredTrackID:kCMPersistentTrackID_Invalid];
+        double audTotalSec = CMTimeGetSeconds(audAsset.duration);
+        CMTime outCursor = kCMTimeZero;
+        for (size_t i = 0; i < seg_count; i++) {
+            double s0 = (double)seg_start_ms[i] / 1000.0;
+            double s1 = (double)seg_end_ms[i] / 1000.0;
+            if (isfinite(audTotalSec) && audTotalSec > 0.05) {
+                if (s0 >= audTotalSec) {
+                    continue;
+                }
+                if (s1 > audTotalSec) {
+                    s1 = audTotalSec;
+                }
+            }
+            if (s1 <= s0 + 0.02) {
+                continue;
+            }
+            double spd = (isfinite(seg_speed[i]) && seg_speed[i] >= 0.25 && seg_speed[i] <= 8.0) ? seg_speed[i] : 1.0;
+            double srcSpan = s1 - s0;
+            double outSpan = fmax(0.02, srcSpan / spd);
+            CMTime srcStart = CMTimeMakeWithSeconds(s0, 600);
+            CMTime srcDur = CMTimeMakeWithSeconds(srcSpan, 600);
+            CMTime outDur = CMTimeMakeWithSeconds(outSpan, 600);
+
+            if (seg_muted[i] != 0) {
+                [compAudio insertEmptyTimeRange:CMTimeRangeMake(outCursor, outDur)];
+            } else {
+                NSError *aErr = nil;
+                if ([compAudio insertTimeRange:CMTimeRangeMake(srcStart, srcDur)
+                                       ofTrack:audTrack
+                                        atTime:outCursor
+                                         error:&aErr]) {
+                    if (fabs(spd - 1.0) > 0.01) {
+                        [compAudio scaleTimeRange:CMTimeRangeMake(outCursor, srcDur) toDuration:outDur];
+                    }
+                } else {
+                    [compAudio insertEmptyTimeRange:CMTimeRangeMake(outCursor, outDur)];
+                }
+            }
+            outCursor = CMTimeAdd(outCursor, outDur);
+        }
+
+        AVAssetExportSession *session =
+            [[AVAssetExportSession alloc] initWithAsset:comp presetName:AVAssetExportPresetHighestQuality];
+        if (session == nil) {
+            pinshot_media_write_err(err_buf, err_len, @"Failed to create AVAssetExportSession for studio mux");
+            return -5;
+        }
+        float clampedGain = fminf(fmaxf(master_gain, 0.0f), 1.0f);
+        if (fabsf(clampedGain - 1.0f) > 0.02f) {
+            AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+            AVMutableAudioMixInputParameters *params =
+                [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:compAudio];
+            [params setVolume:clampedGain atTime:kCMTimeZero];
+            mix.inputParameters = @[params];
+            session.audioMix = mix;
+        }
+        session.outputURL = [NSURL fileURLWithPath:outStr];
+        session.outputFileType = AVFileTypeMPEG4;
+        session.shouldOptimizeForNetworkUse = YES;
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [session exportAsynchronouslyWithCompletionHandler:^{
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, timeout) != 0) {
+            [session cancelExport];
+            pinshot_media_write_err(err_buf, err_len, @"Studio audio mux timed out");
+            return -6;
+        }
+        if (session.status != AVAssetExportSessionStatusCompleted) {
+            pinshot_media_write_err(err_buf, err_len, session.error.localizedDescription ?: @"Studio audio mux failed");
+            return -7;
+        }
+        return 0;
+    }
+}

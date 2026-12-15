@@ -687,6 +687,58 @@ pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String
     }
 }
 
+/// Uploads an exported MP4/GIF recording file using the active cloud upload/NAS configuration
+/// and copies the resulting shareable URL to the system clipboard.
+pub async fn upload_media_file_for_share(
+    app: &AppHandle,
+    file_path: &Path,
+    mime: &str,
+) -> Result<String, String> {
+    let path_owned = file_path.to_path_buf();
+    let app_ctx = app.clone();
+    let (cfg, secret, file_name, bytes) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let cfg = st
+            .settings
+            .lock()
+            .map(|s| s.image_upload.clone())
+            .unwrap_or_default();
+        if !cfg.enabled
+            || cfg.provider == ImageUploadProvider::None
+            || !is_safe_http_url(cfg.endpoint.trim())
+        {
+            return Err("未配置可用的云盘/图床，请先在设置中启用图床或对象存储".to_string());
+        }
+        let secret = st.load_upload_secret().unwrap_or_default();
+        let meta = fs::metadata(&path_owned)
+            .map_err(|e| format!("读取待上传视频文件失败: {e}"))?;
+        if meta.len() == 0 {
+            return Err("视频文件为空，无法上传".to_string());
+        }
+        if meta.len() > MAX_CLOUD_VIDEO_UPLOAD_BYTES {
+            return Err("视频文件超过 512MB 单次上传限制，请先压缩后再分享".to_string());
+        }
+        let bytes = fs::read(&path_owned).map_err(|e| format!("读取视频内容失败: {e}"))?;
+        let fname = path_owned
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("pinshot_{}.mp4", now_epoch_ms()));
+        Ok::<_, String>((cfg, secret, fname, bytes))
+    })
+    .await
+    .map_err(|e| format!("准备上传视频线程异常: {e}"))??;
+
+    let client = build_upload_client(180)?;
+    let url = put_bytes_to_remote(&client, &cfg, &secret, "videos", &file_name, mime, &bytes).await?;
+    let url_copy = url.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = copy_text_to_clipboard(&url_copy);
+    })
+    .await;
+    Ok(url)
+}
+
 /// Coalesced background auto-sync for non-ephemeral clipboard history when `auto_sync_clipboard` is enabled.
 pub async fn sync_clipboard_to_cloud_nas_silently(app: AppHandle) {
     if CLIPBOARD_SYNC_IN_FLIGHT

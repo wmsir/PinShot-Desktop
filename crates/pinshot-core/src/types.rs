@@ -1,4 +1,5 @@
 use crate::split_screen::SplitDockConfig;
+use crate::video_studio::{CameraBubbleConfig, RecordingTargetKind, RecordingWorkflowMode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -317,6 +318,18 @@ pub struct RecordingConfig {
     pub codec_preset: VideoCodecPreset,
     pub quality_preset: VideoQualityPreset,
     pub countdown_seconds: u32,
+    #[serde(default)]
+    pub workflow_mode: RecordingWorkflowMode,
+    #[serde(default)]
+    pub target_kind: RecordingTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_window_id: Option<u32>,
+    #[serde(default)]
+    pub target_window_title: String,
+    #[serde(default = "default_true")]
+    pub auto_zoom_enabled: bool,
+    #[serde(default)]
+    pub hide_os_cursor_for_studio: bool,
 }
 
 impl Default for RecordingConfig {
@@ -337,6 +350,12 @@ impl Default for RecordingConfig {
             codec_preset: VideoCodecPreset::H264Mp4,
             quality_preset: VideoQualityPreset::Hd1080p,
             countdown_seconds: 0,
+            workflow_mode: RecordingWorkflowMode::Studio,
+            target_kind: RecordingTargetKind::Display,
+            target_window_id: None,
+            target_window_title: String::new(),
+            auto_zoom_enabled: true,
+            hide_os_cursor_for_studio: false,
         }
     }
 }
@@ -423,6 +442,8 @@ pub struct RecordingState {
     pub output_file_path: String,
     pub error_message: String,
     pub started_at: u64,
+    #[serde(default)]
+    pub marker_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -442,6 +463,12 @@ pub struct VideoExportSession {
     pub transcoding: bool,
     pub transcode_progress: f32,
     pub transcode_label: String,
+    #[serde(default)]
+    pub has_telemetry: bool,
+    #[serde(default)]
+    pub marker_count: usize,
+    #[serde(default)]
+    pub studio_project_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1281,6 +1308,7 @@ pub enum HotkeyAction {
     OcrCapture,
     RecordScreen,
     RecordRegion,
+    RecordingMarker,
     GifCapture,
     ToggleClickThrough,
     ColorPicker,
@@ -1388,6 +1416,13 @@ pub fn default_hotkeys() -> Vec<HotkeyBinding> {
             action: HotkeyAction::RecordRegion,
             label: "区域录屏".to_string(),
             shortcut: "Alt+Shift+R".to_string(),
+            enabled: true,
+            conflict_message: String::new(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::RecordingMarker,
+            label: "录屏实时打点标记".to_string(),
+            shortcut: "CommandOrControl+Shift+M".to_string(),
             enabled: true,
             conflict_message: String::new(),
         },
@@ -1893,6 +1928,12 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub skipped_update_version: String,
+    #[serde(default)]
+    pub recording_workflow_mode: RecordingWorkflowMode,
+    #[serde(default = "default_true")]
+    pub recording_auto_zoom: bool,
+    #[serde(default)]
+    pub camera_bubble: CameraBubbleConfig,
 }
 
 fn default_ocr_language() -> String {
@@ -1964,6 +2005,9 @@ impl Default for AppSettings {
             storage_locations: StorageLocationsConfig::default(),
             auto_check_updates: true,
             skipped_update_version: String::new(),
+            recording_workflow_mode: RecordingWorkflowMode::Studio,
+            recording_auto_zoom: true,
+            camera_bubble: CameraBubbleConfig::default(),
         }
     }
 }
@@ -2181,7 +2225,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.8.12");
+        assert_eq!(APP_VERSION, "1.9.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2269,7 +2313,7 @@ mod tests {
             serde_json::to_string(&HotkeyAction::RecordRegion).unwrap(),
             "\"record_region\""
         );
-        assert_eq!(default_hotkeys().len(), 17);
+        assert_eq!(default_hotkeys().len(), 18);
         assert!(legacy_v105.clipboard_history_enabled);
         assert_eq!(legacy_v105.clipboard_max_items, 200);
         assert!(legacy_v105.clipboard_capture_images);
@@ -2956,5 +3000,23 @@ mod tests {
             serde_json::to_string(&HotkeyAction::ToggleSplitDock).unwrap(),
             "\"toggle_split_dock\""
         );
+    }
+
+    #[test]
+    fn v190_video_studio_and_recording_dtos_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").expect("legacy settings v1.9");
+        assert_eq!(legacy.recording_workflow_mode, RecordingWorkflowMode::Studio);
+        assert!(legacy.recording_auto_zoom);
+        assert!(!legacy.camera_bubble.enabled);
+        assert!(legacy.camera_bubble.mirrored);
+        assert_eq!(
+            serde_json::to_string(&HotkeyAction::RecordingMarker).unwrap(),
+            "\"recording_marker\""
+        );
+        let rec: RecordingConfig = serde_json::from_str("{}").expect("legacy RecordingConfig");
+        assert_eq!(rec.workflow_mode, RecordingWorkflowMode::Studio);
+        assert_eq!(rec.target_kind, RecordingTargetKind::Display);
+        assert!(rec.auto_zoom_enabled);
+        assert!(!rec.hide_os_cursor_for_studio);
     }
 }

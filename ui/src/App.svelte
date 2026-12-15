@@ -20,6 +20,7 @@
   import SopBarView from './views/SopBarView.svelte';
   import SplitDockView from './views/SplitDockView.svelte';
   import SplitCompareView from './views/SplitCompareView.svelte';
+  import CameraBubbleView from './views/CameraBubbleView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -95,6 +96,8 @@
   <SplitDockView />
 {:else if activeView === 'split-compare'}
   <SplitCompareView />
+{:else if activeView === 'camera-bubble'}
+  <CameraBubbleView />
 {:else}
   <DashboardView />
 {/if}

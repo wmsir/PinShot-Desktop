@@ -2,13 +2,18 @@
   import { onMount } from 'svelte';
   import Icon from '../components/Icon.svelte';
   import {
+    addRecordingMarker,
     cancelScreenRecording,
+    closeCameraBubble,
     closeTeleprompterWindow,
+    getCameraBubbleConfig,
     getRecordingState,
     hideRecorderBar,
     listDisplays,
+    openCameraBubble,
     openTeleprompterWithText,
     pauseOrResumeRecording,
+    restartScreenRecording,
     setRecordingMicMuted,
     startWindowDragFromEvent,
     stopScreenRecording,
@@ -18,7 +23,9 @@
   import {
     formatDurationMmSs,
     type AudioLevelPayload,
+    type CameraBubbleConfig,
     type DisplayTargetInfo,
+    type RecordingMarker,
     type RecordingState,
   } from '../lib/types';
 
@@ -46,11 +53,14 @@
     outputFilePath: '',
     errorMessage: '',
     startedAt: 0,
+    markerCount: 0,
   });
 
   let busy = $state(false);
   let errorTip = $state('');
   let displays = $state<DisplayTargetInfo[]>([]);
+  let cameraVisible = $state(false);
+  let markerFlash = $state(false);
   let audioLevel = $state<AudioLevelPayload>({
     micLevel: 0,
     systemLevel: 0,
@@ -58,8 +68,13 @@
   });
 
   const isPaused = $derived(stateData.status === 'paused');
+  const isInstantMode = $derived(stateData.config.workflowMode === 'instant');
   const codecLabel = $derived(stateData.config.codecPreset === 'h265_mp4' ? 'H.265' : 'H.264');
   const activeMonitorBadge = $derived.by(() => {
+    if (stateData.config.targetKind === 'window') {
+      const wt = (stateData.config.targetWindowTitle || '应用窗口').slice(0, 12);
+      return `窗口 · ${wt}`;
+    }
     const idx = displays.findIndex((d) => d.displayId === stateData.config.displayId);
     const monitorLabel = idx >= 0 ? `显示器 ${idx + 1}` : '显示器 1';
     const scopeLabel = stateData.config.isRegion ? '区域' : '全屏';
@@ -117,6 +132,11 @@
     void (async () => {
       await refresh();
       if (disposed) return;
+      void getCameraBubbleConfig()
+        .then((cfg) => {
+          if (!disposed) cameraVisible = Boolean(cfg.enabled);
+        })
+        .catch(() => {});
       const subs = await Promise.all([
         subscribeEvent('recorder-bar-updated', () => {
           if (disposed) return;
@@ -131,6 +151,19 @@
         }),
         subscribeEvent('recorder-bar-hidden', () => {
           stopPolling();
+        }),
+        subscribeEvent<CameraBubbleConfig>('camera-bubble-updated', (cfg) => {
+          if (!disposed && cfg) {
+            cameraVisible = Boolean(cfg.enabled);
+          }
+        }),
+        subscribeEvent<RecordingMarker>('recording-marker-added', () => {
+          if (disposed) return;
+          markerFlash = true;
+          setTimeout(() => {
+            markerFlash = false;
+          }, 650);
+          void refresh();
         }),
         subscribeEvent<AudioLevelPayload>('recording-audio-level', (payload) => {
           if (!disposed && payload && typeof payload === 'object') {
@@ -219,6 +252,50 @@
     }
   }
 
+  async function handleDropMarker(): Promise<void> {
+    if (busy || stateData.status !== 'recording') return;
+    try {
+      await addRecordingMarker();
+      markerFlash = true;
+      setTimeout(() => {
+        markerFlash = false;
+      }, 650);
+      stateData = {
+        ...stateData,
+        markerCount: (stateData.markerCount ?? 0) + 1,
+      };
+    } catch (err) {
+      errorTip = String(err);
+    }
+  }
+
+  async function toggleCameraBubble(): Promise<void> {
+    try {
+      if (cameraVisible) {
+        await closeCameraBubble();
+        cameraVisible = false;
+      } else {
+        await openCameraBubble();
+        cameraVisible = true;
+      }
+    } catch (err) {
+      errorTip = String(err);
+    }
+  }
+
+  async function handleRestart(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    errorTip = '';
+    try {
+      stateData = await restartScreenRecording();
+    } catch (err) {
+      errorTip = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
@@ -252,8 +329,8 @@
       {/if}
     </div>
 
-    <span class="meta-badge mono" title={`${activeMonitorBadge} · ${codecLabel} · 按 Ctrl+Shift+R / Alt+Shift+R 可随时停止录屏`}>
-      {activeMonitorBadge} · {codecLabel}
+    <span class="meta-badge mono" title={`${activeMonitorBadge} · ${codecLabel}${isInstantMode ? ' · 极速分享' : ' · 演播室'} · 按 Ctrl+Shift+R 可随时停止`}>
+      {activeMonitorBadge} · {isInstantMode ? '极速' : codecLabel}
     </span>
 
     <span class="audio-group" title={isAudioMuted ? '音频已静音' : '实时音频电平指示'}>
@@ -289,12 +366,26 @@
     <button
       type="button"
       class="hud-btn"
-      title="隐藏控制栏并继续后台静默录屏（单击系统托盘图标可重新呼出，或按 Ctrl+Shift+R 随时停止）"
-      aria-label="隐藏录屏控制栏转入后台静默录屏"
-      onclick={() => void handleHideToBackground()}
+      class:accent-flash={markerFlash}
+      disabled={busy || stateData.status !== 'recording'}
+      title="在当前时间点打下重点标记，停止后在演播室一键跳转（快捷键 Ctrl+Shift+M）"
+      aria-label="在当前录屏时间点添加重点标记"
+      onclick={() => void handleDropMarker()}
     >
-      <Icon name="eye-off" size={12} />
-      后台
+      <Icon name="star" size={12} />
+      打点{#if (stateData.markerCount ?? 0) > 0}<span class="mk-count">{stateData.markerCount}</span>{/if}
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      class:active-pill={cameraVisible}
+      title="开启/关闭悬浮摄像头画中画气泡"
+      aria-label={cameraVisible ? '关闭摄像头画中画悬浮窗' : '打开摄像头画中画悬浮窗'}
+      onclick={() => void toggleCameraBubble()}
+    >
+      <Icon name="camera" size={12} />
+      镜头
     </button>
 
     <button
@@ -306,6 +397,28 @@
     >
       <Icon name="teleprompter" size={12} />
       提词
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      title="隐藏控制栏并继续后台静默录屏（单击系统托盘图标可重新呼出，或按 Ctrl+Shift+R 随时停止）"
+      aria-label="隐藏录屏控制栏转入后台静默录屏"
+      onclick={() => void handleHideToBackground()}
+    >
+      <Icon name="eye-off" size={12} />
+      后台
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
+      disabled={busy}
+      title="放弃当前片段并立即用同一配置重新开始录制"
+      aria-label="放弃当前录屏并一键重新录制"
+      onclick={() => void handleRestart()}
+    >
+      <Icon name="refresh" size={12} />
     </button>
 
     <button
@@ -557,5 +670,29 @@
     width: 28px;
     padding: 0;
     color: #fca5a5;
+  }
+
+  .hud-btn.active-pill {
+    background: rgba(37, 99, 235, 0.85);
+    color: #ffffff;
+  }
+
+  .hud-btn.accent-flash {
+    background: #f59e0b;
+    color: #0f172a;
+  }
+
+  .mk-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 99px;
+    background: #f59e0b;
+    color: #0f172a;
+    font-size: 10px;
+    font-weight: 800;
   }
 </style>

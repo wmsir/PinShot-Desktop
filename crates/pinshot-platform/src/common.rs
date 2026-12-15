@@ -11,6 +11,7 @@ use pinshot_core::types::{
     ColorSwatchItem, DetectedStorageTarget, DisplayTargetInfo, ImageExportFormat, OcrTextBlock,
     PixelColorSample, RectArea, WindowSnapRect, APP_IDENTIFIER,
 };
+use pinshot_core::RecordableWindowInfo;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -675,6 +676,144 @@ pub fn capture_window_by_id(window_id: u32) -> PlatformResult<RgbaFrame> {
         .capture_image()
         .map_err(|e| PlatformError::Capture(format!("window capture failed: {e}")))?;
     RgbaFrame::new(img.width(), img.height(), img.into_raw())
+}
+
+/// Lists all visible, non-minimized external application windows eligible for exclusive
+/// window recording (filtering out tiny system helpers and PinShot's own floating HUD windows).
+pub fn list_recordable_windows() -> Vec<RecordableWindowInfo> {
+    let Ok(windows) = Window::all() else {
+        return Vec::new();
+    };
+    let displays = list_displays().unwrap_or_default();
+    let default_disp_id = displays
+        .iter()
+        .find(|d| d.is_default)
+        .or_else(|| displays.first())
+        .map(|d| d.display_id)
+        .unwrap_or(0);
+    let is_macos = cfg!(target_os = "macos");
+
+    let mut out = Vec::new();
+    for win in windows {
+        if win.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let Ok(win_id) = win.id() else {
+            continue;
+        };
+        let raw_w = win.width().unwrap_or(0);
+        let raw_h = win.height().unwrap_or(0);
+        if raw_w < 120 || raw_h < 80 {
+            continue;
+        }
+        let raw_x = win.x().unwrap_or(0);
+        let raw_y = win.y().unwrap_or(0);
+        let title = win.title().unwrap_or_default().trim().to_string();
+        let app_name = win.app_name().unwrap_or_default().trim().to_string();
+        if title.is_empty() && app_name.is_empty() {
+            continue;
+        }
+        let lower_app = app_name.to_lowercase();
+        let lower_title = title.to_lowercase();
+        if is_pinshot_internal_chrome_title(&title)
+            || lower_app == "window server"
+            || lower_title == "program manager"
+            || lower_title == "windows input experience"
+        {
+            continue;
+        }
+
+        // Find matching display & scale macOS logical window bounds to physical pixels
+        let mut display_id = default_disp_id;
+        let mut scale = 1.0_f64;
+        for d in &displays {
+            let s = if is_macos && d.scale_factor.is_finite() && d.scale_factor > 0.0 {
+                d.scale_factor
+            } else {
+                1.0
+            };
+            let px_cx = ((f64::from(raw_x) + f64::from(raw_w) * 0.5) * s).round() as i32;
+            let px_cy = ((f64::from(raw_y) + f64::from(raw_h) * 0.5) * s).round() as i32;
+            if px_cx >= d.x
+                && px_cx < d.x.saturating_add(d.width_px as i32)
+                && px_cy >= d.y
+                && px_cy < d.y.saturating_add(d.height_px as i32)
+            {
+                display_id = d.display_id;
+                scale = s;
+                break;
+            }
+        }
+        let phys_x = (f64::from(raw_x) * scale).round() as i32;
+        let phys_y = (f64::from(raw_y) * scale).round() as i32;
+        let phys_w = ((f64::from(raw_w) * scale).round() as u32).max(16);
+        let phys_h = ((f64::from(raw_h) * scale).round() as u32).max(16);
+
+        out.push(RecordableWindowInfo {
+            window_id: win_id,
+            title: if title.is_empty() {
+                app_name.clone()
+            } else {
+                title
+            },
+            app_name,
+            x: phys_x,
+            y: phys_y,
+            width: phys_w,
+            height: phys_h,
+            display_id,
+        });
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
+/// Returns the live physical desktop bounds `(x, y, width, height)` of a specific OS window.
+pub fn get_window_bounds_by_id(window_id: u32) -> Option<(i32, i32, u32, u32)> {
+    let windows = Window::all().ok()?;
+    let win = windows.into_iter().find(|w| w.id().ok() == Some(window_id))?;
+    let raw_w = win.width().ok()?;
+    let raw_h = win.height().ok()?;
+    if raw_w < 16 || raw_h < 16 {
+        return None;
+    }
+    let raw_x = win.x().unwrap_or(0);
+    let raw_y = win.y().unwrap_or(0);
+    let scale = if cfg!(target_os = "macos") {
+        list_displays()
+            .ok()
+            .and_then(|displays| {
+                displays.into_iter().find_map(|d| {
+                    let s = if d.scale_factor.is_finite() && d.scale_factor > 0.0 {
+                        d.scale_factor
+                    } else {
+                        1.0
+                    };
+                    let cx = ((f64::from(raw_x) + f64::from(raw_w) * 0.5) * s).round() as i32;
+                    let cy = ((f64::from(raw_y) + f64::from(raw_h) * 0.5) * s).round() as i32;
+                    if cx >= d.x
+                        && cx < d.x.saturating_add(d.width_px as i32)
+                        && cy >= d.y
+                        && cy < d.y.saturating_add(d.height_px as i32)
+                    {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    Some((
+        (f64::from(raw_x) * scale).round() as i32,
+        (f64::from(raw_y) * scale).round() as i32,
+        ((f64::from(raw_w) * scale).round() as u32).max(16),
+        ((f64::from(raw_h) * scale).round() as u32).max(16),
+    ))
 }
 
 /// Crops an `RgbaFrame` safely with bounds clamping.

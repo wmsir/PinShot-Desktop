@@ -10,15 +10,22 @@ use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
     AudioInputDeviceInfo, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
 };
+use pinshot_core::{
+    ClickEvent, CursorSample, RecordingMarker, RecordingTargetKind, RecordingTelemetrySidecar,
+    StudioExportFormat, StudioExportProgress, StudioExportRequest, StudioExportResolution,
+    StudioFrameCompositor, TimelineMapper, TELEMETRY_SIDECAR_VERSION,
+};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use pinshot_platform::is_primary_mouse_button_down;
 use pinshot_platform::{
-    capture_display, capture_display_region, crop_rgba, get_cursor_position_physical,
-    list_displays, select_display_for_cursor, RgbaFrame,
+    capture_display, capture_display_region, capture_window_by_id, crop_rgba,
+    get_cursor_position_physical, get_window_bounds_by_id, list_displays,
+    select_display_for_cursor, RgbaFrame,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -120,6 +127,127 @@ pub fn mix_pcm16_stereo_buffers(primary: &[u8], secondary: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Returns the canonical telemetry sidecar JSON path (`<video>.pinshot-rec.json`).
+pub fn telemetry_sidecar_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".pinshot-rec.json");
+    PathBuf::from(os)
+}
+
+/// Returns the canonical Studio non-destructive project path (`<video>.pinshot-studio.json`).
+pub fn studio_project_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".pinshot-studio.json");
+    PathBuf::from(os)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct TelemetryCollector {
+    origin_x: i32,
+    origin_y: i32,
+    origin_w: u32,
+    origin_h: u32,
+    cursor_samples: Vec<CursorSample>,
+    clicks: Vec<ClickEvent>,
+    prev_pressed: bool,
+    last_click_ms: u64,
+    target_window_id: Option<u32>,
+    tick_counter: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl TelemetryCollector {
+    fn new(origin_rect: (i32, i32, u32, u32), target_window_id: Option<u32>) -> Self {
+        Self {
+            origin_x: origin_rect.0,
+            origin_y: origin_rect.1,
+            origin_w: origin_rect.2.max(16),
+            origin_h: origin_rect.3.max(16),
+            cursor_samples: Vec::with_capacity(2048),
+            clicks: Vec::with_capacity(64),
+            prev_pressed: false,
+            last_click_ms: 0,
+            target_window_id,
+            tick_counter: 0,
+        }
+    }
+
+    fn sample(&mut self, t_ms: u64) {
+        self.tick_counter = self.tick_counter.saturating_add(1);
+        if let Some(win_id) = self.target_window_id {
+            if self.tick_counter % 15 == 1 {
+                if let Some((wx, wy, ww, wh)) = get_window_bounds_by_id(win_id) {
+                    self.origin_x = wx;
+                    self.origin_y = wy;
+                    self.origin_w = ww.max(16);
+                    self.origin_h = wh.max(16);
+                }
+            }
+        }
+        let Some((px, py)) = get_cursor_position_physical() else {
+            return;
+        };
+        let raw_nx = (px - self.origin_x) as f32 / (self.origin_w as f32);
+        let raw_ny = (py - self.origin_y) as f32 / (self.origin_h as f32);
+        let inside = (-0.02..=1.02).contains(&raw_nx) && (-0.02..=1.02).contains(&raw_ny);
+        let nx = raw_nx.clamp(0.0, 1.0);
+        let ny = raw_ny.clamp(0.0, 1.0);
+        let pressed = is_primary_mouse_button_down();
+
+        if self.cursor_samples.len() < 54_000 {
+            self.cursor_samples.push(CursorSample {
+                t_ms,
+                x: nx,
+                y: ny,
+                pressed: pressed && inside,
+            });
+        }
+        if pressed
+            && !self.prev_pressed
+            && inside
+            && (self.clicks.is_empty() || t_ms.saturating_sub(self.last_click_ms) >= 120)
+            && self.clicks.len() < 1024
+        {
+            self.last_click_ms = t_ms;
+            self.clicks.push(ClickEvent {
+                t_ms,
+                x: nx,
+                y: ny,
+                button: "left".to_string(),
+            });
+        }
+        self.prev_pressed = pressed;
+    }
+
+    fn flush_to_disk(
+        self,
+        video_path: &Path,
+        video_width: u32,
+        video_height: u32,
+        duration_ms: u64,
+        fps: u32,
+        markers: &Mutex<Vec<RecordingMarker>>,
+    ) {
+        let recorded_markers = markers
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let sidecar = RecordingTelemetrySidecar {
+            version: TELEMETRY_SIDECAR_VERSION,
+            video_width,
+            video_height,
+            duration_ms,
+            fps,
+            cursor_samples: self.cursor_samples,
+            clicks: self.clicks,
+            markers: recorded_markers,
+        };
+        if let Ok(json) = serde_json::to_string(&sidecar) {
+            let _ = fs::write(telemetry_sidecar_path(video_path), json);
+        }
+    }
+}
+
 pub struct ActiveVideoRecorder {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
@@ -129,6 +257,8 @@ pub struct ActiveVideoRecorder {
     elapsed_ms: Arc<AtomicU64>,
     mic_level_bits: Arc<AtomicU32>,
     system_level_bits: Arc<AtomicU32>,
+    markers: Arc<Mutex<Vec<RecordingMarker>>>,
+    marker_count: Arc<AtomicUsize>,
     output_path: PathBuf,
     width: u32,
     height: u32,
@@ -174,6 +304,30 @@ impl ActiveVideoRecorder {
         self.elapsed_ms.load(Ordering::Relaxed)
     }
 
+    /// Drops a live timeline chapter/highlight marker at the current recording timestamp.
+    pub fn add_marker(&self, label: String) -> RecordingMarker {
+        let t_ms = self.elapsed_ms();
+        let next_idx = self.marker_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let clean = label.trim().to_string();
+        let marker = RecordingMarker {
+            id: format!("mk_{next_idx}"),
+            t_ms,
+            label: if clean.is_empty() {
+                format!("重点标记 #{next_idx}")
+            } else {
+                clean
+            },
+        };
+        if let Ok(mut guard) = self.markers.lock() {
+            guard.push(marker.clone());
+        }
+        marker
+    }
+
+    pub fn marker_count(&self) -> usize {
+        self.marker_count.load(Ordering::Relaxed)
+    }
+
     pub fn output_path(&self) -> &Path {
         &self.output_path
     }
@@ -204,6 +358,7 @@ impl ActiveVideoRecorder {
             let _ = handle.join();
         }
         let _ = fs::remove_file(&self.output_path);
+        let _ = fs::remove_file(telemetry_sidecar_path(&self.output_path));
     }
 }
 
@@ -314,7 +469,7 @@ pub fn compute_effective_gif_fps(frame_count: usize, span_ms: u64, requested_fps
     (actual as u32).clamp(1, max_fps)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn resolve_capture_rect_physical(
     display_opt: Option<u32>,
     is_region: bool,
@@ -413,8 +568,22 @@ pub fn start_native_video_recording_on_display(
     }
 
     let display_opt = explicit_display_id.or_else(|| normalize_recording_display_id(config.display_id));
-    let (locked_display, src_w, src_h) =
-        resolve_recording_source_dimensions(display_opt, config.is_region, config.region)?;
+    let (locked_display, src_w, src_h) = if config.target_kind == RecordingTargetKind::Window {
+        let win_id = config.target_window_id.ok_or_else(|| {
+            MediaError::Recording("请先选择要录制的应用窗口".to_string())
+        })?;
+        if let Ok(frame) = capture_window_by_id(win_id) {
+            (display_opt, frame.width.max(16), frame.height.max(16))
+        } else if let Some((_, _, ww, wh)) = get_window_bounds_by_id(win_id) {
+            (display_opt, ww.max(16), wh.max(16))
+        } else {
+            return Err(MediaError::Recording(
+                "目标应用窗口已关闭或无法访问，请重新选择窗口".to_string(),
+            ));
+        }
+    } else {
+        resolve_recording_source_dimensions(display_opt, config.is_region, config.region)?
+    };
 
     let spec = resolve_recording_spec(
         src_w,
@@ -432,6 +601,8 @@ pub fn start_native_video_recording_on_display(
     let elapsed_ms = Arc::new(AtomicU64::new(0));
     let mic_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
     let system_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+    let markers = Arc::new(Mutex::new(Vec::<RecordingMarker>::new()));
+    let marker_count = Arc::new(AtomicUsize::new(0));
 
     let stop_c = Arc::clone(&stop_flag);
     let paused_c = Arc::clone(&paused_flag);
@@ -441,6 +612,7 @@ pub fn start_native_video_recording_on_display(
     let elapsed_c = Arc::clone(&elapsed_ms);
     let mic_lvl_c = Arc::clone(&mic_level_bits);
     let sys_lvl_c = Arc::clone(&system_level_bits);
+    let markers_c = Arc::clone(&markers);
     let out_c = output_path.clone();
     let (init_tx, init_rx) = mpsc::sync_channel::<()>(1);
 
@@ -462,6 +634,7 @@ pub fn start_native_video_recording_on_display(
             elapsed_c,
             mic_lvl_c,
             sys_lvl_c,
+            markers_c,
             init_tx,
         )
     });
@@ -487,6 +660,8 @@ pub fn start_native_video_recording_on_display(
         elapsed_ms,
         mic_level_bits,
         system_level_bits,
+        markers,
+        marker_count,
         output_path,
         width: spec.width,
         height: spec.height,
@@ -676,6 +851,7 @@ fn run_native_recording_loop(
     elapsed_ms: Arc<AtomicU64>,
     mic_level_bits: Arc<AtomicU32>,
     system_level_bits: Arc<AtomicU32>,
+    markers: Arc<Mutex<Vec<RecordingMarker>>>,
     init_tx: mpsc::SyncSender<()>,
 ) -> MediaResult<VideoProbeInfo> {
     #[cfg(target_os = "macos")]
@@ -697,6 +873,7 @@ fn run_native_recording_loop(
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            markers,
             init_tx,
         )
     }
@@ -719,6 +896,7 @@ fn run_native_recording_loop(
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            markers,
             init_tx,
         )
     }
@@ -741,10 +919,11 @@ fn run_native_recording_loop(
             elapsed_ms,
             mic_level_bits,
             system_level_bits,
+            markers,
             init_tx,
         );
         Err(MediaError::Recording(
-            "Linux 原生录屏需安装可选 FFmpeg 插件，当前 Windows (Media Foundation) 与 macOS (AVFoundation) 已原生开箱支持".to_string(),
+            "当前系统暂不支持内置硬件录屏，请使用 Windows 或 macOS 客户端".to_string(),
         ))
     }
 }
@@ -933,7 +1112,167 @@ pub fn trim_and_speed_mp4_native(
     {
         let _ = (safe_start, safe_end, safe_speed);
         Err(MediaError::Transcode(
-            "Linux 平台请安装可选 FFmpeg 插件进行裁剪与变速导出".to_string(),
+            "当前系统请安装可选 FFmpeg 插件进行裁剪与变速导出".to_string(),
+        ))
+    }
+}
+
+/// Zero-FFmpeg Studio Video Export: applies multi-segment cuts & per-segment speeds, background
+/// beautification + rounded card + drop shadow + window chrome, smooth click-clustered Auto-Zoom,
+/// smooth vector cursor + click ripples, timed annotations/blur, crisp CJK caption/text overlay
+/// stamps, and Voice EQ / broadcast audio limiting into native hardware MP4 (H.264/H.265) or GIF.
+pub fn export_studio_video_native<F>(
+    req: &StudioExportRequest,
+    output_path: &Path,
+    mut progress_cb: F,
+) -> MediaResult<VideoProbeInfo>
+where
+    F: FnMut(StudioExportProgress),
+{
+    let input_path = Path::new(req.project.video_path.trim());
+    if !input_path.is_file() {
+        return Err(MediaError::Transcode("源录制视频文件不存在，无法导出".to_string()));
+    }
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| MediaError::Transcode(format!("mkdir failed: {e}")))?;
+    }
+
+    let probe = probe_video_native(input_path)?;
+    let source_duration_ms = probe
+        .duration_ms
+        .max(req.project.duration_ms)
+        .max(500);
+    let mapper = TimelineMapper::new(&req.project.segments, source_duration_ms);
+    let total_out_ms = mapper.total_output_ms().max(200);
+
+    if req.format == StudioExportFormat::Gif {
+        let mut project = req.project.clone();
+        if probe.width >= 16 && probe.height >= 16 {
+            project.source_width = probe.width;
+            project.source_height = probe.height;
+        }
+        let compositor = StudioFrameCompositor::new(
+            project,
+            StudioExportResolution::Hd720p,
+            &req.overlay_stamps,
+        );
+        let gif_fps = req.fps.clamp(6, 20);
+        let max_gif_ms = total_out_ms.min(20_000);
+        let step_ms = (1000 / u64::from(gif_fps)).max(50);
+        let mut out_times: Vec<u64> = Vec::new();
+        let mut t = 0u64;
+        while t < max_gif_ms && out_times.len() < 160 {
+            out_times.push(t);
+            t = t.saturating_add(step_ms);
+        }
+        if out_times.is_empty() {
+            out_times.push(0);
+        }
+
+        let comp_w = compositor.output_width();
+        let comp_h = compositor.output_height();
+        let gif_max_w = 960u32;
+        let (gif_w, gif_h) = if comp_w > gif_max_w {
+            let s = f64::from(gif_max_w) / f64::from(comp_w);
+            (gif_max_w, ((f64::from(comp_h) * s).round() as u32).max(16))
+        } else {
+            (comp_w, comp_h)
+        };
+
+        let mut composite_buf = vec![0u8; (comp_w as usize) * (comp_h as usize) * 4];
+        let mut rendered_frames: Vec<Vec<u8>> = Vec::with_capacity(out_times.len());
+        let total_frames = out_times.len() as u64;
+
+        for (idx, &out_ms) in out_times.iter().enumerate() {
+            let src_ms = mapper
+                .output_to_source(out_ms)
+                .map(|(s, _, _)| s)
+                .unwrap_or(0);
+            if let Ok(raw) = extract_cover_rgba_native(input_path, src_ms, 0) {
+                compositor.composite_frame_rgba(
+                    &raw.rgba,
+                    raw.width,
+                    raw.height,
+                    src_ms,
+                    &mut composite_buf,
+                );
+                if gif_w == comp_w && gif_h == comp_h {
+                    rendered_frames.push(composite_buf.clone());
+                } else if let Ok(cf) = RgbaFrame::new(comp_w, comp_h, composite_buf.clone()) {
+                    rendered_frames.push(resize_rgba_bilinear(&cf, gif_w, gif_h).rgba);
+                }
+            }
+            if idx.is_multiple_of(3) || idx + 1 == out_times.len() {
+                progress_cb(StudioExportProgress {
+                    percent: ((idx + 1) as f32 / (total_frames.max(1) as f32)) * 88.0,
+                    stage: "渲染演播室 GIF 帧".to_string(),
+                    current_frame: (idx + 1) as u64,
+                    total_frames,
+                });
+            }
+        }
+
+        if rendered_frames.is_empty() {
+            return Err(MediaError::Gif("未能渲染出有效的 GIF 帧".to_string()));
+        }
+        progress_cb(StudioExportProgress {
+            percent: 92.0,
+            stage: "正在封装优化调色板 GIF".to_string(),
+            current_frame: total_frames,
+            total_frames,
+        });
+        let eff_fps = compute_effective_gif_fps(rendered_frames.len(), max_gif_ms, gif_fps);
+        let refs: Vec<&[u8]> = rendered_frames.iter().map(Vec::as_slice).collect();
+        let gif_bytes =
+            encode_gif89a(&refs, gif_w as u16, gif_h as u16, eff_fps).map_err(MediaError::Gif)?;
+        fs::write(output_path, &gif_bytes)
+            .map_err(|e| MediaError::Gif(format!("write studio GIF failed: {e}")))?;
+        progress_cb(StudioExportProgress {
+            percent: 100.0,
+            stage: "导出完成".to_string(),
+            current_frame: total_frames,
+            total_frames,
+        });
+        return Ok(VideoProbeInfo {
+            path: output_path.to_path_buf(),
+            duration_ms: max_gif_ms,
+            width: gif_w,
+            height: gif_h,
+            file_size_bytes: gif_bytes.len() as u64,
+            has_audio: false,
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::export_studio_mp4(
+            input_path,
+            output_path,
+            req,
+            &probe,
+            &mapper,
+            &mut progress_cb,
+        )?;
+        probe_video_native(output_path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::export_studio_mp4(
+            input_path,
+            output_path,
+            req,
+            &probe,
+            &mapper,
+            &mut progress_cb,
+        )?;
+        probe_video_native(output_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (progress_cb, total_out_ms);
+        Err(MediaError::Transcode(
+            "演播室硬件 MP4 导出仅在 Windows 与 macOS 桌面端支持".to_string(),
         ))
     }
 }
@@ -1826,6 +2165,19 @@ mod macos_impl {
             err_len: usize,
         ) -> *mut u8;
         fn pinshot_macos_free_bytes(ptr: *mut u8);
+        fn pinshot_macos_mux_studio_audio(
+            video_only_path: *const c_char,
+            audio_source_path: *const c_char,
+            output_path: *const c_char,
+            seg_start_ms: *const u64,
+            seg_end_ms: *const u64,
+            seg_speed: *const f64,
+            seg_muted: *const u8,
+            seg_count: usize,
+            master_gain: f32,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> c_int;
     }
 
     fn read_err_buf(buf: &[c_char], fallback: &str) -> String {
@@ -1870,6 +2222,7 @@ mod macos_impl {
         elapsed_ms: Arc<AtomicU64>,
         mic_level_bits: Arc<AtomicU32>,
         system_level_bits: Arc<AtomicU32>,
+        markers: Arc<Mutex<Vec<RecordingMarker>>>,
         init_tx: mpsc::SyncSender<()>,
     ) -> MediaResult<VideoProbeInfo> {
         let launch_instant = Instant::now();
@@ -1946,6 +2299,23 @@ mod macos_impl {
         let mut last_paused = initial_audio_paused;
         let display_opt = locked_display.or_else(|| normalize_recording_display_id(config.display_id));
         system_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        let initial_rect = if config.target_kind == RecordingTargetKind::Window {
+            config
+                .target_window_id
+                .and_then(get_window_bounds_by_id)
+                .unwrap_or((0, 0, out_w, out_h))
+        } else {
+            resolve_capture_rect_physical(display_opt, config.is_region, config.region)
+                .unwrap_or((0, 0, out_w, out_h))
+        };
+        let mut telemetry = TelemetryCollector::new(
+            initial_rect,
+            if config.target_kind == RecordingTargetKind::Window {
+                config.target_window_id
+            } else {
+                None
+            },
+        );
 
         while !stop_flag.load(Ordering::SeqCst) {
             let frame_start = Instant::now();
@@ -1986,8 +2356,15 @@ mod macos_impl {
             };
             last_pts_ms = active_pts_ms;
             elapsed_ms.store(active_pts_ms as u64, Ordering::Relaxed);
+            telemetry.sample(active_pts_ms.max(0) as u64);
 
-            let captured = if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
+            let captured = if config.target_kind == RecordingTargetKind::Window {
+                if let Some(win_id) = config.target_window_id {
+                    capture_window_by_id(win_id)
+                } else {
+                    capture_display(display_opt).map(|(_, f)| f)
+                }
+            } else if config.is_region && config.region.width >= 16 && config.region.height >= 16 {
                 capture_display_region(display_opt, config.region)
             } else {
                 capture_display(display_opt).map(|(_, f)| f)
@@ -2039,10 +2416,13 @@ mod macos_impl {
             )));
         }
 
+        let duration_ms = active_pts_ms.max(0) as u64;
+        telemetry.flush_to_disk(&output_path, out_w, out_h, duration_ms, fps, &markers);
+
         let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
         Ok(VideoProbeInfo {
             path: output_path,
-            duration_ms: active_pts_ms.max(0) as u64,
+            duration_ms,
             width: out_w,
             height: out_h,
             file_size_bytes: size,
@@ -2171,6 +2551,227 @@ mod macos_impl {
             vec
         };
         RgbaFrame::new(out_w, out_h, bytes).map_err(|e| MediaError::Probe(e.to_string()))
+    }
+
+    pub fn export_studio_mp4<F>(
+        input_path: &Path,
+        output_path: &Path,
+        req: &StudioExportRequest,
+        probe: &VideoProbeInfo,
+        mapper: &TimelineMapper,
+        progress_cb: &mut F,
+    ) -> MediaResult<()>
+    where
+        F: FnMut(StudioExportProgress),
+    {
+        let mut project = req.project.clone();
+        if probe.width >= 16 && probe.height >= 16 {
+            project.source_width = probe.width;
+            project.source_height = probe.height;
+        }
+        let compositor = StudioFrameCompositor::new(project, req.resolution, &req.overlay_stamps);
+        let out_w = compositor.output_width();
+        let out_h = compositor.output_height();
+        let out_fps = req.fps.clamp(15, 60);
+        let bitrate = match req.resolution {
+            StudioExportResolution::Hd720p => 6_000_000,
+            StudioExportResolution::Uhd4k => 26_000_000,
+            _ => 12_000_000,
+        };
+        let use_hevc = req.format == StudioExportFormat::Mp4H265;
+        let total_out_ms = mapper.total_output_ms().max(200);
+        let step_ms = (1000.0 / f64::from(out_fps)).max(16.0);
+        let total_frames = ((total_out_ms as f64) / step_ms).ceil().max(1.0) as u64;
+
+        let wants_audio_mux = probe.has_audio && !req.project.audio.muted && req.project.audio.gain > 0.001;
+        let video_dest = if wants_audio_mux {
+            let mut os = output_path.as_os_str().to_os_string();
+            os.push(".studio-vid.mp4");
+            PathBuf::from(os)
+        } else {
+            output_path.to_path_buf()
+        };
+
+        let c_vid = CString::new(video_dest.to_string_lossy().as_ref())
+            .map_err(|_| MediaError::Transcode("invalid output path".to_string()))?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let mut has_audio_dummy = false;
+        let handle = unsafe {
+            pinshot_macos_recorder_create(
+                c_vid.as_ptr(),
+                out_w,
+                out_h,
+                out_fps,
+                bitrate,
+                use_hevc,
+                false,
+                std::ptr::null(),
+                &mut has_audio_dummy,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if handle.is_null() {
+            return Err(MediaError::Transcode(read_err_buf(
+                &err_buf,
+                "AVAssetWriter studio export init failed",
+            )));
+        }
+
+        let mut composite_buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let mut last_src_frame: Option<(u64, RgbaFrame)> = None;
+        let mut frames_written = 0u64;
+
+        for idx in 0..total_frames {
+            let out_ms = ((idx as f64) * step_ms).round() as u64;
+            if out_ms > total_out_ms {
+                break;
+            }
+            let src_ms = mapper
+                .output_to_source(out_ms)
+                .map(|(s, _, _)| s)
+                .unwrap_or(0);
+            let need_decode = last_src_frame
+                .as_ref()
+                .is_none_or(|(prev_t, _)| prev_t.abs_diff(src_ms) >= 16);
+            if need_decode {
+                if let Ok(raw) = extract_frame_rgba(input_path, src_ms, 0) {
+                    last_src_frame = Some((src_ms, raw));
+                }
+            }
+            if let Some((_, ref raw)) = last_src_frame {
+                compositor.composite_frame_rgba(
+                    &raw.rgba,
+                    raw.width,
+                    raw.height,
+                    src_ms,
+                    &mut composite_buf,
+                );
+                let rc = unsafe {
+                    pinshot_macos_recorder_append_rgba(
+                        handle,
+                        composite_buf.as_ptr(),
+                        out_w,
+                        out_h,
+                        out_ms as i64,
+                        err_buf.as_mut_ptr(),
+                        err_buf.len(),
+                    )
+                };
+                if rc < 0 {
+                    unsafe { pinshot_macos_recorder_cancel(handle) };
+                    let _ = fs::remove_file(&video_dest);
+                    return Err(MediaError::Transcode(read_err_buf(
+                        &err_buf,
+                        "AVAssetWriter studio frame append failed",
+                    )));
+                }
+                frames_written = frames_written.saturating_add(1);
+            }
+            if idx.is_multiple_of(6) || idx + 1 == total_frames {
+                progress_cb(StudioExportProgress {
+                    percent: ((idx + 1) as f32 / (total_frames.max(1) as f32)) * 90.0,
+                    stage: "渲染演播室高清视频".to_string(),
+                    current_frame: idx + 1,
+                    total_frames,
+                });
+            }
+        }
+
+        if frames_written == 0 {
+            unsafe { pinshot_macos_recorder_cancel(handle) };
+            let _ = fs::remove_file(&video_dest);
+            return Err(MediaError::Transcode("未能渲染出有效的演播室视频帧".to_string()));
+        }
+
+        let mut fin_audio = false;
+        let fin = unsafe {
+            pinshot_macos_recorder_finish(
+                handle,
+                &mut fin_audio,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if fin != 0 {
+            let _ = fs::remove_file(&video_dest);
+            return Err(MediaError::Transcode(read_err_buf(
+                &err_buf,
+                "AVAssetWriter studio finish failed",
+            )));
+        }
+
+        if wants_audio_mux {
+            progress_cb(StudioExportProgress {
+                percent: 94.0,
+                stage: "合并演播室音轨".to_string(),
+                current_frame: total_frames,
+                total_frames,
+            });
+            let mut active_segs: Vec<_> = req
+                .project
+                .segments
+                .iter()
+                .filter(|s| !s.deleted && s.end_ms > s.start_ms.saturating_add(20))
+                .cloned()
+                .collect();
+            if active_segs.is_empty() {
+                active_segs.push(pinshot_core::StudioClipSegment {
+                    id: "full".to_string(),
+                    start_ms: 0,
+                    end_ms: probe.duration_ms.max(req.project.duration_ms).max(500),
+                    speed: 1.0,
+                    muted: false,
+                    deleted: false,
+                });
+            }
+            active_segs.sort_by_key(|s| s.start_ms);
+            let starts: Vec<u64> = active_segs.iter().map(|s| s.start_ms).collect();
+            let ends: Vec<u64> = active_segs.iter().map(|s| s.end_ms).collect();
+            let speeds: Vec<f64> = active_segs
+                .iter()
+                .map(|s| f64::from(s.speed).clamp(0.25, 8.0))
+                .collect();
+            let muted: Vec<u8> = active_segs
+                .iter()
+                .map(|s| u8::from(s.muted))
+                .collect();
+
+            let c_in = CString::new(input_path.to_string_lossy().as_ref())
+                .map_err(|_| MediaError::Transcode("invalid input path".to_string()))?;
+            let c_out = CString::new(output_path.to_string_lossy().as_ref())
+                .map_err(|_| MediaError::Transcode("invalid output path".to_string()))?;
+            let rc = unsafe {
+                pinshot_macos_mux_studio_audio(
+                    c_vid.as_ptr(),
+                    c_in.as_ptr(),
+                    c_out.as_ptr(),
+                    starts.as_ptr(),
+                    ends.as_ptr(),
+                    speeds.as_ptr(),
+                    muted.as_ptr(),
+                    starts.len(),
+                    req.project.audio.gain,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            let _ = fs::remove_file(&video_dest);
+            if rc != 0 {
+                return Err(MediaError::Transcode(read_err_buf(
+                    &err_buf,
+                    "AVMutableComposition audio mux failed",
+                )));
+            }
+        }
+
+        progress_cb(StudioExportProgress {
+            percent: 100.0,
+            stage: "导出完成".to_string(),
+            current_frame: total_frames,
+            total_frames,
+        });
+        Ok(())
     }
 }
 
@@ -2900,6 +3501,64 @@ mod windows_impl {
         Ok(())
     }
 
+    /// Writes a raw RGBA byte slice directly into an `IMFSample` formatted as top-down RGB32.
+    unsafe fn write_rgba_slice_sample(
+        writer: &IMFSinkWriter,
+        stream_index: u32,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        pts_hns: i64,
+        duration_hns: i64,
+    ) -> MediaResult<()> {
+        let byte_len = (width as usize) * (height as usize) * 4;
+        if rgba.len() < byte_len {
+            return Err(MediaError::Transcode("RGBA slice shorter than target frame".to_string()));
+        }
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+            .map_err(|e| MediaError::Transcode(format!("MFCreateMemoryBuffer failed: {e}")))?;
+
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        buffer
+            .Lock(&mut dst_ptr, None, None)
+            .map_err(|e| MediaError::Transcode(format!("IMFMediaBuffer::Lock failed: {e}")))?;
+
+        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
+        for (src_px, dst_px) in rgba[..byte_len]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
+        {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+
+        let _ = buffer.Unlock();
+        buffer
+            .SetCurrentLength(byte_len as u32)
+            .map_err(|e| MediaError::Transcode(format!("SetCurrentLength failed: {e}")))?;
+
+        let sample: IMFSample = MFCreateSample()
+            .map_err(|e| MediaError::Transcode(format!("MFCreateSample failed: {e}")))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(|e| MediaError::Transcode(e.to_string()))?;
+        sample
+            .SetSampleTime(pts_hns)
+            .map_err(|e| MediaError::Transcode(e.to_string()))?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(|e| MediaError::Transcode(e.to_string()))?;
+
+        writer
+            .WriteSample(stream_index, &sample)
+            .map_err(|e| MediaError::Transcode(format!("WriteSample failed: {e}")))?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_loop(
         config: RecordingConfig,
@@ -2918,6 +3577,7 @@ mod windows_impl {
         elapsed_ms: Arc<AtomicU64>,
         mic_level_bits: Arc<AtomicU32>,
         system_level_bits: Arc<AtomicU32>,
+        markers: Arc<Mutex<Vec<RecordingMarker>>>,
         init_tx: mpsc::SyncSender<()>,
     ) -> MediaResult<VideoProbeInfo> {
         let launch_instant = Instant::now();
@@ -2999,19 +3659,46 @@ mod windows_impl {
         let mut smooth_mic: f32 = 0.0;
         let mut smooth_sys: f32 = 0.0;
         let display_opt = locked_display.or_else(|| normalize_recording_display_id(config.display_id));
-        let mut fast_capturer = resolve_capture_rect_physical(
-            display_opt,
-            config.is_region,
-            config.region,
-        )
-        .and_then(|(ax, ay, cw, ch)| {
-            pinshot_platform::Win32FastScreenCapturer::new(ax, ay, cw, ch, true)
-                .ok()
-                .map(|cap| {
-                    let plan = BgraResizePlan::new(cap.width(), cap.height(), out_w, out_h);
-                    (cap, plan)
-                })
-        });
+        let is_window_target = config.target_kind == RecordingTargetKind::Window
+            && config.target_window_id.is_some();
+        let draw_os_cursor = !config.hide_os_cursor_for_studio;
+        let initial_rect = if is_window_target {
+            config
+                .target_window_id
+                .and_then(get_window_bounds_by_id)
+                .unwrap_or((0, 0, out_w, out_h))
+        } else {
+            resolve_capture_rect_physical(display_opt, config.is_region, config.region)
+                .unwrap_or((0, 0, out_w, out_h))
+        };
+        let mut telemetry = TelemetryCollector::new(
+            initial_rect,
+            if is_window_target {
+                config.target_window_id
+            } else {
+                None
+            },
+        );
+        let mut fast_capturer = if is_window_target {
+            None
+        } else {
+            resolve_capture_rect_physical(display_opt, config.is_region, config.region).and_then(
+                |(ax, ay, cw, ch)| {
+                    pinshot_platform::Win32FastScreenCapturer::new(
+                        ax,
+                        ay,
+                        cw,
+                        ch,
+                        draw_os_cursor,
+                    )
+                    .ok()
+                    .map(|cap| {
+                        let plan = BgraResizePlan::new(cap.width(), cap.height(), out_w, out_h);
+                        (cap, plan)
+                    })
+                },
+            )
+        };
 
         while !stop_flag.load(Ordering::SeqCst) {
             let tick = Instant::now();
@@ -3048,6 +3735,7 @@ mod windows_impl {
             };
             last_pts_ms = active_ms;
             elapsed_ms.store(active_ms as u64, Ordering::Relaxed);
+            telemetry.sample(active_ms.max(0) as u64);
 
             let pts_hns = active_ms * 10_000;
             let mut wrote_fast = false;
@@ -3071,7 +3759,13 @@ mod windows_impl {
             }
 
             if !wrote_fast {
-                let captured = if config.is_region
+                let captured = if is_window_target {
+                    if let Some(win_id) = config.target_window_id {
+                        capture_window_by_id(win_id)
+                    } else {
+                        capture_display(display_opt).map(|(_, f)| f)
+                    }
+                } else if config.is_region
                     && config.region.width >= 16
                     && config.region.height >= 16
                 {
@@ -3162,10 +3856,13 @@ mod windows_impl {
                 .map_err(|e| MediaError::Recording(format!("IMFSinkWriter::Finalize failed: {e}")))?;
         }
 
+        let duration_ms = active_ms.max(0) as u64;
+        telemetry.flush_to_disk(&output_path, out_w, out_h, duration_ms, fps, &markers);
+
         let size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
         Ok(VideoProbeInfo {
             path: output_path,
-            duration_ms: active_ms.max(0) as u64,
+            duration_ms,
             width: out_w,
             height: out_h,
             file_size_bytes: size,
@@ -4053,6 +4750,257 @@ mod windows_impl {
                 .Finalize()
                 .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
         }
+        Ok(())
+    }
+
+    pub fn export_studio_mp4<F>(
+        input_path: &Path,
+        output_path: &Path,
+        req: &StudioExportRequest,
+        probe: &VideoProbeInfo,
+        mapper: &TimelineMapper,
+        progress_cb: &mut F,
+    ) -> MediaResult<()>
+    where
+        F: FnMut(StudioExportProgress),
+    {
+        use pinshot_core::StudioAudioProcessor;
+
+        let _mf = MfSessionGuard::start()?;
+        let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
+        let (video_reader_idx_opt, audio_reader_idx_opt) =
+            unsafe { discover_reader_stream_indices(&reader) };
+        let video_reader_idx = video_reader_idx_opt.unwrap_or(0);
+
+        let mut project = req.project.clone();
+        if fmt.width >= 16 && fmt.height >= 16 {
+            project.source_width = fmt.width;
+            project.source_height = fmt.height;
+        } else if probe.width >= 16 && probe.height >= 16 {
+            project.source_width = probe.width;
+            project.source_height = probe.height;
+        }
+
+        let compositor = StudioFrameCompositor::new(project, req.resolution, &req.overlay_stamps);
+        let out_w = compositor.output_width();
+        let out_h = compositor.output_height();
+        let out_fps = req.fps.clamp(15, 60);
+        let bitrate = match req.resolution {
+            StudioExportResolution::Hd720p => 6_000_000,
+            StudioExportResolution::Uhd4k => 28_000_000,
+            _ => 12_000_000,
+        };
+        let use_hevc = req.format == StudioExportFormat::Mp4H265;
+        let total_out_ms = mapper.total_output_ms().max(200);
+        let est_total_frames = ((total_out_ms as f64) * f64::from(out_fps) / 1000.0)
+            .ceil()
+            .max(1.0) as u64;
+
+        let wants_audio = !req.project.audio.muted && req.project.audio.gain > 0.001;
+        let mut audio_reader_fmt = if wants_audio {
+            audio_reader_idx_opt
+                .and_then(|a_idx| unsafe { configure_reader_audio_pcm(&reader, a_idx) })
+        } else {
+            None
+        };
+        let audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx_opt
+        } else {
+            None
+        };
+
+        unsafe {
+            let _ = reader.SetStreamSelection(MF_ALL_STREAMS, BOOL(0));
+            let _ = reader.SetStreamSelection(video_reader_idx, BOOL(1));
+            if let Some(a_idx) = audio_reader_idx {
+                if reader.SetStreamSelection(a_idx, BOOL(1)).is_err() {
+                    audio_reader_fmt = None;
+                }
+            }
+        }
+        let active_audio_reader_idx = if audio_reader_fmt.is_some() {
+            audio_reader_idx
+        } else {
+            None
+        };
+
+        let (writer, stream_index, writer_audio_idx) = unsafe {
+            create_sink_writer(
+                output_path,
+                out_w,
+                out_h,
+                out_fps,
+                bitrate,
+                use_hevc,
+                active_audio_reader_idx.is_some(),
+            )?
+        };
+
+        let mut audio_proc = StudioAudioProcessor::new(&req.project.audio, AUDIO_SAMPLE_RATE);
+        let mut composite_buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let frame_dur_hns: i64 = (10_000_000 / i64::from(out_fps.max(1))).max(1);
+        let min_step_hns: i64 = (frame_dur_hns * 4 / 5).max(1);
+        let mut frames_written: u64 = 0;
+        let mut audio_samples_written: u64 = 0;
+        let mut last_video_pts: Option<i64> = None;
+        let mut audio_cursor_hns: i64 = 0;
+        let mut video_eos = false;
+        let mut audio_eos = active_audio_reader_idx.is_none() || writer_audio_idx.is_none();
+
+        unsafe {
+            while !(video_eos && audio_eos) {
+                let read_stream = match (video_eos, audio_eos, active_audio_reader_idx) {
+                    (false, false, Some(_)) => MF_ANY_STREAM,
+                    (false, true, _) => video_reader_idx,
+                    (true, false, Some(a_idx)) => a_idx,
+                    _ => break,
+                };
+                let mut actual_stream: u32 = if read_stream == MF_ANY_STREAM {
+                    video_reader_idx
+                } else {
+                    read_stream
+                };
+                let mut flags: u32 = 0;
+                let mut ts: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                reader
+                    .ReadSample(
+                        read_stream,
+                        0,
+                        Some(std::ptr::from_mut(&mut actual_stream)),
+                        Some(std::ptr::from_mut(&mut flags)),
+                        Some(std::ptr::from_mut(&mut ts)),
+                        Some(std::ptr::from_mut(&mut sample)),
+                    )
+                    .map_err(|e| MediaError::Transcode(format!("ReadSample failed: {e}")))?;
+
+                if actual_stream == video_reader_idx || read_stream == video_reader_idx {
+                    refresh_video_format_if_changed(&reader, flags, &mut fmt);
+                    if let Some(smp) = sample {
+                        let src_ms = (ts.max(0) / 10_000) as u64;
+                        if let Some((out_ms, _speed, _muted)) = mapper.source_to_output(src_ms) {
+                            let target_pts = (out_ms as i64).saturating_mul(10_000);
+                            let skip_dup = last_video_pts
+                                .is_some_and(|prev| target_pts < prev.saturating_add(min_step_hns));
+                            if !skip_dup {
+                                let frame = sample_to_rgba_frame(&smp, fmt)?;
+                                compositor.composite_frame_rgba(
+                                    &frame.rgba,
+                                    frame.width,
+                                    frame.height,
+                                    src_ms,
+                                    &mut composite_buf,
+                                );
+                                let next_pts = match last_video_pts {
+                                    Some(prev) => target_pts.max(prev.saturating_add(1)),
+                                    None => 0,
+                                };
+                                write_rgba_slice_sample(
+                                    &writer,
+                                    stream_index,
+                                    &composite_buf,
+                                    out_w,
+                                    out_h,
+                                    next_pts,
+                                    frame_dur_hns,
+                                )?;
+                                last_video_pts = Some(next_pts);
+                                frames_written = frames_written.saturating_add(1);
+                                if frames_written.is_multiple_of(5) {
+                                    let pct = ((out_ms as f32 / (total_out_ms as f32)) * 96.0)
+                                        .clamp(0.0, 96.0);
+                                    progress_cb(StudioExportProgress {
+                                        percent: pct,
+                                        stage: "正在硬件渲染演播室视频".to_string(),
+                                        current_frame: frames_written,
+                                        total_frames: est_total_frames.max(frames_written),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        video_eos = true;
+                    }
+                } else if Some(actual_stream) == active_audio_reader_idx {
+                    if (flags & MF_READERF_CURRENTMEDIATYPECHANGED_FLAG) != 0 {
+                        if let Ok(mt) = reader.GetCurrentMediaType(actual_stream) {
+                            audio_reader_fmt = Some(read_audio_pcm_format(&mt));
+                        }
+                    }
+                    if let (Some(smp), Some(a_out_idx), Some(a_fmt)) =
+                        (sample, writer_audio_idx, audio_reader_fmt)
+                    {
+                        let src_ms = (ts.max(0) / 10_000) as u64;
+                        if let Some((_out_ms, seg_speed, seg_muted)) =
+                            mapper.source_to_output(src_ms)
+                        {
+                            if let Some(pcm) = sample_to_pcm16_stereo_48k(&smp, a_fmt) {
+                                let mut scaled_pcm =
+                                    resample_pcm16_stereo_bytes_speed(&pcm, seg_speed);
+                                if !scaled_pcm.is_empty() {
+                                    audio_proc.process_pcm16_stereo_bytes(
+                                        &mut scaled_pcm,
+                                        seg_muted,
+                                    );
+                                    if let Ok(dur_hns) = write_pcm_audio_sample(
+                                        &writer,
+                                        a_out_idx,
+                                        &scaled_pcm,
+                                        audio_cursor_hns,
+                                    ) {
+                                        if dur_hns > 0 {
+                                            audio_cursor_hns =
+                                                audio_cursor_hns.saturating_add(dur_hns);
+                                            audio_samples_written =
+                                                audio_samples_written.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                        audio_eos = true;
+                    }
+                } else if (flags & MF_READERF_ENDOFSTREAM_FLAG) != 0 {
+                    video_eos = true;
+                    audio_eos = true;
+                }
+            }
+
+            if frames_written == 0 {
+                drop(writer);
+                let _ = fs::remove_file(output_path);
+                return Err(MediaError::Transcode(
+                    "选定演播室时间轴内没有可导出的视频帧，请检查片段是否全部删除".to_string(),
+                ));
+            }
+
+            if let Some(a_out_idx) = writer_audio_idx {
+                if audio_samples_written == 0 {
+                    let silent_pcm = vec![0u8; 1024 * (AUDIO_BLOCK_ALIGN as usize)];
+                    let _ = write_pcm_audio_sample(&writer, a_out_idx, &silent_pcm, 0);
+                }
+            }
+
+            progress_cb(StudioExportProgress {
+                percent: 98.0,
+                stage: "正在封装 MP4 文件".to_string(),
+                current_frame: frames_written,
+                total_frames: frames_written,
+            });
+            writer
+                .Finalize()
+                .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
+        }
+
+        progress_cb(StudioExportProgress {
+            percent: 100.0,
+            stage: "导出完成".to_string(),
+            current_frame: frames_written,
+            total_frames: frames_written,
+        });
         Ok(())
     }
 }
