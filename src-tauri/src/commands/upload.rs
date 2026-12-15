@@ -416,7 +416,7 @@ fn save_sync_manifest(root: &Path, keys: &HashSet<String>) {
     }
 }
 
-async fn ensure_cloud_upload_pro(app: &AppHandle, preserve_capture: bool) -> Result<(), String> {
+pub(crate) async fn ensure_cloud_upload_pro(app: &AppHandle, preserve_capture: bool) -> Result<(), String> {
     let app_chk = app.clone();
     let unlocked = tauri::async_runtime::spawn_blocking(move || {
         app_chk
@@ -449,7 +449,7 @@ async fn ensure_cloud_upload_pro(app: &AppHandle, preserve_capture: bool) -> Res
     Err("云端图床自动上传为专业版功能，请先升级专业版".to_string())
 }
 
-fn ensure_upload_configured_fast(state: &AppState) -> Result<(), String> {
+pub(crate) fn ensure_upload_configured_fast(state: &AppState) -> Result<(), String> {
     let cfg = state
         .settings
         .lock()

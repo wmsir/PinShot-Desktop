@@ -15,6 +15,7 @@ import {
   FEATURE_TIER_MATRIX,
   LANDING_PAGE_URL,
   PRIVACY_POLICY_VERSION,
+  SUPPORTED_PHOTO_EXTENSIONS,
   createDefaultAppSettings,
   createDefaultCameraBubbleConfig,
   createDefaultEntitlementStatus,
@@ -68,6 +69,8 @@ import {
   type OperationGuideRequest,
   type OperationGuideResult,
   type PdfPageSizeMode,
+  type PhotoEditorSession,
+  type PhotoExportFormat,
   type PiiMatchItem,
   type PinGroupInfo,
   type PinWindowMeta,
@@ -257,16 +260,24 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 }
 
-export async function pickLocalImagePath(): Promise<string | null> {
+export async function pickLocalImagePath(title = '选择照片或图片文件'): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openFileDialog({
     multiple: false,
     directory: false,
-    title: '选择本地图片进入标注',
+    title,
     filters: [
       {
-        name: '图片文件',
-        extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'],
+        name: '所有常见照片与图片',
+        extensions: [...SUPPORTED_PHOTO_EXTENSIONS],
+      },
+      {
+        name: '常用照片 (JPG / PNG / HEIC / WebP / AVIF / BMP / GIF / TIFF)',
+        extensions: ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp', 'avif', 'bmp', 'gif', 'tif', 'tiff', 'ico'],
+      },
+      {
+        name: '相机 RAW / 设计与矢量 (DNG / CR2 / CR3 / NEF / ARW / PSD / SVG)',
+        extensions: ['dng', 'cr2', 'cr3', 'nef', 'arw', 'raf', 'orf', 'rw2', 'psd', 'svg', 'tga', 'qoi', 'exr'],
       },
     ],
   });
@@ -2305,4 +2316,126 @@ export async function deleteFwptAccountDirect(password: string): Promise<string>
     throw new Error('请在桌面客户端登录账号后执行注销');
   }
   return invoke<string>('delete_fwpt_account_direct', { password });
+}
+
+// ---------- Universal Photo Editor Studio Commands ----------
+
+export async function openPhotoInEditor(filePath: string): Promise<PhotoEditorSession> {
+  return invoke<PhotoEditorSession>('open_photo_in_editor', { filePath });
+}
+
+export async function openFrameInPhotoEditor(
+  frameId: string,
+  title?: string
+): Promise<PhotoEditorSession> {
+  return invoke<PhotoEditorSession>('open_frame_in_photo_editor', {
+    frameId,
+    title: title ?? null,
+  });
+}
+
+export async function openHistoryItemInPhotoEditor(historyId: string): Promise<PhotoEditorSession> {
+  return invoke<PhotoEditorSession>('open_history_item_in_photo_editor', { historyId });
+}
+
+export async function getActivePhotoEditorSession(): Promise<PhotoEditorSession | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<PhotoEditorSession | null>('get_active_photo_editor_session');
+}
+
+export async function closePhotoEditor(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_photo_editor');
+}
+
+export async function saveEditedPhotoBinary(params: {
+  rgbaBytes?: Uint8Array;
+  pngBytes?: Uint8Array;
+  width?: number;
+  height?: number;
+  format: PhotoExportFormat;
+  quality?: number;
+  targetPath?: string | null;
+  overwriteOriginal?: boolean;
+  sourcePath?: string | null;
+  title?: string;
+  saveToHistory?: boolean;
+}): Promise<string> {
+  const payload = params.rgbaBytes ?? params.pngBytes ?? new Uint8Array(0);
+  const pixelFormat = params.rgbaBytes ? 'rgba8' : 'png';
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat,
+      width: params.width,
+      height: params.height,
+      format: params.format,
+      quality: params.quality ?? 92,
+      targetPath: params.targetPath ?? null,
+      overwriteOriginal: params.overwriteOriginal ?? false,
+      sourcePath: params.sourcePath ?? null,
+      title: params.title ?? '',
+      saveToHistory: params.saveToHistory ?? true,
+    },
+    payload
+  );
+  return invoke<string>('save_edited_photo_binary', packed);
+}
+
+export async function copyEditedPhotoBinary(params: {
+  rgbaBytes?: Uint8Array;
+  pngBytes?: Uint8Array;
+  width?: number;
+  height?: number;
+}): Promise<string> {
+  const payload = params.rgbaBytes ?? params.pngBytes ?? new Uint8Array(0);
+  const pixelFormat = params.rgbaBytes ? 'rgba8' : 'png';
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat,
+      width: params.width,
+      height: params.height,
+    },
+    payload
+  );
+  return invoke<string>('copy_edited_photo_binary', packed);
+}
+
+export async function pinEditedPhotoBinary(params: {
+  rgbaBytes?: Uint8Array;
+  pngBytes?: Uint8Array;
+  width?: number;
+  height?: number;
+}): Promise<PinWindowMeta> {
+  const payload = params.rgbaBytes ?? params.pngBytes ?? new Uint8Array(0);
+  const pixelFormat = params.rgbaBytes ? 'rgba8' : 'png';
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat,
+      width: params.width,
+      height: params.height,
+    },
+    payload
+  );
+  return invoke<PinWindowMeta>('pin_edited_photo_binary', packed);
+}
+
+export async function uploadEditedPhotoBinary(params: {
+  rgbaBytes?: Uint8Array;
+  pngBytes?: Uint8Array;
+  width?: number;
+  height?: number;
+  title?: string;
+}): Promise<ImageUploadResult> {
+  const payload = params.rgbaBytes ?? params.pngBytes ?? new Uint8Array(0);
+  const pixelFormat = params.rgbaBytes ? 'rgba8' : 'png';
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat,
+      width: params.width,
+      height: params.height,
+      title: params.title ?? 'Photo',
+    },
+    payload
+  );
+  return invoke<ImageUploadResult>('upload_edited_photo_binary', packed);
 }

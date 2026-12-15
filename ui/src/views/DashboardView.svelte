@@ -76,8 +76,9 @@
     mergeCopyClipboardEntries,
     openClipboardPopup,
     openExternalUrl,
-    openLocalImageForAnnotation,
+    openHistoryItemInPhotoEditor,
     openOrToggleSplitDock,
+    openPhotoInEditor,
     openSplitCompare,
     openStorageDirectory,
     openTeleprompterWithText,
@@ -201,6 +202,7 @@
     type PrivacyConsentState,
     type QrScanResultData,
     type RecordingConfig,
+    type RecordingTargetKind,
     type SopRecorderState,
     type StagingShelfItem,
     type StorageLocationsConfig,
@@ -226,6 +228,8 @@
   type NavTab = 'launchpad' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
   let activeTab = $state<NavTab>('launchpad');
+  let contentEl = $state<HTMLElement | null>(null);
+  let focusLicenseSignal = $state(0);
   let settings = $state<AppSettings>(createDefaultAppSettings());
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
   let consent = $state<PrivacyConsentState>({ accepted: true, version: '2.0.0', acceptedAt: 0 });
@@ -240,6 +244,7 @@
   let stagingShelf = $state<StagingShelfItem[]>([]);
   let showStagingShelf = $state(false);
   let showStudioRecorder = $state(false);
+  let studioRecorderInitialTarget = $state<RecordingTargetKind>('display');
   let shelfUploading = $state(false);
   let clipboardStatus = $state<ClipboardMonitorStatus>({
     enabled: true,
@@ -571,6 +576,13 @@
             ocrDownloadProgress = prog;
           }
         }),
+        subscribeEvent<{ targetKind?: RecordingTargetKind }>('open-studio-recorder', (payload) => {
+          if (disposed) return;
+          const tk = payload?.targetKind;
+          studioRecorderInitialTarget =
+            tk === 'window' || tk === 'region' || tk === 'display' ? tk : 'display';
+          showStudioRecorder = true;
+        }),
         subscribeEvent<SopRecorderState>('sop-recording-finished', async (sopRes) => {
           if (disposed || !sopRes) return;
           history = await listHistory();
@@ -673,6 +685,7 @@
       } else if (actionId === 'scroll') {
         await startCapture('scroll', disp);
       } else if (actionId === 'studio_recorder') {
+        studioRecorderInitialTarget = 'display';
         showStudioRecorder = true;
       } else if (actionId === 'camera_bubble') {
         const curCam = await getCameraBubbleConfig();
@@ -684,7 +697,8 @@
           notify('已开启悬浮摄像头画中画（悬停可切换形状、尺寸与停靠角）');
         }
       } else if (actionId === 'record_full' || actionId === 'record') {
-        await startScreenRecording();
+        studioRecorderInitialTarget = 'display';
+        showStudioRecorder = true;
       } else if (actionId === 'record_region') {
         await startCapture('record_region', disp);
       } else if (actionId === 'gif') {
@@ -709,19 +723,19 @@
 
   async function handlePickLocalImage(): Promise<void> {
     try {
-      const path = await pickLocalImagePath();
+      const path = await pickLocalImagePath('选择要打开编辑的照片或图片');
       if (!path) return;
-      await openLocalImageForAnnotation(path);
+      await openPhotoInEditor(path);
     } catch (err) {
-      notify(`打开图片失败：${errText(err)}`);
+      notify(`打开照片失败：${errText(err)}`);
     }
   }
 
   async function handleOpenDroppedImage(filePath: string): Promise<void> {
     try {
-      await openLocalImageForAnnotation(filePath);
+      await openPhotoInEditor(filePath);
     } catch (err) {
-      notify(`载入拖入图片失败：${errText(err)}`);
+      notify(`载入拖入照片失败：${errText(err)}`);
     }
   }
 
@@ -1522,8 +1536,20 @@
     }
   }
 
-  function handleSidebarAccountClick(): void {
+  function switchTab(tab: NavTab): void {
+    activeTab = tab;
+    if (contentEl) {
+      contentEl.scrollTop = 0;
+    }
+  }
+
+  function openProAndFocusLicense(): void {
     activeTab = 'pro';
+    focusLicenseSignal += 1;
+  }
+
+  function handleSidebarAccountClick(): void {
+    switchTab('pro');
     if (!accountProfile.loggedIn && !entitlement.accountLoggedIn && !loggingInAccount) {
       loginModalSignal += 1;
     }
@@ -1828,8 +1854,8 @@
     {
       id: 'record_full',
       icon: 'monitor',
-      title: '一键全屏录屏',
-      desc: '零插件原生 H.264/H.265 高清硬件直录',
+      title: '全屏高清录屏',
+      desc: '弹窗确认显示器、声音与倒计时后启动原生高清直录',
       kbd: getShortcutBadge('record_screen', 'Ctrl+Shift+R'),
       pro: true,
       group: 'primary',
@@ -1838,7 +1864,7 @@
       id: 'record_region',
       icon: 'video-region',
       title: '区域录屏',
-      desc: '拖拽框选任意区域 · 外置穿透边框不入画',
+      desc: '拖拽框选确认后录制 · 右键红线随时弹出录屏操作',
       kbd: getShortcutBadge('record_region', 'Alt+Shift+R'),
       pro: true,
       group: 'primary',
@@ -1981,8 +2007,8 @@
     {
       id: 'open_image',
       icon: 'image',
-      title: '打开本地图片',
-      desc: '载入 PNG/JPEG/WebP 直接标注与打码',
+      title: '全格式照片编辑',
+      desc: '支持 JPG/PNG/HEIC/WebP/AVIF/BMP/GIF/TIFF/RAW/PSD/SVG 裁剪、调色、滤镜与标注',
       kbd: '支持拖放',
       pro: false,
       group: 'quick',
@@ -2031,7 +2057,7 @@
           class:active={activeTab === nav.id}
           aria-label={`切换到${nav.label}`}
           aria-current={activeTab === nav.id ? 'page' : undefined}
-          onclick={() => (activeTab = nav.id)}
+          onclick={() => switchTab(nav.id)}
         >
           <span class="nav-icon">
             <Icon name={nav.icon} size={16} />
@@ -2155,8 +2181,8 @@
           <button
             type="button"
             class="btn {trialEligible ? 'btn-secondary' : 'btn-primary'} full"
-            aria-label="前往专业版权益与免费体验页面"
-            onclick={() => (activeTab = 'pro')}
+            aria-label="前往专业版权益并定位授权码激活入口"
+            onclick={() => (trialEligible ? switchTab('pro') : openProAndFocusLicense())}
           >
             {trialEligible ? '查看全部专业版权益' : '升级专业版 / 授权码'}
           </button>
@@ -2172,7 +2198,7 @@
             type="button"
             class="btn btn-soft full"
             aria-label="查看试用状态与永久买断方案"
-            onclick={() => (activeTab = 'pro')}
+            onclick={() => switchTab('pro')}
           >
             升级永久买断
           </button>
@@ -2182,7 +2208,7 @@
   </aside>
 
   <!-- Right Main Content -->
-  <main class="content">
+  <main class="content" bind:this={contentEl}>
     {#if activeTab === 'launchpad'}
       <div class="launchpad">
         <header class="studio-header">
@@ -2200,11 +2226,11 @@
             <button
               type="button"
               class="btn btn-secondary"
-              aria-label="打开本地图片直接进入标注画布"
+              aria-label="打开本地任意常见格式照片进入照片编辑工作台"
               onclick={handlePickLocalImage}
             >
-              <Icon name="upload" size={14} />
-              打开图片标注
+              <Icon name="image" size={14} />
+              打开照片编辑
             </button>
             <button
               type="button"
@@ -2350,10 +2376,10 @@
               <Icon name="upload" size={15} />
             </span>
             <div class="drop-text">
-              <strong>拖入 PNG / JPEG / WebP 直接标注、打码或识字</strong>
-              <span>支持 13 种高分标注、免费马赛克与模糊、一键美化</span>
+              <strong>拖入常见照片（JPG / PNG / HEIC / WebP / AVIF / RAW / PSD / SVG）立即精修编辑</strong>
+              <span>支持 EXIF 自动摆正、裁剪旋转、12 款滤镜与精细调色、15 种高分标注与多格式互转导出</span>
             </div>
-            <span class="btn btn-sm btn-soft">选择图片</span>
+            <span class="btn btn-sm btn-soft">打开照片</span>
           </div>
         </div>
 
@@ -3082,6 +3108,13 @@
             notify(errText(err));
           }
         }}
+        onEditPhotoItem={async (item) => {
+          try {
+            await openHistoryItemInPhotoEditor(item.id);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
         onDeleteItem={async (item) => {
           await deleteHistoryItem(item.id);
           history = await listHistory();
@@ -3208,6 +3241,7 @@
         onLoginAccountDirect={handleLoginAccountDirect}
         onRegisterAccountDirect={handleRegisterAccountDirect}
         openLoginModalSignal={loginModalSignal}
+        {focusLicenseSignal}
         onCancelLoginAccount={handleCancelLoginAccount}
         onLogoutAccount={handleLogoutAccount}
         onSyncAccount={handleSyncAccount}
@@ -3439,6 +3473,7 @@
     {settings}
     {displays}
     {audioInputDevices}
+    initialTargetKind={studioRecorderInitialTarget}
     onClose={() => (showStudioRecorder = false)}
     onStartRecording={async (cfg: RecordingConfig) => {
       try {
@@ -3547,13 +3582,19 @@
 
   .sidebar {
     width: var(--sidebar-width);
+    height: 100%;
+    min-height: 0;
     flex-shrink: 0;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border-subtle);
-    padding: 18px 12px 14px;
+    padding: 14px 11px 12px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
+    gap: 10px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
   }
 
   .brand {
@@ -3629,7 +3670,7 @@
   }
 
   .nav-item {
-    height: 38px;
+    height: 34px;
     padding: 0 11px;
     border-radius: 9px;
     display: flex;
@@ -3640,6 +3681,7 @@
     color: var(--text-secondary);
     text-align: left;
     border: 1px solid transparent;
+    flex-shrink: 0;
   }
 
   .nav-item:hover {
@@ -3698,14 +3740,15 @@
     margin-top: auto;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding-top: 10px;
+    gap: 6px;
+    padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .account-pill {
     width: 100%;
-    padding: 9px 10px;
+    padding: 7px 9px;
     border-radius: 10px;
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
@@ -3786,7 +3829,7 @@
 
   .util-btn {
     width: 100%;
-    height: 33px;
+    height: 30px;
     padding: 0 10px;
     border-radius: 8px;
     display: flex;
@@ -3828,14 +3871,15 @@
   }
 
   .upgrade-box {
-    padding: 12px;
+    padding: 10px;
     border-radius: var(--radius-md);
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
     box-shadow: var(--shadow-sm);
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .upgrade-title {

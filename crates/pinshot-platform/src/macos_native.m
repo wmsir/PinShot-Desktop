@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Vision/Vision.h>
 #include <math.h>
@@ -403,6 +404,166 @@ bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, do
     return ok;
 }
 
+/**
+ * Decodes any macOS ImageIO-supported photo format (HEIC, HEIF, AVIF, RAW CR2/CR3/NEF/ARW/DNG/RAF,
+ * PSD, WebP, TIFF, BMP, GIF, ICO, ICNS, JP2, EXR, JPEG, PNG, PDF) into straight sRGB RGBA8 with
+ * automatic EXIF orientation transform and optional max-edge downscale.
+ */
+uint8_t *pinshot_macos_decode_image_bytes(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t max_dim,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_orig_w,
+    uint32_t *out_orig_h,
+    size_t *out_len,
+    char *err_buf,
+    size_t err_len
+) {
+    if (bytes == NULL || len == 0 || out_w == NULL || out_h == NULL || out_len == NULL) {
+        pinshot_write_err(err_buf, err_len, @"Invalid image decode arguments");
+        return NULL;
+    }
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+        if (data == nil) {
+            pinshot_write_err(err_buf, err_len, @"Failed to wrap NSData");
+            return NULL;
+        }
+
+        CGImageRef cgImg = NULL;
+        uint32_t origW = 0;
+        uint32_t origH = 0;
+        uint32_t safeMax = max_dim >= 256 ? max_dim : 8192;
+
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src != NULL && CGImageSourceGetCount(src) > 0) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            if (props != nil) {
+                NSNumber *pw = props[(__bridge NSString *)kCGImagePropertyPixelWidth];
+                NSNumber *ph = props[(__bridge NSString *)kCGImagePropertyPixelHeight];
+                NSNumber *ori = props[(__bridge NSString *)kCGImagePropertyOrientation];
+                uint32_t w0 = pw != nil ? (uint32_t)[pw unsignedIntValue] : 0;
+                uint32_t h0 = ph != nil ? (uint32_t)[ph unsignedIntValue] : 0;
+                int oVal = ori != nil ? [ori intValue] : 1;
+                if (oVal >= 5 && oVal <= 8) {
+                    origW = h0;
+                    origH = w0;
+                } else {
+                    origW = w0;
+                    origH = h0;
+                }
+            }
+            uint32_t longest = origW > origH ? origW : origH;
+            uint32_t targetMax = (longest > 0 && longest < safeMax) ? longest : safeMax;
+            NSDictionary *opts = @{
+                (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(targetMax),
+            };
+            cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            if (cgImg == NULL) {
+                cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            }
+            CFRelease(src);
+        } else if (src != NULL) {
+            CFRelease(src);
+        }
+
+        if (cgImg == NULL) {
+            NSImage *nsImg = [[NSImage alloc] initWithData:data];
+            if (nsImg != nil) {
+                NSRect rect = NSMakeRect(0, 0, nsImg.size.width, nsImg.size.height);
+                CGImageRef fromNs = [nsImg CGImageForProposedRect:&rect context:nil hints:nil];
+                if (fromNs != NULL) {
+                    cgImg = CGImageRetain(fromNs);
+                }
+            }
+        }
+
+        if (cgImg == NULL) {
+            pinshot_write_err(err_buf, err_len, @"macOS ImageIO 无法解码该图片格式");
+            return NULL;
+        }
+
+        uint32_t w = (uint32_t)CGImageGetWidth(cgImg);
+        uint32_t h = (uint32_t)CGImageGetHeight(cgImg);
+        if (origW == 0 || origH == 0) {
+            origW = w;
+            origH = h;
+        }
+        if (w == 0 || h == 0) {
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Decoded image has zero dimensions");
+            return NULL;
+        }
+
+        if (w > safeMax || h > safeMax) {
+            double scale = (double)safeMax / (double)(w > h ? w : h);
+            uint32_t nw = (uint32_t)fmax(1.0, llround((double)w * scale));
+            uint32_t nh = (uint32_t)fmax(1.0, llround((double)h * scale));
+            w = nw;
+            h = nh;
+        }
+
+        size_t byteLen = (size_t)w * (size_t)h * 4;
+        uint8_t *rgba = (uint8_t *)calloc(1, byteLen);
+        if (rgba == NULL) {
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Out of memory allocating decoded photo buffer");
+            return NULL;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs == NULL) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+        CGBitmapInfo info = kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast;
+        CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, (size_t)w * 4, cs, info);
+        CGColorSpaceRelease(cs);
+        if (ctx == NULL) {
+            free(rgba);
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Failed to create sRGB bitmap context");
+            return NULL;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
+        CGContextRelease(ctx);
+        CGImageRelease(cgImg);
+
+        // Unpremultiply RGBA8 into straight alpha matching RgbaFrame convention
+        size_t pxCount = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < pxCount; i++) {
+            uint8_t *p = rgba + (i * 4);
+            uint8_t a = p[3];
+            if (a > 0 && a < 255) {
+                uint32_t r = ((uint32_t)p[0] * 255u + (a / 2u)) / a;
+                uint32_t g = ((uint32_t)p[1] * 255u + (a / 2u)) / a;
+                uint32_t b = ((uint32_t)p[2] * 255u + (a / 2u)) / a;
+                p[0] = (uint8_t)(r > 255u ? 255u : r);
+                p[1] = (uint8_t)(g > 255u ? 255u : g);
+                p[2] = (uint8_t)(b > 255u ? 255u : b);
+            }
+        }
+
+        *out_w = w;
+        *out_h = h;
+        if (out_orig_w != NULL) *out_orig_w = origW;
+        if (out_orig_h != NULL) *out_orig_h = origH;
+        *out_len = byteLen;
+        return rgba;
+    }
+}
+
+void pinshot_macos_free_bytes(uint8_t *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
+}
+
 bool pinshot_macos_restore_external_window(void) {
     if (!g_pinshot_has_saved_ext_frame || !AXIsProcessTrusted()) {
         g_pinshot_has_saved_ext_frame = false;
@@ -439,4 +600,164 @@ bool pinshot_macos_restore_external_window(void) {
     if (size_val != NULL) CFRelease(size_val);
     CFRelease(win_ref);
     return ok;
+}
+
+/**
+ * Decodes any macOS ImageIO-supported photo format (HEIC, HEIF, AVIF, RAW CR2/CR3/NEF/ARW/DNG/RAF,
+ * PSD, WebP, TIFF, BMP, GIF, ICO, ICNS, JP2, EXR, JPEG, PNG, PDF) into straight sRGB RGBA8 with
+ * automatic EXIF orientation transform and optional max-edge downscale.
+ */
+uint8_t *pinshot_macos_decode_image_bytes(
+    const uint8_t *bytes,
+    size_t len,
+    uint32_t max_dim,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_orig_w,
+    uint32_t *out_orig_h,
+    size_t *out_len,
+    char *err_buf,
+    size_t err_len
+) {
+    if (bytes == NULL || len == 0 || out_w == NULL || out_h == NULL || out_len == NULL) {
+        pinshot_write_err(err_buf, err_len, @"Invalid image decode arguments");
+        return NULL;
+    }
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:len freeWhenDone:NO];
+        if (data == nil) {
+            pinshot_write_err(err_buf, err_len, @"Failed to wrap NSData");
+            return NULL;
+        }
+
+        CGImageRef cgImg = NULL;
+        uint32_t origW = 0;
+        uint32_t origH = 0;
+        uint32_t safeMax = max_dim >= 256 ? max_dim : 8192;
+
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (src != NULL && CGImageSourceGetCount(src) > 0) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            if (props != nil) {
+                NSNumber *pw = props[(__bridge NSString *)kCGImagePropertyPixelWidth];
+                NSNumber *ph = props[(__bridge NSString *)kCGImagePropertyPixelHeight];
+                NSNumber *ori = props[(__bridge NSString *)kCGImagePropertyOrientation];
+                uint32_t w0 = pw != nil ? (uint32_t)[pw unsignedIntValue] : 0;
+                uint32_t h0 = ph != nil ? (uint32_t)[ph unsignedIntValue] : 0;
+                int oVal = ori != nil ? [ori intValue] : 1;
+                if (oVal >= 5 && oVal <= 8) {
+                    origW = h0;
+                    origH = w0;
+                } else {
+                    origW = w0;
+                    origH = h0;
+                }
+            }
+            uint32_t longest = origW > origH ? origW : origH;
+            uint32_t targetMax = (longest > 0 && longest < safeMax) ? longest : safeMax;
+            NSDictionary *opts = @{
+                (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(targetMax),
+            };
+            cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            if (cgImg == NULL) {
+                cgImg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            }
+            CFRelease(src);
+        } else if (src != NULL) {
+            CFRelease(src);
+        }
+
+        if (cgImg == NULL) {
+            NSImage *nsImg = [[NSImage alloc] initWithData:data];
+            if (nsImg != nil) {
+                NSRect rect = NSMakeRect(0, 0, nsImg.size.width, nsImg.size.height);
+                CGImageRef fromNs = [nsImg CGImageForProposedRect:&rect context:nil hints:nil];
+                if (fromNs != NULL) {
+                    cgImg = CGImageRetain(fromNs);
+                }
+            }
+        }
+
+        if (cgImg == NULL) {
+            pinshot_write_err(err_buf, err_len, @"macOS ImageIO 无法解码该图片格式");
+            return NULL;
+        }
+
+        uint32_t w = (uint32_t)CGImageGetWidth(cgImg);
+        uint32_t h = (uint32_t)CGImageGetHeight(cgImg);
+        if (origW == 0 || origH == 0) {
+            origW = w;
+            origH = h;
+        }
+        if (w == 0 || h == 0) {
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Decoded image has zero dimensions");
+            return NULL;
+        }
+
+        if (w > safeMax || h > safeMax) {
+            double scale = (double)safeMax / (double)(w > h ? w : h);
+            uint32_t nw = (uint32_t)fmax(1.0, llround((double)w * scale));
+            uint32_t nh = (uint32_t)fmax(1.0, llround((double)h * scale));
+            w = nw;
+            h = nh;
+        }
+
+        size_t byteLen = (size_t)w * (size_t)h * 4;
+        uint8_t *rgba = (uint8_t *)calloc(1, byteLen);
+        if (rgba == NULL) {
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Out of memory allocating decoded photo buffer");
+            return NULL;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs == NULL) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+        CGBitmapInfo info = kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast;
+        CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, (size_t)w * 4, cs, info);
+        CGColorSpaceRelease(cs);
+        if (ctx == NULL) {
+            free(rgba);
+            CGImageRelease(cgImg);
+            pinshot_write_err(err_buf, err_len, @"Failed to create sRGB bitmap context");
+            return NULL;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImg);
+        CGContextRelease(ctx);
+        CGImageRelease(cgImg);
+
+        // Unpremultiply RGBA8 into straight alpha matching RgbaFrame convention
+        size_t pxCount = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < pxCount; i++) {
+            uint8_t *p = rgba + (i * 4);
+            uint8_t a = p[3];
+            if (a > 0 && a < 255) {
+                uint32_t r = ((uint32_t)p[0] * 255u + (a / 2u)) / a;
+                uint32_t g = ((uint32_t)p[1] * 255u + (a / 2u)) / a;
+                uint32_t b = ((uint32_t)p[2] * 255u + (a / 2u)) / a;
+                p[0] = (uint8_t)(r > 255u ? 255u : r);
+                p[1] = (uint8_t)(g > 255u ? 255u : g);
+                p[2] = (uint8_t)(b > 255u ? 255u : b);
+            }
+        }
+
+        *out_w = w;
+        *out_h = h;
+        if (out_orig_w != NULL) *out_orig_w = origW;
+        if (out_orig_h != NULL) *out_orig_h = origH;
+        *out_len = byteLen;
+        return rgba;
+    }
+}
+
+void pinshot_macos_free_bytes(uint8_t *ptr) {
+    if (ptr != NULL) {
+        free(ptr);
+    }
 }

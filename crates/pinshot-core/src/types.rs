@@ -264,6 +264,88 @@ impl ImageExportFormat {
     }
 }
 
+/// Output format options for the dedicated Photo Editor Studio (covers all common raster + PDF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoExportFormat {
+    #[default]
+    Png,
+    Jpeg,
+    Webp,
+    Bmp,
+    Tiff,
+    Ico,
+    Pdf,
+}
+
+impl PhotoExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
+            Self::Ico => "ico",
+            Self::Pdf => "pdf",
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::Bmp => "image/bmp",
+            Self::Tiff => "image/tiff",
+            Self::Ico => "image/x-icon",
+            Self::Pdf => "application/pdf",
+        }
+    }
+
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+            "png" => Some(Self::Png),
+            "jpg" | "jpeg" | "jpe" | "jfif" => Some(Self::Jpeg),
+            "webp" => Some(Self::Webp),
+            "bmp" | "dib" => Some(Self::Bmp),
+            "tif" | "tiff" => Some(Self::Tiff),
+            "ico" => Some(Self::Ico),
+            "pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoSiblingEntry {
+    pub path: String,
+    pub file_name: String,
+    pub format_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoEditorSession {
+    pub session_id: String,
+    pub frame_id: String,
+    pub source_path: Option<String>,
+    pub file_name: String,
+    pub format_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub file_size_bytes: u64,
+    pub exif_orientation: u8,
+    pub can_overwrite_original: bool,
+    pub svg_data_url: Option<String>,
+    pub siblings: Vec<PhotoSiblingEntry>,
+    pub current_sibling_index: i32,
+    pub opened_at: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodecPreset {
@@ -2248,7 +2330,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.9.1");
+        assert_eq!(APP_VERSION, "1.10.0");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -3067,5 +3149,41 @@ mod tests {
             ..item
         };
         assert_eq!(view, expected);
+    }
+
+    #[test]
+    fn v110_photo_editor_dtos_roundtrip() {
+        assert_eq!(PhotoExportFormat::from_extension("JPG"), Some(PhotoExportFormat::Jpeg));
+        assert_eq!(PhotoExportFormat::from_extension(".tiff"), Some(PhotoExportFormat::Tiff));
+        assert_eq!(PhotoExportFormat::from_extension("heic"), None);
+        assert_eq!(PhotoExportFormat::Ico.extension(), "ico");
+        assert_eq!(PhotoExportFormat::Pdf.mime_type(), "application/pdf");
+
+        let sess = PhotoEditorSession {
+            session_id: "photo_1".to_string(),
+            frame_id: "f_1".to_string(),
+            source_path: Some("/tmp/IMG_001.HEIC".to_string()),
+            file_name: "IMG_001.HEIC".to_string(),
+            format_label: "HEIC".to_string(),
+            width: 3024,
+            height: 4032,
+            original_width: 3024,
+            original_height: 4032,
+            file_size_bytes: 2_450_000,
+            exif_orientation: 6,
+            can_overwrite_original: false,
+            svg_data_url: None,
+            siblings: vec![PhotoSiblingEntry {
+                path: "/tmp/IMG_001.HEIC".to_string(),
+                file_name: "IMG_001.HEIC".to_string(),
+                format_label: "HEIC".to_string(),
+            }],
+            current_sibling_index: 0,
+            opened_at: 1_765_000_000_000,
+        };
+        let raw = serde_json::to_string(&sess).expect("serialize PhotoEditorSession");
+        assert!(raw.contains("\"exifOrientation\":6"));
+        assert!(raw.contains("\"canOverwriteOriginal\":false"));
+        assert_eq!(serde_json::from_str::<PhotoEditorSession>(&raw).unwrap(), sess);
     }
 }

@@ -230,6 +230,7 @@
   const isRecordFullscreen = $derived(session?.mode === 'record_fullscreen');
   const isRecordRegion = $derived(session?.mode === 'record_region');
   const isRecordMode = $derived(isRecordFullscreen || isRecordRegion);
+  const isGifMode = $derived(session?.mode === 'gif_region');
   const isScrollMode = $derived(session?.mode === 'scroll');
   const supportsFullscreenConfirm = $derived(
     session?.mode === 'standard' || isRecordMode || isScrollMode
@@ -241,8 +242,8 @@
   );
   const recordBarPos = $derived.by(() => {
     if (!selection) return { left: 16, top: 16 };
-    const barW = 360;
-    const barH = 40;
+    const barW = isGifMode ? 320 : 540;
+    const barH = 42;
     const centerX = selection.x + selection.width / 2 - barW / 2;
     const left = Math.max(12, Math.min(viewportW - barW - 12, Math.round(centerX)));
     const belowY = selection.y + selection.height + 10;
@@ -1313,8 +1314,9 @@
           selection = null;
         }
       }
-      // Auto-trigger special capture modes right after dragging region
-      // (Recording mode keeps the selection with resize handles + confirm bar so users can adjust before recording)
+      // Auto-trigger lightweight non-recording modes right after dragging region.
+      // Video recording (`record_region`) and GIF recording (`gif_region`) ALWAYS wait for explicit
+      // user confirmation via the floating confirm bar (never auto-start on mouse-up!).
       if (selection && session) {
         if (session.mode === 'ocr') {
           void finalizeAction('ocr');
@@ -1322,8 +1324,6 @@
           void handleScanQr();
         } else if (session.mode === 'scroll') {
           void handleStartScroll();
-        } else if (session.mode === 'gif_region') {
-          void handleStartGif();
         }
       }
       return;
@@ -1957,12 +1957,17 @@
     try {
       const region = computePhysicalRegionForSelection();
       const dispId = session.displayId;
+      const coversFullDisplay =
+        region.x <= 4 &&
+        region.y <= 4 &&
+        region.width + 8 >= session.screenWidthPx &&
+        region.height + 8 >= session.screenHeightPx;
       await cancelCapture();
       await startScreenRecording({
-        isRegion: true,
+        isRegion: !coversFullDisplay,
         region,
-        videoWidth: region.width,
-        videoHeight: region.height,
+        videoWidth: coversFullDisplay ? settings.recordingWidth : region.width,
+        videoHeight: coversFullDisplay ? settings.recordingHeight : region.height,
         frameRate: settings.recordingFps,
         videoBitrate: 8_000_000,
         recordSystemAudio: settings.recordingSystemAudio,
@@ -2019,9 +2024,8 @@
   function handleCanvasDoubleClick(e: MouseEvent): void {
     if (!selection || isEyedropper || textDraft) return;
     if (!isInsideSelection(e.clientX, e.clientY)) return;
-    if (isRecordMode) {
-      e.preventDefault();
-      void handleStartRecord();
+    // Never auto-start video/GIF recording on double-click; require explicit confirmation button / Enter.
+    if (isRecordMode || isGifMode) {
       return;
     }
     if (activeTool !== 'select') return;
@@ -2099,13 +2103,12 @@
 
     if ((e.ctrlKey || e.metaKey) && k === 'a' && !isEyedropper) {
       e.preventDefault();
-      if (isRecordMode) {
-        void handleSwitchToFullscreenRecord();
-        return;
-      }
       selecting = false;
       hoveredSnapRect = null;
       selection = { ...imageStageRect };
+      if (isRecordMode) {
+        showNotice('已全选当前显示器，请点击「确认开始录屏」或按 Enter 开始录制');
+      }
       return;
     }
 
@@ -2153,6 +2156,13 @@
           void handleStartRecord();
         } else {
           void handleSwitchToFullscreenRecord();
+        }
+        return;
+      }
+      if (isGifMode) {
+        e.preventDefault();
+        if (selection) {
+          void handleStartGif();
         }
         return;
       }
@@ -2527,7 +2537,7 @@
             aria-label="区域 GIF 录制引导栏"
             onmousedown={(e) => e.stopPropagation()}
           >
-            <span class="mode-sub">🎞 左键拖拽框选区域即可开始录制循环 GIF 动图</span>
+            <span class="mode-sub">🎞 左键拖拽框选区域，确认后即可开始录制循环 GIF 动图</span>
             <button
               type="button"
               class="mon-btn cancel-btn"
@@ -2665,7 +2675,7 @@
       <div class="handle w" style:left="{selection.x - 4}px" style:top="{selection.y + selection.height / 2 - 4}px" role="presentation" onmousedown={(e) => startResize('w', e)}></div>
     {/if}
 
-    <!-- Recording Selection Confirm Bar OR Floating Annotation Toolbar -->
+    <!-- Recording / GIF Selection Confirm Bar OR Floating Annotation Toolbar -->
     {#if !selecting && isRecordMode}
       <div
         class="record-confirm-bar hud-glass"
@@ -2680,24 +2690,96 @@
           type="button"
           class="mon-btn record-primary"
           disabled={actionBusy}
-          aria-label="确定开始录制当前框选区域"
+          aria-label="确认开始录制当前框选区域"
           onclick={handleStartRecord}
         >
-          ⏺ 确定录制选区 (Enter)
+          ⏺ 确认开始录屏 (Enter)
+        </button>
+        <button
+          type="button"
+          class="mon-btn"
+          class:active={settings.recordingSystemAudio}
+          disabled={actionBusy}
+          title="切换是否录制系统声音"
+          aria-label="切换录制系统声音"
+          onclick={() => (settings = { ...settings, recordingSystemAudio: !settings.recordingSystemAudio })}
+        >
+          {settings.recordingSystemAudio ? '🔊 系统声' : '🔇 静音'}
+        </button>
+        <button
+          type="button"
+          class="mon-btn"
+          class:active={settings.recordingMicrophone}
+          disabled={actionBusy}
+          title="切换是否录制麦克风人声"
+          aria-label="切换录制麦克风"
+          onclick={() => (settings = { ...settings, recordingMicrophone: !settings.recordingMicrophone })}
+        >
+          {settings.recordingMicrophone ? '🎙 麦克风' : '🎙 关麦'}
         </button>
         <button
           type="button"
           class="mon-btn"
           disabled={actionBusy}
-          aria-label="改为录制当前显示器全屏"
-          onclick={handleSwitchToFullscreenRecord}
+          title="清除当前框选区域重新拖拽"
+          aria-label="重新框选录屏区域"
+          onclick={() => (selection = null)}
         >
-          🖥 改为全屏录屏
+          ↺ 重选
+        </button>
+        <button
+          type="button"
+          class="mon-btn"
+          disabled={actionBusy}
+          aria-label="改为选中整个显示器并确认全屏录屏"
+          onclick={() => {
+            selection = { ...imageStageRect };
+            showNotice('已切换为全屏选区，点击「确认开始录屏」开始录制');
+          }}
+        >
+          🖥 全屏
         </button>
         <button
           type="button"
           class="mon-btn cancel-btn"
           aria-label="取消录屏"
+          onclick={() => cancelCapture()}
+        >
+          ✕ 取消
+        </button>
+      </div>
+    {:else if !selecting && isGifMode}
+      <div
+        class="record-confirm-bar hud-glass"
+        role="toolbar"
+        tabindex="-1"
+        aria-label="区域 GIF 录制确认栏"
+        style:left="{recordBarPos.left}px"
+        style:top="{recordBarPos.top}px"
+        onmousedown={(e) => e.stopPropagation()}
+      >
+        <button
+          type="button"
+          class="mon-btn record-primary"
+          disabled={actionBusy}
+          aria-label="确认开始录制当前区域 GIF 动图"
+          onclick={handleStartGif}
+        >
+          🎞 确认录制 GIF (Enter)
+        </button>
+        <button
+          type="button"
+          class="mon-btn"
+          disabled={actionBusy}
+          aria-label="重新框选 GIF 录制区域"
+          onclick={() => (selection = null)}
+        >
+          ↺ 重选
+        </button>
+        <button
+          type="button"
+          class="mon-btn cancel-btn"
+          aria-label="取消 GIF 录制"
           onclick={() => cancelCapture()}
         >
           ✕ 取消

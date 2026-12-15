@@ -545,7 +545,7 @@ pub async fn open_local_image_for_annotation(
     let frame = tauri::async_runtime::spawn_blocking(move || {
         let normalized = normalize_local_image_path(&file_path);
         decode_image_file(Path::new(&normalized))
-            .map_err(|e| format!("无法解码本地图片（请确认格式为 PNG/JPEG/WebP）: {e}"))
+            .map_err(|e| format!("无法解码该图片文件：{e}"))
     })
     .await
     .map_err(|e| format!("解码本地图片线程异常: {e}"))??;

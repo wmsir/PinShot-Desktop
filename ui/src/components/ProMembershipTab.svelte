@@ -43,6 +43,7 @@
       phone?: string
     ) => Promise<AccountEntitlementsSnapshot>;
     openLoginModalSignal?: number;
+    focusLicenseSignal?: number;
     onCancelLoginAccount?: () => void;
     onLogoutAccount?: () => void;
     onSyncAccount?: () => void;
@@ -84,6 +85,7 @@
     onLoginAccountDirect,
     onRegisterAccountDirect,
     openLoginModalSignal = 0,
+    focusLicenseSignal = 0,
     onCancelLoginAccount,
     onLogoutAccount,
     onSyncAccount,
@@ -111,6 +113,10 @@
   let pendingPlanForUpgrade = $state<CommercialPlanSpec | null>(null);
   let loginModalOpen = $state(false);
   let lastLoginSignal = 0;
+  let licenseFoldOpen = $state(true);
+  let licenseSectionEl = $state<HTMLDetailsElement | null>(null);
+  let licenseInputEl = $state<HTMLInputElement | null>(null);
+  let lastFocusLicenseSignal = 0;
 
   $effect(() => {
     if (openLoginModalSignal > 0 && openLoginModalSignal !== lastLoginSignal) {
@@ -118,6 +124,17 @@
       if (!isAccountLoggedIn && onLoginAccountDirect) {
         loginModalOpen = true;
       }
+    }
+  });
+
+  $effect(() => {
+    if (focusLicenseSignal > 0 && focusLicenseSignal !== lastFocusLicenseSignal) {
+      lastFocusLicenseSignal = focusLicenseSignal;
+      licenseFoldOpen = true;
+      requestAnimationFrame(() => {
+        licenseSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        licenseInputEl?.focus();
+      });
     }
   });
 
@@ -889,7 +906,7 @@
   </section>
 
   <!-- 4. Collapsible Activation Code & Offline Activation -->
-  <details class="card fold-card">
+  <details class="card fold-card" bind:open={licenseFoldOpen} bind:this={licenseSectionEl}>
     <summary class="fold-summary">
       <span class="fold-title">
         <Icon name="key" size={15} />
@@ -908,6 +925,7 @@
         <input
           type="text"
           class="field-input mono"
+          bind:this={licenseInputEl}
           bind:value={licenseInput}
           placeholder="粘贴 PS-XXXX-XXXX-XXXX-XXXX 授权码…"
           aria-label="输入专业版授权码"

@@ -86,6 +86,8 @@
   let statusMsg = $state('');
   let lastExportedUrl = $state('');
   let savingProject = $state(false);
+  let loadingSession = $state(true);
+  let sessionLoadError = $state('');
 
   // Media & 60fps Canvas preview refs
   let videoEl = $state<HTMLVideoElement | null>(null);
@@ -265,20 +267,39 @@
     };
     rafId = requestAnimationFrame(tick);
 
-    const refresh = async (): Promise<void> => {
+    const refresh = async (allowRetry = true): Promise<void> => {
       if (disposed) return;
-      const [s, e, f] = await Promise.all([
-        getActiveVideoExport(),
-        getEntitlementStatus(),
-        getFfmpegPluginStatus(),
-      ]);
-      if (disposed) return;
-      const changed = s?.videoPath !== session?.videoPath;
-      session = s;
-      entitlement = e;
-      ffmpegStatus = f;
-      if (changed) {
-        await loadProjectForSession(s);
+      loadingSession = !session;
+      sessionLoadError = '';
+      try {
+        const [s, e, f] = await Promise.all([
+          getActiveVideoExport(),
+          getEntitlementStatus(),
+          getFfmpegPluginStatus(),
+        ]);
+        if (disposed) return;
+        const changed = s?.videoPath !== session?.videoPath;
+        session = s;
+        entitlement = e;
+        ffmpegStatus = f;
+        if (changed) {
+          await loadProjectForSession(s);
+        }
+        if (!s && allowRetry) {
+          setTimeout(() => {
+            if (!disposed && !session) {
+              void refresh(false);
+            }
+          }, 260);
+        }
+      } catch (err) {
+        if (!disposed) {
+          sessionLoadError = `加载视频工作台失败：${errText(err)}`;
+        }
+      } finally {
+        if (!disposed) {
+          loadingSession = false;
+        }
       }
     };
 
@@ -964,8 +985,36 @@
 
   {#if !session}
     <div class="empty-stage">
-      <Icon name="video" size={32} />
-      <p>当前没有打开的视频会话，请先完成一次录屏或在历史记录中选择视频进入演播室。</p>
+      {#if loadingSession}
+        <Icon name="loader" size={28} />
+        <p>正在载入录屏视频与演播室工程…</p>
+      {:else if sessionLoadError}
+        <Icon name="alert-triangle" size={28} />
+        <p>{sessionLoadError}</p>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          aria-label="重新加载当前录屏视频会话"
+          onclick={async () => {
+            loadingSession = true;
+            sessionLoadError = '';
+            try {
+              const s = await getActiveVideoExport();
+              session = s;
+              if (s) await loadProjectForSession(s);
+            } catch (err) {
+              sessionLoadError = `加载视频工作台失败：${errText(err)}`;
+            } finally {
+              loadingSession = false;
+            }
+          }}
+        >
+          重新加载
+        </button>
+      {:else}
+        <Icon name="video" size={32} />
+        <p>当前没有打开的视频会话，请先完成一次录屏或在历史记录中选择视频进入演播室。</p>
+      {/if}
     </div>
   {:else}
     <div class="workspace-grid">
@@ -2483,6 +2532,17 @@
 {/if}
 
 <style>
+  :global(html),
+  :global(body) {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: #0b1120;
+    color: #f1f5f9;
+    overflow: hidden;
+  }
+
   .studio-shell {
     width: 100vw;
     height: 100vh;

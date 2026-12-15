@@ -22,11 +22,14 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::{
-    core::{w, HSTRING, PWSTR},
+    core::{w, Interface, HSTRING, PWSTR},
     Globalization::Language,
-    Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
+    Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
+        BitmapTransform, ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
+    },
     Media::Ocr::OcrEngine,
-    Storage::Streams::DataWriter,
+    Storage::Streams::{DataWriter, IRandomAccessStream, InMemoryRandomAccessStream},
     Win32::{
         Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, POINT},
         System::{
@@ -1201,22 +1204,72 @@ pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Returns the current Win32 foreground window HWND as raw `isize` (or `0` if none).
+pub fn get_foreground_window_raw() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Restores `prev_fg` as the foreground window if revealing `shown_hwnd` momentarily took focus,
+/// allowing Tauri's `win.show()` to wake WebView2's Chromium compositor (preventing white frames)
+/// without leaving focus stolen from the user's active desktop app.
+pub fn restore_foreground_window_if_stolen(prev_fg: isize, shown_hwnd: isize) {
+    if prev_fg == 0 || prev_fg == shown_hwnd {
+        return;
+    }
+    unsafe {
+        if IsWindow(prev_fg) == 0 || IsWindowVisible(prev_fg) == 0 {
+            return;
+        }
+        let current = GetForegroundWindow().0 as isize;
+        if current == shown_hwnd {
+            let _ = SetForegroundWindow(HWND(prev_fg as *mut std::ffi::c_void));
+        }
+    }
+}
+
+/// Forces an immediate GDI/WebView2 repaint of `hwnd_raw` after visibility changes so pre-warmed
+/// windows never remain stuck on an unpainted white surface.
+pub fn force_window_repaint(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
+            hwnd,
+            None,
+            windows::Win32::Graphics::Gdi::HRGN::default(),
+            windows::Win32::Graphics::Gdi::RDW_INVALIDATE
+                | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
+                | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+        );
+    }
+}
+
 pub use native_border_and_capture::{
-    destroy_native_recording_border, hide_native_recording_border, show_native_recording_border,
-    update_native_recording_border_color, Win32FastScreenCapturer,
+    destroy_native_recording_border, hide_native_recording_border,
+    set_native_recording_border_menu_handler, show_native_recording_border,
+    sync_native_recording_border_menu_state, update_native_recording_border_color,
+    Win32FastScreenCapturer,
 };
 
 mod native_border_and_capture {
-    use crate::common::{PlatformError, PlatformResult, RgbaFrame};
+    use crate::common::{
+        NativeRecordingBorderAction, NativeRecordingBorderMenuState, PlatformError, PlatformResult,
+        RgbaFrame,
+    };
     use std::ffi::c_void;
     use std::mem;
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use std::sync::{mpsc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
     use windows::{
         core::{w, PCWSTR},
         Win32::{
-            Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
             Graphics::Gdi::{
                 BeginPaint, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection,
                 CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect,
@@ -1226,21 +1279,36 @@ mod native_border_and_capture {
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
-                GetCursorInfo, GetIconInfo, GetMessageW, PostMessageW, RegisterClassExW,
-                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-                TranslateMessage, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON, HMENU,
-                HTTRANSPARENT, HWND_TOPMOST, ICONINFO, LWA_ALPHA, MA_NOACTIVATEANDEAT, MSG, SWP_HIDEWINDOW,
-                SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WM_APP,
-                WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WNDCLASSEXW,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                WS_EX_TRANSPARENT, WS_POPUP,
+                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                DestroyWindow, DispatchMessageW, DrawIconEx, GetCursorInfo, GetCursorPos,
+                GetIconInfo, GetMessageW, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor,
+                SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+                SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CURSORINFO,
+                CURSOR_SHOWING, DI_NORMAL, HICON, HMENU, HTCLIENT, HWND_TOPMOST, ICONINFO,
+                IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+                SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY,
+                TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_ERASEBKGND,
+                WM_MOUSEACTIVATE, WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+                WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             },
         },
     };
 
     const WM_APP_SYNC_BORDER: u32 = WM_APP + 1;
     const WM_APP_DESTROY_BORDER: u32 = WM_APP + 2;
+
+    const CMD_STOP: usize = 1001;
+    const CMD_TOGGLE_PAUSE: usize = 1002;
+    const CMD_RESTART: usize = 1003;
+    const CMD_ADD_MARKER: usize = 1004;
+    const CMD_TOGGLE_MIC: usize = 1005;
+    const CMD_TOGGLE_BAR: usize = 1006;
+    const CMD_TOGGLE_CAMERA: usize = 1007;
+    const CMD_TOGGLE_TELEPROMPTER: usize = 1008;
+    const CMD_CANCEL: usize = 1009;
+
+    type BorderActionHandler = Arc<dyn Fn(NativeRecordingBorderAction) + Send + Sync>;
 
     #[derive(Debug, Clone, Copy)]
     struct NativeBorderDesired {
@@ -1259,11 +1327,184 @@ mod native_border_and_capture {
         y: 0,
         width: 320,
         height: 200,
-        stroke_px: 3,
+        stroke_px: 4,
         color_rgb: 0xEF4444,
     });
+    static BORDER_MENU_STATE: Mutex<Option<NativeRecordingBorderMenuState>> = Mutex::new(None);
+    static BORDER_ACTION_HANDLER: Mutex<Option<BorderActionHandler>> = Mutex::new(None);
     static BORDER_HWND: AtomicIsize = AtomicIsize::new(0);
     static BORDER_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Registers a callback executed whenever the user selects an action from the red border
+    /// right-click context menu during region recording.
+    pub fn set_native_recording_border_menu_handler(handler: BorderActionHandler) {
+        if let Ok(mut guard) = BORDER_ACTION_HANDLER.lock() {
+            *guard = Some(handler);
+        }
+    }
+
+    /// Updates dynamic menu labels (Pause/Resume, Show/Hide bar, Mic mute, etc.) for the red border.
+    pub fn sync_native_recording_border_menu_state(state: NativeRecordingBorderMenuState) {
+        if let Ok(mut guard) = BORDER_MENU_STATE.lock() {
+            *guard = Some(state);
+        }
+    }
+
+    fn to_wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn append_menu_label(hmenu: HMENU, cmd_id: usize, text: &str, disabled: bool) {
+        let wide = to_wide_null(text);
+        let flags = if disabled {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(hmenu, flags, cmd_id, PCWSTR(wide.as_ptr()));
+    }
+
+    unsafe fn show_border_context_menu(hwnd: HWND) {
+        let menu_state = BORDER_MENU_STATE
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+
+        let mode = menu_state.mode.as_str();
+        if mode == "gif" {
+            append_menu_label(hmenu, CMD_STOP, "完成并保存 GIF 动图", false);
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_PAUSE,
+                if menu_state.paused {
+                    "恢复 GIF 录制"
+                } else {
+                    "暂停 GIF 录制"
+                },
+                false,
+            );
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_BAR,
+                if menu_state.bar_visible {
+                    "隐藏 GIF 控制栏（后台继续录）"
+                } else {
+                    "显示 GIF 控制栏"
+                },
+                false,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_label(hmenu, CMD_CANCEL, "取消本次 GIF 录制", false);
+        } else if mode == "scroll" {
+            append_menu_label(hmenu, CMD_STOP, "完成滚动长截图并复制", false);
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_label(hmenu, CMD_CANCEL, "取消滚动长截图", false);
+        } else {
+            append_menu_label(hmenu, CMD_STOP, "完成并导出视频 (Ctrl+Shift+R)", false);
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_PAUSE,
+                if menu_state.paused {
+                    "恢复录制"
+                } else {
+                    "暂停录制"
+                },
+                false,
+            );
+            append_menu_label(hmenu, CMD_RESTART, "放弃当前片段并重新录制", false);
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_label(
+                hmenu,
+                CMD_ADD_MARKER,
+                "添加重点打点标记 (Ctrl+Shift+M)",
+                menu_state.paused,
+            );
+            if menu_state.mic_enabled {
+                append_menu_label(
+                    hmenu,
+                    CMD_TOGGLE_MIC,
+                    if menu_state.mic_muted {
+                        "恢复麦克风收音"
+                    } else {
+                        "静音麦克风"
+                    },
+                    false,
+                );
+            }
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_BAR,
+                if menu_state.bar_visible {
+                    "隐藏录屏悬浮条（转后台录屏）"
+                } else {
+                    "显示录屏悬浮控制条"
+                },
+                false,
+            );
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_CAMERA,
+                if menu_state.camera_visible {
+                    "关闭摄像头画中画"
+                } else {
+                    "开启摄像头画中画"
+                },
+                false,
+            );
+            append_menu_label(
+                hmenu,
+                CMD_TOGGLE_TELEPROMPTER,
+                if menu_state.teleprompter_visible {
+                    "隐藏录屏隐形提词器"
+                } else {
+                    "呼出录屏隐形提词器"
+                },
+                false,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            append_menu_label(hmenu, CMD_CANCEL, "取消并放弃本次录屏", false);
+        }
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        let action = match chosen.0 as usize {
+            CMD_STOP => Some(NativeRecordingBorderAction::Stop),
+            CMD_TOGGLE_PAUSE => Some(NativeRecordingBorderAction::TogglePause),
+            CMD_RESTART => Some(NativeRecordingBorderAction::Restart),
+            CMD_ADD_MARKER => Some(NativeRecordingBorderAction::AddMarker),
+            CMD_TOGGLE_MIC => Some(NativeRecordingBorderAction::ToggleMicMute),
+            CMD_TOGGLE_BAR => Some(NativeRecordingBorderAction::ToggleControlBar),
+            CMD_TOGGLE_CAMERA => Some(NativeRecordingBorderAction::ToggleCameraBubble),
+            CMD_TOGGLE_TELEPROMPTER => Some(NativeRecordingBorderAction::ToggleTeleprompter),
+            CMD_CANCEL => Some(NativeRecordingBorderAction::Cancel),
+            _ => None,
+        };
+
+        if let Some(act) = action {
+            let cb = BORDER_ACTION_HANDLER.lock().ok().and_then(|g| g.clone());
+            if let Some(handler) = cb {
+                handler(act);
+            }
+        }
+    }
 
     #[inline]
     fn rgb_to_colorref(rgb: u32) -> COLORREF {
@@ -1334,8 +1575,22 @@ mod native_border_and_capture {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATEANDEAT as isize),
+            // SetWindowRgn(RGN_DIFF) physically excludes the entire recorded interior at the OS
+            // kernel level so every click/drag/scroll inside the recording area passes through
+            // natively; ONLY the exterior red perimeter ring itself receives HTCLIENT + right-click.
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                if let Ok(cur) = LoadCursorW(HINSTANCE::default(), IDC_HAND) {
+                    let _ = SetCursor(cur);
+                }
+                LRESULT(1)
+            }
+            WM_RBUTTONDOWN => LRESULT(0),
+            WM_RBUTTONUP => {
+                show_border_context_menu(hwnd);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -1394,11 +1649,8 @@ mod native_border_and_capture {
                 };
                 let _ = RegisterClassExW(&wc);
 
-                let ex_style = WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED;
+                let ex_style =
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
                 let Ok(hwnd) = CreateWindowExW(
                     ex_style,
                     class_name,
@@ -1751,4 +2003,120 @@ mod native_border_and_capture {
             }
         }
     }
+}
+
+/// Decodes any Windows Imaging Component (WIC) / WinRT supported photo format (HEIC/HEIF, AVIF,
+/// Camera RAW CR2/CR3/NEF/ARW/DNG/RAF/ORF/RW2, JPEG-XR, WebP, TIFF, BMP, GIF, ICO, JPEG, PNG)
+/// into straight sRGB RGBA8 with automatic EXIF orientation and ICC color management.
+pub fn decode_image_bytes_native(
+    bytes: &[u8],
+    max_dim: u32,
+) -> PlatformResult<(RgbaFrame, u32, u32)> {
+    if bytes.is_empty() {
+        return Err(PlatformError::Image("empty image buffer".to_string()));
+    }
+    let _com = ComMtaGuard::enter();
+    let stream = InMemoryRandomAccessStream::new()
+        .map_err(|e| PlatformError::Image(format!("InMemoryRandomAccessStream failed: {e}")))?;
+    let out_stream = stream
+        .GetOutputStreamAt(0)
+        .map_err(|e| PlatformError::Image(format!("GetOutputStreamAt failed: {e}")))?;
+    let writer = DataWriter::CreateDataWriter(&out_stream)
+        .map_err(|e| PlatformError::Image(format!("DataWriter::CreateDataWriter failed: {e}")))?;
+    writer
+        .WriteBytes(bytes)
+        .map_err(|e| PlatformError::Image(format!("DataWriter::WriteBytes failed: {e}")))?;
+    writer
+        .StoreAsync()
+        .map_err(|e| PlatformError::Image(format!("DataWriter::StoreAsync failed: {e}")))?
+        .get()
+        .map_err(|e| PlatformError::Image(format!("DataWriter::StoreAsync::get failed: {e}")))?;
+    if let Ok(flush_op) = writer.FlushAsync() {
+        let _ = flush_op.get();
+    }
+    let _ = writer.DetachStream();
+    stream
+        .Seek(0)
+        .map_err(|e| PlatformError::Image(format!("stream.Seek(0) failed: {e}")))?;
+
+    let ras: IRandomAccessStream = stream
+        .cast()
+        .map_err(|e| PlatformError::Image(format!("IRandomAccessStream cast failed: {e}")))?;
+    let decoder = BitmapDecoder::CreateAsync(&ras)
+        .map_err(|e| PlatformError::Image(format!("BitmapDecoder::CreateAsync failed: {e}")))?
+        .get()
+        .map_err(|e| PlatformError::Image(format!("Windows WIC 无法解码此照片格式: {e}")))?;
+
+    let raw_w = decoder
+        .PixelWidth()
+        .map_err(|e| PlatformError::Image(format!("PixelWidth failed: {e}")))?;
+    let raw_h = decoder
+        .PixelHeight()
+        .map_err(|e| PlatformError::Image(format!("PixelHeight failed: {e}")))?;
+    let oriented_w = decoder.OrientedPixelWidth().unwrap_or(raw_w);
+    let oriented_h = decoder.OrientedPixelHeight().unwrap_or(raw_h);
+    if raw_w == 0 || raw_h == 0 || oriented_w == 0 || oriented_h == 0 {
+        return Err(PlatformError::Image("decoded image has zero dimensions".to_string()));
+    }
+
+    let safe_max = max_dim.max(256);
+    let transform = BitmapTransform::new()
+        .map_err(|e| PlatformError::Image(format!("BitmapTransform::new failed: {e}")))?;
+    let (expected_w, expected_h) = if raw_w > safe_max || raw_h > safe_max {
+        let scale = f64::from(safe_max) / f64::from(raw_w.max(raw_h));
+        let sw = ((f64::from(raw_w) * scale).round() as u32).max(1);
+        let sh = ((f64::from(raw_h) * scale).round() as u32).max(1);
+        let _ = transform.SetScaledWidth(sw);
+        let _ = transform.SetScaledHeight(sh);
+        let _ = transform.SetInterpolationMode(BitmapInterpolationMode::Fant);
+        let swapped = raw_w != raw_h && oriented_w == raw_h && oriented_h == raw_w;
+        if swapped {
+            (sh, sw)
+        } else {
+            (sw, sh)
+        }
+    } else {
+        (oriented_w, oriented_h)
+    };
+
+    let pixel_data = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            &transform,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::ColorManageToSRgb,
+        )
+        .map_err(|e| PlatformError::Image(format!("GetPixelDataTransformedAsync failed: {e}")))?
+        .get()
+        .map_err(|e| PlatformError::Image(format!("GetPixelDataTransformedAsync::get failed: {e}")))?;
+
+    let com_bytes = pixel_data
+        .DetachPixelData()
+        .map_err(|e| PlatformError::Image(format!("DetachPixelData failed: {e}")))?;
+    let rgba = com_bytes.to_vec();
+
+    let (final_w, final_h) = if (expected_w as usize)
+        .saturating_mul(expected_h as usize)
+        .saturating_mul(4)
+        == rgba.len()
+    {
+        (expected_w, expected_h)
+    } else if (expected_h as usize)
+        .saturating_mul(expected_w as usize)
+        .saturating_mul(4)
+        == rgba.len()
+    {
+        (expected_h, expected_w)
+    } else {
+        return Err(PlatformError::Image(format!(
+            "WIC decoded buffer length {} mismatches {}x{}",
+            rgba.len(),
+            expected_w,
+            expected_h
+        )));
+    };
+
+    let frame = RgbaFrame::new(final_w, final_h, rgba)?;
+    Ok((frame, oriented_w, oriented_h))
 }

@@ -27,23 +27,27 @@ pub use ppocr_engine::{
 };
 
 pub use common::{
-    build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display, capture_display_region,
-    capture_window_by_id, compute_global_region_bounds, compute_global_region_center,
-    compute_ocr_downscale_dims, compute_ocr_vertical_bands, copy_file_to_dir,
-    copy_file_to_download_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, create_color_swatch,
-    crop_rgba, decode_image_bytes, decode_image_file, describe_local_device_label,
-    detect_common_storage_targets, encode_rgba_image, encode_rgba_png_fast,
-    get_or_create_device_id, get_window_bounds_by_id, hash_hardware_fingerprint,
-    is_cursor_inside_global_rect, is_pinshot_internal_chrome_title, keyring_delete_secret,
-    keyring_get_secret, keyring_set_secret, list_displays, list_recordable_windows,
-    list_visible_window_rects, merge_tiled_ocr_blocks,
-    move_cursor_physical, now_epoch_ms, pinshot_download_dir, probe_directory_writable,
-    project_window_rect_to_display, read_clipboard_payload, render_text_card_rgba,
-    rescale_ocr_bounds, resize_rgba_bilinear_platform, resolve_default_exe_storage_root,
-    resolve_unique_file_path, rgb_to_hsl_string, sample_rgba_color, save_bytes_to_dir,
-    save_bytes_to_download_dir, save_rgba_to_dir, save_rgba_to_download_dir,
-    scale_monitor_origin_and_size_to_physical, scroll_wheel_down, select_display_for_cursor,
-    select_display_for_logical_cursor, ClipboardPayload, PlatformError, PlatformResult, RgbaFrame,
+    apply_exif_orientation, build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display,
+    capture_display_region, capture_window_by_id, compute_global_region_bounds,
+    compute_global_region_center, compute_ocr_downscale_dims, compute_ocr_vertical_bands,
+    copy_file_to_dir, copy_file_to_download_dir, copy_rgba_to_clipboard, copy_text_to_clipboard,
+    create_color_swatch, crop_rgba, decode_image_bytes_pure_rust, describe_local_device_label,
+    detect_common_storage_targets, detect_photo_format_label, encode_photo_bytes,
+    encode_rgba_image, encode_rgba_png_fast, get_or_create_device_id, get_window_bounds_by_id,
+    hash_hardware_fingerprint, is_cursor_inside_global_rect, is_overwritable_photo_path,
+    is_pinshot_internal_chrome_title, is_supported_photo_path, is_svg_photo_path,
+    keyring_delete_secret, keyring_get_secret, keyring_set_secret, list_displays,
+    list_recordable_windows, list_sibling_photo_entries, list_visible_window_rects,
+    merge_tiled_ocr_blocks, move_cursor_physical, now_epoch_ms, pinshot_download_dir,
+    prefers_native_os_decoder, probe_directory_writable, project_window_rect_to_display,
+    read_clipboard_payload, read_exif_orientation, render_text_card_rgba, rescale_ocr_bounds,
+    resize_rgba_bilinear_platform, resolve_default_exe_storage_root, resolve_unique_file_path,
+    rgb_to_hsl_string, sample_rgba_color, save_bytes_to_dir, save_bytes_to_download_dir,
+    save_rgba_to_dir, save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical,
+    scroll_wheel_down, select_display_for_cursor, select_display_for_logical_cursor,
+    ClipboardPayload, DecodedPhotoFrame, NativeRecordingBorderAction,
+    NativeRecordingBorderMenuState, PlatformError, PlatformResult, RgbaFrame,
+    MAX_PHOTO_DECODE_DIMENSION, SUPPORTED_PHOTO_EXTENSIONS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +179,68 @@ pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
     {
         let _ = hwnd_raw;
         false
+    }
+}
+
+/// Returns the active OS foreground window handle (Windows HWND as `isize`, `0` on other OSes).
+pub fn get_foreground_window_raw() -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        windows::get_foreground_window_raw()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
+/// Restores `prev_fg` when showing `shown_hwnd` momentarily activated it on Windows.
+pub fn restore_foreground_window_if_stolen(prev_fg: isize, shown_hwnd: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::restore_foreground_window_if_stolen(prev_fg, shown_hwnd);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (prev_fg, shown_hwnd);
+    }
+}
+
+/// Forces an immediate OS repaint of a window surface so WebView2 never stalls on a white frame.
+pub fn force_window_repaint(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::force_window_repaint(hwnd_raw);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// Registers a callback invoked when the user right-clicks the exterior red recording border line.
+pub fn set_native_recording_border_menu_handler(
+    handler: std::sync::Arc<dyn Fn(NativeRecordingBorderAction) + Send + Sync>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_native_recording_border_menu_handler(handler);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = handler;
+    }
+}
+
+/// Syncs live recording state (paused, bar visibility, mic, camera, teleprompter) to the border menu.
+pub fn sync_native_recording_border_menu_state(state: NativeRecordingBorderMenuState) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::sync_native_recording_border_menu_state(state);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
     }
 }
 
@@ -575,6 +641,112 @@ pub fn recognize_rgba_unified(
             recognize_rgba_offline_with_options(frame, source_frame_id, opts)
         }
     }
+}
+
+/// Decodes encoded photo bytes using OS-native codecs (Windows WinRT WIC / macOS ImageIO)
+/// when available — supporting HEIC/HEIF, AVIF, Camera RAW, PSD, JPEG-XR, JP2, EXR, and ICC sRGB.
+pub fn decode_image_bytes_native_os(
+    bytes: &[u8],
+    max_dim: u32,
+) -> PlatformResult<(RgbaFrame, u32, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::decode_image_bytes_native(bytes, max_dim)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::decode_image_bytes_native(bytes, max_dim)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (bytes, max_dim);
+        Err(PlatformError::Image(
+            "OS native image decoder is only available on Windows and macOS".to_string(),
+        ))
+    }
+}
+
+/// Universal photo decoder with automatic EXIF orientation, giant-photo downscale protection,
+/// pure-Rust multi-codec decoding (PNG/JPEG/WebP/BMP/GIF/TIFF/ICO/TGA/PNM/QOI/DDS/HDR/FF),
+/// and transparent OS-native codec fallback (HEIC/HEIF/AVIF/RAW/PSD/JXR/JP2/EXR/ICNS).
+pub fn decode_photo_bytes_universal(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_dim: u32,
+) -> PlatformResult<DecodedPhotoFrame> {
+    if bytes.is_empty() {
+        return Err(PlatformError::Image("图片文件为空，无法解码".to_string()));
+    }
+    let safe_max = max_dim.max(256);
+    let path_hint =
+        ext_hint.map(|e| std::path::PathBuf::from(format!("file.{}", e.trim_start_matches('.'))));
+    let format_label = detect_photo_format_label(bytes, path_hint.as_deref());
+    let exif_ori = read_exif_orientation(bytes);
+
+    if prefers_native_os_decoder(bytes, ext_hint) {
+        if let Ok((frame, orig_w, orig_h)) = decode_image_bytes_native_os(bytes, safe_max) {
+            return Ok(DecodedPhotoFrame {
+                frame,
+                original_width: orig_w,
+                original_height: orig_h,
+                format_label,
+                exif_orientation: exif_ori,
+            });
+        }
+        if let Ok(decoded) = decode_image_bytes_pure_rust(bytes, ext_hint, safe_max) {
+            return Ok(decoded);
+        }
+        let extra_hint = if matches!(format_label.as_str(), "HEIC" | "HEIF" | "HIF" | "AVIF")
+            && cfg!(target_os = "windows")
+        {
+            "（若为 Windows 系统，请先在 Microsoft Store 免费安装「HEIF 图像扩展 / AV1 视频扩展」后重试）"
+        } else {
+            ""
+        };
+        return Err(PlatformError::Image(format!(
+            "暂无法解码 {format_label} 照片{extra_hint}"
+        )));
+    }
+
+    match decode_image_bytes_pure_rust(bytes, ext_hint, safe_max) {
+        Ok(decoded) => Ok(decoded),
+        Err(pure_err) => {
+            if let Ok((frame, orig_w, orig_h)) = decode_image_bytes_native_os(bytes, safe_max) {
+                return Ok(DecodedPhotoFrame {
+                    frame,
+                    original_width: orig_w,
+                    original_height: orig_h,
+                    format_label,
+                    exif_orientation: exif_ori,
+                });
+            }
+            Err(pure_err)
+        }
+    }
+}
+
+/// Decodes any common local photo file with full metadata, EXIF orientation, and OS codec fallback.
+pub fn decode_photo_file_universal(
+    path: &Path,
+    max_dim: u32,
+) -> PlatformResult<DecodedPhotoFrame> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        PlatformError::Image(format!("读取图片文件 '{}' 失败: {e}", path.display()))
+    })?;
+    let ext = path.extension().and_then(|e| e.to_str());
+    let mut decoded = decode_photo_bytes_universal(&bytes, ext, max_dim)?;
+    decoded.format_label = detect_photo_format_label(&bytes, Some(path));
+    Ok(decoded)
+}
+
+/// Decodes any supported local image/photo file into an upright `RgbaFrame`.
+pub fn decode_image_file(path: &Path) -> PlatformResult<RgbaFrame> {
+    decode_photo_file_universal(path, MAX_PHOTO_DECODE_DIMENSION).map(|d| d.frame)
+}
+
+/// Decodes any supported in-memory encoded image/photo bytes into an upright `RgbaFrame`.
+pub fn decode_image_bytes(bytes: &[u8]) -> PlatformResult<RgbaFrame> {
+    decode_photo_bytes_universal(bytes, None, MAX_PHOTO_DECODE_DIMENSION).map(|d| d.frame)
 }
 
 #[cfg(test)]
@@ -1073,5 +1245,90 @@ mod tests {
         assert!(!is_pinshot_internal_chrome_title("Visual Studio Code"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot"));
         assert!(!is_pinshot_internal_chrome_title("瞬贴 PinShot · pin_abc123"));
+    }
+
+    #[test]
+    fn exif_orientation_parser_and_transformer_handle_all_common_rotations() {
+        // Minimal little-endian TIFF with tag 0x0112 = 6 (Rotate 90 CW)
+        let mut tiff_le = Vec::new();
+        tiff_le.extend_from_slice(b"II");
+        tiff_le.extend_from_slice(&42u16.to_le_bytes());
+        tiff_le.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        tiff_le.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        tiff_le.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff_le.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff_le.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff_le.extend_from_slice(&6u16.to_le_bytes()); // value = 6
+        tiff_le.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(read_exif_orientation(&tiff_le), 6);
+
+        // Wrap inside JPEG APP1 Exif header
+        let mut jpeg_app1 = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let seg_len = (2 + 6 + tiff_le.len()) as u16;
+        jpeg_app1.extend_from_slice(&seg_len.to_be_bytes());
+        jpeg_app1.extend_from_slice(b"Exif\0\0");
+        jpeg_app1.extend_from_slice(&tiff_le);
+        assert_eq!(read_exif_orientation(&jpeg_app1), 6);
+
+        // 2x1 frame: (0,0)=Red, (1,0)=Blue -> Orientation 6 (90 CW) yields 1x2: (0,0)=Red, (0,1)=Blue
+        let frame = RgbaFrame::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).expect("2x1");
+        let rot6 = apply_exif_orientation(frame.clone(), 6);
+        assert_eq!((rot6.width, rot6.height), (1, 2));
+        assert_eq!(&rot6.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&rot6.rgba[4..8], &[0, 0, 255, 255]);
+
+        // Orientation 3 (180 deg) yields 2x1: (0,0)=Blue, (1,0)=Red
+        let rot3 = apply_exif_orientation(frame.clone(), 3);
+        assert_eq!((rot3.width, rot3.height), (2, 1));
+        assert_eq!(&rot3.rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&rot3.rgba[4..8], &[255, 0, 0, 255]);
+
+        // Orientation 8 (270 CW) yields 1x2: (0,0)=Blue, (0,1)=Red
+        let rot8 = apply_exif_orientation(frame, 8);
+        assert_eq!((rot8.width, rot8.height), (1, 2));
+        assert_eq!(&rot8.rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&rot8.rgba[4..8], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn universal_photo_codec_encodes_and_decodes_all_standard_formats() {
+        use pinshot_core::types::PhotoExportFormat;
+        let frame = RgbaFrame::new(
+            4,
+            4,
+            vec![
+                220, 40, 40, 255, 40, 220, 40, 255, 40, 40, 220, 255, 250, 250, 250, 128,
+                220, 40, 40, 255, 40, 220, 40, 255, 40, 40, 220, 255, 250, 250, 250, 255,
+                220, 40, 40, 255, 40, 220, 40, 255, 40, 40, 220, 255, 250, 250, 250, 255,
+                220, 40, 40, 255, 40, 220, 40, 255, 40, 40, 220, 255, 250, 250, 250, 255,
+            ],
+        )
+        .expect("4x4");
+
+        for fmt in [
+            PhotoExportFormat::Png,
+            PhotoExportFormat::Jpeg,
+            PhotoExportFormat::Webp,
+            PhotoExportFormat::Bmp,
+            PhotoExportFormat::Tiff,
+            PhotoExportFormat::Ico,
+        ] {
+            let encoded = encode_photo_bytes(&frame, fmt, 92).expect("encode photo format");
+            let decoded =
+                decode_photo_bytes_universal(&encoded, Some(fmt.extension()), 2048).expect("decode");
+            assert_eq!((decoded.frame.width, decoded.frame.height), (4, 4));
+        }
+
+        let pdf = encode_photo_bytes(&frame, PhotoExportFormat::Pdf, 90).expect("encode pdf");
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+
+        assert!(is_supported_photo_path(Path::new("IMG_2026.HEIC")));
+        assert!(is_supported_photo_path(Path::new("shot.avif")));
+        assert!(is_supported_photo_path(Path::new("raw.CR3")));
+        assert!(is_supported_photo_path(Path::new("logo.svg")));
+        assert!(!is_supported_photo_path(Path::new("notes.txt")));
+        assert!(prefers_native_os_decoder(b"\x00\x00\x00\x18ftypheic", Some("jpg")));
+        assert!(is_overwritable_photo_path(Path::new("photo.jpg")));
+        assert!(!is_overwritable_photo_path(Path::new("photo.heic")));
     }
 }

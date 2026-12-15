@@ -10,7 +10,7 @@ description = "OS-native screen capture, window tree snapping, 0-MB native OCR (
 arboard = "3.4"
 dirs = "6"
 enigo = "0.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff", "ico", "tga", "pnm", "qoi", "dds", "hdr", "ff"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"] }
 pinshot-core = { path = "../pinshot-core" }
 serde = { version = "1", features = ["derive"] }

@@ -43,6 +43,19 @@ extern "C" {
     fn pinshot_macos_record_external_front_app();
     fn pinshot_macos_fit_external_window(x_pt: f64, y_pt: f64, w_pt: f64, h_pt: f64) -> bool;
     fn pinshot_macos_restore_external_window() -> bool;
+    fn pinshot_macos_decode_image_bytes(
+        bytes: *const u8,
+        len: usize,
+        max_dim: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_orig_w: *mut u32,
+        out_orig_h: *mut u32,
+        out_len: *mut usize,
+        err_buf: *mut c_char,
+        err_len: usize,
+    ) -> *mut u8;
+    fn pinshot_macos_free_bytes(ptr: *mut u8);
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,4 +361,56 @@ pub fn fit_external_window_to_rect(target: RectArea, scale_factor: f64) -> bool 
 
 pub fn restore_fitted_external_window() -> bool {
     unsafe { pinshot_macos_restore_external_window() }
+}
+
+/// Decodes any macOS ImageIO-supported photo format (HEIC/HEIF/AVIF/RAW/PSD/TIFF/BMP/GIF/ICO/JP2/EXR)
+/// into straight sRGB RGBA8 with automatic EXIF orientation applied.
+pub fn decode_image_bytes_native(
+    bytes: &[u8],
+    max_dim: u32,
+) -> PlatformResult<(RgbaFrame, u32, u32)> {
+    if bytes.is_empty() {
+        return Err(PlatformError::Image("empty image buffer".to_string()));
+    }
+    let mut out_w = 0_u32;
+    let mut out_h = 0_u32;
+    let mut orig_w = 0_u32;
+    let mut orig_h = 0_u32;
+    let mut out_len = 0_usize;
+    let mut err_buf = vec![0 as c_char; 512];
+
+    let ptr = unsafe {
+        pinshot_macos_decode_image_bytes(
+            bytes.as_ptr(),
+            bytes.len(),
+            max_dim.max(256),
+            &mut out_w,
+            &mut out_h,
+            &mut orig_w,
+            &mut orig_h,
+            &mut out_len,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+        )
+    };
+    if ptr.is_null() {
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().trim().to_string() };
+        return Err(PlatformError::Image(if msg.is_empty() {
+            "macOS ImageIO 解码失败".to_string()
+        } else {
+            msg
+        }));
+    }
+    let rgba = unsafe {
+        let slice = std::slice::from_raw_parts(ptr, out_len);
+        let owned = slice.to_vec();
+        pinshot_macos_free_bytes(ptr);
+        owned
+    };
+    let frame = RgbaFrame::new(out_w, out_h, rgba)?;
+    Ok((
+        frame,
+        if orig_w > 0 { orig_w } else { out_w },
+        if orig_h > 0 { orig_h } else { out_h },
+    ))
 }

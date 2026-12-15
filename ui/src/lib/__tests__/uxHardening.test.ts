@@ -273,5 +273,48 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(videoSrc).toContain('handleSegEndInput');
     expect(videoSrc).toContain('e.currentTarget.value = String(segStartSec)');
     expect(videoSrc).toContain('e.currentTarget.value = String(segEndSec)');
+    expect(videoSrc).toContain('background: #0b1120;');
+    expect(videoSrc).toContain('loadingSession');
+  });
+
+  it('guards v1.10.0 Pro sidebar scrollability, license focus, universal photo editor, recording confirm gates, red-border menu & anti-white-screen', () => {
+    const dashboardSrc = readFileSync(resolve(__dirname, '../../views/DashboardView.svelte'), 'utf8');
+    const proTabSrc = readFileSync(resolve(__dirname, '../../components/ProMembershipTab.svelte'), 'utf8');
+    const overlaySrc = readFileSync(resolve(__dirname, '../../views/CaptureOverlayView.svelte'), 'utf8');
+    const indexHtml = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
+    const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
+    const windowsRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/windows.rs'), 'utf8');
+    const winPlatformRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-platform/src/windows.rs'),
+      'utf8'
+    );
+
+    // 1. Pro upgrade / license entry never clipped & always expands/focuses activation input
+    expect(dashboardSrc).toContain('overflow-y: auto;');
+    expect(dashboardSrc).toContain('openProAndFocusLicense');
+    expect(dashboardSrc).toContain('focusLicenseSignal');
+    expect(proTabSrc).toContain('focusLicenseSignal?: number');
+    expect(proTabSrc).toContain('licenseFoldOpen = $state(true)');
+
+    // 2. Every video / GIF recording entry requires explicit user confirmation before starting
+    expect(dashboardSrc).toContain("subscribeEvent<{ targetKind?: RecordingTargetKind }>('open-studio-recorder'");
+    expect(dashboardSrc).not.toMatch(/else if \(actionId === 'record_full' \|\| actionId === 'record'\) \{\s*await startScreenRecording\(\)/);
+    expect(libRs).toContain('open_recording_confirmation_dialog');
+    expect(overlaySrc).toContain('确认开始录屏 (Enter)');
+    expect(overlaySrc).toContain('确认录制 GIF (Enter)');
+
+    // 3. Red border right-click context menu on native hollow Win32 border (interior stays click-through)
+    expect(winPlatformRs).toContain('TrackPopupMenu');
+    expect(winPlatformRs).toContain('WM_RBUTTONUP');
+    expect(winPlatformRs).toContain('set_native_recording_border_menu_handler');
+    expect(libRs).toContain('dispatch_native_recording_border_action');
+    expect(windowsRs).toContain('sync_recording_border_menu_state');
+
+    // 4. Multi-layer anti-white-screen defense (synchronous index.html dark boot + WebView2 win.show wakeup + dark VIDEO_PREVIEW bg)
+    expect(indexHtml).toContain('ps-boot-dark');
+    expect(indexHtml).toContain('ps-boot-transparent');
+    expect(windowsRs).toContain('restore_foreground_window_if_stolen');
+    expect(windowsRs).toContain('force_window_repaint');
+    expect(windowsRs).toMatch(/if label == WINDOW_VIDEO_PREVIEW[\s\S]*?background_color\(HUD_DARK_BG\)/);
   });
 });

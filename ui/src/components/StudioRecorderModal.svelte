@@ -29,6 +29,7 @@
     settings: AppSettings;
     displays: DisplayTargetInfo[];
     audioInputDevices: AudioInputDeviceInfo[];
+    initialTargetKind?: RecordingTargetKind;
     onClose: () => void;
     onStartRecording: (config: RecordingConfig) => Promise<void>;
     onStartRegionSelect: (displayId?: number) => Promise<void>;
@@ -39,6 +40,7 @@
     settings,
     displays,
     audioInputDevices,
+    initialTargetKind = 'display',
     onClose,
     onStartRecording,
     onStartRegionSelect,
@@ -173,6 +175,7 @@
   }
 
   onMount(() => {
+    targetKind = initialTargetKind ?? 'display';
     workflowMode = settings.recordingWorkflowMode ?? 'studio';
     selectedDisplayId =
       settings.selectedDisplayId >= 0 ? settings.selectedDisplayId : (displays[0]?.displayId ?? 0);
@@ -359,7 +362,7 @@
           </div>
         {:else}
           <div class="picker-panel">
-            <p class="hint">点击下方「进入区域框选」后，可在屏幕上自由拖拽框选任意尺寸区域并立即开始录屏（外置穿透边框绝不入画）。</p>
+            <p class="hint">点击下方「前往区域框选」后，在屏幕上自由拖拽选区并点击确认即可开始录屏；录制过程中右键点击红色边框线可随时弹出录屏控制菜单（外置边框绝不入画）。</p>
           </div>
         {/if}
       </section>
@@ -541,7 +544,7 @@
     <footer class="launcher-foot">
       <span class="foot-tip">
         <Icon name="keyboard" size={13} />
-        录屏中按 <kbd class="mono">Ctrl+Shift+M</kbd> 实时打点 · <kbd class="mono">Ctrl+Shift+R</kbd> 停止录制
+        需点击确认后才开始录制 · 区域录制时右键红线弹出操作菜单 · <kbd class="mono">Ctrl+Shift+R</kbd> 停止
       </span>
       <div class="foot-actions">
         <button type="button" class="btn btn-secondary" aria-label="取消启动录屏" onclick={onClose}>
@@ -551,18 +554,20 @@
           type="button"
           class="btn btn-primary start-cta"
           disabled={busy}
-          aria-label="按当前演播室配置开始录屏"
+          aria-label="确认当前录屏配置并开始录制"
           onclick={() => void handleStart()}
         >
           <Icon name={targetKind === 'region' ? 'video-region' : 'video'} size={15} />
           {#if busy}
             正在准备录屏…
           {:else if targetKind === 'region'}
-            进入区域框选
+            前往区域框选
+          {:else if targetKind === 'window'}
+            确认开始录制窗口
           {:else if workflowMode === 'instant'}
-            开始极速录屏
+            确认开始极速全屏录屏
           {:else}
-            开始演播室录屏
+            确认开始全屏录屏
           {/if}
         </button>
       </div>

@@ -31,6 +31,7 @@ pub const WINDOW_SOP_BAR: &str = "sop-bar";
 pub const WINDOW_SPLIT_DOCK: &str = "split-dock";
 pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 pub const WINDOW_CAMERA_BUBBLE: &str = "camera-bubble";
+pub const WINDOW_PHOTO_EDITOR: &str = "photo-editor";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -87,17 +88,113 @@ pub fn is_fullscreen_capture_region(region: RectArea, display: &DisplayTargetInf
 }
 
 /// Reveals a floating HUD window without stealing keyboard/mouse focus from the user's active
-/// desktop application (`SW_SHOWNOACTIVATE` on Windows).
+/// desktop application, while ALWAYS invoking `win.show()` so Windows WebView2 sets
+/// `ICoreWebView2Controller::IsVisible = TRUE` and never paints a blank white surface.
 pub fn show_window_without_focus(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(hwnd) = win.hwnd() {
-            if pinshot_platform::show_window_no_activate(hwnd.0 as isize) {
-                return;
-            }
+        let prev_fg = pinshot_platform::get_foreground_window_raw();
+        let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let _ = win.show();
+        if hwnd_raw != 0 {
+            pinshot_platform::restore_foreground_window_if_stolen(prev_fg, hwnd_raw);
+            pinshot_platform::force_window_repaint(hwnd_raw);
         }
+        return;
     }
-    let _ = win.show();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win.show();
+    }
+}
+
+/// Synchronizes live recording / GIF / scroll state onto the exterior red recording border's
+/// right-click context menu so menu labels always reflect current pause/bar/mic/camera state.
+pub fn sync_recording_border_menu_state(app: &AppHandle, mode_override: Option<&str>) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let has_video = st.video_recorder.lock().is_ok_and(|g| g.is_some());
+    let has_gif = st.gif_recorder.lock().is_ok_and(|g| g.is_some());
+    let has_scroll = st.scroll_session.lock().is_ok_and(|g| g.is_some());
+    let mode = if let Some(m) = mode_override {
+        m.to_string()
+    } else if has_video {
+        "mp4".to_string()
+    } else if has_gif {
+        "gif".to_string()
+    } else if has_scroll {
+        "scroll".to_string()
+    } else {
+        "mp4".to_string()
+    };
+
+    let (paused, mic_enabled, mic_muted) = if mode == "gif" {
+        let g_paused = st
+            .gif_recorder
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.is_paused()))
+            .unwrap_or(false);
+        (g_paused, false, false)
+    } else if mode == "scroll" {
+        (false, false, false)
+    } else {
+        let v_paused = st
+            .video_recorder
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.is_paused()))
+            .or_else(|| {
+                st.recording_state
+                    .lock()
+                    .ok()
+                    .map(|rs| rs.status == pinshot_core::RecordingStatus::Paused)
+            })
+            .unwrap_or(false);
+        let mic_on = st
+            .recording_state
+            .lock()
+            .map(|rs| rs.config.record_microphone)
+            .unwrap_or(false);
+        let mic_m = st
+            .video_recorder
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.is_mic_muted()))
+            .unwrap_or(false);
+        (v_paused, mic_on, mic_m)
+    };
+
+    let bar_visible = if mode == "gif" {
+        app.get_webview_window(WINDOW_GIF_BAR)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false)
+    } else {
+        app.get_webview_window(WINDOW_RECORDER_BAR)
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false)
+    };
+    let camera_visible = app
+        .get_webview_window(WINDOW_CAMERA_BUBBLE)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let teleprompter_visible = app
+        .get_webview_window(WINDOW_TELEPROMPTER)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+
+    pinshot_platform::sync_native_recording_border_menu_state(
+        pinshot_platform::NativeRecordingBorderMenuState {
+            mode,
+            paused,
+            bar_visible,
+            mic_enabled,
+            mic_muted,
+            camera_visible,
+            teleprompter_visible,
+        },
+    );
 }
 
 /// Updates the system tray tooltip so users recording silently in the background can always see
@@ -337,9 +434,10 @@ pub fn restore_pins_after_scroll(app: &AppHandle) {
     }
 }
 
-/// Default logical exterior border outset in CSS px so a 3px CSS border stays strictly
-/// outside the recorded interior pixels across 100%/125%/150%/200% DPI displays.
-pub const RECORDING_BORDER_LOGICAL_OUTSET_PX: u32 = 4;
+/// Default logical exterior border outset in CSS px so a 4px exterior red border stays strictly
+/// outside the recorded interior pixels (>=1px safety buffer) across 100%/125%/150%/200% DPI
+/// displays while remaining comfortable to right-click for recording controls.
+pub const RECORDING_BORDER_LOGICAL_OUTSET_PX: u32 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1040,6 +1138,7 @@ pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
     let _ = win.show();
     focus_window_foreground(&win);
     let _ = app.emit("teleprompter-updated", true);
+    sync_recording_border_menu_state(app, None);
     Ok(())
 }
 
@@ -1047,6 +1146,7 @@ pub fn hide_teleprompter_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_TELEPROMPTER) {
         let _ = win.hide();
     }
+    sync_recording_border_menu_state(app, None);
 }
 
 pub fn toggle_teleprompter_window(app: &AppHandle) -> Result<bool, String> {
@@ -1122,7 +1222,9 @@ pub fn open_or_focus_tool_window(
         .visible(false)
         .center();
     if label == WINDOW_VIDEO_PREVIEW {
-        builder = builder.min_inner_size(760.0, 560.0);
+        builder = builder
+            .min_inner_size(760.0, 560.0)
+            .background_color(HUD_DARK_BG);
     }
     if !decorations {
         builder = builder
@@ -1138,6 +1240,10 @@ pub fn open_or_focus_tool_window(
         apply_window_capture_exclusion(&win, true);
     }
     let _ = win.show();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        pinshot_platform::force_window_repaint(hwnd.0 as isize);
+    }
 
     let _ = app.emit(&format!("{label}-updated"), true);
     Ok(())
@@ -1176,6 +1282,7 @@ pub fn hide_recorder_bar_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_RECORDER_BAR) {
         let _ = win.hide();
     }
+    sync_recording_border_menu_state(app, Some("mp4"));
 }
 
 /// Computes a physical `(x, y)` position for a horizontal recording HUD bar (`recorder-bar` or
@@ -1289,6 +1396,7 @@ pub fn open_recorder_bar_on_display(
     apply_window_capture_exclusion(&win, true);
     show_window_without_focus(&win);
     let _ = app.emit(&format!("{WINDOW_RECORDER_BAR}-updated"), true);
+    sync_recording_border_menu_state(app, Some("mp4"));
     Ok(())
 }
 
@@ -1329,6 +1437,7 @@ pub fn hide_gif_bar_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_GIF_BAR) {
         let _ = win.hide();
     }
+    sync_recording_border_menu_state(app, Some("gif"));
 }
 
 /// Opens or repositions the capture-excluded dark GIF control bar on `display`, preferring
@@ -1369,6 +1478,7 @@ pub fn open_gif_bar_on_display(
     apply_window_capture_exclusion(&win, true);
     show_window_without_focus(&win);
     let _ = app.emit(&format!("{WINDOW_GIF_BAR}-updated"), true);
+    sync_recording_border_menu_state(app, Some("gif"));
     Ok(())
 }
 
@@ -1664,6 +1774,7 @@ pub fn open_camera_bubble_window(
     apply_window_capture_exclusion(&win, config.exclude_from_capture);
     show_window_without_focus(&win);
     let _ = app.emit("camera-bubble-updated", config);
+    sync_recording_border_menu_state(app, None);
     Ok(())
 }
 
@@ -1671,6 +1782,7 @@ pub fn close_camera_bubble_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_CAMERA_BUBBLE) {
         let _ = win.hide();
     }
+    sync_recording_border_menu_state(app, None);
 }
 
 pub fn open_video_preview_window(app: &AppHandle) -> Result<(), String> {
@@ -1681,6 +1793,20 @@ pub fn open_video_preview_window(app: &AppHandle) -> Result<(), String> {
         "瞬贴 PinShot 演播室视频工作台",
         1220.0,
         780.0,
+        true,
+        false,
+        false,
+    )
+}
+
+pub fn open_photo_editor_window(app: &AppHandle) -> Result<(), String> {
+    open_or_focus_tool_window(
+        app,
+        WINDOW_PHOTO_EDITOR,
+        "photo-editor",
+        "瞬贴 PinShot 照片编辑工作台",
+        1260.0,
+        820.0,
         true,
         false,
         false,
@@ -1977,8 +2103,9 @@ pub fn show_recording_border(
         compute_exterior_border_window_rect(region, display_origin_x, display_origin_y, outset_px);
 
     // Strictly exterior stroke thickness (leaves >=1px buffer outside recorded interior pixels).
-    let stroke_px = outset_px.saturating_sub(1).max(2);
+    let stroke_px = outset_px.saturating_sub(1).max(3);
     let color_rgb = recording_border_color_rgb(mode, false);
+    sync_recording_border_menu_state(app, Some(mode));
     if pinshot_platform::show_native_recording_border(wx, wy, ww, wh, stroke_px, color_rgb) {
         if let Some(legacy_win) = app.get_webview_window(WINDOW_RECORDING_BORDER) {
             let _ = legacy_win.hide();
@@ -2037,6 +2164,7 @@ pub fn show_recording_border(
 
 pub fn set_recording_border_paused(app: &AppHandle, paused: bool, mode: &str) {
     let color_rgb = recording_border_color_rgb(mode, paused);
+    sync_recording_border_menu_state(app, Some(mode));
     if pinshot_platform::update_native_recording_border_color(color_rgb) {
         return;
     }
@@ -2084,9 +2212,9 @@ mod tests {
             height: 360,
         };
         let outset_1x = compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, 1.0);
-        assert_eq!(outset_1x, 4);
+        assert_eq!(outset_1x, 5);
         let (wx, wy, ww, wh) = compute_exterior_border_window_rect(region, 0, 0, outset_1x);
-        assert_eq!((wx, wy, ww, wh), (96, 196, 648, 368));
+        assert_eq!((wx, wy, ww, wh), (95, 195, 650, 370));
         // Interior starts strictly inside exterior by outset_1x on all 4 sides
         assert_eq!(wx + (outset_1x as i32), region.x);
         assert_eq!(wy + (outset_1x as i32), region.y);
@@ -2101,12 +2229,12 @@ mod tests {
 
         // Negative secondary Retina display (-1920, -1080) @ 2.0x
         let outset_2x = compute_exterior_border_outset_px(RECORDING_BORDER_LOGICAL_OUTSET_PX, 2.0);
-        assert_eq!(outset_2x, 8);
+        assert_eq!(outset_2x, 10);
         let (nx, ny, nw, nh) = compute_exterior_border_window_rect(region, -1920, -1080, outset_2x);
-        assert_eq!(nx, -1828);
-        assert_eq!(ny, -888);
-        assert_eq!(nw, 656);
-        assert_eq!(nh, 376);
+        assert_eq!(nx, -1830);
+        assert_eq!(ny, -890);
+        assert_eq!(nw, 660);
+        assert_eq!(nh, 380);
         assert_eq!(nx + (outset_2x as i32), -1920 + region.x);
         assert_eq!(ny + (outset_2x as i32), -1080 + region.y);
     }
@@ -2255,6 +2383,7 @@ mod tests {
             WINDOW_SOP_BAR,
             WINDOW_SPLIT_DOCK,
             WINDOW_SPLIT_COMPARE,
+            WINDOW_PHOTO_EDITOR,
             "",
         ] {
             assert!(

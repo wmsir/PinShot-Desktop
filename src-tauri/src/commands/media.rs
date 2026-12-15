@@ -31,7 +31,7 @@ use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-async fn ensure_pro_or_paywall_async(
+pub(crate) async fn ensure_pro_or_paywall_async(
     app: &AppHandle,
     state: &AppState,
     feature: ProFeatureKey,
@@ -196,6 +196,7 @@ pub fn set_recording_mic_muted(
         .ok_or_else(|| "当前没有正在进行的录屏会话".to_string())?;
     rec.set_mic_muted(muted);
     let (mic_level, system_level) = rec.get_audio_levels();
+    drop(guard);
     let _ = app.emit(
         "recording-audio-level",
         &AudioLevelPayload {
@@ -204,6 +205,7 @@ pub fn set_recording_mic_muted(
             muted,
         },
     );
+    windows::sync_recording_border_menu_state(&app, Some("mp4"));
     Ok(muted)
 }
 
@@ -669,11 +671,8 @@ pub fn set_gif_recording_paused(
         return Ok(false);
     };
     rec.set_paused(paused);
-    if paused {
-        windows::hide_recording_border(&app);
-    } else {
-        windows::set_recording_border_paused(&app, false, "gif");
-    }
+    drop(guard);
+    windows::set_recording_border_paused(&app, paused, "gif");
     Ok(paused)
 }
 

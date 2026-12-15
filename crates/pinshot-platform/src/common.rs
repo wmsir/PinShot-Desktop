@@ -9,9 +9,12 @@ use image::{
 };
 use pinshot_core::types::{
     ColorSwatchItem, DetectedStorageTarget, DisplayTargetInfo, ImageExportFormat, OcrTextBlock,
-    PixelColorSample, RectArea, WindowSnapRect, APP_IDENTIFIER,
+    PhotoExportFormat, PhotoSiblingEntry, PixelColorSample, RectArea, WindowSnapRect,
+    APP_IDENTIFIER,
 };
-use pinshot_core::RecordableWindowInfo;
+use pinshot_core::{
+    encode_rgba_frames_to_pdf, PdfExportOptions, PdfPageSizeMode, RecordableWindowInfo,
+};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -82,6 +85,47 @@ pub enum ClipboardPayload {
     Image(RgbaFrame),
     Text(String),
     Empty,
+}
+
+/// Actions triggered when the user right-clicks the exterior red recording border line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeRecordingBorderAction {
+    Stop,
+    TogglePause,
+    Restart,
+    AddMarker,
+    ToggleMicMute,
+    ToggleControlBar,
+    ToggleCameraBubble,
+    ToggleTeleprompter,
+    Cancel,
+}
+
+/// Live recording state mirrored onto the native recording border so its right-click menu
+/// always displays accurate dynamic labels (e.g., Pause vs Resume, Show vs Hide Control Bar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRecordingBorderMenuState {
+    pub mode: String,
+    pub paused: bool,
+    pub bar_visible: bool,
+    pub mic_enabled: bool,
+    pub mic_muted: bool,
+    pub camera_visible: bool,
+    pub teleprompter_visible: bool,
+}
+
+impl Default for NativeRecordingBorderMenuState {
+    fn default() -> Self {
+        Self {
+            mode: "mp4".to_string(),
+            paused: false,
+            bar_visible: true,
+            mic_enabled: false,
+            mic_muted: false,
+            camera_visible: false,
+            teleprompter_visible: false,
+        }
+    }
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -974,20 +1018,500 @@ pub fn build_win32_cf_dib_bytes(frame: &RgbaFrame) -> PlatformResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes a local PNG/JPEG/WebP image file into an `RgbaFrame`.
-pub fn decode_image_file(path: &Path) -> PlatformResult<RgbaFrame> {
-    let img = image::open(path)
-        .map_err(|e| PlatformError::Image(format!("failed to decode image '{}': {e}", path.display())))?;
-    let rgba = img.to_rgba8();
-    RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())
+/// Maximum working edge for giant photos (e.g. 50MP+ DSLR/iPhone ProRAW) to stay responsive.
+pub const MAX_PHOTO_DECODE_DIMENSION: u32 = 8192;
+
+/// All common photo & image extensions recognized by PinShot Desktop (file picker, drag-and-drop,
+/// OS "Open With" associations, and folder sibling photo browsing).
+pub const SUPPORTED_PHOTO_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "dib", "gif", "tif", "tiff", "ico", "cur",
+    "heic", "heif", "hif", "avif", "svg", "svgz", "tga", "pnm", "ppm", "pgm", "pbm", "pam", "qoi",
+    "dds", "hdr", "ff", "psd", "dng", "cr2", "cr3", "nef", "nrw", "arw", "raf", "orf", "rw2",
+    "pef", "srw", "jxr", "wdp", "hdp", "jp2", "j2k", "exr", "icns",
+];
+
+/// Formats best decoded first via OS-native imaging codecs (Windows WIC / macOS ImageIO).
+pub fn prefers_native_os_decoder(bytes: &[u8], ext_hint: Option<&str>) -> bool {
+    if let Some(ext) = ext_hint {
+        let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "heic"
+                | "heif"
+                | "hif"
+                | "avif"
+                | "psd"
+                | "dng"
+                | "cr2"
+                | "cr3"
+                | "nef"
+                | "nrw"
+                | "arw"
+                | "raf"
+                | "orf"
+                | "rw2"
+                | "pef"
+                | "srw"
+                | "jxr"
+                | "wdp"
+                | "hdp"
+                | "jp2"
+                | "j2k"
+                | "exr"
+                | "icns"
+        ) {
+            return true;
+        }
+    }
+    // Check ISO-BMFF `ftyp` box for HEIC / HEIF / AVIF even if extension was renamed (e.g. `.jpg`)
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(
+            brand,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"mif1"
+                | b"msf1"
+                | b"avif"
+                | b"avis"
+        ) {
+            return true;
+        }
+    }
+    // Adobe Photoshop PSD magic (`8BPS`) or OpenEXR magic
+    if bytes.starts_with(b"8BPS") || bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        return true;
+    }
+    false
 }
 
-/// Decodes in-memory encoded image bytes (PNG/JPEG/WebP) into an `RgbaFrame`.
-pub fn decode_image_bytes(bytes: &[u8]) -> PlatformResult<RgbaFrame> {
+pub fn is_supported_photo_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    SUPPORTED_PHOTO_EXTENSIONS.iter().any(|&item| item == lower)
+}
+
+pub fn is_svg_photo_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+pub fn is_overwritable_photo_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(PhotoExportFormat::from_extension)
+        .is_some_and(|fmt| fmt != PhotoExportFormat::Pdf)
+}
+
+pub fn detect_photo_format_label(bytes: &[u8], path: Option<&Path>) -> String {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"avif" | b"avis") {
+            return "AVIF".to_string();
+        }
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1"
+        ) {
+            return "HEIC".to_string();
+        }
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "PNG".to_string();
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "JPEG".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "WebP".to_string();
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "GIF".to_string();
+    }
+    if bytes.starts_with(b"BM") {
+        return "BMP".to_string();
+    }
+    if bytes.starts_with(b"8BPS") {
+        return "PSD".to_string();
+    }
+    if bytes.starts_with(b"qoif") {
+        return "QOI".to_string();
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return "ICO".to_string();
+    }
+    if let Some(ext) = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return ext.to_ascii_uppercase();
+    }
+    if bytes.starts_with(b"II\x2A\x00") || bytes.starts_with(b"MM\x00\x2A") {
+        return "TIFF".to_string();
+    }
+    "IMAGE".to_string()
+}
+
+/// Enumerates sibling photos in the same directory as `path` for Prev/Next filmstrip browsing.
+pub fn list_sibling_photo_entries(path: &Path) -> (Vec<PhotoSiblingEntry>, i32) {
+    let Some(parent) = path.parent() else {
+        return (Vec::new(), -1);
+    };
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return (Vec::new(), -1);
+    };
+    let mut entries: Vec<(String, PathBuf, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let p = entry.path();
+        if !p.is_file() || !is_supported_photo_path(&p) {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if fname.is_empty() || fname.starts_with('.') {
+            continue;
+        }
+        let fmt = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "IMG".to_string());
+        entries.push((fname.to_lowercase(), p, fmt));
+        if entries.len() >= 500 {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let target_canon = fs::canonicalize(path).ok();
+    let target_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_lowercase());
+    let mut current_idx = -1_i32;
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, (lower_name, p, fmt)) in entries.into_iter().enumerate() {
+        if current_idx < 0 {
+            let matched = target_canon
+                .as_ref()
+                .and_then(|tc| fs::canonicalize(&p).ok().map(|pc| pc == *tc))
+                .unwrap_or_else(|| target_name.as_deref() == Some(lower_name.as_str()));
+            if matched {
+                current_idx = idx as i32;
+            }
+        }
+        let file_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        out.push(PhotoSiblingEntry {
+            path: p.to_string_lossy().into_owned(),
+            file_name,
+            format_label: fmt,
+        });
+    }
+    (out, current_idx)
+}
+
+/// Parses TIFF IFD0 tag `0x0112` (Orientation, values `1..=8`) from a raw TIFF payload.
+fn parse_tiff_exif_orientation(tiff: &[u8]) -> Option<u8> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let slice: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(slice)
+        } else {
+            u16::from_be_bytes(slice)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let slice: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(slice)
+        } else {
+            u32::from_be_bytes(slice)
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd0_off = read_u32(4)? as usize;
+    let entry_count = read_u16(ifd0_off)? as usize;
+    let max_entries = entry_count.min(256);
+    for i in 0..max_entries {
+        let entry_off = ifd0_off.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        if entry_off + 12 > tiff.len() {
+            break;
+        }
+        let tag = read_u16(entry_off)?;
+        if tag == 0x0112 {
+            let val = read_u16(entry_off + 8)?;
+            if (1..=8).contains(&val) {
+                return Some(val as u8);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Reads the EXIF orientation tag (`1..=8`, defaulting to `1`) from JPEG APP1, TIFF, or WebP EXIF chunks.
+pub fn read_exif_orientation(bytes: &[u8]) -> u8 {
+    // Direct TIFF / DNG
+    if bytes.starts_with(b"II\x2A\x00") || bytes.starts_with(b"MM\x00\x2A") {
+        return parse_tiff_exif_orientation(bytes).unwrap_or(1);
+    }
+    // JPEG APP1 (`FF E1`)
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if marker == 0xE1 && seg_len >= 16 && bytes.get(i + 2..i + 8) == Some(b"Exif\0\0") {
+                if let Some(ori) = parse_tiff_exif_orientation(&bytes[i + 8..i + seg_len]) {
+                    return ori;
+                }
+            }
+            i += seg_len;
+        }
+    }
+    // WebP RIFF `EXIF` chunk
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut i = 12usize;
+        while i + 8 <= bytes.len() {
+            let chunk_id = &bytes[i..i + 4];
+            let chunk_len =
+                u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]])
+                    as usize;
+            let data_start = i + 8;
+            let Some(data_end) = data_start.checked_add(chunk_len) else {
+                break;
+            };
+            if data_end > bytes.len() {
+                break;
+            }
+            if chunk_id == b"EXIF" {
+                let payload = &bytes[data_start..data_end];
+                let tiff_slice = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
+                if let Some(ori) = parse_tiff_exif_orientation(tiff_slice) {
+                    return ori;
+                }
+            }
+            i = data_end + (chunk_len & 1);
+        }
+    }
+    1
+}
+
+/// Applies an EXIF orientation (`1..=8`) to an `RgbaFrame` so portrait phone photos display upright.
+pub fn apply_exif_orientation(frame: RgbaFrame, orientation: u8) -> RgbaFrame {
+    if orientation <= 1 || orientation > 8 || frame.width == 0 || frame.height == 0 {
+        return frame;
+    }
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let (dst_w, dst_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let src_off = (y * w + x) * 4;
+            let dst_off = (ny * dst_w + nx) * 4;
+            out[dst_off..dst_off + 4].copy_from_slice(&frame.rgba[src_off..src_off + 4]);
+        }
+    }
+    RgbaFrame {
+        width: dst_w as u32,
+        height: dst_h as u32,
+        rgba: out,
+    }
+}
+
+/// Decoded photo bundle returned by `decode_photo_file_universal` / `decode_photo_bytes_universal`.
+#[derive(Debug, Clone)]
+pub struct DecodedPhotoFrame {
+    pub frame: RgbaFrame,
+    pub original_width: u32,
+    pub original_height: u32,
+    pub format_label: String,
+    pub exif_orientation: u8,
+}
+
+/// Pure-Rust decoder covering PNG, JPEG, WebP, BMP, GIF, TIFF, ICO, TGA, PNM, QOI, DDS, HDR, FF
+/// with automatic EXIF orientation correction and optional giant-image downscaling.
+pub fn decode_image_bytes_pure_rust(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_dim: u32,
+) -> PlatformResult<DecodedPhotoFrame> {
     let img = image::load_from_memory(bytes)
-        .map_err(|e| PlatformError::Image(format!("failed to decode image bytes: {e}")))?;
+        .map_err(|e| PlatformError::Image(format!("pure-Rust decode failed: {e}")))?;
     let rgba = img.to_rgba8();
-    RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())
+    let base = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())?;
+    let orientation = read_exif_orientation(bytes);
+    let oriented = apply_exif_orientation(base, orientation);
+    let orig_w = oriented.width;
+    let orig_h = oriented.height;
+    let safe_max = max_dim.max(256);
+    let frame = if orig_w > safe_max || orig_h > safe_max {
+        let scale = f64::from(safe_max) / f64::from(orig_w.max(orig_h));
+        let tw = ((f64::from(orig_w) * scale).round() as u32).max(1);
+        let th = ((f64::from(orig_h) * scale).round() as u32).max(1);
+        resize_rgba_bilinear_platform(&oriented, tw, th)
+    } else {
+        oriented
+    };
+    let path_hint = ext_hint.map(|e| PathBuf::from(format!("file.{}", e.trim_start_matches('.'))));
+    let format_label = detect_photo_format_label(bytes, path_hint.as_deref());
+    Ok(DecodedPhotoFrame {
+        frame,
+        original_width: orig_w,
+        original_height: orig_h,
+        format_label,
+        exif_orientation: orientation,
+    })
+}
+
+/// Composites an RGBA frame onto opaque white RGB8 so JPEG/BMP outputs never suffer dark alpha fringes.
+fn rgba_to_white_composited_rgb(frame: &RgbaFrame) -> Vec<u8> {
+    let px_count = (frame.width as usize).saturating_mul(frame.height as usize);
+    let mut rgb = Vec::with_capacity(px_count * 3);
+    for px in frame.rgba.as_chunks::<4>().0.iter().take(px_count) {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        } else {
+            let inv = 255 - a;
+            rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
+            rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
+        }
+    }
+    rgb
+}
+
+/// Encodes an `RgbaFrame` into any Photo Editor export format (PNG, JPEG, WebP, BMP, TIFF, ICO, PDF).
+pub fn encode_photo_bytes(
+    frame: &RgbaFrame,
+    format: PhotoExportFormat,
+    quality: u8,
+) -> PlatformResult<Vec<u8>> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(PlatformError::Image("invalid photo dimensions for export".to_string()));
+    }
+    match format {
+        PhotoExportFormat::Png => encode_rgba_image(frame, ImageExportFormat::Png, quality),
+        PhotoExportFormat::Jpeg => {
+            let rgb = rgba_to_white_composited_rgb(frame);
+            let mut out = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(50, 100));
+            encoder
+                .encode(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8)
+                .map_err(|e| PlatformError::Image(format!("JPEG encode failed: {e}")))?;
+            Ok(out)
+        }
+        PhotoExportFormat::Webp => encode_rgba_image(frame, ImageExportFormat::Webp, quality),
+        PhotoExportFormat::Bmp => {
+            let rgb = rgba_to_white_composited_rgb(frame);
+            let rgb_img = image::RgbImage::from_raw(frame.width, frame.height, rgb)
+                .ok_or_else(|| PlatformError::Image("invalid RGB dimensions for BMP".to_string()))?;
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(rgb_img)
+                .write_to(&mut out, ImageFormat::Bmp)
+                .map_err(|e| PlatformError::Image(format!("BMP encode failed: {e}")))?;
+            Ok(out.into_inner())
+        }
+        PhotoExportFormat::Tiff => {
+            let rgba_img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+                .ok_or_else(|| PlatformError::Image("invalid RGBA dimensions for TIFF".to_string()))?;
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut out, ImageFormat::Tiff)
+                .map_err(|e| PlatformError::Image(format!("TIFF encode failed: {e}")))?;
+            Ok(out.into_inner())
+        }
+        PhotoExportFormat::Ico => {
+            let icon_frame = if frame.width > 256 || frame.height > 256 {
+                let scale = 256.0 / f64::from(frame.width.max(frame.height));
+                let tw = ((f64::from(frame.width) * scale).round() as u32).clamp(1, 256);
+                let th = ((f64::from(frame.height) * scale).round() as u32).clamp(1, 256);
+                resize_rgba_bilinear_platform(frame, tw, th)
+            } else {
+                frame.clone()
+            };
+            let rgba_img =
+                RgbaImage::from_raw(icon_frame.width, icon_frame.height, icon_frame.rgba)
+                    .ok_or_else(|| {
+                        PlatformError::Image("invalid RGBA dimensions for ICO".to_string())
+                    })?;
+            let mut out = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(rgba_img)
+                .write_to(&mut out, ImageFormat::Ico)
+                .map_err(|e| PlatformError::Image(format!("ICO encode failed: {e}")))?;
+            Ok(out.into_inner())
+        }
+        PhotoExportFormat::Pdf => {
+            let opts = PdfExportOptions {
+                page_size_mode: PdfPageSizeMode::FitImage,
+                margin_pt: 0.0,
+                jpeg_quality: quality.clamp(60, 98),
+            };
+            encode_rgba_frames_to_pdf(&[(frame.width, frame.height, frame.rgba.clone())], &opts)
+                .map_err(PlatformError::Image)
+        }
+    }
 }
 
 /// Samples a single pixel from an `RgbaFrame` and computes HEX, RGB, and HSL strings.

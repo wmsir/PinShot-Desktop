@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PinShot",
   "mainBinaryName": "PinShot",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "identifier": "cn.fwpt.pinshot.desktop",
   "build": {
     "beforeDevCommand": {
@@ -54,6 +54,34 @@
       "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "png",
+          "jpg",
+          "jpeg",
+          "jpe",
+          "jfif",
+          "webp",
+          "bmp",
+          "gif",
+          "tif",
+          "tiff",
+          "ico",
+          "heic",
+          "heif",
+          "avif",
+          "svg",
+          "tga",
+          "qoi",
+          "psd",
+          "dng"
+        ],
+        "name": "PinShot Photo",
+        "description": "瞬贴 PinShot 照片与图片文件",
+        "role": "Editor"
+      }
     ],
     "windows": {
       "webviewInstallMode": {

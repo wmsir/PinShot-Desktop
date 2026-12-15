@@ -8,7 +8,8 @@ use pinshot_core::{
     AppSettings, CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
     ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
     FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
-    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PinGroupInfo,
+    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PhotoEditorSession,
+    PinGroupInfo,
     PinWindowMeta, PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData,
     RecordingConfig, RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus,
     SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord, TrialStatus,
@@ -751,6 +752,7 @@ pub struct AppState {
     pub active_ocr: Mutex<Option<OcrResultData>>,
     pub active_qr: Mutex<Option<QrScanResultData>>,
     pub active_video_export: Mutex<Option<VideoExportSession>>,
+    pub active_photo_editor: Mutex<Option<PhotoEditorSession>>,
     pub active_paywall_trigger: Mutex<Option<ProFeatureKey>>,
     pub recording_state: Mutex<RecordingState>,
     pub last_recording_config: Mutex<Option<RecordingConfig>>,
@@ -972,6 +974,7 @@ impl AppState {
             active_ocr: Mutex::new(None),
             active_qr: Mutex::new(None),
             active_video_export: Mutex::new(None),
+            active_photo_editor: Mutex::new(None),
             active_paywall_trigger: Mutex::new(None),
             recording_state: Mutex::new(RecordingState::default()),
             last_recording_config: Mutex::new(None),
@@ -1201,6 +1204,13 @@ impl AppState {
             .active_video_export
             .lock()
             .is_ok_and(|vid| vid.as_ref().is_some_and(|v| v.cover_frame_id == fid))
+        {
+            return false;
+        }
+        if self
+            .active_photo_editor
+            .lock()
+            .is_ok_and(|ph| ph.as_ref().is_some_and(|p| p.frame_id == fid))
         {
             return false;
         }

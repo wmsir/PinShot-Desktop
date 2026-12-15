@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.9.1';
+export const APP_VERSION = '1.10.0';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -2033,4 +2033,83 @@ export interface FwptFeedbackTicket {
 export interface FwptFeedbackMineResponse {
   items: FwptFeedbackTicket[];
   unread_count: number;
+}
+
+// ---------- Universal Photo Editor Studio DTOs ----------
+
+export type PhotoExportFormat = 'png' | 'jpeg' | 'webp' | 'bmp' | 'tiff' | 'ico' | 'pdf';
+
+export const SUPPORTED_PHOTO_EXTENSIONS: readonly string[] = [
+  'png',
+  'jpg',
+  'jpeg',
+  'jpe',
+  'jfif',
+  'webp',
+  'bmp',
+  'dib',
+  'gif',
+  'tif',
+  'tiff',
+  'ico',
+  'cur',
+  'heic',
+  'heif',
+  'hif',
+  'avif',
+  'svg',
+  'tga',
+  'pnm',
+  'ppm',
+  'pgm',
+  'pbm',
+  'pam',
+  'qoi',
+  'dds',
+  'hdr',
+  'ff',
+  'psd',
+  'dng',
+  'cr2',
+  'cr3',
+  'nef',
+  'nrw',
+  'arw',
+  'raf',
+  'orf',
+  'rw2',
+  'pef',
+  'srw',
+  'jxr',
+  'wdp',
+  'hdp',
+  'jp2',
+  'j2k',
+  'exr',
+  'icns',
+];
+
+export interface PhotoSiblingEntry {
+  path: string;
+  fileName: string;
+  formatLabel: string;
+}
+
+export interface PhotoEditorSession {
+  sessionId: string;
+  frameId: string;
+  sourcePath: string | null;
+  fileName: string;
+  formatLabel: string;
+  width: number;
+  height: number;
+  originalWidth: number;
+  originalHeight: number;
+  fileSizeBytes: number;
+  exifOrientation: number;
+  canOverwriteOriginal: boolean;
+  svgDataUrl: string | null;
+  siblings: PhotoSiblingEntry[];
+  currentSiblingIndex: number;
+  openedAt: number;
 }

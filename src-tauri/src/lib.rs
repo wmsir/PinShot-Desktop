@@ -256,16 +256,7 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                         .unwrap_or_default();
                     match rec_mode {
                         RecordingMode::Fullscreen => {
-                            report_hotkey_failure(
-                                &app_owned,
-                                "录屏未能启动",
-                                commands::media::start_screen_recording(
-                                    app_owned.clone(),
-                                    state,
-                                    None,
-                                )
-                                .await,
-                            );
+                            open_recording_confirmation_dialog(&app_owned, "display").await;
                         }
                         RecordingMode::Region => {
                             report_hotkey_failure(
@@ -420,6 +411,41 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
     });
 }
 
+/// Opens the main Studio Recorder confirmation modal for fullscreen/window recording so EVERY
+/// video recording requires explicit user confirmation instead of starting silently without a prompt.
+async fn open_recording_confirmation_dialog(app: &AppHandle, target_kind: &str) {
+    let state = app.state::<AppState>();
+    let consented = state
+        .privacy_consent
+        .lock()
+        .map(|c| c.accepted)
+        .unwrap_or(false);
+    if !consented {
+        windows::show_main_window(app);
+        return;
+    }
+    if commands::media::ensure_pro_or_paywall_async(
+        app,
+        &state,
+        pinshot_core::ProFeatureKey::ScreenRecord,
+        "高清录屏",
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    windows::show_main_window(app);
+    if let Some(win) = app.get_webview_window(windows::WINDOW_MAIN) {
+        windows::focus_window_foreground(&win);
+    }
+    let _ = app.emit_to(
+        windows::WINDOW_MAIN,
+        "open-studio-recorder",
+        serde_json::json!({ "targetKind": target_kind }),
+    );
+}
+
 fn dispatch_record_direct(app: &AppHandle, region: bool) {
     let app_owned = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -443,15 +469,157 @@ fn dispatch_record_direct(app: &AppHandle, region: bool) {
             return;
         }
         if region {
-            let _ = commands::capture::start_capture(
-                app_owned.clone(),
-                state,
-                Some(CaptureMode::RecordRegion),
-                None,
-            )
-            .await;
+            report_hotkey_failure(
+                &app_owned,
+                "区域录屏未能启动",
+                commands::capture::start_capture(
+                    app_owned.clone(),
+                    state,
+                    Some(CaptureMode::RecordRegion),
+                    None,
+                )
+                .await,
+            );
         } else {
-            let _ = commands::media::start_screen_recording(app_owned.clone(), state, None).await;
+            open_recording_confirmation_dialog(&app_owned, "display").await;
+        }
+    });
+}
+
+fn dispatch_native_recording_border_action(
+    app: AppHandle,
+    action: pinshot_platform::NativeRecordingBorderAction,
+) {
+    use pinshot_platform::NativeRecordingBorderAction as Act;
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let has_video = state.video_recorder.lock().is_ok_and(|g| g.is_some());
+        let has_gif = state.gif_recorder.lock().is_ok_and(|g| g.is_some());
+        let has_scroll = state.scroll_session.lock().is_ok_and(|g| g.is_some());
+
+        if has_video {
+            match action {
+                Act::Stop => {
+                    let _ = commands::media::stop_screen_recording(app.clone(), state).await;
+                }
+                Act::TogglePause => {
+                    let paused = state
+                        .video_recorder
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|r| r.is_paused()))
+                        .unwrap_or(false);
+                    let _ = commands::media::pause_or_resume_recording(app.clone(), state, !paused);
+                    let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
+                }
+                Act::Restart => {
+                    let _ = commands::media::restart_screen_recording(app.clone(), state).await;
+                }
+                Act::AddMarker => {
+                    let _ = commands::media::add_recording_marker(app.clone(), state, None);
+                }
+                Act::ToggleMicMute => {
+                    let muted = state
+                        .video_recorder
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|r| r.is_mic_muted()))
+                        .unwrap_or(false);
+                    let _ = commands::media::set_recording_mic_muted(app.clone(), state, !muted);
+                }
+                Act::ToggleControlBar => {
+                    let bar_vis = app
+                        .get_webview_window(windows::WINDOW_RECORDER_BAR)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if bar_vis {
+                        let _ = commands::media::hide_recorder_bar(app.clone());
+                    } else {
+                        let _ = commands::media::show_recorder_bar(app.clone(), state);
+                    }
+                }
+                Act::ToggleCameraBubble => {
+                    let is_open = state
+                        .camera_bubble_config
+                        .lock()
+                        .map(|c| c.enabled)
+                        .unwrap_or(false);
+                    if is_open {
+                        let _ = commands::media::close_camera_bubble(app.clone(), state);
+                    } else {
+                        let _ = commands::media::open_camera_bubble(app.clone(), state, None).await;
+                    }
+                }
+                Act::ToggleTeleprompter => {
+                    let _ = windows::toggle_teleprompter_window(&app);
+                }
+                Act::Cancel => {
+                    let _ = commands::media::cancel_screen_recording(app.clone(), state).await;
+                }
+            }
+            return;
+        }
+
+        if has_gif {
+            match action {
+                Act::Stop => {
+                    let auto_save = state
+                        .settings
+                        .lock()
+                        .map(|s| s.auto_save_to_download_dir)
+                        .unwrap_or(false);
+                    if auto_save {
+                        let _ = commands::media::stop_gif_recording(app.clone(), state, None).await;
+                    } else {
+                        let _ = windows::open_gif_bar(&app);
+                        let _ = app.emit("gif-bar-request-stop", true);
+                    }
+                }
+                Act::TogglePause => {
+                    let paused = state
+                        .gif_recorder
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|r| r.is_paused()))
+                        .unwrap_or(false);
+                    let _ = commands::media::set_gif_recording_paused(app.clone(), state, !paused);
+                    let _ = app.emit(&format!("{}-updated", windows::WINDOW_GIF_BAR), true);
+                }
+                Act::ToggleControlBar => {
+                    let bar_vis = app
+                        .get_webview_window(windows::WINDOW_GIF_BAR)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if bar_vis {
+                        windows::hide_gif_bar_window(&app);
+                    } else {
+                        let _ = windows::open_gif_bar(&app);
+                    }
+                }
+                Act::Cancel => {
+                    let _ = commands::media::cancel_gif_recording(app.clone(), state).await;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if has_scroll {
+            match action {
+                Act::Stop => {
+                    let _ = commands::media::finish_scroll_capture(
+                        app.clone(),
+                        state,
+                        "copy".to_string(),
+                        None,
+                    )
+                    .await;
+                }
+                Act::Cancel => {
+                    let _ = commands::media::cancel_scroll_capture(app.clone(), state).await;
+                }
+                _ => {}
+            }
         }
     });
 }
@@ -1208,11 +1376,43 @@ fn build_pinshot_protocol_response(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+/// Extracts the first supported local photo file path from CLI arguments or OS "Open With" argv.
+fn extract_first_photo_arg(args: &[String], cwd: Option<&str>) -> Option<String> {
+    for raw in args {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let normalized = commands::capture::normalize_local_image_path(trimmed);
+        let direct = std::path::PathBuf::from(&normalized);
+        if direct.is_file() && pinshot_platform::is_supported_photo_path(&direct) {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        if let Some(base) = cwd.filter(|s| !s.trim().is_empty()) {
+            let joined = std::path::Path::new(base).join(&normalized);
+            if joined.is_file() && pinshot_platform::is_supported_photo_path(&joined) {
+                return Some(joined.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         // Single-instance plugin MUST be registered FIRST in Tauri v2.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let cli_args: Vec<String> = argv.into_iter().skip(1).collect();
+            if let Some(photo_path) = extract_first_photo_arg(&cli_args, Some(&cwd)) {
+                let app_open = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ =
+                        commands::photo::open_photo_file_in_editor_internal(&app_open, photo_path)
+                            .await;
+                });
+                return;
+            }
             windows::show_main_window(app);
             let _ = app.emit("single-instance-focus", true);
         }))
@@ -1294,6 +1494,12 @@ pub fn run() {
             app.manage(state);
 
             let _ = setup_system_tray(app.handle());
+            let border_action_app = app.handle().clone();
+            pinshot_platform::set_native_recording_border_menu_handler(std::sync::Arc::new(
+                move |action| {
+                    dispatch_native_recording_border_action(border_action_app.clone(), action);
+                },
+            ));
             app.on_menu_event(|handle, event| {
                 commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
             });
@@ -1322,7 +1528,18 @@ pub fn run() {
                 let managed = app.state::<AppState>();
                 let _ = managed.ensure_auto_trial_if_eligible();
                 let _ = apply_registered_hotkeys(app.handle(), &managed);
-                if std::env::args().any(|arg| arg == "--minimized") {
+                let startup_args: Vec<String> = std::env::args().skip(1).collect();
+                if let Some(photo_path) = extract_first_photo_arg(&startup_args, None) {
+                    let app_open = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                        let _ = commands::photo::open_photo_file_in_editor_internal(
+                            &app_open,
+                            photo_path,
+                        )
+                        .await;
+                    });
+                } else if std::env::args().any(|arg| arg == "--minimized") {
                     windows::hide_main_window(app.handle());
                 }
             }
@@ -1411,6 +1628,17 @@ pub fn run() {
                         if let Ok(mut cfg) = st.camera_bubble_config.lock() {
                             cfg.enabled = false;
                             let _ = app.emit("camera-bubble-updated", &*cfg);
+                        }
+                    }
+                } else if label == windows::WINDOW_PHOTO_EDITOR {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let prev = state
+                            .active_photo_editor
+                            .lock()
+                            .ok()
+                            .and_then(|mut active| active.take().map(|p| p.frame_id));
+                        if let Some(fid) = prev {
+                            let _ = state.release_frame_if_unreferenced(&fid);
                         }
                     }
                 } else if label == windows::WINDOW_SOP_BAR {
@@ -1512,6 +1740,17 @@ pub fn run() {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
                     }
+                } else if label == windows::WINDOW_PHOTO_EDITOR {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let prev = state
+                            .active_photo_editor
+                            .lock()
+                            .ok()
+                            .and_then(|mut active| active.take().map(|p| p.frame_id));
+                        if let Some(fid) = prev {
+                            let _ = state.release_frame_if_unreferenced(&fid);
+                        }
+                    }
                 } else if label == windows::WINDOW_SOP_BAR {
                     if let Some(state) = app.try_state::<AppState>() {
                         commands::sop::abort_sop_recorder_nonblocking(app, &state);
@@ -1598,6 +1837,16 @@ pub fn run() {
             commands::clipboard::clear_privacy_vault,
             commands::clipboard::anonymize_text_with_vault,
             commands::clipboard::restore_text_with_vault,
+            // Photo Editor Studio (Universal Photo Open, EXIF, Multi-Format Export & Distribution)
+            commands::photo::open_photo_in_editor,
+            commands::photo::open_frame_in_photo_editor,
+            commands::photo::open_history_item_in_photo_editor,
+            commands::photo::get_active_photo_editor_session,
+            commands::photo::close_photo_editor,
+            commands::photo::save_edited_photo_binary,
+            commands::photo::copy_edited_photo_binary,
+            commands::photo::pin_edited_photo_binary,
+            commands::photo::upload_edited_photo_binary,
             // Media (Scroll, GIF, Native Hardware Recording, Video Studio, Optional FFmpeg Plugin)
             commands::media::start_scroll_capture,
             commands::media::get_scroll_progress,
@@ -1782,8 +2031,27 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building 瞬贴 PinShot Desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Opened { urls } => {
+                for url in urls {
+                    if let Ok(path) = url.to_file_path() {
+                        if path.is_file() && pinshot_platform::is_supported_photo_path(&path) {
+                            let app_open = app.clone();
+                            let path_str = path.to_string_lossy().into_owned();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = commands::photo::open_photo_file_in_editor_internal(
+                                    &app_open,
+                                    path_str,
+                                )
+                                .await;
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            tauri::RunEvent::Exit => {
                 pinshot_platform::destroy_native_recording_border();
                 let _ = pinshot_platform::release_split_dock_work_area();
                 let _ = pinshot_platform::restore_fitted_external_window();
@@ -1792,6 +2060,7 @@ pub fn run() {
                     st.flush_pending_persistence();
                 }
             }
+            _ => {}
         });
 }
 

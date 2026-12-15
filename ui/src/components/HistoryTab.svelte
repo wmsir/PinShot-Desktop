@@ -30,6 +30,7 @@
     onAddToShelf?: (item: CaptureHistoryItem) => void;
     onOpenVideoStudio: (item: CaptureHistoryItem) => void;
     onReAnnotateItem: (item: CaptureHistoryItem) => void;
+    onEditPhotoItem?: (item: CaptureHistoryItem) => void;
     onDeleteItem: (item: CaptureHistoryItem) => void;
     onClearAll: () => void;
     onMultiStitch: (itemIds: string[], direction: MultiStitchDirection, gapPx: number) => void;
@@ -65,6 +66,7 @@
     onAddToShelf,
     onOpenVideoStudio,
     onReAnnotateItem,
+    onEditPhotoItem,
     onDeleteItem,
     onClearAll,
     onMultiStitch,
@@ -833,6 +835,17 @@
                   >
                     标注
                   </button>
+                  {#if onEditPhotoItem}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      title="在全格式照片编辑工作台中调色、裁剪、滤镜与导出"
+                      aria-label={`在照片编辑器中精修 ${item.title}`}
+                      onclick={() => onEditPhotoItem(item)}
+                    >
+                      精修
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="btn btn-sm btn-secondary"

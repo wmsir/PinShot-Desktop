@@ -17,7 +17,7 @@ tauri-build = { version = "2", features = [] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff", "ico", "tga", "pnm", "qoi", "dds", "hdr", "ff"] }
 pinshot-core = { path = "../crates/pinshot-core" }
 pinshot-media = { path = "../crates/pinshot-media" }
 pinshot-platform = { path = "../crates/pinshot-platform" }
