@@ -13,6 +13,10 @@
     checkForUpdates,
     claimLicenseCodeToAccount,
     clearAllHistory,
+    exportHistoryItemsToFolder,
+    renameHistoryItem,
+    revealHistoryItemInFolder,
+    toggleHistoryItemStarred,
     clearAllPinClickThrough,
     clearClipboardEntries,
     clearClipboardQueue,
@@ -3121,9 +3125,56 @@
           notify('已删除记录');
         }}
         onClearAll={async () => {
-          const n = await clearAllHistory();
-          history = [];
-          notify(`已清理 ${n} 条历史记录`);
+          try {
+            const n = await clearAllHistory();
+            history = await listHistory();
+            const kept = history.length;
+            notify(kept > 0 ? `已清理 ${n} 条历史记录，保留 ${kept} 条收藏` : `已清理 ${n} 条历史记录`);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onToggleStar={async (item) => {
+          try {
+            const updated = await toggleHistoryItemStarred(item.id, !item.starred);
+            history = history.map((h) => (h.id === updated.id ? updated : h));
+            notify(updated.starred ? '已收藏，自动清理和清空历史都会保留它' : '已取消收藏');
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onRenameItem={async (item, title) => {
+          try {
+            const updated = await renameHistoryItem(item.id, title);
+            history = history.map((h) => (h.id === updated.id ? updated : h));
+            return true;
+          } catch (err) {
+            notify(`重命名失败：${errText(err)}`);
+            return false;
+          }
+        }}
+        onRevealItem={async (item) => {
+          try {
+            await revealHistoryItemInFolder(item.id);
+          } catch (err) {
+            notify(errText(err));
+          }
+        }}
+        onExportItems={async (ids) => {
+          const dir = await handlePickStorageDirectory('选择导出文件夹');
+          if (!dir) return false;
+          try {
+            const res = await exportHistoryItemsToFolder(ids, dir);
+            notify(
+              res.failed > 0
+                ? `已导出 ${res.exported} 个文件，${res.failed} 个原文件已不存在`
+                : `已导出 ${res.exported} 个文件到 ${res.targetDir}`
+            );
+            return true;
+          } catch (err) {
+            notify(`导出失败：${errText(err)}`);
+            return false;
+          }
         }}
         onMultiStitch={handleMultiStitch}
         onExportPdf={handleExportPdf}

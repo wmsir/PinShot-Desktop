@@ -749,6 +749,7 @@ pub async fn stop_gif_recording(
                 ocr_full_text: String::new(),
                 ocr_indexed: false,
                 thumbnail_path: None,
+                starred: false,
             };
             st.record_history_item(item);
         }
@@ -1250,6 +1251,7 @@ pub async fn stop_screen_recording(
                 } else {
                     Some(cover_path_str.clone())
                 },
+                starred: false,
             };
             st.record_history_item(hist);
         }
@@ -1760,6 +1762,7 @@ pub async fn extract_video_sop_frames(
                     ocr_full_text: String::new(),
                     ocr_indexed: false,
                     thumbnail_path: None,
+                    starred: false,
                 };
                 st.record_history_item(item.clone());
                 items.push(item);
@@ -1876,6 +1879,7 @@ pub async fn convert_active_video_to_gif(
                 ocr_full_text: String::new(),
                 ocr_indexed: false,
                 thumbnail_path: None,
+                starred: false,
             });
         }
 
@@ -1950,6 +1954,7 @@ pub async fn convert_video_segment_to_gif(
                 ocr_full_text: String::new(),
                 ocr_indexed: false,
                 thumbnail_path: None,
+                starred: false,
             });
         }
 

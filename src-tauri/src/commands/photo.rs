@@ -456,6 +456,7 @@ pub async fn save_edited_photo_binary(
                 ocr_full_text: String::new(),
                 ocr_indexed: false,
                 thumbnail_path: None,
+                starred: false,
             });
         }
 
@@ -635,6 +636,7 @@ pub async fn upload_edited_photo_binary(
                     ocr_full_text: String::new(),
                     ocr_indexed: false,
                     thumbnail_path: None,
+                    starred: false,
                 });
             }
         }

@@ -1336,6 +1336,7 @@ impl AppState {
                 std::mem::take(&mut *guard).into_iter().partition(|item| {
                     item.created_at > 0
                         && item.created_at < cutoff
+                        && !item.starred
                         && !matches!(
                             item.kind,
                             CaptureHistoryKind::Recording | CaptureHistoryKind::Gif
@@ -1731,15 +1732,18 @@ impl AppState {
         let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(0, item);
         while guard.len() > MAX_HISTORY_ITEMS {
-            if let Some(removed) = guard.pop() {
-                if !removed.file_path.is_empty() {
-                    let _ = fs::remove_file(&removed.file_path);
-                }
-                if let Some(thumb) = &removed.thumbnail_path {
-                    let _ = fs::remove_file(thumb);
-                }
-                self.remove_cached_thumbnail(&removed.id);
+            // Drop the oldest record that is not starred; starred ones are only removed by hand.
+            let Some(oldest_unstarred) = guard.iter().rposition(|h| !h.starred) else {
+                break;
+            };
+            let removed = guard.remove(oldest_unstarred);
+            if !removed.file_path.is_empty() {
+                let _ = fs::remove_file(&removed.file_path);
             }
+            if let Some(thumb) = &removed.thumbnail_path {
+                let _ = fs::remove_file(thumb);
+            }
+            self.remove_cached_thumbnail(&removed.id);
         }
         self.persist_history();
     }
@@ -1793,6 +1797,7 @@ impl AppState {
             ocr_full_text,
             ocr_indexed,
             thumbnail_path: None,
+            starred: false,
         };
         self.record_history_item(item.clone());
         Some(item)

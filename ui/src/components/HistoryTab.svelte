@@ -46,6 +46,10 @@
     onCompareItems?: (selected: CaptureHistoryItem[]) => void;
     pendingSopGuide?: { title: string; historyIds: string[]; nonce: number } | null;
     onOpenProTab?: () => void;
+    onToggleStar?: (item: CaptureHistoryItem) => void;
+    onRenameItem?: (item: CaptureHistoryItem, title: string) => Promise<boolean> | void;
+    onRevealItem?: (item: CaptureHistoryItem) => void;
+    onExportItems?: (itemIds: string[]) => Promise<boolean> | void;
     frameUrl: (frameId: string) => string;
   }
 
@@ -79,10 +83,14 @@
     onCompareItems,
     pendingSopGuide = null,
     onOpenProTab,
+    onToggleStar,
+    onRenameItem,
+    onRevealItem,
+    onExportItems,
     frameUrl,
   }: Props = $props();
 
-  type FilterKind = 'all' | CaptureHistoryKind;
+  type FilterKind = 'all' | 'starred' | CaptureHistoryKind;
 
   interface GuideStepDraft {
     historyId: string;
@@ -100,6 +108,7 @@
 
   const FILTERS: Array<{ id: FilterKind; label: string }> = [
     { id: 'all', label: '全部' },
+    { id: 'starred', label: '★ 收藏' },
     { id: 'screenshot', label: '截图' },
     { id: 'long_screenshot', label: '长截图' },
     { id: 'gif', label: 'GIF 动图' },
@@ -192,7 +201,8 @@
     const seq = ++searchSeq;
     searching = true;
     searchTimer = setTimeout(() => {
-      const kindArg: CaptureHistoryKind | null = filter === 'all' ? null : filter;
+      const kindArg: CaptureHistoryKind | null =
+        filter === 'all' || filter === 'starred' ? null : filter;
       void onSearchHistory(q, kindArg)
         .then((hits) => {
           if (seq === searchSeq) {
@@ -258,15 +268,21 @@
   const displayEntries = $derived.by<Array<{ item: CaptureHistoryItem; snippet: string }>>(() => {
     const q = keyword.trim();
     if (q.length > 0 && remoteHits !== null) {
-      return remoteHits.map((hit) => ({
-        item: hit.item,
-        snippet: hit.snippet || hit.item.ocrPreview || '',
-      }));
+      return remoteHits
+        .filter((hit) => activeFilter !== 'starred' || Boolean(hit.item.starred))
+        .map((hit) => ({
+          item: hit.item,
+          snippet: hit.snippet || hit.item.ocrPreview || '',
+        }));
     }
     const kw = q.toLowerCase();
     return items
       .filter((item) => {
-        if (activeFilter !== 'all' && item.kind !== activeFilter) return false;
+        if (activeFilter === 'starred') {
+          if (!item.starred) return false;
+        } else if (activeFilter !== 'all' && item.kind !== activeFilter) {
+          return false;
+        }
         if (kw.length > 0) {
           const ocrPart = isPro ? `${item.ocrPreview} ${item.ocrFullText ?? ''}` : '';
           const hay = `${item.title} ${item.filePath} ${ocrPart}`.toLowerCase();
@@ -419,6 +435,63 @@
     }
   }
 
+  // Inline rename: click the title, Enter or leaving the field saves, Esc cancels.
+  let renamingId = $state<string | null>(null);
+  let renameDraft = $state('');
+  let renameSaving = false;
+
+  function startRename(item: CaptureHistoryItem): void {
+    if (!onRenameItem) return;
+    renamingId = item.id;
+    renameDraft = item.title;
+  }
+
+  async function commitRename(item: CaptureHistoryItem): Promise<void> {
+    if (renamingId !== item.id || renameSaving) return;
+    const next = renameDraft.trim();
+    if (!next || next === item.title || !onRenameItem) {
+      renamingId = null;
+      return;
+    }
+    renameSaving = true;
+    try {
+      const ok = await onRenameItem(item, next);
+      if (ok !== false) renamingId = null;
+    } finally {
+      renameSaving = false;
+    }
+  }
+
+  function handleRenameKeyDown(e: KeyboardEvent, item: CaptureHistoryItem): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void commitRename(item);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      renamingId = null;
+    }
+  }
+
+  function focusOnMount(node: HTMLInputElement): void {
+    requestAnimationFrame(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
+  async function runExportToFolder(): Promise<void> {
+    if (!onExportItems || selectedIds.length < 1) return;
+    const ok = await onExportItems([...selectedIds]);
+    if (ok !== false) {
+      stitchMode = false;
+      selectedIds = [];
+    }
+  }
+
+  const starredCount = $derived(items.filter((it) => it.starred).length);
+
   function formatTime(ms: number): string {
     if (!ms) return '';
     const d = new Date(ms);
@@ -515,12 +588,12 @@
           type="button"
           class="btn btn-danger"
           aria-label={clearArmed
-            ? `再次点击确认删除全部 ${items.length} 条历史记录及其文件`
-            : '清空全部本地历史记录与缓存'}
-          title="会删除全部截图与录屏文件，需再次点击确认"
+            ? `再次点击确认删除 ${items.length - starredCount} 条未收藏的历史记录及其文件`
+            : '清空未收藏的本地历史记录与缓存'}
+          title="会删除未收藏的截图与录屏文件（已收藏的保留），需再次点击确认"
           onclick={handleClearClick}
         >
-          {clearArmed ? `确认删除 ${items.length} 条？` : '清空历史'}
+          {clearArmed ? `确认删除 ${items.length - starredCount} 条？` : '清空历史'}
         </button>
       {/if}
     </div>
@@ -534,6 +607,18 @@
       </div>
 
       <div class="stitch-controls">
+        {#if onExportItems}
+          <button
+            type="button"
+            class="btn btn-soft"
+            disabled={selectedIds.length < 1}
+            title="把选中的图片按名称复制到你选择的文件夹"
+            aria-label="将选中的历史截图导出到文件夹"
+            onclick={() => void runExportToFolder()}
+          >
+            📁 导出到文件夹 ({selectedIds.length})
+          </button>
+        {/if}
         {#if onCompareItems}
           <button
             type="button"
@@ -772,11 +857,47 @@
               {#if isImageKind(item.kind) && item.ocrIndexed}
                 <span class="indexed-pill" title="已建立本地文字搜索索引">字</span>
               {/if}
+              {#if onToggleStar}
+                <button
+                  type="button"
+                  class="star-btn"
+                  class:on={item.starred}
+                  title={item.starred ? '取消收藏' : '收藏：自动清理、数量上限和清空历史都不会删除它'}
+                  aria-label={item.starred ? `取消收藏 ${item.title}` : `收藏 ${item.title}`}
+                  aria-pressed={Boolean(item.starred)}
+                  onclick={() => onToggleStar(item)}
+                >
+                  {item.starred ? '★' : '☆'}
+                </button>
+              {/if}
             </div>
           {/if}
 
           <div class="card-body">
-            <div class="card-title" title={item.title}>{item.title}</div>
+            {#if renamingId === item.id}
+              <input
+                class="card-title-input"
+                type="text"
+                maxlength="120"
+                bind:value={renameDraft}
+                aria-label={`重命名 ${item.title}`}
+                use:focusOnMount
+                onkeydown={(e) => handleRenameKeyDown(e, item)}
+                onblur={() => void commitRename(item)}
+              />
+            {:else if onRenameItem && !stitchMode}
+              <button
+                type="button"
+                class="card-title card-title-btn"
+                title={`${item.title}（点击重命名）`}
+                aria-label={`重命名 ${item.title}`}
+                onclick={() => startRename(item)}
+              >
+                {item.title}
+              </button>
+            {:else}
+              <div class="card-title" title={item.title}>{item.title}</div>
+            {/if}
             <div class="card-meta mono">
               <span>{item.width}×{item.height}</span>
               <span>{formatFileSize(item.fileSizeBytes)}</span>
@@ -895,6 +1016,18 @@
                     {uploadingId === item.id ? '上传中…' : '☁ 上传'}
                   </button>
                 {/if}
+              {/if}
+
+              {#if onRevealItem}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  title="在文件夹中显示这个文件"
+                  aria-label={`在文件夹中显示 ${item.title}`}
+                  onclick={() => onRevealItem(item)}
+                >
+                  📂 位置
+                </button>
               {/if}
 
               {#if onAddToShelf}
@@ -1439,6 +1572,56 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .card-title-btn {
+    display: block;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+    cursor: text;
+  }
+
+  .card-title-btn:hover {
+    text-decoration: underline dotted;
+  }
+
+  .card-title-input {
+    width: 100%;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--brand-primary);
+    background: var(--bg-card);
+    color: inherit;
+  }
+
+  .star-btn {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    width: 26px;
+    height: 26px;
+    border-radius: 99px;
+    border: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    background: rgba(15, 23, 42, 0.62);
+    color: #f8fafc;
+  }
+
+  .star-btn.on {
+    background: rgba(245, 158, 11, 0.95);
+    color: #ffffff;
   }
 
   .card-meta {

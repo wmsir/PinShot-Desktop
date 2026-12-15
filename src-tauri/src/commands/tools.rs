@@ -9,14 +9,15 @@ use crate::windows;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use pinshot_core::{
     decode_qr_from_rgba, detect_pii_in_ocr_blocks, encode_rgba_frames_to_pdf,
-    format_export_file_name, is_safe_http_url, match_history_item, render_beautified_rgba,
-    render_operation_guide_html, render_operation_guide_markdown, render_sop_steps_long_rgba,
-    sanitize_filename_segment, stitch_rgba_frames, BatchOcrIndexResult, BeautifyConfig,
-    CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData, GuideStepRenderInput,
-    HistorySearchHit, ImageUploadProvider, MultiStitchOptions, OcrEngineDownloadProgress,
-    OcrEngineMode, OcrEngineStatus, OcrResultData, OperationGuideFormat, OperationGuideRequest,
-    OperationGuideResult, PdfExportOptions, PdfPageSizeMode, PiiMatchItem, PinWindowMeta,
-    ProFeatureKey, QrScanResultData, RectArea, SopLongImageStep, APP_VERSION, MAX_PDF_PAGES,
+    format_export_file_name, is_safe_http_url, match_history_item, normalize_history_title,
+    render_beautified_rgba, render_operation_guide_html, render_operation_guide_markdown,
+    render_sop_steps_long_rgba, sanitize_filename_segment, stitch_rgba_frames, BatchOcrIndexResult,
+    BeautifyConfig, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
+    GuideStepRenderInput, HistoryExportResult, HistorySearchHit, ImageUploadProvider,
+    MultiStitchOptions, OcrEngineDownloadProgress, OcrEngineMode, OcrEngineStatus, OcrResultData,
+    OperationGuideFormat, OperationGuideRequest, OperationGuideResult, PdfExportOptions,
+    PdfPageSizeMode, PiiMatchItem, PinWindowMeta, ProFeatureKey, QrScanResultData, RectArea,
+    SopLongImageStep, APP_VERSION, MAX_PDF_PAGES,
 };
 use pinshot_platform::{
     check_permissions, copy_rgba_to_clipboard, copy_text_to_clipboard as platform_copy_text,
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 const MAX_PPOCR_ZIP_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1061,7 +1063,12 @@ pub async fn clear_all_history(app: AppHandle) -> Result<u32, String> {
                 .history
                 .lock()
                 .map_err(|_| "history lock poisoned".to_string())?;
-            let removed: Vec<CaptureHistoryItem> = guard.drain(..).collect();
+            // Starred records survive "clear history"; they are removed one by one on purpose.
+            let (removed, kept): (Vec<CaptureHistoryItem>, Vec<CaptureHistoryItem>) =
+                std::mem::take(&mut *guard)
+                    .into_iter()
+                    .partition(|item| !item.starred);
+            *guard = kept;
             st.persist_history();
             removed
         };
@@ -1077,6 +1084,159 @@ pub async fn clear_all_history(app: AppHandle) -> Result<u32, String> {
 
     let _ = app.emit("history-updated", true);
     Ok(count)
+}
+
+/// Updates one history record in place and returns its list view. Emits `history-updated` so
+/// every open window (dashboard, clipboard popup, split dock) refreshes.
+fn update_history_item<F>(
+    app: &AppHandle,
+    history_id: &str,
+    apply: F,
+) -> Result<CaptureHistoryItem, String>
+where
+    F: FnOnce(&mut CaptureHistoryItem),
+{
+    let st = app.state::<AppState>();
+    let updated = {
+        let mut guard = st
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        let item = guard
+            .iter_mut()
+            .find(|h| h.id == history_id)
+            .ok_or_else(|| "未找到目标历史记录".to_string())?;
+        apply(item);
+        let view = item.list_view();
+        st.persist_history();
+        view
+    };
+    let _ = app.emit("history-updated", true);
+    Ok(updated)
+}
+
+/// Stars or unstars a history record. Starred records are kept by auto-cleanup, the 1,000-item
+/// cap and "clear history". With `starred` omitted the current state is flipped.
+#[tauri::command]
+pub async fn toggle_history_item_starred(
+    app: AppHandle,
+    history_id: String,
+    starred: Option<bool>,
+) -> Result<CaptureHistoryItem, String> {
+    update_history_item(&app, &history_id, |item| {
+        item.starred = starred.unwrap_or(!item.starred);
+    })
+}
+
+/// Renames a history record (the title is what search and exported file names use).
+#[tauri::command]
+pub async fn rename_history_item(
+    app: AppHandle,
+    history_id: String,
+    title: String,
+) -> Result<CaptureHistoryItem, String> {
+    let clean = normalize_history_title(&title).ok_or_else(|| "名称不能为空".to_string())?;
+    update_history_item(&app, &history_id, |item| {
+        item.title = clean;
+    })
+}
+
+/// Opens the system file manager with the record's file selected.
+#[tauri::command]
+pub async fn reveal_history_item_in_folder(
+    app: AppHandle,
+    history_id: String,
+) -> Result<(), String> {
+    let path = {
+        let st = app.state::<AppState>();
+        let guard = st
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        guard
+            .iter()
+            .find(|h| h.id == history_id)
+            .map(|h| PathBuf::from(&h.file_path))
+            .ok_or_else(|| "未找到目标历史记录".to_string())?
+    };
+    if !path.is_file() {
+        return Err("文件已被移动或删除，无法在文件夹中显示".to_string());
+    }
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|e| format!("打开所在文件夹失败: {e}"))
+}
+
+/// Upper bound on files copied by one export, matching the multi-select limit in the UI.
+const MAX_HISTORY_EXPORT_ITEMS: usize = 200;
+
+/// Copies the selected history files into a folder the user picked, named after each record's
+/// title (unique names, nothing overwritten).
+#[tauri::command]
+pub async fn export_history_items_to_folder(
+    app: AppHandle,
+    history_ids: Vec<String>,
+    target_dir: String,
+) -> Result<HistoryExportResult, String> {
+    let dir = PathBuf::from(target_dir.trim());
+    if target_dir.trim().is_empty() || !dir.is_dir() {
+        return Err("请选择一个已存在的文件夹".to_string());
+    }
+    if history_ids.is_empty() {
+        return Err("请先选择要导出的记录".to_string());
+    }
+    let selected: Vec<CaptureHistoryItem> = {
+        let st = app.state::<AppState>();
+        let guard = st
+            .history
+            .lock()
+            .map_err(|_| "history lock poisoned".to_string())?;
+        history_ids
+            .iter()
+            .take(MAX_HISTORY_EXPORT_ITEMS)
+            .filter_map(|id| {
+                guard
+                    .iter()
+                    .find(|h| &h.id == id)
+                    .map(CaptureHistoryItem::list_view)
+            })
+            .collect()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut exported = 0u32;
+        let mut failed = 0u32;
+        for item in &selected {
+            let src = Path::new(&item.file_path);
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("png");
+            let stem = sanitize_filename_segment(&item.title);
+            let file_name = if stem.trim().is_empty() {
+                src.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("PinShot_{}.{ext}", item.id))
+            } else {
+                format!("{stem}.{ext}")
+            };
+            let dst = resolve_unique_file_path(&dir, &file_name);
+            if src.is_file() && fs::copy(src, &dst).is_ok() {
+                exported = exported.saturating_add(1);
+            } else {
+                let _ = fs::remove_file(&dst);
+                failed = failed.saturating_add(1);
+            }
+        }
+        HistoryExportResult {
+            exported,
+            failed,
+            target_dir: dir.to_string_lossy().into_owned(),
+        }
+    })
+    .await
+    .map_err(|e| format!("导出历史记录线程异常: {e}"))
 }
 
 #[tauri::command]

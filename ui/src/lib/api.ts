@@ -51,6 +51,7 @@ import {
   type FwptFeedbackMineResponse,
   type GifRecordingConfig,
   type GifRecordingState,
+  type HistoryExportResult,
   type HistorySearchHit,
   type HotkeyAction,
   type HotkeyBinding,
@@ -1179,6 +1180,34 @@ export async function deleteHistoryItem(historyId: string): Promise<void> {
 
 export async function clearAllHistory(): Promise<number> {
   return invoke<number>('clear_all_history');
+}
+
+export async function toggleHistoryItemStarred(
+  historyId: string,
+  starred?: boolean
+): Promise<CaptureHistoryItem> {
+  return invoke<CaptureHistoryItem>('toggle_history_item_starred', {
+    historyId,
+    starred: starred ?? null,
+  });
+}
+
+export async function renameHistoryItem(
+  historyId: string,
+  title: string
+): Promise<CaptureHistoryItem> {
+  return invoke<CaptureHistoryItem>('rename_history_item', { historyId, title });
+}
+
+export async function revealHistoryItemInFolder(historyId: string): Promise<void> {
+  await invoke<void>('reveal_history_item_in_folder', { historyId });
+}
+
+export async function exportHistoryItemsToFolder(
+  historyIds: string[],
+  targetDir: string
+): Promise<HistoryExportResult> {
+  return invoke<HistoryExportResult>('export_history_items_to_folder', { historyIds, targetDir });
 }
 
 export async function reEditHistoryItem(historyId: string): Promise<CaptureSessionData> {

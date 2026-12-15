@@ -2126,6 +2126,9 @@ pub struct CaptureHistoryItem {
     pub ocr_indexed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
+    /// Starred items are kept by auto-cleanup, the history size cap and "clear history".
+    #[serde(default)]
+    pub starred: bool,
 }
 
 impl CaptureHistoryItem {
@@ -2147,7 +2150,37 @@ impl CaptureHistoryItem {
             ocr_full_text: String::new(),
             ocr_indexed: self.ocr_indexed,
             thumbnail_path: self.thumbnail_path.clone(),
+            starred: self.starred,
         }
+    }
+}
+
+/// Result of copying selected history files into a folder the user picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryExportResult {
+    pub exported: u32,
+    pub failed: u32,
+    pub target_dir: String,
+}
+
+/// Longest title a history item can be renamed to (characters).
+pub const MAX_HISTORY_TITLE_CHARS: usize = 120;
+
+/// Cleans a user-typed history title: trims, collapses whitespace and line breaks, and caps the
+/// length. Returns `None` when nothing printable is left.
+pub fn normalize_history_title(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = collapsed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_HISTORY_TITLE_CHARS)
+        .collect();
+    let trimmed = capped.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -2330,7 +2363,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.10.1");
+        assert_eq!(APP_VERSION, "1.10.2");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -2838,6 +2871,7 @@ mod tests {
                 ocr_full_text: "完整文本内容：启动服务端并检查状态".to_string(),
                 ocr_indexed: true,
                 thumbnail_path: None,
+                starred: false,
             },
             score: 50,
             snippet: "…启动服务端并检查状态…".to_string(),
@@ -3126,6 +3160,27 @@ mod tests {
     }
 
     #[test]
+    fn history_title_is_trimmed_collapsed_and_capped() {
+        assert_eq!(
+            normalize_history_title("  登录页\n 报错   截图 "),
+            Some("登录页 报错 截图".to_string())
+        );
+        assert_eq!(normalize_history_title(" \t\n "), None);
+        let long = "字".repeat(500);
+        assert_eq!(
+            normalize_history_title(&long).map(|t| t.chars().count()),
+            Some(MAX_HISTORY_TITLE_CHARS)
+        );
+    }
+
+    #[test]
+    fn legacy_history_items_load_as_not_starred() {
+        let raw = r#"{"id":"h1","filePath":"/tmp/a.png","title":"t","kind":"screenshot","width":1,"height":1,"createdAt":1,"fileSizeBytes":1}"#;
+        let item: CaptureHistoryItem = serde_json::from_str(raw).expect("legacy history item");
+        assert!(!item.starred);
+    }
+
+    #[test]
     fn history_list_view_drops_only_ocr_full_text() {
         let item = CaptureHistoryItem {
             id: "hist_9".to_string(),
@@ -3141,6 +3196,7 @@ mod tests {
             ocr_full_text: "第一段……很长的全文".repeat(200),
             ocr_indexed: true,
             thumbnail_path: Some("/tmp/b.jpg".to_string()),
+            starred: false,
         };
         let view = item.list_view();
         assert!(view.ocr_full_text.is_empty());
