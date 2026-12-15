@@ -1631,7 +1631,7 @@ pub fn run() {
                         }
                     }
                 } else if label == windows::WINDOW_PHOTO_EDITOR {
-                    if let Some(state) = app.try_state::<AppState>() {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
                         let prev = state
                             .active_photo_editor
                             .lock()
@@ -1741,7 +1741,7 @@ pub fn run() {
                         }
                     }
                 } else if label == windows::WINDOW_PHOTO_EDITOR {
-                    if let Some(state) = app.try_state::<AppState>() {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
                         let prev = state
                             .active_photo_editor
                             .lock()

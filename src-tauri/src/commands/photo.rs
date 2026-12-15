@@ -257,10 +257,7 @@ pub async fn open_frame_in_photo_editor(
     let app_bg = app.clone();
     let frame = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        if let Some(f) = st.frames.lock().ok().and_then(|fs| fs.get(&fid)) {
-            return Ok(f);
-        }
-        st.load_history_frame(&fid)
+        st.load_frame_or_history(&fid)
             .map(|arc| (*arc).clone())
             .ok_or_else(|| "未找到对应的图像帧，可能已被清理".to_string())
     })
@@ -307,13 +304,14 @@ pub async fn open_history_item_in_photo_editor(
         .cloned()
         .ok_or_else(|| "未找到对应的历史记录".to_string())?;
     if !item.file_path.trim().is_empty() {
-        let resolved = state.resolve_media_path(&item.file_path);
-        if resolved.is_file() {
-            return open_photo_file_in_editor_internal(
-                &app,
-                resolved.to_string_lossy().into_owned(),
-            )
-            .await;
+        if let Some(resolved) = state.resolve_existing_media_path(&item.file_path, item.kind) {
+            if resolved.is_file() {
+                return open_photo_file_in_editor_internal(
+                    &app,
+                    resolved.to_string_lossy().into_owned(),
+                )
+                .await;
+            }
         }
     }
     open_frame_in_photo_editor(app, state, item.frame_id, Some(item.title)).await
@@ -525,8 +523,7 @@ pub async fn pin_edited_photo_binary(
     let app_chk = app.clone();
     let pin_allowed = tauri::async_runtime::spawn_blocking(move || {
         let st = app_chk.state::<AppState>();
-        let current = st.pins.lock().map(|p| p.len() as u32).unwrap_or(0);
-        st.is_pin_creation_allowed(current)
+        st.is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
     })
     .await
     .map_err(|e| format!("校验贴图额度线程异常: {e}"))?;
