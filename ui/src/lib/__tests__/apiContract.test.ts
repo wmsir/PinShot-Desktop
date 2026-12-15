@@ -240,6 +240,12 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('copy_edited_photo_binary');
     expect(invoked).toContain('pin_edited_photo_binary');
     expect(invoked).toContain('upload_edited_photo_binary');
+    // v1.10.2 History favorites, rename, reveal in folder, export to folder & atomic batch delete
+    expect(invoked).toContain('toggle_history_item_starred');
+    expect(invoked).toContain('rename_history_item');
+    expect(invoked).toContain('reveal_history_item_in_folder');
+    expect(invoked).toContain('export_history_items_to_folder');
+    expect(invoked).toContain('delete_history_items_batch');
   });
 
   it('provides exe-sibling default storage settings and built-in Cloud Drive / NAS presets', () => {

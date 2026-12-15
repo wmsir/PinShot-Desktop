@@ -1178,6 +1178,10 @@ export async function deleteHistoryItem(historyId: string): Promise<void> {
   await invoke<void>('delete_history_item', { historyId });
 }
 
+export async function deleteHistoryItemsBatch(historyIds: string[]): Promise<number> {
+  return invoke<number>('delete_history_items_batch', { historyIds });
+}
+
 export async function clearAllHistory(): Promise<number> {
   return invoke<number>('clear_all_history');
 }

@@ -317,4 +317,29 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(windowsRs).toContain('force_window_repaint');
     expect(windowsRs).toMatch(/if label == WINDOW_VIDEO_PREVIEW[\s\S]*?background_color\(HUD_DARK_BG\)/);
   });
+
+  it('guards v1.10.2 portable media path resolution, out-of-lock eviction, live search sync & batch history tools', () => {
+    const toolsRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/commands/tools.rs'), 'utf8');
+    const splitRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/commands/split.rs'), 'utf8');
+    const stateRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/state.rs'), 'utf8');
+    const historyTabSrc = readFileSync(resolve(__dirname, '../../components/HistoryTab.svelte'), 'utf8');
+
+    // Reveal, export, split compare, split dock, and file cleanup must all resolve portable media paths
+    expect(toolsRs).toMatch(/fn reveal_history_item_in_folder[\s\S]*?resolve_existing_media_path/);
+    expect(toolsRs).toMatch(/fn export_history_items_to_folder[\s\S]*?resolve_existing_media_path/);
+    expect(toolsRs).toContain('pub async fn delete_history_items_batch');
+    expect(splitRs).not.toContain('Path::new(&hist.file_path)');
+    expect(splitRs).toContain('resolve_existing_media_path(&hist.file_path, hist.kind)');
+
+    // Eviction in record_history_item must clean files outside the history mutex via delete_history_item_files
+    expect(stateRs).toMatch(/fn record_history_item[\s\S]*?delete_history_item_files/);
+    expect(stateRs).toMatch(/fn delete_history_item_files[\s\S]*?resolve_existing_media_path/);
+
+    // HistoryTab live search sync, unstarred clear guard, and multi-type batch selection
+    expect(historyTabSrc).toContain('const liveById = new Map');
+    expect(historyTabSrc).toContain('disabled={unstarredCount === 0}');
+    expect(historyTabSrc).toContain('onDeleteItemsBatch');
+    expect(historyTabSrc).toContain('selectedImageIds');
+    expect(historyTabSrc).toContain('toggleSelectAllFiltered');
+  });
 });

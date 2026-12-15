@@ -1921,6 +1921,7 @@ pub fn run() {
             commands::tools::beautify_binary_preview,
             commands::tools::list_history,
             commands::tools::delete_history_item,
+            commands::tools::delete_history_items_batch,
             commands::tools::clear_all_history,
             commands::tools::toggle_history_item_starred,
             commands::tools::rename_history_item,

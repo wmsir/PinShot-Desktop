@@ -50,6 +50,7 @@
     onRenameItem?: (item: CaptureHistoryItem, title: string) => Promise<boolean> | void;
     onRevealItem?: (item: CaptureHistoryItem) => void;
     onExportItems?: (itemIds: string[]) => Promise<boolean> | void;
+    onDeleteItemsBatch?: (itemIds: string[]) => Promise<boolean> | void;
     frameUrl: (frameId: string) => string;
   }
 
@@ -87,6 +88,7 @@
     onRenameItem,
     onRevealItem,
     onExportItems,
+    onDeleteItemsBatch,
     frameUrl,
   }: Props = $props();
 
@@ -222,11 +224,22 @@
     }, 150);
   });
 
-  // Clearing deletes every screenshot and recording file, so it takes a second click to confirm.
+  // Clearing deletes every unstarred screenshot and recording file, so it takes a second click to confirm.
   let clearArmed = $state(false);
   let clearArmTimer: ReturnType<typeof setTimeout> | null = null;
+  let batchDeleteArmed = $state(false);
+  let batchDeleteArmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function resetBatchDeleteArm(): void {
+    batchDeleteArmed = false;
+    if (batchDeleteArmTimer) {
+      clearTimeout(batchDeleteArmTimer);
+      batchDeleteArmTimer = null;
+    }
+  }
 
   function handleClearClick(): void {
+    if (unstarredCount <= 0) return;
     if (!clearArmed) {
       clearArmed = true;
       if (clearArmTimer) clearTimeout(clearArmTimer);
@@ -254,6 +267,7 @@
       clearTimeout(clearArmTimer);
       clearArmTimer = null;
     }
+    resetBatchDeleteArm();
   });
 
   const HISTORY_PAGE_SIZE = 60;
@@ -268,12 +282,19 @@
   const displayEntries = $derived.by<Array<{ item: CaptureHistoryItem; snippet: string }>>(() => {
     const q = keyword.trim();
     if (q.length > 0 && remoteHits !== null) {
-      return remoteHits
-        .filter((hit) => activeFilter !== 'starred' || Boolean(hit.item.starred))
-        .map((hit) => ({
-          item: hit.item,
-          snippet: hit.snippet || hit.item.ocrPreview || '',
-        }));
+      // Keep remote search results synchronized with live star / rename / delete mutations in `items`.
+      const liveById = new Map(items.map((it) => [it.id, it]));
+      const synced: Array<{ item: CaptureHistoryItem; snippet: string }> = [];
+      for (const hit of remoteHits) {
+        const live = liveById.get(hit.item.id);
+        if (!live) continue;
+        if (activeFilter === 'starred' && !live.starred) continue;
+        synced.push({
+          item: live,
+          snippet: hit.snippet || live.ocrPreview || '',
+        });
+      }
+      return synced;
     }
     const kw = q.toLowerCase();
     return items
@@ -340,39 +361,57 @@
     return kind === 'screenshot' || kind === 'long_screenshot' || kind === 'ocr';
   }
 
+  const MAX_BATCH_SELECT = 200;
+
+  const selectedImageIds = $derived.by(() => {
+    const byId = new Map(items.map((it) => [it.id, it]));
+    return selectedIds.filter((id) => {
+      const it = byId.get(id);
+      return Boolean(it && isImageKind(it.kind));
+    });
+  });
+
   function toggleSelect(item: CaptureHistoryItem): void {
-    if (!isImageKind(item.kind)) return;
+    resetBatchDeleteArm();
     const idx = selectedIds.indexOf(item.id);
     if (idx >= 0) {
       selectedIds = selectedIds.filter((id) => id !== item.id);
-    } else if (selectedIds.length < 50) {
+    } else if (selectedIds.length < MAX_BATCH_SELECT) {
       selectedIds = [...selectedIds, item.id];
     }
   }
 
+  function toggleSelectAllFiltered(): void {
+    resetBatchDeleteArm();
+    const filteredIds = displayEntries.slice(0, MAX_BATCH_SELECT).map((e) => e.item.id);
+    const allPicked = filteredIds.length > 0 && filteredIds.every((id) => selectedIds.includes(id));
+    selectedIds = allPicked ? [] : filteredIds;
+  }
+
   function toggleStitchMode(): void {
     stitchMode = !stitchMode;
+    resetBatchDeleteArm();
     if (!stitchMode) {
       selectedIds = [];
     }
   }
 
   function runStitch(): void {
-    if (selectedIds.length < 2 || selectedIds.length > 6) return;
-    onMultiStitch([...selectedIds], stitchDirection, stitchGapPx);
+    if (selectedImageIds.length < 2 || selectedImageIds.length > 6) return;
+    onMultiStitch([...selectedImageIds], stitchDirection, stitchGapPx);
     stitchMode = false;
     selectedIds = [];
   }
 
   function runExportPdf(): void {
-    if (!onExportPdf || selectedIds.length < 1 || selectedIds.length > 50) return;
-    onExportPdf([...selectedIds], pdfPageSizeMode);
+    if (!onExportPdf || selectedImageIds.length < 1 || selectedImageIds.length > 50) return;
+    onExportPdf([...selectedImageIds], pdfPageSizeMode);
     stitchMode = false;
     selectedIds = [];
   }
 
   function openGuideBuilder(): void {
-    if (selectedIds.length < 1 || selectedIds.length > 50) return;
+    if (selectedImageIds.length < 1 || selectedImageIds.length > 50) return;
     const now = new Date();
     const pad = (n: number): string => String(n).padStart(2, '0');
     const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
@@ -383,7 +422,7 @@
 
     const byId = new Map(items.map((it) => [it.id, it]));
     const drafts: GuideStepDraft[] = [];
-    selectedIds.forEach((id, idx) => {
+    selectedImageIds.forEach((id, idx) => {
       const it = byId.get(id);
       if (!it || !isImageKind(it.kind)) return;
       const defaultNote = (it.ocrPreview || '').trim().slice(0, 180);
@@ -487,10 +526,31 @@
     if (ok !== false) {
       stitchMode = false;
       selectedIds = [];
+      resetBatchDeleteArm();
+    }
+  }
+
+  async function handleBatchDeleteClick(): Promise<void> {
+    if (!onDeleteItemsBatch || selectedIds.length < 1) return;
+    if (!batchDeleteArmed) {
+      batchDeleteArmed = true;
+      if (batchDeleteArmTimer) clearTimeout(batchDeleteArmTimer);
+      batchDeleteArmTimer = setTimeout(() => {
+        batchDeleteArmed = false;
+        batchDeleteArmTimer = null;
+      }, 4000);
+      return;
+    }
+    resetBatchDeleteArm();
+    const ok = await onDeleteItemsBatch([...selectedIds]);
+    if (ok !== false) {
+      selectedIds = [];
+      stitchMode = false;
     }
   }
 
   const starredCount = $derived(items.filter((it) => it.starred).length);
+  const unstarredCount = $derived(Math.max(0, items.length - starredCount));
 
   function formatTime(ms: number): string {
     if (!ms) return '';
@@ -502,6 +562,9 @@
     if (guideModalOpen && e.key === 'Escape' && !exportingGuide) {
       e.stopPropagation();
       guideModalOpen = false;
+    } else if (stitchMode && !guideModalOpen && !renamingId && e.key === 'Escape') {
+      e.stopPropagation();
+      toggleStitchMode();
     }
   }
 </script>
@@ -575,25 +638,29 @@
         class="btn"
         class:btn-primary={stitchMode}
         class:btn-soft={!stitchMode}
-        aria-label="切换多选模式：生成操作手册、多图拼图或导出 PDF"
+        aria-label="切换多选批处理模式：导出文件夹、操作手册、多图拼图、导出 PDF 或批量删除"
         onclick={toggleStitchMode}
       >
         <Icon name="book-open" size={13} />
-        {stitchMode ? '退出多选模式' : '多图手册 / 拼图 / PDF'}
-        {#if !isPro}<span class="badge-pro">PRO</span>{/if}
+        {stitchMode ? '退出多选模式' : '多选批处理'}
       </button>
 
       {#if items.length > 0}
         <button
           type="button"
           class="btn btn-danger"
-          aria-label={clearArmed
-            ? `再次点击确认删除 ${items.length - starredCount} 条未收藏的历史记录及其文件`
-            : '清空未收藏的本地历史记录与缓存'}
-          title="会删除未收藏的截图与录屏文件（已收藏的保留），需再次点击确认"
+          disabled={unstarredCount === 0}
+          aria-label={unstarredCount === 0
+            ? '当前全部记录均已收藏，暂无未收藏记录可清空'
+            : clearArmed
+              ? `再次点击确认删除 ${unstarredCount} 条未收藏的历史记录及其文件`
+              : '清空未收藏的本地历史记录与缓存'}
+          title={unstarredCount === 0
+            ? '全部记录均已收藏，暂无未收藏记录可清空'
+            : '会删除未收藏的截图与录屏文件（已收藏的保留），需再次点击确认'}
           onclick={handleClearClick}
         >
-          {clearArmed ? `确认删除 ${items.length - starredCount} 条？` : '清空历史'}
+          {clearArmed ? `确认删除 ${unstarredCount} 条？` : '清空历史'}
         </button>
       {/if}
     </div>
@@ -602,38 +669,70 @@
   {#if stitchMode}
     <div class="stitch-bar card">
       <div class="stitch-info">
-        <strong>多选批处理（生成操作手册 / 多图拼图 / 导出 PDF）</strong>
-        <span>按点击顺序自动编号（已选 {selectedIds.length} 张 · 操作手册/PDF 1–50 张 · 拼图 2–6 张）</span>
+        <strong>多选批处理（导出文件夹 / 批量删除 / 操作手册 / 拼图 / PDF）</strong>
+        <span>
+          已选 {selectedIds.length} 项（其中图片 {selectedImageIds.length} 张 · 支持全选截图/GIF/录屏批量导出或删除 · Esc 退出）
+        </span>
       </div>
 
       <div class="stitch-controls">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={displayEntries.length === 0}
+          aria-label="全选或取消全选当前筛选出的历史记录"
+          onclick={toggleSelectAllFiltered}
+        >
+          {displayEntries.length > 0 &&
+          displayEntries.slice(0, MAX_BATCH_SELECT).every((e) => selectedIds.includes(e.item.id))
+            ? '取消全选'
+            : `全选当前 (${Math.min(displayEntries.length, MAX_BATCH_SELECT)})`}
+        </button>
+
         {#if onExportItems}
           <button
             type="button"
             class="btn btn-soft"
             disabled={selectedIds.length < 1}
-            title="把选中的图片按名称复制到你选择的文件夹"
-            aria-label="将选中的历史截图导出到文件夹"
+            title="把选中的图片、GIF 或录屏按标题名称复制到指定文件夹（不覆盖已有文件）"
+            aria-label="将选中的历史文件批量导出到文件夹"
             onclick={() => void runExportToFolder()}
           >
-            📁 导出到文件夹 ({selectedIds.length})
+            <Icon name="download" size={13} />
+            导出到文件夹 ({selectedIds.length})
           </button>
         {/if}
+
+        {#if onDeleteItemsBatch}
+          <button
+            type="button"
+            class="btn btn-danger"
+            disabled={selectedIds.length < 1}
+            title="批量删除所选历史记录与本地文件（需再次点击确认）"
+            aria-label={batchDeleteArmed
+              ? `再次点击确认批量删除已选的 ${selectedIds.length} 条记录`
+              : `批量删除已选的 ${selectedIds.length} 条历史记录`}
+            onclick={() => void handleBatchDeleteClick()}
+          >
+            {batchDeleteArmed ? `确认删除 ${selectedIds.length} 项？` : `批量删除 (${selectedIds.length})`}
+          </button>
+        {/if}
+
         {#if onCompareItems}
           <button
             type="button"
             class="btn btn-soft"
-            disabled={selectedIds.length < 1 || selectedIds.length > 2}
+            disabled={selectedImageIds.length < 1 || selectedImageIds.length > 2}
             aria-label="对选中的 1 至 2 张截图打开双图分屏与滑动卷帘对比"
             onclick={() => {
               const byId = new Map(items.map((it) => [it.id, it]));
-              const picked = selectedIds
+              const picked = selectedImageIds
                 .map((id) => byId.get(id))
                 .filter((x): x is CaptureHistoryItem => Boolean(x));
               if (picked.length > 0) onCompareItems(picked);
             }}
           >
-            ◫ 双图对比 ({selectedIds.length})
+            ◫ 双图对比 ({selectedImageIds.length})
           </button>
         {/if}
 
@@ -641,17 +740,17 @@
           <button
             type="button"
             class="btn btn-secondary"
-            disabled={selectedIds.length < 1}
+            disabled={selectedImageIds.length < 1}
             aria-label="将选中的历史截图送入侧边分屏停靠栏"
             onclick={() => {
               const byId = new Map(items.map((it) => [it.id, it]));
-              const picked = selectedIds
+              const picked = selectedImageIds
                 .map((id) => byId.get(id))
                 .filter((x): x is CaptureHistoryItem => Boolean(x));
               if (picked.length > 0) onDockItems(picked);
             }}
           >
-            送入分屏栏 ({selectedIds.length})
+            送入分屏栏 ({selectedImageIds.length})
           </button>
         {/if}
 
@@ -659,11 +758,11 @@
           <button
             type="button"
             class="btn btn-primary"
-            disabled={selectedIds.length < 1 || selectedIds.length > 50 || exportingGuide}
+            disabled={selectedImageIds.length < 1 || selectedImageIds.length > 50 || exportingGuide}
             aria-label="将选中截图编排并生成图文操作手册"
             onclick={openGuideBuilder}
           >
-            📘 生成操作手册 ({selectedIds.length})
+            📘 生成操作手册 ({selectedImageIds.length})
             {#if !isPro}<span class="badge-pro">PRO</span>{/if}
           </button>
           <span class="bar-divider" aria-hidden="true"></span>
@@ -706,11 +805,11 @@
         <button
           type="button"
           class="btn btn-secondary"
-          disabled={selectedIds.length < 2 || selectedIds.length > 6 || stitching}
+          disabled={selectedImageIds.length < 2 || selectedImageIds.length > 6 || stitching}
           aria-label="立即合成多图拼图"
           onclick={runStitch}
         >
-          {stitching ? '拼接中…' : `🧩 拼图 (${selectedIds.length})`}
+          {stitching ? '拼接中…' : `🧩 拼图 (${selectedImageIds.length})`}
           {#if !isPro}<span class="badge-pro">PRO</span>{/if}
         </button>
 
@@ -739,11 +838,11 @@
           <button
             type="button"
             class="btn btn-secondary"
-            disabled={selectedIds.length < 1 || selectedIds.length > 50 || exportingPdf}
+            disabled={selectedImageIds.length < 1 || selectedImageIds.length > 50 || exportingPdf}
             aria-label="将选中图片合并导出为多页 PDF 文件"
             onclick={runExportPdf}
           >
-            {exportingPdf ? '生成中…' : `📄 PDF (${selectedIds.length})`}
+            {exportingPdf ? '生成中…' : `📄 PDF (${selectedImageIds.length})`}
           </button>
         {/if}
       </div>
@@ -762,7 +861,7 @@
           aria-label={`筛选类型：${f.label}`}
           onclick={() => (activeFilter = f.id)}
         >
-          {f.label}
+          {f.id === 'starred' && starredCount > 0 ? `${f.label} (${starredCount})` : f.label}
         </button>
       {/each}
     </div>
@@ -802,13 +901,25 @@
 
   {#if displayEntries.length === 0}
     <div class="empty card">
-      <div class="empty-icon">{keyword.trim().length > 0 ? '🔍' : '🗂'}</div>
-      <h3>{keyword.trim().length > 0 ? '未找到匹配的历史截图' : '暂无捕获记录'}</h3>
+      <div class="empty-icon">
+        {keyword.trim().length > 0 ? '🔍' : activeFilter === 'starred' ? '★' : '🗂'}
+      </div>
+      <h3>
+        {keyword.trim().length > 0
+          ? '未找到匹配的历史记录'
+          : activeFilter === 'starred'
+            ? '暂无收藏记录'
+            : activeFilter !== 'all'
+              ? '当前分类暂无记录'
+              : '暂无捕获记录'}
+      </h3>
       <p>
         {#if keyword.trim().length > 0}
-          试试更换关键词；若刚升级专业版，可点击右上角「⚡ 批量建立文字索引」为旧截图建立离线全文索引。
+          试试更换关键词；若刚升级专业版，可点击右上角「批量建立文字索引」为旧截图建立离线全文索引。
+        {:else if activeFilter === 'starred'}
+          点击任意历史卡片缩略图右下角的 ☆ 即可收藏，自动清理、数量上限与清空历史都会永久保留已收藏内容。
         {:else}
-          按下 <kbd class="mono">F1</kbd> 开始区域截图，或点击上方「打开本地图片」载入现有图片。
+          按下 <kbd class="studio-kbd">F1</kbd> 开始区域截图，或点击上方「打开本地图片」载入现有图片。
         {/if}
       </p>
     </div>
@@ -820,12 +931,13 @@
         <article
           class="hist-card card"
           class:selected={selectIdx >= 0}
+          class:is-starred={Boolean(item.starred)}
         >
-          {#if stitchMode && isImageKind(item.kind)}
+          {#if stitchMode}
             <button
               type="button"
               class="thumb-wrap thumb-selectable"
-              aria-label={`选择或取消图片 ${item.title}`}
+              aria-label={`选择或取消记录 ${item.title}`}
               onclick={() => toggleSelect(item)}
             >
               {#if item.frameId}
@@ -1022,11 +1134,12 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-secondary"
-                  title="在文件夹中显示这个文件"
+                  title="在系统文件管理器中定位并选中这个文件"
                   aria-label={`在文件夹中显示 ${item.title}`}
                   onclick={() => onRevealItem(item)}
                 >
-                  📂 位置
+                  <Icon name="folder" size={12} />
+                  位置
                 </button>
               {/if}
 
@@ -1601,6 +1714,10 @@
     color: inherit;
   }
 
+  .hist-card.is-starred:not(.selected) {
+    border-color: var(--pro-badge-border);
+  }
+
   .star-btn {
     position: absolute;
     right: 8px;
@@ -1615,13 +1732,23 @@
     font-size: 15px;
     line-height: 1;
     cursor: pointer;
-    background: rgba(15, 23, 42, 0.62);
+    background: rgba(15, 23, 42, 0.64);
     color: #f8fafc;
+    transition: transform 120ms ease, background-color 140ms ease;
+  }
+
+  .star-btn:hover {
+    transform: scale(1.08);
+    background: rgba(15, 23, 42, 0.85);
   }
 
   .star-btn.on {
     background: rgba(245, 158, 11, 0.95);
     color: #ffffff;
+  }
+
+  .star-btn.on:hover {
+    background: #d97706;
   }
 
   .card-meta {

@@ -20,7 +20,7 @@ use pinshot_platform::{
     release_split_dock_work_area, render_text_card_rgba, restore_fitted_external_window,
     select_display_for_cursor, ClipboardPayload, RgbaFrame,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
@@ -337,7 +337,10 @@ fn load_image_slot_from_source(
             if hist.kind == CaptureHistoryKind::Recording {
                 return Err("录屏视频不支持直接作为双图对比帧".to_string());
             }
-            let frame = decode_image_file(Path::new(&hist.file_path))
+            let resolved = state
+                .resolve_existing_media_path(&hist.file_path, hist.kind)
+                .unwrap_or_else(|| PathBuf::from(&hist.file_path));
+            let frame = decode_image_file(&resolved)
                 .map_err(|e| format!("读取历史截图失败: {e}"))?;
             let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
             Ok(CompareImageSlot {
@@ -758,9 +761,11 @@ pub async fn add_item_to_split_dock(
             if hist.kind == CaptureHistoryKind::Recording {
                 return Err("录屏文件暂不支持直接放入分屏参考栏".to_string());
             }
-            let file_path = hist.file_path.clone();
+            let resolved = state
+                .resolve_existing_media_path(&hist.file_path, hist.kind)
+                .unwrap_or_else(|| PathBuf::from(&hist.file_path));
             let frame = tauri::async_runtime::spawn_blocking(move || {
-                decode_image_file(Path::new(&file_path))
+                decode_image_file(&resolved)
                     .map_err(|e| format!("读取历史截图失败: {e}"))
             })
             .await

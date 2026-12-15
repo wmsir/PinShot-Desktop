@@ -1309,7 +1309,13 @@ impl AppState {
     /// been taken out of the history list, and releases its in-memory frame.
     pub fn delete_history_item_files(&self, removed: &CaptureHistoryItem) {
         if !removed.file_path.is_empty() {
-            let _ = fs::remove_file(&removed.file_path);
+            if let Some(resolved) =
+                self.resolve_existing_media_path(&removed.file_path, removed.kind)
+            {
+                let _ = fs::remove_file(&resolved);
+            } else {
+                let _ = fs::remove_file(&removed.file_path);
+            }
         }
         if let Some(thumb) = &removed.thumbnail_path {
             let _ = fs::remove_file(thumb);
@@ -1729,23 +1735,24 @@ impl AppState {
     }
 
     pub fn record_history_item(&self, item: CaptureHistoryItem) {
-        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(0, item);
-        while guard.len() > MAX_HISTORY_ITEMS {
-            // Drop the oldest record that is not starred; starred ones are only removed by hand.
-            let Some(oldest_unstarred) = guard.iter().rposition(|h| !h.starred) else {
-                break;
-            };
-            let removed = guard.remove(oldest_unstarred);
-            if !removed.file_path.is_empty() {
-                let _ = fs::remove_file(&removed.file_path);
+        let evicted: Vec<CaptureHistoryItem> = {
+            let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(0, item);
+            let mut dropped = Vec::new();
+            while guard.len() > MAX_HISTORY_ITEMS {
+                // Drop the oldest record that is not starred; starred ones are only removed by hand.
+                let Some(oldest_unstarred) = guard.iter().rposition(|h| !h.starred) else {
+                    break;
+                };
+                dropped.push(guard.remove(oldest_unstarred));
             }
-            if let Some(thumb) = &removed.thumbnail_path {
-                let _ = fs::remove_file(thumb);
-            }
-            self.remove_cached_thumbnail(&removed.id);
+            self.persist_history();
+            dropped
+        };
+        // Clean disk files, cached thumbnails, and unreferenced RGBA frames outside the history lock.
+        for removed in &evicted {
+            self.delete_history_item_files(removed);
         }
-        self.persist_history();
     }
 
     pub fn save_capture_to_history_if_enabled(

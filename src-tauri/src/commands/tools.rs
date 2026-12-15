@@ -27,7 +27,7 @@ use pinshot_platform::{
     save_bytes_to_dir, uninstall_ppocr_pack, RgbaFrame, DEFAULT_PPOCR_MANIFEST_URL,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1142,6 +1142,7 @@ pub async fn rename_history_item(
 }
 
 /// Opens the system file manager with the record's file selected.
+/// Resolves portable / relocated media paths via `resolve_existing_media_path`.
 #[tauri::command]
 pub async fn reveal_history_item_in_folder(
     app: AppHandle,
@@ -1153,11 +1154,12 @@ pub async fn reveal_history_item_in_folder(
             .history
             .lock()
             .map_err(|_| "history lock poisoned".to_string())?;
-        guard
+        let item = guard
             .iter()
             .find(|h| h.id == history_id)
-            .map(|h| PathBuf::from(&h.file_path))
-            .ok_or_else(|| "未找到目标历史记录".to_string())?
+            .ok_or_else(|| "未找到目标历史记录".to_string())?;
+        st.resolve_existing_media_path(&item.file_path, item.kind)
+            .unwrap_or_else(|| PathBuf::from(&item.file_path))
     };
     if !path.is_file() {
         return Err("文件已被移动或删除，无法在文件夹中显示".to_string());
@@ -1167,11 +1169,57 @@ pub async fn reveal_history_item_in_folder(
         .map_err(|e| format!("打开所在文件夹失败: {e}"))
 }
 
-/// Upper bound on files copied by one export, matching the multi-select limit in the UI.
+/// Upper bound on files copied or deleted by one batch history action, matching the multi-select limit.
 const MAX_HISTORY_EXPORT_ITEMS: usize = 200;
 
-/// Copies the selected history files into a folder the user picked, named after each record's
-/// title (unique names, nothing overwritten).
+/// Deletes multiple selected history records in one atomic lock + single persistence pass,
+/// cleaning up disk files and frame caches outside the history mutex.
+#[tauri::command]
+pub async fn delete_history_items_batch(
+    app: AppHandle,
+    history_ids: Vec<String>,
+) -> Result<u32, String> {
+    if history_ids.is_empty() {
+        return Ok(0);
+    }
+    let id_set: HashSet<String> = history_ids
+        .into_iter()
+        .take(MAX_HISTORY_EXPORT_ITEMS)
+        .collect();
+    let app_bg = app.clone();
+    let count = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let removed: Vec<CaptureHistoryItem> = {
+            let mut guard = st
+                .history
+                .lock()
+                .map_err(|_| "history lock poisoned".to_string())?;
+            let (removed, kept): (Vec<CaptureHistoryItem>, Vec<CaptureHistoryItem>) =
+                std::mem::take(&mut *guard)
+                    .into_iter()
+                    .partition(|item| id_set.contains(&item.id));
+            *guard = kept;
+            if !removed.is_empty() {
+                st.persist_history();
+            }
+            removed
+        };
+        for item in &removed {
+            st.delete_history_item_files(item);
+        }
+        Ok::<u32, String>(u32::try_from(removed.len()).unwrap_or(u32::MAX))
+    })
+    .await
+    .map_err(|e| format!("批量删除历史记录线程异常: {e}"))??;
+
+    if count > 0 {
+        let _ = app.emit("history-updated", true);
+    }
+    Ok(count)
+}
+
+/// Copies the selected history files (images, GIFs, or recordings) into a folder the user picked,
+/// named after each record's title (unique names, nothing overwritten).
 #[tauri::command]
 pub async fn export_history_items_to_folder(
     app: AppHandle,
@@ -1185,33 +1233,40 @@ pub async fn export_history_items_to_folder(
     if history_ids.is_empty() {
         return Err("请先选择要导出的记录".to_string());
     }
-    let selected: Vec<CaptureHistoryItem> = {
+    let selected: Vec<(CaptureHistoryItem, PathBuf)> = {
         let st = app.state::<AppState>();
         let guard = st
             .history
             .lock()
             .map_err(|_| "history lock poisoned".to_string())?;
+        let mut seen = HashSet::new();
         history_ids
             .iter()
+            .filter(|id| seen.insert(id.as_str()))
             .take(MAX_HISTORY_EXPORT_ITEMS)
             .filter_map(|id| {
-                guard
-                    .iter()
-                    .find(|h| &h.id == id)
-                    .map(CaptureHistoryItem::list_view)
+                guard.iter().find(|h| &h.id == id).map(|h| {
+                    let resolved = st
+                        .resolve_existing_media_path(&h.file_path, h.kind)
+                        .unwrap_or_else(|| PathBuf::from(&h.file_path));
+                    (h.list_view(), resolved)
+                })
             })
             .collect()
     };
     tauri::async_runtime::spawn_blocking(move || {
         let mut exported = 0u32;
         let mut failed = 0u32;
-        for item in &selected {
-            let src = Path::new(&item.file_path);
+        for (item, src) in &selected {
             let ext = src
                 .extension()
                 .and_then(|e| e.to_str())
                 .filter(|e| !e.is_empty())
-                .unwrap_or("png");
+                .unwrap_or(match item.kind {
+                    CaptureHistoryKind::Recording => "mp4",
+                    CaptureHistoryKind::Gif => "gif",
+                    _ => "png",
+                });
             let stem = sanitize_filename_segment(&item.title);
             let file_name = if stem.trim().is_empty() {
                 src.file_name()

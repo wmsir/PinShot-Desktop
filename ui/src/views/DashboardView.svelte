@@ -35,6 +35,7 @@
     deleteClipboardEntry,
     deleteColorSwatch,
     deleteHistoryItem,
+    deleteHistoryItemsBatch,
     detectSystemFfmpeg,
     dismissRatingPrompt,
     downloadPpocrEngine,
@@ -3123,6 +3124,17 @@
           await deleteHistoryItem(item.id);
           history = await listHistory();
           notify('已删除记录');
+        }}
+        onDeleteItemsBatch={async (ids) => {
+          try {
+            const removed = await deleteHistoryItemsBatch(ids);
+            history = await listHistory();
+            notify(`已批量删除 ${removed} 条历史记录`);
+            return true;
+          } catch (err) {
+            notify(`批量删除失败：${errText(err)}`);
+            return false;
+          }
         }}
         onClearAll={async () => {
           try {
