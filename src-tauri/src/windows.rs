@@ -100,7 +100,6 @@ pub fn show_window_without_focus(win: &WebviewWindow) {
             pinshot_platform::restore_foreground_window_if_stolen(prev_fg, hwnd_raw);
             pinshot_platform::force_window_repaint(hwnd_raw);
         }
-        return;
     }
     #[cfg(not(target_os = "windows"))]
     {

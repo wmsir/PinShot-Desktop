@@ -1083,10 +1083,7 @@ pub fn prefers_native_os_decoder(bytes: &[u8], ext_hint: Option<&str>) -> bool {
         }
     }
     // Adobe Photoshop PSD magic (`8BPS`) or OpenEXR magic
-    if bytes.starts_with(b"8BPS") || bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
-        return true;
-    }
-    false
+    bytes.starts_with(b"8BPS") || bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01])
 }
 
 pub fn is_supported_photo_path(path: &Path) -> bool {

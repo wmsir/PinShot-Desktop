@@ -303,16 +303,16 @@ pub async fn open_history_item_in_photo_editor(
         .find(|i| i.id == hid)
         .cloned()
         .ok_or_else(|| "未找到对应的历史记录".to_string())?;
-    if !item.file_path.trim().is_empty() {
-        if let Some(resolved) = state.resolve_existing_media_path(&item.file_path, item.kind) {
-            if resolved.is_file() {
-                return open_photo_file_in_editor_internal(
-                    &app,
-                    resolved.to_string_lossy().into_owned(),
-                )
-                .await;
-            }
-        }
+    if let Some(resolved) = (!item.file_path.trim().is_empty())
+        .then(|| state.resolve_existing_media_path(&item.file_path, item.kind))
+        .flatten()
+        .filter(|p| p.is_file())
+    {
+        return open_photo_file_in_editor_internal(
+            &app,
+            resolved.to_string_lossy().into_owned(),
+        )
+        .await;
     }
     open_frame_in_photo_editor(app, state, item.frame_id, Some(item.title)).await
 }
@@ -614,27 +614,28 @@ pub async fn upload_edited_photo_binary(
             .lock()
             .map(|s| s.auto_save_to_history)
             .unwrap_or(true);
-        if save_hist {
-            if let Ok(png) = encode_rgba_png_fast(&frame_hist) {
-                let id = format!("photo_{}", uuid::Uuid::new_v4().simple());
-                let p = st.effective_images_captures_dir().join(format!("{id}.png"));
-                if fs::write(&p, &png).is_ok() {
-                    st.record_history_item(CaptureHistoryItem {
-                        id: id.clone(),
-                        frame_id: id,
-                        file_path: p.to_string_lossy().into_owned(),
-                        title: format!("照片上传 · {title}"),
-                        kind: CaptureHistoryKind::Screenshot,
-                        width: frame_hist.width,
-                        height: frame_hist.height,
-                        created_at: now_epoch_ms(),
-                        file_size_bytes: png.len() as u64,
-                        ocr_preview: String::new(),
-                        ocr_full_text: String::new(),
-                        ocr_indexed: false,
-                        thumbnail_path: None,
-                    });
-                }
+        if let Some(png) = save_hist
+            .then(|| encode_rgba_png_fast(&frame_hist).ok())
+            .flatten()
+        {
+            let id = format!("photo_{}", uuid::Uuid::new_v4().simple());
+            let p = st.effective_images_captures_dir().join(format!("{id}.png"));
+            if fs::write(&p, &png).is_ok() {
+                st.record_history_item(CaptureHistoryItem {
+                    id: id.clone(),
+                    frame_id: id,
+                    file_path: p.to_string_lossy().into_owned(),
+                    title: format!("照片上传 · {title}"),
+                    kind: CaptureHistoryKind::Screenshot,
+                    width: frame_hist.width,
+                    height: frame_hist.height,
+                    created_at: now_epoch_ms(),
+                    file_size_bytes: png.len() as u64,
+                    ocr_preview: String::new(),
+                    ocr_full_text: String::new(),
+                    ocr_indexed: false,
+                    thumbnail_path: None,
+                });
             }
         }
     });
