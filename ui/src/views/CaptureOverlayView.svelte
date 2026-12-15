@@ -3320,6 +3320,19 @@
     gap: 6px;
   }
 
+  .qr-card :global(.btn-secondary) {
+    background: rgba(255, 255, 255, 0.1);
+    color: #f1f5f9;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    box-shadow: none;
+  }
+
+  .qr-card :global(.btn-secondary:hover:not(:disabled)) {
+    background: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: #ffffff;
+  }
+
   .notice {
     position: fixed;
     top: 20px;

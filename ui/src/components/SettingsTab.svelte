@@ -3578,4 +3578,18 @@
     color: var(--text-secondary);
     line-height: 1.5;
   }
+
+  .block-head-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .hint-line {
+    margin: 4px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
 </style>

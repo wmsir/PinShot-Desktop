@@ -1100,8 +1100,20 @@
 <!-- Double-Billing Prevention Modal for Yearly -> Lifetime Upgrade -->
 {#if showDoubleBillingModal && pendingPlanForUpgrade}
   {@const targetPlan = pendingPlanForUpgrade}
-  <div class="modal-scrim" role="dialog" aria-modal="true" aria-label="按年订阅升级永久版提示">
-    <div class="modal-box card">
+  <div
+    class="modal-scrim studio-modal-scrim"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    aria-label="按年订阅升级永久版提示"
+    onmousedown={(e) => {
+      if (e.target === e.currentTarget) {
+        showDoubleBillingModal = false;
+        pendingPlanForUpgrade = null;
+      }
+    }}
+  >
+    <div class="modal-box studio-modal-card">
       <h3>按年订阅升级永久买断提示</h3>
       <p>
         您当前已有生效中的按年订阅。升级为永久买断版前，建议先确认是否已取消其他应用商店的自动续费，避免重复扣费。
@@ -1141,8 +1153,23 @@
 
 <!-- In-App Quick Purchase Modal (Zero Login Wall, Strict-CSP Local QR Images, 3s Auto-Poll) -->
 {#if checkoutOpen}
-  <div class="modal-scrim" role="dialog" aria-modal="true" aria-label="应用内快速购买专业版">
-    <div class="checkout-modal card">
+  <div
+    class="modal-scrim studio-modal-scrim"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    aria-label="应用内快速购买专业版"
+    onmousedown={(e) => {
+      if (e.target === e.currentTarget) {
+        if (checkoutPaidResult) {
+          finishCheckoutPaid();
+        } else {
+          closeCheckoutModal();
+        }
+      }
+    }}
+  >
+    <div class="checkout-modal studio-modal-card">
       <div class="cm-head">
         <div>
           <h3>快速购买 · {checkoutPlan.name}</h3>

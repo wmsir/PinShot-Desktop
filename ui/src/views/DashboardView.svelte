@@ -4750,7 +4750,7 @@
   }
 
   .ps-update-close:hover {
-    background: var(--bg-hover, rgba(148, 163, 184, 0.16));
+    background: var(--bg-input);
     color: var(--text-primary);
   }
 

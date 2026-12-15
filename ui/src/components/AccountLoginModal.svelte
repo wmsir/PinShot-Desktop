@@ -122,7 +122,16 @@
       onClose();
     }
   }
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (open && e.key === 'Escape' && !submitting) {
+      e.stopPropagation();
+      onClose();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeyDown} />
 
 {#if open}
   <!-- svelte-ignore a11y_click_events_have_key_events -->

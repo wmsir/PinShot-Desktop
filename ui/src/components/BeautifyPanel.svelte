@@ -304,6 +304,10 @@
     gap: 7px;
   }
 
+  .section.sliders {
+    gap: 8px;
+  }
+
   .label {
     font-size: 11px;
     color: #cbd5e1;

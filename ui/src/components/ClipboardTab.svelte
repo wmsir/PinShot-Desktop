@@ -1704,4 +1704,11 @@
     gap: 10px;
     padding: 8px 0 4px;
   }
+
+  .q-txt {
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 </style>

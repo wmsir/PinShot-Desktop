@@ -3338,4 +3338,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
+  .full {
+    width: 100%;
+  }
+
+  .subtitle {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.55;
+  }
 </style>

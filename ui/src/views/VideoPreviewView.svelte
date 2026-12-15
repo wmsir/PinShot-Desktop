@@ -857,6 +857,12 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent): void {
+    if (e.key === 'Escape' && showSrtModal) {
+      e.preventDefault();
+      e.stopPropagation();
+      showSrtModal = false;
+      return;
+    }
     const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
     if (e.key === 'Escape' && isPlayerFullscreen) {
@@ -3206,15 +3212,21 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: rgba(2, 6, 23, 0.65);
+    padding: 20px;
+    background: rgba(2, 6, 23, 0.68);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
 
   .srt-modal {
     width: min(520px, 92vw);
-    padding: 16px;
+    padding: 18px;
     border-radius: 14px;
     background: #1e293b;
-    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #f1f5f9;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    box-shadow: 0 20px 50px rgba(2, 6, 23, 0.65);
+    animation: studio-modal-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -3223,5 +3235,22 @@
   .srt-modal h4 {
     margin: 0;
     font-size: 14px;
+    color: #f8fafc;
+  }
+
+  /* Keep secondary buttons cohesive on this always-dark studio canvas even under Light OS theme */
+  .studio-shell :global(.btn-secondary),
+  .srt-modal :global(.btn-secondary) {
+    background: rgba(30, 41, 59, 0.92);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    box-shadow: none;
+  }
+
+  .studio-shell :global(.btn-secondary:hover:not(:disabled)),
+  .srt-modal :global(.btn-secondary:hover:not(:disabled)) {
+    background: rgba(51, 65, 85, 0.96);
+    border-color: rgba(148, 163, 184, 0.48);
+    color: #ffffff;
   }
 </style>

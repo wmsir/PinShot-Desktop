@@ -152,7 +152,15 @@
       deletingAccount = false;
     }
   }
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.key === 'Escape' && !submitting && !deletingAccount) {
+      e.stopPropagation();
+      onClose();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 <div
   class="fb-backdrop"
@@ -396,7 +404,9 @@
     position: fixed;
     inset: 0;
     z-index: 1200;
-    background: rgba(15, 23, 42, 0.56);
+    background: var(--bg-modal-scrim);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -409,8 +419,14 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--bg-card);
+    color: var(--text-primary);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: 11.5px;
   }
   .fb-head {
     display: flex;

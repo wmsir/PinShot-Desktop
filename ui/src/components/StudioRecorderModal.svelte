@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
+  import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
   import {
     closeCameraBubble,
     getCameraBubbleConfig,
@@ -71,6 +72,22 @@
   const selectedWindow = $derived(
     windowsList.find((w) => w.windowId === selectedWindowId) ?? null
   );
+
+  const recordShortcutLabel = $derived.by(() => {
+    const binding = settings.hotkeys.find((h) => h.action === 'record_screen');
+    return binding?.shortcut ? formatShortcutForDisplay(binding.shortcut) : 'Ctrl+Shift+R';
+  });
+
+  $effect(() => {
+    targetKind = initialTargetKind ?? 'display';
+  });
+
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.key === 'Escape' && !busy) {
+      e.stopPropagation();
+      onClose();
+    }
+  }
 
   async function refreshWindows(): Promise<void> {
     loadingWindows = true;
@@ -199,14 +216,16 @@
   });
 </script>
 
+<svelte:window onkeydown={handleKeyDown} />
+
 <div
-  class="modal-backdrop"
+  class="modal-backdrop studio-modal-scrim"
   role="presentation"
-  onclick={(e) => {
-    if (e.target === e.currentTarget) onClose();
+  onmousedown={(e) => {
+    if (e.target === e.currentTarget && !busy) onClose();
   }}
 >
-  <div class="studio-launcher card" role="dialog" aria-modal="true" aria-label="演播室录屏启动器">
+  <div class="studio-launcher studio-modal-card" role="dialog" aria-modal="true" aria-label="演播室录屏启动器">
     <header class="launcher-head">
       <div class="head-title">
         <span class="head-icon"><Icon name="video" size={18} /></span>
@@ -369,16 +388,17 @@
 
       <!-- Webcam PiP & Audio Row -->
       <div class="two-col">
-        <section class="group">
+        <section class="group option-panel">
           <div class="row-between">
             <span class="group-label">摄像头画中画气泡</span>
-            <label class="switch-inline">
+            <label class="pill-toggle" class:on={cameraConfig.enabled}>
               <input
                 type="checkbox"
                 checked={cameraConfig.enabled}
                 aria-label="开启或关闭悬浮摄像头画中画"
                 onchange={(e) => void toggleCamera(e.currentTarget.checked)}
               />
+              <span class="pill-track" aria-hidden="true"><span class="pill-thumb"></span></span>
               <span>{cameraConfig.enabled ? '已悬浮开启' : '未开启'}</span>
             </label>
           </div>
@@ -425,7 +445,7 @@
           </div>
         </section>
 
-        <section class="group">
+        <section class="group option-panel">
           <span class="group-label">音轨与画质参数</span>
           <div class="audio-checks">
             <label class="chk">
@@ -544,7 +564,7 @@
     <footer class="launcher-foot">
       <span class="foot-tip">
         <Icon name="keyboard" size={13} />
-        需点击确认后才开始录制 · 区域录制时右键红线弹出操作菜单 · <kbd class="mono">Ctrl+Shift+R</kbd> 停止
+        需点击确认后才开始录制 · 区域录制时右键红线弹出操作菜单 · <kbd class="studio-kbd">{recordShortcutLabel}</kbd> 停止
       </span>
       <div class="foot-actions">
         <button type="button" class="btn btn-secondary" aria-label="取消启动录屏" onclick={onClose}>
@@ -577,15 +597,7 @@
 
 <style>
   .modal-backdrop {
-    position: fixed;
-    inset: 0;
     z-index: 90;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    background: rgba(15, 23, 42, 0.56);
-    backdrop-filter: blur(6px);
   }
 
   .studio-launcher {
@@ -595,17 +607,20 @@
     flex-direction: column;
     overflow: hidden;
     padding: 0;
-    border-radius: 18px;
-    background: var(--bg-surface);
+    color: var(--text-primary);
+    background: var(--bg-card);
     border: 1px solid var(--border-subtle);
-    box-shadow: 0 24px 64px rgba(15, 23, 42, 0.32);
+    border-radius: var(--radius-xl);
+    box-shadow: var(--shadow-lg);
   }
 
   .launcher-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
     padding: 16px 20px;
+    background: var(--bg-card);
     border-bottom: 1px solid var(--border-subtle);
   }
 
@@ -613,6 +628,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
   }
 
   .head-icon {
@@ -622,14 +638,17 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
-    color: #fff;
+    flex-shrink: 0;
+    background: linear-gradient(135deg, var(--brand-primary) 0%, #0ea5e9 100%);
+    color: var(--text-on-brand);
+    box-shadow: 0 4px 12px var(--brand-ring);
   }
 
   .head-title h3 {
     margin: 0;
     font-size: 16px;
     font-weight: 700;
+    color: var(--text-primary);
   }
 
   .head-title p {
@@ -645,12 +664,16 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
     color: var(--text-secondary);
     background: transparent;
+    border: 1px solid transparent;
   }
 
   .close-btn:hover {
-    background: var(--bg-subtle);
+    background: var(--bg-input);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
   }
 
   .launcher-body {
@@ -659,12 +682,20 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    background: var(--bg-card);
   }
 
   .group {
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .option-panel {
+    padding: 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
   }
 
   .group-label {
@@ -684,14 +715,21 @@
     padding: 12px 14px;
     border-radius: 12px;
     border: 1.5px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
     cursor: pointer;
-    transition: border-color 140ms ease, background-color 140ms ease;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .mode-card:hover:not(.active) {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
   }
 
   .mode-card.active {
-    border-color: var(--accent-primary);
-    background: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-surface));
+    border-color: var(--brand-primary);
+    background: color-mix(in srgb, var(--brand-primary) 9%, var(--bg-card));
+    box-shadow: 0 0 0 2px var(--brand-ring);
   }
 
   .mode-head {
@@ -699,14 +737,14 @@
     align-items: center;
     gap: 6px;
     font-size: 13px;
-    margin-bottom: 4px;
+    margin-bottom: 5px;
     color: var(--text-primary);
   }
 
   .mode-card p {
     margin: 0;
     font-size: 11.5px;
-    line-height: 1.45;
+    line-height: 1.5;
     color: var(--text-muted);
   }
 
@@ -714,15 +752,17 @@
     margin-left: auto;
     font-size: 10px;
     font-weight: 700;
-    padding: 1px 7px;
-    border-radius: 99px;
-    background: rgba(37, 99, 235, 0.14);
-    color: var(--accent-primary);
+    padding: 2px 7px;
+    border-radius: var(--radius-pill);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    border: 1px solid var(--brand-ring);
   }
 
   .mode-tag.fast {
-    background: rgba(245, 158, 11, 0.16);
-    color: #d97706;
+    background: var(--pro-badge-bg);
+    color: var(--pro-badge-text);
+    border-color: var(--pro-badge-border);
   }
 
   .target-tabs {
@@ -737,31 +777,40 @@
     justify-content: center;
     gap: 6px;
     height: 36px;
+    padding: 0 10px;
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface-subtle);
     color: var(--text-secondary);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
   }
 
+  .target-tab:hover:not(.active) {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
+  }
+
   .target-tab.active {
-    background: var(--accent-primary);
-    border-color: var(--accent-primary);
-    color: #fff;
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-on-brand);
+    box-shadow: 0 2px 8px var(--brand-ring);
   }
 
   .picker-panel {
     padding: 10px 12px;
     border-radius: 12px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface-subtle);
   }
 
   .hint {
     margin: 0;
     font-size: 12px;
+    line-height: 1.5;
     color: var(--text-muted);
   }
 
@@ -779,15 +828,26 @@
     padding: 8px 12px;
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    background: var(--bg-card);
     color: var(--text-primary);
     font-size: 12px;
     cursor: pointer;
   }
 
+  .pick-chip span {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .pick-chip:hover:not(.active) {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+
   .pick-chip.active {
-    border-color: var(--accent-primary);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-primary) 22%, transparent);
+    border-color: var(--brand-primary);
+    background: color-mix(in srgb, var(--brand-primary) 7%, var(--bg-card));
+    box-shadow: 0 0 0 2px var(--brand-ring);
   }
 
   .window-head {
@@ -813,16 +873,21 @@
     gap: 10px;
     padding: 7px 10px;
     border-radius: 8px;
-    border: 1px solid transparent;
-    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
   }
 
+  .window-row:hover:not(.active) {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+
   .window-row.active {
-    border-color: var(--accent-primary);
-    background: color-mix(in srgb, var(--accent-primary) 10%, var(--bg-surface));
+    border-color: var(--brand-primary);
+    background: color-mix(in srgb, var(--brand-primary) 10%, var(--bg-card));
   }
 
   .win-main {
@@ -845,7 +910,7 @@
     color: var(--text-muted);
     padding: 1px 6px;
     border-radius: 6px;
-    background: var(--bg-subtle);
+    background: var(--bg-input);
     flex-shrink: 0;
   }
 
@@ -865,15 +930,74 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
   }
 
-  .switch-inline,
+  .pill-toggle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .pill-toggle input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    pointer-events: none;
+  }
+
+  .pill-track {
+    width: 32px;
+    height: 18px;
+    border-radius: var(--radius-pill);
+    background: var(--border-strong);
+    padding: 2px;
+    display: inline-flex;
+    align-items: center;
+    transition: background-color 140ms ease;
+  }
+
+  .pill-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--bg-card);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.28);
+    transition: transform 140ms ease;
+  }
+
+  .pill-toggle.on {
+    color: var(--brand-text);
+  }
+
+  .pill-toggle.on .pill-track {
+    background: var(--brand-primary);
+  }
+
+  .pill-toggle.on .pill-thumb {
+    transform: translateX(14px);
+  }
+
   .chk {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     font-size: 12px;
     color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .chk input[type='checkbox'] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    flex-shrink: 0;
     cursor: pointer;
   }
 
@@ -886,8 +1010,9 @@
   .seg {
     display: inline-flex;
     padding: 2px;
+    gap: 2px;
     border-radius: 8px;
-    background: var(--bg-subtle);
+    background: var(--bg-input);
     border: 1px solid var(--border-subtle);
   }
 
@@ -901,9 +1026,15 @@
     cursor: pointer;
   }
 
+  .seg-btn:hover:not(.active) {
+    background: var(--bg-card);
+    color: var(--text-primary);
+  }
+
   .seg-btn.active {
-    background: var(--accent-primary);
-    color: #fff;
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
   }
 
   .audio-checks {
@@ -917,8 +1048,8 @@
     max-width: 190px;
     padding: 4px 8px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card);
     color: var(--text-primary);
     font-size: 11.5px;
   }
@@ -926,18 +1057,18 @@
   .studio-opts {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 12px;
+    gap: 8px;
+    padding: 11px 13px;
     border-radius: 10px;
-    background: color-mix(in srgb, var(--accent-primary) 7%, var(--bg-subtle));
-    border: 1px solid color-mix(in srgb, var(--accent-primary) 22%, var(--border-subtle));
+    background: var(--brand-soft);
+    border: 1px solid var(--brand-ring);
   }
 
   .err-banner {
-    padding: 8px 12px;
+    padding: 9px 12px;
     border-radius: 8px;
-    background: rgba(239, 68, 68, 0.12);
-    color: #dc2626;
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
     font-size: 12px;
     font-weight: 600;
   }
@@ -947,14 +1078,16 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    flex-wrap: wrap;
     padding: 12px 20px;
     border-top: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface-subtle);
   }
 
   .foot-tip {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
     font-size: 11.5px;
     color: var(--text-muted);
@@ -964,10 +1097,23 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    margin-left: auto;
   }
 
   .start-cta {
-    padding: 8px 18px;
+    height: 36px;
+    padding: 0 18px;
     font-weight: 700;
+  }
+
+  @media (max-width: 680px) {
+    .mode-grid,
+    .two-col {
+      grid-template-columns: 1fr;
+    }
+
+    .target-tabs {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

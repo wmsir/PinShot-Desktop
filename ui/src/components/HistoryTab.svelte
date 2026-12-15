@@ -425,7 +425,15 @@
     const pad = (n: number): string => String(n).padStart(2, '0');
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
+  function handleGuideKeyDown(e: KeyboardEvent): void {
+    if (guideModalOpen && e.key === 'Escape' && !exportingGuide) {
+      e.stopPropagation();
+      guideModalOpen = false;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleGuideKeyDown} />
 
 <div class="tab-wrap">
   <header class="studio-header">
@@ -939,8 +947,18 @@
 
 <!-- Operation Guide Builder Modal -->
 {#if guideModalOpen}
-  <div class="modal-scrim" role="dialog" aria-modal="true" aria-label="生成图文操作手册编排窗口">
-    <div class="guide-modal card">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="modal-scrim studio-modal-scrim"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    aria-label="生成图文操作手册编排窗口"
+    onmousedown={(e) => {
+      if (e.target === e.currentTarget && !exportingGuide) guideModalOpen = false;
+    }}
+  >
+    <div class="guide-modal studio-modal-card">
       <div class="gm-head">
         <div>
           <h3>📘 生成图文操作手册</h3>
@@ -1473,14 +1491,7 @@
 
   /* Guide Builder Modal */
   .modal-scrim {
-    position: fixed;
-    inset: 0;
     z-index: 90;
-    background: rgba(15, 23, 42, 0.58);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
   }
 
   .guide-modal {
@@ -1491,6 +1502,7 @@
     flex-direction: column;
     gap: 13px;
     overflow: hidden;
+    color: var(--text-primary);
   }
 
   .gm-head {
@@ -1501,8 +1513,17 @@
   }
 
   .gm-head h3 {
+    margin: 0;
     font-size: 16px;
     font-weight: 800;
+    color: var(--text-primary);
+  }
+
+  .subtitle {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.45;
   }
 
   .gm-meta-grid {
