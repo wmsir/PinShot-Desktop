@@ -10,10 +10,13 @@ use pinshot_core::gif_encoder::encode_gif89a;
 use pinshot_core::types::{
     AudioInputDeviceInfo, GifRecordingConfig, RecordingConfig, RectArea, VideoTranscodeProfile,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use pinshot_core::{
-    ClickEvent, CursorSample, RecordingMarker, RecordingTargetKind, RecordingTelemetrySidecar,
-    StudioExportFormat, StudioExportProgress, StudioExportRequest, StudioExportResolution,
-    StudioFrameCompositor, TimelineMapper, TELEMETRY_SIDECAR_VERSION,
+    ClickEvent, CursorSample, RecordingTelemetrySidecar, TELEMETRY_SIDECAR_VERSION,
+};
+use pinshot_core::{
+    RecordingMarker, RecordingTargetKind, StudioExportFormat, StudioExportProgress,
+    StudioExportRequest, StudioExportResolution, StudioFrameCompositor, TimelineMapper,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use pinshot_platform::is_primary_mouse_button_down;

@@ -385,6 +385,7 @@ pub fn is_pinshot_internal_chrome_title(title: &str) -> bool {
         || lower.contains("split-compare")
         || title.contains("剪贴板")
         || title.contains("提词器")
+        || title.contains("摄像头画中画")
 }
 
 /// Selects the display ID containing a CoreGraphics logical cursor point `(lx, ly)` by projecting

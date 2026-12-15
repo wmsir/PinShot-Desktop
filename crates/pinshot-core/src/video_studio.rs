@@ -900,7 +900,7 @@ pub fn evaluate_camera_at_ms(project: &VideoStudioProject, src_ms: u64) -> Studi
         }
         let target_zoom = z.scale.clamp(1.0, 3.5);
         let span = z.end_ms - z.start_ms;
-        let ease = z.easing_ms.clamp(80, 900).min(span / 2).max(1);
+        let ease = z.easing_ms.clamp(80, 900).clamp(1, (span / 2).max(1));
 
         let weight = if src_ms < z.start_ms + ease {
             smootherstep((src_ms - z.start_ms) as f32 / ease as f32)
@@ -1028,7 +1028,7 @@ pub fn compute_studio_canvas_layout(
                 StudioExportResolution::Hd720p => 720.0,
                 StudioExportResolution::Hd1080p => 1080.0,
                 StudioExportResolution::Uhd4k => 2160.0,
-                StudioExportResolution::Source => f64::from(sh.min(2160).max(720)),
+                StudioExportResolution::Source => f64::from(sh.clamp(720, 2160)),
             };
             let (cw, ch) = if rw >= rh {
                 ((base * (rw / rh)).round() as u32, base.round() as u32)
@@ -1849,8 +1849,12 @@ fn pixelate_rect_in_bounds(
                     cnt += 1;
                 }
             }
-            if cnt > 0 {
-                let rgb = [(r_sum / cnt) as u8, (g_sum / cnt) as u8, (b_sum / cnt) as u8];
+            if let (Some(r), Some(g), Some(b)) = (
+                r_sum.checked_div(cnt),
+                g_sum.checked_div(cnt),
+                b_sum.checked_div(cnt),
+            ) {
+                let rgb = [r as u8, g as u8, b as u8];
                 for y in by..by_end {
                     for x in bx..bx_end {
                         let off = (y * cw + x) * 4;
@@ -2115,7 +2119,7 @@ pub fn parse_srt_captions(input: &str) -> Vec<StudioCaptionCue> {
         let Some(start_ms) = parse_caption_timestamp_ms(lhs.trim()) else {
             continue;
         };
-        let rhs_token = rhs.trim().split_whitespace().next().unwrap_or("");
+        let rhs_token = rhs.split_whitespace().next().unwrap_or("");
         let Some(end_ms) = parse_caption_timestamp_ms(rhs_token) else {
             continue;
         };
