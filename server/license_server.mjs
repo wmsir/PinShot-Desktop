@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.10.3';
+export const SERVER_VERSION = '1.11.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -1119,6 +1119,7 @@ export class LicenseLedgerStore {
         licenseId: String(rec.licenseId),
         codeHash: String(rec.codeHash || ''),
         codeMasked: String(rec.codeMasked || '****'),
+        licenseCodeEnc: String(rec.licenseCodeEnc || ''),
         productId: String(rec.productId || productIdForTier(tier, planScope)),
         tier,
         planScope,
@@ -1531,7 +1532,7 @@ function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
   };
 }
 
-function summarizeLicenseForAdmin(record, nowMs) {
+function summarizeLicenseForAdmin(record, nowMs, { licenseCode = '' } = {}) {
   const quota = evaluateUnbindQuota(record.unbindHistory, nowMs);
   const status = computeEffectiveStatus(record, nowMs);
   const unbindsUsed30d = quota.prunedHistory.filter((t) => nowMs - t < 30 * MS_PER_DAY).length;
@@ -1539,6 +1540,8 @@ function summarizeLicenseForAdmin(record, nowMs) {
   return {
     licenseId: record.licenseId,
     codeMasked: record.codeMasked,
+    licenseCode: String(licenseCode || ''),
+    hasFullCode: Boolean(licenseCode),
     productId: record.productId,
     tier: record.tier,
     planScope: record.planScope || 'desktop',
@@ -1547,6 +1550,7 @@ function summarizeLicenseForAdmin(record, nowMs) {
     accountId: record.accountId || '',
     licenseeHint: record.licenseeHint || '',
     orderRefMasked: record.orderRefMasked || '',
+    orderId: record.orderId || '',
     issuedAt: record.issuedAt,
     expiresAt: record.expiresAt,
     durationYears: Number(record.durationYears || 0),
@@ -1557,6 +1561,8 @@ function summarizeLicenseForAdmin(record, nowMs) {
     firstActivatedAt: Number(record.firstActivatedAt || 0),
     startOnFirstActivation: Boolean(record.startOnFirstActivation),
     mergedIntoLicenseId: String(record.mergedIntoLicenseId || ''),
+    contributions: Array.isArray(record.contributions) ? record.contributions : [],
+    unbindHistory: Array.isArray(record.unbindHistory) ? record.unbindHistory : [],
     autoUpgradeThresholdYears: AUTO_UPGRADE_LIFETIME_YEARS,
     updatedAt: record.updatedAt || record.issuedAt,
     revokedAt: record.revokedAt || 0,
@@ -1763,12 +1769,39 @@ export function createLicenseServer(options = {}) {
     }
   }
 
+  function resolveAdminLicenseCode(record) {
+    if (!record) return '';
+    if (record.licenseCodeEnc) {
+      const dec = decryptOrderLicenseCode(record.licenseCodeEnc);
+      if (dec) return dec;
+    }
+    if (record.orderId) {
+      const ord = store.getOrderById(record.orderId);
+      if (ord && ord.issuedLicenseCodeEnc) {
+        const dec = decryptOrderLicenseCode(ord.issuedLicenseCodeEnc);
+        if (dec) return dec;
+      }
+    }
+    return '';
+  }
+
+  function backfillEncryptedCodeIfMissing(record, rawCode) {
+    if (!record || record.licenseCodeEnc) return;
+    const norm = normalizeLicenseCode(rawCode);
+    if (!norm || sha256Hex(norm) !== record.codeHash) return;
+    record.licenseCodeEnc = encryptOrderLicenseCode(norm);
+    store.touch(record);
+  }
+
   function sanitizeOrderForResponse(order, { includeLicenseCode = false, extra = null } = {}) {
     const safe = { ...order };
     delete safe.guestTokenHash;
     delete safe.issuedLicenseCodeEnc;
     if (includeLicenseCode && order.status === 'paid') {
-      const code = decryptOrderLicenseCode(order.issuedLicenseCodeEnc);
+      let code = decryptOrderLicenseCode(order.issuedLicenseCodeEnc);
+      if (!code && order.licenseId) {
+        code = resolveAdminLicenseCode(store.getById(order.licenseId));
+      }
       if (code) {
         safe.licenseCode = code;
       }
@@ -2116,6 +2149,7 @@ export function createLicenseServer(options = {}) {
       licenseId,
       codeHash: sha256Hex(normCode),
       codeMasked: maskSensitiveId(normCode),
+      licenseCodeEnc: encryptOrderLicenseCode(normCode),
       productId: order.productId,
       tier: order.tier,
       planScope: order.planScope || 'desktop',
@@ -2307,6 +2341,8 @@ export function createLicenseServer(options = {}) {
     '/api/v1/orders/create',
     '/api/v1/admin/overview',
     '/api/v1/admin/licenses',
+    '/api/v1/admin/licenses/bind-code',
+    '/api/v1/admin/licenses/rotate-code',
     '/api/v1/admin/orders',
     '/api/v1/admin/devices/unbind',
     '/api/v1/orders/confirm',
@@ -2643,7 +2679,9 @@ export function createLicenseServer(options = {}) {
       const scopeFilter = String(parsedUrl.searchParams.get('scope') || 'all').trim().toLowerCase();
       const q = String(parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
 
-      const all = Array.from(store.records.values()).map((rec) => summarizeLicenseForAdmin(rec, nowMs));
+      const all = Array.from(store.records.values()).map((rec) =>
+        summarizeLicenseForAdmin(rec, nowMs, { licenseCode: resolveAdminLicenseCode(rec) })
+      );
       const filteredList = all
         .filter((lic) => {
           if (statusFilter && statusFilter !== 'all' && lic.status !== statusFilter) return false;
@@ -2652,9 +2690,11 @@ export function createLicenseServer(options = {}) {
           if (q) {
             const fields = [
               lic.licenseId,
+              lic.licenseCode,
               lic.codeMasked,
               lic.accountId,
               lic.licenseeHint,
+              lic.orderId,
               lic.orderRefMasked,
               lic.mergedIntoLicenseId,
             ];
@@ -2689,10 +2729,13 @@ export function createLicenseServer(options = {}) {
 
       const statusFilter = String(parsedUrl.searchParams.get('status') || 'all').trim().toLowerCase();
       const q = String(parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+      const includeCode =
+        parsedUrl.searchParams.get('includeCode') === '1' ||
+        parsedUrl.searchParams.get('includeCode') === 'true';
 
       const allOrders = Array.from(store.orders.values()).map((ord) =>
         sanitizeOrderForResponse(ord, {
-          includeLicenseCode: false,
+          includeLicenseCode: includeCode,
           extra: {
             isGuest: !ord.accountId,
             issuedLicenseId: ord.licenseId || '',
@@ -2713,6 +2756,8 @@ export function createLicenseServer(options = {}) {
               ord.accountNameMasked,
               ord.contactEmailMasked,
               ord.issuedLicenseId,
+              ord.licenseCode,
+              ord.codeMasked,
               ord.externalTxnId,
             ];
             const matched = fields.some((val) => String(val || '').toLowerCase().includes(q));
@@ -2828,6 +2873,8 @@ export function createLicenseServer(options = {}) {
 
     const postRoutes = new Set([
       '/api/v1/admin/devices/unbind',
+      '/api/v1/admin/licenses/bind-code',
+      '/api/v1/admin/licenses/rotate-code',
       '/api/v1/orders/create',
       '/api/v1/orders/confirm',
       '/api/v1/webhooks/payment',
@@ -2920,7 +2967,146 @@ export function createLicenseServer(options = {}) {
             removedDeviceMasked: target.deviceIdMasked,
             activeDevicesCount: record.activeDevices.length,
             maxDevices: record.maxDevices,
-            license: summarizeLicenseForAdmin(record, nowMs),
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: resolveAdminLicenseCode(record) }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/licenses/bind-code (Super-Admin — verify & backfill legacy hash-only code)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses/bind-code') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const licenseId = String(body.licenseId || '').trim();
+      const rawCode = String(body.licenseCode ?? body.code ?? '').trim();
+      if (!licenseId || !rawCode) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseId 与 licenseCode 均为必填项',
+        });
+        return;
+      }
+      const normCode = normalizeLicenseCode(rawCode);
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
+        if (sha256Hex(normCode) !== record.codeHash) {
+          return {
+            statusCode: 400,
+            body: {
+              ok: false,
+              errorCode: 'CODE_HASH_MISMATCH',
+              error: `输入的激活码与该授权历史哈希（尾号 ${record.codeMasked}）不匹配，请核对后重试`,
+            },
+          };
+        }
+        record.licenseCodeEnc = encryptOrderLicenseCode(normCode);
+        record.updatedAt = nowMs;
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            licenseId: record.licenseId,
+            licenseCode: normCode,
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: normCode }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/licenses/rotate-code (Super-Admin — issue replacement code keeping bound devices/validity)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses/rotate-code') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const licenseId = String(body.licenseId || '').trim();
+      const customCode = String(body.customCode ?? body.licenseCode ?? '').trim();
+      if (!licenseId) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseId 为必填项',
+        });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
+        if (record.status === 'revoked') {
+          return {
+            statusCode: 409,
+            body: { ok: false, errorCode: 'LICENSE_REVOKED', error: '已吊销授权不支持换发激活码' },
+          };
+        }
+        let nextCode = '';
+        if (customCode) {
+          nextCode = normalizeLicenseCode(customCode);
+          if (nextCode.length < 8) {
+            return {
+              statusCode: 400,
+              body: { ok: false, errorCode: 'INVALID_LICENSE_CODE', error: '自定义激活码长度不能少于 8 位' },
+            };
+          }
+          const dup = store.getByLicenseCode(nextCode);
+          if (dup && dup.licenseId !== record.licenseId) {
+            return {
+              statusCode: 409,
+              body: { ok: false, errorCode: 'DUPLICATE_LICENSE_CODE', error: '该自定义激活码已被其他授权占用' },
+            };
+          }
+        } else {
+          nextCode = generateLicenseCode();
+          while (store.codeHashIndex.has(sha256Hex(nextCode))) {
+            nextCode = generateLicenseCode();
+          }
+        }
+        const oldHash = record.codeHash;
+        if (oldHash && store.codeHashIndex.get(oldHash) === record.licenseId) {
+          store.codeHashIndex.delete(oldHash);
+        }
+        const nextHash = sha256Hex(nextCode);
+        record.codeHash = nextHash;
+        record.codeMasked = maskSensitiveId(nextCode);
+        record.licenseCodeEnc = encryptOrderLicenseCode(nextCode);
+        record.updatedAt = nowMs;
+        store.codeHashIndex.set(nextHash, record.licenseId);
+        if (record.orderId) {
+          const ord = store.getOrderById(record.orderId);
+          if (ord && ord.licenseId === record.licenseId) {
+            ord.codeMasked = record.codeMasked;
+            ord.issuedLicenseCodeEnc = record.licenseCodeEnc;
+            ord.updatedAt = nowMs;
+            store.setOrder(ord);
+          }
+        }
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            licenseId: record.licenseId,
+            licenseCode: nextCode,
+            codeMasked: record.codeMasked,
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: nextCode }),
           },
         };
       });
@@ -3245,6 +3431,7 @@ export function createLicenseServer(options = {}) {
           licenseId,
           codeHash: sha256Hex(normCode),
           codeMasked: maskSensitiveId(normCode),
+          licenseCodeEnc: encryptOrderLicenseCode(normCode),
           productId: productIdForTier(tier, 'all_platforms'),
           tier,
           planScope: 'all_platforms',
@@ -3324,6 +3511,7 @@ export function createLicenseServer(options = {}) {
             body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权码不存在或输入有误' },
           };
         }
+        backfillEncryptedCodeIfMissing(record, rawCode);
         if (record.status === 'revoked') {
           return {
             statusCode: 403,
@@ -4250,6 +4438,7 @@ export function createLicenseServer(options = {}) {
             licenseId,
             codeHash,
             codeMasked: maskSensitiveId(normCode),
+            licenseCodeEnc: encryptOrderLicenseCode(normCode),
             productId: finalProductId,
             tier: finalTier,
             planScope,
@@ -4367,6 +4556,7 @@ export function createLicenseServer(options = {}) {
             body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '授权码不存在或输入有误' },
           };
         }
+        backfillEncryptedCodeIfMissing(record, rawCode);
         if (record.status === 'revoked') {
           return {
             statusCode: 403,

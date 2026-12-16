@@ -238,7 +238,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.10.3');
+    assert.equal(health.json.version, '1.11.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1282,7 +1282,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.10.3');
+    assert.equal(okOneId.json.serverVersion, '1.11.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -2478,5 +2478,111 @@ test('ledger: touch() coalesces heartbeat writes, flushPending() persists them, 
     assert.deepEqual(reloadedOrders.listOrdersByAccountId(''), []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.11.0 super-admin full activation code custody (zero disk plaintext), includeCode orders, bind-code & rotate-code', async () => {
+  const srv = await startTestServer({ disableRateLimit: true });
+  const adminHeaders = { Authorization: `Bearer ${ADMIN_TOKEN}` };
+  try {
+    // 1. Newly issued manual license stores encrypted code (zero plaintext on disk) & returns full code to super-admin
+    const issued = await srv.requestJson(
+      'POST',
+      '/api/v1/license/issue',
+      { tier: 'pro_lifetime', maxDevices: 3, licenseeHint: 'custody@fwpt.cn' },
+      adminHeaders
+    );
+    assert.equal(issued.status, 201);
+    const fullCode = issued.json.licenseCode;
+    const licId = issued.json.licenseId;
+    const diskRaw = fs.readFileSync(srv.storePath, 'utf8');
+    assert.equal(diskRaw.includes(fullCode), false, 'plaintext licenseCode must never be written to disk');
+
+    const adminList = await srv.requestJson('GET', '/api/v1/admin/licenses', undefined, adminHeaders);
+    assert.equal(adminList.status, 200);
+    const found = adminList.json.licenses.find((l) => l.licenseId === licId);
+    assert.ok(found);
+    assert.equal(found.licenseCode, fullCode);
+    assert.equal(found.hasFullCode, true);
+
+    // Search by full licenseCode works
+    const searchRes = await srv.requestJson(
+      'GET',
+      `/api/v1/admin/licenses?q=${encodeURIComponent(fullCode)}`,
+      undefined,
+      adminHeaders
+    );
+    assert.equal(searchRes.json.licenses.length, 1);
+    assert.equal(searchRes.json.licenses[0].licenseId, licId);
+
+    // 2. Paid order exposes full licenseCode only when includeCode=1 is passed
+    const ordCreate = await srv.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'pro_lifetime',
+      payChannel: 'wechat',
+      contactEmail: 'buyer@fwpt.cn',
+    });
+    const orderId = ordCreate.json.order.orderId;
+    const ordConfirm = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId }, adminHeaders);
+    assert.equal(ordConfirm.status, 200);
+    const ordCode = ordConfirm.json.licenseCode;
+
+    const ordNoCode = await srv.requestJson('GET', `/api/v1/admin/orders?q=${orderId}`, undefined, adminHeaders);
+    assert.equal('licenseCode' in ordNoCode.json.orders[0], false);
+    const ordWithCode = await srv.requestJson(
+      'GET',
+      `/api/v1/admin/orders?includeCode=1&q=${orderId}`,
+      undefined,
+      adminHeaders
+    );
+    assert.equal(ordWithCode.json.orders[0].licenseCode, ordCode);
+
+    // 3. Simulate legacy hash-only record (licenseCodeEnc stripped) -> bind-code verifies SHA-256 & restores full code
+    const rawRec = srv.app.store.getById(licId);
+    rawRec.licenseCodeEnc = '';
+    srv.app.store.upsert(rawRec);
+    const beforeBind = await srv.requestJson('GET', `/api/v1/admin/licenses?q=${licId}`, undefined, adminHeaders);
+    assert.equal(beforeBind.json.licenses[0].licenseCode, '');
+    assert.equal(beforeBind.json.licenses[0].hasFullCode, false);
+
+    const badBind = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/licenses/bind-code',
+      { licenseId: licId, licenseCode: 'PS-WRONG-CODE-1234-5678' },
+      adminHeaders
+    );
+    assert.equal(badBind.status, 400);
+
+    const okBind = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/licenses/bind-code',
+      { licenseId: licId, licenseCode: fullCode },
+      adminHeaders
+    );
+    assert.equal(okBind.status, 200);
+    assert.equal(okBind.json.license.licenseCode, fullCode);
+
+    // 4. Bind a device, then rotate-code keeps the device bound while issuing a new full code
+    const actRes = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: fullCode,
+      deviceId: 'WIN-ROTATE-TEST-DEVICE-001',
+      deviceLabel: 'Workstation-01',
+      platform: 'windows',
+    });
+    assert.equal(actRes.status, 200);
+
+    const rotated = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/licenses/rotate-code',
+      { licenseId: licId },
+      adminHeaders
+    );
+    assert.equal(rotated.status, 200);
+    assert.notEqual(rotated.json.licenseCode, fullCode);
+    assert.match(rotated.json.licenseCode, /^PS-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.equal(rotated.json.license.activeDevicesCount, 1);
+    assert.equal(rotated.json.license.devices[0].deviceLabel, 'Workstation-01');
+    assert.equal(fs.readFileSync(srv.storePath, 'utf8').includes(rotated.json.licenseCode), false);
+  } finally {
+    await srv.close();
   }
 });
