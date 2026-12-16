@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.10.2';
+export const APP_VERSION = '1.10.3';
 export const DEVELOPER_LEGAL_ENTITY = 'FWPT.CN';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -1528,6 +1528,7 @@ export interface AppSettings {
   minimizeToTrayOnClose: boolean;
   launchAtStartup: boolean;
   trayLeftClickAction: TrayLeftClickAction;
+  trayLeftClickExplicit?: boolean;
   showMagnifier: boolean;
   playShutterSound: boolean;
   showCornerToast: boolean;
@@ -1819,7 +1820,8 @@ export function createDefaultAppSettings(): AppSettings {
     autoSaveToDownloadDir: false,
     minimizeToTrayOnClose: true,
     launchAtStartup: false,
-    trayLeftClickAction: 'capture',
+    trayLeftClickAction: 'show_main',
+    trayLeftClickExplicit: true,
     showMagnifier: true,
     playShutterSound: true,
     showCornerToast: true,

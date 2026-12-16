@@ -608,8 +608,8 @@
   ];
 
   const TRAY_ACTIONS: Array<{ id: TrayLeftClickAction; label: string }> = [
+    { id: 'show_main', label: '打开主窗口（推荐）' },
     { id: 'capture', label: '立即开始区域截图' },
-    { id: 'show_main', label: '打开主控制中心' },
   ];
 
   const RECORDING_MODES: Array<{ id: RecordingMode; label: string }> = [
@@ -729,7 +729,7 @@
     <div class="setting-row">
       <div>
         <strong>托盘图标左键点击行为</strong>
-        <p>自定义点击 Windows 系统托盘 / macOS 菜单栏图标时的快捷动作</p>
+        <p>默认单击托盘图标弹出主窗口（截图/录屏随时按全局快捷键触发），也可按习惯切换为直接截图</p>
       </div>
       <div class="seg">
         {#each TRAY_ACTIONS as ta}

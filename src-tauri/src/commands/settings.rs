@@ -186,6 +186,7 @@ pub async fn save_app_settings(
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
     settings.record_countdown_explicit = true;
+    settings.tray_left_click_explicit = true;
     let app_bg = app.clone();
     let settings_to_save = settings.clone();
     let (hotkeys_changed, split_dock_changed, has_secret, has_tr_secret) =

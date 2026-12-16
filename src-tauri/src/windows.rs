@@ -87,9 +87,197 @@ pub fn is_fullscreen_capture_region(region: RectArea, display: &DisplayTargetInf
         || (region.width >= display.width_px && region.height >= display.height_px)
 }
 
+/// Tracks live Win32 HWNDs that already have a WebView2 `ProcessFailed` recovery guard attached,
+/// keeping installation idempotent across repeated show/focus calls and fresh across recreated windows.
+#[cfg(target_os = "windows")]
+static GUARDED_WEBVIEW_HWNDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<isize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn guarded_hwnds() -> &'static std::sync::Mutex<std::collections::HashSet<isize>> {
+    GUARDED_WEBVIEW_HWNDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Removes a destroyed window's HWND from the WebView2 guard registry so recycled OS HWNDs
+/// always receive a fresh `ProcessFailed` handler.
+pub fn unregister_guarded_webview_hwnd(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        if hwnd_raw == 0 {
+            return;
+        }
+        if let Ok(mut set) = guarded_hwnds().lock() {
+            set.remove(&hwnd_raw);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// Attaches a Windows WebView2 `ICoreWebView2::add_ProcessFailed` self-healing listener (once per
+/// live HWND) so a renderer or Chromium GPU process crash during heavy hardware screen recording
+/// automatically cycles compositor visibility and reloads instead of leaving a dead white window.
+pub fn install_webview_white_screen_guard(win: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED,
+        };
+        use webview2_com::ProcessFailedEventHandler;
+
+        let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        if hwnd_raw == 0 {
+            return;
+        }
+        let inserted = guarded_hwnds()
+            .lock()
+            .map(|mut set| set.insert(hwnd_raw))
+            .unwrap_or(false);
+        if !inserted {
+            return;
+        }
+
+        let _ = win.with_webview(move |wv| {
+            let controller = wv.controller();
+            let Ok(core) = (unsafe { controller.CoreWebView2() }) else {
+                unregister_guarded_webview_hwnd(hwnd_raw);
+                return;
+            };
+            let controller_for_cb = controller.clone();
+            let recent_reloads = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+            let mut token: i64 = 0;
+            let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(a) = args {
+                    let _ = unsafe { a.ProcessFailedKind(&mut kind) };
+                }
+                let is_gpu_crash = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED;
+                let needs_recovery = is_gpu_crash
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                    || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                if !needs_recovery {
+                    return Ok(());
+                }
+
+                if is_gpu_crash {
+                    let _ = unsafe { controller_for_cb.SetIsVisible(false) };
+                    let _ = unsafe { controller_for_cb.SetIsVisible(true) };
+                    let _ = unsafe { controller_for_cb.NotifyParentWindowPositionChanged() };
+                }
+
+                // Rate-limit auto-reloads (max 3 within 15s) to guarantee zero reload loops.
+                let allow_reload = recent_reloads
+                    .lock()
+                    .map(|mut times| {
+                        let now = Instant::now();
+                        times.retain(|t| now.duration_since(*t) < Duration::from_secs(15));
+                        if times.len() < 3 {
+                            times.push(now);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if allow_reload {
+                    let Some(wv_core) = sender else {
+                        pinshot_platform::force_window_repaint(hwnd_raw);
+                        return Ok(());
+                    };
+                    let _ = unsafe { wv_core.Reload() };
+                }
+                pinshot_platform::force_window_repaint(hwnd_raw);
+                Ok(())
+            }));
+            if unsafe { core.add_ProcessFailed(&handler, &mut token) }.is_err() {
+                unregister_guarded_webview_hwnd(hwnd_raw);
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win;
+    }
+}
+
+/// Wakes a Windows WebView2 `ICoreWebView2Controller` DirectComposition compositor after show,
+/// unminimize, focus restore, or display-affinity change. Tauri v2's `win.show()` only calls
+/// `ShowWindow` on the outer HWND and does not re-assert `ICoreWebView2Controller::SetIsVisible`
+/// or `SetBounds`, which can leave a window blank white after hiding during screen recording.
+pub fn wake_webview_compositor(win: &WebviewWindow, force_cycle: bool) {
+    install_webview_white_screen_guard(win);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::RECT;
+
+        let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let _ = win.with_webview(move |wv| {
+            let controller = wv.controller();
+            let mut bounds = RECT::default();
+            let has_bounds = unsafe { controller.Bounds(&mut bounds) }.is_ok()
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top;
+
+            if force_cycle {
+                let _ = unsafe { controller.SetIsVisible(false) };
+                let _ = unsafe { controller.SetIsVisible(true) };
+                if has_bounds {
+                    let _ = unsafe { controller.SetBounds(bounds) };
+                }
+                let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+            } else {
+                let mut vis = BOOL(0);
+                let is_vis =
+                    unsafe { controller.IsVisible(&mut vis) }.is_ok() && vis.as_bool();
+                if !is_vis {
+                    let _ = unsafe { controller.SetIsVisible(true) };
+                    if has_bounds {
+                        let _ = unsafe { controller.SetBounds(bounds) };
+                    }
+                }
+                let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+            }
+        });
+        if hwnd_raw != 0 {
+            pinshot_platform::force_window_repaint(hwnd_raw);
+        }
+        let _ = win.eval("window.__pinshotWakePaint && window.__pinshotWakePaint()");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = force_cycle;
+    }
+}
+
+/// Lightweight focus-restore hook called from `WindowEvent::Focused(true)` so even windows
+/// restored directly by Windows taskbar / Alt+Tab wake WebView2 without flickering.
+pub fn ensure_webview_awake_on_focus(app: &AppHandle, label: &str) {
+    if is_transparent_webview_window(label) {
+        return;
+    }
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    if win.is_visible().unwrap_or(false) {
+        wake_webview_compositor(&win, false);
+    }
+}
+
 /// Reveals a floating HUD window without stealing keyboard/mouse focus from the user's active
-/// desktop application, while ALWAYS invoking `win.show()` so Windows WebView2 sets
-/// `ICoreWebView2Controller::IsVisible = TRUE` and never paints a blank white surface.
+/// desktop application, while ALWAYS invoking `win.show()` + `wake_webview_compositor` so
+/// Windows WebView2 sets `ICoreWebView2Controller::IsVisible = TRUE` and never paints solid white.
 pub fn show_window_without_focus(win: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
@@ -98,8 +286,8 @@ pub fn show_window_without_focus(win: &WebviewWindow) {
         let _ = win.show();
         if hwnd_raw != 0 {
             pinshot_platform::restore_foreground_window_if_stolen(prev_fg, hwnd_raw);
-            pinshot_platform::force_window_repaint(hwnd_raw);
         }
+        wake_webview_compositor(win, true);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -212,6 +400,7 @@ pub fn update_tray_recording_tooltip(app: &AppHandle, recording: bool) {
 /// Disables OS DWM show/hide fade-out animations on `win` so hiding before screen capture
 /// completes instantaneously with zero translucent ghost shadow on Windows 10/11.
 pub fn disable_dwm_transitions(win: &WebviewWindow) {
+    install_webview_white_screen_guard(win);
     #[cfg(target_os = "windows")]
     if let Ok(hwnd) = win.hwnd() {
         let _ = pinshot_platform::disable_window_dwm_transitions(hwnd.0 as isize);
@@ -293,7 +482,26 @@ pub fn set_self_windows_excluded_for_recording(app: &AppHandle, excluded: bool) 
             } else {
                 is_capture_chrome_window(&label) || excluded
             };
-            apply_window_capture_exclusion(&win, should_exclude);
+            #[cfg(target_os = "windows")]
+            {
+                let is_vis = win.is_visible().unwrap_or(false);
+                // Never toggle WDA_EXCLUDEFROMCAPTURE on a hidden non-chrome window (like `main`
+                // while hidden during recording): hidden HWNDs are never captured, and affinity
+                // thrashing across hide/show detaches WebView2's DirectComposition surface.
+                if should_exclude && !is_vis && !is_capture_chrome_window(&label) {
+                    continue;
+                }
+                let hwnd_raw = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+                let was_excluded = pinshot_platform::is_window_excluded_from_capture(hwnd_raw);
+                apply_window_capture_exclusion(&win, should_exclude);
+                if was_excluded != should_exclude && is_vis {
+                    wake_webview_compositor(&win, true);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                apply_window_capture_exclusion(&win, should_exclude);
+            }
             continue;
         }
 
@@ -382,6 +590,7 @@ pub fn show_pin_window_if_allowed(app: &AppHandle, win: &WebviewWindow, window_l
     }
     let _ = win.show();
     let _ = win.set_always_on_top(true);
+    wake_webview_compositor(win, false);
 }
 
 /// Temporarily hides all currently visible `pin-*` windows before scroll capture starts so
@@ -747,10 +956,20 @@ pub fn show_main_window(app: &AppHandle) {
         let should_exclude = app
             .try_state::<AppState>()
             .is_some_and(|s| s.should_exclude_self_during_recording());
-        apply_window_capture_exclusion(&win, should_exclude);
         let _ = win.unminimize();
         let _ = win.show();
+        apply_window_capture_exclusion(&win, should_exclude);
         let _ = win.set_focus();
+        wake_webview_compositor(&win, true);
+        // Second-pass settle check after Windows finishes unminimize/DWM transition frames.
+        #[cfg(target_os = "windows")]
+        {
+            let app_later = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                ensure_webview_awake_on_focus(&app_later, WINDOW_MAIN);
+            });
+        }
     }
 }
 
@@ -762,9 +981,10 @@ pub fn hide_main_window(app: &AppHandle) {
 }
 
 /// Hides all interactive PinShot UI chrome that could contaminate a desktop screenshot or
-/// recording (`main`, `overlay`, `clipboard-popup`, `toast`), disables Windows DWM fade-out
-/// animations, and temporarily marks opaque hidden windows with `WDA_EXCLUDEFROMCAPTURE` so
-/// zero ghost shadow ever leaks into captured frames. Returns `true` if any window was visible.
+/// recording (`main`, `overlay`, `clipboard-popup`, `toast`) with Windows DWM fade-out transitions
+/// disabled so zero ghost shadow ever leaks into captured frames. Hidden windows are intentionally
+/// NOT toggled with `WDA_EXCLUDEFROMCAPTURE` because affinity thrashing across hide/show detaches
+/// Chromium WebView2's DirectComposition swapchain and can blank the main window solid white.
 pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
     let mut any_visible = false;
     for label in [
@@ -778,11 +998,8 @@ pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
             let was_vis = win.is_visible().unwrap_or(false);
             if was_vis {
                 any_visible = true;
+                let _ = win.hide();
             }
-            if !is_transparent_webview_window(label) {
-                apply_window_capture_exclusion(&win, true);
-            }
-            let _ = win.hide();
         }
     }
     any_visible
@@ -1055,6 +1272,7 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     focus_window_foreground(&win);
+    wake_webview_compositor(&win, true);
     let _ = app.emit("clipboard-popup-opened", true);
     Ok(())
 }
@@ -1136,6 +1354,7 @@ pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
     let _ = win.set_always_on_top(true);
     let _ = win.show();
     focus_window_foreground(&win);
+    wake_webview_compositor(&win, true);
     let _ = app.emit("teleprompter-updated", true);
     sync_recording_border_menu_state(app, None);
     Ok(())
@@ -1198,13 +1417,14 @@ pub fn open_or_focus_tool_window(
                 .is_some_and(|s| s.should_exclude_self_during_recording())
     };
     if let Some(win) = app.get_webview_window(label) {
+        let _ = win.unminimize();
+        let _ = win.show();
         if should_exclude {
             apply_window_capture_exclusion(&win, true);
         }
-        let _ = win.unminimize();
-        let _ = win.show();
         let _ = win.set_always_on_top(always_on_top);
         let _ = win.set_focus();
+        wake_webview_compositor(&win, true);
         let _ = app.emit(&format!("{label}-updated"), true);
         return Ok(());
     }
@@ -1239,10 +1459,7 @@ pub fn open_or_focus_tool_window(
         apply_window_capture_exclusion(&win, true);
     }
     let _ = win.show();
-    #[cfg(target_os = "windows")]
-    if let Ok(hwnd) = win.hwnd() {
-        pinshot_platform::force_window_repaint(hwnd.0 as isize);
-    }
+    wake_webview_compositor(&win, true);
 
     let _ = app.emit(&format!("{label}-updated"), true);
     Ok(())
@@ -1593,6 +1810,7 @@ pub fn open_or_position_split_dock_window(
             let _ = win.set_position(pos);
         }
         let _ = win.show();
+        wake_webview_compositor(&win, true);
     }
 
     #[cfg(target_os = "windows")]

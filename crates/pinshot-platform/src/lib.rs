@@ -138,6 +138,19 @@ pub fn is_primary_mouse_button_down() -> bool {
     }
 }
 
+/// Queries whether a native window currently has OS screen-capture exclusion enabled.
+pub fn is_window_excluded_from_capture(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_window_excluded_from_capture(hwnd_raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
 /// Excludes (or re-includes) a native window from OS screen capture APIs when supported.
 /// On Windows this applies `SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)`.
 pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool {

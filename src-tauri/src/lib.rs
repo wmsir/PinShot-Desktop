@@ -962,20 +962,22 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } => {
                 let handle = tray.app_handle();
                 let state = handle.state::<AppState>();
                 // If recording silently in background with the control bar hidden, clicking the tray
-                // restores the control bar instead of interrupting the recording with a capture overlay.
-                let is_recording = state.video_recorder.lock().is_ok_and(|g| g.is_some());
-                if is_recording {
+                // restores the control bar instead of interrupting the recording.
+                if state.video_recorder.lock().is_ok_and(|g| g.is_some()) {
                     let _ = commands::media::show_recorder_bar(handle.clone(), state);
+                    return;
+                }
+                if state.gif_recorder.lock().is_ok_and(|g| g.is_some()) {
+                    let _ = windows::open_gif_bar(handle);
                     return;
                 }
                 let action = state
@@ -984,14 +986,29 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                     .map(|s| s.tray_left_click_action)
                     .unwrap_or_default();
                 match action {
-                    TrayLeftClickAction::Capture => {
-                        dispatch_hotkey_action(handle, HotkeyAction::Capture);
-                    }
                     TrayLeftClickAction::ShowMain => {
                         windows::show_main_window(handle);
                     }
+                    TrayLeftClickAction::Capture => {
+                        dispatch_hotkey_action(handle, HotkeyAction::Capture);
+                    }
                 }
             }
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                let handle = tray.app_handle();
+                let state = handle.state::<AppState>();
+                if state.video_recorder.lock().is_ok_and(|g| g.is_some()) {
+                    let _ = commands::media::show_recorder_bar(handle.clone(), state);
+                } else if state.gif_recorder.lock().is_ok_and(|g| g.is_some()) {
+                    let _ = windows::open_gif_bar(handle);
+                } else {
+                    windows::show_main_window(handle);
+                }
+            }
+            _ => {}
         })
         .build(app)
         .map_err(|e| e.to_string())?;
@@ -1685,7 +1702,14 @@ pub fn run() {
                     });
                 }
             }
+            WindowEvent::Focused(true) => {
+                windows::ensure_webview_awake_on_focus(window.app_handle(), window.label());
+            }
             WindowEvent::Destroyed => {
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = window.hwnd() {
+                    windows::unregister_guarded_webview_hwnd(hwnd.0 as isize);
+                }
                 let label = window.label();
                 let app = window.app_handle();
                 if label.starts_with("pin-") {

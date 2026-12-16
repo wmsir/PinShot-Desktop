@@ -1369,8 +1369,8 @@ pub enum ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrayLeftClickAction {
-    #[default]
     Capture,
+    #[default]
     ShowMain,
 }
 
@@ -1934,6 +1934,8 @@ pub struct AppSettings {
     pub minimize_to_tray_on_close: bool,
     pub launch_at_startup: bool,
     pub tray_left_click_action: TrayLeftClickAction,
+    #[serde(default)]
+    pub tray_left_click_explicit: bool,
     pub show_magnifier: bool,
     pub play_shutter_sound: bool,
     pub show_corner_toast: bool,
@@ -2033,7 +2035,8 @@ impl Default for AppSettings {
             auto_save_to_download_dir: false,
             minimize_to_tray_on_close: true,
             launch_at_startup: false,
-            tray_left_click_action: TrayLeftClickAction::Capture,
+            tray_left_click_action: TrayLeftClickAction::ShowMain,
+            tray_left_click_explicit: true,
             show_magnifier: true,
             play_shutter_sound: true,
             show_corner_toast: true,
@@ -2363,7 +2366,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.10.2");
+        assert_eq!(APP_VERSION, "1.10.3");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -3178,6 +3181,18 @@ mod tests {
         let raw = r#"{"id":"h1","filePath":"/tmp/a.png","title":"t","kind":"screenshot","width":1,"height":1,"createdAt":1,"fileSizeBytes":1}"#;
         let item: CaptureHistoryItem = serde_json::from_str(raw).expect("legacy history item");
         assert!(!item.starred);
+    }
+
+    #[test]
+    fn tray_left_click_defaults_to_show_main_and_detects_legacy_settings() {
+        assert_eq!(TrayLeftClickAction::default(), TrayLeftClickAction::ShowMain);
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.tray_left_click_action, TrayLeftClickAction::ShowMain);
+        assert!(defaults.tray_left_click_explicit);
+        let legacy: AppSettings = serde_json::from_str(r#"{"trayLeftClickAction":"capture"}"#)
+            .expect("legacy settings deserialize");
+        assert_eq!(legacy.tray_left_click_action, TrayLeftClickAction::Capture);
+        assert!(!legacy.tray_left_click_explicit);
     }
 
     #[test]

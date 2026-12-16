@@ -342,4 +342,49 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(historyTabSrc).toContain('selectedImageIds');
     expect(historyTabSrc).toContain('toggleSelectAllFiltered');
   });
+
+  it('guards v1.10.3 5-layer WebView2 white-screen prevention & tray left-click ShowMain default', () => {
+    const windowsRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/windows.rs'), 'utf8');
+    const winPlatformRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-platform/src/windows.rs'),
+      'utf8'
+    );
+    const libRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/lib.rs'), 'utf8');
+    const stateRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/state.rs'), 'utf8');
+    const mainTs = readFileSync(resolve(__dirname, '../../main.ts'), 'utf8');
+    const settingsTabSrc = readFileSync(resolve(__dirname, '../../components/SettingsTab.svelte'), 'utf8');
+    const typesTs = readFileSync(resolve(__dirname, '../types.ts'), 'utf8');
+
+    // 1. WebView2 ProcessFailed auto-recovery + direct ICoreWebView2Controller compositor wake-up
+    expect(windowsRs).toContain('install_webview_white_screen_guard');
+    expect(windowsRs).toContain('add_ProcessFailed');
+    expect(windowsRs).toContain('wake_webview_compositor');
+    expect(windowsRs).toContain('ensure_webview_awake_on_focus');
+    expect(windowsRs).toContain('SetIsVisible(false)');
+    expect(windowsRs).toContain('SetIsVisible(true)');
+    expect(windowsRs).toContain('NotifyParentWindowPositionChanged');
+    expect(libRs).toContain('WindowEvent::Focused(true)');
+    expect(libRs).toContain('ensure_webview_awake_on_focus');
+
+    // 2. Skip redundant SetWindowDisplayAffinity toggles and never toggle WDA_EXCLUDEFROMCAPTURE on hidden main
+    expect(winPlatformRs).toContain('GetWindowDisplayAffinity');
+    expect(winPlatformRs).toContain('is_window_excluded_from_capture');
+    const hideFnStart = windowsRs.indexOf('pub fn hide_windows_for_screen_capture');
+    const hideFnEnd = windowsRs.indexOf('pub async fn wait_for_compositor_after_hide', hideFnStart);
+    expect(hideFnStart).toBeGreaterThan(-1);
+    expect(hideFnEnd).toBeGreaterThan(hideFnStart);
+    const hideFnBody = windowsRs.slice(hideFnStart, hideFnEnd);
+    expect(hideFnBody).not.toContain('apply_window_capture_exclusion');
+
+    // 3. Frontend GPU paint nudge & blank-DOM auto-remount self-healing
+    expect(mainTs).toContain('__pinshotWakePaint');
+    expect(mainTs).toContain('childElementCount === 0');
+    expect(mainTs).toContain("addEventListener('visibilitychange'");
+
+    // 4. Tray left-click defaults to ShowMain (with legacy settings.json migration & double-click support)
+    expect(typesTs).toContain("trayLeftClickAction: 'show_main'");
+    expect(stateRs).toContain('tray_left_click_explicit');
+    expect(libRs).toContain('TrayIconEvent::DoubleClick');
+    expect(settingsTabSrc.indexOf("id: 'show_main'")).toBeLessThan(settingsTabSrc.indexOf("id: 'capture'"));
+  });
 });

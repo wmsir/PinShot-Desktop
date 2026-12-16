@@ -808,6 +808,11 @@ impl AppState {
             settings.record_countdown_explicit = true;
             settings_dirty = true;
         }
+        if !settings.tray_left_click_explicit {
+            settings.tray_left_click_action = pinshot_core::TrayLeftClickAction::ShowMain;
+            settings.tray_left_click_explicit = true;
+            settings_dirty = true;
+        }
         if settings_dirty && active_settings_path.is_file() {
             save_json_atomic(&appdata_settings_path, &settings);
             if is_exe_sibling_writable && portable_settings_path != appdata_settings_path {

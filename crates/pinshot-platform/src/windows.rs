@@ -46,9 +46,10 @@ use windows::{
             },
         },
         UI::WindowsAndMessaging::{
-            BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowTextW,
-            GetWindowThreadProcessId, SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity,
-            WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+            BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowDisplayAffinity,
+            GetWindowTextW, GetWindowThreadProcessId, SetCursorPos, SetForegroundWindow,
+            SetWindowDisplayAffinity, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         },
     },
 };
@@ -159,17 +160,54 @@ pub fn move_cursor_physical(x: i32, y: i32) -> PlatformResult<()> {
 /// Excludes (or re-includes) a Win32 window from OS screen capture / recording APIs using
 /// `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+). Never falls back to `WDA_MONITOR`, which
 /// renders an opaque black box in recordings.
+pub fn is_window_excluded_from_capture(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let mut current: u32 = 0;
+        GetWindowDisplayAffinity(hwnd, &mut current).is_ok() && current != WDA_NONE.0
+    }
+}
+
 pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool {
     if hwnd_raw == 0 {
         return false;
     }
-    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
     let affinity = if excluded {
         WDA_EXCLUDEFROMCAPTURE
     } else {
         WDA_NONE
     };
-    unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        // Skip redundant SetWindowDisplayAffinity syscalls: repeated affinity toggles on WebView2
+        // HWNDs can detach Chromium's DirectComposition swapchain and paint solid white.
+        let mut current: u32 = 0;
+        if GetWindowDisplayAffinity(hwnd, &mut current).is_ok() && current == affinity.0 {
+            return true;
+        }
+        let ok = SetWindowDisplayAffinity(hwnd, affinity).is_ok();
+        if ok && IsWindowVisible(hwnd_raw) != 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        ok
+    }
 }
 
 /// Disables Windows DWM show/hide/minimize transition animations (`DWMWA_TRANSITIONS_FORCEDISABLED`)
@@ -1238,13 +1276,23 @@ pub fn force_window_repaint(hwnd_raw: isize) {
             return;
         }
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         let _ = windows::Win32::Graphics::Gdi::RedrawWindow(
             hwnd,
             None,
             windows::Win32::Graphics::Gdi::HRGN::default(),
             windows::Win32::Graphics::Gdi::RDW_INVALIDATE
                 | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
-                | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
+                | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN
+                | windows::Win32::Graphics::Gdi::RDW_FRAME,
         );
     }
 }
