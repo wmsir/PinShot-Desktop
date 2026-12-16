@@ -48,8 +48,7 @@ use windows::{
         UI::WindowsAndMessaging::{
             BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowDisplayAffinity,
             GetWindowTextW, GetWindowThreadProcessId, SetCursorPos, SetForegroundWindow,
-            SetWindowDisplayAffinity, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
         },
     },
 };
@@ -197,8 +196,8 @@ pub fn set_window_excluded_from_capture(hwnd_raw: isize, excluded: bool) -> bool
         let ok = SetWindowDisplayAffinity(hwnd, affinity).is_ok();
         if ok && IsWindowVisible(hwnd_raw) != 0 {
             let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
+                hwnd_raw,
+                0,
                 0,
                 0,
                 0,
@@ -819,8 +818,11 @@ const ABE_LEFT: u32 = 0;
 const ABE_RIGHT: u32 = 2;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const HWND_TOPMOST_RAW: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const SW_RESTORE: i32 = 9;
 const SW_SHOWMAXIMIZED: i32 = 3;
@@ -1277,8 +1279,8 @@ pub fn force_window_repaint(hwnd_raw: isize) {
         }
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         let _ = SetWindowPos(
-            hwnd,
-            HWND::default(),
+            hwnd_raw,
+            0,
             0,
             0,
             0,
