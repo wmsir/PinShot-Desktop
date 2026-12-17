@@ -145,7 +145,7 @@ async fn ensure_media_pro_or_paywall(
         st.track_paywall_view(Some(feature));
         if let Ok(mut trig) = st.active_paywall_trigger.lock() {
             *trig = Some(feature);
-        }
+        };
     })
     .await;
     let _ = windows::open_paywall_window(app);
