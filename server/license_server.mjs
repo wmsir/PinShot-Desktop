@@ -1735,6 +1735,73 @@ export function createLicenseServer(options = {}) {
   ).trim();
   const portalProfileVerifier =
     typeof options.portalProfileVerifier === 'function' ? options.portalProfileVerifier : null;
+  const fwptInquiryUrl = String(
+    options.fwptInquiryUrl ?? process.env.PINSHOT_FWPT_INQUIRY_URL ?? process.env.FWPT_INQUIRY_URL ?? 'http://172.17.0.1:8089'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const fwptInquiryFetcher =
+    typeof options.fwptInquiryFetcher === 'function' ? options.fwptInquiryFetcher : null;
+  const FWPT_SUITE_PRODUCT_ID = 'cn.fwpt.pinshot.all.fwpt_suite';
+
+  function isFwptSuiteCode(code) {
+    return /^FWP-[A-Z0-9-]{8,}$/i.test(String(code || '').trim());
+  }
+
+  function isFwptSuitePayload(payload) {
+    if (!payload) return false;
+    const pid = String(payload.productId || '').trim();
+    const lid = String(payload.licenseId || '').trim();
+    return pid.includes('fwpt_suite') || lid.startsWith('ULIC-FWP-');
+  }
+
+  function parseFwptExpiryMs(expiresAtStr) {
+    const raw = String(expiresAtStr || '').trim();
+    if (!raw) return 0;
+    const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+      ? `${raw.replace(' ', 'T')}+08:00`
+      : raw;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+
+  async function callFwptInquiry(apiPath, payload) {
+    if (fwptInquiryFetcher) {
+      return fwptInquiryFetcher(apiPath, payload);
+    }
+    if (!fwptInquiryUrl) {
+      return { ok: false, networkError: true, statusCode: 503, message: '未配置 FWPT 全家桶授权中心地址', data: null };
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const resp = await fetch(`${fwptInquiryUrl}${apiPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      const json = await resp.json().catch(() => ({}));
+      return {
+        ok: resp.ok && json.code === '00000',
+        networkError: false,
+        statusCode: resp.status,
+        code: String(json.code || ''),
+        message: String(json.message || ''),
+        data: json.data || null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        networkError: true,
+        statusCode: 503,
+        message: err?.message || '全家桶授权中心连接超时',
+        data: null,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const adminPortalCache = new Map(); // sha256(token) -> { expiresAt, role, actor }
   const trustProxy = Boolean(options.trustProxy ?? process.env.PINSHOT_TRUST_PROXY === '1');
   const extraCorsOrigins = Array.isArray(options.corsOrigins)
@@ -4153,6 +4220,99 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      // Fast path for FWPT Unified Suite Pass (FWP-) tokens signed by this server
+      const preNowMs = nowFn();
+      const preVerified = verifyLicenseToken(rawToken, keypair.publicKey, {
+        deviceId,
+        nowMs: preNowMs,
+        ignoreLeaseExpiry: true,
+      });
+      if (isFwptSuitePayload(preVerified.payload)) {
+        if (!preVerified.valid && preVerified.errorCode !== 'LICENSE_EXPIRED') {
+          sendJson(req, res, 401, {
+            ok: false,
+            errorCode: preVerified.errorCode || 'INVALID_TOKEN',
+            error: preVerified.reason || '全家桶通票签名校验未通过，请重新激活',
+          });
+          return;
+        }
+        const suitePayload = preVerified.payload;
+        const suiteCheck = await callFwptInquiry('/api/v1/inquiry/license/verify', {
+          appKey: 'pinshot',
+          licenseId: suitePayload.licenseId,
+          deviceId,
+        });
+        if (suiteCheck.networkError) {
+          sendJson(req, res, 200, {
+            ok: true,
+            action: 'keep',
+            isSuitePass: true,
+            leaseExpiresAt: Number(suitePayload.leaseExpiresAt || 0),
+            reason: '全家桶授权中心暂不可达，保留本地离线租约',
+          });
+          return;
+        }
+        const d = suiteCheck.data || {};
+        if (!suiteCheck.ok || !d.valid) {
+          const errCode = d.revoked ? 'LICENSE_REVOKED' : d.expired ? 'LICENSE_EXPIRED' : 'LICENSE_INVALID';
+          sendJson(req, res, 200, {
+            ok: true,
+            action: 'revoke',
+            isSuitePass: true,
+            errorCode: errCode,
+            reason: d.reason || suiteCheck.message || '全家桶通票已失效或已撤销',
+            licenseId: suitePayload.licenseId,
+          });
+          return;
+        }
+        if (!d.deviceBound) {
+          sendJson(req, res, 200, {
+            ok: true,
+            action: 'revoke',
+            isSuitePass: true,
+            errorCode: 'DEVICE_UNBOUND',
+            reason: '当前设备已在全家桶授权管理中远程解绑',
+            licenseId: suitePayload.licenseId,
+          });
+          return;
+        }
+        const expMs = parseFwptExpiryMs(d.expiresAt);
+        const tier = expMs > preNowMs ? 'pro_yearly' : 'pro_lifetime';
+        const maxDevices = Math.max(1, Number(d.maxDevices || suitePayload.maxDevices || 5));
+        const activeDeviceCount = Math.max(1, Number(d.activeDevices || 1));
+        const leaseExpiresAt = computeLeaseExpiresAt({ tier, expiresAt: expMs }, preNowMs);
+        const refreshedToken = signLicenseToken(
+          {
+            licenseId: suitePayload.licenseId,
+            productId: FWPT_SUITE_PRODUCT_ID,
+            tier,
+            issuedAt: Number(suitePayload.issuedAt || preNowMs),
+            expiresAt: tier === 'pro_yearly' ? expMs : 0,
+            leaseExpiresAt,
+            planScope: 'all_platforms',
+            maxDevices,
+            deviceId,
+            licenseeHint: String(d.customerName || suitePayload.licenseeHint || 'FWPT 全家桶通票').slice(0, 80),
+          },
+          keypair.privateKey
+        );
+        sendJson(req, res, 200, {
+          ok: true,
+          action: 'refresh',
+          isSuitePass: true,
+          licenseId: suitePayload.licenseId,
+          tier,
+          planScope: 'all_platforms',
+          expiresAt: tier === 'pro_yearly' ? expMs : 0,
+          leaseExpiresAt,
+          activeDeviceCount,
+          maxDevices,
+          licenseToken: refreshedToken,
+          token: refreshedToken,
+        });
+        return;
+      }
+
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
         // Allow expired 30-day lease tokens (and expired yearly tokens whose ledger record was renewed/upgraded) to refresh
@@ -4784,6 +4944,84 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      // FWPT Unified Suite Pass (FWP-XXXX-XXXX-XXXX-XXXX) activation bridge
+      if (isFwptSuiteCode(rawCode)) {
+        const nowMs = nowFn();
+        const suiteResp = await callFwptInquiry('/api/v1/inquiry/license/activate', {
+          appKey: 'pinshot',
+          licenseCode: rawCode.toUpperCase(),
+          deviceId,
+          deviceName: deviceLabel || `PinShot (${platform || 'desktop'})`,
+          platform: platform || 'desktop',
+        });
+        if (!suiteResp.ok || !suiteResp.data?.activated) {
+          const msg = suiteResp.message || '全家桶通票激活验证失败';
+          const statusCode = suiteResp.networkError
+            ? 503
+            : /上限/.test(msg)
+              ? 409
+              : /吊销|过期|不含/.test(msg)
+                ? 403
+                : 404;
+          const errorCode = suiteResp.networkError
+            ? 'SUITE_SERVICE_UNAVAILABLE'
+            : /上限/.test(msg)
+              ? 'DEVICE_LIMIT_REACHED'
+              : /吊销/.test(msg)
+                ? 'LICENSE_REVOKED'
+                : /过期/.test(msg)
+                  ? 'LICENSE_EXPIRED'
+                  : 'LICENSE_NOT_FOUND';
+          sendJson(req, res, statusCode, { ok: false, errorCode, error: msg });
+          return;
+        }
+        const d = suiteResp.data;
+        const licenseId = String(d.licenseId || '').trim();
+        const expMs = parseFwptExpiryMs(d.expiresAt);
+        const tier = expMs > nowMs ? 'pro_yearly' : 'pro_lifetime';
+        const maxDevices = Math.max(1, Number(d.maxDevices || 5));
+        const activeDeviceCount = Math.max(1, Number(d.activeDevices || 1));
+        const leaseExpiresAt = computeLeaseExpiresAt({ tier, expiresAt: expMs }, nowMs);
+        const signedToken = signLicenseToken(
+          {
+            licenseId,
+            productId: FWPT_SUITE_PRODUCT_ID,
+            tier,
+            issuedAt: nowMs,
+            expiresAt: tier === 'pro_yearly' ? expMs : 0,
+            leaseExpiresAt,
+            planScope: 'all_platforms',
+            maxDevices,
+            deviceId,
+            licenseeHint: String(d.customerName || 'FWPT 全家桶通票').slice(0, 80),
+          },
+          keypair.privateKey
+        );
+        sendJson(req, res, 200, {
+          ok: true,
+          activated: true,
+          stacked: false,
+          isSuitePass: true,
+          durationYears: 0,
+          cumulativeYears: 0,
+          autoUpgradedToLifetime: false,
+          firstActivatedAt: nowMs,
+          licenseId,
+          productId: FWPT_SUITE_PRODUCT_ID,
+          tier,
+          planScope: 'all_platforms',
+          issuedAt: nowMs,
+          expiresAt: tier === 'pro_yearly' ? expMs : 0,
+          leaseExpiresAt,
+          activeDeviceCount,
+          maxDevices,
+          licenseToken: signedToken,
+          token: signedToken,
+          offlineToken: signedToken,
+        });
+        return;
+      }
+
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
         const record = store.getByLicenseCode(rawCode);
@@ -5042,6 +5280,56 @@ export function createLicenseServer(options = {}) {
 
       if (!deviceId) {
         sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'deviceId 为必填项' });
+        return;
+      }
+
+      // FWPT Unified Suite Pass (FWP- code or suite-signed PINSHOT1 token) deactivation bridge
+      const preTokCand =
+        rawToken && rawToken.startsWith(`${LICENSE_PREFIX}.`)
+          ? rawToken
+          : rawCode && rawCode.startsWith(`${LICENSE_PREFIX}.`)
+            ? rawCode
+            : '';
+      let suiteDeactPayload = null;
+      if (isFwptSuiteCode(rawCode)) {
+        suiteDeactPayload = { appKey: 'pinshot', licenseCode: rawCode.toUpperCase(), deviceId };
+      } else if (preTokCand) {
+        const preVer = verifyLicenseToken(preTokCand, keypair.publicKey, {
+          deviceId,
+          nowMs: nowFn(),
+          ignoreLeaseExpiry: true,
+        });
+        if (isFwptSuitePayload(preVer.payload)) {
+          const boundDev = String(preVer.payload?.deviceId || '').trim();
+          if ((!preVer.valid && preVer.errorCode !== 'LICENSE_EXPIRED') || (boundDev && boundDev !== deviceId)) {
+            sendJson(req, res, 401, {
+              ok: false,
+              errorCode: preVer.errorCode || 'INVALID_TOKEN',
+              error: preVer.reason || '全家桶授权校验未通过，无法解绑设备',
+            });
+            return;
+          }
+          suiteDeactPayload = { appKey: 'pinshot', licenseId: preVer.payload.licenseId, deviceId };
+        }
+      }
+      if (suiteDeactPayload) {
+        const suiteDeact = await callFwptInquiry('/api/v1/inquiry/license/deactivate', suiteDeactPayload);
+        if (!suiteDeact.ok) {
+          sendJson(req, res, suiteDeact.networkError ? 503 : 404, {
+            ok: false,
+            errorCode: suiteDeact.networkError ? 'SUITE_SERVICE_UNAVAILABLE' : 'LICENSE_NOT_FOUND',
+            error: suiteDeact.message || '解绑全家桶通票设备失败',
+          });
+          return;
+        }
+        sendJson(req, res, 200, {
+          ok: true,
+          deactivated: true,
+          removed: Boolean(suiteDeact.data?.removed),
+          isSuitePass: true,
+          licenseId: String(suiteDeact.data?.licenseId || suiteDeactPayload.licenseId || ''),
+          activeDeviceCount: Number(suiteDeact.data?.activeDevices || 0),
+        });
         return;
       }
 

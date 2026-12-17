@@ -95,6 +95,8 @@ async function startTestServer(options = {}) {
     authPublicKeys: options.authPublicKeys,
     portalProfileUrl: options.portalProfileUrl ?? '',
     portalProfileVerifier: options.portalProfileVerifier,
+    fwptInquiryUrl: options.fwptInquiryUrl ?? '',
+    fwptInquiryFetcher: options.fwptInquiryFetcher,
     disableRateLimit: options.disableRateLimit ?? true,
     rateLimits: options.rateLimits,
   });
@@ -2626,6 +2628,144 @@ test('v1.11.0 super-admin full activation code custody (zero disk plaintext), in
     assert.match(batchRot.json.rotated[0].licenseCode, /^PS-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
     assert.equal(batchRot.json.rotated[0].activeDevicesCount, 1);
     assert.equal(batchRot.json.rotated[0].license.customerName, '王总');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('FWPT Unified Suite Pass (FWP-): activate, rolling heartbeat refresh/revoke, and token/code deactivate', async () => {
+  const startMs = 1_765_000_000_000;
+  let clockMs = startMs;
+  const suiteState = {
+    licenseId: 'ULIC-FWP-20261218-TEST01',
+    revoked: false,
+    boundDevices: new Set(),
+    maxDevices: 5,
+  };
+  const srv = await startTestServer({
+    now: () => clockMs,
+    fwptInquiryFetcher: async (apiPath, payload) => {
+      assert.equal(payload.appKey, 'pinshot');
+      if (apiPath === '/api/v1/inquiry/license/activate') {
+        if (payload.licenseCode !== 'FWP-PASS-TEST-1234-5678') {
+          return { ok: false, networkError: false, statusCode: 400, message: '秘钥不存在或不属于当前软件', data: null };
+        }
+        if (suiteState.revoked) {
+          return { ok: false, networkError: false, statusCode: 400, message: '该秘钥已被吊销', data: null };
+        }
+        suiteState.boundDevices.add(payload.deviceId);
+        return {
+          ok: true,
+          networkError: false,
+          statusCode: 200,
+          data: {
+            activated: true,
+            licenseId: suiteState.licenseId,
+            appKey: 'pinshot',
+            edition: 'suite_life',
+            isSuitePass: true,
+            customerName: '全家桶用户',
+            maxDevices: suiteState.maxDevices,
+            activeDevices: suiteState.boundDevices.size,
+            expiresAt: null,
+          },
+        };
+      }
+      if (apiPath === '/api/v1/inquiry/license/verify') {
+        if (suiteState.revoked) {
+          return {
+            ok: true,
+            networkError: false,
+            statusCode: 200,
+            data: { valid: false, revoked: true, reason: '管理员吊销', licenseId: suiteState.licenseId },
+          };
+        }
+        return {
+          ok: true,
+          networkError: false,
+          statusCode: 200,
+          data: {
+            valid: true,
+            licenseId: suiteState.licenseId,
+            isSuitePass: true,
+            maxDevices: suiteState.maxDevices,
+            activeDevices: suiteState.boundDevices.size,
+            deviceBound: suiteState.boundDevices.has(payload.deviceId),
+            expiresAt: null,
+            customerName: '全家桶用户',
+          },
+        };
+      }
+      if (apiPath === '/api/v1/inquiry/license/deactivate') {
+        const removed = suiteState.boundDevices.delete(payload.deviceId);
+        return {
+          ok: true,
+          networkError: false,
+          statusCode: 200,
+          data: {
+            deactivated: true,
+            removed,
+            licenseId: suiteState.licenseId,
+            activeDevices: suiteState.boundDevices.size,
+          },
+        };
+      }
+      throw new Error(`Unexpected path: ${apiPath}`);
+    },
+  });
+  try {
+    const devId = 'hw2-fwpsuite000000000000000000000001';
+    const act = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: 'FWP-PASS-TEST-1234-5678',
+      deviceId: devId,
+      deviceLabel: 'Workstation-A',
+      platform: 'windows',
+    });
+    assert.equal(act.status, 200);
+    assert.equal(act.json.ok, true);
+    assert.equal(act.json.isSuitePass, true);
+    assert.equal(act.json.tier, 'pro_lifetime');
+    assert.equal(act.json.planScope, 'all_platforms');
+    assert.equal(act.json.maxDevices, 5);
+    assert.ok(act.json.licenseToken.startsWith('PINSHOT1.'));
+    const tok1 = act.json.licenseToken;
+
+    // Heartbeat 10 days later refreshes rolling 30d lease
+    clockMs += 10 * MS_PER_DAY;
+    const hb1 = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: tok1,
+      deviceId: devId,
+    });
+    assert.equal(hb1.status, 200);
+    assert.equal(hb1.json.action, 'refresh');
+    assert.equal(hb1.json.isSuitePass, true);
+    assert.ok(hb1.json.leaseExpiresAt > act.json.leaseExpiresAt);
+
+    // Token-based deactivate unbinds seat in inquiry_service
+    const deact = await srv.requestJson('POST', '/api/v1/license/deactivate', {
+      licenseToken: hb1.json.licenseToken,
+      deviceId: devId,
+    });
+    assert.equal(deact.status, 200);
+    assert.equal(deact.json.deactivated, true);
+    assert.equal(deact.json.removed, true);
+    assert.equal(deact.json.activeDeviceCount, 0);
+
+    // Heartbeat after unbind returns DEVICE_UNBOUND revoke
+    const hbAfterUnbind = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: hb1.json.licenseToken,
+      deviceId: devId,
+    });
+    assert.equal(hbAfterUnbind.status, 200);
+    assert.equal(hbAfterUnbind.json.action, 'revoke');
+    assert.equal(hbAfterUnbind.json.errorCode, 'DEVICE_UNBOUND');
+
+    // Invalid FWP code returns 404
+    const bad = await srv.requestJson('POST', '/api/v1/license/activate', {
+      licenseCode: 'FWP-INVALID-CODE-9999',
+      deviceId: devId,
+    });
+    assert.equal(bad.status, 404);
   } finally {
     await srv.close();
   }
