@@ -782,11 +782,10 @@ pub async fn download_whisper_model(
             .await
             .map_err(|e| format!("写入模型文件失败: {e}"))?;
         downloaded += chunk.len() as u64;
-        let pct = if total_bytes > 0 {
-            ((downloaded.saturating_mul(100)) / total_bytes).min(100) as u8
-        } else {
-            0
-        };
+        let pct = downloaded
+            .saturating_mul(100)
+            .checked_div(total_bytes)
+            .map_or(0, |v| v.min(100) as u8);
         if pct != last_pct {
             last_pct = pct;
             let _ = app.emit(
@@ -1307,7 +1306,7 @@ pub async fn save_media_source(
 
     let key = keyring_key_for_media_source(&config.id);
     if clear_secret.unwrap_or(false) {
-        let _ = keyring_delete_secret(&key, Some(&state.app_data_dir));
+        keyring_delete_secret(&key, Some(&state.app_data_dir));
         config.has_secret = false;
     } else if let Some(sec) = secret.filter(|s| !s.trim().is_empty()) {
         keyring_set_secret(&key, &sec, Some(&state.app_data_dir))
@@ -1335,7 +1334,7 @@ pub fn delete_media_source(
     state: State<'_, AppState>,
     source_id: String,
 ) -> Result<Vec<MediaSourceConfig>, String> {
-    let _ = keyring_delete_secret(
+    keyring_delete_secret(
         &keyring_key_for_media_source(&source_id),
         Some(&state.app_data_dir),
     );
