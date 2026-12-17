@@ -1,0 +1,2044 @@
+//! Tauri async commands for PinShot Universal Media Player, Offline AI Whisper Bilingual Subtitles
+//! & Intensive Study, Cloud Drive / NAS Media Sources & Poster Wall Scraper, and External Fonts.
+
+use crate::commands::translate::call_translation_provider;
+use crate::media_stream_server::{ArtAssetTarget, StreamTicketTarget};
+use crate::state::AppState;
+use crate::windows;
+use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
+use pinshot_core::{
+    build_emby_image_url, build_emby_items_url, build_emby_stream_url,
+    canonical_media_source_presets, classify_media_asset_kind, export_bilingual_ass,
+    export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown, is_playable_media_path,
+    lookup_word_offline, lowercase_extension, match_sidecar_assets, normalize_smb_unc_path,
+    parse_emby_items_json, parse_media_filename, parse_nfo_xml, parse_subtitle_text,
+    parse_webdav_propfind_xml, BilingualSubtitleCue, MediaAssetKind, MediaPosterItem,
+    MediaSidecarTrack, MediaSourceConfig, MediaSourceKind, MediaSourcePreset,
+    ParsedSubtitleDocument, PlaybackStrategy, ProFeatureKey, RemoteDirEntry, ScrapedMediaType,
+    VocabCardItem, WordLookupResult, APP_VERSION,
+};
+use pinshot_media::{
+    canonical_whisper_models, extract_embedded_subtitle_ffmpeg, probe_media_universal,
+    ProbedAudioTrack, ProbedEmbeddedSubtitle, WhisperEngineStatus, WhisperPluginManager,
+};
+use pinshot_platform::{keyring_delete_secret, keyring_get_secret, keyring_set_secret, now_epoch_ms};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RegisteredFontAsset {
+    pub id: String,
+    pub family_name: String,
+    pub file_name: String,
+    pub font_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaPlayerSession {
+    pub session_id: String,
+    pub ticket_id: String,
+    pub poster_item_id: String,
+    pub title: String,
+    pub file_name: String,
+    pub extension: String,
+    pub asset_kind: MediaAssetKind,
+    pub source_kind: MediaSourceKind,
+    pub source_id: String,
+    pub file_path_or_uri: String,
+    pub stream_url: String,
+    pub transcode_base_url: String,
+    pub frame_preview_base_url: String,
+    pub cover_art_url: String,
+    pub playback_strategy: PlaybackStrategy,
+    pub requires_ffmpeg_plugin: bool,
+    pub duration_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub bitrate_bps: u64,
+    pub title_tag: String,
+    pub artist_tag: String,
+    pub album_tag: String,
+    pub resume_position_ms: u64,
+    pub audio_tracks: Vec<ProbedAudioTrack>,
+    pub embedded_subtitles: Vec<ProbedEmbeddedSubtitle>,
+    pub sidecar_subtitles: Vec<MediaSidecarTrack>,
+    pub registered_fonts: Vec<RegisteredFontAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperChunkEventPayload {
+    pub session_id: String,
+    pub chunk_index: u32,
+    pub chunk_offset_ms: u64,
+    pub progress_pct: u8,
+    pub finished: bool,
+    pub cues: Vec<BilingualSubtitleCue>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperDownloadProgressPayload {
+    pub model_id: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub status: String,
+}
+
+fn keyring_key_for_media_source(source_id: &str) -> String {
+    format!("media_source_secret_v1_{}", source_id.trim())
+}
+
+fn load_media_source_secret(app_data_dir: &Path, source_id: &str) -> String {
+    keyring_get_secret(&keyring_key_for_media_source(source_id), Some(app_data_dir))
+        .unwrap_or_default()
+}
+
+fn build_basic_auth_header(username: &str, secret: &str) -> Option<(String, String)> {
+    if username.trim().is_empty() && secret.trim().is_empty() {
+        return None;
+    }
+    let creds = format!("{}:{}", username.trim(), secret);
+    Some((
+        "Authorization".to_string(),
+        format!("Basic {}", BASE64_STD.encode(creds.as_bytes())),
+    ))
+}
+
+fn build_emby_auth_header(secret: &str) -> Option<(String, String)> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(("X-Emby-Token".to_string(), trimmed.to_string()))
+    }
+}
+
+async fn ensure_media_pro_or_paywall(
+    app: &AppHandle,
+    feature: ProFeatureKey,
+    label: &str,
+) -> Result<(), String> {
+    let app_chk = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_chk.state::<AppState>().is_pro_feature_unlocked(feature)
+    })
+    .await
+    .map_err(|e| format!("校验授权失败: {e}"))?;
+    if unlocked {
+        return Ok(());
+    }
+    let app_pw = app.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_pw.state::<AppState>();
+        st.track_paywall_view(Some(feature));
+        if let Ok(mut trig) = st.active_paywall_trigger.lock() {
+            *trig = Some(feature);
+        }
+    })
+    .await;
+    let _ = windows::open_paywall_window(app);
+    Err(format!("「{label}」为 PinShot Pro 专业版功能"))
+}
+
+fn collect_local_sibling_paths(media_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(parent) = media_path.parent() else {
+        return out;
+    };
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                out.push(p.to_string_lossy().into_owned());
+            } else if p.is_dir() {
+                let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if dname == "fonts" || dname == "font" || dname == "subtitles" || dname == "subs" {
+                    if let Ok(sub_entries) = fs::read_dir(&p) {
+                        for se in sub_entries.flatten() {
+                            if se.path().is_file() {
+                                out.push(se.path().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Internal helper invoked both by Tauri command and by OS file-open / CLI launch events.
+pub async fn open_local_media_in_player_internal(
+    app: &AppHandle,
+    path_str: String,
+    open_window: bool,
+) -> Result<MediaPlayerSession, String> {
+    let path = PathBuf::from(path_str.trim());
+    if !path.is_file() {
+        return Err(format!("媒体文件不存在: {}", path.display()));
+    }
+    if !is_playable_media_path(&path_str) {
+        return Err("不支持的文件类型，请选择视频或音频文件".to_string());
+    }
+
+    let state = app.state::<AppState>();
+    let ff_bin = state.media_manager.verified_ffmpeg_binary();
+    state.media_stream_server.update_ffmpeg_binary(ff_bin.clone());
+    let _port = state.media_stream_server.ensure_started().await?;
+    let base_url = state
+        .media_stream_server
+        .base_url()
+        .ok_or_else(|| "本地媒体流服务尚未就绪".to_string())?;
+
+    let path_for_probe = path.clone();
+    let ff_for_probe = ff_bin.clone();
+    let (probe, siblings, parsed_name) = tauri::async_runtime::spawn_blocking(move || {
+        let path_s = path_for_probe.to_string_lossy().into_owned();
+        let probe = probe_media_universal(ff_for_probe.as_deref(), &path_s, None);
+        let siblings = collect_local_sibling_paths(&path_for_probe);
+        let parsed = parse_media_filename(&path_s);
+        (probe, siblings, parsed)
+    })
+    .await
+    .map_err(|e| format!("探测媒体文件失败: {e}"))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media")
+        .to_string();
+    let ext = lowercase_extension(&file_name);
+    let is_audio_only = probe.asset_kind == MediaAssetKind::Audio;
+    let sidecars = match_sidecar_assets(&file_name, &siblings, "local", false);
+
+    let ticket_id = state.media_stream_server.register_ticket(
+        StreamTicketTarget::LocalFile {
+            path: path.clone(),
+            extension: ext.clone(),
+            is_audio_only,
+            strategy: probe.playback_strategy,
+        },
+    );
+
+    let stream_url = if probe.playback_strategy == PlaybackStrategy::DirectNative {
+        format!("{base_url}/direct/{ticket_id}")
+    } else {
+        format!("{base_url}/transcode/{ticket_id}?t=0&audio=0")
+    };
+    let transcode_base_url = format!("{base_url}/transcode/{ticket_id}");
+    let frame_preview_base_url = format!("{base_url}/frame/{ticket_id}");
+
+    let cover_art_url = if let Some(poster) = sidecars.poster_path {
+        let art_id = state
+            .media_stream_server
+            .register_art(ArtAssetTarget::LocalImage(PathBuf::from(poster)));
+        format!("{base_url}/art/{art_id}")
+    } else if probe.has_cover_art || is_audio_only {
+        let art_id = state
+            .media_stream_server
+            .register_art(ArtAssetTarget::EmbeddedAudioCover(path.clone()));
+        format!("{base_url}/art/{art_id}")
+    } else {
+        String::new()
+    };
+
+    let mut registered_fonts = Vec::new();
+    for fpath_s in &sidecars.fonts {
+        let fp = PathBuf::from(fpath_s);
+        let fname = fp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("font.ttf")
+            .to_string();
+        let family = fp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("CustomSubFont")
+            .to_string();
+        let fid = state.media_stream_server.register_font(fp);
+        registered_fonts.push(RegisteredFontAsset {
+            id: fid.clone(),
+            family_name: family,
+            file_name: fname,
+            font_url: format!("{base_url}/font/{fid}"),
+        });
+    }
+
+    let resume_ms = state
+        .poster_wall_items
+        .lock()
+        .ok()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|it| it.file_path_or_uri == path_str)
+                .map(|it| it.resume_position_ms)
+        })
+        .unwrap_or(0);
+
+    let title = if !probe.title_tag.is_empty() {
+        probe.title_tag.clone()
+    } else {
+        parsed_name.clean_title
+    };
+
+    let session = MediaPlayerSession {
+        session_id: format!("mps_{}", uuid::Uuid::new_v4().simple()),
+        ticket_id,
+        poster_item_id: String::new(),
+        title,
+        file_name,
+        extension: ext,
+        asset_kind: probe.asset_kind,
+        source_kind: MediaSourceKind::LocalFolder,
+        source_id: "local".to_string(),
+        file_path_or_uri: path_str,
+        stream_url,
+        transcode_base_url,
+        frame_preview_base_url,
+        cover_art_url,
+        playback_strategy: probe.playback_strategy,
+        requires_ffmpeg_plugin: probe.requires_ffmpeg_plugin,
+        duration_ms: probe.duration_ms,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        video_codec: probe.video_codec,
+        audio_codec: probe.audio_codec,
+        bitrate_bps: probe.bitrate_bps,
+        title_tag: probe.title_tag,
+        artist_tag: probe.artist_tag,
+        album_tag: probe.album_tag,
+        resume_position_ms: resume_ms,
+        audio_tracks: probe.audio_tracks,
+        embedded_subtitles: probe.embedded_subtitles,
+        sidecar_subtitles: sidecars.subtitles,
+        registered_fonts,
+    };
+
+    if let Ok(mut guard) = state.active_media_player.lock() {
+        *guard = Some(session.clone());
+    }
+    let _ = app.emit("media-player-session-updated", &session);
+
+    if open_window {
+        windows::open_media_player_window(app)?;
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub async fn open_media_file_in_player(
+    app: AppHandle,
+    path: String,
+    open_window: Option<bool>,
+) -> Result<MediaPlayerSession, String> {
+    open_local_media_in_player_internal(&app, path, open_window.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn open_poster_item_in_player(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    open_window: Option<bool>,
+) -> Result<MediaPlayerSession, String> {
+    let item = state
+        .poster_wall_items
+        .lock()
+        .map_err(|_| "poster wall lock poisoned".to_string())?
+        .iter()
+        .find(|it| it.id == item_id)
+        .cloned()
+        .ok_or_else(|| "海报墙中未找到该片源条目".to_string())?;
+
+    if matches!(item.source_kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb) {
+        let mut session = open_local_media_in_player_internal(
+            &app,
+            item.file_path_or_uri.clone(),
+            open_window.unwrap_or(false),
+        )
+        .await?;
+        session.poster_item_id = item.id.clone();
+        session.resume_position_ms = item.resume_position_ms;
+        if let Ok(mut guard) = state.active_media_player.lock() {
+            *guard = Some(session.clone());
+        }
+        let _ = app.emit("media-player-session-updated", &session);
+        return Ok(session);
+    }
+
+    let source = state
+        .media_sources
+        .lock()
+        .map_err(|_| "media sources lock poisoned".to_string())?
+        .iter()
+        .find(|s| s.id == item.source_id)
+        .cloned()
+        .ok_or_else(|| "找不到该片源所属的云盘 / NAS 连接配置".to_string())?;
+
+    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
+    let ff_bin = state.media_manager.verified_ffmpeg_binary();
+    state.media_stream_server.update_ffmpeg_binary(ff_bin.clone());
+    let _port = state.media_stream_server.ensure_started().await?;
+    let base_url = state
+        .media_stream_server
+        .base_url()
+        .ok_or_else(|| "本地媒体流服务尚未就绪".to_string())?;
+
+    let is_audio_only = item.asset_kind == MediaAssetKind::Audio;
+    let (remote_url, auth_header) = match source.kind {
+        MediaSourceKind::Emby | MediaSourceKind::Jellyfin => {
+            let url = build_emby_stream_url(
+                &source.endpoint,
+                &item.emby_item_id,
+                is_audio_only,
+                &secret,
+            );
+            (url, build_emby_auth_header(&secret))
+        }
+        _ => {
+            let url = item.file_path_or_uri.clone();
+            (url, build_basic_auth_header(&source.username, &secret))
+        }
+    };
+
+    let ext = item.extension.clone();
+    let strategy = pinshot_core::classify_playback_strategy(&ext, None, None, None);
+    let requires_ff = strategy != PlaybackStrategy::DirectNative && ff_bin.is_none();
+
+    let ticket_id = state.media_stream_server.register_ticket(
+        StreamTicketTarget::RemoteHttp {
+            url: remote_url,
+            extension: ext.clone(),
+            is_audio_only,
+            strategy,
+            auth_header: auth_header.clone(),
+        },
+    );
+
+    let stream_url = if strategy == PlaybackStrategy::DirectNative {
+        format!("{base_url}/remote/{ticket_id}")
+    } else {
+        format!("{base_url}/transcode/{ticket_id}?t=0&audio=0")
+    };
+    let cover_art_url = if !item.poster_url.is_empty() {
+        let art_id = state.media_stream_server.register_art(ArtAssetTarget::RemoteImage {
+            url: item.poster_url.clone(),
+            auth_header,
+        });
+        format!("{base_url}/art/{art_id}")
+    } else {
+        String::new()
+    };
+
+    let session = MediaPlayerSession {
+        session_id: format!("mps_{}", uuid::Uuid::new_v4().simple()),
+        ticket_id: ticket_id.clone(),
+        poster_item_id: item.id.clone(),
+        title: item.title.clone(),
+        file_name: item.file_name.clone(),
+        extension: ext,
+        asset_kind: item.asset_kind,
+        source_kind: item.source_kind,
+        source_id: item.source_id.clone(),
+        file_path_or_uri: item.file_path_or_uri.clone(),
+        stream_url,
+        transcode_base_url: format!("{base_url}/transcode/{ticket_id}"),
+        frame_preview_base_url: format!("{base_url}/frame/{ticket_id}"),
+        cover_art_url,
+        playback_strategy: strategy,
+        requires_ffmpeg_plugin: requires_ff,
+        duration_ms: item.duration_ms,
+        width: 0,
+        height: 0,
+        fps: if is_audio_only { 0.0 } else { 24.0 },
+        video_codec: item.video_codec_tag.clone(),
+        audio_codec: item.audio_tag.clone(),
+        bitrate_bps: 0,
+        title_tag: item.title.clone(),
+        artist_tag: String::new(),
+        album_tag: String::new(),
+        resume_position_ms: item.resume_position_ms,
+        audio_tracks: Vec::new(),
+        embedded_subtitles: Vec::new(),
+        sidecar_subtitles: item.sidecar_subtitles.clone(),
+        registered_fonts: Vec::new(),
+    };
+
+    if let Ok(mut guard) = state.active_media_player.lock() {
+        *guard = Some(session.clone());
+    }
+    let _ = app.emit("media-player-session-updated", &session);
+    if open_window.unwrap_or(false) {
+        windows::open_media_player_window(&app)?;
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+pub fn get_active_media_player_session(
+    state: State<'_, AppState>,
+) -> Result<Option<MediaPlayerSession>, String> {
+    state
+        .active_media_player
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "media player lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn open_media_player_popout(app: AppHandle) -> Result<(), String> {
+    windows::open_media_player_window(&app)
+}
+
+#[tauri::command]
+pub async fn close_media_player_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(windows::WINDOW_MEDIA_PLAYER) {
+        let _ = win.close();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn load_subtitle_file(
+    state: State<'_, AppState>,
+    path_or_url: String,
+    source_id: Option<String>,
+    is_remote: Option<bool>,
+) -> Result<ParsedSubtitleDocument, String> {
+    let trimmed = path_or_url.trim().to_string();
+    let ext = lowercase_extension(&trimmed);
+
+    let raw_text = if is_remote.unwrap_or(false)
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+            .build()
+            .map_err(|e| format!("初始化字幕下载客户端失败: {e}"))?;
+        let mut req = client.get(&trimmed);
+        if let Some(sid) = source_id.as_deref().filter(|s| !s.is_empty()) {
+            let src = state
+                .media_sources
+                .lock()
+                .ok()
+                .and_then(|list| list.iter().find(|s| s.id == sid).cloned());
+            if let Some(s) = src {
+                let sec = load_media_source_secret(&state.app_data_dir, &s.id);
+                if matches!(s.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
+                    if let Some((k, v)) = build_emby_auth_header(&sec) {
+                        req = req.header(k, v);
+                    }
+                } else if let Some((k, v)) = build_basic_auth_header(&s.username, &sec) {
+                    req = req.header(k, v);
+                }
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("下载远程字幕失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("远程字幕返回 HTTP {}", resp.status()));
+        }
+        resp.text()
+            .await
+            .map_err(|e| format!("读取远程字幕文本失败: {e}"))?
+    } else {
+        let p = PathBuf::from(&trimmed);
+        let bytes = tokio::fs::read(&p)
+            .await
+            .map_err(|e| format!("读取字幕文件失败: {e}"))?;
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    Ok(parse_subtitle_text(&raw_text, &ext))
+}
+
+#[tauri::command]
+pub async fn extract_embedded_media_subtitle(
+    state: State<'_, AppState>,
+    ticket_id: String,
+    sub_ordinal: u32,
+    preferred_format: Option<String>,
+) -> Result<ParsedSubtitleDocument, String> {
+    let ff = state
+        .media_manager
+        .verified_ffmpeg_binary()
+        .ok_or_else(|| "提取内嵌字幕需要先在「设置 / 扩展」启用 FFmpeg 扩展".to_string())?;
+    let target = state
+        .media_stream_server
+        .get_ticket(&ticket_id)
+        .ok_or_else(|| "当前媒体会话不存在或已过期".to_string())?;
+    let fmt = preferred_format.unwrap_or_else(|| "srt".to_string());
+
+    let (src, hdrs) = match target {
+        StreamTicketTarget::LocalFile { path, .. } => (path.to_string_lossy().into_owned(), None),
+        StreamTicketTarget::RemoteHttp {
+            url, auth_header, ..
+        } => (url, auth_header.map(|(k, v)| format!("{k}: {v}\r\n"))),
+    };
+
+    let fmt_for_parse = fmt.clone();
+    let raw = tauri::async_runtime::spawn_blocking(move || {
+        extract_embedded_subtitle_ffmpeg(&ff, &src, sub_ordinal, &fmt, hdrs.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("提取内嵌字幕线程异常: {e}"))??;
+
+    Ok(parse_subtitle_text(&raw, &fmt_for_parse))
+}
+
+#[tauri::command]
+pub async fn register_external_font_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RegisteredFontAsset, String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::ProVideoEnhance, "外挂字体深度渲染").await?;
+    let fp = PathBuf::from(path.trim());
+    if !fp.is_file() {
+        return Err(format!("字体文件不存在: {}", fp.display()));
+    }
+    let _port = state.media_stream_server.ensure_started().await?;
+    let base_url = state
+        .media_stream_server
+        .base_url()
+        .ok_or_else(|| "媒体流服务未就绪".to_string())?;
+    let fid = state.media_stream_server.register_font(fp.clone());
+    let file_name = fp
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("font.ttf")
+        .to_string();
+    let family_name = fp
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ExternalSubFont")
+        .to_string();
+    Ok(RegisteredFontAsset {
+        id: fid.clone(),
+        family_name,
+        file_name,
+        font_url: format!("{base_url}/font/{fid}"),
+    })
+}
+
+#[tauri::command]
+pub fn save_media_playback_progress(
+    state: State<'_, AppState>,
+    item_id: String,
+    position_ms: u64,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let now = now_epoch_ms();
+    if let Ok(mut items) = state.poster_wall_items.lock() {
+        if let Some(it) = items.iter_mut().find(|x| x.id == item_id || x.file_path_or_uri == item_id) {
+            it.resume_position_ms = position_ms;
+            if duration_ms > 0 && it.duration_ms == 0 {
+                it.duration_ms = duration_ms;
+            }
+            it.last_played_at = now;
+        }
+        state.persist_poster_wall(&items);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Whisper Offline Engine, Real-Time Bilingual Subtitles & Vocabulary Study
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_whisper_engine_status(
+    app: AppHandle,
+) -> Result<WhisperEngineStatus, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .whisper_manager()
+            .get_status()
+    })
+    .await
+    .map_err(|e| format!("查询 Whisper 状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn enable_whisper_binary(
+    app: AppHandle,
+    binary_path: String,
+) -> Result<WhisperEngineStatus, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .whisper_manager()
+            .enable_binary(Path::new(binary_path.trim()))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("启用 Whisper 引擎失败: {e}"))?
+}
+
+#[tauri::command]
+pub fn set_active_whisper_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<WhisperEngineStatus, String> {
+    state
+        .media_manager
+        .whisper_manager()
+        .set_active_model(model_id.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_whisper_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<WhisperEngineStatus, String> {
+    state
+        .media_manager
+        .whisper_manager()
+        .delete_model(model_id.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn download_whisper_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+    use_mirror: Option<bool>,
+) -> Result<WhisperEngineStatus, String> {
+    let spec = canonical_whisper_models()
+        .into_iter()
+        .find(|m| m.id == model_id.trim())
+        .ok_or_else(|| format!("未知的 Whisper 模型: {model_id}"))?;
+
+    let models_dir = state.media_manager.whisper_manager().models_dir().to_path_buf();
+    tokio::fs::create_dir_all(&models_dir)
+        .await
+        .map_err(|e| format!("创建模型目录失败: {e}"))?;
+
+    let target_path = models_dir.join(&spec.filename);
+    let tmp_path = models_dir.join(format!("{}.downloading", spec.filename));
+    let url = if use_mirror.unwrap_or(true) {
+        spec.mirror_url.clone()
+    } else {
+        spec.download_url.clone()
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(1800))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("连接模型下载源失败（可切换镜像源重试）: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("模型下载源返回 HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp
+        .content_length()
+        .unwrap_or((spec.size_mb as u64) * 1024 * 1024);
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("创建临时模型文件失败: {e}"))?;
+
+    let mut downloaded = 0u64;
+    let mut last_pct = 255u8;
+    use tokio::io::AsyncWriteExt as _;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("下载模型数据中断: {e}"))?
+    {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入模型文件失败: {e}"))?;
+        downloaded += chunk.len() as u64;
+        let pct = if total_bytes > 0 {
+            ((downloaded.saturating_mul(100)) / total_bytes).min(100) as u8
+        } else {
+            0
+        };
+        if pct != last_pct {
+            last_pct = pct;
+            let _ = app.emit(
+                "whisper-download-progress",
+                WhisperDownloadProgressPayload {
+                    model_id: spec.id.clone(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    percent: pct,
+                    status: "downloading".to_string(),
+                },
+            );
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+
+    tokio::fs::rename(&tmp_path, &target_path)
+        .await
+        .map_err(|e| format!("保存模型文件失败: {e}"))?;
+
+    let _ = app.emit(
+        "whisper-download-progress",
+        WhisperDownloadProgressPayload {
+            model_id: spec.id.clone(),
+            downloaded_bytes: downloaded,
+            total_bytes: downloaded,
+            percent: 100,
+            status: "completed".to_string(),
+        },
+    );
+
+    state
+        .media_manager
+        .whisper_manager()
+        .set_active_model(&spec.id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn start_whisper_realtime_transcribe(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ticket_id: String,
+    session_id: String,
+    language: Option<String>,
+    start_sec: Option<f64>,
+    duration_total_sec: Option<f64>,
+    chunk_sec: Option<f64>,
+    auto_translate: Option<bool>,
+    target_lang: Option<String>,
+) -> Result<(), String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕").await?;
+
+    let ff = state
+        .media_manager
+        .verified_ffmpeg_binary()
+        .ok_or_else(|| "实时转录需要先启用本机或插件版 FFmpeg".to_string())?;
+    let wh_status = state.media_manager.whisper_manager().get_status();
+    if !wh_status.binary_installed || wh_status.active_model_path.is_empty() {
+        return Err("请先在「AI 字幕扩展中心」配置 whisper-cli 并下载至少一个离线语音模型".to_string());
+    }
+    let target = state
+        .media_stream_server
+        .get_ticket(&ticket_id)
+        .ok_or_else(|| "当前媒体会话不存在".to_string())?;
+
+    // Cancel any previous running Whisper job cleanly
+    if let Ok(mut cancel_guard) = state.whisper_cancel.lock() {
+        if let Some(prev) = cancel_guard.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(mut cancel_guard) = state.whisper_cancel.lock() {
+        *cancel_guard = Some(Arc::clone(&cancel_flag));
+    }
+
+    let (source_input, extra_headers) = match target {
+        StreamTicketTarget::LocalFile { path, .. } => (path.to_string_lossy().into_owned(), None),
+        StreamTicketTarget::RemoteHttp {
+            url, auth_header, ..
+        } => (url, auth_header.map(|(k, v)| format!("{k}: {v}\r\n"))),
+    };
+
+    let lang = language.unwrap_or_else(|| "auto".to_string());
+    let start_s = start_sec.unwrap_or(0.0).max(0.0);
+    let win_s = chunk_sec.unwrap_or(15.0).clamp(6.0, 45.0);
+    let total_s = duration_total_sec
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .unwrap_or(3600.0);
+    let do_translate = auto_translate.unwrap_or(true);
+    let tgt_lang = target_lang.unwrap_or_else(|| "zh-CN".to_string());
+    let app_bg = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let tmp_dir = app_bg
+            .state::<AppState>()
+            .app_data_dir
+            .join("transcode_tmp");
+        let _ = fs::create_dir_all(&tmp_dir);
+
+        let mut cursor_s = start_s;
+        let mut chunk_idx = 0u32;
+        while cursor_s < total_s && !cancel_flag.load(Ordering::SeqCst) {
+            let wav_path = tmp_dir.join(format!(
+                "wh_{}_{}.wav",
+                session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+                chunk_idx
+            ));
+            let ff_clone = ff.clone();
+            let src_clone = source_input.clone();
+            let hdr_clone = extra_headers.clone();
+            let wav_clone = wav_path.clone();
+            let lang_clone = lang.clone();
+            let wh_mgr = app_bg.state::<AppState>().media_manager.whisper_manager().clone();
+
+            let chunk_res = tauri::async_runtime::spawn_blocking(move || {
+                let has_audio = WhisperPluginManager::extract_pcm16k_wav_chunk(
+                    &ff_clone,
+                    &src_clone,
+                    cursor_s,
+                    win_s,
+                    &wav_clone,
+                    hdr_clone.as_deref(),
+                )
+                .map_err(|e| e.to_string())?;
+                if !has_audio {
+                    let _ = fs::remove_file(&wav_clone);
+                    return Ok::<(bool, Vec<BilingualSubtitleCue>), String>((false, Vec::new()));
+                }
+                let cues = wh_mgr
+                    .transcribe_wav_chunk(&wav_clone, &lang_clone, None)
+                    .map_err(|e| e.to_string())?;
+                let _ = fs::remove_file(&wav_clone);
+                Ok((true, cues))
+            })
+            .await;
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+
+            let (has_audio, mut cues) = match chunk_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = app_bg.emit(
+                        "media-whisper-chunk",
+                        WhisperChunkEventPayload {
+                            session_id: session_id.clone(),
+                            chunk_index: chunk_idx,
+                            chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
+                            progress_pct: 100,
+                            finished: true,
+                            cues: Vec::new(),
+                            message: err,
+                        },
+                    );
+                    break;
+                }
+                Err(_) => break,
+            };
+
+            if !has_audio {
+                let _ = app_bg.emit(
+                    "media-whisper-chunk",
+                    WhisperChunkEventPayload {
+                        session_id: session_id.clone(),
+                        chunk_index: chunk_idx,
+                        chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
+                        progress_pct: 100,
+                        finished: true,
+                        cues: Vec::new(),
+                        message: "离线 Whisper 转录已完成".to_string(),
+                    },
+                );
+                break;
+            }
+
+            // Optional real-time bilingual translation using existing PinShot translation config
+            if do_translate && !cues.is_empty() {
+                let (t_cfg, t_sec) = {
+                    let st = app_bg.state::<AppState>();
+                    let cfg = st
+                        .settings
+                        .lock()
+                        .map(|s| s.translation_config.clone())
+                        .unwrap_or_default();
+                    let sec = st.load_translation_secret().unwrap_or_default();
+                    (cfg, sec)
+                };
+                if t_cfg.provider != pinshot_core::TranslationProvider::None {
+                    let inputs: Vec<(String, String)> = cues
+                        .iter()
+                        .map(|c| (c.id.clone(), c.primary_text.clone()))
+                        .collect();
+                    if let Ok((translated, _label)) =
+                        call_translation_provider(&t_cfg, &t_sec, &inputs, &tgt_lang).await
+                    {
+                        for item in translated {
+                            if let Some(c) = cues.iter_mut().find(|x| x.id == item.id) {
+                                c.secondary_text = item.translated_text;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let next_cursor = cursor_s + win_s;
+            let finished = next_cursor >= total_s;
+            let pct = ((next_cursor / total_s) * 100.0).clamp(1.0, 100.0).round() as u8;
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                WhisperChunkEventPayload {
+                    session_id: session_id.clone(),
+                    chunk_index: chunk_idx,
+                    chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
+                    progress_pct: if finished { 100 } else { pct },
+                    finished,
+                    cues,
+                    message: if finished {
+                        "离线 Whisper 实时双语字幕已完成".to_string()
+                    } else {
+                        format!("正在离线实时转录第 {} 段…", chunk_idx + 1)
+                    },
+                },
+            );
+
+            cursor_s = next_cursor;
+            chunk_idx += 1;
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_whisper_transcribe(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut guard) = state.whisper_cancel.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn translate_subtitle_cues(
+    app: AppHandle,
+    cues: Vec<BilingualSubtitleCue>,
+    target_lang: Option<String>,
+) -> Result<Vec<BilingualSubtitleCue>, String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "双语字幕批量翻译").await?;
+    if cues.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let app_ctx = app.clone();
+    let (cfg, secret) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let cfg = st
+            .settings
+            .lock()
+            .map(|s| s.translation_config.clone())
+            .unwrap_or_default();
+        let sec = st.load_translation_secret().unwrap_or_default();
+        (cfg, sec)
+    })
+    .await
+    .map_err(|e| format!("读取翻译配置异常: {e}"))?;
+
+    let lang = target_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg.target_lang.trim().is_empty() {
+                "zh-CN".to_string()
+            } else {
+                cfg.target_lang.clone()
+            }
+        });
+
+    let mut result = cues;
+    const BATCH_SIZE: usize = 30;
+    for chunk in result.chunks_mut(BATCH_SIZE) {
+        let inputs: Vec<(String, String)> = chunk
+            .iter()
+            .filter(|c| !c.primary_text.trim().is_empty())
+            .map(|c| (c.id.clone(), c.primary_text.clone()))
+            .collect();
+        if inputs.is_empty() {
+            continue;
+        }
+        let (items, _lbl) = call_translation_provider(&cfg, &secret, &inputs, &lang).await?;
+        for tr in items {
+            if let Some(cue) = chunk.iter_mut().find(|c| c.id == tr.id) {
+                cue.secondary_text = tr.translated_text;
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn lookup_study_word(
+    app: AppHandle,
+    word: String,
+    context_sentence: Option<String>,
+    use_ai_context: Option<bool>,
+) -> Result<WordLookupResult, String> {
+    let mut res = lookup_word_offline(&word, None);
+    if !use_ai_context.unwrap_or(false) {
+        return Ok(res);
+    }
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "AI 语境划词精讲").await?;
+
+    let app_ctx = app.clone();
+    let (cfg, secret) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_ctx.state::<AppState>();
+        let cfg = st
+            .settings
+            .lock()
+            .map(|s| s.translation_config.clone())
+            .unwrap_or_default();
+        let sec = st.load_translation_secret().unwrap_or_default();
+        (cfg, sec)
+    })
+    .await
+    .map_err(|e| format!("读取翻译配置失败: {e}"))?;
+
+    let ctx = context_sentence.unwrap_or_default();
+    let prompt_text = if ctx.trim().is_empty() {
+        format!("Explain the word \"{}\" concisely in Chinese (phonetic, POS, core meaning).", res.query)
+    } else {
+        format!(
+            "Explain \"{}\" in the context of \"{}\" concisely in Chinese (meaning in context + nuance).",
+            res.query,
+            ctx.trim()
+        )
+    };
+    let inputs = vec![("word_ctx".to_string(), prompt_text)];
+    let (items, label) = call_translation_provider(&cfg, &secret, &inputs, "zh-CN").await?;
+    if let Some(first) = items.first() {
+        res.meaning_zh = first.translated_text.clone();
+        res.source = format!("语境精讲 · {label}");
+        res.found = true;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn list_vocab_cards(state: State<'_, AppState>) -> Result<Vec<VocabCardItem>, String> {
+    state
+        .vocab_cards
+        .lock()
+        .map(|v| v.clone())
+        .map_err(|_| "vocab lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn save_vocab_card(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut card: VocabCardItem,
+) -> Result<Vec<VocabCardItem>, String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "精听生词本").await?;
+    if card.word.trim().is_empty() {
+        return Err("生词不能为空".to_string());
+    }
+    if card.id.trim().is_empty() {
+        card.id = format!("vc_{}", uuid::Uuid::new_v4().simple());
+    }
+    if card.created_at == 0 {
+        card.created_at = now_epoch_ms();
+    }
+    let mut list = state
+        .vocab_cards
+        .lock()
+        .map_err(|_| "vocab lock poisoned".to_string())?;
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|x| x.id == card.id || x.lemma.eq_ignore_ascii_case(&card.lemma))
+    {
+        existing.meaning_zh = card.meaning_zh;
+        existing.context_sentence = card.context_sentence;
+        existing.context_translation = card.context_translation;
+        existing.timestamp_ms = card.timestamp_ms;
+        existing.review_count = existing.review_count.saturating_add(1);
+    } else {
+        list.insert(0, card);
+    }
+    state.persist_vocab_cards(&list);
+    Ok(list.clone())
+}
+
+#[tauri::command]
+pub fn delete_vocab_card(
+    state: State<'_, AppState>,
+    card_id: String,
+) -> Result<Vec<VocabCardItem>, String> {
+    let mut list = state
+        .vocab_cards
+        .lock()
+        .map_err(|_| "vocab lock poisoned".to_string())?;
+    list.retain(|x| x.id != card_id);
+    state.persist_vocab_cards(&list);
+    Ok(list.clone())
+}
+
+#[tauri::command]
+pub fn toggle_vocab_mastered(
+    state: State<'_, AppState>,
+    card_id: String,
+) -> Result<Vec<VocabCardItem>, String> {
+    let mut list = state
+        .vocab_cards
+        .lock()
+        .map_err(|_| "vocab lock poisoned".to_string())?;
+    if let Some(item) = list.iter_mut().find(|x| x.id == card_id) {
+        item.mastered = !item.mastered;
+        item.review_count = item.review_count.saturating_add(1);
+    }
+    state.persist_vocab_cards(&list);
+    Ok(list.clone())
+}
+
+#[tauri::command]
+pub async fn export_vocab_cards(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    format: String,
+    target_path: String,
+) -> Result<String, String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "导出 Anki / Markdown 生词本")
+        .await?;
+    let cards = state
+        .vocab_cards
+        .lock()
+        .map_err(|_| "vocab lock poisoned".to_string())?
+        .clone();
+    let content = if format.eq_ignore_ascii_case("anki") || format.eq_ignore_ascii_case("tsv") {
+        export_vocab_anki_tsv(&cards)
+    } else {
+        export_vocab_markdown(&cards)
+    };
+    let out_path = PathBuf::from(target_path.trim());
+    tokio::fs::write(&out_path, content.as_bytes())
+        .await
+        .map_err(|e| format!("写入生词本文件失败: {e}"))?;
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn export_bilingual_subtitle_file(
+    cues: Vec<BilingualSubtitleCue>,
+    format: String,
+    font_name: Option<String>,
+    target_path: String,
+) -> Result<String, String> {
+    let content = if format.eq_ignore_ascii_case("ass") {
+        export_bilingual_ass(&cues, font_name.as_deref().unwrap_or("Noto Sans SC"))
+    } else {
+        export_bilingual_srt(&cues)
+    };
+    let out_path = PathBuf::from(target_path.trim());
+    tokio::fs::write(&out_path, content.as_bytes())
+        .await
+        .map_err(|e| format!("保存双语字幕文件失败: {e}"))?;
+    Ok(out_path.to_string_lossy().into_owned())
+}
+
+// ============================================================================
+// Cloud Drive / NAS Media Sources & Poster Wall Scraper
+// ============================================================================
+
+#[tauri::command]
+pub fn get_media_source_presets() -> Vec<MediaSourcePreset> {
+    canonical_media_source_presets()
+}
+
+#[tauri::command]
+pub fn list_media_sources(state: State<'_, AppState>) -> Result<Vec<MediaSourceConfig>, String> {
+    state
+        .media_sources
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "media sources lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub async fn save_media_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut config: MediaSourceConfig,
+    secret: Option<String>,
+    clear_secret: Option<bool>,
+) -> Result<Vec<MediaSourceConfig>, String> {
+    if config.kind != MediaSourceKind::LocalFolder {
+        ensure_media_pro_or_paywall(&app, ProFeatureKey::MediaPosterWall, "云盘 / NAS 媒体源接入")
+            .await?;
+    }
+    config.name = config.name.trim().to_string();
+    config.endpoint = config.endpoint.trim().to_string();
+    config.root_path = config.root_path.trim().to_string();
+    config.username = config.username.trim().to_string();
+    if config.name.is_empty() {
+        return Err("请填写媒体源名称".to_string());
+    }
+    if config.endpoint.is_empty() {
+        return Err("请填写媒体源地址或本地目录路径".to_string());
+    }
+    if config.kind == MediaSourceKind::Smb {
+        config.endpoint = normalize_smb_unc_path(&config.endpoint)?;
+    }
+    if config.id.trim().is_empty() {
+        config.id = format!("msrc_{}", uuid::Uuid::new_v4().simple());
+    }
+
+    let key = keyring_key_for_media_source(&config.id);
+    if clear_secret.unwrap_or(false) {
+        let _ = keyring_delete_secret(&key, Some(&state.app_data_dir));
+        config.has_secret = false;
+    } else if let Some(sec) = secret.filter(|s| !s.trim().is_empty()) {
+        keyring_set_secret(&key, &sec, Some(&state.app_data_dir))
+            .map_err(|e| format!("保存媒体源凭据至系统钥匙串失败: {e}"))?;
+        config.has_secret = true;
+    } else {
+        config.has_secret = !load_media_source_secret(&state.app_data_dir, &config.id).is_empty();
+    }
+
+    let mut list = state
+        .media_sources
+        .lock()
+        .map_err(|_| "media sources lock poisoned".to_string())?;
+    if let Some(pos) = list.iter().position(|s| s.id == config.id) {
+        list[pos] = config;
+    } else {
+        list.push(config);
+    }
+    state.persist_media_sources(&list);
+    Ok(list.clone())
+}
+
+#[tauri::command]
+pub fn delete_media_source(
+    state: State<'_, AppState>,
+    source_id: String,
+) -> Result<Vec<MediaSourceConfig>, String> {
+    let _ = keyring_delete_secret(
+        &keyring_key_for_media_source(&source_id),
+        Some(&state.app_data_dir),
+    );
+    let mut list = state
+        .media_sources
+        .lock()
+        .map_err(|_| "media sources lock poisoned".to_string())?;
+    list.retain(|s| s.id != source_id);
+    state.persist_media_sources(&list);
+
+    if let Ok(mut items) = state.poster_wall_items.lock() {
+        items.retain(|it| it.source_id != source_id);
+        state.persist_poster_wall(&items);
+    }
+    Ok(list.clone())
+}
+
+#[tauri::command]
+pub async fn test_media_source_connection(
+    state: State<'_, AppState>,
+    config: MediaSourceConfig,
+    secret_override: Option<String>,
+) -> Result<String, String> {
+    let stored_secret = if config.id.is_empty() {
+        String::new()
+    } else {
+        load_media_source_secret(&state.app_data_dir, &config.id)
+    };
+    let secret = secret_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stored_secret);
+
+    match config.kind {
+        MediaSourceKind::LocalFolder => {
+            let p = PathBuf::from(config.endpoint.trim());
+            if !p.is_dir() {
+                return Err(format!("本地文件夹不存在或不可访问: {}", p.display()));
+            }
+            let count = fs::read_dir(&p).map(|it| it.count()).unwrap_or(0);
+            Ok(format!("本地目录可用（共检测到 {count} 个子项）"))
+        }
+        MediaSourceKind::Smb => {
+            let unc = normalize_smb_unc_path(&config.endpoint)?;
+            let p = PathBuf::from(&unc);
+            if p.is_dir() {
+                let count = fs::read_dir(&p).map(|it| it.count()).unwrap_or(0);
+                Ok(format!("SMB 共享连通成功（{unc} · {count} 项）"))
+            } else {
+                Ok(format!(
+                    "SMB 路径格式校验通过（{unc}）；若尚未挂载，请先在系统文件管理器映射网络驱动器后扫描"
+                ))
+            }
+        }
+        MediaSourceKind::Emby | MediaSourceKind::Jellyfin => {
+            let base = config.endpoint.trim().trim_end_matches('/');
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut req = client.get(format!("{base}/System/Info/Public"));
+            if let Some((k, v)) = build_emby_auth_header(&secret) {
+                req = req.header(k, v);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("连接媒体服务器失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("服务器返回 HTTP {}", resp.status()));
+            }
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let srv_name = body
+                .get("ServerName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Media Server");
+            let ver = body
+                .get("Version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Ok(format!("连接成功：{srv_name} {ver}"))
+        }
+        MediaSourceKind::WebDav
+        | MediaSourceKind::CloudAlist
+        | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::OneDrive => {
+            // Allow local synced folder path for OneDrive / AliyunDrive as well
+            let ep = config.endpoint.trim();
+            if !ep.starts_with("http://") && !ep.starts_with("https://") {
+                let p = PathBuf::from(ep);
+                if p.is_dir() {
+                    return Ok(format!("本地网盘挂载目录可用: {}", p.display()));
+                }
+                return Err("请填写 http(s):// WebDAV 网关地址或有效的本地网盘同步目录".to_string());
+            }
+            let url = join_webdav_url(ep, &config.root_path);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+            let mut req = client.request(method, &url).header("Depth", "1");
+            if let Some((k, v)) = build_basic_auth_header(&config.username, &secret) {
+                req = req.header(k, v);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("连接 WebDAV / 网盘网关失败: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() && status.as_u16() != 207 {
+                return Err(format!("WebDAV 返回 HTTP {status}（请核对账号、应用密码与路径）"));
+            }
+            let xml = resp.text().await.unwrap_or_default();
+            let entries = parse_webdav_propfind_xml(&xml, &config.root_path);
+            Ok(format!("WebDAV 连通成功（当前目录检测到 {} 项）", entries.len()))
+        }
+    }
+}
+
+fn join_webdav_url(endpoint: &str, sub_path: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    let sub = sub_path.trim().trim_start_matches('/');
+    if sub.is_empty() {
+        format!("{base}/")
+    } else {
+        format!("{base}/{sub}")
+    }
+}
+
+#[tauri::command]
+pub async fn browse_media_source_dir(
+    state: State<'_, AppState>,
+    source_id: String,
+    sub_path: Option<String>,
+) -> Result<Vec<RemoteDirEntry>, String> {
+    let source = state
+        .media_sources
+        .lock()
+        .map_err(|_| "media sources lock poisoned".to_string())?
+        .iter()
+        .find(|s| s.id == source_id)
+        .cloned()
+        .ok_or_else(|| "找不到指定的媒体源".to_string())?;
+    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
+    let rel_sub = sub_path.unwrap_or_else(|| source.root_path.clone());
+
+    match source.kind {
+        MediaSourceKind::LocalFolder | MediaSourceKind::Smb => {
+            let base = PathBuf::from(&source.endpoint);
+            let target = if rel_sub.trim().is_empty() || rel_sub.trim() == "/" {
+                base
+            } else {
+                base.join(rel_sub.trim().trim_start_matches(['/', '\\']))
+            };
+            let entries = tauri::async_runtime::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let Ok(rd) = fs::read_dir(&target) else {
+                    return out;
+                };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let is_dir = p.is_dir();
+                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let asset_kind = if is_dir {
+                        MediaAssetKind::Unknown
+                    } else {
+                        classify_media_asset_kind(&name)
+                    };
+                    out.push(RemoteDirEntry {
+                        name,
+                        path: p.to_string_lossy().into_owned(),
+                        is_dir,
+                        size_bytes,
+                        content_type: String::new(),
+                        asset_kind,
+                        last_modified: String::new(),
+                    });
+                }
+                out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+                out
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(entries)
+        }
+        MediaSourceKind::WebDav
+        | MediaSourceKind::CloudAlist
+        | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::OneDrive => {
+            let url = join_webdav_url(&source.endpoint, &rel_sub);
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+            let mut req = client.request(method, &url).header("Depth", "1");
+            if let Some((k, v)) = build_basic_auth_header(&source.username, &secret) {
+                req = req.header(k, v);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("浏览远程目录失败: {e}"))?;
+            let xml = resp.text().await.unwrap_or_default();
+            Ok(parse_webdav_propfind_xml(&xml, &rel_sub))
+        }
+        MediaSourceKind::Emby | MediaSourceKind::Jellyfin => {
+            // Return scraped items for this Emby/Jellyfin source as directory entries
+            let items = state
+                .poster_wall_items
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            Ok(items
+                .into_iter()
+                .filter(|it| it.source_id == source_id)
+                .map(|it| RemoteDirEntry {
+                    name: it.title,
+                    path: it.id,
+                    is_dir: false,
+                    size_bytes: it.size_bytes,
+                    content_type: it.extension,
+                    asset_kind: it.asset_kind,
+                    last_modified: String::new(),
+                })
+                .collect())
+        }
+    }
+}
+
+#[tauri::command]
+pub fn list_poster_wall_items(state: State<'_, AppState>) -> Result<Vec<MediaPosterItem>, String> {
+    state
+        .poster_wall_items
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "poster wall lock poisoned".to_string())
+}
+
+async fn enrich_item_with_tmdb(
+    client: &reqwest::Client,
+    tmdb_api_key: &str,
+    item: &mut MediaPosterItem,
+) {
+    if tmdb_api_key.trim().is_empty()
+        || !item.poster_url.is_empty()
+        || matches!(item.media_type, ScrapedMediaType::Music | ScrapedMediaType::Course)
+    {
+        return;
+    }
+    let search_type = if item.media_type == ScrapedMediaType::TvEpisode {
+        "tv"
+    } else {
+        "movie"
+    };
+    let mut url = format!(
+        "https://api.themoviedb.org/3/search/{search_type}?api_key={}&language=zh-CN&query={}",
+        tmdb_api_key.trim(),
+        url_encode_query(&item.title)
+    );
+    if let Some(y) = item.year {
+        url.push_str(&format!("&year={y}"));
+    }
+    let Ok(resp) = client.get(&url).send().await else {
+        return;
+    };
+    let Ok(json) = resp.json::<serde_json::Value>().await else {
+        return;
+    };
+    let Some(first) = json.pointer("/results/0") else {
+        return;
+    };
+    if let Some(t) = first
+        .get("title")
+        .or_else(|| first.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        item.title = t.to_string();
+    }
+    if let Some(ov) = first
+        .get("overview")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        item.overview = ov.to_string();
+    }
+    if let Some(vote) = first.get("vote_average").and_then(|v| v.as_f64()) {
+        if vote > 0.0 {
+            item.rating = Some((vote * 10.0).round() as f32 / 10.0);
+        }
+    }
+    if let Some(id_num) = first.get("id").and_then(|v| v.as_u64()) {
+        item.tmdb_id = id_num.to_string();
+    }
+    if let Some(pp) = first.get("poster_path").and_then(|v| v.as_str()) {
+        item.poster_url = format!("https://image.tmdb.org/t/p/w500{pp}");
+    }
+    if let Some(bp) = first.get("backdrop_path").and_then(|v| v.as_str()) {
+        item.backdrop_url = format!("https://image.tmdb.org/t/p/w1280{bp}");
+    }
+}
+
+fn url_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn scan_local_media_recursive(
+    root: &Path,
+    source_id: &str,
+    source_kind: MediaSourceKind,
+    depth: u32,
+    max_items: usize,
+    out: &mut Vec<MediaPosterItem>,
+) {
+    if depth > 4 || out.len() >= max_items {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            let low = name.to_ascii_lowercase();
+            if !matches!(low.as_str(), "fonts" | "font" | "subtitles" | "subs" | "@eadir") {
+                subdirs.push(p);
+            }
+        } else if p.is_file() {
+            files.push((p, entry.metadata().map(|m| m.len()).unwrap_or(0)));
+        }
+    }
+
+    let sibling_strings: Vec<String> = files
+        .iter()
+        .map(|(p, _)| p.to_string_lossy().into_owned())
+        .collect();
+    let now = now_epoch_ms();
+
+    for (p, size_bytes) in files {
+        if out.len() >= max_items {
+            break;
+        }
+        let path_s = p.to_string_lossy().into_owned();
+        if !is_playable_media_path(&path_s) {
+            continue;
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("media")
+            .to_string();
+        let ext = lowercase_extension(&fname);
+        let parsed = parse_media_filename(&fname);
+        let sidecars = match_sidecar_assets(&fname, &sibling_strings, source_id, false);
+
+        let mut item = MediaPosterItem {
+            id: format!("{source_id}_{:x}", fnv1a_64(path_s.as_bytes())),
+            source_id: source_id.to_string(),
+            source_kind,
+            title: parsed.clean_title,
+            original_title: String::new(),
+            media_type: parsed.media_type,
+            asset_kind: classify_media_asset_kind(&fname),
+            year: parsed.year,
+            season: parsed.season,
+            episode: parsed.episode,
+            rating: None,
+            overview: String::new(),
+            genres: Vec::new(),
+            file_path_or_uri: path_s,
+            file_name: fname,
+            extension: ext,
+            size_bytes,
+            duration_ms: 0,
+            resolution: parsed.resolution,
+            video_codec_tag: parsed.video_codec_tag,
+            audio_tag: parsed.audio_tag,
+            hdr_tag: parsed.hdr_tag,
+            poster_url: sidecars.poster_path.unwrap_or_default(),
+            backdrop_url: sidecars.backdrop_path.unwrap_or_default(),
+            tmdb_id: String::new(),
+            emby_item_id: String::new(),
+            sidecar_subtitles: sidecars.subtitles,
+            sidecar_fonts: sidecars.fonts,
+            resume_position_ms: 0,
+            last_played_at: 0,
+            added_at: now,
+        };
+
+        if let Some(nfo_p) = sidecars.nfo_path {
+            if let Ok(xml) = fs::read_to_string(&nfo_p) {
+                let nfo = parse_nfo_xml(&xml);
+                if !nfo.title.is_empty() {
+                    item.title = nfo.title;
+                }
+                if !nfo.original_title.is_empty() {
+                    item.original_title = nfo.original_title;
+                }
+                if nfo.year.is_some() {
+                    item.year = nfo.year;
+                }
+                if nfo.rating.is_some() {
+                    item.rating = nfo.rating;
+                }
+                if !nfo.plot.is_empty() {
+                    item.overview = nfo.plot;
+                }
+                if !nfo.genres.is_empty() {
+                    item.genres = nfo.genres;
+                }
+                if !nfo.tmdb_id.is_empty() {
+                    item.tmdb_id = nfo.tmdb_id;
+                }
+                if item.poster_url.is_empty() && !nfo.poster_url.is_empty() {
+                    item.poster_url = nfo.poster_url;
+                }
+                if item.backdrop_url.is_empty() && !nfo.backdrop_url.is_empty() {
+                    item.backdrop_url = nfo.backdrop_url;
+                }
+            }
+        }
+        out.push(item);
+    }
+
+    for sub in subdirs {
+        scan_local_media_recursive(&sub, source_id, source_kind, depth + 1, max_items, out);
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[tauri::command]
+pub async fn scrape_media_source_library(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: String,
+    tmdb_api_key: Option<String>,
+) -> Result<Vec<MediaPosterItem>, String> {
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::MediaPosterWall, "云盘 / NAS 刮削海报墙")
+        .await?;
+
+    let source = state
+        .media_sources
+        .lock()
+        .map_err(|_| "media sources lock poisoned".to_string())?
+        .iter()
+        .find(|s| s.id == source_id)
+        .cloned()
+        .ok_or_else(|| "找不到指定的媒体源".to_string())?;
+    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut scraped: Vec<MediaPosterItem> = match source.kind {
+        MediaSourceKind::LocalFolder | MediaSourceKind::Smb => {
+            let root = PathBuf::from(&source.endpoint);
+            let sid = source.id.clone();
+            let skind = source.kind;
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut found = Vec::new();
+                scan_local_media_recursive(&root, &sid, skind, 0, 500, &mut found);
+                found
+            })
+            .await
+            .map_err(|e| format!("扫描目录失败: {e}"))?
+        }
+        MediaSourceKind::Emby | MediaSourceKind::Jellyfin => {
+            let base = source.endpoint.trim().trim_end_matches('/');
+            let mut uid = String::new();
+            let mut users_req = client.get(format!("{base}/Users"));
+            if let Some((k, v)) = build_emby_auth_header(&secret) {
+                users_req = users_req.header(k, v);
+            }
+            if let Ok(resp) = users_req.send().await {
+                if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                    if let Some(u) = arr.iter().find(|u| {
+                        source.username.is_empty()
+                            || u.get("Name")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&source.username))
+                    }) {
+                        uid = u.get("Id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    } else if let Some(first) = arr.first() {
+                        uid = first
+                            .get("Id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                }
+            }
+            if uid.is_empty() {
+                return Err("无法从 Emby / Jellyfin 获取用户 ID，请填写有效的 API Key".to_string());
+            }
+            let url = build_emby_items_url(base, &uid, None, 240);
+            let mut items_req = client.get(&url);
+            if let Some((k, v)) = build_emby_auth_header(&secret) {
+                items_req = items_req.header(k, v);
+            }
+            let resp = items_req
+                .send()
+                .await
+                .map_err(|e| format!("拉取媒体服务器片库失败: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("拉取媒体库失败（HTTP {}）", resp.status()));
+            }
+            let raw = resp.text().await.unwrap_or_default();
+            parse_emby_items_json(&source.id, source.kind, base, &raw)?
+        }
+        MediaSourceKind::WebDav
+        | MediaSourceKind::CloudAlist
+        | MediaSourceKind::AliyunDrive
+        | MediaSourceKind::OneDrive => {
+            let ep = source.endpoint.trim();
+            if !ep.starts_with("http://") && !ep.starts_with("https://") {
+                let root = PathBuf::from(ep);
+                let sid = source.id.clone();
+                let skind = source.kind;
+                tauri::async_runtime::spawn_blocking(move || {
+                    let mut found = Vec::new();
+                    scan_local_media_recursive(&root, &sid, skind, 0, 500, &mut found);
+                    found
+                })
+                .await
+                .map_err(|e| e.to_string())?
+            } else {
+                let url = join_webdav_url(ep, &source.root_path);
+                let method =
+                    reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+                let mut req = client.request(method, &url).header("Depth", "1");
+                if let Some((k, v)) = build_basic_auth_header(&source.username, &secret) {
+                    req = req.header(k, v);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("刮削 WebDAV 目录失败: {e}"))?;
+                let xml = resp.text().await.unwrap_or_default();
+                let entries = parse_webdav_propfind_xml(&xml, &source.root_path);
+                let origin = extract_origin(ep);
+                let sibling_urls: Vec<String> = entries
+                    .iter()
+                    .filter(|e| !e.is_dir)
+                    .map(|e| format!("{origin}{}", e.path))
+                    .collect();
+                let now = now_epoch_ms();
+                entries
+                    .into_iter()
+                    .filter(|e| !e.is_dir && is_playable_media_path(&e.name))
+                    .map(|e| {
+                        let parsed = parse_media_filename(&e.name);
+                        let full_url = format!("{origin}{}", e.path);
+                        let sidecars =
+                            match_sidecar_assets(&e.name, &sibling_urls, &source.id, true);
+                        MediaPosterItem {
+                            id: format!("{}_{:x}", source.id, fnv1a_64(full_url.as_bytes())),
+                            source_id: source.id.clone(),
+                            source_kind: source.kind,
+                            title: parsed.clean_title,
+                            original_title: String::new(),
+                            media_type: parsed.media_type,
+                            asset_kind: e.asset_kind,
+                            year: parsed.year,
+                            season: parsed.season,
+                            episode: parsed.episode,
+                            rating: None,
+                            overview: String::new(),
+                            genres: Vec::new(),
+                            file_path_or_uri: full_url,
+                            file_name: e.name.clone(),
+                            extension: lowercase_extension(&e.name),
+                            size_bytes: e.size_bytes,
+                            duration_ms: 0,
+                            resolution: parsed.resolution,
+                            video_codec_tag: parsed.video_codec_tag,
+                            audio_tag: parsed.audio_tag,
+                            hdr_tag: parsed.hdr_tag,
+                            poster_url: sidecars.poster_path.unwrap_or_default(),
+                            backdrop_url: sidecars.backdrop_path.unwrap_or_default(),
+                            tmdb_id: String::new(),
+                            emby_item_id: String::new(),
+                            sidecar_subtitles: sidecars.subtitles,
+                            sidecar_fonts: sidecars.fonts,
+                            resume_position_ms: 0,
+                            last_played_at: 0,
+                            added_at: now,
+                        }
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    // Enrich up to 40 newly discovered items with TMDB metadata when API key is provided
+    if let Some(tmdb_key) = tmdb_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        for item in scraped.iter_mut().take(40) {
+            enrich_item_with_tmdb(&client, tmdb_key, item).await;
+        }
+    }
+
+    // Register local poster artwork through the loopback stream server so WebView renders them cleanly
+    let _ = state.media_stream_server.ensure_started().await;
+    if let Some(base_stream) = state.media_stream_server.base_url() {
+        for item in &mut scraped {
+            if !item.poster_url.is_empty()
+                && !item.poster_url.starts_with("http://")
+                && !item.poster_url.starts_with("https://")
+            {
+                let art_id = state
+                    .media_stream_server
+                    .register_art(ArtAssetTarget::LocalImage(PathBuf::from(&item.poster_url)));
+                item.poster_url = format!("{base_stream}/art/{art_id}");
+            } else if matches!(source.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin)
+                && !item.emby_item_id.is_empty()
+            {
+                item.poster_url =
+                    build_emby_image_url(&source.endpoint, &item.emby_item_id, "Primary", 500);
+            }
+        }
+    }
+
+    let scraped_count = scraped.len() as u32;
+    let now = now_epoch_ms();
+    let merged = {
+        let mut all = state
+            .poster_wall_items
+            .lock()
+            .map_err(|_| "poster wall lock poisoned".to_string())?;
+        // Preserve resume positions from previous scan
+        let prev_resume: std::collections::HashMap<String, u64> = all
+            .iter()
+            .map(|x| (x.id.clone(), x.resume_position_ms))
+            .collect();
+        for item in &mut scraped {
+            if let Some(pos) = prev_resume.get(&item.id) {
+                item.resume_position_ms = *pos;
+            }
+        }
+        all.retain(|x| x.source_id != source_id);
+        all.extend(scraped);
+        state.persist_poster_wall(&all);
+        all.clone()
+    };
+
+    if let Ok(mut sources) = state.media_sources.lock() {
+        if let Some(s) = sources.iter_mut().find(|x| x.id == source_id) {
+            s.last_scanned_at = now;
+            s.item_count = scraped_count;
+        }
+        state.persist_media_sources(&sources);
+    }
+
+    Ok(merged)
+}
+
+fn extract_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let after = &trimmed[scheme_end + 3..];
+        if let Some(slash) = after.find('/') {
+            return trimmed[..scheme_end + 3 + slash].to_string();
+        }
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+#[tauri::command]
+pub async fn check_media_pro_feature(
+    app: AppHandle,
+    feature: ProFeatureKey,
+    label: Option<String>,
+) -> Result<bool, String> {
+    let lbl = label.unwrap_or_else(|| "专业影音增强功能".to_string());
+    ensure_media_pro_or_paywall(&app, feature, &lbl).await?;
+    Ok(true)
+}

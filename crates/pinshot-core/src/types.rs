@@ -1045,6 +1045,9 @@ pub enum ProFeatureKey {
     ScreenRecord,
     CloudUpload,
     GuideExport,
+    AiSubtitleStudy,
+    MediaPosterWall,
+    ProVideoEnhance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1353,6 +1356,38 @@ pub fn canonical_feature_tier_matrix() -> Vec<FeatureTierSpec> {
             pro_text: "支持网页 / Markdown / 分页 PDF / 竖版长图".to_string(),
             is_free: false,
             pro_feature_key: Some(ProFeatureKey::GuideExport),
+        },
+        FeatureTierSpec {
+            feature_id: "universal_media_playback".to_string(),
+            label: "全格式音视频播放、基础外挂字幕与手势调速 / 逐帧预览".to_string(),
+            free_text: "永久免费".to_string(),
+            pro_text: "永久免费".to_string(),
+            is_free: true,
+            pro_feature_key: None,
+        },
+        FeatureTierSpec {
+            feature_id: "ai_subtitle_study".to_string(),
+            label: "离线 Whisper 实时双语字幕、A-B 精听复读与划词查译生词本".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持（含 Anki 导出）".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::AiSubtitleStudy),
+        },
+        FeatureTierSpec {
+            feature_id: "media_poster_wall".to_string(),
+            label: "云盘 / NAS 刮削海报墙（WebDAV / SMB / Emby / Jellyfin / 网盘）".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "自动匹配封面、NFO 与外挂字幕".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::MediaPosterWall),
+        },
+        FeatureTierSpec {
+            feature_id: "pro_video_enhance".to_string(),
+            label: "轻量 GPU 画质增强（锐化 / 降噪 / HDR 映射）与外挂字体深度渲染".to_string(),
+            free_text: "—".to_string(),
+            pro_text: "完整支持".to_string(),
+            is_free: false,
+            pro_feature_key: Some(ProFeatureKey::ProVideoEnhance),
         },
     ]
 }
@@ -2331,6 +2366,9 @@ mod tests {
             ProFeatureKey::ScreenRecord,
             ProFeatureKey::CloudUpload,
             ProFeatureKey::GuideExport,
+            ProFeatureKey::AiSubtitleStudy,
+            ProFeatureKey::MediaPosterWall,
+            ProFeatureKey::ProVideoEnhance,
         ] {
             assert!(
                 matrix

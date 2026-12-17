@@ -7,6 +7,8 @@ pub mod history_search;
 pub mod hotkey_label;
 pub mod http_range;
 pub mod license;
+pub mod media_catalog;
+pub mod media_sources;
 pub mod ocr_text;
 pub mod pdf_export;
 pub mod pii_redact;
@@ -18,6 +20,7 @@ pub mod smart_snap;
 pub mod sop_stamp;
 pub mod split_screen;
 pub mod stitch;
+pub mod subtitle_study;
 pub mod types;
 pub mod upload;
 pub mod video_studio;
@@ -85,6 +88,26 @@ pub use stitch::{
     analyze_scroll_frame, compose_scroll_rgba, ScrollMatchResult, SCROLL_STATUS_BLANK,
     SCROLL_STATUS_MATCHED, SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
     SCROLL_STATUS_UNMATCHED,
+};
+pub use media_catalog::{
+    classify_media_asset_kind, classify_playback_strategy, is_audio_extension, is_font_extension,
+    is_playable_media_path, is_subtitle_extension, is_video_extension, lowercase_extension,
+    mime_type_for_media_extension, parse_media_filename, parse_nfo_xml, MediaAssetKind,
+    ParsedMediaFilename, ParsedNfoMetadata, PlaybackStrategy, ScrapedMediaType,
+    ALL_AUDIO_EXTENSIONS, ALL_FONT_EXTENSIONS, ALL_SUBTITLE_EXTENSIONS, ALL_VIDEO_EXTENSIONS,
+};
+pub use media_sources::{
+    build_emby_image_url, build_emby_items_url, build_emby_stream_url,
+    canonical_media_source_presets, match_sidecar_assets, normalize_smb_unc_path,
+    parse_emby_items_json, parse_webdav_propfind_xml, percent_decode_utf8, MediaPosterItem,
+    MediaSidecarTrack, MediaSourceConfig, MediaSourceKind, MediaSourcePreset, RemoteDirEntry,
+    SidecarMatchResult,
+};
+pub use subtitle_study::{
+    export_bilingual_ass, export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown,
+    lemmatize_english_word, lookup_word_offline, merge_bilingual_cues, merge_whisper_chunk_cues,
+    parse_subtitle_text, BilingualSubtitleCue, ParsedSubtitleDocument, SubtitleStyleMeta,
+    VocabCardItem, WordLookupResult,
 };
 pub use types::*;
 pub use upload::{

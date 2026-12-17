@@ -1,6 +1,8 @@
 pub mod ffmpeg_plugin;
+pub mod media_probe;
 pub mod native_engine;
 pub mod presets;
+pub mod whisper_plugin;
 
 use pinshot_core::types::{
     AudioInputDeviceInfo, FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig,
@@ -13,6 +15,16 @@ use std::path::{Path, PathBuf};
 pub use ffmpeg_plugin::{
     build_atempo_filter_chain, build_trim_speed_args, compute_file_sha256,
     detect_system_ffmpeg_candidates, parse_ffmpeg_version_output, FfmpegPluginManager,
+};
+pub use media_probe::{
+    build_live_stream_ffmpeg_args, extract_embedded_cover_jpeg_ffmpeg,
+    extract_embedded_subtitle_ffmpeg, extract_frame_jpeg_ffmpeg, parse_ffprobe_json,
+    probe_media_universal, resolve_sibling_ffprobe, ProbedAudioTrack, ProbedEmbeddedSubtitle,
+    UniversalMediaProbe,
+};
+pub use whisper_plugin::{
+    canonical_whisper_models, detect_system_whisper_candidates, parse_whisper_json_output,
+    WhisperDetectedCandidate, WhisperEngineStatus, WhisperModelSpec, WhisperPluginManager,
 };
 pub use native_engine::{
     compute_effective_gif_fps, compute_pcm16_bytes_rms_level, compute_pcm16_rms_level,
@@ -35,13 +47,23 @@ pub use presets::{
 #[derive(Debug, Clone)]
 pub struct MediaEngineManager {
     ffmpeg: FfmpegPluginManager,
+    whisper: WhisperPluginManager,
 }
 
 impl MediaEngineManager {
     pub fn new(app_data_dir: &Path) -> Self {
         Self {
             ffmpeg: FfmpegPluginManager::new(app_data_dir),
+            whisper: WhisperPluginManager::new(app_data_dir),
         }
+    }
+
+    pub fn verified_ffmpeg_binary(&self) -> Option<PathBuf> {
+        self.ffmpeg.verify_configured_binary().ok()
+    }
+
+    pub fn whisper_manager(&self) -> &WhisperPluginManager {
+        &self.whisper
     }
 
     pub fn ffmpeg_status(&self) -> FfmpegPluginStatus {

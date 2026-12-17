@@ -23,6 +23,7 @@
   import SplitCompareView from './views/SplitCompareView.svelte';
   import CameraBubbleView from './views/CameraBubbleView.svelte';
   import PhotoEditorView from './views/PhotoEditorView.svelte';
+  import MediaPlayerView from './views/MediaPlayerView.svelte';
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
@@ -116,6 +117,8 @@
   <CameraBubbleView />
 {:else if activeView === 'photo-editor'}
   <PhotoEditorView />
+{:else if activeView === 'media-player'}
+  <MediaPlayerView />
 {:else}
   <DashboardView />
 {/if}

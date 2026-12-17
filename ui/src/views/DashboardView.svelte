@@ -217,6 +217,7 @@
   } from '../lib/types';
 
   import HistoryTab from '../components/HistoryTab.svelte';
+  import MediaHubTab from '../components/MediaHubTab.svelte';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import ClipboardTab from '../components/ClipboardTab.svelte';
   import PinManagerTab from '../components/PinManagerTab.svelte';
@@ -230,7 +231,7 @@
   import StudioRecorderModal from '../components/StudioRecorderModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
 
-  type NavTab = 'launchpad' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
+  type NavTab = 'launchpad' | 'media' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
   let activeTab = $state<NavTab>('launchpad');
   let contentEl = $state<HTMLElement | null>(null);
@@ -2026,6 +2027,7 @@
 
   const NAV_ITEMS: Array<{ id: NavTab; icon: IconName; label: string }> = [
     { id: 'launchpad', icon: 'zap', label: '快速开始' },
+    { id: 'media', icon: 'film', label: '全能影音' },
     { id: 'pins', icon: 'pin', label: '贴图管理' },
     { id: 'clipboard', icon: 'clipboard', label: '剪贴板管理' },
     { id: 'history', icon: 'history', label: '历史记录' },
@@ -2770,6 +2772,12 @@
           </div>
         </section>
       </div>
+    {:else if activeTab === 'media'}
+      <MediaHubTab
+        isPro={entitlement.isPro}
+        onNotify={notify}
+        onOpenProTab={() => (activeTab = 'pro')}
+      />
     {:else if activeTab === 'pins'}
       <PinManagerTab
         {pins}

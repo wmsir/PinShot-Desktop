@@ -72,6 +72,9 @@ jobs:
       - name: Run static desktop verifier
         run: node scripts/verify_desktop_project.mjs
 
+      - name: Run static Android mobile verifier
+        run: node scripts/verify_android_project.mjs
+
       - name: Run Ed25519 license server tests
         run: node --test server/license_server.test.mjs
 
@@ -363,9 +366,46 @@ jobs:
           if [[ ${#files[@]} -eq 0 ]]; then echo "dist-release is empty" >&2; exit 1; fi
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
 
+  build-android:
+    name: Build Android APK (Media3 + FFmpeg + SMB/WebDAV/Emby)
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Run Android unit tests & assemble Release APK
+        working-directory: android
+        run: gradle testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Upload Android APK to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1)
+          if [[ -z "$APK" ]]; then echo "::error::No Android APK generated" >&2; exit 1; fi
+          cp "$APK" "dist-release/PinShot-${VERSION}-android.apk"
+          ls -lh dist-release
+          gh release upload "$TAG" "dist-release/PinShot-${VERSION}-android.apk" --clobber --repo "$GITHUB_REPOSITORY"
+
   publish-release:
     name: Generate latest.json, SHA256SUMS & Publish Release
-    needs: [verify, ci, build-windows, build-macos]
+    needs: [verify, ci, build-windows, build-macos, build-android]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
@@ -464,6 +504,7 @@ jobs:
           | **Windows 10/11 (x64 绿色便携版)** | \`PinShot-${VERSION}-windows-x64-portable.exe\` | 免安装单文件便携版 |
           | **macOS Apple Silicon (M1–M4)** | \`PinShot-${VERSION}-macos-arm64.dmg\` | 原生 arm64，支持 Apple Vision 离线 OCR 与 VideoToolbox 硬编录屏 |
           | **macOS Intel (x86_64)** | \`PinShot-${VERSION}-macos-x64.dmg\` | 原生 x64 镜像 |
+          | **Android 手机 / 平板** | \`PinShot-${VERSION}-android.apk\` | Media3 + Jellyfin FFmpeg 全格式硬软解、SMB/WebDAV/Emby/网盘海报墙与离线精听 |
           | **自动更新清单与校验** | \`latest.json\` / \`SHA256SUMS.txt\` | Tauri v2 更新清单与全平台 SHA-256 校验和 |
 
           > **说明**：核心截屏、标注、手动马赛克/模糊、置顶贴图、离线 OCR、离线扫码与硬件 H.264/H.265 录屏 **无需安装 FFmpeg**，开箱即用；WebM/MOV/MP3 等高级格式可通过设置页按需下载独立 FFmpeg 扩展插件。

@@ -32,6 +32,7 @@ pub const WINDOW_SPLIT_DOCK: &str = "split-dock";
 pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 pub const WINDOW_CAMERA_BUBBLE: &str = "camera-bubble";
 pub const WINDOW_PHOTO_EDITOR: &str = "photo-editor";
+pub const WINDOW_MEDIA_PLAYER: &str = "media-player";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -2024,6 +2025,20 @@ pub fn open_photo_editor_window(app: &AppHandle) -> Result<(), String> {
         "瞬贴 PinShot 照片编辑工作台",
         1260.0,
         820.0,
+        true,
+        false,
+        false,
+    )
+}
+
+pub fn open_media_player_window(app: &AppHandle) -> Result<(), String> {
+    open_or_focus_tool_window(
+        app,
+        WINDOW_MEDIA_PLAYER,
+        "media-player",
+        "瞬贴 PinShot 全能影音与 AI 精听工作台",
+        1320.0,
+        840.0,
         true,
         false,
         false,

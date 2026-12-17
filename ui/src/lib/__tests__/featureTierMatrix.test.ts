@@ -25,6 +25,9 @@ describe('FEATURE_TIER_MATRIX parity with pinshot-core types.rs', () => {
       'screen_record',
       'cloud_upload',
       'guide_export',
+      'ai_subtitle_study',
+      'media_poster_wall',
+      'pro_video_enhance',
     ];
     for (const key of requiredProKeys) {
       expect(

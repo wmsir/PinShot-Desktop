@@ -370,7 +370,10 @@ pub fn is_feature_unlocked(
         | ProFeatureKey::OfflineOcr
         | ProFeatureKey::ScreenRecord
         | ProFeatureKey::CloudUpload
-        | ProFeatureKey::GuideExport => false,
+        | ProFeatureKey::GuideExport
+        | ProFeatureKey::AiSubtitleStudy
+        | ProFeatureKey::MediaPosterWall
+        | ProFeatureKey::ProVideoEnhance => false,
     }
 }
 

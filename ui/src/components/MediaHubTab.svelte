@@ -1,0 +1,3940 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import Icon from './Icon.svelte';
+  import {
+    browseMediaSourceDir,
+    cancelWhisperTranscribe,
+    checkMediaProFeature,
+    deleteMediaSource,
+    deleteVocabCard,
+    deleteWhisperModel,
+    detectSystemFfmpeg,
+    downloadWhisperModel,
+    enableSystemFfmpeg,
+    enableWhisperBinary,
+    exportBilingualSubtitleFile,
+    exportVocabCards,
+    extractEmbeddedMediaSubtitle,
+    getActiveMediaPlayerSession,
+    getFfmpegPluginStatus,
+    getMediaSourcePresets,
+    getWhisperEngineStatus,
+    listMediaSources,
+    listPosterWallItems,
+    listVocabCards,
+    loadSubtitleFile,
+    lookupStudyWord,
+    openMediaFileInPlayer,
+    openMediaPlayerPopout,
+    openPosterItemInPlayer,
+    pickDirectoryPath,
+    pickLocalExecutablePath,
+    pickLocalFontFile,
+    pickLocalMediaFile,
+    pickLocalSubtitleFile,
+    pickSaveExportFilePath,
+    registerExternalFontFile,
+    saveMediaPlaybackProgress,
+    saveMediaSource,
+    saveVocabCard,
+    scrapeMediaSourceLibrary,
+    setActiveWhisperModel,
+    startWhisperRealtimeTranscribe,
+    subscribeEvent,
+    testMediaSourceConnection,
+    toggleVocabMastered,
+    translateSubtitleCues,
+  } from '../lib/api';
+  import {
+    SPEED_PRESETS,
+    VIDEO_ENHANCE_PRESETS,
+    WebGlVideoEnhancer,
+    applyEnhancePreset,
+    buildCssEnhanceFilter,
+    clampPlaybackSpeed,
+    classifyMediaGesture,
+    createDefaultEnhanceParams,
+    evaluateAbLoopTick,
+    findActiveCueAtMs,
+    formatTimecodeWithFrames,
+    loadExternalFontFace,
+    mergeWhisperChunkCuesClient,
+    stepFramePositionMs,
+    stepPlaybackSpeed,
+    tokenizeSubtitleSentence,
+    type AbLoopState,
+    type GestureIntent,
+    type SubtitleDisplayMode,
+    type VideoEnhanceParams,
+  } from '../lib/mediaPlayerCore';
+  import {
+    formatDurationMmSs,
+    formatFileSize,
+    type BilingualSubtitleCue,
+    type FfmpegPluginStatus,
+    type MediaPlayerSession,
+    type MediaPosterItem,
+    type MediaSourceConfig,
+    type MediaSourcePreset,
+    type RegisteredFontAsset,
+    type RemoteDirEntry,
+    type ScrapedMediaType,
+    type VocabCardItem,
+    type WhisperChunkEventPayload,
+    type WhisperDownloadProgressPayload,
+    type WhisperEngineStatus,
+    type WordLookupResult,
+  } from '../lib/types';
+
+  interface Props {
+    isPro: boolean;
+    standalone?: boolean;
+    onNotify?: (msg: string) => void;
+    onOpenProTab?: () => void;
+  }
+
+  let { isPro, standalone = false, onNotify, onOpenProTab }: Props = $props();
+
+  type HubView = 'player' | 'posters' | 'sources' | 'engines';
+  type SidePanelTab = 'subtitles' | 'vocab' | 'enhance';
+  type EqPreset = 'flat' | 'vocal' | 'podcast' | 'bass' | 'cinema';
+
+  let hubView = $state<HubView>('player');
+  let sidePanelTab = $state<SidePanelTab>('subtitles');
+  let showSidePanel = $state(true);
+  let statusBanner = $state('');
+
+  // Playback session & media element refs
+  let session = $state<MediaPlayerSession | null>(null);
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let enhanceCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let spectrumCanvasEl = $state<HTMLCanvasElement | null>(null);
+  let stageEl = $state<HTMLElement | null>(null);
+
+  let isPlaying = $state(false);
+  let currentMs = $state(0);
+  let durationMs = $state(0);
+  let transcodeOffsetSec = $state(0);
+  let activeAudioTrackOrdinal = $state(0);
+  let playbackSpeed = $state(1.0);
+  let holdBoostActive = $state(false);
+  let speedBeforeBoost = 1.0;
+  let volumePct = $state(100); // 0 - 200% via WebAudio GainNode
+  let muted = $state(false);
+  let zoomScale = $state(1.0);
+  let rotationDeg = $state(0);
+  let mirrorX = $state(false);
+  let aspectMode = $state<'auto' | '16:9' | '4:3' | '21:9' | 'fill'>('auto');
+  let eqPreset = $state<EqPreset>('flat');
+  let isFullscreen = $state(false);
+  let hudOverlayText = $state('');
+  let hudTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Hover frame preview on timeline
+  let hoverPreviewVisible = $state(false);
+  let hoverPreviewMs = $state(0);
+  let hoverPreviewPct = $state(0);
+  let hoverPreviewUrl = $state('');
+  let hoverDebounce: ReturnType<typeof setTimeout> | null = null;
+
+  // Pointer drag gesture state
+  let gestureActive = false;
+  let gestureIntent: GestureIntent = 'none';
+  let gestureStartX = 0;
+  let gestureStartY = 0;
+  let gestureStartMs = 0;
+  let gestureStartVol = 100;
+  let gestureStartBright = 0;
+  let gestureStartSpeed = 1.0;
+  let holdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // GPU Video Enhancement
+  let enhance = $state<VideoEnhanceParams>(createDefaultEnhanceParams());
+  let glEnhancer: WebGlVideoEnhancer | null = null;
+  let glReady = $state(false);
+  let renderRafId = 0;
+
+  // WebAudio Gain (200% volume), EQ & Spectrum
+  let audioCtx: AudioContext | null = null;
+  let audioSourceNode: MediaElementAudioSourceNode | null = null;
+  let gainNode: GainNode | null = null;
+  let analyserNode: AnalyserNode | null = null;
+  let lowFilter: BiquadFilterNode | null = null;
+  let midFilter: BiquadFilterNode | null = null;
+  let highFilter: BiquadFilterNode | null = null;
+
+  // Subtitles, Fonts, Whisper & Study
+  let cues = $state<BilingualSubtitleCue[]>([]);
+  let subtitleMode = $state<SubtitleDisplayMode>('bilingual');
+  let subtitleOffsetMs = $state(0);
+  let subtitleFontSize = $state(24);
+  let activeFontFamily = $state('inherit');
+  let registeredFonts = $state<RegisteredFontAsset[]>([]);
+  let blindRevealed = $state(false);
+
+  // A-B Loop state
+  let abLoop = $state<AbLoopState>({
+    enabled: false,
+    startMs: null,
+    endMs: null,
+    shadowPauseMs: 0,
+    studySpeed: 1.0,
+    repeatCount: 0,
+    maxRepeats: 0,
+  });
+  let shadowPauseTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Whisper live transcription
+  let whisperStatus = $state<WhisperEngineStatus>({
+    binaryInstalled: false,
+    binaryPath: '',
+    sourceKind: 'none',
+    activeModelId: 'base',
+    activeModelPath: '',
+    detectedBinaries: [],
+    models: [],
+  });
+  let whisperRunning = $state(false);
+  let whisperProgress = $state(0);
+  let whisperLanguage = $state('auto');
+  let whisperAutoTranslate = $state(true);
+  let whisperUseMirror = $state(true);
+  let downloadingModelId = $state('');
+  let downloadProgress = $state<WhisperDownloadProgressPayload | null>(null);
+  let translatingSubs = $state(false);
+
+  // Word Lookup & Vocabulary Book
+  let lookupResult = $state<WordLookupResult | null>(null);
+  let lookupContextSentence = $state('');
+  let lookupContextTranslation = $state('');
+  let lookupLoadingAi = $state(false);
+  let vocabCards = $state<VocabCardItem[]>([]);
+
+  // Poster Wall & Cloud/NAS Sources
+  let posterItems = $state<MediaPosterItem[]>([]);
+  let posterFilter = $state<'all' | ScrapedMediaType>('all');
+  let posterSearch = $state('');
+  let sourcePresets = $state<MediaSourcePreset[]>([]);
+  let mediaSources = $state<MediaSourceConfig[]>([]);
+  let editingSource = $state<MediaSourceConfig>({
+    id: '',
+    name: '',
+    kind: 'web_dav',
+    presetId: 'webdav_nas',
+    endpoint: '',
+    rootPath: '/',
+    username: '',
+    hasSecret: false,
+    tmdbApiKeyConfigured: false,
+    autoScrape: true,
+    enabled: true,
+    lastScannedAt: 0,
+    itemCount: 0,
+  });
+  let editingSecret = $state('');
+  let tmdbApiKey = $state('');
+  let sourceTestMessage = $state('');
+  let busySourceId = $state('');
+  let browsingSourceId = $state('');
+  let browsingPath = $state('/');
+  let browseEntries = $state<RemoteDirEntry[]>([]);
+
+  // FFmpeg plugin status
+  let ffmpegStatus = $state<FfmpegPluginStatus>({
+    installed: false,
+    binaryPath: '',
+    version: '',
+    sha256: '',
+    verified: false,
+    capabilities: [],
+    detectedSystemCandidates: [],
+    sourceKind: 'none',
+  });
+
+  const isAudioMode = $derived(session?.assetKind === 'audio');
+  const effectiveDurationMs = $derived(Math.max(durationMs, session?.durationMs ?? 0));
+  const effectivePositionMs = $derived(Math.round(transcodeOffsetSec * 1000 + currentMs));
+  const activeCue = $derived(findActiveCueAtMs(cues, effectivePositionMs, subtitleOffsetMs));
+  const activeCueTokens = $derived(
+    activeCue ? tokenizeSubtitleSentence(activeCue.primaryText) : []
+  );
+
+  const filteredPosters = $derived.by(() => {
+    const q = posterSearch.trim().toLowerCase();
+    return posterItems.filter((it) => {
+      if (posterFilter !== 'all' && it.mediaType !== posterFilter) return false;
+      if (!q) return true;
+      return (
+        it.title.toLowerCase().includes(q) ||
+        it.originalTitle.toLowerCase().includes(q) ||
+        it.fileName.toLowerCase().includes(q) ||
+        it.genres.some((g) => g.toLowerCase().includes(q))
+      );
+    });
+  });
+
+  const videoTransformStyle = $derived(
+    `transform: scale(${zoomScale}) rotate(${rotationDeg}deg) ${mirrorX ? 'scaleX(-1)' : ''};`
+  );
+
+  const videoAspectClass = $derived(
+    aspectMode === 'fill'
+      ? 'fit-fill'
+      : aspectMode === '16:9'
+        ? 'fit-16-9'
+        : aspectMode === '4:3'
+          ? 'fit-4-3'
+          : aspectMode === '21:9'
+            ? 'fit-21-9'
+            : 'fit-auto'
+  );
+
+  function notify(msg: string): void {
+    statusBanner = msg;
+    onNotify?.(msg);
+  }
+
+  function flashHud(text: string): void {
+    hudOverlayText = text;
+    if (hudTimer) clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => {
+      hudOverlayText = '';
+    }, 1500);
+  }
+
+  function errMsg(err: unknown): string {
+    return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+  }
+
+  async function refreshAllData(): Promise<void> {
+    try {
+      const [active, posters, presets, sources, vocabs, wh, ff] = await Promise.all([
+        getActiveMediaPlayerSession(),
+        listPosterWallItems(),
+        getMediaSourcePresets(),
+        listMediaSources(),
+        listVocabCards(),
+        getWhisperEngineStatus(),
+        getFfmpegPluginStatus(),
+      ]);
+      posterItems = posters;
+      sourcePresets = presets;
+      mediaSources = sources;
+      vocabCards = vocabs;
+      whisperStatus = wh;
+      ffmpegStatus = ff;
+      if (active) {
+        await applyLoadedSession(active);
+      }
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function applyLoadedSession(next: MediaPlayerSession): Promise<void> {
+    session = next;
+    transcodeOffsetSec = 0;
+    activeAudioTrackOrdinal = 0;
+    currentMs = 0;
+    durationMs = next.durationMs;
+    cues = [];
+    lookupResult = null;
+    registeredFonts = [...next.registeredFonts];
+    abLoop = {
+      enabled: false,
+      startMs: null,
+      endMs: null,
+      shadowPauseMs: 0,
+      studySpeed: 1.0,
+      repeatCount: 0,
+      maxRepeats: 0,
+    };
+    hubView = 'player';
+
+    // Load sidecar external fonts automatically
+    for (const f of next.registeredFonts) {
+      await loadExternalFontFace(f.familyName, f.fontUrl);
+    }
+    if (next.registeredFonts.length > 0 && isPro) {
+      activeFontFamily = next.registeredFonts[0].familyName;
+    }
+
+    // Auto-load first matching sidecar subtitle
+    if (next.sidecarSubtitles.length > 0) {
+      const preferred =
+        next.sidecarSubtitles.find((s) => s.language === 'bilingual') ??
+        next.sidecarSubtitles[0];
+      try {
+        const doc = await loadSubtitleFile(
+          preferred.pathOrUrl,
+          preferred.sourceId,
+          preferred.isRemote
+        );
+        cues = doc.cues;
+        flashHud(`已自动挂载外挂字幕：${preferred.label}`);
+      } catch {
+        // Ignore non-fatal auto-load error
+      }
+    }
+
+    if (next.requiresFfmpegPlugin) {
+      notify('该冷门音视频编码需要启用 FFmpeg 扩展进行实时解封装播放，请前往「AI 字幕与扩展」一键检测启用。');
+    }
+  }
+
+  async function handleOpenLocalMedia(): Promise<void> {
+    try {
+      const picked = await pickLocalMediaFile();
+      if (!picked) return;
+      const loaded = await openMediaFileInPlayer(picked, false);
+      await applyLoadedSession(loaded);
+      flashHud(`已载入：${loaded.title}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleOpenPoster(item: MediaPosterItem): Promise<void> {
+    try {
+      const loaded = await openPosterItemInPlayer(item.id, false);
+      await applyLoadedSession(loaded);
+      flashHud(`正在播放：${item.title}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  function ensureAudioGraph(): void {
+    if (!videoEl || audioCtx) return;
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtx = new Ctx();
+      audioSourceNode = audioCtx.createMediaElementSource(videoEl);
+      lowFilter = audioCtx.createBiquadFilter();
+      lowFilter.type = 'lowshelf';
+      lowFilter.frequency.value = 180;
+      midFilter = audioCtx.createBiquadFilter();
+      midFilter.type = 'peaking';
+      midFilter.frequency.value = 1800;
+      midFilter.Q.value = 1.0;
+      highFilter = audioCtx.createBiquadFilter();
+      highFilter.type = 'highshelf';
+      highFilter.frequency.value = 6000;
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = volumePct / 100;
+      analyserNode = audioCtx.createAnalyser();
+      analyserNode.fftSize = 128;
+
+      audioSourceNode.connect(lowFilter);
+      lowFilter.connect(midFilter);
+      midFilter.connect(highFilter);
+      highFilter.connect(gainNode);
+      gainNode.connect(analyserNode);
+      analyserNode.connect(audioCtx.destination);
+      applyAudioEqPreset(eqPreset);
+    } catch {
+      // Fall back to standard element volume when WebAudio unavailable
+    }
+  }
+
+  function applyAudioEqPreset(preset: EqPreset): void {
+    eqPreset = preset;
+    if (!lowFilter || !midFilter || !highFilter) return;
+    const map: Record<EqPreset, [number, number, number]> = {
+      flat: [0, 0, 0],
+      vocal: [-3, 6, 3],
+      podcast: [-4, 5, 2],
+      bass: [7, -1, 1],
+      cinema: [4, 1, 4],
+    };
+    const [lo, mi, hi] = map[preset];
+    lowFilter.gain.value = lo;
+    midFilter.gain.value = mi;
+    highFilter.gain.value = hi;
+  }
+
+  function setVolumePercent(nextPct: number): void {
+    volumePct = Math.max(0, Math.min(200, Math.round(nextPct)));
+    muted = volumePct === 0;
+    if (videoEl) {
+      videoEl.muted = muted;
+      if (gainNode) {
+        videoEl.volume = 1.0;
+        gainNode.gain.value = volumePct / 100;
+      } else {
+        videoEl.volume = Math.min(1.0, volumePct / 100);
+      }
+    }
+    flashHud(`音量 ${volumePct}%${volumePct > 100 ? ' (增益)' : ''}`);
+  }
+
+  function setSpeed(next: number, showHud = true): void {
+    playbackSpeed = clampPlaybackSpeed(next);
+    if (videoEl) {
+      videoEl.playbackRate = playbackSpeed;
+    }
+    if (showHud) flashHud(`倍速 ${playbackSpeed.toFixed(2)}×`);
+  }
+
+  function togglePlayPause(): void {
+    if (!videoEl || !session) return;
+    ensureAudioGraph();
+    if (audioCtx && audioCtx.state === 'suspended') {
+      void audioCtx.resume();
+    }
+    if (videoEl.paused) {
+      void videoEl.play().catch((e) => notify(`播放启动失败：${errMsg(e)}`));
+    } else {
+      videoEl.pause();
+    }
+  }
+
+  function seekToMs(targetMs: number): void {
+    if (!videoEl || !session) return;
+    const clamped = Math.max(0, Math.min(effectiveDurationMs || targetMs, Math.round(targetMs)));
+    if (session.playbackStrategy === 'direct_native') {
+      videoEl.currentTime = clamped / 1000;
+      currentMs = clamped;
+    } else {
+      // Live FFmpeg remux/transcode seek by reloading stream at exact ?t=<sec>
+      const sec = clamped / 1000;
+      transcodeOffsetSec = sec;
+      currentMs = 0;
+      const wasPlaying = !videoEl.paused;
+      videoEl.src = `${session.transcodeBaseUrl}?t=${sec.toFixed(3)}&audio=${activeAudioTrackOrdinal}`;
+      videoEl.load();
+      videoEl.playbackRate = playbackSpeed;
+      if (wasPlaying) {
+        void videoEl.play().catch(() => {});
+      }
+    }
+  }
+
+  function stepFrames(deltaFrames: number): void {
+    if (!videoEl || !session) return;
+    if (!videoEl.paused) videoEl.pause();
+    const fps = session.fps > 0 ? session.fps : 24;
+    const nextMs = stepFramePositionMs(effectivePositionMs, effectiveDurationMs || 86_400_000, fps, deltaFrames);
+    seekToMs(nextMs);
+    flashHud(`逐帧 ${deltaFrames > 0 ? '+1F' : '-1F'} · ${formatTimecodeWithFrames(nextMs, fps)}`);
+  }
+
+  function switchAudioTrack(ordinal: number): void {
+    if (!session || !videoEl) return;
+    activeAudioTrackOrdinal = ordinal;
+    const posSec = effectivePositionMs / 1000;
+    transcodeOffsetSec = posSec;
+    currentMs = 0;
+    const wasPlaying = !videoEl.paused;
+    videoEl.src = `${session.transcodeBaseUrl}?t=${posSec.toFixed(3)}&audio=${ordinal}`;
+    videoEl.load();
+    if (wasPlaying) void videoEl.play().catch(() => {});
+    flashHud(`已切换至音轨 #${ordinal + 1}`);
+  }
+
+  function handleVideoTimeUpdate(): void {
+    if (!videoEl) return;
+    currentMs = Math.round(videoEl.currentTime * 1000);
+    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0 && session?.playbackStrategy === 'direct_native') {
+      durationMs = Math.round(videoEl.duration * 1000);
+    }
+
+    // Evaluate A-B Intensive Listening Loop
+    const decision = evaluateAbLoopTick(effectivePositionMs, abLoop);
+    if (decision.completedMaxRepeats) {
+      abLoop = { ...abLoop, enabled: false, repeatCount: decision.nextRepeatCount };
+      flashHud('A-B 精听复读次数已完成');
+    } else if (decision.shouldSeekToStart && abLoop.startMs !== null) {
+      const loopStart = abLoop.startMs;
+      abLoop = { ...abLoop, repeatCount: decision.nextRepeatCount };
+      if (decision.shouldShadowPause) {
+        videoEl.pause();
+        flashHud(`跟读停顿 ${(decision.shadowPauseMs / 1000).toFixed(1)}s…`);
+        if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
+        shadowPauseTimer = setTimeout(() => {
+          seekToMs(loopStart);
+          void videoEl?.play().catch(() => {});
+        }, decision.shadowPauseMs);
+      } else {
+        seekToMs(loopStart);
+      }
+    }
+  }
+
+  function handleTimelineHover(e: MouseEvent): void {
+    if (!session || !effectiveDurationMs) return;
+    const bar = e.currentTarget as HTMLElement;
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    hoverPreviewPct = ratio * 100;
+    hoverPreviewMs = Math.round(ratio * effectiveDurationMs);
+    hoverPreviewVisible = true;
+    if (session.assetKind === 'video' && ffmpegStatus.installed) {
+      if (hoverDebounce) clearTimeout(hoverDebounce);
+      const targetMs = hoverPreviewMs;
+      const base = session.framePreviewBaseUrl;
+      hoverDebounce = setTimeout(() => {
+        hoverPreviewUrl = `${base}?ms=${targetMs}&w=260`;
+      }, 110);
+    }
+  }
+
+  function handleTimelineClick(e: MouseEvent): void {
+    if (!effectiveDurationMs) return;
+    const bar = e.currentTarget as HTMLElement;
+    const rect = bar.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    seekToMs(Math.round(ratio * effectiveDurationMs));
+  }
+
+  // PotPlayer-grade Stage Pointer Gestures & Hold-for-2x
+  function handleStagePointerDown(e: PointerEvent): void {
+    if ((e.target as HTMLElement)?.closest('button, input, select, .sub-word, .word-popover, .transport-bar')) {
+      return;
+    }
+    if (e.button !== 0 || !stageEl) return;
+    gestureActive = true;
+    gestureIntent = 'none';
+    gestureStartX = e.clientX;
+    gestureStartY = e.clientY;
+    gestureStartMs = effectivePositionMs;
+    gestureStartVol = volumePct;
+    gestureStartBright = enhance.brightness;
+    gestureStartSpeed = playbackSpeed;
+
+    if (holdTimer) clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      if (gestureActive && gestureIntent === 'none' && videoEl && !videoEl.paused) {
+        holdBoostActive = true;
+        speedBeforeBoost = playbackSpeed;
+        setSpeed(Math.max(2.0, playbackSpeed * 2), false);
+        flashHud(`长按极速 ${playbackSpeed.toFixed(1)}×`);
+      }
+    }, 360);
+  }
+
+  function handleStagePointerMove(e: PointerEvent): void {
+    if (!gestureActive || !stageEl) return;
+    const dx = e.clientX - gestureStartX;
+    const dy = e.clientY - gestureStartY;
+    if (gestureIntent === 'none') {
+      const rect = stageEl.getBoundingClientRect();
+      const startRatio = (gestureStartX - rect.left) / Math.max(1, rect.width);
+      gestureIntent = classifyMediaGesture(dx, dy, startRatio, e.shiftKey);
+      if (gestureIntent !== 'none' && holdTimer) {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      }
+    }
+    if (gestureIntent === 'seek' && effectiveDurationMs > 0) {
+      const deltaMs = Math.round(dx * 80);
+      const next = Math.max(0, Math.min(effectiveDurationMs, gestureStartMs + deltaMs));
+      flashHud(`手势定位 ${formatDurationMmSs(next / 1000)} (${deltaMs >= 0 ? '+' : ''}${(deltaMs / 1000).toFixed(1)}s)`);
+    } else if (gestureIntent === 'speed') {
+      const nextSpd = clampPlaybackSpeed(gestureStartSpeed + dx * 0.008);
+      setSpeed(nextSpd);
+    } else if (gestureIntent === 'volume') {
+      const nextVol = gestureStartVol - dy * 0.65;
+      setVolumePercent(nextVol);
+    } else if (gestureIntent === 'brightness') {
+      const nextBright = Math.max(-0.4, Math.min(0.4, gestureStartBright - dy * 0.0025));
+      enhance = { ...enhance, enabled: true, brightness: Number(nextBright.toFixed(2)) };
+      flashHud(`亮度 ${nextBright >= 0 ? '+' : ''}${Math.round(nextBright * 100)}%`);
+    }
+  }
+
+  function handleStagePointerUp(e: PointerEvent): void {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    if (holdBoostActive) {
+      holdBoostActive = false;
+      setSpeed(speedBeforeBoost, false);
+      flashHud(`恢复原倍速 ${speedBeforeBoost.toFixed(2)}×`);
+      gestureActive = false;
+      return;
+    }
+    if (!gestureActive) return;
+    if (gestureIntent === 'seek' && effectiveDurationMs > 0) {
+      const dx = e.clientX - gestureStartX;
+      seekToMs(gestureStartMs + Math.round(dx * 80));
+    }
+    gestureActive = false;
+    gestureIntent = 'none';
+  }
+
+  function handleStageWheel(e: WheelEvent): void {
+    if (!session) return;
+    e.preventDefault();
+    if (e.ctrlKey) {
+      zoomScale = Math.max(0.5, Math.min(4.0, Number((zoomScale + (e.deltaY < 0 ? 0.1 : -0.1)).toFixed(2))));
+      flashHud(`画面缩放 ${Math.round(zoomScale * 100)}%`);
+    } else if (e.shiftKey) {
+      setSpeed(stepPlaybackSpeed(playbackSpeed, e.deltaY < 0 ? 0.1 : -0.1));
+    } else {
+      setVolumePercent(volumePct + (e.deltaY < 0 ? 5 : -5));
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent): void {
+    if (hubView !== 'player' || !session) return;
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      seekToMs(effectivePositionMs + (e.shiftKey ? 15000 : 5000));
+      flashHud(e.shiftKey ? '快进 +15s' : '快进 +5s');
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      seekToMs(effectivePositionMs - (e.shiftKey ? 15000 : 5000));
+      flashHud(e.shiftKey ? '快退 -15s' : '快退 -5s');
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setVolumePercent(volumePct + 5);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setVolumePercent(volumePct - 5);
+    } else if (e.key === 'c' || e.key === 'C' || e.key === ']') {
+      setSpeed(stepPlaybackSpeed(playbackSpeed, 0.1));
+    } else if (e.key === 'x' || e.key === 'X' || e.key === '[') {
+      setSpeed(stepPlaybackSpeed(playbackSpeed, -0.1));
+    } else if (e.key === 'z' || e.key === 'Z') {
+      setSpeed(1.0);
+    } else if (e.key === 'd' || e.key === 'D' || e.key === '.') {
+      stepFrames(1);
+    } else if (e.key === 'f' || e.key === 'F' || e.key === ',') {
+      stepFrames(-1);
+    } else if (e.key === 'a' || e.key === 'A') {
+      void markAbPoint('a');
+    } else if (e.key === 'b' || e.key === 'B') {
+      void markAbPoint('b');
+    } else if (e.key === 'l' || e.key === 'L') {
+      void loopCurrentSubtitleCue();
+    }
+  }
+
+  // A-B Loop & Intensive Listening Actions
+  async function markAbPoint(which: 'a' | 'b'): Promise<void> {
+    try {
+      await checkMediaProFeature('ai_subtitle_study', 'A-B 精听复读');
+      if (which === 'a') {
+        abLoop = { ...abLoop, startMs: effectivePositionMs, repeatCount: 0 };
+        flashHud(`已设 A 点：${formatDurationMmSs(effectivePositionMs / 1000)}`);
+      } else {
+        const start = abLoop.startMs ?? Math.max(0, effectivePositionMs - 4000);
+        if (effectivePositionMs <= start + 150) {
+          notify('B 点时间必须晚于 A 点');
+          return;
+        }
+        abLoop = { ...abLoop, startMs: start, endMs: effectivePositionMs, enabled: true, repeatCount: 0 };
+        seekToMs(start);
+        flashHud(`A-B 精听循环已开启 (${formatDurationMmSs(start / 1000)} → ${formatDurationMmSs(effectivePositionMs / 1000)})`);
+      }
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function loopCurrentSubtitleCue(): Promise<void> {
+    if (!activeCue) {
+      notify('当前时间点无激活字幕，无法单句复读');
+      return;
+    }
+    try {
+      await checkMediaProFeature('ai_subtitle_study', '单句精听复读');
+      abLoop = {
+        ...abLoop,
+        startMs: activeCue.startMs,
+        endMs: activeCue.endMs,
+        enabled: true,
+        repeatCount: 0,
+      };
+      seekToMs(activeCue.startMs);
+      flashHud('单句精听循环中');
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  function clearAbLoop(): void {
+    if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
+    abLoop = { ...abLoop, enabled: false, startMs: null, endMs: null, repeatCount: 0 };
+    flashHud('已清除 A-B 复读');
+  }
+
+  // Subtitle & Whisper & Word Lookup Actions
+  async function handleLoadLocalSubtitle(): Promise<void> {
+    try {
+      const p = await pickLocalSubtitleFile();
+      if (!p) return;
+      const doc = await loadSubtitleFile(p, undefined, false);
+      cues = doc.cues;
+      flashHud(`已加载字幕（${doc.cues.length} 条 · ${doc.format.toUpperCase()}）`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleExtractEmbeddedSub(subOrdinal: number, codec: string): Promise<void> {
+    if (!session) return;
+    try {
+      const doc = await extractEmbeddedMediaSubtitle(session.ticketId, subOrdinal, codec);
+      cues = doc.cues;
+      flashHud(`已提取内嵌字幕（${doc.cues.length} 条）`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleAddExternalFont(): Promise<void> {
+    try {
+      const p = await pickLocalFontFile();
+      if (!p) return;
+      const asset = await registerExternalFontFile(p);
+      await loadExternalFontFace(asset.familyName, asset.fontUrl);
+      registeredFonts = [...registeredFonts.filter((f) => f.id !== asset.id), asset];
+      activeFontFamily = asset.familyName;
+      flashHud(`已载入外挂字体：${asset.familyName}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleStartWhisper(): Promise<void> {
+    if (!session) return;
+    try {
+      whisperRunning = true;
+      whisperProgress = 2;
+      await startWhisperRealtimeTranscribe({
+        ticketId: session.ticketId,
+        sessionId: session.sessionId,
+        language: whisperLanguage,
+        startSec: Math.floor(effectivePositionMs / 1000),
+        durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
+        chunkSec: 15,
+        autoTranslate: whisperAutoTranslate,
+        targetLang: 'zh-CN',
+      });
+      flashHud('已启动本地 Whisper 离线实时转录…');
+    } catch (e) {
+      whisperRunning = false;
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleStopWhisper(): Promise<void> {
+    await cancelWhisperTranscribe();
+    whisperRunning = false;
+    flashHud('已停止实时转录');
+  }
+
+  async function handleBatchTranslateSubtitles(): Promise<void> {
+    if (cues.length === 0) return;
+    translatingSubs = true;
+    try {
+      cues = await translateSubtitleCues(cues, 'zh-CN');
+      subtitleMode = 'bilingual';
+      flashHud(`已完成 ${cues.length} 条双语字幕翻译`);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      translatingSubs = false;
+    }
+  }
+
+  async function handleExportSubtitles(fmt: 'srt' | 'ass'): Promise<void> {
+    if (cues.length === 0) return;
+    try {
+      const defaultName = `${(session?.title || 'subtitles').replace(/[\\/:*?"<>|]/g, '_')}.bilingual.${fmt}`;
+      const dst = await pickSaveExportFilePath('导出双语字幕', defaultName, `${fmt.toUpperCase()} 字幕`, [fmt]);
+      if (!dst) return;
+      const font = activeFontFamily === 'inherit' ? 'Noto Sans SC' : activeFontFamily;
+      const saved = await exportBilingualSubtitleFile(cues, fmt, font, dst);
+      notify(`已导出双语字幕：${saved}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleWordClick(word: string, cue: BilingualSubtitleCue): Promise<void> {
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+    lookupContextSentence = cue.primaryText;
+    lookupContextTranslation = cue.secondaryText;
+    try {
+      lookupResult = await lookupStudyWord(word, cue.primaryText, false);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleWordAiExplain(): Promise<void> {
+    if (!lookupResult) return;
+    lookupLoadingAi = true;
+    try {
+      lookupResult = await lookupStudyWord(lookupResult.query, lookupContextSentence, true);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      lookupLoadingAi = false;
+    }
+  }
+
+  function speakWord(word: string): void {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(word);
+      u.lang = 'en-US';
+      u.rate = 0.9;
+      window.speechSynthesis.speak(u);
+    } catch {
+      // Ignore TTS failures
+    }
+  }
+
+  async function handleSaveLookupToVocab(): Promise<void> {
+    if (!lookupResult) return;
+    try {
+      vocabCards = await saveVocabCard({
+        id: '',
+        word: lookupResult.query,
+        lemma: lookupResult.lemma || lookupResult.query,
+        phonetic: lookupResult.phonetic,
+        pos: lookupResult.pos,
+        meaningZh: lookupResult.meaningZh,
+        contextSentence: lookupContextSentence,
+        contextTranslation: lookupContextTranslation,
+        mediaTitle: session?.title ?? '',
+        mediaPath: session?.filePathOrUri ?? '',
+        timestampMs: effectivePositionMs,
+        createdAt: Date.now(),
+        reviewCount: 1,
+        mastered: false,
+      });
+      flashHud(`已加入生词本：${lookupResult.query}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleExportVocab(fmt: 'anki' | 'markdown'): Promise<void> {
+    if (vocabCards.length === 0) return;
+    try {
+      const ext = fmt === 'anki' ? 'tsv' : 'md';
+      const dst = await pickSaveExportFilePath(
+        fmt === 'anki' ? '导出 Anki 记忆卡片' : '导出 Markdown 生词笔记',
+        `PinShot_Vocab.${ext}`,
+        fmt === 'anki' ? 'Anki TSV' : 'Markdown',
+        [ext]
+      );
+      if (!dst) return;
+      const saved = await exportVocabCards(fmt, dst);
+      notify(`生词本已导出：${saved}`);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleSelectEnhancePreset(presetId: string): Promise<void> {
+    if (presetId !== 'original') {
+      try {
+        await checkMediaProFeature('pro_video_enhance', '轻量 GPU 画质增强');
+      } catch (e) {
+        notify(errMsg(e));
+        return;
+      }
+    }
+    enhance = applyEnhancePreset(enhance, presetId);
+    flashHud(`画质模式：${VIDEO_ENHANCE_PRESETS.find((p) => p.id === presetId)?.label ?? presetId}`);
+  }
+
+  // Cloud / NAS Source Actions
+  function selectSourcePreset(preset: MediaSourcePreset): void {
+    editingSource = {
+      id: '',
+      name: preset.name.split('（')[0],
+      kind: preset.kind,
+      presetId: preset.id,
+      endpoint: '',
+      rootPath: preset.rootPathDefault,
+      username: '',
+      hasSecret: false,
+      tmdbApiKeyConfigured: false,
+      autoScrape: true,
+      enabled: true,
+      lastScannedAt: 0,
+      itemCount: 0,
+    };
+    editingSecret = '';
+    sourceTestMessage = '';
+  }
+
+  async function handlePickLocalFolderForSource(): Promise<void> {
+    const dir = await pickDirectoryPath('选择本地电影 / 网课 / 音乐目录');
+    if (dir) {
+      editingSource = { ...editingSource, endpoint: dir };
+      if (!editingSource.name) {
+        editingSource = { ...editingSource, name: dir.split(/[\\/]/).filter(Boolean).pop() || '本地片库' };
+      }
+    }
+  }
+
+  async function handleTestSource(): Promise<void> {
+    sourceTestMessage = '正在连接测试…';
+    try {
+      sourceTestMessage = await testMediaSourceConnection(editingSource, editingSecret || undefined);
+    } catch (e) {
+      sourceTestMessage = `连接失败：${errMsg(e)}`;
+    }
+  }
+
+  async function handleSaveSource(): Promise<void> {
+    try {
+      mediaSources = await saveMediaSource(editingSource, editingSecret || undefined, false);
+      editingSecret = '';
+      sourceTestMessage = '媒体源已保存（凭据已存入系统钥匙串）';
+      notify('云盘 / NAS 媒体源已保存');
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleScrapeSource(sourceId: string): Promise<void> {
+    busySourceId = sourceId;
+    try {
+      posterItems = await scrapeMediaSourceLibrary(sourceId, tmdbApiKey.trim() || undefined);
+      mediaSources = await listMediaSources();
+      notify(`刮削完成，海报墙共 ${posterItems.length} 部片源`);
+      hubView = 'posters';
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      busySourceId = '';
+    }
+  }
+
+  async function handleBrowseSource(sourceId: string, path = '/'): Promise<void> {
+    browsingSourceId = sourceId;
+    browsingPath = path;
+    try {
+      browseEntries = await browseMediaSourceDir(sourceId, path);
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  // Whisper / FFmpeg Engine Actions
+  async function handleDetectFfmpeg(): Promise<void> {
+    try {
+      const cands = await detectSystemFfmpeg();
+      ffmpegStatus = await getFfmpegPluginStatus();
+      if (cands.length > 0 && !ffmpegStatus.installed) {
+        ffmpegStatus = await enableSystemFfmpeg(cands[0].path);
+        notify(`已自动启用本机 FFmpeg：${cands[0].versionLine}`);
+      } else if (cands.length === 0) {
+        notify('未在系统 PATH 中检测到 FFmpeg，请点击手动指定 ffmpeg.exe / ffmpeg 路径');
+      }
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handlePickFfmpegBinary(): Promise<void> {
+    const p = await pickLocalExecutablePath();
+    if (!p) return;
+    try {
+      ffmpegStatus = await enableSystemFfmpeg(p);
+      notify('已启用自定义 FFmpeg，全格式音视频解封装/转流已就绪');
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handlePickWhisperBinary(): Promise<void> {
+    const p = await pickLocalExecutablePath();
+    if (!p) return;
+    try {
+      whisperStatus = await enableWhisperBinary(p);
+      notify('本地 Whisper 引擎已就绪');
+    } catch (e) {
+      notify(errMsg(e));
+    }
+  }
+
+  async function handleDownloadWhisperModel(modelId: string): Promise<void> {
+    downloadingModelId = modelId;
+    try {
+      whisperStatus = await downloadWhisperModel(modelId, whisperUseMirror);
+      notify(`Whisper ${modelId} 离线模型已下载并激活`);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      downloadingModelId = '';
+    }
+  }
+
+  async function toggleFullscreen(): Promise<void> {
+    if (!stageEl) return;
+    try {
+      if (!document.fullscreenElement) {
+        await stageEl.requestFullscreen();
+        isFullscreen = true;
+      } else {
+        await document.exitFullscreen();
+        isFullscreen = false;
+      }
+    } catch {
+      isFullscreen = !isFullscreen;
+    }
+  }
+
+  // Main 60fps render loop for WebGL2 GPU enhancement & WebAudio 64-bar spectrum
+  function startRenderLoop(): void {
+    const tick = () => {
+      if (enhance.enabled && enhanceCanvasEl && videoEl && !isAudioMode) {
+        if (!glEnhancer) {
+          glEnhancer = new WebGlVideoEnhancer(enhanceCanvasEl);
+          glReady = glEnhancer.isReady();
+        }
+        if (glReady) {
+          glEnhancer.renderFrame(videoEl, enhance);
+        }
+      }
+
+      if (isAudioMode && spectrumCanvasEl && analyserNode) {
+        const ctx = spectrumCanvasEl.getContext('2d');
+        if (ctx) {
+          const bins = new Uint8Array(analyserNode.frequencyBinCount);
+          analyserNode.getByteFrequencyData(bins);
+          const w = spectrumCanvasEl.width;
+          const h = spectrumCanvasEl.height;
+          ctx.clearRect(0, 0, w, h);
+          const barW = Math.max(3, Math.floor(w / bins.length) - 2);
+          for (let i = 0; i < bins.length; i++) {
+            const ratio = bins[i] / 255;
+            const barH = Math.max(3, ratio * (h - 8));
+            ctx.fillStyle = `hsl(${205 + i * 1.6}, 88%, ${52 + ratio * 18}%)`;
+            ctx.fillRect(i * (barW + 2), h - barH, barW, barH);
+          }
+        }
+      }
+
+      renderRafId = requestAnimationFrame(tick);
+    };
+    renderRafId = requestAnimationFrame(tick);
+  }
+
+  onMount(() => {
+    void refreshAllData();
+    startRenderLoop();
+
+    let unlistenSession: (() => void) | null = null;
+    let unlistenWhisper: (() => void) | null = null;
+    let unlistenDl: (() => void) | null = null;
+
+    void (async () => {
+      unlistenSession = await subscribeEvent<MediaPlayerSession>(
+        'media-player-session-updated',
+        (payload) => {
+          if (payload && payload.sessionId !== session?.sessionId) {
+            void applyLoadedSession(payload);
+          }
+        }
+      );
+      unlistenWhisper = await subscribeEvent<WhisperChunkEventPayload>(
+        'media-whisper-chunk',
+        (payload) => {
+          if (!payload || payload.sessionId !== session?.sessionId) return;
+          whisperProgress = payload.progressPct;
+          if (payload.cues.length > 0) {
+            cues = mergeWhisperChunkCuesClient(cues, payload.cues, payload.chunkOffsetMs);
+          }
+          if (payload.finished) {
+            whisperRunning = false;
+            flashHud(payload.message || '离线 Whisper 双语字幕完成');
+          }
+        }
+      );
+      unlistenDl = await subscribeEvent<WhisperDownloadProgressPayload>(
+        'whisper-download-progress',
+        (payload) => {
+          downloadProgress = payload;
+        }
+      );
+    })();
+
+    const onKey = (ev: KeyboardEvent) => handleKeydown(ev);
+    window.addEventListener('keydown', onKey);
+
+    const progressTimer = setInterval(() => {
+      if (session?.posterItemId && effectivePositionMs > 2000) {
+        void saveMediaPlaybackProgress(session.posterItemId, effectivePositionMs, effectiveDurationMs);
+      }
+    }, 10000);
+
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      clearInterval(progressTimer);
+      unlistenSession?.();
+      unlistenWhisper?.();
+      unlistenDl?.();
+    };
+  });
+
+  onDestroy(() => {
+    if (renderRafId) cancelAnimationFrame(renderRafId);
+    if (hudTimer) clearTimeout(hudTimer);
+    if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
+    glEnhancer?.dispose();
+    if (audioCtx) {
+      void audioCtx.close().catch(() => {});
+    }
+  });
+</script>
+
+<div class="media-hub" class:standalone>
+  <!-- Top Hub Header & Sub-View Navigation -->
+  <header class="hub-header">
+    <div class="hub-tabs" role="tablist" aria-label="全能影音与 AI 精听子模块">
+      <button
+        type="button"
+        class="hub-tab"
+        class:active={hubView === 'player'}
+        aria-label="切换到沉浸影音与精听播放台"
+        onclick={() => (hubView = 'player')}
+      >
+        <Icon name="film" size={15} />
+        <span>影院与精听</span>
+      </button>
+      <button
+        type="button"
+        class="hub-tab"
+        class:active={hubView === 'posters'}
+        aria-label="切换到云盘 NAS 刮削海报墙"
+        onclick={() => (hubView = 'posters')}
+      >
+        <Icon name="grid" size={15} />
+        <span>刮削海报墙</span>
+        {#if posterItems.length > 0}
+          <span class="pill-count mono">{posterItems.length}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        class="hub-tab"
+        class:active={hubView === 'sources'}
+        aria-label="切换到云盘 NAS 媒体源管理"
+        onclick={() => (hubView = 'sources')}
+      >
+        <Icon name="cloud" size={15} />
+        <span>云盘 / NAS 源</span>
+        {#if mediaSources.length > 0}
+          <span class="pill-count mono">{mediaSources.length}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        class="hub-tab"
+        class:active={hubView === 'engines'}
+        aria-label="切换到本地 Whisper 与 FFmpeg 扩展中心"
+        onclick={() => (hubView = 'engines')}
+      >
+        <Icon name="sparkles" size={15} />
+        <span>Whisper / 解码扩展</span>
+      </button>
+    </div>
+
+    <div class="hub-actions">
+      <button
+        type="button"
+        class="btn-primary-sm"
+        aria-label="打开本地任意视频或音频文件"
+        onclick={handleOpenLocalMedia}
+      >
+        <Icon name="folder" size={14} />
+        <span>打开音视频</span>
+      </button>
+      {#if !standalone}
+        <button
+          type="button"
+          class="btn-ghost-sm"
+          aria-label="弹出独立影院播放窗口"
+          onclick={() => void openMediaPlayerPopout()}
+        >
+          <Icon name="external-link" size={14} />
+          <span>独立影院窗</span>
+        </button>
+      {/if}
+    </div>
+  </header>
+
+  {#if statusBanner}
+    <div class="status-strip">
+      <span>{statusBanner}</span>
+      <button type="button" class="icon-x" aria-label="关闭提示" onclick={() => (statusBanner = '')}>
+        <Icon name="x" size={13} />
+      </button>
+    </div>
+  {/if}
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 1: UNIVERSAL MEDIA PLAYER + AI BILINGUAL SUBTITLE STUDY STUDIO  -->
+  <!-- ==================================================================== -->
+  {#if hubView === 'player'}
+    <div class="player-shell" class:with-side={showSidePanel}>
+      <section
+        class="stage-area"
+        bind:this={stageEl}
+        onpointerdown={handleStagePointerDown}
+        onpointermove={handleStagePointerMove}
+        onpointerup={handleStagePointerUp}
+        onwheel={handleStageWheel}
+        aria-label="音视频播放舞台"
+      >
+        {#if !session}
+          <div class="empty-stage">
+            <div class="empty-icon"><Icon name="film" size={40} /></div>
+            <h2>全格式影音播放 · 离线 Whisper AI 双语精听</h2>
+            <p>
+              原生直出 + 混合 FFmpeg 流式引擎，通吃 MP4 / MKV / AVI / RMVB / FLV / TS / HEVC / FLAC / APE / WMA / DTS / DSD 等 60+ 音视频格式；支持 A-B 复读、划词查译、外挂字体渲染与 GPU 轻量画质增强。
+            </p>
+            <div class="empty-cta-row">
+              <button
+                type="button"
+                class="btn-primary"
+                aria-label="选择本地视频或音频立即播放"
+                onclick={handleOpenLocalMedia}
+              >
+                <Icon name="play" size={15} />
+                <span>打开本地视频 / 音频</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost"
+                aria-label="前往云盘 NAS 海报墙选片"
+                onclick={() => (hubView = 'posters')}
+              >
+                <Icon name="grid" size={15} />
+                <span>打开刮削海报墙</span>
+              </button>
+            </div>
+            <div class="shortcut-hints mono">
+              <span>Space 播放/暂停</span>
+              <span>C / X / Z 精细调速</span>
+              <span>, / . 逐帧步进</span>
+              <span>A / B / L 精听复读</span>
+              <span>拖画面 定位/亮度/音量</span>
+            </div>
+          </div>
+        {:else}
+          <!-- Top Title Overlay -->
+          <div class="stage-topbar">
+            <div class="media-title-group">
+              <span class="media-badge">{session.extension.toUpperCase()}</span>
+              {#if session.width > 0}
+                <span class="media-badge mono">{session.width}×{session.height} · {session.fps.toFixed(1)}fps</span>
+              {/if}
+              {#if session.playbackStrategy !== 'direct_native'}
+                <span class="media-badge accent">FFmpeg 实时流</span>
+              {/if}
+              <strong class="media-title-text" title={session.fileName}>{session.title}</strong>
+            </div>
+            <div class="topbar-btns">
+              <button
+                type="button"
+                class="hud-pill-btn"
+                aria-label="切换右侧精听字幕与画质面板"
+                onclick={() => (showSidePanel = !showSidePanel)}
+              >
+                <Icon name="book-open" size={14} />
+                <span>{showSidePanel ? '收起精听栏' : '展开精听栏'}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Video OR Audio Vinyl Stage -->
+          <div class="viewport-center">
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              bind:this={videoEl}
+              src={session.streamUrl}
+              crossorigin="anonymous"
+              class={`media-video ${videoAspectClass}`}
+              class:hidden-by-gl={enhance.enabled && glReady && !isAudioMode}
+              class:hidden-audio={isAudioMode}
+              style={`${videoTransformStyle} filter: ${enhance.enabled && !glReady ? buildCssEnhanceFilter(enhance) : 'none'};`}
+              onplay={() => (isPlaying = true)}
+              onpause={() => (isPlaying = false)}
+              ontimeupdate={handleVideoTimeUpdate}
+              onloadedmetadata={() => {
+                if (videoEl) {
+                  videoEl.playbackRate = playbackSpeed;
+                  if (session && session.resumePositionMs > 3000 && transcodeOffsetSec === 0) {
+                    seekToMs(session.resumePositionMs);
+                    flashHud(`已从 ${formatDurationMmSs(session.resumePositionMs / 1000)} 断点续播`);
+                  }
+                }
+              }}
+              ondblclick={togglePlayPause}
+            ></video>
+
+            {#if !isAudioMode}
+              <canvas
+                bind:this={enhanceCanvasEl}
+                class={`media-video ${videoAspectClass}`}
+                class:hidden-by-gl={!(enhance.enabled && glReady)}
+                style={videoTransformStyle}
+                ondblclick={togglePlayPause}
+              ></canvas>
+            {/if}
+
+            {#if isAudioMode}
+              <div class="audio-studio">
+                <div class="vinyl-disc" class:spinning={isPlaying}>
+                  {#if session.coverArtUrl}
+                    <img src={session.coverArtUrl} alt={session.title} />
+                  {:else}
+                    <div class="vinyl-placeholder">
+                      <Icon name="music" size={44} />
+                    </div>
+                  {/if}
+                </div>
+                <div class="audio-meta">
+                  <h3>{session.title}</h3>
+                  <p>{session.artistTag || '无损音频播放'} {session.albumTag ? `· ${session.albumTag}` : ''}</p>
+                  <div class="eq-pills">
+                    {#each [
+                      ['flat', '原声'],
+                      ['vocal', '人声精听'],
+                      ['podcast', '播客清晰'],
+                      ['bass', '低音增强'],
+                      ['cinema', '影院'],
+                    ] as [id, lbl]}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        class:active={eqPreset === id}
+                        aria-label={`切换到${lbl}音效预设`}
+                        onclick={() => {
+                          ensureAudioGraph();
+                          applyAudioEqPreset(id as EqPreset);
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+                <canvas bind:this={spectrumCanvasEl} class="spectrum-canvas" width="460" height="72"></canvas>
+              </div>
+            {/if}
+
+            <!-- Center Gesture / Speed / Frame HUD -->
+            {#if hudOverlayText}
+              <div class="center-hud mono">{hudOverlayText}</div>
+            {/if}
+
+            <!-- Interactive Bilingual Subtitle Overlay (External Font + Click-to-Lookup) -->
+            {#if activeCue && subtitleMode !== 'off'}
+              <div
+                class="subtitle-overlay"
+                class:blind-masked={subtitleMode === 'blind_mask' && !blindRevealed}
+                style={`font-family: ${activeFontFamily === 'inherit' ? 'inherit' : `"${activeFontFamily}", sans-serif`};`}
+                onmouseenter={() => (blindRevealed = true)}
+                onmouseleave={() => (blindRevealed = false)}
+                role="region"
+                aria-label="双语交互字幕区"
+              >
+                {#if subtitleMode !== 'secondary'}
+                  <div class="sub-primary" style={`font-size: ${subtitleFontSize}px;`}>
+                    {#each activeCueTokens as tok}
+                      {#if tok.clickable}
+                        <button
+                          type="button"
+                          class="sub-word"
+                          aria-label={`查词 ${tok.text}`}
+                          onclick={() => void handleWordClick(tok.normalizedWord, activeCue)}
+                        >
+                          {tok.text}
+                        </button>
+                      {:else}
+                        <span>{tok.text}</span>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+                {#if (subtitleMode === 'bilingual' || subtitleMode === 'secondary' || subtitleMode === 'blind_mask') && activeCue.secondaryText}
+                  <div class="sub-secondary" style={`font-size: ${Math.max(14, Math.round(subtitleFontSize * 0.78))}px;`}>
+                    {activeCue.secondaryText}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Instant Offline Dictionary & AI Context Popover -->
+            {#if lookupResult}
+              <div class="word-popover" role="dialog" aria-label="划词查译词典卡片">
+                <div class="wp-head">
+                  <div>
+                    <strong>{lookupResult.query}</strong>
+                    {#if lookupResult.phonetic}
+                      <span class="wp-phonetic mono">{lookupResult.phonetic}</span>
+                    {/if}
+                    {#if lookupResult.pos}
+                      <span class="wp-pos">{lookupResult.pos}</span>
+                    {/if}
+                  </div>
+                  <div class="wp-head-btns">
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label="朗读单词发音"
+                      onclick={() => speakWord(lookupResult?.query || '')}
+                    >
+                      <Icon name="volume-2" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label="关闭划词词典"
+                      onclick={() => (lookupResult = null)}
+                    >
+                      <Icon name="x" size={14} />
+                    </button>
+                  </div>
+                </div>
+                <p class="wp-meaning">{lookupResult.meaningZh}</p>
+                <div class="wp-source">{lookupResult.source}</div>
+                <div class="wp-actions">
+                  <button
+                    type="button"
+                    class="btn-primary-xs"
+                    aria-label="加入生词本并绑定当前视频时间点"
+                    onclick={handleSaveLookupToVocab}
+                  >
+                    <Icon name="star" size={13} />
+                    <span>加入生词本</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost-xs"
+                    disabled={lookupLoadingAi}
+                    aria-label="使用 AI 结合当前台词语境精讲"
+                    onclick={handleWordAiExplain}
+                  >
+                    <Icon name="sparkles" size={13} />
+                    <span>{lookupLoadingAi ? '解析中…' : 'AI 语境精讲'}</span>
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <!-- PotPlayer-Grade Transport & A-B Loop Control Bar -->
+          <div class="transport-bar">
+            <!-- Timeline Scrubber with Frame Hover Preview & A-B Highlight -->
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="timeline-track"
+              onmousemove={handleTimelineHover}
+              onmouseleave={() => (hoverPreviewVisible = false)}
+              onclick={handleTimelineClick}
+            >
+              {#if hoverPreviewVisible}
+                <div class="frame-hover-pop" style={`left: ${Math.max(8, Math.min(92, hoverPreviewPct))}%;`}>
+                  {#if hoverPreviewUrl && !isAudioMode}
+                    <img src={hoverPreviewUrl} alt="帧预览" />
+                  {/if}
+                  <span class="mono">{formatTimecodeWithFrames(hoverPreviewMs, session.fps || 24)}</span>
+                </div>
+              {/if}
+
+              {#if abLoop.startMs !== null && abLoop.endMs !== null && effectiveDurationMs > 0}
+                <div
+                  class="ab-range-highlight"
+                  style={`left: ${(abLoop.startMs / effectiveDurationMs) * 100}%; width: ${((abLoop.endMs - abLoop.startMs) / effectiveDurationMs) * 100}%;`}
+                ></div>
+              {/if}
+
+              <div
+                class="timeline-fill"
+                style={`width: ${effectiveDurationMs > 0 ? Math.min(100, (effectivePositionMs / effectiveDurationMs) * 100) : 0}%;`}
+              ></div>
+            </div>
+
+            <div class="transport-row">
+              <div class="t-left">
+                <button
+                  type="button"
+                  class="t-btn play-btn"
+                  aria-label={isPlaying ? '暂停播放' : '开始播放'}
+                  onclick={togglePlayPause}
+                >
+                  <Icon name={isPlaying ? 'pause' : 'play'} size={16} />
+                </button>
+                <button
+                  type="button"
+                  class="t-btn"
+                  title="上一帧 (F / ,)"
+                  aria-label="逐帧后退一帧"
+                  onclick={() => stepFrames(-1)}
+                >
+                  <span>-1F</span>
+                </button>
+                <button
+                  type="button"
+                  class="t-btn"
+                  title="下一帧 (D / .)"
+                  aria-label="逐帧前进一帧"
+                  onclick={() => stepFrames(1)}
+                >
+                  <span>+1F</span>
+                </button>
+                <span class="time-readout mono">
+                  {formatDurationMmSs(effectivePositionMs / 1000)} / {formatDurationMmSs(effectiveDurationMs / 1000)}
+                </span>
+              </div>
+
+              <!-- A-B Intensive Study Strip -->
+              <div class="t-mid">
+                <button
+                  type="button"
+                  class="ab-btn"
+                  class:active={abLoop.startMs !== null}
+                  title="设定 A 点 (快捷键 A)"
+                  aria-label="设定 A-B 复读起点 A"
+                  onclick={() => void markAbPoint('a')}
+                >
+                  A
+                </button>
+                <button
+                  type="button"
+                  class="ab-btn"
+                  class:active={abLoop.enabled}
+                  title="设定 B 点并开始循环 (快捷键 B)"
+                  aria-label="设定 A-B 复读终点 B"
+                  onclick={() => void markAbPoint('b')}
+                >
+                  B
+                </button>
+                <button
+                  type="button"
+                  class="ab-btn"
+                  title="单句复读当前字幕 (快捷键 L)"
+                  aria-label="单句循环当前台词"
+                  onclick={() => void loopCurrentSubtitleCue()}
+                >
+                  <Icon name="repeat" size={13} />
+                  <span>单句</span>
+                </button>
+                {#if abLoop.enabled || abLoop.startMs !== null}
+                  <button
+                    type="button"
+                    class="ab-btn"
+                    title="句间跟读停顿"
+                    aria-label="切换跟读停顿间隔"
+                    onclick={() => {
+                      const next = abLoop.shadowPauseMs === 0 ? 1500 : abLoop.shadowPauseMs === 1500 ? 3000 : 0;
+                      abLoop = { ...abLoop, shadowPauseMs: next };
+                      flashHud(next === 0 ? '关闭跟读停顿' : `跟读停顿 ${(next / 1000).toFixed(1)}s`);
+                    }}
+                  >
+                    停顿{(abLoop.shadowPauseMs / 1000).toFixed(1)}s
+                  </button>
+                  <button
+                    type="button"
+                    class="ab-btn"
+                    aria-label="清除 A-B 复读"
+                    onclick={clearAbLoop}
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
+                {/if}
+              </div>
+
+              <div class="t-right">
+                <!-- Precision Speed Selector (0.1x - 16x) -->
+                <div class="speed-group">
+                  <button
+                    type="button"
+                    class="t-btn-xs"
+                    aria-label="减速 0.1 倍"
+                    onclick={() => setSpeed(stepPlaybackSpeed(playbackSpeed, -0.1))}
+                  >-</button>
+                  <select
+                    class="speed-select mono"
+                    aria-label="选择播放倍速"
+                    value={playbackSpeed}
+                    onchange={(e) => setSpeed(Number((e.currentTarget as HTMLSelectElement).value))}
+                  >
+                    {#each SPEED_PRESETS as sp}
+                      <option value={sp}>{sp}×</option>
+                    {/each}
+                    {#if !SPEED_PRESETS.includes(playbackSpeed)}
+                      <option value={playbackSpeed}>{playbackSpeed.toFixed(2)}×</option>
+                    {/if}
+                  </select>
+                  <button
+                    type="button"
+                    class="t-btn-xs"
+                    aria-label="加速 0.1 倍"
+                    onclick={() => setSpeed(stepPlaybackSpeed(playbackSpeed, 0.1))}
+                  >+</button>
+                </div>
+
+                <!-- Subtitle Mode Cycle -->
+                <button
+                  type="button"
+                  class="t-btn"
+                  aria-label="切换双语字幕显示模式"
+                  onclick={() => {
+                    const order: SubtitleDisplayMode[] = ['bilingual', 'primary', 'secondary', 'blind_mask', 'off'];
+                    const next = order[(order.indexOf(subtitleMode) + 1) % order.length];
+                    subtitleMode = next;
+                    const labels: Record<SubtitleDisplayMode, string> = {
+                      bilingual: '双语字幕',
+                      primary: '仅原文',
+                      secondary: '仅译文',
+                      blind_mask: '盲听遮罩（悬停揭示）',
+                      off: '字幕关闭',
+                    };
+                    flashHud(labels[next]);
+                  }}
+                >
+                  <span>
+                    {subtitleMode === 'bilingual'
+                      ? '双语'
+                      : subtitleMode === 'primary'
+                        ? '原文'
+                        : subtitleMode === 'secondary'
+                          ? '译文'
+                          : subtitleMode === 'blind_mask'
+                            ? '盲听'
+                            : '关字幕'}
+                  </span>
+                </button>
+
+                <!-- Volume 0 - 200% -->
+                <div class="vol-group">
+                  <button
+                    type="button"
+                    class="t-btn-xs"
+                    aria-label={muted ? '取消静音' : '静音'}
+                    onclick={() => setVolumePercent(muted ? 100 : 0)}
+                  >
+                    <Icon name={muted ? 'volume-x' : 'volume-2'} size={14} />
+                  </button>
+                  <input
+                    type="range"
+                    min="0"
+                    max="200"
+                    step="5"
+                    aria-label="调节音量最高 200% 增益"
+                    value={volumePct}
+                    oninput={(e) => {
+                      ensureAudioGraph();
+                      setVolumePercent(Number((e.currentTarget as HTMLInputElement).value));
+                    }}
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  class="t-btn"
+                  aria-label={isFullscreen ? '退出全屏' : '进入全屏'}
+                  onclick={toggleFullscreen}
+                >
+                  <Icon name={isFullscreen ? 'minimize' : 'maximize'} size={14} />
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      <!-- Collapsible Right Panel: AI Bilingual Subtitles, Vocab Book, GPU Enhance & Fonts -->
+      {#if showSidePanel}
+        <aside class="study-sidebar" aria-label="精听字幕、生词本与画质面板">
+          <div class="side-tabs">
+            <button
+              type="button"
+              class="side-tab"
+              class:active={sidePanelTab === 'subtitles'}
+              aria-label="切换到字幕与 Whisper 转录"
+              onclick={() => (sidePanelTab = 'subtitles')}
+            >
+              字幕 ({cues.length})
+            </button>
+            <button
+              type="button"
+              class="side-tab"
+              class:active={sidePanelTab === 'vocab'}
+              aria-label="切换到精听生词本"
+              onclick={() => (sidePanelTab = 'vocab')}
+            >
+              生词本 ({vocabCards.length})
+            </button>
+            <button
+              type="button"
+              class="side-tab"
+              class:active={sidePanelTab === 'enhance'}
+              aria-label="切换到画质增强与外挂字体"
+              onclick={() => (sidePanelTab = 'enhance')}
+            >
+              画质 / 字体
+            </button>
+          </div>
+
+          {#if sidePanelTab === 'subtitles'}
+            <div class="side-body">
+              <!-- Whisper Live AI Transcription Box -->
+              <div class="whisper-box">
+                <div class="wb-head">
+                  <strong>离线 Whisper AI 双语字幕</strong>
+                  {#if !isPro}
+                    <button type="button" class="pro-badge-btn" aria-label="升级 Pro 解锁离线 AI 双语字幕" onclick={() => onOpenProTab?.()}>
+                      PRO
+                    </button>
+                  {/if}
+                </div>
+                <div class="wb-controls">
+                  <select aria-label="选择语音识别语言" bind:value={whisperLanguage}>
+                    <option value="auto">自动检测语言</option>
+                    <option value="en">英语 (English)</option>
+                    <option value="ja">日语 (日本語)</option>
+                    <option value="ko">韩语 (한국어)</option>
+                    <option value="zh">中文 (Chinese)</option>
+                  </select>
+                  <label class="chk-inline">
+                    <input type="checkbox" bind:checked={whisperAutoTranslate} />
+                    <span>实时双语翻译</span>
+                  </label>
+                </div>
+                <div class="wb-btns">
+                  {#if whisperRunning}
+                    <button
+                      type="button"
+                      class="btn-danger-xs"
+                      aria-label="停止 Whisper 转录"
+                      onclick={handleStopWhisper}
+                    >
+                      <Icon name="square" size={12} />
+                      <span>停止 ({whisperProgress}%)</span>
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn-primary-xs"
+                      disabled={!session}
+                      aria-label="启动本地 Whisper 实时转录"
+                      onclick={handleStartWhisper}
+                    >
+                      <Icon name="sparkles" size={13} />
+                      <span>本地实时转录</span>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="btn-ghost-xs"
+                    disabled={cues.length === 0 || translatingSubs}
+                    aria-label="将当前字幕批量译成双语"
+                    onclick={handleBatchTranslateSubtitles}
+                  >
+                    <span>{translatingSubs ? '翻译中…' : '译成双语'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- External / Embedded Subtitle Actions -->
+              <div class="sub-toolbar">
+                <button type="button" class="btn-ghost-xs" aria-label="加载本地字幕文件" onclick={handleLoadLocalSubtitle}>
+                  + 加载 SRT/ASS
+                </button>
+                {#if cues.length > 0}
+                  <button type="button" class="btn-ghost-xs" aria-label="导出双语 SRT 字幕" onclick={() => void handleExportSubtitles('srt')}>
+                    导出 SRT
+                  </button>
+                  <button type="button" class="btn-ghost-xs" aria-label="导出双语 ASS 字幕" onclick={() => void handleExportSubtitles('ass')}>
+                    导出 ASS
+                  </button>
+                {/if}
+              </div>
+
+              {#if session && session.embeddedSubtitles.length > 0}
+                <div class="embedded-tracks">
+                  <span class="mini-label">内嵌字幕轨：</span>
+                  {#each session.embeddedSubtitles as sub}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label={`提取内嵌字幕 ${sub.title || sub.language}`}
+                      onclick={() => void handleExtractEmbeddedSub(sub.subOrdinal, sub.codec)}
+                    >
+                      {sub.title || sub.language} ({sub.codec})
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+
+              <!-- Clickable Cue List -->
+              <div class="cue-list">
+                {#if cues.length === 0}
+                  <p class="muted-empty">暂无字幕。点击上方「本地实时转录」由 Whisper 离线生成，或载入 SRT / ASS / VTT / LRC 字幕。</p>
+                {:else}
+                  {#each cues as cue (cue.id)}
+                    <button
+                      type="button"
+                      class="cue-row"
+                      class:active={activeCue?.id === cue.id}
+                      aria-label={`跳转到字幕 ${formatDurationMmSs(cue.startMs / 1000)}`}
+                      onclick={() => seekToMs(cue.startMs)}
+                    >
+                      <span class="cue-time mono">{formatDurationMmSs(cue.startMs / 1000)}</span>
+                      <div class="cue-texts">
+                        <div class="cue-p">{cue.primaryText}</div>
+                        {#if cue.secondaryText}
+                          <div class="cue-s">{cue.secondaryText}</div>
+                        {/if}
+                      </div>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          {:else if sidePanelTab === 'vocab'}
+            <div class="side-body">
+              <div class="sub-toolbar">
+                <button
+                  type="button"
+                  class="btn-primary-xs"
+                  disabled={vocabCards.length === 0}
+                  aria-label="导出 Anki 复习卡片 TSV"
+                  onclick={() => void handleExportVocab('anki')}
+                >
+                  导出 Anki (.tsv)
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost-xs"
+                  disabled={vocabCards.length === 0}
+                  aria-label="导出 Markdown 生词笔记"
+                  onclick={() => void handleExportVocab('markdown')}
+                >
+                  导出 Markdown
+                </button>
+              </div>
+              <div class="vocab-list">
+                {#if vocabCards.length === 0}
+                  <p class="muted-empty">播放时直接点击双语字幕里的任意生词，即可离线秒查音标释义并一键加入生词本。</p>
+                {:else}
+                  {#each vocabCards as card (card.id)}
+                    <div class="vocab-card" class:mastered={card.mastered}>
+                      <div class="vc-top">
+                        <div>
+                          <strong>{card.word}</strong>
+                          <span class="mono vc-ph">{card.phonetic}</span>
+                        </div>
+                        <div class="vc-ops">
+                          <button
+                            type="button"
+                            class="mini-icon-btn"
+                            aria-label={`朗读 ${card.word}`}
+                            onclick={() => speakWord(card.word)}
+                          >
+                            <Icon name="volume-2" size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-icon-btn"
+                            aria-label="标记已掌握"
+                            onclick={async () => {
+                              vocabCards = await toggleVocabMastered(card.id);
+                            }}
+                          >
+                            <Icon name="check" size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-icon-btn"
+                            aria-label="删除生词"
+                            onclick={async () => {
+                              vocabCards = await deleteVocabCard(card.id);
+                            }}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </div>
+                      </div>
+                      <p class="vc-mean">{card.pos} {card.meaningZh}</p>
+                      {#if card.contextSentence}
+                        <p class="vc-ctx">{card.contextSentence}</p>
+                      {/if}
+                      {#if card.timestampMs > 0}
+                        <button
+                          type="button"
+                          class="vc-jump mono"
+                          aria-label="跳回生词原句画面"
+                          onclick={() => seekToMs(card.timestampMs)}
+                        >
+                          ▶ {card.mediaTitle || '原片'} @ {formatDurationMmSs(card.timestampMs / 1000)}
+                        </button>
+                      {/if}
+                    </div>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          {:else}
+            <!-- GPU Video Enhancement + External Font + Geometry Panel -->
+            <div class="side-body enhance-panel">
+              <div class="panel-section">
+                <h4>轻量 GPU 画质增强 (WebGL2)</h4>
+                <div class="preset-chips">
+                  {#each VIDEO_ENHANCE_PRESETS as preset}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={enhance.presetId === preset.id}
+                      aria-label={`应用画质预设 ${preset.label}`}
+                      onclick={() => void handleSelectEnhancePreset(preset.id)}
+                    >
+                      {preset.label}
+                    </button>
+                  {/each}
+                </div>
+
+                <label class="slider-row">
+                  <span>CAS 锐化 ({enhance.sharpen.toFixed(2)})</span>
+                  <input type="range" min="0" max="1.5" step="0.05" bind:value={enhance.sharpen} oninput={() => (enhance.enabled = true)} />
+                </label>
+                <label class="slider-row">
+                  <span>轻量降噪 ({enhance.denoise.toFixed(2)})</span>
+                  <input type="range" min="0" max="1.0" step="0.05" bind:value={enhance.denoise} oninput={() => (enhance.enabled = true)} />
+                </label>
+                <label class="slider-row">
+                  <span>对比度 ({enhance.contrast.toFixed(2)})</span>
+                  <input type="range" min="0.5" max="1.8" step="0.02" bind:value={enhance.contrast} oninput={() => (enhance.enabled = true)} />
+                </label>
+                <label class="slider-row">
+                  <span>饱和度 ({enhance.saturation.toFixed(2)})</span>
+                  <input type="range" min="0" max="2.0" step="0.02" bind:value={enhance.saturation} oninput={() => (enhance.enabled = true)} />
+                </label>
+                <label class="slider-row">
+                  <span>暗部提亮 Gamma ({enhance.gamma.toFixed(2)})</span>
+                  <input type="range" min="0.6" max="1.8" step="0.02" bind:value={enhance.gamma} oninput={() => (enhance.enabled = true)} />
+                </label>
+                <div class="chk-row">
+                  <label class="chk-inline">
+                    <input type="checkbox" bind:checked={enhance.hdrToneMap} onchange={() => (enhance.enabled = true)} />
+                    <span>HDR→SDR 色调映射</span>
+                  </label>
+                  <label class="chk-inline">
+                    <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => (enhance.enabled = true)} />
+                    <span>原画/增强分屏</span>
+                  </label>
+                </div>
+                {#if enhance.splitCompare}
+                  <label class="slider-row">
+                    <span>分屏线 ({Math.round(enhance.splitRatio * 100)}%)</span>
+                    <input type="range" min="0.05" max="0.95" step="0.01" bind:value={enhance.splitRatio} />
+                  </label>
+                {/if}
+              </div>
+
+              <div class="panel-section">
+                <h4>外挂字幕字体渲染</h4>
+                <div class="sub-toolbar">
+                  <button type="button" class="btn-primary-xs" aria-label="导入外挂 TTF OTF WOFF2 字体" onclick={handleAddExternalFont}>
+                    + 载入外挂字体 (.ttf/.otf)
+                  </button>
+                </div>
+                <select aria-label="选择字幕渲染字体" bind:value={activeFontFamily}>
+                  <option value="inherit">系统默认高清无衬线</option>
+                  {#each registeredFonts as f}
+                    <option value={f.familyName}>{f.familyName} ({f.fileName})</option>
+                  {/each}
+                </select>
+                <label class="slider-row">
+                  <span>字号 ({subtitleFontSize}px)</span>
+                  <input type="range" min="16" max="46" step="1" bind:value={subtitleFontSize} />
+                </label>
+                <label class="slider-row">
+                  <span>字幕时间偏移 ({subtitleOffsetMs}ms)</span>
+                  <input type="range" min="-5000" max="5000" step="100" bind:value={subtitleOffsetMs} />
+                </label>
+              </div>
+
+              <div class="panel-section">
+                <h4>画面与多音轨控制</h4>
+                <div class="preset-chips">
+                  {#each ['auto', '16:9', '4:3', '21:9', 'fill'] as m}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      class:active={aspectMode === m}
+                      aria-label={`设置画幅比例 ${m}`}
+                      onclick={() => (aspectMode = m as typeof aspectMode)}
+                    >
+                      {m === 'auto' ? '自适应' : m === 'fill' ? '铺满' : m}
+                    </button>
+                  {/each}
+                </div>
+                <div class="sub-toolbar">
+                  <button type="button" class="btn-ghost-xs" aria-label="旋转画面 90 度" onclick={() => (rotationDeg = (rotationDeg + 90) % 360)}>
+                    旋转 {rotationDeg}°
+                  </button>
+                  <button type="button" class="btn-ghost-xs" aria-label="水平镜像画面" onclick={() => (mirrorX = !mirrorX)}>
+                    {mirrorX ? '取消镜像' : '水平镜像'}
+                  </button>
+                  <button type="button" class="btn-ghost-xs" aria-label="重置画面缩放旋转" onclick={() => { zoomScale = 1; rotationDeg = 0; mirrorX = false; }}>
+                    复位画面
+                  </button>
+                </div>
+                {#if session && session.audioTracks.length > 1}
+                  <div class="embedded-tracks">
+                    <span class="mini-label">音轨切换：</span>
+                    {#each session.audioTracks as tr}
+                      <button
+                        type="button"
+                        class="mini-chip"
+                        class:active={activeAudioTrackOrdinal === tr.audioOrdinal}
+                        aria-label={`切换到音轨 ${tr.title || tr.language}`}
+                        onclick={() => switchAudioTrack(tr.audioOrdinal)}
+                      >
+                        #{tr.audioOrdinal + 1} {tr.title || tr.language} ({tr.codec})
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </aside>
+      {/if}
+    </div>
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 2: CLOUD DRIVE / NAS SCRAPED POSTER WALL                        -->
+  <!-- ==================================================================== -->
+  {:else if hubView === 'posters'}
+    <div class="posters-view">
+      <div class="posters-toolbar">
+        <div class="filter-pills">
+          {#each [
+            ['all', '全部片源'],
+            ['movie', '电影'],
+            ['tv_episode', '剧集'],
+            ['course', '网课 / 精听'],
+            ['music', '无损音乐'],
+            ['video', '本地视频'],
+          ] as [k, lbl]}
+            <button
+              type="button"
+              class="mini-chip"
+              class:active={posterFilter === k}
+              aria-label={`按${lbl}筛选海报墙`}
+              onclick={() => (posterFilter = k as typeof posterFilter)}
+            >
+              {lbl}
+            </button>
+          {/each}
+        </div>
+        <div class="poster-search-box">
+          <Icon name="search" size={14} />
+          <input
+            type="search"
+            placeholder="搜索片名、年份、类型或文件名…"
+            aria-label="搜索海报墙片源"
+            bind:value={posterSearch}
+          />
+        </div>
+      </div>
+
+      {#if filteredPosters.length === 0}
+        <div class="empty-stage compact">
+          <Icon name="grid" size={34} />
+          <h3>海报墙暂无片源</h3>
+          <p>前往「云盘 / NAS 源」接入您的 WebDAV、SMB、Emby、Jellyfin、主流网盘或本地影音目录，一键自动刮削封面、简介与外挂字幕。</p>
+          <button type="button" class="btn-primary" aria-label="前往配置云盘 NAS 媒体源" onclick={() => (hubView = 'sources')}>
+            配置云盘 / NAS 媒体源
+          </button>
+        </div>
+      {:else}
+        <div class="poster-grid">
+          {#each filteredPosters as item (item.id)}
+            <button
+              type="button"
+              class="poster-card"
+              aria-label={`播放 ${item.title}`}
+              onclick={() => void handleOpenPoster(item)}
+            >
+              <div class="poster-art">
+                {#if item.posterUrl}
+                  <img src={item.posterUrl} alt={item.title} loading="lazy" />
+                {:else}
+                  <div class="poster-fallback" class:music={item.mediaType === 'music'} class:course={item.mediaType === 'course'}>
+                    <Icon name={item.mediaType === 'music' ? 'music' : 'film'} size={28} />
+                    <span>{item.title}</span>
+                  </div>
+                {/if}
+                <div class="poster-badges">
+                  {#if item.resolution}<span class="pb">{item.resolution}</span>{/if}
+                  {#if item.hdrTag}<span class="pb gold">{item.hdrTag}</span>{/if}
+                  {#if item.sidecarSubtitles.length > 0}<span class="pb sub">字幕×{item.sidecarSubtitles.length}</span>{/if}
+                </div>
+                {#if item.rating}
+                  <span class="poster-rating mono">★ {item.rating.toFixed(1)}</span>
+                {/if}
+                {#if item.resumePositionMs > 0 && item.durationMs > 0}
+                  <div class="poster-progress">
+                    <div style={`width: ${Math.min(100, (item.resumePositionMs / item.durationMs) * 100)}%;`}></div>
+                  </div>
+                {/if}
+              </div>
+              <div class="poster-meta">
+                <div class="poster-title" title={item.title}>{item.title}</div>
+                <div class="poster-sub mono">
+                  {#if item.season !== null && item.episode !== null}
+                    S{String(item.season).padStart(2, '0')}E{String(item.episode).padStart(2, '0')} ·
+                  {:else if item.year}
+                    {item.year} ·
+                  {/if}
+                  {item.extension.toUpperCase()}
+                  {#if item.sizeBytes > 0} · {formatFileSize(item.sizeBytes)}{/if}
+                </div>
+              </div>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 3: CLOUD DRIVE / NAS MEDIA SOURCES (WebDAV/SMB/Emby/Jellyfin)   -->
+  <!-- ==================================================================== -->
+  {:else if hubView === 'sources'}
+    <div class="sources-view">
+      <div class="sources-left">
+        <h3>一键选择协议 / 网盘 / NAS 预设</h3>
+        <div class="preset-grid">
+          {#each sourcePresets as preset}
+            <button
+              type="button"
+              class="preset-card"
+              class:active={editingSource.presetId === preset.id}
+              aria-label={`选择 ${preset.name} 预设`}
+              onclick={() => selectSourcePreset(preset)}
+            >
+              <div class="pc-cat">{preset.category}</div>
+              <strong>{preset.name}</strong>
+              <p>{preset.hint}</p>
+            </button>
+          {/each}
+        </div>
+
+        <div class="source-form">
+          <h4>{editingSource.id ? '编辑媒体源' : '新增云盘 / NAS / 媒体库'}</h4>
+          <div class="form-grid">
+            <label>
+              <span>片库名称</span>
+              <input type="text" placeholder="例如：客厅群晖电影库 / 英文网课盘" bind:value={editingSource.name} />
+            </label>
+            <label>
+              <span>协议类型</span>
+              <select bind:value={editingSource.kind}>
+                <option value="local_folder">本地影音目录</option>
+                <option value="web_dav">WebDAV (群晖/飞牛/坚果云/Nextcloud)</option>
+                <option value="smb">SMB 局域网共享</option>
+                <option value="emby">Emby 媒体服务器</option>
+                <option value="jellyfin">Jellyfin 媒体服务器</option>
+                <option value="cloud_alist">主流网盘聚合 (夸克/阿里/百度/115 · OpenList)</option>
+                <option value="aliyun_drive">阿里云盘</option>
+                <option value="one_drive">OneDrive 网盘</option>
+              </select>
+            </label>
+            <label class="full-span">
+              <span>服务器地址 / SMB UNC / 本地路径</span>
+              <div class="input-with-btn">
+                <input
+                  type="text"
+                  placeholder={sourcePresets.find((p) => p.id === editingSource.presetId)?.endpointPlaceholder || 'http://192.168.1.100:5005'}
+                  bind:value={editingSource.endpoint}
+                />
+                {#if editingSource.kind === 'local_folder' || editingSource.kind === 'aliyun_drive' || editingSource.kind === 'one_drive'}
+                  <button type="button" class="btn-ghost-sm" aria-label="选择本地目录" onclick={handlePickLocalFolderForSource}>
+                    选目录
+                  </button>
+                {/if}
+              </div>
+            </label>
+            {#if editingSource.kind !== 'local_folder'}
+              <label>
+                <span>起始路径（可选）</span>
+                <input type="text" placeholder="/Movies" bind:value={editingSource.rootPath} />
+              </label>
+              <label>
+                <span>用户名（Emby/Jellyfin 可留空）</span>
+                <input type="text" placeholder="admin" bind:value={editingSource.username} />
+              </label>
+              <label class="full-span">
+                <span>密码 / API Key / 应用专用密码（加密存入系统钥匙串）</span>
+                <input type="password" placeholder={editingSource.hasSecret ? '已保存（留空保持不变）' : '请输入密码或 API Key'} bind:value={editingSecret} />
+              </label>
+            {/if}
+            <label class="full-span">
+              <span>TMDB API Key（可选，填写后自动在线刮削中文电影/剧集海报与豆瓣/TMDB 评分）</span>
+              <input type="password" placeholder="可选：粘贴您的 TMDB v3 API Key" bind:value={tmdbApiKey} />
+            </label>
+          </div>
+
+          {#if sourceTestMessage}
+            <div class="test-msg">{sourceTestMessage}</div>
+          {/if}
+
+          <div class="form-actions">
+            <button type="button" class="btn-ghost-sm" aria-label="测试媒体源连通性" onclick={handleTestSource}>
+              测试连接
+            </button>
+            <button type="button" class="btn-primary-sm" aria-label="保存媒体源配置" onclick={handleSaveSource}>
+              保存媒体源
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sources-right">
+        <h3>已接入的媒体源 ({mediaSources.length})</h3>
+        {#if mediaSources.length === 0}
+          <p class="muted-empty">尚未添加任何云盘、NAS 或本地片库。在左侧选择预设并保存，即可一键刮削海报墙。</p>
+        {:else}
+          <div class="saved-source-list">
+            {#each mediaSources as src (src.id)}
+              <div class="saved-source-card">
+                <div class="ssc-head">
+                  <div>
+                    <strong>{src.name}</strong>
+                    <span class="media-badge">{src.kind}</span>
+                  </div>
+                  <span class="mono ssc-cnt">{src.itemCount} 项</span>
+                </div>
+                <div class="ssc-ep mono">{src.endpoint}{src.rootPath ? ` ${src.rootPath}` : ''}</div>
+                <div class="ssc-btns">
+                  <button
+                    type="button"
+                    class="btn-primary-xs"
+                    disabled={busySourceId === src.id}
+                    aria-label={`刮削 ${src.name} 到海报墙`}
+                    onclick={() => void handleScrapeSource(src.id)}
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>{busySourceId === src.id ? '刮削中…' : '扫描刮削海报墙'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost-xs"
+                    aria-label={`浏览 ${src.name} 目录`}
+                    onclick={() => void handleBrowseSource(src.id, src.rootPath || '/')}
+                  >
+                    浏览文件
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-ghost-xs"
+                    aria-label={`删除媒体源 ${src.name}`}
+                    onclick={async () => {
+                      mediaSources = await deleteMediaSource(src.id);
+                      posterItems = await listPosterWallItems();
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if browsingSourceId}
+          <div class="browser-box">
+            <div class="bb-head">
+              <strong>远程目录浏览：{browsingPath}</strong>
+              <button type="button" class="mini-icon-btn" aria-label="关闭目录浏览" onclick={() => (browsingSourceId = '')}>
+                <Icon name="x" size={13} />
+              </button>
+            </div>
+            <div class="bb-list">
+              {#each browseEntries as ent}
+                <button
+                  type="button"
+                  class="bb-row"
+                  aria-label={`打开 ${ent.name}`}
+                  onclick={() => {
+                    if (ent.isDir) {
+                      void handleBrowseSource(browsingSourceId, ent.path);
+                    } else if (ent.assetKind === 'video' || ent.assetKind === 'audio') {
+                      void openMediaFileInPlayer(ent.path, false)
+                        .then((s) => applyLoadedSession(s))
+                        .catch((e) => notify(errMsg(e)));
+                    }
+                  }}
+                >
+                  <Icon name={ent.isDir ? 'folder' : ent.assetKind === 'audio' ? 'music' : 'film'} size={14} />
+                  <span class="bb-name">{ent.name}</span>
+                  {#if !ent.isDir && ent.sizeBytes > 0}
+                    <span class="mono bb-size">{formatFileSize(ent.sizeBytes)}</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 4: OFFLINE WHISPER & FFMPEG ENGINE EXTENSION MANAGER            -->
+  <!-- ==================================================================== -->
+  {:else}
+    <div class="engines-view">
+      <!-- FFmpeg Hybrid Decoder Card -->
+      <div class="engine-card">
+        <div class="ec-head">
+          <div>
+            <h3>FFmpeg 全格式解封装与实时流扩展</h3>
+            <p>保持 PinShot 桌面安装包仅 ~15MB；按需启用后即可秒播 MKV / RMVB / AVI / FLV / TS / HEVC 10-bit / AC3 / DTS / APE / WMA / DSD 并支持逐帧悬停缩略图。</p>
+          </div>
+          <span class="engine-pill" class:ready={ffmpegStatus.installed}>
+            {ffmpegStatus.installed ? '已就绪' : '未启用'}
+          </span>
+        </div>
+        {#if ffmpegStatus.installed}
+          <div class="ec-path mono">{ffmpegStatus.version || ffmpegStatus.binaryPath}</div>
+        {/if}
+        <div class="ec-actions">
+          <button type="button" class="btn-primary-sm" aria-label="自动检测本机已安装的 FFmpeg" onclick={handleDetectFfmpeg}>
+            自动检测本机 FFmpeg
+          </button>
+          <button type="button" class="btn-ghost-sm" aria-label="手动选择 FFmpeg 可执行文件" onclick={handlePickFfmpegBinary}>
+            指定 ffmpeg 路径
+          </button>
+        </div>
+      </div>
+
+      <!-- Local Whisper Engine & GGML Model Store -->
+      <div class="engine-card">
+        <div class="ec-head">
+          <div>
+            <h3>本地离线 Whisper 语音转录引擎 (whisper.cpp)</h3>
+            <p>100% 在本机 CPU / GPU 离线运行，视频声音绝不上传第三方云端；配合 PinShot 现有本地 Ollama / 大模型配置自动生成双语字幕。</p>
+          </div>
+          <span class="engine-pill" class:ready={whisperStatus.binaryInstalled}>
+            {whisperStatus.binaryInstalled ? '引擎已就绪' : '未配置引擎'}
+          </span>
+        </div>
+        {#if whisperStatus.binaryPath}
+          <div class="ec-path mono">{whisperStatus.binaryPath}</div>
+        {/if}
+        <div class="ec-actions">
+          <button type="button" class="btn-primary-sm" aria-label="选择本机 whisper-cli 可执行文件" onclick={handlePickWhisperBinary}>
+            指定 whisper-cli 路径
+          </button>
+          <label class="chk-inline">
+            <input type="checkbox" bind:checked={whisperUseMirror} />
+            <span>优先国内镜像源加速下载模型 (hf-mirror.com)</span>
+          </label>
+        </div>
+
+        {#if downloadProgress && downloadingModelId}
+          <div class="dl-bar">
+            <div class="dl-bar-fill" style={`width: ${downloadProgress.percent}%;`}></div>
+            <span class="mono">
+              正在下载 {downloadProgress.modelId}: {downloadProgress.percent}% ({formatFileSize(downloadProgress.downloadedBytes)} / {formatFileSize(downloadProgress.totalBytes)})
+            </span>
+          </div>
+        {/if}
+
+        <div class="model-list">
+          {#each whisperStatus.models as m (m.id)}
+            <div class="model-row" class:active={whisperStatus.activeModelId === m.id && m.installed}>
+              <div class="mr-info">
+                <strong>{m.label}</strong>
+                <span>{m.recommendedFor}</span>
+              </div>
+              <div class="mr-ops">
+                {#if m.installed}
+                  {#if whisperStatus.activeModelId === m.id}
+                    <span class="active-tag">当前使用中</span>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn-ghost-xs"
+                      aria-label={`切换到 ${m.id} 模型`}
+                      onclick={async () => {
+                        whisperStatus = await setActiveWhisperModel(m.id);
+                      }}
+                    >
+                      设为默认
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="btn-ghost-xs"
+                    aria-label={`删除 ${m.id} 模型文件`}
+                    onclick={async () => {
+                      whisperStatus = await deleteWhisperModel(m.id);
+                    }}
+                  >
+                    删除
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn-primary-xs"
+                    disabled={Boolean(downloadingModelId)}
+                    aria-label={`下载 ${m.label}`}
+                    onclick={() => void handleDownloadWhisperModel(m.id)}
+                  >
+                    <Icon name="download" size={12} />
+                    <span>{downloadingModelId === m.id ? '下载中…' : `下载 (${m.sizeMb}MB)`}</span>
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .media-hub {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    gap: 10px;
+  }
+
+  .media-hub.standalone {
+    height: 100vh;
+    padding: 10px;
+    box-sizing: border-box;
+  }
+
+  .hub-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .hub-tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .hub-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+
+  .hub-tab:hover {
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
+  }
+
+  .hub-tab.active {
+    background: var(--brand-soft);
+    color: var(--brand-primary);
+    border-color: var(--brand-ring);
+  }
+
+  .pill-count {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+  }
+
+  .hub-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .status-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--brand-soft);
+    color: var(--brand-primary);
+    font-size: 12px;
+  }
+
+  .icon-x {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    padding: 2px;
+  }
+
+  /* Player Shell */
+  .player-shell {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .player-shell.with-side {
+    grid-template-columns: minmax(0, 1fr) 330px;
+  }
+
+  .stage-area {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 460px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #070b14;
+    color: #f1f5f9;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    user-select: none;
+  }
+
+  .empty-stage {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 32px;
+    gap: 12px;
+    max-width: 620px;
+    margin: 0 auto;
+  }
+
+  .empty-stage.compact {
+    color: var(--text-primary);
+  }
+
+  .empty-icon {
+    width: 68px;
+    height: 68px;
+    border-radius: 18px;
+    display: grid;
+    place-items: center;
+    background: rgba(56, 189, 248, 0.14);
+    color: #38bdf8;
+  }
+
+  .empty-stage h2,
+  .empty-stage h3 {
+    margin: 0;
+    font-size: 18px;
+  }
+
+  .empty-stage p {
+    margin: 0;
+    font-size: 13px;
+    opacity: 0.78;
+    line-height: 1.6;
+  }
+
+  .empty-cta-row {
+    display: flex;
+    gap: 10px;
+    margin-top: 6px;
+  }
+
+  .shortcut-hints {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    font-size: 11px;
+    opacity: 0.65;
+    margin-top: 8px;
+  }
+
+  .shortcut-hints span {
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .stage-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    background: linear-gradient(180deg, rgba(2, 6, 23, 0.85), rgba(2, 6, 23, 0));
+    z-index: 4;
+  }
+
+  .media-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .media-title-text {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .media-badge {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(148, 163, 184, 0.2);
+    color: #cbd5e1;
+    font-weight: 600;
+  }
+
+  .media-badge.accent {
+    background: rgba(14, 165, 233, 0.25);
+    color: #7dd3fc;
+  }
+
+  .hud-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.72);
+    color: #e2e8f0;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .viewport-center {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .media-video {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    transition: transform 0.12s ease-out;
+  }
+
+  .media-video.fit-fill {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .media-video.fit-16-9 {
+    aspect-ratio: 16 / 9;
+    width: 100%;
+    object-fit: fill;
+  }
+
+  .media-video.fit-4-3 {
+    aspect-ratio: 4 / 3;
+    height: 100%;
+    object-fit: fill;
+  }
+
+  .media-video.fit-21-9 {
+    aspect-ratio: 21 / 9;
+    width: 100%;
+    object-fit: fill;
+  }
+
+  .hidden-by-gl,
+  .hidden-audio {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Audio Vinyl Studio */
+  .audio-studio {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    padding: 20px;
+    z-index: 2;
+  }
+
+  .vinyl-disc {
+    width: 168px;
+    height: 168px;
+    border-radius: 50%;
+    overflow: hidden;
+    border: 6px solid rgba(56, 189, 248, 0.25);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at center, #1e293b 25%, #020617 75%);
+  }
+
+  .vinyl-disc.spinning {
+    animation: spinVinyl 16s linear infinite;
+  }
+
+  @keyframes spinVinyl {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
+  .vinyl-disc img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .vinyl-placeholder {
+    color: #38bdf8;
+  }
+
+  .audio-meta {
+    text-align: center;
+  }
+
+  .audio-meta h3 {
+    margin: 0 0 4px;
+    font-size: 16px;
+  }
+
+  .audio-meta p {
+    margin: 0 0 10px;
+    font-size: 12px;
+    color: #94a3b8;
+  }
+
+  .eq-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .spectrum-canvas {
+    width: min(460px, 90%);
+    height: 72px;
+  }
+
+  .center-hud {
+    position: absolute;
+    top: 16%;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 6px 14px;
+    border-radius: 10px;
+    background: rgba(2, 6, 23, 0.82);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #e0f2fe;
+    font-size: 13px;
+    pointer-events: none;
+    z-index: 6;
+  }
+
+  /* Interactive Bilingual Subtitle Overlay */
+  .subtitle-overlay {
+    position: absolute;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: 90%;
+    padding: 8px 16px;
+    border-radius: 10px;
+    background: rgba(2, 6, 23, 0.72);
+    text-align: center;
+    z-index: 5;
+    transition: filter 0.15s;
+  }
+
+  .subtitle-overlay.blind-masked {
+    filter: blur(8px);
+  }
+
+  .sub-primary {
+    color: #ffffff;
+    font-weight: 600;
+    line-height: 1.35;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  }
+
+  .sub-secondary {
+    color: #bae6fd;
+    margin-top: 3px;
+    line-height: 1.3;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  }
+
+  .sub-word {
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 0 1px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  .sub-word:hover {
+    background: rgba(56, 189, 248, 0.35);
+    color: #fef08a;
+  }
+
+  .word-popover {
+    position: absolute;
+    bottom: 92px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(380px, 88%);
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+    color: #f8fafc;
+    z-index: 8;
+  }
+
+  .wp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .wp-phonetic {
+    margin-left: 6px;
+    color: #7dd3fc;
+    font-size: 12px;
+  }
+
+  .wp-pos {
+    margin-left: 6px;
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.2);
+  }
+
+  .wp-meaning {
+    margin: 8px 0 4px;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .wp-source {
+    font-size: 11px;
+    color: #94a3b8;
+    margin-bottom: 8px;
+  }
+
+  .wp-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  /* Transport Bar */
+  .transport-bar {
+    padding: 8px 12px 10px;
+    background: linear-gradient(0deg, rgba(2, 6, 23, 0.94), rgba(2, 6, 23, 0.72));
+    z-index: 6;
+  }
+
+  .timeline-track {
+    position: relative;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.28);
+    cursor: pointer;
+    margin-bottom: 8px;
+  }
+
+  .timeline-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #38bdf8, #818cf8);
+    pointer-events: none;
+  }
+
+  .ab-range-highlight {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    background: rgba(250, 204, 21, 0.45);
+    border-left: 2px solid #facc15;
+    border-right: 2px solid #facc15;
+    pointer-events: none;
+  }
+
+  .frame-hover-pop {
+    position: absolute;
+    bottom: 16px;
+    transform: translateX(-50%);
+    padding: 4px;
+    border-radius: 8px;
+    background: rgba(2, 6, 23, 0.94);
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    pointer-events: none;
+    z-index: 9;
+  }
+
+  .frame-hover-pop img {
+    width: 170px;
+    height: 96px;
+    object-fit: cover;
+    border-radius: 5px;
+  }
+
+  .frame-hover-pop span {
+    font-size: 11px;
+    color: #e2e8f0;
+  }
+
+  .transport-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .t-left,
+  .t-mid,
+  .t-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .t-btn,
+  .t-btn-xs,
+  .ab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(30, 41, 59, 0.72);
+    color: #f1f5f9;
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .play-btn {
+    background: #0ea5e9;
+    border-color: #38bdf8;
+    color: #ffffff;
+  }
+
+  .ab-btn.active {
+    background: rgba(250, 204, 21, 0.25);
+    border-color: #facc15;
+    color: #fef08a;
+  }
+
+  .time-readout {
+    font-size: 12px;
+    color: #cbd5e1;
+  }
+
+  .speed-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .speed-select {
+    background: rgba(30, 41, 59, 0.85);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 6px;
+    padding: 3px 5px;
+    font-size: 12px;
+  }
+
+  .vol-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .vol-group input {
+    width: 68px;
+  }
+
+  /* Right Study Sidebar */
+  .study-sidebar {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-radius: 14px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .side-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .side-tab {
+    padding: 9px 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .side-tab.active {
+    color: var(--brand-primary);
+    box-shadow: inset 0 -2px 0 var(--brand-primary);
+  }
+
+  .side-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .whisper-box {
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .wb-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+
+  .wb-controls,
+  .wb-btns,
+  .sub-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wb-controls select,
+  .enhance-panel select {
+    padding: 4px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .chk-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .pro-badge-btn {
+    border: none;
+    border-radius: 999px;
+    padding: 2px 8px;
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .cue-list,
+  .vocab-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cue-row {
+    display: flex;
+    gap: 8px;
+    text-align: left;
+    padding: 7px 8px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .cue-row.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .cue-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .cue-p {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+
+  .cue-s {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+
+  .vocab-card {
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+  }
+
+  .vocab-card.mastered {
+    opacity: 0.65;
+  }
+
+  .vc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .vc-ph {
+    font-size: 11px;
+    color: var(--brand-primary);
+    margin-left: 5px;
+  }
+
+  .vc-ops {
+    display: flex;
+    gap: 4px;
+  }
+
+  .vc-mean {
+    margin: 5px 0 3px;
+    font-size: 12px;
+  }
+
+  .vc-ctx {
+    margin: 0 0 5px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .vc-jump {
+    border: none;
+    background: transparent;
+    color: var(--brand-primary);
+    font-size: 11px;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .panel-section {
+    padding: 10px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .panel-section h4 {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .preset-chips,
+  .embedded-tracks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .mini-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+    width: 100%;
+  }
+
+  .mini-chip {
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .mini-chip.active {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #ffffff;
+  }
+
+  .slider-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .chk-row {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  /* Poster Wall */
+  .posters-view {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .posters-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .filter-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .poster-search-box {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .poster-search-box input {
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+    width: 210px;
+  }
+
+  .poster-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+    gap: 14px;
+    padding-bottom: 16px;
+  }
+
+  .poster-card {
+    display: flex;
+    flex-direction: column;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    padding: 0;
+    text-align: left;
+    cursor: pointer;
+    transition: transform 0.15s, border-color 0.15s;
+  }
+
+  .poster-card:hover {
+    transform: translateY(-3px);
+    border-color: var(--brand-primary);
+  }
+
+  .poster-art {
+    position: relative;
+    aspect-ratio: 2 / 3;
+    background: #0f172a;
+    overflow: hidden;
+  }
+
+  .poster-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .poster-fallback {
+    width: 100%;
+    height: 100%;
+    padding: 14px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 8px;
+    background: linear-gradient(145deg, #1e293b, #0f172a);
+    color: #e2e8f0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .poster-fallback.music {
+    background: linear-gradient(145deg, #312e81, #0f172a);
+  }
+
+  .poster-fallback.course {
+    background: linear-gradient(145deg, #0c4a6e, #0f172a);
+  }
+
+  .poster-badges {
+    position: absolute;
+    top: 7px;
+    left: 7px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .pb {
+    font-size: 10px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: rgba(2, 6, 23, 0.78);
+    color: #f8fafc;
+    font-weight: 700;
+  }
+
+  .pb.gold {
+    background: rgba(217, 119, 6, 0.9);
+  }
+
+  .pb.sub {
+    background: rgba(14, 165, 233, 0.88);
+  }
+
+  .poster-rating {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(2, 6, 23, 0.82);
+    color: #facc15;
+  }
+
+  .poster-progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 4px;
+    background: rgba(255, 255, 255, 0.25);
+  }
+
+  .poster-progress > div {
+    height: 100%;
+    background: #38bdf8;
+  }
+
+  .poster-meta {
+    padding: 8px 10px;
+  }
+
+  .poster-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .poster-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+
+  /* Cloud / NAS Sources */
+  .sources-view {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 14px;
+  }
+
+  .sources-left,
+  .sources-right {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .sources-left h3,
+  .sources-right h3 {
+    margin: 0;
+    font-size: 14px;
+  }
+
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .preset-card {
+    text-align: left;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .preset-card.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+  }
+
+  .pc-cat {
+    font-size: 10px;
+    color: var(--brand-primary);
+    font-weight: 700;
+    margin-bottom: 3px;
+  }
+
+  .preset-card strong {
+    display: block;
+    font-size: 12px;
+    margin-bottom: 4px;
+  }
+
+  .preset-card p {
+    margin: 0;
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+  }
+
+  .source-form,
+  .saved-source-card,
+  .browser-box,
+  .engine-card {
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .source-form h4 {
+    margin: 0 0 10px;
+    font-size: 13px;
+  }
+
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .form-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .form-grid label.full-span {
+    grid-column: 1 / -1;
+  }
+
+  .form-grid input,
+  .form-grid select {
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .input-with-btn {
+    display: flex;
+    gap: 6px;
+  }
+
+  .input-with-btn input {
+    flex: 1;
+  }
+
+  .test-msg {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .form-actions {
+    margin-top: 10px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .saved-source-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .ssc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .ssc-ep {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin: 5px 0 8px;
+    word-break: break-all;
+  }
+
+  .ssc-btns {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .bb-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+
+  .bb-list {
+    max-height: 260px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: none;
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    font-size: 12px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .bb-name {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bb-size {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  /* Engines View */
+  .engines-view {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .ec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+
+  .ec-head h3 {
+    margin: 0 0 4px;
+    font-size: 15px;
+  }
+
+  .ec-head p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .engine-pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .engine-pill.ready {
+    background: rgba(16, 185, 129, 0.16);
+    color: #10b981;
+  }
+
+  .ec-path {
+    margin: 8px 0;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: var(--bg-surface-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .ec-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+
+  .dl-bar {
+    position: relative;
+    margin-top: 10px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    overflow: hidden;
+    font-size: 11px;
+  }
+
+  .dl-bar-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--brand-soft);
+    pointer-events: none;
+  }
+
+  .dl-bar span {
+    position: relative;
+    z-index: 1;
+  }
+
+  .model-list {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .model-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid transparent;
+  }
+
+  .model-row.active {
+    border-color: var(--brand-primary);
+  }
+
+  .mr-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .mr-info strong {
+    font-size: 13px;
+  }
+
+  .mr-info span {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .mr-ops {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .active-tag {
+    font-size: 11px;
+    font-weight: 700;
+    color: #10b981;
+  }
+
+  /* Shared Buttons */
+  .btn-primary,
+  .btn-primary-sm,
+  .btn-primary-xs {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: none;
+    border-radius: 8px;
+    background: var(--brand-primary);
+    color: #ffffff;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn-primary { padding: 8px 16px; font-size: 13px; }
+  .btn-primary-sm { padding: 6px 12px; font-size: 12px; }
+  .btn-primary-xs { padding: 4px 9px; font-size: 11px; }
+
+  .btn-ghost,
+  .btn-ghost-sm,
+  .btn-ghost-xs,
+  .btn-danger-xs {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .btn-ghost { padding: 8px 16px; font-size: 13px; }
+  .btn-ghost-sm { padding: 6px 12px; font-size: 12px; }
+  .btn-ghost-xs { padding: 4px 9px; font-size: 11px; }
+  .btn-danger-xs {
+    padding: 4px 9px;
+    font-size: 11px;
+    border-color: rgba(239, 68, 68, 0.45);
+    background: rgba(239, 68, 68, 0.14);
+    color: #ef4444;
+  }
+
+  .mini-icon-btn {
+    border: none;
+    background: transparent;
+    color: inherit;
+    padding: 3px;
+    border-radius: 5px;
+    cursor: pointer;
+  }
+
+  .muted-empty {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.6;
+    text-align: center;
+    padding: 16px 8px;
+  }
+
+  @media (max-width: 980px) {
+    .player-shell.with-side,
+    .sources-view {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

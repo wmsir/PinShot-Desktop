@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.10.3';
+export const APP_VERSION = '1.12.0';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -769,7 +769,10 @@ export type ProFeatureKey =
   | 'offline_ocr'
   | 'screen_record'
   | 'cloud_upload'
-  | 'guide_export';
+  | 'guide_export'
+  | 'ai_subtitle_study'
+  | 'media_poster_wall'
+  | 'pro_video_enhance';
 
 export type EntitlementTier = 'free' | 'pro_trial' | 'pro_yearly' | 'pro_lifetime';
 
@@ -1053,6 +1056,37 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
     proText: '完整支持',
     isFree: false,
     proFeatureKey: 'guide_export',
+  },
+  {
+    featureId: 'universal_media_playback',
+    label: '全格式音视频播放、基础外挂字幕与手势调速 / 逐帧预览',
+    freeText: '永久免费',
+    proText: '永久免费',
+    isFree: true,
+  },
+  {
+    featureId: 'ai_subtitle_study',
+    label: '离线 Whisper 实时双语字幕、A-B 精听复读与划词查译生词本',
+    freeText: '—',
+    proText: '完整支持（含 Anki 导出）',
+    isFree: false,
+    proFeatureKey: 'ai_subtitle_study',
+  },
+  {
+    featureId: 'media_poster_wall',
+    label: '云盘 / NAS 刮削海报墙（WebDAV / SMB / Emby / Jellyfin / 网盘）',
+    freeText: '—',
+    proText: '自动匹配封面、NFO 与外挂字幕',
+    isFree: false,
+    proFeatureKey: 'media_poster_wall',
+  },
+  {
+    featureId: 'pro_video_enhance',
+    label: '轻量 GPU 画质增强（锐化 / 降噪 / HDR 映射）与外挂字体深度渲染',
+    freeText: '—',
+    proText: '完整支持',
+    isFree: false,
+    proFeatureKey: 'pro_video_enhance',
   },
 ];
 
@@ -2122,4 +2156,285 @@ export interface PhotoEditorSession {
   siblings: PhotoSiblingEntry[];
   currentSiblingIndex: number;
   openedAt: number;
+}
+
+// ============================================================================
+// v1.12.0 Universal Video/Audio Player, Offline Whisper AI Bilingual Subtitles,
+// Cloud Drive / NAS Poster Wall & Pro GPU Video Enhancement DTOs
+// ============================================================================
+
+export const ALL_PLAYABLE_MEDIA_EXTENSIONS: readonly string[] = [
+  // Video
+  'mp4', 'm4v', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'flv', 'f4v', 'rm', 'rmvb',
+  'ts', 'm2ts', 'mts', 'mpg', 'mpeg', 'vob', 'ogv', '3gp', '3g2', 'asf', 'mxf',
+  // Audio
+  'mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'wma', 'ape', 'alac',
+  'aiff', 'aif', 'ac3', 'eac3', 'dts', 'mka', 'wv', 'dsf', 'dff', 'amr', 'caf',
+];
+
+export const ALL_SUBTITLE_FILE_EXTENSIONS: readonly string[] = [
+  'srt', 'vtt', 'ass', 'ssa', 'lrc', 'sub', 'sbv', 'ttml',
+];
+
+export const ALL_FONT_FILE_EXTENSIONS: readonly string[] = [
+  'ttf', 'otf', 'woff', 'woff2', 'ttc',
+];
+
+export type MediaAssetKind = 'video' | 'audio' | 'subtitle' | 'font' | 'image' | 'unknown';
+export type PlaybackStrategy = 'direct_native' | 'ffmpeg_remux' | 'ffmpeg_transcode';
+export type ScrapedMediaType = 'movie' | 'tv_episode' | 'course' | 'music' | 'video';
+export type MediaSourceKind =
+  | 'local_folder'
+  | 'web_dav'
+  | 'smb'
+  | 'emby'
+  | 'jellyfin'
+  | 'cloud_alist'
+  | 'aliyun_drive'
+  | 'one_drive';
+
+export interface ProbedAudioTrack {
+  streamIndex: number;
+  audioOrdinal: number;
+  codec: string;
+  language: string;
+  title: string;
+  channels: number;
+  sampleRate: number;
+}
+
+export interface ProbedEmbeddedSubtitle {
+  streamIndex: number;
+  subOrdinal: number;
+  codec: string;
+  language: string;
+  title: string;
+  isTextBased: boolean;
+}
+
+export interface MediaSidecarTrack {
+  id: string;
+  label: string;
+  language: string;
+  format: string;
+  pathOrUrl: string;
+  isRemote: boolean;
+  sourceId: string;
+}
+
+export interface RegisteredFontAsset {
+  id: string;
+  familyName: string;
+  fileName: string;
+  fontUrl: string;
+}
+
+export interface MediaPlayerSession {
+  sessionId: string;
+  ticketId: string;
+  posterItemId: string;
+  title: string;
+  fileName: string;
+  extension: string;
+  assetKind: MediaAssetKind;
+  sourceKind: MediaSourceKind;
+  sourceId: string;
+  filePathOrUri: string;
+  streamUrl: string;
+  transcodeBaseUrl: string;
+  framePreviewBaseUrl: string;
+  coverArtUrl: string;
+  playbackStrategy: PlaybackStrategy;
+  requiresFfmpegPlugin: boolean;
+  durationMs: number;
+  width: number;
+  height: number;
+  fps: number;
+  videoCodec: string;
+  audioCodec: string;
+  bitrateBps: number;
+  titleTag: string;
+  artistTag: string;
+  albumTag: string;
+  resumePositionMs: number;
+  audioTracks: ProbedAudioTrack[];
+  embeddedSubtitles: ProbedEmbeddedSubtitle[];
+  sidecarSubtitles: MediaSidecarTrack[];
+  registeredFonts: RegisteredFontAsset[];
+}
+
+export interface SubtitleStyleMeta {
+  name: string;
+  fontName: string;
+  fontSize: number;
+  primaryColor: string;
+  outlineColor: string;
+  alignment: number;
+  marginV: number;
+  bold: boolean;
+  italic: boolean;
+}
+
+export interface BilingualSubtitleCue {
+  id: string;
+  startMs: number;
+  endMs: number;
+  primaryText: string;
+  secondaryText: string;
+  styleName: string;
+  alignment: number;
+  speaker: string;
+}
+
+export interface ParsedSubtitleDocument {
+  format: string;
+  styles: SubtitleStyleMeta[];
+  cues: BilingualSubtitleCue[];
+  referencedFonts: string[];
+}
+
+export interface WordLookupResult {
+  query: string;
+  lemma: string;
+  phonetic: string;
+  pos: string;
+  meaningZh: string;
+  exampleEn: string;
+  source: string;
+  found: boolean;
+}
+
+export interface VocabCardItem {
+  id: string;
+  word: string;
+  lemma: string;
+  phonetic: string;
+  pos: string;
+  meaningZh: string;
+  contextSentence: string;
+  contextTranslation: string;
+  mediaTitle: string;
+  mediaPath: string;
+  timestampMs: number;
+  createdAt: number;
+  reviewCount: number;
+  mastered: boolean;
+}
+
+export interface MediaSourceConfig {
+  id: string;
+  name: string;
+  kind: MediaSourceKind;
+  presetId: string;
+  endpoint: string;
+  rootPath: string;
+  username: string;
+  hasSecret: boolean;
+  tmdbApiKeyConfigured: boolean;
+  autoScrape: boolean;
+  enabled: boolean;
+  lastScannedAt: number;
+  itemCount: number;
+}
+
+export interface MediaSourcePreset {
+  id: string;
+  name: string;
+  kind: MediaSourceKind;
+  category: string;
+  endpointPlaceholder: string;
+  rootPathDefault: string;
+  accountLabel: string;
+  secretLabel: string;
+  hint: string;
+}
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  sizeBytes: number;
+  contentType: string;
+  assetKind: MediaAssetKind;
+  lastModified: string;
+}
+
+export interface MediaPosterItem {
+  id: string;
+  sourceId: string;
+  sourceKind: MediaSourceKind;
+  title: string;
+  originalTitle: string;
+  mediaType: ScrapedMediaType;
+  assetKind: MediaAssetKind;
+  year: number | null;
+  season: number | null;
+  episode: number | null;
+  rating: number | null;
+  overview: string;
+  genres: string[];
+  filePathOrUri: string;
+  fileName: string;
+  extension: string;
+  sizeBytes: number;
+  durationMs: number;
+  resolution: string;
+  videoCodecTag: string;
+  audioTag: string;
+  hdrTag: string;
+  posterUrl: string;
+  backdropUrl: string;
+  tmdbId: string;
+  embyItemId: string;
+  sidecarSubtitles: MediaSidecarTrack[];
+  sidecarFonts: string[];
+  resumePositionMs: number;
+  lastPlayedAt: number;
+  addedAt: number;
+}
+
+export interface WhisperModelSpec {
+  id: string;
+  label: string;
+  filename: string;
+  sizeMb: number;
+  recommendedFor: string;
+  downloadUrl: string;
+  mirrorUrl: string;
+  installed: boolean;
+  localPath: string;
+  actualSizeBytes: number;
+}
+
+export interface WhisperDetectedCandidate {
+  path: string;
+  source: string;
+}
+
+export interface WhisperEngineStatus {
+  binaryInstalled: boolean;
+  binaryPath: string;
+  sourceKind: string;
+  activeModelId: string;
+  activeModelPath: string;
+  detectedBinaries: WhisperDetectedCandidate[];
+  models: WhisperModelSpec[];
+}
+
+export interface WhisperChunkEventPayload {
+  sessionId: string;
+  chunkIndex: number;
+  chunkOffsetMs: number;
+  progressPct: number;
+  finished: boolean;
+  cues: BilingualSubtitleCue[];
+  message: string;
+}
+
+export interface WhisperDownloadProgressPayload {
+  modelId: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  status: string;
 }

@@ -1,4 +1,4 @@
-# 瞬贴 PinShot 桌面版 (`v1.10.3`) — Windows / macOS 原生截图、置顶贴图、全格式照片编辑、全文搜字、图床直传、操作手册与演播室多轨录屏工作台
+# 瞬贴 PinShot (`v1.12.0`) — PC（Windows / macOS）与 Android 移动端：全能影音、离线 AI 双语字幕精听、云盘/NAS 刮削海报墙、原生截图与演播室录屏工作台
 
 **瞬贴 PinShot** 桌面版是一款专为 **Windows 10/11 (x64)** 与 **macOS 12+ (Apple Silicon / Intel)** 打造的高性能原生视觉效率工具，采用 **Rust + Tauri v2 + Svelte 5 + 120fps High-DPI Canvas2D** 轻量化架构，由 **fwpt.cn** 开发与维护（产品主页：[fwpt.cn/pinshot.html](https://fwpt.cn/pinshot.html)，隐私政策：[fwpt.cn/pinshot-privacy.html](https://fwpt.cn/pinshot-privacy.html)，用户协议：[fwpt.cn/pinshot-terms.html](https://fwpt.cn/pinshot-terms.html)，客服与退款协助：`admin@fwpt.cn`）。
 
@@ -25,6 +25,10 @@
 | **1,000 条历史与截图全文搜字** | 本地最多保存 1,000 条截图历史，专业版后台自动静默建立离线文字索引，支持按截图画面中的任意中英文关键词全文搜索、命中片段高亮及一键批量补建索引 | 免费按标题搜索 / Pro 全文搜图里的字 |
 | **个人图床一键上传 · 自动复制 Markdown** | 支持自有 WebDAV、S3 兼容对象存储（阿里云 OSS / 腾讯云 COS / Cloudflare R2 / AWS S3 / MinIO）及自定义 HTTP 图床，凭据严格存入系统钥匙串（不落明文配置文件），支持截图后自动上传并复制 Markdown / HTML / 纯链接 | Pro 专业版 |
 | **多图一键生成图文操作手册** | 从历史截图勾选 1–50 张按序编排步骤标题与操作说明，一键导出单文件高清 HTML 指南、Markdown 图文手册（支持本地资源目录或图床外链）或 A4 分页 PDF | Pro 专业版 |
+| **全格式视频/音频播放 & PotPlayer 式极客操控（v1.12.0）** | PC 端（HTTP 206 零拷贝直出 + 按需 FFmpeg 实时解封装流化）与 Android 端（Media3 + Jellyfin FFmpeg 扩展解码）通吃 MP4 / MKV / AVI / RMVB / FLV / WMV / TS / M2TS / HEVC 10-bit / AC3 / DTS / TrueHD / MP3 / FLAC / APE / WAV / WMA / OGG / Opus / ALAC / DSD；支持 `0.1×–16×` 精细手势/滚轮调速、长按 `2×` 极速、`-1F/+1F` 逐帧步进与进度条悬浮抽帧预览、左右手势调亮度/200%音量、外挂基础 SRT/VTT/ASS/LRC 字幕 | 永久免费 |
+| **离线 AI 双语字幕 & 精听生词本（v1.12.0）** | 按需下载 `whisper.cpp` 与 5 档 GGML 量化模型（支持国内镜像）实现本地分段实时转录，结合已有翻译配置（本地 Ollama / OpenAI / DeepSeek / 通义千问 / DeepL）生成双语字幕；支持 A-B 复读、单句循环与跟读停顿、字幕英文单词即点即查（内置离线英汉核心词库 + 词形还原 + 朗读 + AI 语境释义）与生词本 Anki TSV / Markdown 一键导出 | Pro 专业版 |
+| **云盘 / NAS 刮削海报墙（v1.12.0）** | 一键接入 **WebDAV（群晖/飞牛/极空间/坚果云）、SMB2/SMB3 局域网共享、Emby、Jellyfin、主流网盘（OpenList/AList 聚合夸克/阿里/百度/115/天翼、阿里云盘、OneDrive）与本地片库**，自动识别电影/剧集 `S01E02`/网课/无损音乐，自动匹配 NFO / TMDB 海报简介、同目录双语字幕与外挂字体 | Pro 专业版 |
+| **轻量画质增强 & 外挂字体渲染（v1.12.0）** | PC 端原生 WebGL2 GLSL ES 3.00 实时着色器（CAS 锐化、轻度降噪、HDR→SDR 色调映射、Gamma/对比度/饱和度、分屏原画对比）；Android 端 GPU `RenderEffect` 预设（原画/网课超清/影院鲜明/暗部夜视）与 `Equalizer` / `LoudnessEnhancer` 音效；支持外挂 `.ttf/.otf/.woff2` 字体渲染 ASS/SRT 字幕 | Pro 专业版 |
 
 ## 授权说明与多端账号同步
 
@@ -46,9 +50,10 @@ pinshot-desktop/
 │   ├── pinshot-platform/              # OS 原生层：xcap 多屏窗口树、WinRT/Vision 0 MB OCR、arboard 剪贴板、keyring 凭据库、enigo 自动滚动
 │   └── pinshot-media/                 # 零 FFmpeg 原生硬件录屏/转码/抽帧引擎（Media Foundation / AVFoundation）+ 可选 SHA-256 校验 FFmpeg 插件管理
 ├── src-tauri/                         # Tauri v2 多窗口宿主、系统托盘、全局热键、pinshot:// 二进制零拷贝协议、多平台打包配置与品牌图标
-├── ui/                                # Svelte 5 (Runes) + TypeScript + Vite 6 + 120fps Canvas2D 前端与 Vitest 单测
+├── ui/                                # Svelte 5 (Runes) + TypeScript + Vite 6 + 120fps Canvas2D + WebGL2 影院播放前端与 Vitest 单测
+├── android/                           # Android 原生移动端（Kotlin + Jetpack Compose + Media3 + Jellyfin FFmpeg + jcifs-ng SMB2/3）
 ├── server/                            # 零依赖 Node.js Ed25519 商业授权与设备绑定/解绑服务（兼容离线签名验签）
-├── scripts/                           # 零依赖静态合规校验脚本
+├── scripts/                           # 零依赖静态合规校验脚本（桌面端 + Android 端）
 ├── docs/                              # 跨平台架构说明与签名/公证发布手册
 └── .github/workflows/                 # 云端 CI（Ubuntu + Windows + macOS 矩阵测试与 Clippy）与多平台安装包发布
 ```

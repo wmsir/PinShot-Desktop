@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod fwpt_telemetry;
+pub mod media_stream_server;
 pub mod state;
 pub mod windows;
 
@@ -1415,6 +1416,30 @@ fn extract_first_photo_arg(args: &[String], cwd: Option<&str>) -> Option<String>
     None
 }
 
+/// Extracts the first supported local media (video/audio) file path from CLI arguments.
+fn extract_first_media_arg(args: &[String], cwd: Option<&str>) -> Option<String> {
+    for raw in args {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let normalized = commands::capture::normalize_local_image_path(trimmed);
+        let direct = std::path::PathBuf::from(&normalized);
+        if direct.is_file() && pinshot_core::is_playable_media_path(&normalized) {
+            return Some(direct.to_string_lossy().into_owned());
+        }
+        if let Some(base) = cwd.filter(|s| !s.trim().is_empty()) {
+            let joined = std::path::Path::new(base).join(&normalized);
+            if joined.is_file()
+                && pinshot_core::is_playable_media_path(&joined.to_string_lossy())
+            {
+                return Some(joined.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1427,6 +1452,18 @@ pub fn run() {
                     let _ =
                         commands::photo::open_photo_file_in_editor_internal(&app_open, photo_path)
                             .await;
+                });
+                return;
+            }
+            if let Some(media_path) = extract_first_media_arg(&cli_args, Some(&cwd)) {
+                let app_open = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = commands::media_player::open_local_media_in_player_internal(
+                        &app_open,
+                        media_path,
+                        true,
+                    )
+                    .await;
                 });
                 return;
             }
@@ -1553,6 +1590,17 @@ pub fn run() {
                         let _ = commands::photo::open_photo_file_in_editor_internal(
                             &app_open,
                             photo_path,
+                        )
+                        .await;
+                    });
+                } else if let Some(media_path) = extract_first_media_arg(&startup_args, None) {
+                    let app_open = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                        let _ = commands::media_player::open_local_media_in_player_internal(
+                            &app_open,
+                            media_path,
+                            true,
                         )
                         .await;
                     });
@@ -1920,6 +1968,40 @@ pub fn run() {
             commands::media::enable_system_ffmpeg,
             commands::media::install_ffmpeg_plugin,
             commands::media::uninstall_ffmpeg_plugin,
+            // Universal Media Player, Offline Whisper AI Bilingual Subtitles & Cloud/NAS Poster Wall
+            commands::media_player::open_media_file_in_player,
+            commands::media_player::open_poster_item_in_player,
+            commands::media_player::get_active_media_player_session,
+            commands::media_player::open_media_player_popout,
+            commands::media_player::close_media_player_window,
+            commands::media_player::load_subtitle_file,
+            commands::media_player::extract_embedded_media_subtitle,
+            commands::media_player::register_external_font_file,
+            commands::media_player::save_media_playback_progress,
+            commands::media_player::get_whisper_engine_status,
+            commands::media_player::enable_whisper_binary,
+            commands::media_player::set_active_whisper_model,
+            commands::media_player::delete_whisper_model,
+            commands::media_player::download_whisper_model,
+            commands::media_player::start_whisper_realtime_transcribe,
+            commands::media_player::cancel_whisper_transcribe,
+            commands::media_player::translate_subtitle_cues,
+            commands::media_player::lookup_study_word,
+            commands::media_player::list_vocab_cards,
+            commands::media_player::save_vocab_card,
+            commands::media_player::delete_vocab_card,
+            commands::media_player::toggle_vocab_mastered,
+            commands::media_player::export_vocab_cards,
+            commands::media_player::export_bilingual_subtitle_file,
+            commands::media_player::get_media_source_presets,
+            commands::media_player::list_media_sources,
+            commands::media_player::save_media_source,
+            commands::media_player::delete_media_source,
+            commands::media_player::test_media_source_connection,
+            commands::media_player::browse_media_source_dir,
+            commands::media_player::list_poster_wall_items,
+            commands::media_player::scrape_media_source_library,
+            commands::media_player::check_media_pro_feature,
             // Tools (Dual-Engine Offline OCR, Smart Redact, Offline QR, Beautify, History & Multi-Stitch)
             commands::tools::run_ocr_on_frame,
             commands::tools::run_ocr_on_png,
@@ -2073,6 +2155,21 @@ pub fn run() {
                                 let _ = commands::photo::open_photo_file_in_editor_internal(
                                     &app_open,
                                     path_str,
+                                )
+                                .await;
+                            });
+                            break;
+                        }
+                        if path.is_file()
+                            && pinshot_core::is_playable_media_path(&path.to_string_lossy())
+                        {
+                            let app_open = app.clone();
+                            let path_str = path.to_string_lossy().into_owned();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = commands::media_player::open_local_media_in_player_internal(
+                                    &app_open,
+                                    path_str,
+                                    true,
                                 )
                                 .await;
                             });

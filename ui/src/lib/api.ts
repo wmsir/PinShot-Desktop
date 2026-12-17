@@ -11,6 +11,9 @@ import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plug
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
   APP_VERSION,
+  ALL_FONT_FILE_EXTENSIONS,
+  ALL_PLAYABLE_MEDIA_EXTENSIONS,
+  ALL_SUBTITLE_FILE_EXTENSIONS,
   DEFAULT_PIN_GROUP_ID,
   FEATURE_TIER_MATRIX,
   LANDING_PAGE_URL,
@@ -107,6 +110,17 @@ import {
   type VideoSegmentRequest,
   type VideoTranscodeProfile,
   type VideoTrimSpeedRequest,
+  type BilingualSubtitleCue,
+  type MediaPlayerSession,
+  type MediaPosterItem,
+  type MediaSourceConfig,
+  type MediaSourcePreset,
+  type ParsedSubtitleDocument,
+  type RegisteredFontAsset,
+  type RemoteDirEntry,
+  type VocabCardItem,
+  type WhisperEngineStatus,
+  type WordLookupResult,
 } from './types';
 
 export interface CaptureActionResponse {
@@ -2489,4 +2503,306 @@ export async function broadcastLocaleChanged(locale: string): Promise<void> {
   } catch {
     // Ignore when running outside full Tauri event bus
   }
+}
+
+// ============================================================================
+// v1.12.0 Universal Media Player, Offline Whisper AI Subtitles & Poster Wall
+// ============================================================================
+
+export async function pickLocalMediaFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    title: '选择视频或音频文件（全格式支持）',
+    filters: [
+      {
+        name: '全部视频与音频格式',
+        extensions: [...ALL_PLAYABLE_MEDIA_EXTENSIONS],
+      },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function pickLocalSubtitleFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    title: '选择外挂字幕文件（SRT / ASS / VTT / LRC）',
+    filters: [
+      { name: '字幕与歌词文件', extensions: [...ALL_SUBTITLE_FILE_EXTENSIONS] },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function pickLocalFontFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    title: '选择外挂字幕字体（TTF / OTF / WOFF2）',
+    filters: [
+      { name: '字体文件', extensions: [...ALL_FONT_FILE_EXTENSIONS] },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function pickSaveExportFilePath(
+  title: string,
+  defaultName: string,
+  filterName: string,
+  extensions: string[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await saveFileDialog({
+    title,
+    defaultPath: defaultName,
+    filters: [{ name: filterName, extensions }],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function openMediaFileInPlayer(
+  path: string,
+  openWindow = false
+): Promise<MediaPlayerSession> {
+  return invoke<MediaPlayerSession>('open_media_file_in_player', { path, openWindow });
+}
+
+export async function openPosterItemInPlayer(
+  itemId: string,
+  openWindow = false
+): Promise<MediaPlayerSession> {
+  return invoke<MediaPlayerSession>('open_poster_item_in_player', { itemId, openWindow });
+}
+
+export async function getActiveMediaPlayerSession(): Promise<MediaPlayerSession | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<MediaPlayerSession | null>('get_active_media_player_session');
+}
+
+export async function openMediaPlayerPopout(): Promise<void> {
+  await invoke<void>('open_media_player_popout');
+}
+
+export async function closeMediaPlayerWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_media_player_window');
+}
+
+export async function loadSubtitleFile(
+  pathOrUrl: string,
+  sourceId?: string,
+  isRemote = false
+): Promise<ParsedSubtitleDocument> {
+  return invoke<ParsedSubtitleDocument>('load_subtitle_file', {
+    pathOrUrl,
+    sourceId: sourceId ?? null,
+    isRemote,
+  });
+}
+
+export async function extractEmbeddedMediaSubtitle(
+  ticketId: string,
+  subOrdinal: number,
+  preferredFormat = 'srt'
+): Promise<ParsedSubtitleDocument> {
+  return invoke<ParsedSubtitleDocument>('extract_embedded_media_subtitle', {
+    ticketId,
+    subOrdinal,
+    preferredFormat,
+  });
+}
+
+export async function registerExternalFontFile(path: string): Promise<RegisteredFontAsset> {
+  return invoke<RegisteredFontAsset>('register_external_font_file', { path });
+}
+
+export async function saveMediaPlaybackProgress(
+  itemId: string,
+  positionMs: number,
+  durationMs: number
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('save_media_playback_progress', { itemId, positionMs, durationMs });
+}
+
+export async function getWhisperEngineStatus(): Promise<WhisperEngineStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      binaryInstalled: false,
+      binaryPath: '',
+      sourceKind: 'none',
+      activeModelId: 'base',
+      activeModelPath: '',
+      detectedBinaries: [],
+      models: [],
+    };
+  }
+  return invoke<WhisperEngineStatus>('get_whisper_engine_status');
+}
+
+export async function enableWhisperBinary(binaryPath: string): Promise<WhisperEngineStatus> {
+  return invoke<WhisperEngineStatus>('enable_whisper_binary', { binaryPath });
+}
+
+export async function setActiveWhisperModel(modelId: string): Promise<WhisperEngineStatus> {
+  return invoke<WhisperEngineStatus>('set_active_whisper_model', { modelId });
+}
+
+export async function deleteWhisperModel(modelId: string): Promise<WhisperEngineStatus> {
+  return invoke<WhisperEngineStatus>('delete_whisper_model', { modelId });
+}
+
+export async function downloadWhisperModel(
+  modelId: string,
+  useMirror = true
+): Promise<WhisperEngineStatus> {
+  return invoke<WhisperEngineStatus>('download_whisper_model', { modelId, useMirror });
+}
+
+export async function startWhisperRealtimeTranscribe(params: {
+  ticketId: string;
+  sessionId: string;
+  language?: string;
+  startSec?: number;
+  durationTotalSec?: number;
+  chunkSec?: number;
+  autoTranslate?: boolean;
+  targetLang?: string;
+}): Promise<void> {
+  await invoke<void>('start_whisper_realtime_transcribe', params);
+}
+
+export async function cancelWhisperTranscribe(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('cancel_whisper_transcribe');
+}
+
+export async function translateSubtitleCues(
+  cues: BilingualSubtitleCue[],
+  targetLang = 'zh-CN'
+): Promise<BilingualSubtitleCue[]> {
+  return invoke<BilingualSubtitleCue[]>('translate_subtitle_cues', { cues, targetLang });
+}
+
+export async function lookupStudyWord(
+  word: string,
+  contextSentence?: string,
+  useAiContext = false
+): Promise<WordLookupResult> {
+  return invoke<WordLookupResult>('lookup_study_word', {
+    word,
+    contextSentence: contextSentence ?? null,
+    useAiContext,
+  });
+}
+
+export async function listVocabCards(): Promise<VocabCardItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<VocabCardItem[]>('list_vocab_cards');
+}
+
+export async function saveVocabCard(card: VocabCardItem): Promise<VocabCardItem[]> {
+  return invoke<VocabCardItem[]>('save_vocab_card', { card });
+}
+
+export async function deleteVocabCard(cardId: string): Promise<VocabCardItem[]> {
+  return invoke<VocabCardItem[]>('delete_vocab_card', { cardId });
+}
+
+export async function toggleVocabMastered(cardId: string): Promise<VocabCardItem[]> {
+  return invoke<VocabCardItem[]>('toggle_vocab_mastered', { cardId });
+}
+
+export async function exportVocabCards(
+  format: 'anki' | 'markdown',
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('export_vocab_cards', { format, targetPath });
+}
+
+export async function exportBilingualSubtitleFile(
+  cues: BilingualSubtitleCue[],
+  format: 'srt' | 'ass',
+  fontName: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('export_bilingual_subtitle_file', {
+    cues,
+    format,
+    fontName,
+    targetPath,
+  });
+}
+
+export async function getMediaSourcePresets(): Promise<MediaSourcePreset[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MediaSourcePreset[]>('get_media_source_presets');
+}
+
+export async function listMediaSources(): Promise<MediaSourceConfig[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MediaSourceConfig[]>('list_media_sources');
+}
+
+export async function saveMediaSource(
+  config: MediaSourceConfig,
+  secret?: string,
+  clearSecret = false
+): Promise<MediaSourceConfig[]> {
+  return invoke<MediaSourceConfig[]>('save_media_source', {
+    config,
+    secret: secret ?? null,
+    clearSecret,
+  });
+}
+
+export async function deleteMediaSource(sourceId: string): Promise<MediaSourceConfig[]> {
+  return invoke<MediaSourceConfig[]>('delete_media_source', { sourceId });
+}
+
+export async function testMediaSourceConnection(
+  config: MediaSourceConfig,
+  secretOverride?: string
+): Promise<string> {
+  return invoke<string>('test_media_source_connection', {
+    config,
+    secretOverride: secretOverride ?? null,
+  });
+}
+
+export async function browseMediaSourceDir(
+  sourceId: string,
+  subPath?: string
+): Promise<RemoteDirEntry[]> {
+  return invoke<RemoteDirEntry[]>('browse_media_source_dir', {
+    sourceId,
+    subPath: subPath ?? null,
+  });
+}
+
+export async function listPosterWallItems(): Promise<MediaPosterItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<MediaPosterItem[]>('list_poster_wall_items');
+}
+
+export async function scrapeMediaSourceLibrary(
+  sourceId: string,
+  tmdbApiKey?: string
+): Promise<MediaPosterItem[]> {
+  return invoke<MediaPosterItem[]>('scrape_media_source_library', {
+    sourceId,
+    tmdbApiKey: tmdbApiKey ?? null,
+  });
+}
+
+export async function checkMediaProFeature(
+  feature: ProFeatureKey,
+  label?: string
+): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('check_media_pro_feature', { feature, label: label ?? null });
 }

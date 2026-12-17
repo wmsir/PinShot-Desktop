@@ -99,6 +99,18 @@
       title: '多图一键生成图文操作手册（HTML / Markdown / PDF）',
       value: '将多张操作截图编排为带步骤编号、说明与目录的高清操作指南，一键导出单文件 HTML、Markdown 或分页 PDF。',
     },
+    ai_subtitle_study: {
+      title: '离线 Whisper AI 双语字幕与英语精听工作台',
+      value: '本地 Whisper 实时转录生肉视频/网课并生成双语字幕，支持 A-B 句级复读、盲听遮罩、划词秒查释义与 Anki 生词本导出。',
+    },
+    media_poster_wall: {
+      title: '云盘 / NAS 刮削海报墙（WebDAV / SMB / Emby / Jellyfin / 网盘）',
+      value: '聚合本地与远端 NAS、Emby、Jellyfin 及主流网盘片源，自动匹配高清封面、NFO 简介、评分与同目录外挂字幕。',
+    },
+    pro_video_enhance: {
+      title: '轻量 GPU 画质增强与外挂字体深度渲染',
+      value: '实时开启 CAS 锐化、轻量降噪、HDR 色调映射、暗部提亮分屏对比，以及 ASS/SRT 外挂字体精准渲染。',
+    },
   };
 
   onMount(() => {

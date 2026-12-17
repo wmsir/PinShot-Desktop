@@ -8,12 +8,12 @@ use pinshot_core::{
     AppSettings, CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, CaptureSessionData,
     ClipboardEntry, ClipboardItemKind, ColorSwatchItem, EntitlementStatus, EntitlementTier,
     FwptAccountProfile, GifRecordingState, HotkeyBinding, HotkeyRegistrationReport,
-    ImageExportFormat, LocalFunnelMetrics, OcrRecognizeOptions, OcrResultData, PhotoEditorSession,
-    PinGroupInfo,
+    ImageExportFormat, LocalFunnelMetrics, MediaPosterItem, MediaSourceConfig, OcrRecognizeOptions,
+    OcrResultData, PhotoEditorSession, PinGroupInfo,
     PinWindowMeta, PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData,
     RecordingConfig, RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus,
     SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord, TrialStatus,
-    VideoExportSession, CLIPBOARD_PREVIEW_CHARS,
+    VideoExportSession, VocabCardItem, CLIPBOARD_PREVIEW_CHARS,
     DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
     DEFAULT_PIN_GROUP_ID, MAX_CLIPBOARD_TEXT_CHARS, SCROLL_STATUS_BLANK, SCROLL_STATUS_MATCHED,
     SCROLL_STATUS_ROLLED_BACK, SCROLL_STATUS_STATIC,
@@ -753,6 +753,12 @@ pub struct AppState {
     pub active_qr: Mutex<Option<QrScanResultData>>,
     pub active_video_export: Mutex<Option<VideoExportSession>>,
     pub active_photo_editor: Mutex<Option<PhotoEditorSession>>,
+    pub active_media_player: Mutex<Option<crate::commands::media_player::MediaPlayerSession>>,
+    pub media_stream_server: Arc<crate::media_stream_server::MediaStreamServer>,
+    pub media_sources: Mutex<Vec<MediaSourceConfig>>,
+    pub poster_wall_items: Mutex<Vec<MediaPosterItem>>,
+    pub vocab_cards: Mutex<Vec<VocabCardItem>>,
+    pub whisper_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub active_paywall_trigger: Mutex<Option<ProFeatureKey>>,
     pub recording_state: Mutex<RecordingState>,
     pub last_recording_config: Mutex<Option<RecordingConfig>>,
@@ -904,6 +910,14 @@ impl AppState {
         };
         let funnel_metrics: LocalFunnelMetrics =
             load_json_or_default(&app_data_dir.join("funnel.json"));
+        let media_sources: Vec<MediaSourceConfig> =
+            load_json_or_default(&app_data_dir.join("media_sources.json"));
+        let poster_wall_items: Vec<MediaPosterItem> =
+            load_json_or_default(&app_data_dir.join("poster_wall.json"));
+        let vocab_cards: Vec<VocabCardItem> =
+            load_json_or_default(&app_data_dir.join("vocab_cards.json"));
+        let media_stream_server = crate::media_stream_server::MediaStreamServer::new();
+        media_stream_server.update_ffmpeg_binary(media_manager.verified_ffmpeg_binary());
 
         // Strictly avoid reading or writing OS Keyring before privacy consent is accepted.
         let (device_id, cached_yearly_last_seen) = if privacy_consent.accepted {
@@ -980,6 +994,12 @@ impl AppState {
             active_qr: Mutex::new(None),
             active_video_export: Mutex::new(None),
             active_photo_editor: Mutex::new(None),
+            active_media_player: Mutex::new(None),
+            media_stream_server,
+            media_sources: Mutex::new(media_sources),
+            poster_wall_items: Mutex::new(poster_wall_items),
+            vocab_cards: Mutex::new(vocab_cards),
+            whisper_cancel: Mutex::new(None),
             active_paywall_trigger: Mutex::new(None),
             recording_state: Mutex::new(RecordingState::default()),
             last_recording_config: Mutex::new(None),
@@ -1284,6 +1304,18 @@ impl AppState {
 
     pub fn persist_privacy_consent(&self, consent: &PrivacyConsentState) {
         save_json_atomic(&self.app_data_dir.join("privacy.json"), consent);
+    }
+
+    pub fn persist_media_sources(&self, sources: &[MediaSourceConfig]) {
+        save_json_atomic(&self.app_data_dir.join("media_sources.json"), &sources);
+    }
+
+    pub fn persist_poster_wall(&self, items: &[MediaPosterItem]) {
+        save_json_atomic(&self.app_data_dir.join("poster_wall.json"), &items);
+    }
+
+    pub fn persist_vocab_cards(&self, cards: &[VocabCardItem]) {
+        save_json_atomic(&self.app_data_dir.join("vocab_cards.json"), &cards);
     }
 
     /// Schedules `history.json` to be rewritten from the current `history` list. Cheap: the

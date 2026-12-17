@@ -2068,11 +2068,14 @@ pub async fn enable_system_ffmpeg(
 ) -> Result<FfmpegPluginStatus, String> {
     let app_bg = app.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
-        app_bg
-            .state::<AppState>()
+        let st = app_bg.state::<AppState>();
+        let out = st
             .media_manager
             .enable_system_ffmpeg(Path::new(binary_path.trim()))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        st.media_stream_server
+            .update_ffmpeg_binary(st.media_manager.verified_ffmpeg_binary());
+        Ok::<FfmpegPluginStatus, String>(out)
     })
     .await
     .map_err(|e| format!("启用系统 FFmpeg 线程异常: {e}"))??;
@@ -2107,11 +2110,14 @@ pub async fn install_ffmpeg_plugin(
 ) -> Result<FfmpegPluginStatus, String> {
     let app_bg = app.clone();
     let status = tauri::async_runtime::spawn_blocking(move || {
-        app_bg
-            .state::<AppState>()
+        let st = app_bg.state::<AppState>();
+        let out = st
             .media_manager
             .install_ffmpeg_plugin(Path::new(source_path.trim()), &expected_sha256)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        st.media_stream_server
+            .update_ffmpeg_binary(st.media_manager.verified_ffmpeg_binary());
+        Ok::<FfmpegPluginStatus, String>(out)
     })
     .await
     .map_err(|e| format!("安装 FFmpeg 插件线程异常: {e}"))??;
@@ -2127,6 +2133,7 @@ pub async fn uninstall_ffmpeg_plugin(app: AppHandle) -> Result<FfmpegPluginStatu
         st.media_manager
             .uninstall_ffmpeg_plugin()
             .map_err(|e| e.to_string())?;
+        st.media_stream_server.update_ffmpeg_binary(None);
         Ok::<FfmpegPluginStatus, String>(st.media_manager.ffmpeg_status())
     })
     .await

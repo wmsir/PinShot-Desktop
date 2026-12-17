@@ -18,7 +18,9 @@
     "teleprompter",
     "sop-bar",
     "split-dock",
-    "split-compare"
+    "split-compare",
+    "photo-editor",
+    "media-player"
   ],
   "permissions": [
     "core:default",

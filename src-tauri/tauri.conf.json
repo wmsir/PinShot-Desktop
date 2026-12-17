@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PinShot",
   "mainBinaryName": "PinShot",
-  "version": "1.10.3",
+  "version": "1.12.0",
   "identifier": "cn.fwpt.pinshot.desktop",
   "build": {
     "beforeDevCommand": {
@@ -34,7 +34,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: pinshot: http://pinshot.localhost https://pinshot.localhost asset: http://asset.localhost https://asset.localhost; font-src 'self' data:; media-src 'self' pinshot: http://pinshot.localhost https://pinshot.localhost blob: data: asset: http://asset.localhost https://asset.localhost; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost pinshot: http://pinshot.localhost https://pinshot.localhost https://fwpt.cn; object-src 'none'; base-uri 'self'; form-action 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: pinshot: http://pinshot.localhost https://pinshot.localhost asset: http://asset.localhost https://asset.localhost http://127.0.0.1:* https://image.tmdb.org; font-src 'self' data: http://127.0.0.1:*; media-src 'self' pinshot: http://pinshot.localhost https://pinshot.localhost blob: data: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost pinshot: http://pinshot.localhost https://pinshot.localhost http://127.0.0.1:* https://fwpt.cn; object-src 'none'; base-uri 'self'; form-action 'none'"
     }
   },
   "bundle": {
@@ -81,6 +81,24 @@
         "name": "PinShot Photo",
         "description": "PinShot Photo and Image File",
         "role": "Editor"
+      },
+      {
+        "ext": [
+          "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv", "f4v",
+          "rm", "rmvb", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp", "asf", "mxf"
+        ],
+        "name": "PinShot Video",
+        "description": "PinShot Universal Video File",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "mp3", "flac", "wav", "m4a", "aac", "ogg", "oga", "opus", "wma",
+          "ape", "alac", "aiff", "aif", "ac3", "eac3", "dts", "mka", "wv", "dsf", "dff", "amr"
+        ],
+        "name": "PinShot Audio",
+        "description": "PinShot Universal Audio File",
+        "role": "Viewer"
       }
     ],
     "windows": {

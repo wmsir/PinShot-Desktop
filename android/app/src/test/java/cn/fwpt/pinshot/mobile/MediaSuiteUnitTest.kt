@@ -1,0 +1,160 @@
+package cn.fwpt.pinshot.mobile
+
+import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
+import cn.fwpt.pinshot.mobile.core.MediaAssetKind
+import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
+import cn.fwpt.pinshot.mobile.core.MediaSourceClient
+import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
+import cn.fwpt.pinshot.mobile.core.MediaSourceKind
+import cn.fwpt.pinshot.mobile.core.ProFeatureKey
+import cn.fwpt.pinshot.mobile.core.ScrapedMediaType
+import cn.fwpt.pinshot.mobile.core.SubtitleStudyEngine
+import cn.fwpt.pinshot.mobile.core.TouchGestureIntent
+import cn.fwpt.pinshot.mobile.core.VocabCardItem
+import cn.fwpt.pinshot.mobile.core.WhisperAndEntitlementCore
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaSuiteUnitTest {
+
+    @Test
+    fun formatCatalogCoversAllVideoAndAudioFormats() {
+        val videos = listOf("film.mkv", "legacy.rmvb", "clip.avi", "bluray.m2ts", "web.mp4", "stream.flv", "old.wmv")
+        videos.forEach {
+            assertEquals(MediaAssetKind.VIDEO, MediaFormatCatalog.classifyAssetKind(it))
+            assertTrue(MediaFormatCatalog.isPlayableMedia(it))
+        }
+        val audios = listOf("hifi.flac", "lossless.ape", "dsd.dsf", "surround.dts", "track.mp3", "voice.opus", "classic.wma")
+        audios.forEach {
+            assertEquals(MediaAssetKind.AUDIO, MediaFormatCatalog.classifyAssetKind(it))
+            assertTrue(MediaFormatCatalog.isPlayableMedia(it))
+        }
+    }
+
+    @Test
+    fun filenameParserAndNfoAndSidecarsMatchAccurately() {
+        val movie = MediaFormatCatalog.parseMediaFilename("Dune.Part.Two.2024.2160p.HEVC.DV.Atmos.mkv")
+        assertEquals("Dune Part Two", movie.cleanTitle)
+        assertEquals(2024, movie.year)
+        assertEquals("4K", movie.resolution)
+        assertEquals("Dolby Vision", movie.hdrTag)
+        assertEquals("Atmos", movie.audioTag)
+        assertEquals(ScrapedMediaType.MOVIE, movie.mediaType)
+
+        val tv = MediaFormatCatalog.parseMediaFilename("Severance.S02E03.1080p.WEB-DL.mkv")
+        assertEquals("Severance", tv.cleanTitle)
+        assertEquals(2, tv.season)
+        assertEquals(3, tv.episode)
+        assertEquals(ScrapedMediaType.TV_EPISODE, tv.mediaType)
+
+        val course = MediaFormatCatalog.parseMediaFilename("MIT.CS50.Lecture.04.Memory.mp4")
+        assertEquals(ScrapedMediaType.COURSE, course.mediaType)
+
+        val nfo = MediaFormatCatalog.parseNfoXml(
+            "<movie><title>沙丘2</title><year>2024</year><rating>8.8</rating><genre>科幻</genre><tmdbid>693134</tmdbid></movie>"
+        )
+        assertEquals("沙丘2", nfo.title)
+        assertEquals(2024, nfo.year)
+        assertEquals("693134", nfo.tmdbId)
+
+        val bundle = MediaFormatCatalog.matchSidecarAssets(
+            "Dune.2024.mkv",
+            listOf("/Movies/Dune.2024.chs&eng.ass", "/Movies/poster.jpg", "/Movies/Fonts/LXGW.ttf")
+        )
+        assertEquals(1, bundle.subtitles.size)
+        assertEquals("bilingual", bundle.subtitles[0].language)
+        assertEquals(1, bundle.fonts.size)
+        assertEquals("/Movies/poster.jpg", bundle.posterPath)
+    }
+
+    @Test
+    fun subtitleStudyParsesSrtAssLrcAndLemmatizesOfflineLookup() {
+        val srt = "1\n00:00:01,500 --> 00:00:04,200\nWe are synchronizing subtitles.\n我们正在同步字幕。\n"
+        val cues = SubtitleStudyEngine.parseSubtitleText(srt, "srt")
+        assertEquals(1, cues.size)
+        assertEquals("We are synchronizing subtitles.", cues[0].primaryText)
+        assertEquals("我们正在同步字幕。", cues[0].secondaryText)
+
+        val cueAt2s = SubtitleStudyEngine.findActiveCueAtMs(cues, 2000L)
+        assertNotNull(cueAt2s)
+
+        val hit = SubtitleStudyEngine.lookupWordOffline("synchronizing")
+        assertTrue(hit.found)
+        assertEquals("synchronize", hit.lemma)
+        assertTrue(hit.meaningZh.contains("同步"))
+
+        val tsv = SubtitleStudyEngine.exportVocabToAnkiTsv(
+            listOf(
+                VocabCardItem(
+                    id = "1",
+                    word = "synchronize",
+                    lemma = "synchronize",
+                    phonetic = "/ˈsɪŋkrənaɪz/",
+                    pos = "v.",
+                    meaningZh = "同步",
+                    contextSentence = "We synchronize subtitles.",
+                    contextTranslation = "我们同步字幕。",
+                    mediaTitle = "Demo",
+                    timestampMs = 1500L
+                )
+            )
+        )
+        assertTrue(tsv.contains("PinShot_Android_Study"))
+        assertTrue(tsv.contains("synchronize"))
+    }
+
+    @Test
+    fun geekControlsSpeedFrameStepAndTouchGestureWork() {
+        assertEquals(0.1f, SubtitleStudyEngine.clampPlaybackSpeed(0.01f), 0.001f)
+        assertEquals(4.0f, SubtitleStudyEngine.clampPlaybackSpeed(9.0f), 0.001f)
+        assertEquals(1040L, SubtitleStudyEngine.stepFrameMs(1000L, 10_000L, 25.0, 1))
+        assertEquals(TouchGestureIntent.SEEK, SubtitleStudyEngine.classifyTouchGesture(60f, 8f, 0.5f))
+        assertEquals(TouchGestureIntent.BRIGHTNESS, SubtitleStudyEngine.classifyTouchGesture(4f, -45f, 0.2f))
+        assertEquals(TouchGestureIntent.VOLUME, SubtitleStudyEngine.classifyTouchGesture(4f, -45f, 0.8f))
+    }
+
+    @Test
+    fun mediaSourcesParseWebDavSmbEmbyAndTierGating() {
+        assertEquals("smb://192.168.1.10/Media/", MediaSourceClient.normalizeSmbUrl("\\\\192.168.1.10\\Media"))
+        assertEquals("", MediaSourceClient.normalizeSmbUrl("smb://host/share/../../etc"))
+
+        val xml = """
+            <?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/Movies/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+              <D:response><D:href>/Movies/Interstellar.2014.2160p.mkv</D:href><D:propstat><D:prop><D:getcontentlength>4294967296</D:getcontentlength></D:prop></D:propstat></D:response>
+            </D:multistatus>
+        """.trimIndent()
+        val entries = MediaSourceClient.parseWebDavPropfindXml(xml, "/Movies")
+        assertEquals(1, entries.size)
+        assertEquals("Interstellar.2014.2160p.mkv", entries[0].name)
+        assertEquals(MediaAssetKind.VIDEO, entries[0].assetKind)
+
+        val embyJson = """{"Items":[{"Id":"abc123","Name":"Arrival","Type":"Movie","ProductionYear":2016,"CommunityRating":8.1,"Path":"/data/Arrival.2016.mkv"}]}"""
+        val src = MediaSourceConfig("s1", "Home Emby", MediaSourceKind.EMBY, "http://192.168.1.10:8096", "/", "", "tok999")
+        val embyItems = MediaSourceClient.parseEmbyItemsJson(embyJson, src)
+        assertEquals(1, embyItems.size)
+        assertEquals("Arrival", embyItems[0].title)
+        assertTrue(embyItems[0].playUri.contains("/Videos/abc123/stream"))
+
+        val whisperJson = """{"segments":[{"start":0.5,"end":2.5,"text":"Hello world","translation":"你好世界"}]}"""
+        val whCues = WhisperAndEntitlementCore.parseWhisperBridgeResponse(whisperJson)
+        assertEquals(1, whCues.size)
+        assertEquals("Hello world", whCues[0].primaryText)
+        assertEquals("你好世界", whCues[0].secondaryText)
+
+        // Free vs Pro tier gating parity
+        val freeSnap = EntitlementSnapshot(isPro = false, isTrialActive = false)
+        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.UNIVERSAL_MEDIA_PLAYBACK, freeSnap))
+        assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, freeSnap))
+        assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_POSTER_WALL, freeSnap))
+        assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, freeSnap))
+
+        val proSnap = EntitlementSnapshot(isPro = true)
+        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, proSnap))
+        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_POSTER_WALL, proSnap))
+        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, proSnap))
+    }
+}

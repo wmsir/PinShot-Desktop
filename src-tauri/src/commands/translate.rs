@@ -180,7 +180,7 @@ fn parse_openai_translation_payload(
         .collect()
 }
 
-async fn call_translation_provider(
+pub(crate) async fn call_translation_provider(
     cfg: &TranslationConfig,
     secret: &str,
     inputs: &[(String, String)],
