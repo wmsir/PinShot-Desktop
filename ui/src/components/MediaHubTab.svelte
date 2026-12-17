@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
+  import MediaPlayerSettingsModal from './MediaPlayerSettingsModal.svelte';
   import {
     browseMediaSourceDir,
     cancelWhisperTranscribe,
@@ -68,6 +70,24 @@
     type VideoEnhanceParams,
   } from '../lib/mediaPlayerCore';
   import {
+    AUDIO_EQ_PRESETS,
+    EQ_BAND_FREQUENCIES_HZ,
+    computeNextQueueIndex,
+    cycleAspectMode,
+    cycleRepeatMode,
+    findAdjacentCueStartMs,
+    formatRepeatModeLabel,
+    getEqGainsForPreferences,
+    loadMediaPlayerPreferences,
+    normalizeKeyboardEventCombo,
+    parseJumpTimestampToMs,
+    resolveShortcutAction,
+    saveMediaPlayerPreferences,
+    type AspectMode,
+    type AudioEqPresetId,
+    type MediaPlayerPreferences,
+  } from '../lib/mediaPlayerSettings';
+  import {
     formatDurationMmSs,
     formatFileSize,
     type BilingualSubtitleCue,
@@ -97,7 +117,17 @@
 
   type HubView = 'player' | 'posters' | 'sources' | 'engines';
   type SidePanelTab = 'subtitles' | 'vocab' | 'enhance';
-  type EqPreset = 'flat' | 'vocal' | 'podcast' | 'bass' | 'cinema';
+
+  let playerPrefs = $state<MediaPlayerPreferences>(loadMediaPlayerPreferences());
+  let settingsModalOpen = $state(false);
+  let settingsModalTab = $state<'playback' | 'eq' | 'subtitle' | 'shortcuts'>('playback');
+  let showQueueDrawer = $state(false);
+  let jumpModalOpen = $state(false);
+  let jumpInputText = $state('');
+  let sleepRemainingSec = $state(0);
+  let sleepInterval: ReturnType<typeof setInterval> | null = null;
+  let outroSkippedForSessionId = '';
+  let lastSavedVolumePct = 100;
 
   let hubView = $state<HubView>('player');
   let sidePanelTab = $state<SidePanelTab>('subtitles');
@@ -124,8 +154,7 @@
   let zoomScale = $state(1.0);
   let rotationDeg = $state(0);
   let mirrorX = $state(false);
-  let aspectMode = $state<'auto' | '16:9' | '4:3' | '21:9' | 'fill'>('auto');
-  let eqPreset = $state<EqPreset>('flat');
+  let aspectMode = $state<AspectMode>('auto');
   let isFullscreen = $state(false);
   let hudOverlayText = $state('');
   let hudTimer: ReturnType<typeof setTimeout> | null = null;
@@ -154,14 +183,12 @@
   let glReady = $state(false);
   let renderRafId = 0;
 
-  // WebAudio Gain (200% volume), EQ & Spectrum
+  // WebAudio Gain (200% volume), 10-Band Graphic EQ & Spectrum
   let audioCtx: AudioContext | null = null;
   let audioSourceNode: MediaElementAudioSourceNode | null = null;
   let gainNode: GainNode | null = null;
   let analyserNode: AnalyserNode | null = null;
-  let lowFilter: BiquadFilterNode | null = null;
-  let midFilter: BiquadFilterNode | null = null;
-  let highFilter: BiquadFilterNode | null = null;
+  let eqFilters: BiquadFilterNode[] = [];
 
   // Subtitles, Fonts, Whisper & Study
   let cues = $state<BilingualSubtitleCue[]>([]);
@@ -280,14 +307,188 @@
   const videoAspectClass = $derived(
     aspectMode === 'fill'
       ? 'fit-fill'
-      : aspectMode === '16:9'
-        ? 'fit-16-9'
-        : aspectMode === '4:3'
-          ? 'fit-4-3'
-          : aspectMode === '21:9'
-            ? 'fit-21-9'
-            : 'fit-auto'
+      : aspectMode === 'stretch'
+        ? 'fit-stretch'
+        : aspectMode === '16:9'
+          ? 'fit-16-9'
+          : aspectMode === '4:3'
+            ? 'fit-4-3'
+            : aspectMode === '21:9'
+              ? 'fit-21-9'
+              : 'fit-auto'
   );
+
+  function updatePlayerPrefs(next: MediaPlayerPreferences): void {
+    const prevSleep = playerPrefs.sleepTimerMinutes;
+    playerPrefs = next;
+    saveMediaPlayerPreferences(next);
+    subtitleFontSize = next.subtitleFontSizePx;
+    aspectMode = next.defaultAspectMode;
+    applyEqFiltersFromPrefs(next);
+    if (videoEl) {
+      (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = next.preservePitch;
+    }
+    if (next.sleepTimerMinutes !== prevSleep) {
+      configureSleepTimer(next.sleepTimerMinutes);
+    }
+  }
+
+  function openPlayerModal(tab: 'playback' | 'eq' | 'subtitle' | 'shortcuts'): void {
+    settingsModalTab = tab;
+    settingsModalOpen = true;
+  }
+
+  function configureSleepTimer(minutes: number): void {
+    if (sleepInterval) {
+      clearInterval(sleepInterval);
+      sleepInterval = null;
+    }
+    if (minutes <= 0) {
+      sleepRemainingSec = 0;
+      if (minutes === -1) {
+        flashHud('睡眠定时：播完当前曲目 / 本集后暂停');
+      }
+      return;
+    }
+    sleepRemainingSec = minutes * 60;
+    flashHud(`睡眠定时：${minutes} 分钟后自动暂停`);
+    sleepInterval = setInterval(() => {
+      sleepRemainingSec -= 1;
+      if (sleepRemainingSec <= 0) {
+        if (sleepInterval) {
+          clearInterval(sleepInterval);
+          sleepInterval = null;
+        }
+        sleepRemainingSec = 0;
+        if (videoEl && !videoEl.paused) {
+          videoEl.pause();
+        }
+        playerPrefs = { ...playerPrefs, sleepTimerMinutes: 0 };
+        saveMediaPlayerPreferences(playerPrefs);
+        flashHud('睡眠定时已到，已自动暂停播放');
+      }
+    }, 1000);
+  }
+
+  function syncOsMediaSession(): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !session) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: session.title,
+        artist: session.artistTag || '瞬贴 PinShot 全能影音',
+        album: session.albumTag || session.extension.toUpperCase(),
+        artwork: session.coverArtUrl
+          ? [{ src: session.coverArtUrl, sizes: '512x512', type: 'image/jpeg' }]
+          : [],
+      });
+      navigator.mediaSession.setActionHandler('play', () => togglePlayPause());
+      navigator.mediaSession.setActionHandler('pause', () => togglePlayPause());
+      navigator.mediaSession.setActionHandler('previoustrack', () => void playAdjacentQueueItem(-1));
+      navigator.mediaSession.setActionHandler('nexttrack', () => void playAdjacentQueueItem(1));
+      navigator.mediaSession.setActionHandler('seekbackward', () =>
+        seekToMs(effectivePositionMs - playerPrefs.seekShortSec * 1000)
+      );
+      navigator.mediaSession.setActionHandler('seekforward', () =>
+        seekToMs(effectivePositionMs + playerPrefs.seekShortSec * 1000)
+      );
+      navigator.mediaSession.setActionHandler('seekto', (details) => {
+        if (typeof details.seekTime === 'number') {
+          seekToMs(details.seekTime * 1000);
+        }
+      });
+    } catch {
+      // MediaSession optional on older WebViews
+    }
+  }
+
+  async function playAdjacentQueueItem(direction: 1 | -1): Promise<void> {
+    if (posterItems.length === 0) {
+      flashHud('当前播放队列为空，可在海报墙添加片源');
+      return;
+    }
+    const curIdx = session?.posterItemId
+      ? posterItems.findIndex((p) => p.id === session?.posterItemId)
+      : -1;
+    const baseIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = computeNextQueueIndex(baseIdx, posterItems.length, playerPrefs.repeatMode, direction);
+    if (nextIdx === null) {
+      flashHud('已到达播放列表末尾');
+      return;
+    }
+    await handleOpenPoster(posterItems[nextIdx]);
+  }
+
+  async function toggleWindowAlwaysOnTop(): Promise<void> {
+    try {
+      const next = !playerPrefs.alwaysOnTop;
+      await getCurrentWindow().setAlwaysOnTop(next);
+      updatePlayerPrefs({ ...playerPrefs, alwaysOnTop: next });
+      flashHud(next ? '窗口已置顶' : '已取消窗口置顶');
+    } catch {
+      flashHud('当前窗口暂不支持置顶切换');
+    }
+  }
+
+  async function togglePictureInPicture(): Promise<void> {
+    if (!videoEl || isAudioMode) {
+      flashHud('画中画仅支持视频模式');
+      return;
+    }
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+        flashHud('已退出画中画');
+      } else if (typeof videoEl.requestPictureInPicture === 'function') {
+        await videoEl.requestPictureInPicture();
+        flashHud('已进入画中画 (PiP)');
+      } else {
+        flashHud('当前内核暂不支持画中画，可使用「独立影院窗」+ T 键置顶');
+      }
+    } catch {
+      flashHud('画中画切换失败，可按 T 键开启窗口置顶');
+    }
+  }
+
+  async function captureCurrentVideoFrame(): Promise<void> {
+    if (!videoEl || isAudioMode || videoEl.videoWidth <= 0) {
+      flashHud('当前无可用视频画面可截图');
+      return;
+    }
+    try {
+      const c = document.createElement('canvas');
+      c.width = videoEl.videoWidth;
+      c.height = videoEl.videoHeight;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(videoEl, 0, 0, c.width, c.height);
+      const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve, 'image/png'));
+      if (blob && navigator.clipboard && 'ClipboardItem' in window) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        flashHud(`已截取高清帧 (${c.width}×${c.height}) 并复制到剪贴板`);
+      } else {
+        flashHud(`已捕获当前视频帧 (${c.width}×${c.height})`);
+      }
+    } catch {
+      flashHud('跨域视频流无法直接写入剪贴板，请使用 PinShot 快捷键截屏');
+    }
+  }
+
+  function handleVideoEnded(): void {
+    isPlaying = false;
+    if (playerPrefs.sleepTimerMinutes === -1) {
+      updatePlayerPrefs({ ...playerPrefs, sleepTimerMinutes: 0 });
+      flashHud('本曲 / 本集已播完，睡眠定时已自动暂停');
+      return;
+    }
+    if (playerPrefs.repeatMode === 'one') {
+      seekToMs(playerPrefs.skipIntroSec * 1000);
+      void videoEl?.play().catch(() => {});
+      return;
+    }
+    if (playerPrefs.autoPlayNext && posterItems.length > 1) {
+      void playAdjacentQueueItem(1);
+    }
+  }
 
   function notify(msg: string): void {
     statusBanner = msg;
@@ -410,51 +611,56 @@
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtx = new Ctx();
       audioSourceNode = audioCtx.createMediaElementSource(videoEl);
-      lowFilter = audioCtx.createBiquadFilter();
-      lowFilter.type = 'lowshelf';
-      lowFilter.frequency.value = 180;
-      midFilter = audioCtx.createBiquadFilter();
-      midFilter.type = 'peaking';
-      midFilter.frequency.value = 1800;
-      midFilter.Q.value = 1.0;
-      highFilter = audioCtx.createBiquadFilter();
-      highFilter.type = 'highshelf';
-      highFilter.frequency.value = 6000;
+      eqFilters = EQ_BAND_FREQUENCIES_HZ.map((freq, idx) => {
+        const f = audioCtx!.createBiquadFilter();
+        f.type = idx === 0 ? 'lowshelf' : idx === EQ_BAND_FREQUENCIES_HZ.length - 1 ? 'highshelf' : 'peaking';
+        f.frequency.value = freq;
+        f.Q.value = 1.15;
+        f.gain.value = 0;
+        return f;
+      });
       gainNode = audioCtx.createGain();
       gainNode.gain.value = volumePct / 100;
       analyserNode = audioCtx.createAnalyser();
       analyserNode.fftSize = 128;
 
-      audioSourceNode.connect(lowFilter);
-      lowFilter.connect(midFilter);
-      midFilter.connect(highFilter);
-      highFilter.connect(gainNode);
+      let tail: AudioNode = audioSourceNode;
+      for (const f of eqFilters) {
+        tail.connect(f);
+        tail = f;
+      }
+      tail.connect(gainNode);
       gainNode.connect(analyserNode);
       analyserNode.connect(audioCtx.destination);
-      applyAudioEqPreset(eqPreset);
+      applyEqFiltersFromPrefs(playerPrefs);
     } catch {
       // Fall back to standard element volume when WebAudio unavailable
     }
   }
 
-  function applyAudioEqPreset(preset: EqPreset): void {
-    eqPreset = preset;
-    if (!lowFilter || !midFilter || !highFilter) return;
-    const map: Record<EqPreset, [number, number, number]> = {
-      flat: [0, 0, 0],
-      vocal: [-3, 6, 3],
-      podcast: [-4, 5, 2],
-      bass: [7, -1, 1],
-      cinema: [4, 1, 4],
-    };
-    const [lo, mi, hi] = map[preset];
-    lowFilter.gain.value = lo;
-    midFilter.gain.value = mi;
-    highFilter.gain.value = hi;
+  function applyEqFiltersFromPrefs(prefs: MediaPlayerPreferences): void {
+    if (eqFilters.length === 0) return;
+    const gains = getEqGainsForPreferences(prefs);
+    eqFilters.forEach((f, idx) => {
+      f.gain.value = gains[idx] ?? 0;
+    });
+  }
+
+  function selectAudioEqPresetQuick(presetId: AudioEqPresetId): void {
+    ensureAudioGraph();
+    const found = AUDIO_EQ_PRESETS.find((p) => p.id === presetId);
+    updatePlayerPrefs({
+      ...playerPrefs,
+      audioEqPreset: presetId,
+      customEqBands: found ? [...found.gainsDb] : [...playerPrefs.customEqBands],
+    });
+    flashHud(`音效均衡器：${found?.label ?? '自定义'}`);
   }
 
   function setVolumePercent(nextPct: number): void {
-    volumePct = Math.max(0, Math.min(200, Math.round(nextPct)));
+    const cap = Math.max(100, playerPrefs.maxVolumePercent || 200);
+    volumePct = Math.max(0, Math.min(cap, Math.round(nextPct)));
+    if (volumePct > 0) lastSavedVolumePct = volumePct;
     muted = volumePct === 0;
     if (videoEl) {
       videoEl.muted = muted;
@@ -539,6 +745,20 @@
       durationMs = Math.round(videoEl.duration * 1000);
     }
 
+    // Auto skip outro for TV series / courses when configured
+    if (
+      session &&
+      playerPrefs.skipOutroSec > 0 &&
+      effectiveDurationMs > (playerPrefs.skipIntroSec + playerPrefs.skipOutroSec + 10) * 1000 &&
+      effectivePositionMs >= effectiveDurationMs - playerPrefs.skipOutroSec * 1000 &&
+      outroSkippedForSessionId !== session.sessionId
+    ) {
+      outroSkippedForSessionId = session.sessionId;
+      flashHud(`已自动跳过片尾 (${playerPrefs.skipOutroSec}s)`);
+      handleVideoEnded();
+      return;
+    }
+
     // Evaluate A-B Intensive Listening Loop
     const decision = evaluateAbLoopTick(effectivePositionMs, abLoop);
     if (decision.completedMaxRepeats) {
@@ -607,7 +827,7 @@
       if (gestureActive && gestureIntent === 'none' && videoEl && !videoEl.paused) {
         holdBoostActive = true;
         speedBeforeBoost = playbackSpeed;
-        setSpeed(Math.max(2.0, playbackSpeed * 2), false);
+        setSpeed(Math.max(playerPrefs.holdBoostSpeed, playbackSpeed * 1.5), false);
         flashHud(`长按极速 ${playbackSpeed.toFixed(1)}×`);
       }
     }, 360);
@@ -667,54 +887,267 @@
   function handleStageWheel(e: WheelEvent): void {
     if (!session) return;
     e.preventDefault();
-    if (e.ctrlKey) {
-      zoomScale = Math.max(0.5, Math.min(4.0, Number((zoomScale + (e.deltaY < 0 ? 0.1 : -0.1)).toFixed(2))));
+    const dir = e.deltaY < 0 ? 1 : -1;
+    if (e.ctrlKey || (!e.shiftKey && playerPrefs.mouseWheelAction === 'zoom')) {
+      zoomScale = Math.max(0.5, Math.min(4.0, Number((zoomScale + dir * 0.1).toFixed(2))));
       flashHud(`画面缩放 ${Math.round(zoomScale * 100)}%`);
-    } else if (e.shiftKey) {
-      setSpeed(stepPlaybackSpeed(playbackSpeed, e.deltaY < 0 ? 0.1 : -0.1));
+    } else if (e.shiftKey || playerPrefs.mouseWheelAction === 'speed') {
+      setSpeed(stepPlaybackSpeed(playbackSpeed, dir * playerPrefs.speedStep));
+    } else if (playerPrefs.mouseWheelAction === 'seek') {
+      seekToMs(effectivePositionMs + dir * playerPrefs.seekShortSec * 1000);
+      flashHud(`滚轮定位 ${dir > 0 ? '+' : '-'}${playerPrefs.seekShortSec}s`);
     } else {
-      setVolumePercent(volumePct + (e.deltaY < 0 ? 5 : -5));
+      ensureAudioGraph();
+      setVolumePercent(volumePct + dir * playerPrefs.volumeStep);
+    }
+  }
+
+  function handleStageDoubleClick(): void {
+    if (playerPrefs.doubleClickAction === 'fullscreen') {
+      void toggleFullscreen();
+    } else {
+      togglePlayPause();
     }
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (settingsModalOpen || jumpModalOpen) return;
     if (hubView !== 'player' || !session) return;
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-    if (e.code === 'Space') {
-      e.preventDefault();
-      togglePlayPause();
-    } else if (e.key === 'ArrowRight') {
-      e.preventDefault();
-      seekToMs(effectivePositionMs + (e.shiftKey ? 15000 : 5000));
-      flashHud(e.shiftKey ? '快进 +15s' : '快进 +5s');
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault();
-      seekToMs(effectivePositionMs - (e.shiftKey ? 15000 : 5000));
-      flashHud(e.shiftKey ? '快退 -15s' : '快退 -5s');
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setVolumePercent(volumePct + 5);
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setVolumePercent(volumePct - 5);
-    } else if (e.key === 'c' || e.key === 'C' || e.key === ']') {
-      setSpeed(stepPlaybackSpeed(playbackSpeed, 0.1));
-    } else if (e.key === 'x' || e.key === 'X' || e.key === '[') {
-      setSpeed(stepPlaybackSpeed(playbackSpeed, -0.1));
-    } else if (e.key === 'z' || e.key === 'Z') {
-      setSpeed(1.0);
-    } else if (e.key === 'd' || e.key === 'D' || e.key === '.') {
-      stepFrames(1);
-    } else if (e.key === 'f' || e.key === 'F' || e.key === ',') {
-      stepFrames(-1);
-    } else if (e.key === 'a' || e.key === 'A') {
-      void markAbPoint('a');
-    } else if (e.key === 'b' || e.key === 'B') {
-      void markAbPoint('b');
-    } else if (e.key === 'l' || e.key === 'L') {
-      void loopCurrentSubtitleCue();
+    // Instant 0-9 percentage seek & Home/End (PotPlayer / YouTube / VLC standard)
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      if (e.key >= '0' && e.key <= '9' && effectiveDurationMs > 0) {
+        e.preventDefault();
+        const pct = Number(e.key) * 10;
+        seekToMs(Math.round((effectiveDurationMs * pct) / 100));
+        flashHud(`进度跳至 ${pct}%`);
+        return;
+      }
+      if (e.key === 'Home') {
+        e.preventDefault();
+        seekToMs(0);
+        flashHud('跳至开头 00:00');
+        return;
+      }
+      if (e.key === 'End' && effectiveDurationMs > 0) {
+        e.preventDefault();
+        seekToMs(Math.max(0, effectiveDurationMs - 3000));
+        flashHud('跳至片尾');
+        return;
+      }
+    }
+
+    const combo = normalizeKeyboardEventCombo(e);
+    const action = resolveShortcutAction(combo, playerPrefs.keybindings);
+    if (!action) return;
+
+    e.preventDefault();
+    switch (action) {
+      case 'play_pause':
+        togglePlayPause();
+        break;
+      case 'seek_back_short':
+        seekToMs(effectivePositionMs - playerPrefs.seekShortSec * 1000);
+        flashHud(`快退 -${playerPrefs.seekShortSec}s`);
+        break;
+      case 'seek_fwd_short':
+        seekToMs(effectivePositionMs + playerPrefs.seekShortSec * 1000);
+        flashHud(`快进 +${playerPrefs.seekShortSec}s`);
+        break;
+      case 'seek_back_fine':
+        seekToMs(effectivePositionMs - playerPrefs.seekFineSec * 1000);
+        flashHud(`微退 -${playerPrefs.seekFineSec}s`);
+        break;
+      case 'seek_fwd_fine':
+        seekToMs(effectivePositionMs + playerPrefs.seekFineSec * 1000);
+        flashHud(`微进 +${playerPrefs.seekFineSec}s`);
+        break;
+      case 'seek_back_long':
+        seekToMs(effectivePositionMs - playerPrefs.seekLongSec * 1000);
+        flashHud(`快退 -${playerPrefs.seekLongSec}s`);
+        break;
+      case 'seek_fwd_long':
+        seekToMs(effectivePositionMs + playerPrefs.seekLongSec * 1000);
+        flashHud(`快进 +${playerPrefs.seekLongSec}s`);
+        break;
+      case 'seek_back_10':
+        seekToMs(effectivePositionMs - 10_000);
+        flashHud('快退 -10s');
+        break;
+      case 'seek_fwd_10':
+        seekToMs(effectivePositionMs + 10_000);
+        flashHud('快进 +10s');
+        break;
+      case 'frame_prev':
+        stepFrames(-1);
+        break;
+      case 'frame_next':
+        stepFrames(1);
+        break;
+      case 'jump_timestamp':
+        jumpInputText = formatDurationMmSs(effectivePositionMs / 1000);
+        jumpModalOpen = true;
+        break;
+      case 'speed_reset':
+        setSpeed(1.0);
+        break;
+      case 'speed_down':
+        setSpeed(stepPlaybackSpeed(playbackSpeed, -playerPrefs.speedStep));
+        break;
+      case 'speed_up':
+        setSpeed(stepPlaybackSpeed(playbackSpeed, playerPrefs.speedStep));
+        break;
+      case 'speed_down_big':
+        setSpeed(stepPlaybackSpeed(playbackSpeed, -0.25));
+        break;
+      case 'speed_up_big':
+        setSpeed(stepPlaybackSpeed(playbackSpeed, 0.25));
+        break;
+      case 'vol_up':
+        ensureAudioGraph();
+        setVolumePercent(volumePct + playerPrefs.volumeStep);
+        break;
+      case 'vol_down':
+        ensureAudioGraph();
+        setVolumePercent(volumePct - playerPrefs.volumeStep);
+        break;
+      case 'mute':
+        ensureAudioGraph();
+        setVolumePercent(muted ? lastSavedVolumePct || 100 : 0);
+        break;
+      case 'fullscreen':
+        void toggleFullscreen();
+        break;
+      case 'pip':
+        void togglePictureInPicture();
+        break;
+      case 'always_on_top':
+        void toggleWindowAlwaysOnTop();
+        break;
+      case 'cycle_aspect': {
+        aspectMode = cycleAspectMode(aspectMode);
+        flashHud(`画面比例：${aspectMode === 'auto' ? '自适应' : aspectMode}`);
+        break;
+      }
+      case 'rotate_90':
+        rotationDeg = (rotationDeg + 90) % 360;
+        flashHud(`画面旋转 ${rotationDeg}°`);
+        break;
+      case 'flip_h':
+        mirrorX = !mirrorX;
+        flashHud(mirrorX ? '水平镜像：开' : '水平镜像：关');
+        break;
+      case 'zoom_in':
+        zoomScale = Math.min(4.0, Number((zoomScale + 0.1).toFixed(2)));
+        flashHud(`画面缩放 ${Math.round(zoomScale * 100)}%`);
+        break;
+      case 'zoom_out':
+        zoomScale = Math.max(0.5, Number((zoomScale - 0.1).toFixed(2)));
+        flashHud(`画面缩放 ${Math.round(zoomScale * 100)}%`);
+        break;
+      case 'zoom_reset':
+        zoomScale = 1.0;
+        rotationDeg = 0;
+        mirrorX = false;
+        aspectMode = 'auto';
+        flashHud('画面缩放与旋转已重置');
+        break;
+      case 'capture_frame':
+        void captureCurrentVideoFrame();
+        break;
+      case 'toggle_subtitle':
+        subtitleMode = subtitleMode === 'off' ? 'bilingual' : 'off';
+        flashHud(subtitleMode === 'off' ? '字幕已关闭' : '字幕已开启');
+        break;
+      case 'cycle_sub_mode': {
+        const order: SubtitleDisplayMode[] = ['bilingual', 'primary', 'secondary', 'blind_mask', 'off'];
+        subtitleMode = order[(order.indexOf(subtitleMode) + 1) % order.length];
+        flashHud(`字幕模式：${subtitleMode}`);
+        break;
+      }
+      case 'sub_delay_minus':
+        subtitleOffsetMs -= 100;
+        flashHud(`字幕提前 ${subtitleOffsetMs}ms`);
+        break;
+      case 'sub_delay_plus':
+        subtitleOffsetMs += 100;
+        flashHud(`字幕延后 ${subtitleOffsetMs >= 0 ? '+' : ''}${subtitleOffsetMs}ms`);
+        break;
+      case 'sub_size_up':
+        updatePlayerPrefs({
+          ...playerPrefs,
+          subtitleFontSizePx: Math.min(44, playerPrefs.subtitleFontSizePx + 2),
+        });
+        flashHud(`字幕字号 ${playerPrefs.subtitleFontSizePx}px`);
+        break;
+      case 'sub_size_down':
+        updatePlayerPrefs({
+          ...playerPrefs,
+          subtitleFontSizePx: Math.max(14, playerPrefs.subtitleFontSizePx - 2),
+        });
+        flashHud(`字幕字号 ${playerPrefs.subtitleFontSizePx}px`);
+        break;
+      case 'prev_cue': {
+        const prevMs = findAdjacentCueStartMs(cues, effectivePositionMs, -1, subtitleOffsetMs);
+        if (prevMs !== null) {
+          seekToMs(prevMs);
+          flashHud('上一句台词');
+        }
+        break;
+      }
+      case 'next_cue': {
+        const nextMs = findAdjacentCueStartMs(cues, effectivePositionMs, 1, subtitleOffsetMs);
+        if (nextMs !== null) {
+          seekToMs(nextMs);
+          flashHud('下一句台词');
+        }
+        break;
+      }
+      case 'ab_mark_a':
+        void markAbPoint('a');
+        break;
+      case 'ab_mark_b':
+        void markAbPoint('b');
+        break;
+      case 'ab_loop_cue':
+        void loopCurrentSubtitleCue();
+        break;
+      case 'ab_clear':
+        clearAbLoop();
+        break;
+      case 'prev_track':
+        void playAdjacentQueueItem(-1);
+        break;
+      case 'next_track':
+        void playAdjacentQueueItem(1);
+        break;
+      case 'cycle_repeat': {
+        const nextMode = cycleRepeatMode(playerPrefs.repeatMode);
+        updatePlayerPrefs({ ...playerPrefs, repeatMode: nextMode });
+        flashHud(`循环模式：${formatRepeatModeLabel(nextMode)}`);
+        break;
+      }
+      case 'toggle_queue':
+        showQueueDrawer = !showQueueDrawer;
+        break;
+      case 'toggle_eq':
+        openPlayerModal('eq');
+        break;
+      case 'toggle_sleep_timer': {
+        const steps = [0, 15, 30, 60, -1];
+        const nextMin = steps[(steps.indexOf(playerPrefs.sleepTimerMinutes) + 1) % steps.length];
+        updatePlayerPrefs({ ...playerPrefs, sleepTimerMinutes: nextMin });
+        if (nextMin === 0) flashHud('睡眠定时已关闭');
+        break;
+      }
+      case 'open_player_settings':
+        openPlayerModal('playback');
+        break;
+      case 'toggle_shortcuts_help':
+        openPlayerModal('shortcuts');
+        break;
     }
   }
 
@@ -862,8 +1295,11 @@
   }
 
   async function handleWordClick(word: string, cue: BilingualSubtitleCue): Promise<void> {
-    if (videoEl && !videoEl.paused) {
+    if (playerPrefs.pauseOnWordLookup && videoEl && !videoEl.paused) {
       videoEl.pause();
+    }
+    if (playerPrefs.autoSpeakOnWordLookup) {
+      speakWord(word);
     }
     lookupContextSentence = cue.primaryText;
     lookupContextTranslation = cue.secondaryText;
@@ -1192,6 +1628,7 @@
     if (renderRafId) cancelAnimationFrame(renderRafId);
     if (hudTimer) clearTimeout(hudTimer);
     if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
+    if (sleepInterval) clearInterval(sleepInterval);
     glEnhancer?.dispose();
     if (audioCtx) {
       void audioCtx.close().catch(() => {});
@@ -1350,6 +1787,42 @@
               <button
                 type="button"
                 class="hud-pill-btn"
+                aria-label="展开或收起播放队列 (Q)"
+                onclick={() => (showQueueDrawer = !showQueueDrawer)}
+              >
+                <Icon name="layers" size={14} />
+                <span>队列 ({posterItems.length})</span>
+              </button>
+              <button
+                type="button"
+                class="hud-pill-btn"
+                aria-label="打开 10 段音效均衡器 (Shift+E)"
+                onclick={() => openPlayerModal('eq')}
+              >
+                <Icon name="sliders" size={14} />
+                <span>10段EQ</span>
+              </button>
+              <button
+                type="button"
+                class="hud-pill-btn"
+                aria-label="打开播放操控设置与片头片尾跳过 (Ctrl+,)"
+                onclick={() => openPlayerModal('playback')}
+              >
+                <Icon name="settings" size={14} />
+                <span>播放设置</span>
+              </button>
+              <button
+                type="button"
+                class="hud-pill-btn"
+                aria-label="查看播放器快捷键大全 (? / F1)"
+                onclick={() => openPlayerModal('shortcuts')}
+              >
+                <Icon name="keyboard" size={14} />
+                <span>快捷键 ?</span>
+              </button>
+              <button
+                type="button"
+                class="hud-pill-btn"
                 aria-label="切换右侧精听字幕与画质面板"
                 onclick={() => (showSidePanel = !showSidePanel)}
               >
@@ -1370,19 +1843,31 @@
               class:hidden-by-gl={enhance.enabled && glReady && !isAudioMode}
               class:hidden-audio={isAudioMode}
               style={`${videoTransformStyle} filter: ${enhance.enabled && !glReady ? buildCssEnhanceFilter(enhance) : 'none'};`}
-              onplay={() => (isPlaying = true)}
+              onplay={() => {
+                isPlaying = true;
+                syncOsMediaSession();
+              }}
               onpause={() => (isPlaying = false)}
+              onended={handleVideoEnded}
               ontimeupdate={handleVideoTimeUpdate}
               onloadedmetadata={() => {
                 if (videoEl) {
                   videoEl.playbackRate = playbackSpeed;
-                  if (session && session.resumePositionMs > 3000 && transcodeOffsetSec === 0) {
+                  (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = playerPrefs.preservePitch;
+                  aspectMode = playerPrefs.defaultAspectMode;
+                  subtitleFontSize = playerPrefs.subtitleFontSizePx;
+                  outroSkippedForSessionId = '';
+                  syncOsMediaSession();
+                  if (playerPrefs.autoResume && session && session.resumePositionMs > 5000 && transcodeOffsetSec === 0) {
                     seekToMs(session.resumePositionMs);
                     flashHud(`已从 ${formatDurationMmSs(session.resumePositionMs / 1000)} 断点续播`);
+                  } else if (playerPrefs.skipIntroSec > 0 && transcodeOffsetSec === 0) {
+                    seekToMs(playerPrefs.skipIntroSec * 1000);
+                    flashHud(`已自动跳过片头 ${playerPrefs.skipIntroSec}s`);
                   }
                 }
               }}
-              ondblclick={togglePlayPause}
+              ondblclick={handleStageDoubleClick}
             ></video>
 
             {#if !isAudioMode}
@@ -1391,7 +1876,7 @@
                 class={`media-video ${videoAspectClass}`}
                 class:hidden-by-gl={!(enhance.enabled && glReady)}
                 style={videoTransformStyle}
-                ondblclick={togglePlayPause}
+                ondblclick={handleStageDoubleClick}
               ></canvas>
             {/if}
 
@@ -1410,29 +1895,136 @@
                   <h3>{session.title}</h3>
                   <p>{session.artistTag || '无损音频播放'} {session.albumTag ? `· ${session.albumTag}` : ''}</p>
                   <div class="eq-pills">
-                    {#each [
-                      ['flat', '原声'],
-                      ['vocal', '人声精听'],
-                      ['podcast', '播客清晰'],
-                      ['bass', '低音增强'],
-                      ['cinema', '影院'],
-                    ] as [id, lbl]}
+                    {#each AUDIO_EQ_PRESETS.slice(0, 6) as p}
                       <button
                         type="button"
                         class="mini-chip"
-                        class:active={eqPreset === id}
-                        aria-label={`切换到${lbl}音效预设`}
-                        onclick={() => {
-                          ensureAudioGraph();
-                          applyAudioEqPreset(id as EqPreset);
-                        }}
+                        class:active={playerPrefs.audioEqPreset === p.id}
+                        aria-label={`切换到${p.label}音效预设`}
+                        onclick={() => selectAudioEqPresetQuick(p.id)}
                       >
-                        {lbl}
+                        {p.label}
                       </button>
                     {/each}
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="打开完整 10 段图形均衡器"
+                      onclick={() => openPlayerModal('eq')}
+                    >
+                      10段精调…
+                    </button>
                   </div>
                 </div>
                 <canvas bind:this={spectrumCanvasEl} class="spectrum-canvas" width="460" height="72"></canvas>
+                {#if playerPrefs.showSyncedLyricsInAudio && cues.length > 0}
+                  <div class="audio-lyrics-scroll" aria-label="音频同步滚动歌词">
+                    {#each cues as lyric}
+                      <button
+                        type="button"
+                        class="lyric-line"
+                        class:active={activeCue?.id === lyric.id}
+                        aria-label={`跳转到歌词 ${lyric.primaryText}`}
+                        onclick={() => seekToMs(lyric.startMs)}
+                      >
+                        <span>{lyric.primaryText}</span>
+                        {#if lyric.secondaryText}
+                          <small>{lyric.secondaryText}</small>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if showQueueDrawer}
+              <div class="queue-drawer" role="region" aria-label="播放队列与连播列表">
+                <div class="qd-head">
+                  <strong>播放队列 ({posterItems.length})</strong>
+                  <div class="qd-ops">
+                    <button
+                      type="button"
+                      class="mini-chip"
+                      aria-label="切换循环播放模式"
+                      onclick={() => {
+                        const m = cycleRepeatMode(playerPrefs.repeatMode);
+                        updatePlayerPrefs({ ...playerPrefs, repeatMode: m });
+                        flashHud(`循环模式：${formatRepeatModeLabel(m)}`);
+                      }}
+                    >
+                      {formatRepeatModeLabel(playerPrefs.repeatMode)}
+                    </button>
+                    <button type="button" class="mini-icon-btn" aria-label="关闭队列" onclick={() => (showQueueDrawer = false)}>
+                      <Icon name="x" size={14} />
+                    </button>
+                  </div>
+                </div>
+                {#if posterItems.length === 0}
+                  <p class="muted-empty">请先在「刮削海报墙」导入本地或云盘/NAS 片源组成播放队列。</p>
+                {:else}
+                  <div class="qd-list">
+                    {#each posterItems as qItem, idx}
+                      <button
+                        type="button"
+                        class="qd-item"
+                        class:active={qItem.id === session?.posterItemId}
+                        aria-label={`播放队列第 ${idx + 1} 项 ${qItem.title}`}
+                        onclick={() => void handleOpenPoster(qItem)}
+                      >
+                        <span class="qd-idx mono">{idx + 1}</span>
+                        <span class="qd-title">{qItem.title}</span>
+                        <span class="qd-ext mono">{qItem.extension.toUpperCase()}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if jumpModalOpen}
+              <div class="jump-popover" role="dialog" aria-label="精准跳转到时间戳">
+                <strong>精准跳转时间戳 (快捷键 G)</strong>
+                <div class="jump-row">
+                  <input
+                    type="text"
+                    placeholder="如 1:23:45、12:30 或 95"
+                    aria-label="输入目标时间戳"
+                    bind:value={jumpInputText}
+                    onkeydown={(ev) => {
+                      if (ev.key === 'Enter') {
+                        const target = parseJumpTimestampToMs(jumpInputText);
+                        if (target !== null) {
+                          seekToMs(target);
+                          flashHud(`已跳转至 ${formatDurationMmSs(target / 1000)}`);
+                          jumpModalOpen = false;
+                        } else {
+                          flashHud('时间格式无效，请输入如 12:30 或 1:05:20');
+                        }
+                      } else if (ev.key === 'Escape') {
+                        jumpModalOpen = false;
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="btn-primary-xs"
+                    aria-label="确认跳转时间戳"
+                    onclick={() => {
+                      const target = parseJumpTimestampToMs(jumpInputText);
+                      if (target !== null) {
+                        seekToMs(target);
+                        flashHud(`已跳转至 ${formatDurationMmSs(target / 1000)}`);
+                        jumpModalOpen = false;
+                      }
+                    }}
+                  >
+                    跳转
+                  </button>
+                  <button type="button" class="mini-icon-btn" aria-label="取消跳转" onclick={() => (jumpModalOpen = false)}>
+                    <Icon name="x" size={14} />
+                  </button>
+                </div>
               </div>
             {/if}
 
@@ -1446,14 +2038,14 @@
               <div
                 class="subtitle-overlay"
                 class:blind-masked={subtitleMode === 'blind_mask' && !blindRevealed}
-                style={`font-family: ${activeFontFamily === 'inherit' ? 'inherit' : `"${activeFontFamily}", sans-serif`};`}
+                style={`font-family: ${activeFontFamily === 'inherit' ? 'inherit' : `"${activeFontFamily}", sans-serif`}; bottom: ${playerPrefs.subtitleBottomMarginPx + 72}px; background: rgba(2, 6, 23, ${playerPrefs.subtitleBgOpacity});`}
                 onmouseenter={() => (blindRevealed = true)}
                 onmouseleave={() => (blindRevealed = false)}
                 role="region"
                 aria-label="双语交互字幕区"
               >
                 {#if subtitleMode !== 'secondary'}
-                  <div class="sub-primary" style={`font-size: ${subtitleFontSize}px;`}>
+                  <div class="sub-primary" style={`font-size: ${subtitleFontSize}px; color: ${playerPrefs.subtitlePrimaryColor};`}>
                     {#each activeCueTokens as tok}
                       {#if tok.clickable}
                         <button
@@ -1471,7 +2063,7 @@
                   </div>
                 {/if}
                 {#if (subtitleMode === 'bilingual' || subtitleMode === 'secondary' || subtitleMode === 'blind_mask') && activeCue.secondaryText}
-                  <div class="sub-secondary" style={`font-size: ${Math.max(14, Math.round(subtitleFontSize * 0.78))}px;`}>
+                  <div class="sub-secondary" style={`font-size: ${Math.max(14, Math.round(subtitleFontSize * 0.78))}px; color: ${playerPrefs.subtitleSecondaryColor};`}>
                     {activeCue.secondaryText}
                   </div>
                 {/if}
@@ -1574,11 +2166,29 @@
               <div class="t-left">
                 <button
                   type="button"
+                  class="t-btn"
+                  title="上一曲 / 上一集 (PageUp)"
+                  aria-label="播放上一集或上一首"
+                  onclick={() => void playAdjacentQueueItem(-1)}
+                >
+                  <span>⏮</span>
+                </button>
+                <button
+                  type="button"
                   class="t-btn play-btn"
                   aria-label={isPlaying ? '暂停播放' : '开始播放'}
                   onclick={togglePlayPause}
                 >
                   <Icon name={isPlaying ? 'pause' : 'play'} size={16} />
+                </button>
+                <button
+                  type="button"
+                  class="t-btn"
+                  title="下一曲 / 下一集 (PageDown)"
+                  aria-label="播放下一集或下一首"
+                  onclick={() => void playAdjacentQueueItem(1)}
+                >
+                  <span>⏭</span>
                 </button>
                 <button
                   type="button"
@@ -1745,6 +2355,41 @@
                     }}
                   />
                 </div>
+
+                <button
+                  type="button"
+                  class="t-btn"
+                  title={`循环模式：${formatRepeatModeLabel(playerPrefs.repeatMode)} (R)`}
+                  aria-label="切换播放循环模式"
+                  onclick={() => {
+                    const nextMode = cycleRepeatMode(playerPrefs.repeatMode);
+                    updatePlayerPrefs({ ...playerPrefs, repeatMode: nextMode });
+                    flashHud(`循环模式：${formatRepeatModeLabel(nextMode)}`);
+                  }}
+                >
+                  <span>{playerPrefs.repeatMode === 'one' ? '单曲' : playerPrefs.repeatMode === 'shuffle' ? '随机' : playerPrefs.repeatMode === 'list' ? '循环' : '顺序'}</span>
+                </button>
+
+                {#if sleepRemainingSec > 0 || playerPrefs.sleepTimerMinutes === -1}
+                  <button
+                    type="button"
+                    class="t-btn"
+                    aria-label="查看或修改睡眠定时"
+                    onclick={() => openPlayerModal('playback')}
+                  >
+                    <span class="mono">{playerPrefs.sleepTimerMinutes === -1 ? '播完停' : `${Math.ceil(sleepRemainingSec / 60)}m`}</span>
+                  </button>
+                {/if}
+
+                <button
+                  type="button"
+                  class="t-btn"
+                  title="画中画 PiP (P)"
+                  aria-label="切换画中画窗口"
+                  onclick={() => void togglePictureInPicture()}
+                >
+                  <span>PiP</span>
+                </button>
 
                 <button
                   type="button"
@@ -2513,6 +3158,14 @@
       </div>
     </div>
   {/if}
+
+  <MediaPlayerSettingsModal
+    open={settingsModalOpen}
+    initialTab={settingsModalTab}
+    prefs={playerPrefs}
+    onUpdate={updatePlayerPrefs}
+    onClose={() => (settingsModalOpen = false)}
+  />
 </div>
 
 <style>
@@ -3929,6 +4582,160 @@
     line-height: 1.6;
     text-align: center;
     padding: 16px 8px;
+  }
+
+  .media-video.fit-stretch {
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+  }
+
+  .audio-lyrics-scroll {
+    width: min(520px, 92%);
+    max-height: 180px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.7);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+  }
+
+  .lyric-line {
+    border: none;
+    background: transparent;
+    color: rgba(226, 232, 240, 0.72);
+    font-size: 13px;
+    text-align: center;
+    padding: 4px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .lyric-line.active {
+    color: #ffffff;
+    font-weight: 700;
+    background: rgba(56, 189, 248, 0.18);
+  }
+
+  .lyric-line small {
+    font-size: 11.5px;
+    color: #bae6fd;
+  }
+
+  .queue-drawer {
+    position: absolute;
+    top: 52px;
+    right: 14px;
+    bottom: 92px;
+    width: 280px;
+    z-index: 25;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: #f8fafc;
+  }
+
+  .qd-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+
+  .qd-ops {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .qd-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .qd-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: none;
+    background: rgba(30, 41, 59, 0.6);
+    color: #e2e8f0;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .qd-item.active {
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+  }
+
+  .qd-idx {
+    opacity: 0.7;
+    width: 20px;
+  }
+
+  .qd-title {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .qd-ext {
+    font-size: 10.5px;
+    opacity: 0.75;
+  }
+
+  .jump-popover {
+    position: absolute;
+    top: 64px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 30;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 290px;
+    font-size: 12.5px;
+  }
+
+  .jump-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .jump-row input {
+    flex: 1;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12.5px;
   }
 
   @media (max-width: 980px) {

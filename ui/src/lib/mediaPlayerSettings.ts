@@ -1,0 +1,504 @@
+/**
+ * PinShot Pro-Grade Media Player Settings, 10-Band Audio Equalizer,
+ * Play Queue / Repeat / Shuffle Engine, Sleep Timer, and Customizable Keyboard Shortcuts
+ * (inspired by PotPlayer, IINA, MPV, Foobar2000, Poweramp, and Apple Music).
+ */
+
+export type RepeatMode = 'off' | 'list' | 'one' | 'shuffle';
+
+export type AspectMode = 'auto' | '16:9' | '4:3' | '21:9' | 'fill' | 'stretch';
+
+export type MouseWheelAction = 'volume' | 'seek' | 'speed' | 'zoom';
+
+export type AudioEqPresetId =
+  | 'flat'
+  | 'voice_study'
+  | 'cinema_bass'
+  | 'pop'
+  | 'classical'
+  | 'rock'
+  | 'acoustic'
+  | 'late_night'
+  | 'custom';
+
+export const EQ_BAND_FREQUENCIES_HZ: readonly number[] = [
+  31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000,
+];
+
+export const EQ_BAND_LABELS: readonly string[] = [
+  '31Hz', '62Hz', '125Hz', '250Hz', '500Hz', '1k', '2k', '4k', '8k', '16k',
+];
+
+export interface AudioEqPresetDef {
+  id: Exclude<AudioEqPresetId, 'custom'>;
+  label: string;
+  desc: string;
+  gainsDb: readonly number[]; // 10 bands (-12..+12 dB)
+}
+
+export const AUDIO_EQ_PRESETS: readonly AudioEqPresetDef[] = [
+  {
+    id: 'flat',
+    label: '原声直出',
+    desc: '零频段染色，还原无损母带曲线',
+    gainsDb: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  {
+    id: 'voice_study',
+    label: '人声精听 / 网课',
+    desc: '削减低频嗡鸣，突出 1k–4kHz 英语口语齿音与辅音清晰度',
+    gainsDb: [-4, -3, -1, 1, 3, 5, 6, 4, 2, 0],
+  },
+  {
+    id: 'cinema_bass',
+    label: '影院全景重低音',
+    desc: '厚实低频下潜 + 通透高音场感，适合电影与大片',
+    gainsDb: [6, 5, 3, 1, -1, 0, 1, 3, 4, 3],
+  },
+  {
+    id: 'pop',
+    label: '流行音乐',
+    desc: '轻 V 型调音，鼓点扎实、人声靠前',
+    gainsDb: [2, 3, 2, 0, -1, 1, 2, 3, 2, 1],
+  },
+  {
+    id: 'classical',
+    label: '古典交响',
+    desc: '自然声场延展，弦乐细腻顺滑',
+    gainsDb: [3, 2, 1, 0, 0, 0, 1, 2, 3, 4],
+  },
+  {
+    id: 'rock',
+    label: '摇滚现场',
+    desc: '强化电吉他冲击力与鼓点瞬态',
+    gainsDb: [5, 4, 2, 0, -2, -1, 2, 4, 5, 4],
+  },
+  {
+    id: 'acoustic',
+    label: '民谣原声',
+    desc: '温暖中低频与清脆拨弦泛音',
+    gainsDb: [2, 2, 3, 2, 1, 1, 2, 3, 2, 1],
+  },
+  {
+    id: 'late_night',
+    label: '深夜护耳降炸',
+    desc: '收敛剧烈爆炸低频并轻提对白，深夜看剧不扰人',
+    gainsDb: [-6, -4, -2, 1, 3, 4, 3, 1, -1, -2],
+  },
+];
+
+export type PlayerShortcutAction =
+  | 'play_pause'
+  | 'seek_back_short'
+  | 'seek_fwd_short'
+  | 'seek_back_fine'
+  | 'seek_fwd_fine'
+  | 'seek_back_long'
+  | 'seek_fwd_long'
+  | 'seek_back_10'
+  | 'seek_fwd_10'
+  | 'frame_prev'
+  | 'frame_next'
+  | 'jump_timestamp'
+  | 'speed_reset'
+  | 'speed_down'
+  | 'speed_up'
+  | 'speed_down_big'
+  | 'speed_up_big'
+  | 'vol_up'
+  | 'vol_down'
+  | 'mute'
+  | 'fullscreen'
+  | 'pip'
+  | 'always_on_top'
+  | 'cycle_aspect'
+  | 'rotate_90'
+  | 'flip_h'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'zoom_reset'
+  | 'capture_frame'
+  | 'toggle_subtitle'
+  | 'cycle_sub_mode'
+  | 'sub_delay_minus'
+  | 'sub_delay_plus'
+  | 'sub_size_up'
+  | 'sub_size_down'
+  | 'prev_cue'
+  | 'next_cue'
+  | 'ab_mark_a'
+  | 'ab_mark_b'
+  | 'ab_loop_cue'
+  | 'ab_clear'
+  | 'prev_track'
+  | 'next_track'
+  | 'cycle_repeat'
+  | 'toggle_queue'
+  | 'toggle_eq'
+  | 'toggle_sleep_timer'
+  | 'open_player_settings'
+  | 'toggle_shortcuts_help';
+
+export interface ShortcutMeta {
+  action: PlayerShortcutAction;
+  category: 'playback' | 'speed_frame' | 'audio_video' | 'subtitle_study' | 'playlist_tools';
+  label: string;
+  defaultCombo: string;
+  altCombo?: string;
+}
+
+export const PLAYER_SHORTCUT_CATALOG: readonly ShortcutMeta[] = [
+  // Playback & Navigation
+  { action: 'play_pause', category: 'playback', label: '播放 / 暂停', defaultCombo: 'Space', altCombo: 'K' },
+  { action: 'seek_back_short', category: 'playback', label: '快退（常规步长）', defaultCombo: 'ArrowLeft' },
+  { action: 'seek_fwd_short', category: 'playback', label: '快进（常规步长）', defaultCombo: 'ArrowRight' },
+  { action: 'seek_back_fine', category: 'playback', label: '微调后退（1 秒）', defaultCombo: 'Shift+ArrowLeft' },
+  { action: 'seek_fwd_fine', category: 'playback', label: '微调前进（1 秒）', defaultCombo: 'Shift+ArrowRight' },
+  { action: 'seek_back_long', category: 'playback', label: '大幅快退（30 秒）', defaultCombo: 'Ctrl+ArrowLeft' },
+  { action: 'seek_fwd_long', category: 'playback', label: '大幅快进（30 秒）', defaultCombo: 'Ctrl+ArrowRight' },
+  { action: 'seek_back_10', category: 'playback', label: '快退 10 秒（影院模式）', defaultCombo: 'J' },
+  { action: 'seek_fwd_10', category: 'playback', label: '快进 10 秒（影院模式）', defaultCombo: 'L' },
+  { action: 'jump_timestamp', category: 'playback', label: '精准跳转时间戳', defaultCombo: 'G' },
+
+  // Speed & Frame Stepping
+  { action: 'frame_prev', category: 'speed_frame', label: '逐帧后退 (-1F)', defaultCombo: ',', altCombo: 'F' },
+  { action: 'frame_next', category: 'speed_frame', label: '逐帧前进 (+1F)', defaultCombo: '.', altCombo: 'D' },
+  { action: 'speed_reset', category: 'speed_frame', label: '恢复 1.00× 原速', defaultCombo: 'Z', altCombo: 'Backspace' },
+  { action: 'speed_down', category: 'speed_frame', label: '精细减速 (-0.1×)', defaultCombo: 'X' },
+  { action: 'speed_up', category: 'speed_frame', label: '精细加速 (+0.1×)', defaultCombo: 'C' },
+  { action: 'speed_down_big', category: 'speed_frame', label: '档位减速 (-0.25×)', defaultCombo: '[' },
+  { action: 'speed_up_big', category: 'speed_frame', label: '档位加速 (+0.25×)', defaultCombo: ']' },
+
+  // Audio & Video Controls
+  { action: 'vol_up', category: 'audio_video', label: '音量增大 (+5% 至 200%)', defaultCombo: 'ArrowUp' },
+  { action: 'vol_down', category: 'audio_video', label: '音量减小 (-5%)', defaultCombo: 'ArrowDown' },
+  { action: 'mute', category: 'audio_video', label: '静音切换', defaultCombo: 'M' },
+  { action: 'fullscreen', category: 'audio_video', label: '全屏切换', defaultCombo: 'Enter', altCombo: 'Shift+F' },
+  { action: 'pip', category: 'audio_video', label: '画中画（PiP）', defaultCombo: 'P' },
+  { action: 'always_on_top', category: 'audio_video', label: '窗口置顶开关', defaultCombo: 'T' },
+  { action: 'cycle_aspect', category: 'audio_video', label: '切换画面比例（自适应/16:9/4:3/21:9/填充）', defaultCombo: 'V' },
+  { action: 'rotate_90', category: 'audio_video', label: '画面顺时针旋转 90°', defaultCombo: 'Ctrl+R' },
+  { action: 'flip_h', category: 'audio_video', label: '画面水平镜像翻转', defaultCombo: 'Ctrl+H' },
+  { action: 'zoom_in', category: 'audio_video', label: '画面放大 (+10%)', defaultCombo: 'Ctrl+=' },
+  { action: 'zoom_out', category: 'audio_video', label: '画面缩小 (-10%)', defaultCombo: 'Ctrl+-' },
+  { action: 'zoom_reset', category: 'audio_video', label: '重置缩放与画面变换', defaultCombo: 'Ctrl+0' },
+  { action: 'capture_frame', category: 'audio_video', label: '截取当前视频高清帧', defaultCombo: 'Ctrl+E' },
+
+  // Subtitles & Intensive Listening
+  { action: 'toggle_subtitle', category: 'subtitle_study', label: '显示 / 隐藏字幕', defaultCombo: 'S' },
+  { action: 'cycle_sub_mode', category: 'subtitle_study', label: '切换双语 / 原文 / 译文 / 盲听遮罩', defaultCombo: 'Shift+S' },
+  { action: 'sub_delay_minus', category: 'subtitle_study', label: '字幕提前 100ms', defaultCombo: 'Alt+[' },
+  { action: 'sub_delay_plus', category: 'subtitle_study', label: '字幕延后 100ms', defaultCombo: 'Alt+]' },
+  { action: 'sub_size_up', category: 'subtitle_study', label: '字幕字号增大 (+2px)', defaultCombo: 'Alt+ArrowUp' },
+  { action: 'sub_size_down', category: 'subtitle_study', label: '字幕字号减小 (-2px)', defaultCombo: 'Alt+ArrowDown' },
+  { action: 'prev_cue', category: 'subtitle_study', label: '跳至上一句字幕（精听回听）', defaultCombo: 'Alt+ArrowLeft' },
+  { action: 'next_cue', category: 'subtitle_study', label: '跳至下一句字幕', defaultCombo: 'Alt+ArrowRight' },
+  { action: 'ab_mark_a', category: 'subtitle_study', label: '设定 A-B 复读起点 A', defaultCombo: 'A' },
+  { action: 'ab_mark_b', category: 'subtitle_study', label: '设定 A-B 复读终点 B 并循环', defaultCombo: 'B' },
+  { action: 'ab_loop_cue', category: 'subtitle_study', label: '单句精听循环开关', defaultCombo: 'Alt+L' },
+  { action: 'ab_clear', category: 'subtitle_study', label: '清除 A-B 复读区间', defaultCombo: 'Alt+C' },
+
+  // Playlist, Music Queue & Tools
+  { action: 'prev_track', category: 'playlist_tools', label: '上一集 / 上一曲', defaultCombo: 'PageUp' },
+  { action: 'next_track', category: 'playlist_tools', label: '下一集 / 下一曲', defaultCombo: 'PageDown' },
+  { action: 'cycle_repeat', category: 'playlist_tools', label: '切换循环模式（列表/单曲/随机/顺序）', defaultCombo: 'R' },
+  { action: 'toggle_queue', category: 'playlist_tools', label: '展开 / 收起播放队列', defaultCombo: 'Q' },
+  { action: 'toggle_eq', category: 'playlist_tools', label: '打开 10 段均衡器与音效', defaultCombo: 'Shift+E' },
+  { action: 'toggle_sleep_timer', category: 'playlist_tools', label: '切换睡眠定时关闭', defaultCombo: 'Ctrl+K' },
+  { action: 'open_player_settings', category: 'playlist_tools', label: '打开播放与操控设置', defaultCombo: 'Ctrl+,' },
+  { action: 'toggle_shortcuts_help', category: 'playlist_tools', label: '快捷键速查表', defaultCombo: 'Shift+?', altCombo: 'F1' },
+];
+
+export interface MediaPlayerPreferences {
+  // Playback & Resume
+  seekShortSec: number;
+  seekLongSec: number;
+  seekFineSec: number;
+  holdBoostSpeed: number;
+  speedStep: number;
+  autoResume: boolean;
+  autoPlayNext: boolean;
+  skipIntroSec: number;
+  skipOutroSec: number;
+  repeatMode: RepeatMode;
+  sleepTimerMinutes: number; // 0 = off, -1 = end of current track, >0 = minutes
+
+  // Audio & Music
+  volumeStep: number;
+  maxVolumePercent: number;
+  audioEqPreset: AudioEqPresetId;
+  customEqBands: number[];
+  preservePitch: boolean;
+  showSyncedLyricsInAudio: boolean;
+
+  // Video & Interaction
+  defaultAspectMode: AspectMode;
+  mouseWheelAction: MouseWheelAction;
+  doubleClickAction: 'fullscreen' | 'play_pause';
+  alwaysOnTop: boolean;
+
+  // Subtitle & Study
+  subtitleFontSizePx: number;
+  subtitleBottomMarginPx: number;
+  subtitleBgOpacity: number;
+  subtitlePrimaryColor: string;
+  subtitleSecondaryColor: string;
+  pauseOnWordLookup: boolean;
+  autoSpeakOnWordLookup: boolean;
+
+  // Custom keybindings overriding defaultCombo
+  keybindings: Record<PlayerShortcutAction, string>;
+}
+
+const STORAGE_KEY = 'pinshot_media_player_prefs_v1';
+
+export function buildDefaultKeybindings(): Record<PlayerShortcutAction, string> {
+  const out = {} as Record<PlayerShortcutAction, string>;
+  for (const item of PLAYER_SHORTCUT_CATALOG) {
+    out[item.action] = item.defaultCombo;
+  }
+  return out;
+}
+
+export function createDefaultMediaPlayerPreferences(): MediaPlayerPreferences {
+  return {
+    seekShortSec: 5,
+    seekLongSec: 30,
+    seekFineSec: 1,
+    holdBoostSpeed: 2.0,
+    speedStep: 0.1,
+    autoResume: true,
+    autoPlayNext: true,
+    skipIntroSec: 0,
+    skipOutroSec: 0,
+    repeatMode: 'list',
+    sleepTimerMinutes: 0,
+
+    volumeStep: 5,
+    maxVolumePercent: 200,
+    audioEqPreset: 'flat',
+    customEqBands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    preservePitch: true,
+    showSyncedLyricsInAudio: true,
+
+    defaultAspectMode: 'auto',
+    mouseWheelAction: 'volume',
+    doubleClickAction: 'fullscreen',
+    alwaysOnTop: false,
+
+    subtitleFontSizePx: 22,
+    subtitleBottomMarginPx: 24,
+    subtitleBgOpacity: 0.72,
+    subtitlePrimaryColor: '#ffffff',
+    subtitleSecondaryColor: '#bae6fd',
+    pauseOnWordLookup: true,
+    autoSpeakOnWordLookup: false,
+
+    keybindings: buildDefaultKeybindings(),
+  };
+}
+
+export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
+  const defaults = createDefaultMediaPlayerPreferences();
+  if (typeof window === 'undefined' || !window.localStorage) return defaults;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<MediaPlayerPreferences>;
+    return {
+      ...defaults,
+      ...parsed,
+      customEqBands:
+        Array.isArray(parsed.customEqBands) && parsed.customEqBands.length === 10
+          ? parsed.customEqBands.map((n) => Math.max(-12, Math.min(12, Number(n) || 0)))
+          : defaults.customEqBands,
+      keybindings: {
+        ...defaults.keybindings,
+        ...(parsed.keybindings ?? {}),
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveMediaPlayerPreferences(prefs: MediaPlayerPreferences): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getEqGainsForPreferences(prefs: MediaPlayerPreferences): number[] {
+  if (prefs.audioEqPreset === 'custom') {
+    return prefs.customEqBands.length === 10
+      ? [...prefs.customEqBands]
+      : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  }
+  const preset = AUDIO_EQ_PRESETS.find((p) => p.id === prefs.audioEqPreset);
+  return preset ? [...preset.gainsDb] : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+/**
+ * Normalizes a DOM KeyboardEvent into a canonical shortcut combo string
+ * such as `Space`, `Ctrl+ArrowRight`, `Shift+S`, `Alt+[`, `,`, `.`, `F1`.
+ */
+export function normalizeKeyboardEventCombo(e: {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): string {
+  const parts: string[] = [];
+  if (e.ctrlKey || e.metaKey) parts.push('Ctrl');
+  if (e.altKey) parts.push('Alt');
+
+  let key = e.key;
+  if (e.code === 'Space' || key === ' ') {
+    key = 'Space';
+  } else if (key.length === 1) {
+    if (key === '?' || key === '+' || key === '_' || key === '<' || key === '>') {
+      if (key === '?') {
+        if (e.shiftKey) parts.push('Shift');
+        parts.push('?');
+        return parts.join('+');
+      }
+      if (key === '+') key = '=';
+      if (key === '_') key = '-';
+    } else {
+      key = key.toUpperCase();
+    }
+  }
+
+  // Keep Shift when paired with named keys, letters, or `?`
+  if (e.shiftKey && !['Shift', '?', '+', '_'].includes(key)) {
+    const isSymbolModifiedByShift = !/^[A-Z0-9]$/.test(key) && key.length === 1;
+    if (!isSymbolModifiedByShift) {
+      parts.push('Shift');
+    }
+  }
+
+  parts.push(key);
+  return parts.join('+');
+}
+
+/** Resolves a normalized combo string to a player shortcut action (checking custom keybindings + alt combos). */
+export function resolveShortcutAction(
+  combo: string,
+  keybindings: Record<PlayerShortcutAction, string>
+): PlayerShortcutAction | null {
+  const target = combo.trim().toLowerCase();
+  if (!target) return null;
+
+  for (const meta of PLAYER_SHORTCUT_CATALOG) {
+    const bound = (keybindings[meta.action] ?? meta.defaultCombo).trim().toLowerCase();
+    if (bound === target) return meta.action;
+  }
+  for (const meta of PLAYER_SHORTCUT_CATALOG) {
+    if (meta.altCombo && meta.altCombo.toLowerCase() === target) {
+      return meta.action;
+    }
+  }
+  return null;
+}
+
+/** Parses human timestamp input like `1:23:45`, `12:34`, or `95` (seconds) into milliseconds. */
+export function parseJumpTimestampToMs(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  if (/^\d+(?:\.\d+)?$/.test(cleaned)) {
+    return Math.round(parseFloat(cleaned) * 1000);
+  }
+  const parts = cleaned.split(':').map((p) => p.trim());
+  if (parts.length < 2 || parts.length > 3) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+  if (nums.length === 2) {
+    return Math.round((nums[0] * 60 + nums[1]) * 1000);
+  }
+  return Math.round((nums[0] * 3600 + nums[1] * 60 + nums[2]) * 1000);
+}
+
+/** Picks the next queue index given current index, queue length, repeat mode, and direction (+1/-1). */
+export function computeNextQueueIndex(
+  currentIndex: number,
+  queueLength: number,
+  repeatMode: RepeatMode,
+  direction: 1 | -1,
+  randomValue = Math.random()
+): number | null {
+  if (queueLength <= 0) return null;
+  if (repeatMode === 'one' && direction === 1) {
+    return Math.max(0, Math.min(queueLength - 1, currentIndex));
+  }
+  if (repeatMode === 'shuffle') {
+    if (queueLength === 1) return 0;
+    let pick = Math.floor(Math.max(0, Math.min(0.999999, randomValue)) * queueLength);
+    if (pick === currentIndex) pick = (pick + 1) % queueLength;
+    return pick;
+  }
+  const next = currentIndex + direction;
+  if (next >= 0 && next < queueLength) return next;
+  if (repeatMode === 'list') {
+    return ((next % queueLength) + queueLength) % queueLength;
+  }
+  return null;
+}
+
+/** Finds previous or next subtitle cue start timestamp for intensive listening sentence navigation. */
+export function findAdjacentCueStartMs(
+  cues: readonly { startMs: number; endMs: number }[],
+  positionMs: number,
+  direction: -1 | 1,
+  offsetMs = 0
+): number | null {
+  if (cues.length === 0) return null;
+  const target = positionMs - offsetMs;
+  if (direction === 1) {
+    const next = cues.find((c) => c.startMs > target + 180);
+    return next ? Math.max(0, next.startMs + offsetMs) : null;
+  }
+  // Going backwards: if >1.2s inside current cue, restart current cue; else jump to previous cue
+  for (let i = cues.length - 1; i >= 0; i--) {
+    const c = cues[i];
+    if (target >= c.startMs && target <= c.endMs) {
+      if (target - c.startMs > 1200) {
+        return Math.max(0, c.startMs + offsetMs);
+      }
+      return i > 0 ? Math.max(0, cues[i - 1].startMs + offsetMs) : Math.max(0, c.startMs + offsetMs);
+    }
+    if (c.startMs < target - 180) {
+      return Math.max(0, c.startMs + offsetMs);
+    }
+  }
+  return Math.max(0, cues[0].startMs + offsetMs);
+}
+
+export function cycleAspectMode(current: AspectMode): AspectMode {
+  const order: AspectMode[] = ['auto', '16:9', '4:3', '21:9', 'fill', 'stretch'];
+  const idx = order.indexOf(current);
+  return order[(idx + 1) % order.length];
+}
+
+export function cycleRepeatMode(current: RepeatMode): RepeatMode {
+  const order: RepeatMode[] = ['list', 'one', 'shuffle', 'off'];
+  const idx = order.indexOf(current);
+  return order[(idx + 1) % order.length];
+}
+
+export function formatRepeatModeLabel(mode: RepeatMode): string {
+  switch (mode) {
+    case 'list':
+      return '列表循环';
+    case 'one':
+      return '单曲循环';
+    case 'shuffle':
+      return '随机播放';
+    case 'off':
+      return '顺序播完停';
+  }
+}

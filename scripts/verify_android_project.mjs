@@ -21,16 +21,24 @@ const required = [
   'build.gradle.kts',
   'gradle.properties',
   'app/build.gradle.kts',
+  'app/proguard-rules.pro',
   'app/src/main/AndroidManifest.xml',
+  'app/src/play/res/xml/network_security_config.xml',
+  'app/src/direct/res/xml/network_security_config.xml',
+  'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+  'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml',
   'app/src/main/res/layout/pinshot_player_view.xml',
   'app/src/main/res/values/strings.xml',
   'app/src/main/res/values/themes.xml',
   'app/src/main/res/drawable/ic_pinshot_launcher.xml',
   'app/src/main/java/cn/fwpt/pinshot/mobile/MainActivity.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/billing/PlayBillingManager.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/MediaFormatCatalog.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/PlayerPreferencesStore.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/SubtitleStudyEngine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/MediaSourceClient.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/WhisperAndEntitlementCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/player/PinShotMediaPlaybackService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/UniversalPlayerController.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinShotMobileApp.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/MediaSuiteUnitTest.kt',
@@ -49,11 +57,14 @@ assert(verMatch && verMatch[1] === desktopVer, `Android versionName (${verMatch?
 for (const dep of [
   'androidx.media3:media3-exoplayer:',
   'org.jellyfin.media3:media3-ffmpeg-decoder:',
+  'com.android.billingclient:billing-ktx:',
   'eu.agno3.jcifs:jcifs-ng:',
   'com.squareup.okhttp3:okhttp:',
 ]) {
   assert(appGradle.includes(dep), `Missing required Android dependency: ${dep}`);
 }
+assert(appGradle.includes('create("play")') && appGradle.includes('create("direct")'), 'Missing play/direct productFlavors');
+assert(appGradle.includes('useLegacyPackaging = false'), 'Missing 16KB page-size jniLibs alignment');
 
 // 4. Compliance & no banned terms across Android Kotlin/XML
 const banned = /\b(Snipaste|CleanShot|PixPin|FastStone|ShareX|Flameshot|PicPick|Shottr|Xnip)\b|AI\s*智能?脱敏/i;

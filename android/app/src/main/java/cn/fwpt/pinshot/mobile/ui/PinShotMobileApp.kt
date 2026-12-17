@@ -5,10 +5,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.view.LayoutInflater
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,9 +42,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -59,6 +66,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -86,26 +94,36 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
+import cn.fwpt.pinshot.mobile.BuildConfig
 import cn.fwpt.pinshot.mobile.R
+import cn.fwpt.pinshot.mobile.billing.PlayBillingManager
+import cn.fwpt.pinshot.mobile.billing.StoreProductOffer
 import cn.fwpt.pinshot.mobile.core.AbLoopState
 import cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
+import cn.fwpt.pinshot.mobile.core.HardwareShortcutAction
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
 import cn.fwpt.pinshot.mobile.core.MediaPosterItem
 import cn.fwpt.pinshot.mobile.core.MediaSourceClient
 import cn.fwpt.pinshot.mobile.core.MediaSourceConfig
 import cn.fwpt.pinshot.mobile.core.MediaSourceKind
+import cn.fwpt.pinshot.mobile.core.MobileOrientationMode
+import cn.fwpt.pinshot.mobile.core.MobilePlayerPreferences
+import cn.fwpt.pinshot.mobile.core.MobileRepeatMode
+import cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore
 import cn.fwpt.pinshot.mobile.core.ProFeatureKey
 import cn.fwpt.pinshot.mobile.core.ScrapedMediaType
 import cn.fwpt.pinshot.mobile.core.SubtitleStudyEngine
+import cn.fwpt.pinshot.mobile.core.SwipeGestureAction
 import cn.fwpt.pinshot.mobile.core.TouchGestureIntent
 import cn.fwpt.pinshot.mobile.core.VocabCardItem
 import cn.fwpt.pinshot.mobile.core.WhisperAndEntitlementCore
+import cn.fwpt.pinshot.mobile.core.WhisperModelSpec
 import cn.fwpt.pinshot.mobile.core.WordLookupResult
-import cn.fwpt.pinshot.mobile.player.AudioEqPreset
 import cn.fwpt.pinshot.mobile.player.UniversalPlayerController
 import cn.fwpt.pinshot.mobile.player.VideoEnhancePreset
 import kotlinx.coroutines.delay
@@ -127,20 +145,29 @@ private val PinShotDarkPalette = darkColorScheme(
 
 @OptIn(UnstableApi::class)
 @Composable
-fun PinShotMobileApp(initialMediaUri: Uri? = null) {
+fun PinShotMobileApp(
+    initialMediaUri: Uri? = null,
+    shortcutTick: Int = 0,
+    shortcutAction: HardwareShortcutAction? = null,
+    percentJump: Int? = null,
+    onEnterPip: () -> Boolean = { false }
+) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("pinshot_mobile_v1", Context.MODE_PRIVATE) }
     val playerController = remember { UniversalPlayerController(context) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var entitlement by remember { mutableStateOf(WhisperAndEntitlementCore.loadEntitlement(prefs)) }
+    var playerPrefs by remember { mutableStateOf(PlayerPreferencesStore.load(prefs)) }
     var activeItem by remember { mutableStateOf<MediaPosterItem?>(null) }
     var posters by remember { mutableStateOf<List<MediaPosterItem>>(emptyList()) }
     var sources by remember { mutableStateOf(loadSavedSources(prefs)) }
     var vocabCards by remember { mutableStateOf(loadSavedVocab(prefs)) }
     var subtitles by remember { mutableStateOf<List<BilingualSubtitleCue>>(emptyList()) }
     var statusBanner by remember { mutableStateOf("") }
+    var storeOffers by remember { mutableStateOf<List<StoreProductOffer>>(emptyList()) }
 
     var whisperBridgeUrl by remember { mutableStateOf(prefs.getString("whisper_bridge_url", "") ?: "") }
     var translateEndpoint by remember { mutableStateOf(prefs.getString("translate_endpoint", "") ?: "") }
@@ -152,6 +179,17 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
     var customSubtitleFont by remember { mutableStateOf<FontFamily?>(null) }
     var customSubtitleFontName by remember { mutableStateOf("") }
 
+    val billingManager = remember {
+        if (BuildConfig.IS_PLAY_STORE) {
+            PlayBillingManager(context, prefs) { snap, msg ->
+                entitlement = snap
+                if (msg.isNotBlank()) statusBanner = msg
+            }
+        } else {
+            null
+        }
+    }
+
     val tts = remember {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(context) { status ->
@@ -162,8 +200,42 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
         engine
     }
 
+    LaunchedEffect(billingManager) {
+        billingManager?.connect { offers -> storeOffers = offers }
+    }
+
+    LaunchedEffect(playerPrefs.keepScreenOn, playerPrefs.orientationMode) {
+        activity?.window?.let { win ->
+            if (playerPrefs.keepScreenOn) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        activity?.requestedOrientation = when (playerPrefs.orientationMode) {
+            MobileOrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            MobileOrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            MobileOrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+    }
+
+    fun updatePrefs(next: MobilePlayerPreferences) {
+        playerPrefs = next
+        PlayerPreferencesStore.save(prefs, next)
+        playerController.applyAudioEqPreset(next.eqPreset)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            activeItem?.let { item ->
+                PlayerPreferencesStore.saveResumePosition(
+                    prefs,
+                    item.id,
+                    playerController.exoPlayer.currentPosition,
+                    playerController.exoPlayer.duration
+                )
+            }
+            billingManager?.endConnection()
             tts.stop()
             tts.shutdown()
             playerController.release()
@@ -171,10 +243,49 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
     }
 
     fun openMedia(item: MediaPosterItem) {
+        activeItem?.let { prev ->
+            PlayerPreferencesStore.saveResumePosition(
+                prefs,
+                prev.id,
+                playerController.exoPlayer.currentPosition,
+                playerController.exoPlayer.duration
+            )
+        }
         activeItem = item
         subtitles = emptyList()
-        playerController.playItem(item)
+        val resumeMs = if (playerPrefs.autoResume) {
+            PlayerPreferencesStore.getResumePosition(prefs, item.id)
+        } else {
+            0L
+        }
+        val startMs = if (resumeMs > 5_000L) resumeMs else playerPrefs.skipIntroSec * 1000L
+        playerController.playItem(item, startMs)
+        playerController.applyAudioEqPreset(playerPrefs.eqPreset)
+        if (resumeMs > 5_000L) {
+            statusBanner = "已从 ${SubtitleStudyEngine.formatMsToClock(resumeMs)} 断点续播"
+        } else if (playerPrefs.skipIntroSec > 0) {
+            statusBanner = "已自动跳过片头 ${playerPrefs.skipIntroSec} 秒"
+        }
         selectedTab = 0
+    }
+
+    fun playAdjacentTrack(direction: Int) {
+        if (posters.isEmpty()) {
+            statusBanner = "播放队列为空，请先在「海报墙」扫描本机或刮削片源"
+            return
+        }
+        val curIdx = posters.indexOfFirst { it.id == activeItem?.id }.takeIf { it >= 0 } ?: 0
+        val nextIdx = PlayerPreferencesStore.computeNextQueueIndex(
+            currentIndex = curIdx,
+            queueSize = posters.size,
+            repeatMode = playerPrefs.repeatMode,
+            direction = direction
+        )
+        if (nextIdx == null) {
+            statusBanner = "已到达播放列表末尾"
+        } else {
+            openMedia(posters[nextIdx])
+        }
     }
 
     LaunchedEffect(initialMediaUri) {
@@ -211,7 +322,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
             val parsed = MediaFormatCatalog.parseMediaFilename(fname)
             openMedia(
                 MediaPosterItem(
-                    id = "pick_${System.currentTimeMillis()}",
+                    id = "pick_${uri.toString().hashCode()}",
                     sourceId = "local",
                     sourceKind = MediaSourceKind.LOCAL_DEVICE,
                     title = parsed.cleanTitle,
@@ -236,7 +347,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                 val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
                 val ext = MediaFormatCatalog.extractExtension(uri.lastPathSegment ?: "sub.srt")
                 subtitles = SubtitleStudyEngine.parseSubtitleText(text, ext)
-                statusBanner = "已挂载 ${subtitles.size} 条双语字幕"
+                statusBanner = "已挂载 ${subtitles.size} 条双语字幕 / LRC 歌词"
             }.onFailure {
                 statusBanner = "字幕读取失败：${it.message}"
             }
@@ -246,7 +357,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, entitlement)) {
-                statusBanner = "外挂字体渲染为 Pro 专业版功能，请前往「精听与 Pro」开启 7 天体验或激活"
+                statusBanner = "外挂字体渲染为 Pro 专业版功能，请前往「设置与 Pro」开启体验或升级"
                 selectedTab = 3
                 return@rememberLauncherForActivityResult
             }
@@ -285,8 +396,8 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                     NavigationBarItem(
                         selected = selectedTab == 3,
                         onClick = { selectedTab = 3 },
-                        icon = { Icon(Icons.Default.Bookmark, contentDescription = "精听与 Pro") },
-                        label = { Text("精听/Pro", fontSize = 11.sp) }
+                        icon = { Icon(Icons.Default.Bookmark, contentDescription = "设置与 Pro") },
+                        label = { Text("设置/Pro", fontSize = 11.sp) }
                     )
                 }
             }
@@ -325,16 +436,25 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                     0 -> PlayerTabScreen(
                         playerController = playerController,
                         activeItem = activeItem,
+                        queueItems = posters,
                         subtitles = subtitles,
                         entitlement = entitlement,
+                        playerPrefs = playerPrefs,
                         customSubtitleFont = customSubtitleFont,
                         customSubtitleFontName = customSubtitleFontName,
+                        shortcutTick = shortcutTick,
+                        shortcutAction = shortcutAction,
+                        percentJump = percentJump,
+                        onUpdatePrefs = { updatePrefs(it) },
+                        onPlayQueueItem = { openMedia(it) },
+                        onPlayAdjacent = { playAdjacentTrack(it) },
+                        onEnterPip = onEnterPip,
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
                         onPickSubtitle = { subtitlePicker.launch(arrayOf("*/*")) },
                         onPickFont = { fontPicker.launch(arrayOf("font/*", "*/*")) },
                         onRunWhisper = {
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
-                                statusBanner = "离线 AI 双语字幕为 Pro 专业版功能，请先在「精听/Pro」开启 7 天体验"
+                                statusBanner = "离线 AI 双语字幕为 Pro 专业版功能"
                                 selectedTab = 3
                             } else {
                                 val item = activeItem
@@ -386,7 +506,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                         },
                         onSaveVocabCard = { card ->
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
-                                statusBanner = "精听生词本为 Pro 专业版功能，请先解锁"
+                                statusBanner = "精听生词本为 Pro 专业版功能"
                                 selectedTab = 3
                             } else {
                                 val next = listOf(card) + vocabCards.filterNot { it.lemma.equals(card.lemma, ignoreCase = true) }
@@ -422,7 +542,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_POSTER_WALL, entitlement) &&
                                 cfg.kind != MediaSourceKind.LOCAL_DEVICE
                             ) {
-                                statusBanner = "云盘 / NAS 刮削海报墙为 Pro 专业版功能，请先在「精听/Pro」体验或激活"
+                                statusBanner = "云盘 / NAS 刮削海报墙为 Pro 专业版功能"
                                 selectedTab = 3
                             } else {
                                 val next = sources + cfg
@@ -459,8 +579,10 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                         }
                     )
 
-                    3 -> StudyAndProTabScreen(
+                    3 -> StudySettingsAndProTabScreen(
                         entitlement = entitlement,
+                        playerPrefs = playerPrefs,
+                        storeOffers = storeOffers,
                         vocabCards = vocabCards,
                         whisperBridgeUrl = whisperBridgeUrl,
                         translateEndpoint = translateEndpoint,
@@ -468,6 +590,19 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                         translateModel = translateModel,
                         installedWhisperModels = installedWhisperModels,
                         modelDownloadPct = modelDownloadPct,
+                        onUpdatePrefs = { updatePrefs(it) },
+                        onPurchaseStoreProduct = { productId ->
+                            if (activity != null && billingManager != null) {
+                                billingManager.launchPurchase(activity, productId) { err ->
+                                    statusBanner = err
+                                }
+                            } else {
+                                statusBanner = "请在 Google Play 版本中完成商店订阅"
+                            }
+                        },
+                        onRestorePurchases = {
+                            billingManager?.restorePurchases(silent = false)
+                        },
                         onSaveAiConfig = { whUrl, trUrl, trKey, trModel ->
                             whisperBridgeUrl = whUrl
                             translateEndpoint = trUrl
@@ -483,7 +618,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                         },
                         onDownloadModel = { spec ->
                             scope.launch {
-                                statusBanner = "开始从国内镜像下载 ${spec.label}..."
+                                statusBanner = "开始下载 ${spec.label}..."
                                 WhisperAndEntitlementCore.downloadWhisperModel(context, spec) { pct ->
                                     modelDownloadPct = spec.id to pct
                                 }.onSuccess {
@@ -504,7 +639,7 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                         onExportAnki = {
                             val tsv = SubtitleStudyEngine.exportVocabToAnkiTsv(vocabCards)
                             copyTextToClipboard(context, "PinShot Anki TSV", tsv)
-                            statusBanner = "已复制 ${vocabCards.size} 张 Anki TSV 记忆卡片到剪贴板"
+                            statusBanner = "已复制 ${vocabCards.size} 张 Anki TSV 卡片到剪贴板"
                         },
                         onExportMarkdown = {
                             val md = SubtitleStudyEngine.exportVocabToMarkdown(vocabCards)
@@ -528,6 +663,21 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
                                         statusBanner = "激活失败：${err.message}"
                                     }
                             }
+                        },
+                        onOpenWebUrl = { url ->
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        },
+                        onClearAllLocalData = {
+                            prefs.edit().clear().apply()
+                            sources = emptyList()
+                            posters = emptyList()
+                            vocabCards = emptyList()
+                            subtitles = emptyList()
+                            playerPrefs = MobilePlayerPreferences()
+                            entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs)
+                            statusBanner = "已清除本机全部缓存、片源凭据与学习数据"
                         }
                     )
                 }
@@ -542,10 +692,19 @@ fun PinShotMobileApp(initialMediaUri: Uri? = null) {
 private fun PlayerTabScreen(
     playerController: UniversalPlayerController,
     activeItem: MediaPosterItem?,
+    queueItems: List<MediaPosterItem>,
     subtitles: List<BilingualSubtitleCue>,
     entitlement: EntitlementSnapshot,
+    playerPrefs: MobilePlayerPreferences,
     customSubtitleFont: FontFamily?,
     customSubtitleFontName: String,
+    shortcutTick: Int,
+    shortcutAction: HardwareShortcutAction?,
+    percentJump: Int?,
+    onUpdatePrefs: (MobilePlayerPreferences) -> Unit,
+    onPlayQueueItem: (MediaPosterItem) -> Unit,
+    onPlayAdjacent: (Int) -> Unit,
+    onEnterPip: () -> Boolean,
     onPickLocalMedia: () -> Unit,
     onPickSubtitle: () -> Unit,
     onPickFont: () -> Unit,
@@ -565,12 +724,15 @@ private fun PlayerTabScreen(
     var speed by remember { mutableFloatStateOf(1.0f) }
     var preBoostSpeed by remember { mutableFloatStateOf(1.0f) }
     var volumePercent by remember { mutableIntStateOf(100) }
+    var lastUnmutedVolume by remember { mutableIntStateOf(100) }
     var brightness by remember { mutableFloatStateOf(0.75f) }
     var enhancePreset by remember { mutableStateOf(VideoEnhancePreset.ORIGINAL) }
-    var eqPreset by remember { mutableStateOf(AudioEqPreset.FLAT) }
     var subtitleMode by remember { mutableStateOf("bilingual") }
     var abLoop by remember { mutableStateOf(AbLoopState()) }
     var hudText by remember { mutableStateOf("") }
+    var screenLocked by remember { mutableStateOf(false) }
+    var showQueueOverlay by remember { mutableStateOf(false) }
+    var sleepRemainingSec by remember { mutableIntStateOf(0) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var viewportWidthPx by remember { mutableFloatStateOf(1080f) }
 
@@ -578,11 +740,170 @@ private fun PlayerTabScreen(
     var lookupSentence by remember { mutableStateOf("") }
     var lookupTranslation by remember { mutableStateOf("") }
 
-    LaunchedEffect(player, abLoop) {
+    // Track sleep timer countdown
+    LaunchedEffect(playerPrefs.sleepTimerMinutes) {
+        if (playerPrefs.sleepTimerMinutes > 0) {
+            sleepRemainingSec = playerPrefs.sleepTimerMinutes * 60
+            while (sleepRemainingSec > 0) {
+                delay(1000L)
+                sleepRemainingSec--
+            }
+            player.pause()
+            hudText = "睡眠定时已到，已自动暂停"
+            onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = 0))
+        } else {
+            sleepRemainingSec = 0
+        }
+    }
+
+    // Track playback completion for Repeat / Auto-Play Next / Sleep-After-Track
+    DisposableEffect(player, playerPrefs) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    if (playerPrefs.sleepTimerMinutes == -1) {
+                        onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = 0))
+                        hudText = "本曲 / 本集已播完，已定时暂停"
+                    } else if (playerPrefs.repeatMode == MobileRepeatMode.ONE) {
+                        player.seekTo(playerPrefs.skipIntroSec * 1000L)
+                        player.play()
+                    } else if (playerPrefs.autoPlayNext && queueItems.size > 1) {
+                        onPlayAdjacent(1)
+                    }
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    // Hardware Keyboard Shortcuts (Bluetooth keyboards / Tablets / Chromebooks)
+    LaunchedEffect(shortcutTick) {
+        if (shortcutTick == 0) return@LaunchedEffect
+        val pct = percentJump
+        if (pct != null && durationMs > 0L) {
+            val target = (durationMs * pct) / 100L
+            player.seekTo(target)
+            hudText = "进度跳至 $pct%"
+            return@LaunchedEffect
+        }
+        when (shortcutAction) {
+            HardwareShortcutAction.PLAY_PAUSE -> {
+                if (player.isPlaying) player.pause() else player.play()
+                hudText = if (player.isPlaying) "播放" else "暂停"
+            }
+            HardwareShortcutAction.SEEK_BACK_SHORT -> {
+                val sec = playerPrefs.doubleTapSeekSec
+                player.seekTo((player.currentPosition - sec * 1000L).coerceAtLeast(0L))
+                hudText = "快退 -${sec}s"
+            }
+            HardwareShortcutAction.SEEK_FWD_SHORT -> {
+                val sec = playerPrefs.doubleTapSeekSec
+                player.seekTo((player.currentPosition + sec * 1000L).coerceAtMost(durationMs))
+                hudText = "快进 +${sec}s"
+            }
+            HardwareShortcutAction.SEEK_BACK_FINE -> {
+                player.seekTo((player.currentPosition - 1000L).coerceAtLeast(0L))
+                hudText = "微退 -1s"
+            }
+            HardwareShortcutAction.SEEK_FWD_FINE -> {
+                player.seekTo((player.currentPosition + 1000L).coerceAtMost(durationMs))
+                hudText = "微进 +1s"
+            }
+            HardwareShortcutAction.SEEK_BACK_LONG -> {
+                player.seekTo((player.currentPosition - 30_000L).coerceAtLeast(0L))
+                hudText = "快退 -30s"
+            }
+            HardwareShortcutAction.SEEK_FWD_LONG -> {
+                player.seekTo((player.currentPosition + 30_000L).coerceAtMost(durationMs))
+                hudText = "快进 +30s"
+            }
+            HardwareShortcutAction.FRAME_PREV -> {
+                val t = playerController.stepFrame(-1)
+                hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+            }
+            HardwareShortcutAction.FRAME_NEXT -> {
+                val t = playerController.stepFrame(1)
+                hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+            }
+            HardwareShortcutAction.SPEED_RESET -> {
+                speed = playerController.setPlaybackSpeed(1.0f, playerPrefs.preservePitch)
+                hudText = "原速 1.00×"
+            }
+            HardwareShortcutAction.SPEED_DOWN -> {
+                speed = playerController.setPlaybackSpeed(speed - 0.1f, playerPrefs.preservePitch)
+                hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+            }
+            HardwareShortcutAction.SPEED_UP -> {
+                speed = playerController.setPlaybackSpeed(speed + 0.1f, playerPrefs.preservePitch)
+                hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+            }
+            HardwareShortcutAction.VOL_UP -> {
+                volumePercent = (volumePercent + 5).coerceAtMost(playerPrefs.maxVolumePercent)
+                lastUnmutedVolume = volumePercent
+                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
+                hudText = "音量 $volumePercent%"
+            }
+            HardwareShortcutAction.VOL_DOWN -> {
+                volumePercent = (volumePercent - 5).coerceAtLeast(0)
+                if (volumePercent > 0) lastUnmutedVolume = volumePercent
+                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
+                hudText = "音量 $volumePercent%"
+            }
+            HardwareShortcutAction.MUTE -> {
+                volumePercent = if (volumePercent > 0) 0 else lastUnmutedVolume.coerceAtLeast(50)
+                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
+                hudText = if (volumePercent == 0) "已静音" else "恢复音量 $volumePercent%"
+            }
+            HardwareShortcutAction.TOGGLE_SUBTITLE -> {
+                subtitleMode = when (subtitleMode) {
+                    "bilingual" -> "primary"
+                    "primary" -> "off"
+                    else -> "bilingual"
+                }
+                hudText = "字幕：$subtitleMode"
+            }
+            HardwareShortcutAction.AB_MARK_A -> {
+                abLoop = abLoop.copy(startMs = player.currentPosition)
+                hudText = "已设 A 点"
+            }
+            HardwareShortcutAction.AB_MARK_B -> {
+                val a = if (abLoop.startMs >= 0) abLoop.startMs else (player.currentPosition - 4_000L).coerceAtLeast(0L)
+                val b = player.currentPosition.coerceAtLeast(a + 500L)
+                abLoop = abLoop.copy(enabled = !abLoop.enabled, startMs = a, endMs = b)
+                hudText = if (abLoop.enabled) "A-B 复读开启" else "A-B 复读关闭"
+            }
+            HardwareShortcutAction.CYCLE_REPEAT -> {
+                val nextMode = playerPrefs.repeatMode.next()
+                onUpdatePrefs(playerPrefs.copy(repeatMode = nextMode))
+                hudText = "循环：${nextMode.label}"
+            }
+            HardwareShortcutAction.CYCLE_ASPECT -> {
+                val nextAspect = playerPrefs.aspectMode.next()
+                onUpdatePrefs(playerPrefs.copy(aspectMode = nextAspect))
+                playerController.applyAspectMode(playerViewRef, nextAspect)
+                hudText = "画面比例：${nextAspect.label}"
+            }
+            HardwareShortcutAction.ENTER_PIP -> {
+                if (onEnterPip()) hudText = "画中画模式"
+            }
+            HardwareShortcutAction.PREV_TRACK -> onPlayAdjacent(-1)
+            HardwareShortcutAction.NEXT_TRACK -> onPlayAdjacent(1)
+            null -> Unit
+        }
+    }
+
+    LaunchedEffect(player, abLoop, playerPrefs.skipOutroSec) {
         while (true) {
             isPlaying = player.isPlaying
             currentMs = player.currentPosition.coerceAtLeast(0L)
             durationMs = player.duration.coerceAtLeast(1L)
+            if (playerPrefs.skipOutroSec > 0 && durationMs > (playerPrefs.skipIntroSec + playerPrefs.skipOutroSec + 10) * 1000L) {
+                if (currentMs >= durationMs - playerPrefs.skipOutroSec * 1000L && queueItems.size > 1) {
+                    hudText = "已自动跳过片尾 (${playerPrefs.skipOutroSec}s)"
+                    onPlayAdjacent(1)
+                }
+            }
             if (abLoop.enabled && abLoop.startMs >= 0L && abLoop.endMs > abLoop.startMs) {
                 if (currentMs >= abLoop.endMs) {
                     if (abLoop.shadowingPauseMs > 0L) {
@@ -612,63 +933,66 @@ private fun PlayerTabScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top Header & Quick Media Tools
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF0F172A))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = activeItem?.title ?: "PinShot 全能影音播放台",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (activeItem != null) {
-                        "${activeItem.extension.uppercase()} · Media3 + FFmpeg 全格式硬软解"
-                    } else {
-                        "通吃 MKV / AVI / RMVB / FLAC / APE / DTS / WebDAV / SMB"
-                    },
-                    fontSize = 11.sp,
-                    color = Color(0xFF94A3B8),
-                    maxLines = 1
-                )
-            }
-            Button(
-                onClick = onPickLocalMedia,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.height(34.dp)
+        if (!screenLocked) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF0F172A))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("打开文件", fontSize = 12.sp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = activeItem?.title ?: "PinShot 全能影音播放台",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (activeItem != null) {
+                            "${activeItem.extension.uppercase()} · ${playerPrefs.repeatMode.label} · ${playerPrefs.eqPreset.label}"
+                        } else {
+                            "通吃 MKV / AVI / RMVB / FLAC / APE / DTS / WebDAV / SMB"
+                        },
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        maxLines = 1
+                    )
+                }
+                SmallActionPill("队列(${queueItems.size})") { showQueueOverlay = !showQueueOverlay }
+                Spacer(Modifier.width(6.dp))
+                Button(
+                    onClick = onPickLocalMedia,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("打开文件", fontSize = 12.sp)
+                }
             }
         }
 
-        // Video / Audio Cinema Viewport with PotPlayer-Style Gestures
+        // Video / Audio Cinema Viewport with Configurable Touch Gestures & Screen Lock
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .background(Color(0xFF020617))
                 .onSizeChanged { viewportWidthPx = it.width.toFloat().coerceAtLeast(1f) }
-                .pointerInput(Unit) {
+                .pointerInput(screenLocked, playerPrefs) {
+                    if (screenLocked) return@pointerInput
                     var longPressBoosting = false
                     detectTapGestures(
                         onDoubleTap = { offset ->
+                            val stepMs = playerPrefs.doubleTapSeekSec * 1000L
                             when {
                                 offset.x < viewportWidthPx * 0.33f -> {
-                                    val t = (player.currentPosition - 10_000L).coerceAtLeast(0L)
-                                    player.seekTo(t)
-                                    hudText = "快退 10 秒"
+                                    player.seekTo((player.currentPosition - stepMs).coerceAtLeast(0L))
+                                    hudText = "快退 ${playerPrefs.doubleTapSeekSec} 秒"
                                 }
                                 offset.x > viewportWidthPx * 0.67f -> {
-                                    val t = (player.currentPosition + 10_000L).coerceAtMost(durationMs)
-                                    player.seekTo(t)
-                                    hudText = "快进 10 秒"
+                                    player.seekTo((player.currentPosition + stepMs).coerceAtMost(durationMs))
+                                    hudText = "快进 ${playerPrefs.doubleTapSeekSec} 秒"
                                 }
                                 else -> {
                                     if (player.isPlaying) player.pause() else player.play()
@@ -678,20 +1002,21 @@ private fun PlayerTabScreen(
                         onLongPress = {
                             preBoostSpeed = speed
                             longPressBoosting = true
-                            speed = playerController.setPlaybackSpeed(2.0f)
-                            hudText = "长按极速 2.00×"
+                            speed = playerController.setPlaybackSpeed(playerPrefs.longPressSpeed, playerPrefs.preservePitch)
+                            hudText = "长按极速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
                         },
                         onPress = {
                             tryAwaitRelease()
                             if (longPressBoosting) {
                                 longPressBoosting = false
-                                speed = playerController.setPlaybackSpeed(preBoostSpeed)
+                                speed = playerController.setPlaybackSpeed(preBoostSpeed, playerPrefs.preservePitch)
                                 hudText = "恢复原速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
                             }
                         }
                     )
                 }
-                .pointerInput(Unit) {
+                .pointerInput(screenLocked, playerPrefs) {
+                    if (screenLocked) return@pointerInput
                     var startRatio = 0.5f
                     var totalDx = 0f
                     var totalDy = 0f
@@ -713,26 +1038,52 @@ private fun PlayerTabScreen(
                             totalDy += dragAmount.y
                             when (SubtitleStudyEngine.classifyTouchGesture(totalDx, totalDy, startRatio)) {
                                 TouchGestureIntent.SEEK -> {
-                                    val deltaMs = (totalDx * 85f).toLong()
+                                    val deltaMs = (totalDx * 85f * playerPrefs.seekSensitivity).toLong()
                                     val target = (startPos + deltaMs).coerceIn(0L, durationMs)
                                     player.seekTo(target)
                                     hudText = "手势精调 ${SubtitleStudyEngine.formatMsToClock(target)}"
                                 }
                                 TouchGestureIntent.BRIGHTNESS -> {
-                                    val next = (startBright - totalDy / 600f).coerceIn(0.05f, 1.0f)
-                                    brightness = next
-                                    activity?.window?.let { win ->
-                                        val lp = win.attributes
-                                        lp.screenBrightness = next
-                                        win.attributes = lp
+                                    when (playerPrefs.leftSwipeAction) {
+                                        SwipeGestureAction.BRIGHTNESS -> {
+                                            val next = (startBright - totalDy / 600f).coerceIn(0.05f, 1.0f)
+                                            brightness = next
+                                            activity?.window?.let { win ->
+                                                val lp = win.attributes
+                                                lp.screenBrightness = next
+                                                win.attributes = lp
+                                            }
+                                            hudText = "屏幕亮度 ${(next * 100).toInt()}%"
+                                        }
+                                        SwipeGestureAction.VOLUME -> {
+                                            val nextVol = (startVol - (totalDy / 3.5f).toInt()).coerceIn(0, playerPrefs.maxVolumePercent)
+                                            volumePercent = nextVol
+                                            playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
+                                            hudText = "音量 $nextVol%"
+                                        }
+                                        SwipeGestureAction.DISABLED -> Unit
                                     }
-                                    hudText = "屏幕亮度 ${(next * 100).toInt()}%"
                                 }
                                 TouchGestureIntent.VOLUME -> {
-                                    val nextVol = (startVol - (totalDy / 3.5f).toInt()).coerceIn(0, 200)
-                                    volumePercent = nextVol
-                                    playerController.setSoftwareVolumePercent(nextVol)
-                                    hudText = if (nextVol > 100) "音量增益 $nextVol%" else "音量 $nextVol%"
+                                    when (playerPrefs.rightSwipeAction) {
+                                        SwipeGestureAction.VOLUME -> {
+                                            val nextVol = (startVol - (totalDy / 3.5f).toInt()).coerceIn(0, playerPrefs.maxVolumePercent)
+                                            volumePercent = nextVol
+                                            playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
+                                            hudText = if (nextVol > 100) "音量增益 $nextVol%" else "音量 $nextVol%"
+                                        }
+                                        SwipeGestureAction.BRIGHTNESS -> {
+                                            val next = (startBright - totalDy / 600f).coerceIn(0.05f, 1.0f)
+                                            brightness = next
+                                            activity?.window?.let { win ->
+                                                val lp = win.attributes
+                                                lp.screenBrightness = next
+                                                win.attributes = lp
+                                            }
+                                            hudText = "屏幕亮度 ${(next * 100).toInt()}%"
+                                        }
+                                        SwipeGestureAction.DISABLED -> Unit
+                                    }
                                 }
                                 TouchGestureIntent.NONE -> Unit
                             }
@@ -745,14 +1096,35 @@ private fun PlayerTabScreen(
                 factory = { ctx ->
                     val view = LayoutInflater.from(ctx).inflate(R.layout.pinshot_player_view, null) as PlayerView
                     view.player = player
+                    playerController.applyAspectMode(view, playerPrefs.aspectMode)
                     playerViewRef = view
                     view
                 },
                 update = { view ->
                     if (view.player !== player) view.player = player
+                    playerController.applyAspectMode(view, playerPrefs.aspectMode)
                     playerController.applyVideoEnhanceEffect(view.videoSurfaceView, enhancePreset)
                 }
             )
+
+            // Floating Screen Lock Button (always accessible)
+            IconButton(
+                onClick = {
+                    screenLocked = !screenLocked
+                    hudText = if (screenLocked) "屏幕已防误触锁定（点击锁图标解锁）" else "屏幕已解锁"
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 8.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x99020617))
+            ) {
+                Icon(
+                    if (screenLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                    contentDescription = if (screenLocked) "解锁屏幕" else "锁定屏幕防误触",
+                    tint = if (screenLocked) Color(0xFF38BDF8) else Color(0xCCFFFFFF)
+                )
+            }
 
             if (activeItem == null) {
                 Column(
@@ -762,7 +1134,7 @@ private fun PlayerTabScreen(
                     Text("PinShot 全能影院与离线精听", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "支持所有常见视频与无损音频格式 · 左滑亮度 / 右滑音量(200%) / 横滑定位 / 长按 2×",
+                        "支持所有常见视频与无损音频格式 · 左滑亮度 / 右滑音量 / 横滑定位 / 长按极速 / 外接键盘快捷键",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8),
                         modifier = Modifier.padding(horizontal = 24.dp)
@@ -776,19 +1148,52 @@ private fun PlayerTabScreen(
                 Column(
                     modifier = Modifier
                         .align(Alignment.Center)
+                        .fillMaxWidth(0.9f)
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color(0xCC0F172A))
-                        .padding(24.dp),
+                        .padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(48.dp))
-                    Spacer(Modifier.height(8.dp))
-                    Text(activeItem.title, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Icon(Icons.Default.VolumeUp, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(44.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text(activeItem.title, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        "Hi-Res 全格式音频精听 · ${activeItem.extension.uppercase()} · EQ: ${eqPreset.label}",
+                        "Hi-Res 全格式音乐 · ${activeItem.extension.uppercase()} · EQ: ${playerPrefs.eqPreset.label}",
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )
+                    if (playerPrefs.showSyncedLyricsInAudio && subtitles.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 170.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items(subtitles, key = { it.id }) { cue ->
+                                val isCur = activeCue?.id == cue.id
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (isCur) Color(0x3338BDF8) else Color.Transparent)
+                                        .clickable { player.seekTo(cue.startMs) }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        cue.primaryText,
+                                        color = if (isCur) Color.White else Color(0xAA94A3B8),
+                                        fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
+                                        fontSize = if (isCur) 14.sp else 12.5.sp
+                                    )
+                                    if (cue.secondaryText.isNotBlank()) {
+                                        Text(cue.secondaryText, color = Color(0xFFBAE6FD), fontSize = 11.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -809,14 +1214,57 @@ private fun PlayerTabScreen(
                 }
             }
 
-            // Clickable Bilingual Subtitle Overlay (with optional External TTF/OTF Font)
-            if (activeCue != null && subtitleMode != "off") {
+            // Play Queue Overlay
+            if (showQueueOverlay && !screenLocked) {
+                Card(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .fillMaxWidth(0.75f)
+                        .heightIn(max = 280.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xF00F172A))
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("播放队列 (${queueItems.size})", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
+                            Text("✕", modifier = Modifier.clickable { showQueueOverlay = false }.padding(4.dp))
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (queueItems.isEmpty()) {
+                            Text("暂无队列，请先在海报墙扫描本机或刮削片源。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                items(queueItems, key = { it.id }) { q ->
+                                    val isCur = q.id == activeItem?.id
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(if (isCur) Color(0xFF1D4ED8) else Color(0xFF1E293B))
+                                            .clickable {
+                                                onPlayQueueItem(q)
+                                                showQueueOverlay = false
+                                            }
+                                            .padding(8.dp)
+                                    ) {
+                                        Text(q.title, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text(q.extension.uppercase(), fontSize = 10.5.sp, color = Color(0xFF94A3B8))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clickable Bilingual Subtitle Overlay
+            if (activeCue != null && subtitleMode != "off" && !(activeItem?.assetKind == MediaAssetKind.AUDIO && playerPrefs.showSyncedLyricsInAudio)) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(horizontal = 12.dp, vertical = 12.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xBF020617))
+                        .background(Color(0xFF020617).copy(alpha = playerPrefs.subtitleBgAlpha))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -827,12 +1275,13 @@ private fun PlayerTabScreen(
                                 Text(
                                     text = tok.text,
                                     color = Color.White,
-                                    fontSize = 17.sp,
+                                    fontSize = playerPrefs.subtitleFontSizeSp.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = customSubtitleFont ?: FontFamily.Default,
-                                    modifier = if (tok.clickable) {
+                                    modifier = if (tok.clickable && !screenLocked) {
                                         Modifier.clickable {
-                                            player.pause()
+                                            if (playerPrefs.pauseOnWordLookup) player.pause()
+                                            if (playerPrefs.autoSpeakOnWordLookup) onSpeakWord(tok.normalizedWord)
                                             lookupSentence = activeCue.primaryText
                                             lookupTranslation = activeCue.secondaryText
                                             lookupHit = SubtitleStudyEngine.lookupWordOffline(tok.normalizedWord)
@@ -849,7 +1298,7 @@ private fun PlayerTabScreen(
                         Text(
                             text = activeCue.secondaryText,
                             color = Color(0xFFBAE6FD),
-                            fontSize = 14.sp,
+                            fontSize = (playerPrefs.subtitleFontSizeSp - 3).coerceAtLeast(12).sp,
                             fontFamily = customSubtitleFont ?: FontFamily.Default
                         )
                     }
@@ -858,7 +1307,7 @@ private fun PlayerTabScreen(
 
             // Instant Offline Word Lookup Popover
             val hit = lookupHit
-            if (hit != null) {
+            if (hit != null && !screenLocked) {
                 Card(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -919,117 +1368,150 @@ private fun PlayerTabScreen(
             }
         }
 
-        // Bottom PotPlayer Geek Control Deck & A-B Study Bar
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF0F172A))
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-        ) {
-            Slider(
-                value = currentMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                onValueChange = { player.seekTo(it.toLong()) },
-                valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                modifier = Modifier.height(28.dp)
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                IconButton(
-                    onClick = { if (isPlaying) player.pause() else player.play() },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = "播放/暂停",
-                        tint = Color.White
-                    )
-                }
-                Text(
-                    "${SubtitleStudyEngine.formatMsToClock(currentMs)} / ${SubtitleStudyEngine.formatMsToClock(durationMs)}",
-                    fontSize = 11.sp,
-                    color = Color(0xFFCBD5E1)
-                )
-                Spacer(Modifier.weight(1f))
-                SmallActionPill("-1F") {
-                    val t = playerController.stepFrame(-1)
-                    hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
-                }
-                SmallActionPill("+1F") {
-                    val t = playerController.stepFrame(1)
-                    hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
-                }
-                SmallActionPill("${String.format(Locale.ROOT, "%.2f", speed)}×") {
-                    val next = if (speed >= 2.5f) 0.5f else speed + 0.25f
-                    speed = playerController.setPlaybackSpeed(next)
-                    hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-            Row(
+        // Bottom Controls (hidden when screenLocked)
+        if (!screenLocked) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .background(Color(0xFF0F172A))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
-                SmallActionPill(if (abLoop.startMs >= 0) "A已设" else "设A点") {
-                    abLoop = abLoop.copy(startMs = currentMs)
-                    hudText = "已设 A 点 ${SubtitleStudyEngine.formatMsToClock(currentMs)}"
-                }
-                SmallActionPill(if (abLoop.enabled) "停复读(${abLoop.repeatCount})" else "设B复读") {
-                    if (abLoop.enabled) {
-                        abLoop = AbLoopState()
-                        hudText = "已关闭 A-B 复读"
-                    } else {
-                        val a = if (abLoop.startMs >= 0) abLoop.startMs else (currentMs - 4_000L).coerceAtLeast(0L)
-                        val b = currentMs.coerceAtLeast(a + 500L)
-                        abLoop = abLoop.copy(enabled = true, startMs = a, endMs = b, repeatCount = 0)
-                        hudText = "A-B 精听复读已开启"
-                    }
-                }
-                SmallActionPill("跟读停${abLoop.shadowingPauseMs / 1000.0}s") {
-                    val nextPause = when (abLoop.shadowingPauseMs) {
-                        0L -> 1500L
-                        1500L -> 3000L
-                        else -> 0L
-                    }
-                    abLoop = abLoop.copy(shadowingPauseMs = nextPause)
-                    hudText = "跟读停顿 ${nextPause / 1000.0} 秒"
-                }
-                SmallActionPill("AI双语字幕") { onRunWhisper() }
-                SmallActionPill("AI翻译字幕") { onTranslateSubtitles() }
-                SmallActionPill("外挂字幕") { onPickSubtitle() }
-                SmallActionPill(if (customSubtitleFontName.isNotEmpty()) "字体✓" else "外挂字体") { onPickFont() }
-                SmallActionPill("画质:${enhancePreset.label}") {
-                    if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, entitlement)) {
-                        onRequirePro("轻量画质增强为 Pro 专业版功能，请先解锁")
-                    } else {
-                        val values = VideoEnhancePreset.entries
-                        enhancePreset = values[(enhancePreset.ordinal + 1) % values.size]
-                        playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, enhancePreset)
-                        hudText = "画质模式：${enhancePreset.label}"
-                    }
-                }
-                SmallActionPill("EQ:${eqPreset.label}") {
-                    val values = AudioEqPreset.entries
-                    eqPreset = values[(eqPreset.ordinal + 1) % values.size]
-                    playerController.applyAudioEqPreset(eqPreset)
-                    hudText = "音效模式：${eqPreset.label}"
-                }
-                SmallActionPill(
-                    when (subtitleMode) {
-                        "bilingual" -> "字幕:双语"
-                        "primary" -> "字幕:原文"
-                        else -> "字幕:关"
-                    }
+                Slider(
+                    value = currentMs.toFloat().coerceIn(0f, durationMs.toFloat()),
+                    onValueChange = { player.seekTo(it.toLong()) },
+                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                    modifier = Modifier.height(28.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    subtitleMode = when (subtitleMode) {
-                        "bilingual" -> "primary"
-                        "primary" -> "off"
-                        else -> "bilingual"
+                    IconButton(onClick = { onPlayAdjacent(-1) }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "上一曲", tint = Color.White)
+                    }
+                    IconButton(
+                        onClick = { if (isPlaying) player.pause() else player.play() },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = "播放/暂停",
+                            tint = Color.White
+                        )
+                    }
+                    IconButton(onClick = { onPlayAdjacent(1) }, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.SkipNext, contentDescription = "下一曲", tint = Color.White)
+                    }
+                    Text(
+                        "${SubtitleStudyEngine.formatMsToClock(currentMs)} / ${SubtitleStudyEngine.formatMsToClock(durationMs)}",
+                        fontSize = 11.sp,
+                        color = Color(0xFFCBD5E1)
+                    )
+                    Spacer(Modifier.weight(1f))
+                    SmallActionPill("-1F") {
+                        val t = playerController.stepFrame(-1)
+                        hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                    }
+                    SmallActionPill("+1F") {
+                        val t = playerController.stepFrame(1)
+                        hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                    }
+                    SmallActionPill("${String.format(Locale.ROOT, "%.2f", speed)}×") {
+                        val next = if (speed >= 2.5f) 0.5f else speed + 0.25f
+                        speed = playerController.setPlaybackSpeed(next, playerPrefs.preservePitch)
+                        hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SmallActionPill(playerPrefs.repeatMode.label) {
+                        val next = playerPrefs.repeatMode.next()
+                        onUpdatePrefs(playerPrefs.copy(repeatMode = next))
+                        hudText = "循环模式：${next.label}"
+                    }
+                    SmallActionPill(playerPrefs.aspectMode.label) {
+                        val next = playerPrefs.aspectMode.next()
+                        onUpdatePrefs(playerPrefs.copy(aspectMode = next))
+                        playerController.applyAspectMode(playerViewRef, next)
+                        hudText = "画面比例：${next.label}"
+                    }
+                    SmallActionPill(playerPrefs.orientationMode.label) {
+                        val next = playerPrefs.orientationMode.next()
+                        onUpdatePrefs(playerPrefs.copy(orientationMode = next))
+                        hudText = "屏幕方向：${next.label}"
+                    }
+                    SmallActionPill("画中画") {
+                        if (onEnterPip()) hudText = "已进入画中画" else hudText = "当前设备不支持画中画"
+                    }
+                    SmallActionPill(
+                        when {
+                            playerPrefs.sleepTimerMinutes == -1 -> "定时:播完停"
+                            sleepRemainingSec > 0 -> "定时:${(sleepRemainingSec + 59) / 60}m"
+                            else -> "睡眠定时"
+                        }
+                    ) {
+                        val cycle = listOf(0, 15, 30, 60, -1)
+                        val next = cycle[(cycle.indexOf(playerPrefs.sleepTimerMinutes) + 1) % cycle.size]
+                        onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = next))
+                        hudText = when (next) {
+                            0 -> "睡眠定时已关闭"
+                            -1 -> "定时：播完本曲 / 本集后暂停"
+                            else -> "定时：$next 分钟后暂停"
+                        }
+                    }
+                    SmallActionPill(if (abLoop.startMs >= 0) "A已设" else "设A点") {
+                        abLoop = abLoop.copy(startMs = currentMs)
+                        hudText = "已设 A 点 ${SubtitleStudyEngine.formatMsToClock(currentMs)}"
+                    }
+                    SmallActionPill(if (abLoop.enabled) "停复读(${abLoop.repeatCount})" else "设B复读") {
+                        if (abLoop.enabled) {
+                            abLoop = AbLoopState()
+                            hudText = "已关闭 A-B 复读"
+                        } else {
+                            val a = if (abLoop.startMs >= 0) abLoop.startMs else (currentMs - 4_000L).coerceAtLeast(0L)
+                            val b = currentMs.coerceAtLeast(a + 500L)
+                            abLoop = abLoop.copy(enabled = true, startMs = a, endMs = b, repeatCount = 0)
+                            hudText = "A-B 精听复读已开启"
+                        }
+                    }
+                    SmallActionPill("AI双语字幕") { onRunWhisper() }
+                    SmallActionPill("AI翻译字幕") { onTranslateSubtitles() }
+                    SmallActionPill("字幕/歌词") { onPickSubtitle() }
+                    SmallActionPill(if (customSubtitleFontName.isNotEmpty()) "字体✓" else "外挂字体") { onPickFont() }
+                    SmallActionPill("画质:${enhancePreset.label}") {
+                        if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, entitlement)) {
+                            onRequirePro("轻量画质增强为 Pro 专业版功能，请先解锁")
+                        } else {
+                            val values = VideoEnhancePreset.entries
+                            enhancePreset = values[(enhancePreset.ordinal + 1) % values.size]
+                            playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, enhancePreset)
+                            hudText = "画质模式：${enhancePreset.label}"
+                        }
+                    }
+                    SmallActionPill("EQ:${playerPrefs.eqPreset.label}") {
+                        val next = playerPrefs.eqPreset.next()
+                        onUpdatePrefs(playerPrefs.copy(eqPreset = next))
+                        hudText = "音效模式：${next.label}"
+                    }
+                    SmallActionPill(
+                        when (subtitleMode) {
+                            "bilingual" -> "字幕:双语"
+                            "primary" -> "字幕:原文"
+                            else -> "字幕:关"
+                        }
+                    ) {
+                        subtitleMode = when (subtitleMode) {
+                            "bilingual" -> "primary"
+                            "primary" -> "off"
+                            else -> "bilingual"
+                        }
                     }
                 }
             }
@@ -1195,7 +1677,7 @@ private fun MediaSourcesTabScreen(
     ) {
         Text("接入云盘 / NAS / 媒体服务器", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Text(
-            "当前状态：${entitlement.tierLabel} · 支持 WebDAV / SMB2-3 / Emby / Jellyfin / 夸克·阿里·百度·115 网盘聚合",
+            "当前状态：${entitlement.tierLabel} · 支持 WebDAV / SMB2-3 / Emby / Jellyfin / 主流网盘聚合",
             fontSize = 12.sp,
             color = Color(0xFF94A3B8)
         )
@@ -1221,7 +1703,7 @@ private fun MediaSourcesTabScreen(
         Text(presetHint, fontSize = 11.5.sp, color = Color(0xFF7DD3FC))
 
         OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("片库名称") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, label = { Text("服务器地址 (WebDAV / Emby / Jellyfin / smb://)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, label = { Text("服务器地址 (推荐 HTTPS 或 smb://)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(value = rootPath, onValueChange = { rootPath = it }, label = { Text("起始路径 (默认 /Movies)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名 (Emby/Jellyfin 可留空)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         OutlinedTextField(
@@ -1285,8 +1767,10 @@ private fun MediaSourcesTabScreen(
 }
 
 @Composable
-private fun StudyAndProTabScreen(
+private fun StudySettingsAndProTabScreen(
     entitlement: EntitlementSnapshot,
+    playerPrefs: MobilePlayerPreferences,
+    storeOffers: List<StoreProductOffer>,
     vocabCards: List<VocabCardItem>,
     whisperBridgeUrl: String,
     translateEndpoint: String,
@@ -1294,19 +1778,25 @@ private fun StudyAndProTabScreen(
     translateModel: String,
     installedWhisperModels: Set<String>,
     modelDownloadPct: Pair<String, Int>?,
+    onUpdatePrefs: (MobilePlayerPreferences) -> Unit,
+    onPurchaseStoreProduct: (String) -> Unit,
+    onRestorePurchases: () -> Unit,
     onSaveAiConfig: (String, String, String, String) -> Unit,
-    onDownloadModel: (cn.fwpt.pinshot.mobile.core.WhisperModelSpec) -> Unit,
+    onDownloadModel: (WhisperModelSpec) -> Unit,
     onDeleteVocab: (String) -> Unit,
     onExportAnki: () -> Unit,
     onExportMarkdown: () -> Unit,
     onStartTrial: () -> Unit,
-    onActivateCode: (String) -> Unit
+    onActivateCode: (String) -> Unit,
+    onOpenWebUrl: (String) -> Unit,
+    onClearAllLocalData: () -> Unit
 ) {
     var whUrl by remember(whisperBridgeUrl) { mutableStateOf(whisperBridgeUrl) }
     var trUrl by remember(translateEndpoint) { mutableStateOf(translateEndpoint) }
     var trKey by remember(translateApiKey) { mutableStateOf(translateApiKey) }
     var trModel by remember(translateModel) { mutableStateOf(translateModel) }
     var licenseInput by remember { mutableStateOf("") }
+    var showShortcutGuide by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1315,7 +1805,7 @@ private fun StudyAndProTabScreen(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Pro Membership & Free vs Pro Tier Card
+        // 1. Pro Membership Card (Google Play Billing in `play` flavor vs Direct Code in `direct` flavor)
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
@@ -1323,35 +1813,167 @@ private fun StudyAndProTabScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("PinShot 会员权益：${entitlement.tierLabel}", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC))
                 Text(
-                    "免费版永久包含全格式视频/音频播放、基础外挂字幕与手势逐帧操控；Pro 专业版解锁离线 AI 双语字幕精听、云盘/NAS 刮削海报墙与画质增强/外挂字体。",
+                    "免费版永久包含全格式视频/音频播放、外挂字幕、手势调速与逐帧步进；Pro 专业版解锁离线 AI 双语字幕精听、云盘/NAS 刮削海报墙与画质增强/外挂字体。",
                     fontSize = 12.sp,
                     color = Color(0xFFCBD5E1)
                 )
-                if (!entitlement.isPro && !entitlement.isTrialActive) {
-                    Button(
-                        onClick = onStartTrial,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("立即开启 7 天全功能 Pro 免费体验")
+
+                if (BuildConfig.IS_PLAY_STORE) {
+                    // Google Play Payments Policy compliant UI (ONLY Google Play Billing + Restore + Terms)
+                    storeOffers.forEach { offer ->
+                        Button(
+                            onClick = { onPurchaseStoreProduct(offer.productId) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("${offer.title} · ${offer.formattedPrice}")
+                        }
                     }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = licenseInput,
-                        onValueChange = { licenseInput = it },
-                        label = { Text("输入 Pro 激活码 (PS-XXXX-...)") },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true
+                    OutlinedButton(onClick = onRestorePurchases, modifier = Modifier.fillMaxWidth()) {
+                        Text("恢复 Google Play 购买记录")
+                    }
+                    Text(
+                        "订阅说明：按年订阅含 7 天免费试用，试用结束后自动续费，您可随时在 Google Play 商店 → 付款和订阅中取消；永久买断为一次性付费。",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8)
                     )
-                    Button(onClick = { onActivateCode(licenseInput) }) {
-                        Text("激活")
+                } else {
+                    if (!entitlement.isPro && !entitlement.isTrialActive) {
+                        Button(
+                            onClick = onStartTrial,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("立即开启 7 天全功能 Pro 免费体验")
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = licenseInput,
+                            onValueChange = { licenseInput = it },
+                            label = { Text("输入跨端激活码 (PS-XXXX-...)") },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true
+                        )
+                        Button(onClick = { onActivateCode(licenseInput) }) {
+                            Text("激活")
+                        }
                     }
                 }
             }
         }
 
-        // Offline Whisper Models & Bridge Config
+        // 2. Comprehensive Playback & Touch Gesture Settings (PotPlayer / Infuse / Poweramp style)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("播放操控与手势偏好设置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF7DD3FC))
+
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("双击快进 / 快退步长", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill("${playerPrefs.doubleTapSeekSec} 秒") {
+                        val opts = listOf(5, 10, 15, 30)
+                        val next = opts[(opts.indexOf(playerPrefs.doubleTapSeekSec) + 1) % opts.size]
+                        onUpdatePrefs(playerPrefs.copy(doubleTapSeekSec = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("长按屏幕临时极速", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill("${playerPrefs.longPressSpeed}×") {
+                        val opts = listOf(1.5f, 2.0f, 2.5f, 3.0f)
+                        val next = opts[(opts.indexOf(playerPrefs.longPressSpeed) + 1) % opts.size]
+                        onUpdatePrefs(playerPrefs.copy(longPressSpeed = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("左侧上下滑动手势", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill(playerPrefs.leftSwipeAction.label) {
+                        val vals = SwipeGestureAction.entries
+                        val next = vals[(playerPrefs.leftSwipeAction.ordinal + 1) % vals.size]
+                        onUpdatePrefs(playerPrefs.copy(leftSwipeAction = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("右侧上下滑动手势", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill(playerPrefs.rightSwipeAction.label) {
+                        val vals = SwipeGestureAction.entries
+                        val next = vals[(playerPrefs.rightSwipeAction.ordinal + 1) % vals.size]
+                        onUpdatePrefs(playerPrefs.copy(rightSwipeAction = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("自动跳过片头（追剧）", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill(if (playerPrefs.skipIntroSec == 0) "关闭" else "${playerPrefs.skipIntroSec} 秒") {
+                        val opts = listOf(0, 60, 90, 120)
+                        val next = opts[(opts.indexOf(playerPrefs.skipIntroSec) + 1) % opts.size]
+                        onUpdatePrefs(playerPrefs.copy(skipIntroSec = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("自动跳过片尾", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill(if (playerPrefs.skipOutroSec == 0) "关闭" else "${playerPrefs.skipOutroSec} 秒") {
+                        val opts = listOf(0, 60, 90, 120)
+                        val next = opts[(opts.indexOf(playerPrefs.skipOutroSec) + 1) % opts.size]
+                        onUpdatePrefs(playerPrefs.copy(skipOutroSec = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("音量增益上限", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill("${playerPrefs.maxVolumePercent}%") {
+                        val opts = listOf(100, 150, 200)
+                        val next = opts[(opts.indexOf(playerPrefs.maxVolumePercent) + 1) % opts.size]
+                        onUpdatePrefs(playerPrefs.copy(maxVolumePercent = next))
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("字幕字号 (${playerPrefs.subtitleFontSizeSp}sp)", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    SmallActionPill("A-") {
+                        onUpdatePrefs(playerPrefs.copy(subtitleFontSizeSp = (playerPrefs.subtitleFontSizeSp - 2).coerceAtLeast(12)))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    SmallActionPill("A+") {
+                        onUpdatePrefs(playerPrefs.copy(subtitleFontSizeSp = (playerPrefs.subtitleFontSizeSp + 2).coerceAtMost(32)))
+                    }
+                }
+
+                SettingSwitchRow("自动断点续播", playerPrefs.autoResume) { onUpdatePrefs(playerPrefs.copy(autoResume = it)) }
+                SettingSwitchRow("播完自动连播下一集/下一曲", playerPrefs.autoPlayNext) { onUpdatePrefs(playerPrefs.copy(autoPlayNext = it)) }
+                SettingSwitchRow("变速不变调（精听人声自然）", playerPrefs.preservePitch) { onUpdatePrefs(playerPrefs.copy(preservePitch = it)) }
+                SettingSwitchRow("播放时保持屏幕常亮", playerPrefs.keepScreenOn) { onUpdatePrefs(playerPrefs.copy(keepScreenOn = it)) }
+                SettingSwitchRow("音频模式显示同步滚动歌词", playerPrefs.showSyncedLyricsInAudio) { onUpdatePrefs(playerPrefs.copy(showSyncedLyricsInAudio = it)) }
+                SettingSwitchRow("点击字幕查词自动暂停", playerPrefs.pauseOnWordLookup) { onUpdatePrefs(playerPrefs.copy(pauseOnWordLookup = it)) }
+                SettingSwitchRow("查词自动美音朗读", playerPrefs.autoSpeakOnWordLookup) { onUpdatePrefs(playerPrefs.copy(autoSpeakOnWordLookup = it)) }
+
+                OutlinedButton(
+                    onClick = { showShortcutGuide = !showShortcutGuide },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (showShortcutGuide) "收起外接键盘快捷键大全" else "查看外接键盘 / 平板快捷键大全 (${HardwareShortcutAction.entries.size} 项)")
+                }
+
+                if (showShortcutGuide) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("额外支持数字键 0–9 跳 0%–90% 及蓝牙耳机/锁屏媒体按键", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                        HardwareShortcutAction.entries.forEach { act ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF1E293B))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Text(act.label, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                Text(act.keyHint, fontSize = 11.5.sp, color = Color(0xFF7DD3FC), fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Offline Whisper Models & AI Bilingual Subtitle Config
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
@@ -1392,7 +2014,7 @@ private fun StudyAndProTabScreen(
 
                 OutlinedTextField(value = whUrl, onValueChange = { whUrl = it }, label = { Text("局域网 PinShot PC / 本机 Whisper 服务地址") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(value = trUrl, onValueChange = { trUrl = it }, label = { Text("双语翻译 API (Ollama / OpenAI / DeepSeek)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                OutlinedTextField(value = trModel, onValueChange = { trModel = it }, label = { Text("翻译模型名 (如 qwen2.5:7b / deepseek-chat)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = trModel, onValueChange = { trModel = it }, label = { Text("翻译模型名 (如 qwen2.5:7b)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(
                     value = trKey,
                     onValueChange = { trKey = it },
@@ -1407,7 +2029,7 @@ private fun StudyAndProTabScreen(
             }
         }
 
-        // Vocabulary Notebook
+        // 4. Vocabulary Notebook
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
@@ -1424,7 +2046,7 @@ private fun StudyAndProTabScreen(
                     }
                 }
                 if (vocabCards.isEmpty()) {
-                    Text("在「影院播放」看英文剧集或网课时，直接点击字幕中的任意英文单词即可查词并加入生词本。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    Text("播放英文视频或网课时，直接点击字幕里的英文单词即可离线查词并收藏到生词本。", fontSize = 12.sp, color = Color(0xFF94A3B8))
                 } else {
                     vocabCards.forEach { card ->
                         Row(
@@ -1450,6 +2072,43 @@ private fun StudyAndProTabScreen(
                 }
             }
         }
+
+        // 5. Privacy Policy, Terms & Data Control (Google Play Data Safety Compliance)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("隐私安全与合规（fwpt.cn）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text(
+                    "PinShot 遵循本地离线优先原则：不收集、不上传用户媒体文件、播放记录与 NAS 凭据。联系支持：admin@fwpt.cn",
+                    fontSize = 11.5.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-privacy.html") }, modifier = Modifier.weight(1f)) {
+                        Text("隐私政策", fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-terms.html") }, modifier = Modifier.weight(1f)) {
+                        Text("用户协议", fontSize = 12.sp)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onClearAllLocalData,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("一键清除本机全部数据与片源凭据", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

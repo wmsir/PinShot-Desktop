@@ -157,4 +157,41 @@ class MediaSuiteUnitTest {
         assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_POSTER_WALL, proSnap))
         assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, proSnap))
     }
+
+    @Test
+    fun hardwareShortcutsQueueAndPreferencesWorkAccurately() {
+        assertEquals(
+            cn.fwpt.pinshot.mobile.core.HardwareShortcutAction.PLAY_PAUSE,
+            cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore.mapHardwareKey("SPACE")
+        )
+        assertEquals(
+            cn.fwpt.pinshot.mobile.core.HardwareShortcutAction.SEEK_FWD_LONG,
+            cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore.mapHardwareKey("ARROW_RIGHT", ctrlPressed = true)
+        )
+        assertEquals(
+            cn.fwpt.pinshot.mobile.core.HardwareShortcutAction.SEEK_BACK_FINE,
+            cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore.mapHardwareKey("ARROW_LEFT", shiftPressed = true)
+        )
+        assertEquals(
+            0,
+            cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore.computeNextQueueIndex(
+                2, 3, cn.fwpt.pinshot.mobile.core.MobileRepeatMode.LIST, 1
+            )
+        )
+        assertEquals(
+            null,
+            cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore.computeNextQueueIndex(
+                2, 3, cn.fwpt.pinshot.mobile.core.MobileRepeatMode.OFF, 1
+            )
+        )
+        assertEquals(8, cn.fwpt.pinshot.mobile.core.MobileEqPreset.entries.size)
+        assertEquals(
+            "cn.fwpt.pinshot.pro.yearly",
+            cn.fwpt.pinshot.mobile.billing.PlayBillingManager.PRODUCT_PRO_YEARLY
+        )
+        assertEquals(
+            "cn.fwpt.pinshot.pro.lifetime",
+            cn.fwpt.pinshot.mobile.billing.PlayBillingManager.PRODUCT_PRO_LIFETIME
+        )
+    }
 }

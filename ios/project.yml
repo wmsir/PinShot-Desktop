@@ -1,0 +1,49 @@
+name: PinShot
+options:
+  bundleIdPrefix: cn.fwpt.pinshot
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+packages:
+  PinShotCore:
+    path: Packages/PinShotCore
+  MobileVLCKit:
+    url: https://github.com/showbie/MobileVLCKit-SPM.git
+    from: 3.7.3
+
+targets:
+  PinShot:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: PinShotApp/Sources
+      - path: PinShotApp/Assets.xcassets
+      - path: PinShotApp/PrivacyInfo.xcprivacy
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.fwpt.pinshot.ios
+        PRODUCT_NAME: PinShot
+        MARKETING_VERSION: "1.12.1"
+        CURRENT_PROJECT_VERSION: "11201"
+        INFOPLIST_FILE: PinShotApp/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - package: PinShotCore
+      - package: MobileVLCKit
+        product: MobileVLCKit
+schemes:
+  PinShot:
+    build:
+      targets:
+        PinShot: all
+    run:
+      config: Debug
+      storeKitConfiguration: PinShotApp/PinShot.storekit

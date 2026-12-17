@@ -22,9 +22,23 @@ android {
         applicationId = "cn.fwpt.pinshot.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11200
-        versionName = "1.12.0"
+        versionCode = 11201
+        versionName = "1.12.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("play") {
+            dimension = "distribution"
+            buildConfigField("boolean", "IS_PLAY_STORE", "true")
+            buildConfigField("boolean", "ALLOW_EXTERNAL_ACTIVATION_CODE", "false")
+        }
+        create("direct") {
+            dimension = "distribution"
+            buildConfigField("boolean", "IS_PLAY_STORE", "false")
+            buildConfigField("boolean", "ALLOW_EXTERNAL_ACTIVATION_CODE", "true")
+        }
     }
 
     signingConfigs {
@@ -40,12 +54,20 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             } else if (System.getenv("CI") != "true") {
                 throw GradleException("Missing android/key.properties for local release signing; refusing to fall back to debug key.")
             }
+        }
+        debug {
+            isMinifyEnabled = false
         }
     }
 
@@ -68,6 +90,10 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // Required for Android 15+ 16 KB page-size alignment on Google Play
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/DEPENDENCIES"
@@ -87,7 +113,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Universal all-format video & audio decoding (Media3 + Jellyfin FFmpeg decoder)
+    // Universal all-format video & audio decoding (Media3 + Jellyfin FFmpeg decoder + MediaSession)
     implementation("androidx.media3:media3-exoplayer:1.5.0")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.0")
     implementation("androidx.media3:media3-exoplayer-dash:1.5.0")
@@ -96,6 +122,9 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.0")
     implementation("androidx.media3:media3-session:1.5.0")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
+
+    // Google Play Billing Library (used in play flavor for Google Play Store approval)
+    implementation("com.android.billingclient:billing-ktx:7.1.1")
 
     // Network, WebDAV, Emby, Jellyfin, Cloud Drives & SMB2/SMB3 NAS
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

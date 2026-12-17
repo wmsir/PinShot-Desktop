@@ -75,6 +75,9 @@ jobs:
       - name: Run static Android mobile verifier
         run: node scripts/verify_android_project.mjs
 
+      - name: Run static iOS App Store verifier
+        run: node scripts/verify_ios_project.mjs
+
       - name: Run Ed25519 license server tests
         run: node --test server/license_server.test.mjs
 
@@ -367,7 +370,7 @@ jobs:
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
 
   build-android:
-    name: Build Android APK (Media3 + FFmpeg + SMB/WebDAV/Emby)
+    name: Build Android Direct APK & Google Play AAB (Media3 + FFmpeg + Play Billing 7)
     needs: verify
     runs-on: ubuntu-24.04
     env:
@@ -400,19 +403,19 @@ jobs:
               "$PWD/android/release.jks" "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > android/key.properties
             echo "Android release signing configured (alias=$KEY_ALIAS)."
           else
-            echo "::warning::Android signing secrets not configured; building unsigned release APK."
+            echo "::warning::Android signing secrets not configured; building unsigned release APK/AAB."
           fi
 
-      - name: Run Android unit tests & assemble Release APK
+      - name: Run Android Play & Direct unit tests, bundle Play AAB & assemble Direct APK
         working-directory: android
-        run: gradle testDebugUnitTest assembleRelease --no-daemon
+        run: gradle testPlayDebugUnitTest testDirectDebugUnitTest bundlePlayRelease assembleDirectRelease --no-daemon
 
       - name: Cleanup Android signing files
         if: always()
         shell: bash
         run: rm -f android/release.jks android/key.properties
 
-      - name: Upload Android APK to draft release
+      - name: Upload Android Direct APK & Google Play AAB to draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -420,14 +423,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-release
-          APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name 'app-release.apk' | head -n 1 || true)
-          if [[ -z "$APK" ]]; then
-            APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1 || true)
-          fi
-          if [[ -z "$APK" ]]; then echo "::error::No Android APK generated" >&2; exit 1; fi
+          APK=$(find android/app/build/outputs/apk/direct/release -maxdepth 2 -name '*.apk' | head -n 1 || true)
+          AAB=$(find android/app/build/outputs/bundle/playRelease -maxdepth 2 -name '*.aab' | head -n 1 || true)
+          if [[ -z "$APK" ]]; then echo "::error::No Android Direct APK generated" >&2; exit 1; fi
+          if [[ -z "$AAB" ]]; then echo "::error::No Android Google Play AAB generated" >&2; exit 1; fi
           cp "$APK" "dist-release/PinShot-${VERSION}-android.apk"
+          cp "$AAB" "dist-release/PinShot-${VERSION}-android-play.aab"
           ls -lh dist-release
-          gh release upload "$TAG" "dist-release/PinShot-${VERSION}-android.apk" --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" \
+            "dist-release/PinShot-${VERSION}-android.apk" \
+            "dist-release/PinShot-${VERSION}-android-play.aab" \
+            --clobber --repo "$GITHUB_REPOSITORY"
 
   publish-release:
     name: Generate latest.json, SHA256SUMS & Publish Release
@@ -530,7 +536,9 @@ jobs:
           | **Windows 10/11 (x64 绿色便携版)** | \`PinShot-${VERSION}-windows-x64-portable.exe\` | 免安装单文件便携版 |
           | **macOS Apple Silicon (M1–M4)** | \`PinShot-${VERSION}-macos-arm64.dmg\` | 原生 arm64，支持 Apple Vision 离线 OCR 与 VideoToolbox 硬编录屏 |
           | **macOS Intel (x86_64)** | \`PinShot-${VERSION}-macos-x64.dmg\` | 原生 x64 镜像 |
-          | **Android 手机 / 平板** | \`PinShot-${VERSION}-android.apk\` | Media3 + Jellyfin FFmpeg 全格式硬软解、SMB/WebDAV/Emby/网盘海报墙与离线精听 |
+          | **Android 官网直装包 (APK)** | \`PinShot-${VERSION}-android.apk\` | Media3 + Jellyfin FFmpeg 全格式硬软解、SMB/WebDAV/Emby/网盘海报墙、离线精听与全套手势/快捷键设置 |
+          | **Android Google Play 上架包 (AAB)** | \`PinShot-${VERSION}-android-play.aab\` | Google Play Billing 7.1.1 内购合规版（R8 混淆压缩 + 16KB 页对齐 + 严格 HTTPS 安全策略） |
+          | **iOS / iPadOS (Apple App Store)** | 仓库 \`ios/\` Xcode 工程 | 原生 SwiftUI + StoreKit 2 + MobileVLCKit/AVPlayer 双引擎，含 PrivacyInfo.xcprivacy 与 iPad 键盘快捷键 |
           | **自动更新清单与校验** | \`latest.json\` / \`SHA256SUMS.txt\` | Tauri v2 更新清单与全平台 SHA-256 校验和 |
 
           > **说明**：核心截屏、标注、手动马赛克/模糊、置顶贴图、离线 OCR、离线扫码与硬件 H.264/H.265 录屏 **无需安装 FFmpeg**，开箱即用；WebM/MOV/MP3 等高级格式可通过设置页按需下载独立 FFmpeg 扩展插件。

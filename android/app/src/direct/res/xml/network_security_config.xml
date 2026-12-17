@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Direct flavor enforces HTTPS for fwpt.cn while allowing LAN IP NAS servers (Emby/Jellyfin/WebDAV) -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">fwpt.cn</domain>
+        <domain includeSubdomains="true">themoviedb.org</domain>
+    </domain-config>
+</network-security-config>

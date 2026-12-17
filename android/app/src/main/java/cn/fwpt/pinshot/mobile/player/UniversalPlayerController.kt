@@ -12,8 +12,10 @@ import android.os.Build
 import android.view.View
 import androidx.annotation.OptIn
 import androidx.compose.ui.text.font.FontFamily
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -29,8 +31,13 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import cn.fwpt.pinshot.mobile.core.MediaPosterItem
 import cn.fwpt.pinshot.mobile.core.MediaSourceClient
+import cn.fwpt.pinshot.mobile.core.MobileAspectMode
+import cn.fwpt.pinshot.mobile.core.MobileEqPreset
 import cn.fwpt.pinshot.mobile.core.SubtitleStudyEngine
 import jcifs.smb.SmbFile
 import jcifs.smb.SmbRandomAccessFile
@@ -44,12 +51,6 @@ enum class VideoEnhancePreset(val label: String, val contrast: Float, val satura
     LECTURE_SHARP("网课超清", 1.14f, 1.04f, 6f),
     CINEMA_HDR("影院鲜明", 1.12f, 1.24f, 4f),
     NIGHT_VISION("暗部夜视", 1.06f, 1.06f, 34f)
-}
-
-enum class AudioEqPreset(val label: String) {
-    FLAT("原声直出"),
-    VOICE_STUDY("人声精听增强"),
-    CINEMA_BASS("影院低频氛围")
 }
 
 @OptIn(UnstableApi::class)
@@ -182,12 +183,11 @@ class UniversalPlayerController(private val context: Context) {
 
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var equalizer: Equalizer? = null
+    private var activeSession: MediaSession? = null
 
     val exoPlayer: ExoPlayer
 
     init {
-        // EXTENSION_RENDERER_MODE_PREFER activates org.jellyfin.media3:media3-ffmpeg-decoder
-        // for AC3/EAC3/DTS/TrueHD/FLAC/ALAC/APE/WMA/Vorbis/Opus + MKV/AVI/RMVB/FLV/TS playback.
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
             .setEnableDecoderFallback(true)
@@ -201,10 +201,15 @@ class UniversalPlayerController(private val context: Context) {
             )
         }
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(routingFactory)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
 
         exoPlayer = ExoPlayer.Builder(context, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(routingFactory))
+            .setAudioAttributes(audioAttrs, /* handleAudioFocus= */ true)
+            .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(5_000L)
             .setSeekForwardIncrementMs(5_000L)
             .build()
@@ -216,17 +221,20 @@ class UniversalPlayerController(private val context: Context) {
                     }
                 })
             }
+
+        // Attach Media3 MediaSession for lock-screen controls & Bluetooth headset buttons
+        activeSession = runCatching {
+            MediaSession.Builder(context, exoPlayer)
+                .setId("pinshot_active_session_${System.currentTimeMillis()}")
+                .build()
+        }.getOrNull()
     }
 
     private fun attachAudioEffects(sessionId: Int) {
         if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId <= 0) return
         releaseAudioEffects()
-        runCatching {
-            loudnessEnhancer = LoudnessEnhancer(sessionId).apply { enabled = false }
-        }
-        runCatching {
-            equalizer = Equalizer(0, sessionId).apply { enabled = false }
-        }
+        runCatching { loudnessEnhancer = LoudnessEnhancer(sessionId).apply { enabled = false } }
+        runCatching { equalizer = Equalizer(0, sessionId).apply { enabled = false } }
     }
 
     private fun releaseAudioEffects() {
@@ -236,19 +244,27 @@ class UniversalPlayerController(private val context: Context) {
         equalizer = null
     }
 
-    fun playItem(item: MediaPosterItem) {
+    fun playItem(item: MediaPosterItem, startPositionMs: Long = 0L) {
         currentAuthHeader = item.authHeader
         currentSmbUser = item.smbUsername
         currentSmbPass = item.smbPassword
-        val mediaItem = MediaItem.fromUri(Uri.parse(item.playUri))
-        exoPlayer.setMediaItem(mediaItem)
+        val meta = MediaMetadata.Builder()
+            .setTitle(item.title)
+            .setArtist("瞬贴 PinShot")
+            .setAlbumTitle(item.extension.uppercase())
+            .build()
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.parse(item.playUri))
+            .setMediaMetadata(meta)
+            .build()
+        exoPlayer.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
     }
 
-    fun setPlaybackSpeed(speed: Float): Float {
+    fun setPlaybackSpeed(speed: Float, preservePitch: Boolean = true): Float {
         val clamped = SubtitleStudyEngine.clampPlaybackSpeed(speed)
-        exoPlayer.playbackParameters = PlaybackParameters(clamped, 1.0f)
+        exoPlayer.playbackParameters = PlaybackParameters(clamped, if (preservePitch) 1.0f else clamped)
         return clamped
     }
 
@@ -262,8 +278,8 @@ class UniversalPlayerController(private val context: Context) {
         return target
     }
 
-    fun setSoftwareVolumePercent(percent: Int) {
-        val clamped = percent.coerceIn(0, 200)
+    fun setSoftwareVolumePercent(percent: Int, maxPercent: Int = 200) {
+        val clamped = percent.coerceIn(0, maxPercent.coerceIn(100, 200))
         if (clamped <= 100) {
             exoPlayer.volume = clamped / 100f
             runCatching {
@@ -272,7 +288,7 @@ class UniversalPlayerController(private val context: Context) {
             }
         } else {
             exoPlayer.volume = 1.0f
-            val boostMb = (clamped - 100) * 18 // up to +18dB (~200% perceived loudness)
+            val boostMb = (clamped - 100) * 18
             runCatching {
                 if (loudnessEnhancer == null) attachAudioEffects(exoPlayer.audioSessionId)
                 loudnessEnhancer?.setTargetGain(boostMb)
@@ -281,39 +297,37 @@ class UniversalPlayerController(private val context: Context) {
         }
     }
 
-    fun applyAudioEqPreset(preset: AudioEqPreset) {
+    fun applyAudioEqPreset(preset: MobileEqPreset) {
         runCatching {
             if (equalizer == null) attachAudioEffects(exoPlayer.audioSessionId)
             val eq = equalizer ?: return
             val bands = eq.numberOfBands.toInt()
             if (bands <= 0) return
-            when (preset) {
-                AudioEqPreset.FLAT -> eq.enabled = false
-                AudioEqPreset.VOICE_STUDY -> {
-                    eq.enabled = true
-                    for (b in 0 until bands) {
-                        val freqKhz = eq.getCenterFreq(b.toShort()) / 1_000_000f
-                        val level: Short = when {
-                            freqKhz in 0.8f..4.2f -> 450
-                            freqKhz < 0.25f -> -250
-                            else -> 0
-                        }
-                        eq.setBandLevel(b.toShort(), level)
-                    }
-                }
-                AudioEqPreset.CINEMA_BASS -> {
-                    eq.enabled = true
-                    for (b in 0 until bands) {
-                        val freqKhz = eq.getCenterFreq(b.toShort()) / 1_000_000f
-                        val level: Short = when {
-                            freqKhz < 0.25f -> 500
-                            freqKhz > 6.0f -> 300
-                            else -> 100
-                        }
-                        eq.setBandLevel(b.toShort(), level)
-                    }
-                }
+            if (preset == MobileEqPreset.FLAT) {
+                eq.enabled = false
+                return
             }
+            eq.enabled = true
+            val gains = preset.bandGainsDb
+            for (b in 0 until bands) {
+                val mappedIdx = ((b.toFloat() / maxOf(1, bands - 1)) * (gains.size - 1)).toInt()
+                    .coerceIn(0, gains.size - 1)
+                val mb = (gains[mappedIdx] * 100).coerceIn(
+                    eq.bandLevelRange[0].toInt(),
+                    eq.bandLevelRange[1].toInt()
+                ).toShort()
+                eq.setBandLevel(b.toShort(), mb)
+            }
+        }
+    }
+
+    fun applyAspectMode(playerView: PlayerView?, mode: MobileAspectMode) {
+        if (playerView == null) return
+        playerView.resizeMode = when (mode) {
+            MobileAspectMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            MobileAspectMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            MobileAspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            MobileAspectMode.FIXED_WIDTH -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
         }
     }
 
@@ -354,6 +368,8 @@ class UniversalPlayerController(private val context: Context) {
 
     fun release() {
         releaseAudioEffects()
+        runCatching { activeSession?.release() }
+        activeSession = null
         exoPlayer.release()
     }
 }
