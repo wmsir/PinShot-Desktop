@@ -1161,6 +1161,9 @@ export class LicenseLedgerStore {
         customerCompany: String(rec.customerCompany || '').trim().slice(0, 100),
         customerContact: String(rec.customerContact || '').trim().slice(0, 100),
         customerNote: String(rec.customerNote || '').trim().slice(0, 240),
+        salesChannel: String(rec.salesChannel || '').trim().slice(0, 32),
+        externalOrderNo: String(rec.externalOrderNo || '').trim().slice(0, 80),
+        paidAmountCents: Math.max(0, Math.trunc(Number(rec.paidAmountCents || 0))),
         orderRefMasked: String(rec.orderRefMasked || ''),
         orderId: String(rec.orderId || ''),
         huaweiPurchaseHash: String(rec.huaweiPurchaseHash || ''),
@@ -1557,6 +1560,9 @@ function summarizeLicenseForAdmin(record, nowMs, { licenseCode = '' } = {}) {
     customerCompany: record.customerCompany || '',
     customerContact: record.customerContact || '',
     customerNote: record.customerNote || '',
+    salesChannel: record.salesChannel || '',
+    externalOrderNo: record.externalOrderNo || '',
+    paidAmountCents: Number(record.paidAmountCents || 0),
     orderRefMasked: record.orderRefMasked || '',
     orderId: record.orderId || '',
     issuedAt: record.issuedAt,
@@ -3223,6 +3229,15 @@ export function createLicenseServer(options = {}) {
         if (body.customerNote !== undefined) {
           record.customerNote = String(body.customerNote || '').trim().slice(0, 240);
         }
+        if (body.salesChannel !== undefined) {
+          record.salesChannel = String(body.salesChannel || '').trim().slice(0, 32);
+        }
+        if (body.externalOrderNo !== undefined) {
+          record.externalOrderNo = String(body.externalOrderNo || '').trim().slice(0, 80);
+        }
+        if (body.paidAmountCents !== undefined) {
+          record.paidAmountCents = Math.max(0, Math.trunc(Number(body.paidAmountCents || 0)));
+        }
         if (body.licenseeHint !== undefined) {
           record.licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
         } else if (record.customerName && !record.licenseeHint) {
@@ -3231,6 +3246,82 @@ export function createLicenseServer(options = {}) {
         if (body.accountId !== undefined) {
           record.accountId = String(body.accountId || '').trim().slice(0, 80);
         }
+        record.updatedAt = nowMs;
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            licenseId: record.licenseId,
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: resolveAdminLicenseCode(record) }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/licenses/update (Super-Admin — edit maxDevices / expiresAt / tier / status / salesChannel / customer)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses/update') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const licenseId = String(body.licenseId || '').trim();
+      if (!licenseId) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'licenseId 为必填项' });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' } };
+        }
+        if (body.maxDevices !== undefined && body.maxDevices !== null && String(body.maxDevices) !== '') {
+          const md = Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(body.maxDevices))));
+          record.maxDevices = md;
+        }
+        if (body.tier && ['pro_lifetime', 'pro_yearly'].includes(String(body.tier))) {
+          record.tier = String(body.tier);
+          record.productId = productIdForTier(record.tier, record.planScope || 'desktop');
+          if (record.tier === 'pro_lifetime') {
+            record.expiresAt = 0;
+            record.startOnFirstActivation = false;
+          }
+        }
+        if (body.extendDays && Number(body.extendDays) > 0) {
+          const base = Number(record.expiresAt || 0) > nowMs ? Number(record.expiresAt) : nowMs;
+          record.expiresAt = base + Number(body.extendDays) * MS_PER_DAY;
+          record.startOnFirstActivation = false;
+        } else if (body.expiresAt !== undefined) {
+          if (body.expiresAt === null || body.expiresAt === '' || Number(body.expiresAt) === 0) {
+            record.expiresAt = 0;
+            record.startOnFirstActivation = false;
+          } else {
+            const parsed = typeof body.expiresAt === 'number' ? body.expiresAt : Date.parse(String(body.expiresAt));
+            if (!Number.isNaN(parsed) && parsed > 0) {
+              record.expiresAt = parsed;
+              record.startOnFirstActivation = false;
+            }
+          }
+        }
+        if (body.status === 'revoked') {
+          record.status = 'revoked';
+          record.revokedAt = nowMs;
+          record.revokedReason = String(body.revokedReason || 'admin_revoked').trim().slice(0, 120);
+        } else if (body.status === 'active') {
+          record.status = 'active';
+          record.revokedAt = 0;
+          record.revokedReason = '';
+        }
+        if (body.salesChannel !== undefined) record.salesChannel = String(body.salesChannel || '').trim().slice(0, 32);
+        if (body.externalOrderNo !== undefined) record.externalOrderNo = String(body.externalOrderNo || '').trim().slice(0, 80);
+        if (body.paidAmountCents !== undefined) record.paidAmountCents = Math.max(0, Math.trunc(Number(body.paidAmountCents || 0)));
+        if (body.customerName !== undefined) record.customerName = String(body.customerName || '').trim().slice(0, 80);
+        if (body.customerCompany !== undefined) record.customerCompany = String(body.customerCompany || '').trim().slice(0, 100);
+        if (body.customerContact !== undefined) record.customerContact = String(body.customerContact || '').trim().slice(0, 100);
+        if (body.customerNote !== undefined) record.customerNote = String(body.customerNote || '').trim().slice(0, 240);
+        if (body.licenseeHint !== undefined) record.licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
         record.updatedAt = nowMs;
         store.upsert(record);
         return {
@@ -4444,6 +4535,9 @@ export function createLicenseServer(options = {}) {
         const customerCompany = String(body.customerCompany || '').trim().slice(0, 100);
         const customerContact = String(body.customerContact || '').trim().slice(0, 100);
         const customerNote = String(body.customerNote || '').trim().slice(0, 240);
+        const salesChannel = String(body.salesChannel || '').trim().slice(0, 32);
+        const externalOrderNo = String(body.externalOrderNo || '').trim().slice(0, 80);
+        const paidAmountCents = Math.max(0, Math.trunc(Number(body.paidAmountCents || 0)));
         const licenseeHint = String(body.licenseeHint || customerName || '').trim().slice(0, 64);
         const orderRefMasked = body.orderRef ? maskSensitiveId(body.orderRef) : '';
         const accountId = String(body.accountId || '').trim();
@@ -4603,6 +4697,9 @@ export function createLicenseServer(options = {}) {
             customerCompany,
             customerContact,
             customerNote,
+            salesChannel,
+            externalOrderNo,
+            paidAmountCents,
             orderRefMasked,
             orderId: '',
             huaweiPurchaseHash: '',
