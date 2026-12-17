@@ -385,9 +385,32 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Configure Android release signing keystore from GitHub Secrets
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.PINSHOT_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.PINSHOT_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PINSHOT_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.PINSHOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > android/release.jks
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+              "$PWD/android/release.jks" "$STORE_PASS" "$KEY_ALIAS" "$KEY_PASS" > android/key.properties
+            echo "Android release signing configured (alias=$KEY_ALIAS)."
+          else
+            echo "::warning::Android signing secrets not configured; building unsigned release APK."
+          fi
+
       - name: Run Android unit tests & assemble Release APK
         working-directory: android
         run: gradle testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Cleanup Android signing files
+        if: always()
+        shell: bash
+        run: rm -f android/release.jks android/key.properties
 
       - name: Upload Android APK to draft release
         shell: bash
@@ -397,7 +420,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-release
-          APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1)
+          APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name 'app-release.apk' | head -n 1 || true)
+          if [[ -z "$APK" ]]; then
+            APK=$(find android/app/build/outputs/apk/release -maxdepth 2 -name '*.apk' | head -n 1 || true)
+          fi
           if [[ -z "$APK" ]]; then echo "::error::No Android APK generated" >&2; exit 1; fi
           cp "$APK" "dist-release/PinShot-${VERSION}-android.apk"
           ls -lh dist-release

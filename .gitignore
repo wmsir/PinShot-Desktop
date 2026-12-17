@@ -27,10 +27,18 @@ dist/
 secrets/
 *.pfx
 *.p12
+*.jks
+*.keystore
 *.key
 *.pem
 .env
 .env.local
+android/key.properties
+android/build/
+android/app/build/
+android/.gradle/
+*.apk
+*.aab
 
 # OS & editor files
 .DS_Store
