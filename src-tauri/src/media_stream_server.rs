@@ -624,7 +624,7 @@ impl MediaStreamServer {
             write_simple_error(stream, 404, "Font Not Found").await;
             return Ok(());
         };
-        let bytes = match tokio::fs::read(path).await {
+        let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(_) => {
                 write_simple_error(stream, 404, "Font Unreadable").await;
@@ -664,7 +664,7 @@ impl MediaStreamServer {
 
         let (bytes, mime): (Vec<u8>, &'static str) = match target {
             ArtAssetTarget::LocalImage(p) => {
-                let Ok(b) = tokio::fs::read(p).await else {
+                let Ok(b) = tokio::fs::read(&p).await else {
                     write_simple_error(stream, 404, "Image Unreadable").await;
                     return Ok(());
                 };
