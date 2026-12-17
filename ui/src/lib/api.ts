@@ -5,7 +5,7 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open as openFileDialog, save as saveFileDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -2471,4 +2471,22 @@ export async function uploadEditedPhotoBinary(params: {
     payload
   );
   return invoke<ImageUploadResult>('upload_edited_photo_binary', packed);
+}
+
+export async function getInitialLocale(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>('get_initial_locale');
+  } catch {
+    return null;
+  }
+}
+
+export async function broadcastLocaleChanged(locale: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await emit('locale-changed', locale);
+  } catch {
+    // Ignore when running outside full Tauri event bus
+  }
 }

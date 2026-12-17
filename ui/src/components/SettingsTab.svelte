@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
   import { suspendGlobalHotkeys } from '../lib/api';
+  import { SUPPORTED_LOCALES, localeStore, setLocale, type LocaleCode } from '../lib/i18n';
   import type { LegalDocTab } from '../lib/legalDocs';
   import { formatUpdateSummary } from '../lib/studioHelpers';
   import {
@@ -705,6 +706,25 @@
   <!-- Appearance & Startup -->
   <section id="sec-appearance" class="card block">
     <h3 class="heading-with-icon"><Icon name="sliders" size={15} /> 外观与系统集成</h3>
+
+    <div class="setting-row">
+      <div>
+        <strong>界面语言</strong>
+        <p>切换语言后立即生效并同步至所有窗口，首次启动自动跟随系统语言（不支持时默认 English）</p>
+      </div>
+      <select
+        class="select-input"
+        value={$localeStore}
+        aria-label="选择界面显示语言"
+        onchange={(e) => {
+          void setLocale(e.currentTarget.value as LocaleCode);
+        }}
+      >
+        {#each SUPPORTED_LOCALES as loc (loc.code)}
+          <option value={loc.code} data-i18n-skip>{loc.nativeName}</option>
+        {/each}
+      </select>
+    </div>
 
     <div class="setting-row">
       <div>

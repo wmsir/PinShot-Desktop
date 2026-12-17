@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getAppSettings, subscribeEvent } from './lib/api';
+  import { initLocaleFromHost, setLocale } from './lib/i18n';
   import { applyThemePreference } from './lib/theme';
   import type { AppSettings } from './lib/types';
 
@@ -31,6 +32,9 @@
   onMount(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenLocale: (() => void) | null = null;
+
+    void initLocaleFromHost();
 
     void (async () => {
       try {
@@ -38,6 +42,16 @@
         if (!disposed) applyThemePreference(settings.themeMode);
       } catch {
         if (!disposed) applyThemePreference('system');
+      }
+
+      const fnLocale = await subscribeEvent<string>('locale-changed', (nextLocale) => {
+        if (disposed || typeof nextLocale !== 'string') return;
+        void setLocale(nextLocale, { persist: false, broadcast: false });
+      });
+      if (disposed) {
+        fnLocale();
+      } else {
+        unlistenLocale = fnLocale;
       }
 
       const fn = await subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
@@ -63,6 +77,7 @@
     return () => {
       disposed = true;
       if (unlisten) unlisten();
+      if (unlistenLocale) unlistenLocale();
     };
   });
 </script>

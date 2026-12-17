@@ -2035,6 +2035,7 @@ pub fn run() {
             commands::license::mark_fwpt_feedback_read,
             commands::license::delete_fwpt_account_direct,
             // Settings, Hotkeys, Autostart, Privacy, Permissions & Diagnostics
+            commands::settings::get_initial_locale,
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
             commands::settings::update_hotkey_binding,
