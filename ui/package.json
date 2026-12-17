@@ -2,6 +2,7 @@
   "name": "pinshot-desktop-ui",
   "private": true,
   "version": "1.10.3",
+  "author": "fwpt.cn",
   "type": "module",
   "scripts": {
     "dev": "vite",

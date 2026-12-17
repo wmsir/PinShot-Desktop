@@ -2,7 +2,7 @@
 
 > **定位**：零外部依赖（Node.js `>= 20` 内置 `node:crypto` Ed25519 + RS256 JWKS + AES-256-GCM）的生产级桌面端授权签发、FWPT 账号绑定、访客/账号在线订单核验、30 天滚动离线授权、每日自动备份与防滥用换机限频后端。  
 > **字节级客户端对齐**：签发的离线凭证严格遵循 `crates/pinshot-core/src/license.rs` 的 `PINSHOT1.<base64url_payload>.<base64url_ed25519_sig>` 协议。  
-> **线上地址**：`https://fwpt.cn/pinshot-api` ｜ **维护方**：FWPT.CN（`admin@fwpt.cn`）
+> **线上地址**：`https://fwpt.cn/pinshot-api` ｜ **维护方**：fwpt.cn（`admin@fwpt.cn`）
 
 ---
 

@@ -452,7 +452,7 @@ jobs:
           cat <<EOF > release-body.md
           ## 瞬贴 PinShot Desktop \`${TAG}\` (Windows / macOS)
 
-          由 **FWPT.CN** 独立打造的跨平台原生截屏、置顶贴图、离线 OCR、智能脱敏与原生录屏桌面工具（Rust + Tauri v2 + Svelte 5）。
+          由 **fwpt.cn** 独立打造的跨平台原生截屏、置顶贴图、离线 OCR、智能脱敏与原生录屏桌面工具（Rust + Tauri v2 + Svelte 5）。
 
           > 产品官网：https://fwpt.cn/pinshot.html ｜ 隐私政策：https://fwpt.cn/pinshot-privacy.html ｜ 支持与退款联系：\`admin@fwpt.cn\`
 

@@ -44,7 +44,7 @@ describe('FEATURE_TIER_MATRIX parity with pinshot-core types.rs', () => {
   });
 
   it('maintains compliant brand entity, pricing defaults, and zero AI-redaction hype', () => {
-    expect(DEVELOPER_LEGAL_ENTITY).toBe('FWPT.CN');
+    expect(DEVELOPER_LEGAL_ENTITY).toBe('fwpt.cn');
     expect(SUPPORT_EMAIL).toBe('admin@fwpt.cn');
     expect(DEFAULT_LIFETIME_PRICE_LABEL).toBe('¥30');
     expect(DEFAULT_YEARLY_PRICE_LABEL).toBe('¥11 / 年');

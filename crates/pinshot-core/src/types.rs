@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const APP_DISPLAY_NAME: &str = "瞬贴 PinShot";
 pub const APP_IDENTIFIER: &str = "cn.fwpt.pinshot.desktop";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEVELOPER_LEGAL_ENTITY: &str = "FWPT.CN";
+pub const DEVELOPER_LEGAL_ENTITY: &str = "fwpt.cn";
 pub const DEVELOPER_ENTITY_ICP: &str = "陕ICP备2026025219号";
 pub const SUPPORT_EMAIL: &str = "admin@fwpt.cn";
 pub const LANDING_PAGE_URL: &str = "https://fwpt.cn/pinshot.html";
@@ -2373,7 +2373,7 @@ mod tests {
         assert_eq!(DEFAULT_FREE_PIN_LIMIT, 5);
         assert_eq!(TRIAL_DURATION_DAYS, 7);
         assert_eq!(TRIAL_DURATION_MS, 7 * 24 * 60 * 60 * 1000);
-        assert_eq!(DEVELOPER_LEGAL_ENTITY, "FWPT.CN");
+        assert_eq!(DEVELOPER_LEGAL_ENTITY, "fwpt.cn");
         assert_eq!(DEFAULT_LICENSE_SERVER_URL, "https://fwpt.cn/pinshot-api");
         assert_eq!(DEFAULT_FWPT_AUTH_ISSUER, "https://fwpt.cn/auth");
         assert_eq!(DEFAULT_FWPT_CLIENT_ID, "pinshot-desktop");

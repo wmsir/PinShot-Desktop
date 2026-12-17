@@ -190,7 +190,7 @@ describe('v1.3.6 UX hardening helpers', () => {
       500,
       {
         enabled: true,
-        text: '机密 · FWPT.CN',
+        text: '机密 · fwpt.cn',
         opacity: 1.5, // clamped to 1
         position: 'center_tile',
         fontSizePx: 14,
@@ -203,7 +203,7 @@ describe('v1.3.6 UX hardening helpers', () => {
     expect(tileMock.rotations[0]).toBeCloseTo((-24 * Math.PI) / 180, 5);
     expect(tileMock.fillTexts.length).toBeGreaterThan(6);
     expect(tileMock.fillTexts[0].alpha).toBe(1);
-    expect(tileMock.fillTexts[0].text).toBe('机密 · FWPT.CN');
+    expect(tileMock.fillTexts[0].text).toBe('机密 · fwpt.cn');
   });
 });
 

@@ -547,7 +547,7 @@ runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & sec
 
   for (const f of scanFiles) {
     const raw = readUtf8(f);
-    if (raw.includes('FWPT.CN')) foundEntity = true;
+    if (raw.includes('fwpt.cn')) foundEntity = true;
     if (raw.includes('admin@fwpt.cn')) foundEmail = true;
     if (raw.includes('https://fwpt.cn/pinshot-privacy.html')) foundPrivacyUrl = true;
     if (raw.includes('https://fwpt.cn/pinshot.html')) foundLandingUrl = true;
@@ -591,7 +591,7 @@ runSection('d', 'Brand identity, privacy URLs, FREE mosaic/blur, anti-hype & sec
   }
 
   if (!foundEntity) {
-    addError(ROOT, 1, 'entity-missing', 'Brand publisher "FWPT.CN" not found in project sources/docs');
+    addError(ROOT, 1, 'entity-missing', 'Brand publisher "fwpt.cn" not found in project sources/docs');
   }
   if (!foundEmail) {
     addError(ROOT, 1, 'support-email-missing', 'Support email "admin@fwpt.cn" not found in project sources/docs');

@@ -55,7 +55,7 @@ export const PRIVACY_POLICY_DOC: LegalDocument = {
       shortLabel: '适用范围',
       title: '一、引言与适用范围',
       paragraphs: [
-        '本隐私政策由 FWPT.CN（瞬贴 PinShot 开发团队，网站备案号：陕ICP备2026025219号-1，隐私与客服联系邮箱：admin@fwpt.cn）制定，统一适用于瞬贴 PinShot 全平台客户端产品（以下统称“本应用”）：',
+        '本隐私政策由 fwpt.cn（瞬贴 PinShot 开发团队，网站备案号：陕ICP备2026025219号-1，隐私与客服联系邮箱：admin@fwpt.cn）制定，统一适用于瞬贴 PinShot 全平台客户端产品（以下统称“本应用”）：',
         '我们严格遵守《中华人民共和国个人信息保护法》《中华人民共和国网络安全法》及各平台应用市场隐私合规规范。本应用不集成任何第三方广告 SDK、行为埋点统计 SDK 或社交分享 SDK，坚持端侧本地离线优先原则。',
       ],
       bullets: [
@@ -296,7 +296,7 @@ export const PRIVACY_POLICY_DOC: LegalDocument = {
         },
         {
           lead: '联系我们与响应承诺：',
-          text: '运营主体：FWPT.CN（瞬贴 PinShot 开发团队） · 网站备案号：陕ICP备2026025219号-1 · 官方联系、隐私保护与退款邮箱：admin@fwpt.cn。隐私合规咨询将在 15 个工作日内完成核查答复；官网及客户端直购订单的 7 天无理由退款申请将在 24 小时内处理完成。',
+          text: '运营主体：fwpt.cn（瞬贴 PinShot 开发团队） · 网站备案号：陕ICP备2026025219号-1 · 官方联系、隐私保护与退款邮箱：admin@fwpt.cn。隐私合规咨询将在 15 个工作日内完成核查答复；官网及客户端直购订单的 7 天无理由退款申请将在 24 小时内处理完成。',
         },
       ],
     },
@@ -318,7 +318,7 @@ export const TERMS_OF_SERVICE_DOC: LegalDocument = {
       shortLabel: '免费与体验',
       title: '一、免费版与 7 天全功能免费体验',
       paragraphs: [
-        '欢迎使用由 FWPT.CN 运营并提供技术支持的瞬贴 PinShot（涵盖 Windows / macOS 桌面版 cn.fwpt.pinshot.desktop，以及已统一并入瞬贴 PinShot 品牌的鸿蒙 PC 版 cn.fwpt.pinshot）。下载、安装、体验或购买本软件即表示您已阅读并同意本协议。',
+        '欢迎使用由 fwpt.cn 运营并提供技术支持的瞬贴 PinShot（涵盖 Windows / macOS 桌面版 cn.fwpt.pinshot.desktop，以及已统一并入瞬贴 PinShot 品牌的鸿蒙 PC 版 cn.fwpt.pinshot）。下载、安装、体验或购买本软件即表示您已阅读并同意本协议。',
       ],
       bullets: [
         {
@@ -382,7 +382,7 @@ export const TERMS_OF_SERVICE_DOC: LegalDocument = {
       bullets: [
         {
           lead: '无理由退款保障：',
-          text: '通过 FWPT.CN 官网或瞬贴 PinShot 客户端内直接下单购买的专业版授权，自支付确认之日起 7 个自然日内，如产品未达预期，均可申请无理由全额退款。',
+          text: '通过 fwpt.cn 官网或瞬贴 PinShot 客户端内直接下单购买的专业版授权，自支付确认之日起 7 个自然日内，如产品未达预期，均可申请无理由全额退款。',
         },
         {
           lead: '24 小时内极速处理：',
@@ -407,8 +407,8 @@ export const TERMS_OF_SERVICE_DOC: LegalDocument = {
       shortLabel: '隐私与图床',
       title: '五、隐私保护、用户内容所有权与自带图床责任说明',
       paragraphs: [
-        '瞬贴 PinShot 坚持本地离线优先原则：您使用本软件截取的图片、生成的图文操作手册、录制的视频/GIF、识别的文字及剪贴板内容均归您本人完整所有，默认仅保存于您的本机设备，FWPT.CN 绝不会收集、查看、上传或将其用于任何模型训练。',
-        '若您主动开启并配置「自带云端图床自动上传（S3 / 阿里云 OSS / 腾讯云 COS / Cloudflare R2 / MinIO / WebDAV / 自定义 HTTP）」功能，本软件仅按您的指令将图片由本机直传至您自己指定的第三方或私有存储地址。请您自行妥善保管存储桶权限、外链访问控制与合规内容审查，FWPT.CN 无法访问您的图床服务器，亦不对您自有图床服务商的可用性、资费或数据存储承担责任。',
+        '瞬贴 PinShot 坚持本地离线优先原则：您使用本软件截取的图片、生成的图文操作手册、录制的视频/GIF、识别的文字及剪贴板内容均归您本人完整所有，默认仅保存于您的本机设备，fwpt.cn 绝不会收集、查看、上传或将其用于任何模型训练。',
+        '若您主动开启并配置「自带云端图床自动上传（S3 / 阿里云 OSS / 腾讯云 COS / Cloudflare R2 / MinIO / WebDAV / 自定义 HTTP）」功能，本软件仅按您的指令将图片由本机直传至您自己指定的第三方或私有存储地址。请您自行妥善保管存储桶权限、外链访问控制与合规内容审查，fwpt.cn 无法访问您的图床服务器，亦不对您自有图床服务商的可用性、资费或数据存储承担责任。',
       ],
       crossRef: {
         targetTab: 'privacy',
@@ -422,7 +422,7 @@ export const TERMS_OF_SERVICE_DOC: LegalDocument = {
       bullets: [
         {
           lead: '软件权属：',
-          text: '瞬贴 PinShot 的程序代码、界面设计、图标标识与文档资料的知识产权均归 FWPT.CN 依法享有。本协议仅授予您在合法授权范围内安装、运行本软件的非独占许可。',
+          text: '瞬贴 PinShot 的程序代码、界面设计、图标标识与文档资料的知识产权均归 fwpt.cn 依法享有。本协议仅授予您在合法授权范围内安装、运行本软件的非独占许可。',
         },
         {
           lead: '禁止滥用：',
@@ -448,7 +448,7 @@ export const TERMS_OF_SERVICE_DOC: LegalDocument = {
       shortLabel: '联系我们',
       title: '八、联系我们',
       paragraphs: [
-        '运营主体：FWPT.CN（瞬贴 PinShot 开发团队） · 网站备案号：陕ICP备2026025219号-1',
+        '运营主体：fwpt.cn（瞬贴 PinShot 开发团队） · 网站备案号：陕ICP备2026025219号-1',
         '客服、隐私保护、7 天退款与企业批量授权邮箱：admin@fwpt.cn（支持选中复制，也可在下方一键复制邮箱地址）。',
       ],
     },
