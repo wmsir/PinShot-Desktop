@@ -133,7 +133,7 @@ pub fn parse_ffprobe_json(
         if let Some(tags) = fmt.get("tags") {
             let pick_tag = |k: &str| {
                 tags.get(k)
-                    .or_else(|| tags.get(&k.to_ascii_uppercase()))
+                    .or_else(|| tags.get(k.to_ascii_uppercase()))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()

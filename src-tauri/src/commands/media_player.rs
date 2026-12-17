@@ -755,7 +755,7 @@ pub async fn download_whisper_model(
         .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
 
     let mut resp = client
-        .get(&url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("连接模型下载源失败（可切换镜像源重试）: {e}"))?;
@@ -827,6 +827,7 @@ pub async fn download_whisper_model(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_whisper_realtime_transcribe(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1602,7 +1603,7 @@ async fn enrich_item_with_tmdb(
     if let Some(y) = item.year {
         url.push_str(&format!("&year={y}"));
     }
-    let Ok(resp) = client.get(&url).send().await else {
+    let Ok(resp) = client.get(url).send().await else {
         return;
     };
     let Ok(json) = resp.json::<serde_json::Value>().await else {
@@ -1861,7 +1862,7 @@ pub async fn scrape_media_source_library(
                 return Err("无法从 Emby / Jellyfin 获取用户 ID，请填写有效的 API Key".to_string());
             }
             let url = build_emby_items_url(base, &uid, None, 240);
-            let mut items_req = client.get(&url);
+            let mut items_req = client.get(url);
             if let Some((k, v)) = build_emby_auth_header(&secret) {
                 items_req = items_req.header(k, v);
             }

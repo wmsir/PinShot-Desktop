@@ -422,13 +422,13 @@ impl MediaStreamServer {
             extra_headers.as_deref(),
         );
 
-        let mut cmd = TokioCommand::new(&ff);
+        let mut cmd = TokioCommand::new(ff);
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.args(&args)
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -494,9 +494,9 @@ impl MediaStreamServer {
         };
 
         let mut req = if is_head {
-            self.http_client.head(&url)
+            self.http_client.head(url)
         } else {
-            self.http_client.get(&url)
+            self.http_client.get(url)
         };
         if let Some((k, v)) = auth_header {
             req = req.header(k, v);
@@ -624,7 +624,7 @@ impl MediaStreamServer {
             write_simple_error(stream, 404, "Font Not Found").await;
             return Ok(());
         };
-        let bytes = match tokio::fs::read(&path).await {
+        let bytes = match tokio::fs::read(path).await {
             Ok(b) => b,
             Err(_) => {
                 write_simple_error(stream, 404, "Font Unreadable").await;
@@ -664,7 +664,7 @@ impl MediaStreamServer {
 
         let (bytes, mime): (Vec<u8>, &'static str) = match target {
             ArtAssetTarget::LocalImage(p) => {
-                let Ok(b) = tokio::fs::read(&p).await else {
+                let Ok(b) = tokio::fs::read(p).await else {
                     write_simple_error(stream, 404, "Image Unreadable").await;
                     return Ok(());
                 };
@@ -690,7 +690,7 @@ impl MediaStreamServer {
                 }
             }
             ArtAssetTarget::RemoteImage { url, auth_header } => {
-                let mut req = self.http_client.get(&url);
+                let mut req = self.http_client.get(url);
                 if let Some((k, v)) = auth_header {
                     req = req.header(k, v);
                 }
