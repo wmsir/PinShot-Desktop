@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.11.0';
+export const SERVER_VERSION = '1.12.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -1157,6 +1157,10 @@ export class LicenseLedgerStore {
         revokedAt: Number(rec.revokedAt || 0),
         revokedReason: String(rec.revokedReason || ''),
         licenseeHint: String(rec.licenseeHint || ''),
+        customerName: String(rec.customerName || '').trim().slice(0, 80),
+        customerCompany: String(rec.customerCompany || '').trim().slice(0, 100),
+        customerContact: String(rec.customerContact || '').trim().slice(0, 100),
+        customerNote: String(rec.customerNote || '').trim().slice(0, 240),
         orderRefMasked: String(rec.orderRefMasked || ''),
         orderId: String(rec.orderId || ''),
         huaweiPurchaseHash: String(rec.huaweiPurchaseHash || ''),
@@ -1549,6 +1553,10 @@ function summarizeLicenseForAdmin(record, nowMs, { licenseCode = '' } = {}) {
     source: record.source || 'manual',
     accountId: record.accountId || '',
     licenseeHint: record.licenseeHint || '',
+    customerName: record.customerName || '',
+    customerCompany: record.customerCompany || '',
+    customerContact: record.customerContact || '',
+    customerNote: record.customerNote || '',
     orderRefMasked: record.orderRefMasked || '',
     orderId: record.orderId || '',
     issuedAt: record.issuedAt,
@@ -2343,6 +2351,8 @@ export function createLicenseServer(options = {}) {
     '/api/v1/admin/licenses',
     '/api/v1/admin/licenses/bind-code',
     '/api/v1/admin/licenses/rotate-code',
+    '/api/v1/admin/licenses/rotate-legacy-all',
+    '/api/v1/admin/licenses/update-customer',
     '/api/v1/admin/orders',
     '/api/v1/admin/devices/unbind',
     '/api/v1/orders/confirm',
@@ -2694,6 +2704,10 @@ export function createLicenseServer(options = {}) {
               lic.codeMasked,
               lic.accountId,
               lic.licenseeHint,
+              lic.customerName,
+              lic.customerCompany,
+              lic.customerContact,
+              lic.customerNote,
               lic.orderId,
               lic.orderRefMasked,
               lic.mergedIntoLicenseId,
@@ -2875,6 +2889,8 @@ export function createLicenseServer(options = {}) {
       '/api/v1/admin/devices/unbind',
       '/api/v1/admin/licenses/bind-code',
       '/api/v1/admin/licenses/rotate-code',
+      '/api/v1/admin/licenses/rotate-legacy-all',
+      '/api/v1/admin/licenses/update-customer',
       '/api/v1/orders/create',
       '/api/v1/orders/confirm',
       '/api/v1/webhooks/payment',
@@ -3107,6 +3123,122 @@ export function createLicenseServer(options = {}) {
             licenseCode: nextCode,
             codeMasked: record.codeMasked,
             license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: nextCode }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/licenses/rotate-legacy-all (Super-Admin — batch rotate all legacy hash-only records)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses/rotate-legacy-all') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const rotated = [];
+        for (const record of store.records.values()) {
+          if (record.status === 'revoked' || record.status === 'merged') continue;
+          if (resolveAdminLicenseCode(record)) continue;
+          let nextCode = generateLicenseCode();
+          while (store.codeHashIndex.has(sha256Hex(nextCode))) {
+            nextCode = generateLicenseCode();
+          }
+          const oldMasked = record.codeMasked;
+          const oldHash = record.codeHash;
+          if (oldHash && store.codeHashIndex.get(oldHash) === record.licenseId) {
+            store.codeHashIndex.delete(oldHash);
+          }
+          const nextHash = sha256Hex(nextCode);
+          record.codeHash = nextHash;
+          record.codeMasked = maskSensitiveId(nextCode);
+          record.licenseCodeEnc = encryptOrderLicenseCode(nextCode);
+          record.updatedAt = nowMs;
+          store.codeHashIndex.set(nextHash, record.licenseId);
+          if (record.orderId) {
+            const ord = store.getOrderById(record.orderId);
+            if (ord && ord.licenseId === record.licenseId) {
+              ord.codeMasked = record.codeMasked;
+              ord.issuedLicenseCodeEnc = record.licenseCodeEnc;
+              ord.updatedAt = nowMs;
+              store.setOrder(ord);
+            }
+          }
+          store.upsert(record);
+          rotated.push({
+            licenseId: record.licenseId,
+            oldCodeMasked: oldMasked,
+            licenseCode: nextCode,
+            codeMasked: record.codeMasked,
+            activeDevicesCount: record.activeDevices.length,
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: nextCode }),
+          });
+        }
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            rotatedCount: rotated.length,
+            rotated,
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/licenses/update-customer (Super-Admin — set customer attribution & account binding)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/licenses/update-customer') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const licenseId = String(body.licenseId || '').trim();
+      if (!licenseId) {
+        sendJson(req, res, 400, {
+          ok: false,
+          errorCode: 'INVALID_REQUEST',
+          error: 'licenseId 为必填项',
+        });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const record = store.getById(licenseId);
+        if (!record) {
+          return {
+            statusCode: 404,
+            body: { ok: false, errorCode: 'LICENSE_NOT_FOUND', error: '未找到对应的授权记录' },
+          };
+        }
+        if (body.customerName !== undefined) {
+          record.customerName = String(body.customerName || '').trim().slice(0, 80);
+        }
+        if (body.customerCompany !== undefined) {
+          record.customerCompany = String(body.customerCompany || '').trim().slice(0, 100);
+        }
+        if (body.customerContact !== undefined) {
+          record.customerContact = String(body.customerContact || '').trim().slice(0, 100);
+        }
+        if (body.customerNote !== undefined) {
+          record.customerNote = String(body.customerNote || '').trim().slice(0, 240);
+        }
+        if (body.licenseeHint !== undefined) {
+          record.licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
+        } else if (record.customerName && !record.licenseeHint) {
+          record.licenseeHint = record.customerName.slice(0, 64);
+        }
+        if (body.accountId !== undefined) {
+          record.accountId = String(body.accountId || '').trim().slice(0, 80);
+        }
+        record.updatedAt = nowMs;
+        store.upsert(record);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            licenseId: record.licenseId,
+            license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: resolveAdminLicenseCode(record) }),
           },
         };
       });
@@ -4308,7 +4440,11 @@ export function createLicenseServer(options = {}) {
           finalProductId = productIdForTier('pro_lifetime', planScope);
         }
 
-        const licenseeHint = String(body.licenseeHint || '').trim().slice(0, 64);
+        const customerName = String(body.customerName || '').trim().slice(0, 80);
+        const customerCompany = String(body.customerCompany || '').trim().slice(0, 100);
+        const customerContact = String(body.customerContact || '').trim().slice(0, 100);
+        const customerNote = String(body.customerNote || '').trim().slice(0, 240);
+        const licenseeHint = String(body.licenseeHint || customerName || '').trim().slice(0, 64);
         const orderRefMasked = body.orderRef ? maskSensitiveId(body.orderRef) : '';
         const accountId = String(body.accountId || '').trim();
         const bindDeviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
@@ -4463,6 +4599,10 @@ export function createLicenseServer(options = {}) {
             revokedAt: 0,
             revokedReason: '',
             licenseeHint,
+            customerName,
+            customerCompany,
+            customerContact,
+            customerNote,
             orderRefMasked,
             orderId: '',
             huaweiPurchaseHash: '',
@@ -4874,6 +5014,10 @@ export function createLicenseServer(options = {}) {
           };
         }
 
+        if (rawCode) {
+          backfillEncryptedCodeIfMissing(record, rawCode);
+        }
+
         const devHash = sha256Hex(deviceId);
         const isBound = record.activeDevices.some((d) => d.deviceIdHash === devHash);
         if (!isBound) {
@@ -5132,6 +5276,9 @@ export function createLicenseServer(options = {}) {
       }
 
       const record = store.getByLicenseCode(rawCode);
+      if (record) {
+        backfillEncryptedCodeIfMissing(record, rawCode);
+      }
       if (!record) {
         sendJson(req, res, 200, {
           ok: true,

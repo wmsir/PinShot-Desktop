@@ -238,7 +238,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.11.0');
+    assert.equal(health.json.version, '1.12.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1282,7 +1282,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.11.0');
+    assert.equal(okOneId.json.serverVersion, '1.12.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -2582,6 +2582,50 @@ test('v1.11.0 super-admin full activation code custody (zero disk plaintext), in
     assert.equal(rotated.json.license.activeDevicesCount, 1);
     assert.equal(rotated.json.license.devices[0].deviceLabel, 'Workstation-01');
     assert.equal(fs.readFileSync(srv.storePath, 'utf8').includes(rotated.json.licenseCode), false);
+
+    // 5. v1.12.0 update-customer persists customer attribution & searchable via q
+    const custUpd = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/licenses/update-customer',
+      {
+        licenseId: licId,
+        customerName: '王总',
+        customerCompany: '福旺科技',
+        customerContact: '13800138000 / wechat_wang',
+        customerNote: '企业10台年付',
+        accountId: 'usr_oneid_10',
+      },
+      adminHeaders
+    );
+    assert.equal(custUpd.status, 200);
+    assert.equal(custUpd.json.license.customerName, '王总');
+    assert.equal(custUpd.json.license.customerCompany, '福旺科技');
+    assert.equal(custUpd.json.license.accountId, 'usr_oneid_10');
+
+    const byCompany = await srv.requestJson(
+      'GET',
+      `/api/v1/admin/licenses?q=${encodeURIComponent('福旺科技')}`,
+      undefined,
+      adminHeaders
+    );
+    assert.equal(byCompany.json.licenses.length, 1);
+    assert.equal(byCompany.json.licenses[0].licenseId, licId);
+
+    // 6. v1.12.0 rotate-legacy-all converts all hash-only records to full PS- codes keeping devices intact
+    const recToLegacy = srv.app.store.getById(licId);
+    recToLegacy.licenseCodeEnc = '';
+    srv.app.store.upsert(recToLegacy);
+    const batchRot = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/licenses/rotate-legacy-all',
+      {},
+      adminHeaders
+    );
+    assert.equal(batchRot.status, 200);
+    assert.equal(batchRot.json.rotatedCount, 1);
+    assert.match(batchRot.json.rotated[0].licenseCode, /^PS-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    assert.equal(batchRot.json.rotated[0].activeDevicesCount, 1);
+    assert.equal(batchRot.json.rotated[0].license.customerName, '王总');
   } finally {
     await srv.close();
   }
