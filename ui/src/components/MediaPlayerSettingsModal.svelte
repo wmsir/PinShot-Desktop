@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from './Icon.svelte';
   import {
     AUDIO_EQ_PRESETS,
     EQ_BAND_LABELS,
@@ -127,7 +128,9 @@
           <h3>全能影音操控设置与快捷键大全</h3>
           <p>融合 PotPlayer / IINA / Foobar2000 习惯 · 所有偏好与键位均实时生效并自动保存</p>
         </div>
-        <button type="button" class="mps-close" aria-label="关闭设置弹窗" onclick={onClose}>✕</button>
+        <button type="button" class="mps-close" aria-label="关闭设置弹窗" onclick={onClose}>
+          <Icon name="x" size={14} />
+        </button>
       </header>
 
       <div class="mps-tabs" role="tablist" aria-label="播放器设置分类">
@@ -581,6 +584,7 @@
     inset: 0;
     z-index: 90;
     background: var(--bg-modal-scrim);
+    backdrop-filter: blur(8px);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -593,11 +597,23 @@
     background: var(--bg-card);
     color: var(--text-primary);
     border: 1px solid var(--border-subtle);
-    border-radius: 16px;
+    border-radius: var(--radius-lg);
     box-shadow: var(--shadow-lg);
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    animation: mps-modal-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes mps-modal-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 
   .mps-head {
@@ -622,13 +638,23 @@
   }
 
   .mps-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface-subtle);
     color: var(--text-secondary);
     width: 30px;
     height: 30px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mps-close:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .mps-tabs {
@@ -647,13 +673,18 @@
     font-size: 12.5px;
     font-weight: 600;
     padding: 6px 12px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
+  }
+
+  .mps-tab:hover:not(.active) {
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
   }
 
   .mps-tab.active {
     background: var(--brand-soft);
-    color: var(--brand-primary);
+    color: var(--brand-text);
     border-color: var(--brand-ring);
   }
 
@@ -720,7 +751,14 @@
     border-radius: 999px;
     padding: 5px 12px;
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
+  }
+
+  .mps-chip:hover:not(.active) {
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .mps-chip.active {
@@ -731,12 +769,13 @@
 
   .mps-eq-stage {
     display: grid;
-    grid-template-columns: repeat(10, minmax(0, 1fr));
+    grid-template-columns: repeat(10, minmax(38px, 1fr));
     gap: 6px;
     padding: 14px 10px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface-subtle);
+    overflow-x: auto;
   }
 
   .mps-eq-col {
@@ -751,6 +790,7 @@
     font-size: 10.5px;
     color: var(--text-muted);
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .mps-eq-slider {
@@ -788,7 +828,7 @@
     margin: 8px 0 2px;
     font-size: 12.5px;
     font-weight: 700;
-    color: var(--brand-primary);
+    color: var(--brand-text);
   }
 
   .mps-shortcut-list {
@@ -803,8 +843,14 @@
     justify-content: space-between;
     gap: 10px;
     padding: 6px 10px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
     background: var(--bg-surface-subtle);
+  }
+
+  .mps-shortcut-row:hover {
+    border-color: var(--border-subtle);
+    background: var(--bg-card-hover);
   }
 
   .mps-shortcut-label {
@@ -821,6 +867,7 @@
   .mps-kbd,
   .mps-kbd-btn {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
     font-size: 11.5px;
     padding: 3px 8px;
     border-radius: 6px;
@@ -837,10 +884,15 @@
     cursor: pointer;
   }
 
+  .mps-kbd-btn:hover:not(.recording) {
+    border-color: var(--brand-text);
+    background: var(--bg-card-hover);
+  }
+
   .mps-kbd-btn.recording {
     border-color: var(--brand-primary);
     background: var(--brand-soft);
-    color: var(--brand-primary);
+    color: var(--brand-text);
   }
 
   .mps-foot {
@@ -857,9 +909,16 @@
     background: var(--bg-card);
     color: var(--text-secondary);
     padding: 7px 12px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
+  }
+
+  .mps-btn-ghost:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .mps-btn-primary {
@@ -867,9 +926,27 @@
     background: var(--brand-primary);
     color: var(--text-on-brand);
     padding: 7px 18px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .mps-btn-primary:hover {
+    background: var(--brand-hover);
+  }
+
+  @media (max-width: 640px) {
+    .mps-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .mps-head,
+    .mps-tabs,
+    .mps-body,
+    .mps-foot {
+      padding-left: 14px;
+      padding-right: 14px;
+    }
   }
 </style>

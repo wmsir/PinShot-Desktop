@@ -35,11 +35,30 @@ private let pinShotSecureURLSession: URLSession = {
     return URLSession(configuration: config, delegate: SameOriginRedirectDelegate(), delegateQueue: nil)
 }()
 
+private enum PinShotTheme {
+    static let canvas = Color(red: 11.0 / 255.0, green: 14.0 / 255.0, blue: 20.0 / 255.0)
+    static let stage = Color(red: 8.0 / 255.0, green: 12.0 / 255.0, blue: 19.0 / 255.0)
+    static let card = Color(red: 20.0 / 255.0, green: 26.0 / 255.0, blue: 38.0 / 255.0)
+    static let elevated = Color(red: 27.0 / 255.0, green: 36.0 / 255.0, blue: 54.0 / 255.0)
+    static let borderSubtle = Color(red: 34.0 / 255.0, green: 45.0 / 255.0, blue: 64.0 / 255.0)
+    static let borderStrong = Color(red: 51.0 / 255.0, green: 67.0 / 255.0, blue: 94.0 / 255.0)
+    static let brandPrimary = Color(red: 37.0 / 255.0, green: 99.0 / 255.0, blue: 235.0 / 255.0)
+    static let brandText = Color(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0)
+    static let brandSoft = Color(red: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0).opacity(0.16)
+    static let brandRing = Color(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0).opacity(0.36)
+    static let proBg = Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0).opacity(0.16)
+    static let proText = Color(red: 252.0 / 255.0, green: 211.0 / 255.0, blue: 77.0 / 255.0)
+    static let proBorder = Color(red: 251.0 / 255.0, green: 191.0 / 255.0, blue: 36.0 / 255.0).opacity(0.38)
+    static let textPrimary = Color(red: 241.0 / 255.0, green: 245.0 / 255.0, blue: 249.0 / 255.0)
+    static let textMuted = Color(red: 148.0 / 255.0, green: 163.0 / 255.0, blue: 184.0 / 255.0)
+}
+
 struct PinShotRootView: View {
     @EnvironmentObject private var storeKit: StoreKitManager
     @EnvironmentObject private var player: DualEnginePlayerController
 
     @State private var selectedTab: Int = 0
+    @State private var posterFilter: String = "ALL"
     @State private var prefs: PlayerPreferences = Self.loadPrefs()
     @State private var posters: [MediaPosterItem] = []
     @State private var sources: [MediaSourceConfig] = Self.loadSources()
@@ -103,6 +122,7 @@ struct PinShotRootView: View {
                 .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
                 .tag(3)
         }
+        .tint(PinShotTheme.brandPrimary)
         .onAppear {
             player.onTrackEnded = { handleTrackEnded() }
             player.onRemoteNext = { playAdjacent(1) }
@@ -174,43 +194,68 @@ struct PinShotRootView: View {
     private var playerTab: some View {
         VStack(spacing: 0) {
             if !bannerMessage.isEmpty {
-                HStack {
-                    Text(bannerMessage).font(.caption).foregroundStyle(Color.cyan)
+                HStack(spacing: 8) {
+                    Text(bannerMessage)
+                        .font(.caption)
+                        .foregroundStyle(PinShotTheme.brandText)
+                        .lineLimit(2)
                     Spacer()
-                    Button("关闭") { bannerMessage = "" }.font(.caption2)
+                    Button {
+                        bannerMessage = ""
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinShotTheme.brandText)
+                            .frame(width: 26, height: 26)
+                    }
+                    .accessibilityLabel("关闭提示")
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
                 .padding(.vertical, 6)
-                .background(Color(red: 0.08, green: 0.14, blue: 0.30))
+                .background(PinShotTheme.brandSoft)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(PinShotTheme.brandRing, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(PinShotTheme.canvas)
             }
 
             if !screenLocked {
-                HStack {
+                HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(player.activeItem?.title ?? "PinShot 全能影音播放台")
                             .font(.subheadline.bold())
+                            .foregroundStyle(PinShotTheme.textPrimary)
                             .lineLimit(1)
                         Text("\(player.activeEngine.rawValue) · \(prefs.repeatMode.label) · \(prefs.eqPreset.label)")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PinShotTheme.textMuted)
+                            .lineLimit(1)
                     }
                     Spacer()
                     Button("队列(\(posters.count))") { showQueueSheet = true }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                    Button("打开") { showMediaImporter = true }
+                    Button("打开文件") { showMediaImporter = true }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color(red: 0.06, green: 0.09, blue: 0.16))
+                .background(PinShotTheme.card)
+                Rectangle()
+                    .fill(PinShotTheme.borderSubtle)
+                    .frame(height: 1)
             }
 
             // Cinema Viewport + Gestures
             GeometryReader { geo in
                 ZStack {
-                    Color.black
+                    PinShotTheme.stage
 
                     VideoSurfaceRepresentable(controller: player)
                         .brightness(enhanceMode == .night ? 0.14 : enhanceMode == .lecture ? 0.04 : 0)
@@ -220,18 +265,32 @@ struct PinShotRootView: View {
 
                     if player.activeItem == nil {
                         VStack(spacing: 12) {
-                            Image(systemName: "film.circle.fill")
-                                .font(.system(size: 48))
-                                .foregroundStyle(.blue)
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 16)
+                                    .fill(PinShotTheme.brandSoft)
+                                    .frame(width: 64, height: 64)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 16)
+                                            .stroke(PinShotTheme.brandRing, lineWidth: 1)
+                                    )
+                                Image(systemName: "film")
+                                    .font(.system(size: 28, weight: .semibold))
+                                    .foregroundStyle(PinShotTheme.brandText)
+                            }
                             Text("全格式视频/音频 · 离线 AI 精听")
                                 .font(.headline)
+                                .foregroundStyle(PinShotTheme.textPrimary)
                             Text("内置 VLCKit + AVPlayer 双引擎，通吃 MKV/AVI/RMVB/FLAC/APE/DTS 与 SMB/WebDAV/Emby")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(PinShotTheme.textMuted)
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 28)
-                            Button("打开本地视频 / 音频") { showMediaImporter = true }
-                                .buttonStyle(.borderedProminent)
+                            HStack(spacing: 10) {
+                                Button("打开本地视频 / 音频") { showMediaImporter = true }
+                                    .buttonStyle(.borderedProminent)
+                                Button("海报墙") { selectedTab = 1 }
+                                    .buttonStyle(.bordered)
+                            }
                         }
                     } else if player.activeItem?.assetKind == .audio {
                         audioLyricsOverlay
@@ -246,10 +305,16 @@ struct PinShotRootView: View {
                                 flashHud(screenLocked ? "屏幕防误触已锁定" : "屏幕已解锁")
                             } label: {
                                 Image(systemName: screenLocked ? "lock.fill" : "lock.open")
-                                    .padding(10)
-                                    .background(.black.opacity(0.6))
-                                    .clipShape(Circle())
+                                    .foregroundStyle(screenLocked ? PinShotTheme.brandText : PinShotTheme.textPrimary)
+                                    .frame(width: 40, height: 40)
+                                    .background(PinShotTheme.card.opacity(0.86))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .stroke(screenLocked ? PinShotTheme.brandRing : PinShotTheme.borderSubtle, lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
+                            .accessibilityLabel(screenLocked ? "解锁屏幕" : "锁定屏幕防误触")
                             .padding(.leading, 10)
                             Spacer()
                         }
@@ -259,10 +324,15 @@ struct PinShotRootView: View {
                     if !hudText.isEmpty {
                         VStack {
                             Text(hudText)
-                                .font(.caption.bold())
+                                .font(.caption.bold().monospacedDigit())
+                                .foregroundStyle(PinShotTheme.textPrimary)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 6)
-                                .background(.black.opacity(0.75))
+                                .background(PinShotTheme.canvas.opacity(0.88))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(PinShotTheme.brandRing, lineWidth: 1)
+                                )
                                 .clipShape(Capsule())
                                 .padding(.top, 16)
                             Spacer()
@@ -289,13 +359,13 @@ struct PinShotRootView: View {
                                 if (subtitleMode == "bilingual" || subtitleMode == "secondary") && !cue.secondaryText.isEmpty {
                                     Text(cue.secondaryText)
                                         .font(.system(size: CGFloat(max(12, prefs.subtitleFontSizePt - 3))))
-                                        .foregroundStyle(Color.cyan)
+                                        .foregroundStyle(Color(red: 186.0 / 255.0, green: 230.0 / 255.0, blue: 253.0 / 255.0))
                                         .multilineTextAlignment(.center)
                                 }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(Color.black.opacity(prefs.subtitleBgOpacity))
+                            .background(PinShotTheme.canvas.opacity(prefs.subtitleBgOpacity))
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .padding(.horizontal, 12)
                             .padding(.bottom, 12)
@@ -304,17 +374,28 @@ struct PinShotRootView: View {
 
                     if let hit = lookupHit, !screenLocked {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
+                            HStack(spacing: 10) {
                                 Text("\(hit.query) \(hit.phonetic) \(hit.pos)")
                                     .font(.subheadline.bold())
-                                    .foregroundStyle(.cyan)
+                                    .foregroundStyle(PinShotTheme.brandText)
                                 Spacer()
                                 Button { player.speakEnglishWord(hit.lemma.isEmpty ? hit.query : hit.lemma) } label: {
                                     Image(systemName: "speaker.wave.2.fill")
+                                        .foregroundStyle(PinShotTheme.brandText)
                                 }
-                                Button("✕") { lookupHit = nil }
+                                .accessibilityLabel("英文朗读")
+                                Button {
+                                    lookupHit = nil
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(PinShotTheme.textMuted)
+                                }
+                                .accessibilityLabel("关闭查词弹窗")
                             }
-                            Text(hit.meaningZh).font(.subheadline)
+                            Text(hit.meaningZh)
+                                .font(.subheadline)
+                                .foregroundStyle(PinShotTheme.textPrimary)
                             Button("+ 加入精听生词本") {
                                 saveVocabHit(hit)
                             }
@@ -322,7 +403,11 @@ struct PinShotRootView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .padding(14)
-                        .background(Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.96))
+                        .background(PinShotTheme.card.opacity(0.97))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(PinShotTheme.borderStrong, lineWidth: 1)
+                        )
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                         .padding(20)
                     }
@@ -488,12 +573,13 @@ struct PinShotRootView: View {
         VStack(spacing: 10) {
             Image(systemName: "music.note.list")
                 .font(.system(size: 40))
-                .foregroundStyle(.cyan)
+                .foregroundStyle(PinShotTheme.brandText)
             Text(player.activeItem?.title ?? "")
                 .font(.headline)
+                .foregroundStyle(PinShotTheme.textPrimary)
             Text("Hi-Res 全格式无损精听 · EQ: \(prefs.eqPreset.label)")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(PinShotTheme.textMuted)
             if prefs.showSyncedLyricsInAudio && !subtitles.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: 6) {
@@ -505,13 +591,15 @@ struct PinShotRootView: View {
                                 VStack(spacing: 2) {
                                     Text(cue.primaryText)
                                         .font(isCur ? .subheadline.bold() : .caption)
-                                        .foregroundStyle(isCur ? .white : .secondary)
+                                        .foregroundStyle(isCur ? PinShotTheme.textPrimary : PinShotTheme.textMuted)
                                     if !cue.secondaryText.isEmpty {
-                                        Text(cue.secondaryText).font(.caption2).foregroundStyle(.cyan)
+                                        Text(cue.secondaryText).font(.caption2).foregroundStyle(PinShotTheme.brandText)
                                     }
                                 }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 4)
+                                .padding(.vertical, 5)
+                                .background(isCur ? PinShotTheme.brandSoft : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
                         }
                     }
@@ -520,160 +608,259 @@ struct PinShotRootView: View {
             }
         }
         .padding(18)
-        .background(Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.9))
+        .background(PinShotTheme.card.opacity(0.94))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(PinShotTheme.borderSubtle, lineWidth: 1)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 16))
         .padding(.horizontal, 16)
     }
 
     private var bottomControlDeck: some View {
-        VStack(spacing: 6) {
-            Slider(
-                value: Binding(
-                    get: { isScrubbing ? scrubPositionMs : Double(player.currentMs) },
-                    set: { scrubPositionMs = $0 }
-                ),
-                in: 0...Double(max(1, player.durationMs)),
-                onEditingChanged: { editing in
-                    if editing {
-                        isScrubbing = true
-                        scrubPositionMs = Double(player.currentMs)
-                    } else {
-                        isScrubbing = false
-                        player.seek(toMs: Int64(scrubPositionMs))
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(PinShotTheme.borderSubtle)
+                .frame(height: 1)
+            VStack(spacing: 8) {
+                Slider(
+                    value: Binding(
+                        get: { isScrubbing ? scrubPositionMs : Double(player.currentMs) },
+                        set: { scrubPositionMs = $0 }
+                    ),
+                    in: 0...Double(max(1, player.durationMs)),
+                    onEditingChanged: { editing in
+                        if editing {
+                            isScrubbing = true
+                            scrubPositionMs = Double(player.currentMs)
+                        } else {
+                            isScrubbing = false
+                            player.seek(toMs: Int64(scrubPositionMs))
+                        }
                     }
-                }
-            )
-            .tint(.blue)
+                )
+                .tint(PinShotTheme.brandPrimary)
 
-            HStack(spacing: 10) {
-                Button { playAdjacent(-1) } label: { Image(systemName: "backward.end.fill") }
-                Button { player.togglePlayPause() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
+                HStack(spacing: 8) {
+                    Button { playAdjacent(-1) } label: {
+                        Image(systemName: "backward.end.fill")
+                            .foregroundStyle(PinShotTheme.textPrimary)
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("上一曲或上一集")
+                    Button { player.togglePlayPause() } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(PinShotTheme.brandPrimary)
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel(player.isPlaying ? "暂停播放" : "开始播放")
+                    Button { playAdjacent(1) } label: {
+                        Image(systemName: "forward.end.fill")
+                            .foregroundStyle(PinShotTheme.textPrimary)
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("下一曲或下一集")
+                    Text("\(SubtitleStudyEngine.formatMsToClock(player.currentMs)) / \(SubtitleStudyEngine.formatMsToClock(player.durationMs))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(PinShotTheme.textMuted)
+                    Spacer()
+                    Button("-1F") {
+                        let t = player.stepFrame(delta: -1)
+                        flashHud("逐帧 -1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
+                    }.buttonStyle(.bordered).controlSize(.mini)
+                    Button("+1F") {
+                        let t = player.stepFrame(delta: 1)
+                        flashHud("逐帧 +1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
+                    }.buttonStyle(.bordered).controlSize(.mini)
+                    Button(String(format: "%.2f×", player.playbackSpeed)) {
+                        let next = player.playbackSpeed >= 2.5 ? 0.5 : player.playbackSpeed + 0.25
+                        player.setSpeed(next)
+                        flashHud("倍速 \(String(format: "%.2f", player.playbackSpeed))×")
+                    }
+                    .font(.caption.monospacedDigit())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
-                Button { playAdjacent(1) } label: { Image(systemName: "forward.end.fill") }
-                Text("\(SubtitleStudyEngine.formatMsToClock(player.currentMs)) / \(SubtitleStudyEngine.formatMsToClock(player.durationMs))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("-1F") {
-                    let t = player.stepFrame(delta: -1)
-                    flashHud("逐帧 -1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
-                }.buttonStyle(.bordered).controlSize(.mini)
-                Button("+1F") {
-                    let t = player.stepFrame(delta: 1)
-                    flashHud("逐帧 +1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
-                }.buttonStyle(.bordered).controlSize(.mini)
-                Button(String(format: "%.2f×", player.playbackSpeed)) {
-                    let next = player.playbackSpeed >= 2.5 ? 0.5 : player.playbackSpeed + 0.25
-                    player.setSpeed(next)
-                    flashHud("倍速 \(String(format: "%.2f", player.playbackSpeed))×")
-                }.buttonStyle(.bordered).controlSize(.mini)
-            }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Button(prefs.repeatMode.label) {
-                        prefs.repeatMode = prefs.repeatMode.next()
-                        savePrefs()
-                        flashHud("循环：\(prefs.repeatMode.label)")
-                    }
-                    Button(prefs.aspectMode.label) {
-                        prefs.aspectMode = prefs.aspectMode.next()
-                        player.applyAspect(prefs.aspectMode)
-                        savePrefs()
-                        flashHud("比例：\(prefs.aspectMode.label)")
-                    }
-                    Button("画中画") {
-                        flashHud(player.togglePiP() ? "画中画切换" : "VLC 引擎格式暂不支持系统 PiP")
-                    }
-                    Button(abStartMs >= 0 ? "A已设" : "设A点") {
-                        abStartMs = player.currentMs
-                        flashHud("已设 A 点")
-                    }
-                    Button(abEnabled ? "停复读" : "设B复读") {
-                        if abEnabled {
-                            abEnabled = false; abStartMs = -1; abEndMs = -1
-                            flashHud("已关闭 A-B 复读")
-                        } else {
-                            if abStartMs < 0 { abStartMs = max(0, player.currentMs - 4000) }
-                            abEndMs = max(abStartMs + 500, player.currentMs)
-                            abEnabled = true
-                            flashHud("A-B 精听复读已开启")
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        Button(prefs.repeatMode.label) {
+                            prefs.repeatMode = prefs.repeatMode.next()
+                            savePrefs()
+                            flashHud("循环：\(prefs.repeatMode.label)")
+                        }
+                        Button(prefs.aspectMode.label) {
+                            prefs.aspectMode = prefs.aspectMode.next()
+                            player.applyAspect(prefs.aspectMode)
+                            savePrefs()
+                            flashHud("比例：\(prefs.aspectMode.label)")
+                        }
+                        Button("画中画") {
+                            flashHud(player.togglePiP() ? "画中画切换" : "VLC 引擎格式暂不支持系统 PiP")
+                        }
+                        Button(abStartMs >= 0 ? "A已设" : "设A点") {
+                            abStartMs = player.currentMs
+                            flashHud("已设 A 点")
+                        }
+                        .tint(abStartMs >= 0 ? PinShotTheme.proText : PinShotTheme.brandPrimary)
+                        Button(abEnabled ? "停复读" : "设B复读") {
+                            if abEnabled {
+                                abEnabled = false; abStartMs = -1; abEndMs = -1
+                                flashHud("已关闭 A-B 复读")
+                            } else {
+                                if abStartMs < 0 { abStartMs = max(0, player.currentMs - 4000) }
+                                abEndMs = max(abStartMs + 500, player.currentMs)
+                                abEnabled = true
+                                flashHud("A-B 精听复读已开启")
+                            }
+                        }
+                        .tint(abEnabled ? PinShotTheme.proText : PinShotTheme.brandPrimary)
+                        Button("外挂字幕") { showSubtitleImporter = true }
+                        Button("外挂字体") {
+                            if storeKit.isFeatureUnlocked(.proVideoEnhance) {
+                                showFontImporter = true
+                            } else {
+                                bannerMessage = "外挂字体渲染为 Pro 专业版功能"
+                                selectedTab = 3
+                            }
+                        }
+                        Button("画质:\(enhanceMode.rawValue)") {
+                            if storeKit.isFeatureUnlocked(.proVideoEnhance) {
+                                enhanceMode = enhanceMode.next()
+                                flashHud("画质：\(enhanceMode.rawValue)")
+                            } else {
+                                bannerMessage = "轻量画质增强为 Pro 专业版功能"
+                                selectedTab = 3
+                            }
+                        }
+                        Button(sleepDeadline == nil ? "睡眠定时" : "定时中") {
+                            let nextMin = prefs.sleepTimerMinutes == 0 ? 15 : prefs.sleepTimerMinutes == 15 ? 30 : prefs.sleepTimerMinutes == 30 ? 60 : 0
+                            prefs.sleepTimerMinutes = nextMin
+                            savePrefs()
+                            sleepDeadline = nextMin > 0 ? Date().addingTimeInterval(TimeInterval(nextMin * 60)) : nil
+                            flashHud(nextMin > 0 ? "睡眠定时：\(nextMin) 分钟后自动暂停" : "已关闭睡眠定时")
+                        }
+                        Button("EQ:\(prefs.eqPreset.label)") {
+                            prefs.eqPreset = prefs.eqPreset.next()
+                            savePrefs()
+                            flashHud("音效：\(prefs.eqPreset.label)")
                         }
                     }
-                    Button("外挂字幕") { showSubtitleImporter = true }
-                    Button("外挂字体") {
-                        if storeKit.isFeatureUnlocked(.proVideoEnhance) {
-                            showFontImporter = true
-                        } else {
-                            bannerMessage = "外挂字体渲染为 Pro 专业版功能"
-                            selectedTab = 3
-                        }
-                    }
-                    Button("画质:\(enhanceMode.rawValue)") {
-                        if storeKit.isFeatureUnlocked(.proVideoEnhance) {
-                            enhanceMode = enhanceMode.next()
-                            flashHud("画质：\(enhanceMode.rawValue)")
-                        } else {
-                            bannerMessage = "轻量画质增强为 Pro 专业版功能"
-                            selectedTab = 3
-                        }
-                    }
-                    Button(sleepDeadline == nil ? "睡眠定时" : "定时中") {
-                        let nextMin = prefs.sleepTimerMinutes == 0 ? 15 : prefs.sleepTimerMinutes == 15 ? 30 : prefs.sleepTimerMinutes == 30 ? 60 : 0
-                        prefs.sleepTimerMinutes = nextMin
-                        savePrefs()
-                        sleepDeadline = nextMin > 0 ? Date().addingTimeInterval(TimeInterval(nextMin * 60)) : nil
-                        flashHud(nextMin > 0 ? "睡眠定时：\(nextMin) 分钟后自动暂停" : "已关闭睡眠定时")
-                    }
-                    Button("EQ:\(prefs.eqPreset.label)") {
-                        prefs.eqPreset = prefs.eqPreset.next()
-                        savePrefs()
-                        flashHud("音效：\(prefs.eqPreset.label)")
-                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(PinShotTheme.card)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(red: 0.06, green: 0.09, blue: 0.16))
     }
 
     // MARK: - Tab 2: Poster Wall
 
+    private var filteredPosters: [MediaPosterItem] {
+        switch posterFilter {
+        case "MOVIE":
+            return posters.filter { $0.mediaType == .movie }
+        case "TV":
+            return posters.filter { $0.mediaType == .tvEpisode }
+        case "COURSE":
+            return posters.filter { $0.mediaType == .course }
+        case "MUSIC":
+            return posters.filter { $0.assetKind == .audio }
+        default:
+            return posters
+        }
+    }
+
     private var posterWallTab: some View {
         NavigationStack {
-            List {
-                if posters.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("海报墙暂无片源").font(.headline)
-                        Text("点击右上角打开「文件」App 中的本地电影/网课/无损音乐，或在「云盘/NAS」页接入 WebDAV / SMB / Emby / Jellyfin / 主流网盘刮削片库。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            VStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(
+                            [("ALL", "全部"), ("MOVIE", "电影"), ("TV", "剧集"), ("COURSE", "网课精听"), ("MUSIC", "无损音乐")],
+                            id: \.0
+                        ) { key, label in
+                            let selected = posterFilter == key
+                            Button {
+                                posterFilter = key
+                            } label: {
+                                Text(label)
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? PinShotTheme.brandText : PinShotTheme.textMuted)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? PinShotTheme.brandSoft : PinShotTheme.card)
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(selected ? PinShotTheme.brandRing : PinShotTheme.borderSubtle, lineWidth: 1)
+                                    )
+                                    .clipShape(Capsule())
+                            }
+                        }
                     }
-                    .padding(.vertical, 8)
-                } else {
-                    ForEach(posters) { item in
-                        Button {
-                            openPosterItem(item)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: item.assetKind == .audio ? "music.note" : "film")
-                                    .frame(width: 44, height: 56)
-                                    .background(Color.blue.opacity(0.2))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.title).font(.subheadline.bold()).lineLimit(1)
-                                    Text("\(item.extensionName.uppercased()) · \(item.resolution.isEmpty ? "原画" : item.resolution)")
-                                        .font(.caption)
-                                        .foregroundStyle(.cyan)
-                                    if !item.overview.isEmpty {
-                                        Text(item.overview).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+
+                List {
+                    if filteredPosters.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("海报墙暂无片源").font(.headline)
+                            Text("点击打开「文件」App 中的本地电影/网课/无损音乐，或在「云盘/NAS」页接入 WebDAV / SMB / Emby / Jellyfin / 主流网盘刮削片库。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                Button("打开本地文件") { showMediaImporter = true }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                Button("配置云盘 / NAS") { selectedTab = 2 }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    } else {
+                        ForEach(filteredPosters) { item in
+                            Button {
+                                openPosterItem(item)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 9)
+                                            .fill(PinShotTheme.elevated)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 9)
+                                                    .stroke(PinShotTheme.borderSubtle, lineWidth: 1)
+                                            )
+                                        Image(systemName: item.assetKind == .audio ? "music.note" : "film")
+                                            .foregroundStyle(PinShotTheme.brandText)
+                                    }
+                                    .frame(width: 52, height: 74)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(item.title)
+                                            .font(.subheadline.bold())
+                                            .foregroundStyle(PinShotTheme.textPrimary)
+                                            .lineLimit(1)
+                                        let metaParts = [
+                                            item.extensionName.uppercased(),
+                                            item.resolution.isEmpty ? "原画" : item.resolution,
+                                            item.hdrTag.isEmpty ? nil : item.hdrTag,
+                                            item.year.map(String.init)
+                                        ].compactMap { $0 }
+                                        Text(metaParts.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(PinShotTheme.brandText)
+                                        if !item.overview.isEmpty {
+                                            Text(item.overview).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                                        }
                                     }
                                 }
+                                .padding(.vertical, 2)
                             }
                         }
                     }
@@ -771,7 +958,23 @@ struct PinShotRootView: View {
         NavigationStack {
             Form {
                 // Apple StoreKit 2 Pro Subscription & Lifetime Section
-                Section("PinShot Pro 会员（\(storeKit.activeTierLabel)）") {
+                Section {
+                    HStack {
+                        Text("PinShot 会员权益")
+                            .font(.subheadline.bold())
+                        Spacer()
+                        Text(storeKit.activeTierLabel)
+                            .font(.caption2.bold())
+                            .foregroundStyle(storeKit.isProUnlocked ? PinShotTheme.proText : PinShotTheme.textMuted)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(storeKit.isProUnlocked ? PinShotTheme.proBg : PinShotTheme.elevated)
+                            .overlay(
+                                Capsule()
+                                    .stroke(storeKit.isProUnlocked ? PinShotTheme.proBorder : PinShotTheme.borderSubtle, lineWidth: 1)
+                            )
+                            .clipShape(Capsule())
+                    }
                     Text("免费版永久支持全格式音视频播放、基础字幕、手势调速与逐帧步进；Pro 解锁离线 AI 双语精听、云盘/NAS 刮削海报墙、外挂字体与画质增强。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -791,7 +994,9 @@ struct PinShotRootView: View {
                                         Text(product.description).font(.caption2).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(product.displayPrice).font(.subheadline.bold()).foregroundStyle(.blue)
+                                    Text(product.displayPrice)
+                                        .font(.subheadline.bold().monospacedDigit())
+                                        .foregroundStyle(PinShotTheme.brandText)
                                 }
                             }
                             .disabled(storeKit.isBusy)
@@ -804,7 +1009,7 @@ struct PinShotRootView: View {
                     .disabled(storeKit.isBusy)
 
                     if !storeKit.statusMessage.isEmpty {
-                        Text(storeKit.statusMessage).font(.caption).foregroundStyle(.cyan)
+                        Text(storeKit.statusMessage).font(.caption).foregroundStyle(PinShotTheme.brandText)
                     }
 
                     Text(
@@ -886,7 +1091,7 @@ struct PinShotRootView: View {
                         HStack {
                             Text(item.label).font(.caption)
                             Spacer()
-                            Text(item.keyHint).font(.caption.monospaced()).foregroundStyle(.cyan)
+                            Text(item.keyHint).font(.caption.monospaced()).foregroundStyle(PinShotTheme.brandText)
                         }
                     }
                 }
@@ -901,7 +1106,7 @@ struct PinShotRootView: View {
                         }
                         ForEach(vocabCards) { card in
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(card.word) \(card.phonetic) \(card.pos)").font(.subheadline.bold()).foregroundStyle(.cyan)
+                                Text("\(card.word) \(card.phonetic) \(card.pos)").font(.subheadline.bold()).foregroundStyle(PinShotTheme.brandText)
                                 Text(card.meaningZh).font(.caption)
                             }
                         }

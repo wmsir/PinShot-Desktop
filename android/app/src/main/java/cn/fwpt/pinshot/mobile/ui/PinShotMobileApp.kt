@@ -18,7 +18,9 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -41,10 +43,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -60,11 +64,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -92,9 +98,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -144,15 +152,41 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 
+private object PinShotColors {
+    val Canvas = Color(0xFF0B0E14)
+    val NavBar = Color(0xFF0F141E)
+    val Card = Color(0xFF141A26)
+    val Elevated = Color(0xFF1B2436)
+    val Stage = Color(0xFF080C13)
+    val BorderSubtle = Color(0xFF222D40)
+    val BorderStrong = Color(0xFF33435E)
+    val BrandPrimary = Color(0xFF2563EB)
+    val BrandText = Color(0xFF60A5FA)
+    val BrandSoft = Color(0x243B82F6)
+    val BrandRing = Color(0x5760A5FA)
+    val ProBg = Color(0x29F59E0B)
+    val ProText = Color(0xFFFCD34D)
+    val ProBorder = Color(0x61FBBF24)
+    val Success = Color(0xFF34D399)
+    val Danger = Color(0xFFF87171)
+    val TextPrimary = Color(0xFFF1F5F9)
+    val TextSecondary = Color(0xFFCBD5E1)
+    val TextMuted = Color(0xFF94A3B8)
+}
+
 private val PinShotDarkPalette = darkColorScheme(
-    primary = Color(0xFF3B82F6),
+    primary = PinShotColors.BrandPrimary,
     onPrimary = Color.White,
-    secondary = Color(0xFF38BDF8),
-    background = Color(0xFF070B14),
-    surface = Color(0xFF0F172A),
-    surfaceVariant = Color(0xFF1E293B),
-    onBackground = Color(0xFFF8FAFC),
-    onSurface = Color(0xFFF8FAFC)
+    secondary = PinShotColors.BrandText,
+    tertiary = PinShotColors.ProText,
+    background = PinShotColors.Canvas,
+    surface = PinShotColors.Card,
+    surfaceVariant = PinShotColors.Elevated,
+    outline = PinShotColors.BorderSubtle,
+    outlineVariant = PinShotColors.BorderStrong,
+    onBackground = PinShotColors.TextPrimary,
+    onSurface = PinShotColors.TextPrimary,
+    onSurfaceVariant = PinShotColors.TextSecondary
 )
 
 @OptIn(UnstableApi::class)
@@ -467,28 +501,42 @@ fun PinShotMobileApp(
         Scaffold(
             bottomBar = {
                 if (!isInPipMode) {
-                    NavigationBar(containerColor = Color(0xFF0B1120)) {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = PinShotColors.BrandText,
+                        selectedTextColor = PinShotColors.BrandText,
+                        indicatorColor = PinShotColors.BrandSoft,
+                        unselectedIconColor = PinShotColors.TextMuted,
+                        unselectedTextColor = PinShotColors.TextMuted
+                    )
+                    NavigationBar(
+                        containerColor = PinShotColors.NavBar,
+                        tonalElevation = 0.dp
+                    ) {
                         NavigationBarItem(
                             selected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
+                            colors = navItemColors,
                             icon = { Icon(Icons.Default.PlayArrow, contentDescription = "影院播放") },
                             label = { Text("影院播放", fontSize = 11.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
+                            colors = navItemColors,
                             icon = { Icon(Icons.Default.Movie, contentDescription = "海报墙") },
                             label = { Text("海报墙", fontSize = 11.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
+                            colors = navItemColors,
                             icon = { Icon(Icons.Default.Cloud, contentDescription = "云盘 NAS") },
                             label = { Text("云盘/NAS", fontSize = 11.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 3,
                             onClick = { selectedTab = 3 },
+                            colors = navItemColors,
                             icon = { Icon(Icons.Default.Bookmark, contentDescription = "设置与 Pro") },
                             label = { Text("设置/Pro", fontSize = 11.sp) }
                         )
@@ -499,30 +547,43 @@ fun PinShotMobileApp(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF070B14))
+                    .background(PinShotColors.Canvas)
                     .padding(innerPadding)
             ) {
                 if (statusBanner.isNotBlank() && !isInPipMode) {
-                    Row(
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Color(0xFF172554))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = PinShotColors.BrandSoft,
+                        border = BorderStroke(1.dp, PinShotColors.BrandRing)
                     ) {
-                        Text(
-                            text = statusBanner,
-                            color = Color(0xFFBAE6FD),
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2
-                        )
-                        Text(
-                            text = "关闭",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable { statusBanner = "" }
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = statusBanner,
+                                color = PinShotColors.BrandText,
+                                fontSize = 12.sp,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 2
+                            )
+                            IconButton(
+                                onClick = { statusBanner = "" },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "关闭提示",
+                                    tint = PinShotColors.BrandText,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -628,7 +689,8 @@ fun PinShotMobileApp(
                                 statusBanner = "已索引本机 ${localItems.size} 个音视频文件"
                             }
                         },
-                        onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) }
+                        onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
+                        onOpenSources = { selectedTab = 2 }
                     )
 
                     2 -> MediaSourcesTabScreen(
@@ -1141,8 +1203,8 @@ private fun PlayerTabScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0F172A))
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .background(PinShotColors.Card)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
@@ -1150,6 +1212,7 @@ private fun PlayerTabScreen(
                         text = activeItem?.title ?: "PinShot 全能影音播放台",
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
+                        color = PinShotColors.TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -1160,20 +1223,24 @@ private fun PlayerTabScreen(
                             "通吃 MKV / AVI / RMVB / FLAC / APE / DTS / WebDAV / SMB"
                         },
                         fontSize = 11.sp,
-                        color = Color(0xFF94A3B8),
-                        maxLines = 1
+                        color = PinShotColors.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                SmallActionPill("队列(${queueItems.size})") { showQueueOverlay = !showQueueOverlay }
+                Spacer(Modifier.width(8.dp))
+                SmallActionPill("队列(${queueItems.size})", active = showQueueOverlay) { showQueueOverlay = !showQueueOverlay }
                 Spacer(Modifier.width(6.dp))
                 Button(
                     onClick = onPickLocalMedia,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp)
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(34.dp)
                 ) {
                     Text("打开文件", fontSize = 12.sp)
                 }
             }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(PinShotColors.BorderSubtle))
         }
 
         // Video / Audio Cinema Viewport with Configurable Touch Gestures & Screen Lock
@@ -1181,7 +1248,7 @@ private fun PlayerTabScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .background(Color(0xFF020617))
+                .background(PinShotColors.Stage)
                 .onSizeChanged { viewportWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                 .pointerInput(screenLocked, isInPipMode, playerPrefs) {
                     if (screenLocked || isInPipMode) return@pointerInput
@@ -1348,33 +1415,63 @@ private fun PlayerTabScreen(
                     },
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .padding(start = 8.dp)
+                        .padding(start = 10.dp)
+                        .size(40.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x99020617))
+                        .background(PinShotColors.Card.copy(alpha = 0.85f))
+                        .border(1.dp, if (screenLocked) PinShotColors.BrandRing else PinShotColors.BorderSubtle, RoundedCornerShape(10.dp))
                 ) {
                     Icon(
                         if (screenLocked) Icons.Default.Lock else Icons.Default.LockOpen,
                         contentDescription = if (screenLocked) "解锁屏幕" else "锁定屏幕防误触",
-                        tint = if (screenLocked) Color(0xFF38BDF8) else Color(0xCCFFFFFF)
+                        tint = if (screenLocked) PinShotColors.BrandText else PinShotColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
             if (activeItem == null) {
                 Column(
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Text("PinShot 全能影院与离线精听", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(PinShotColors.BrandSoft)
+                            .border(1.dp, PinShotColors.BrandRing, RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Movie,
+                            contentDescription = null,
+                            tint = PinShotColors.BrandText,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "PinShot 全能影院与离线精听",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = PinShotColors.TextPrimary,
+                        textAlign = TextAlign.Center
+                    )
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "支持所有常见视频与无损音频格式 · 左滑亮度 / 右滑音量 / 横滑定位 / 长按极速 / 外接键盘快捷键",
-                        fontSize = 12.sp,
-                        color = Color(0xFF94A3B8),
-                        modifier = Modifier.padding(horizontal = 24.dp)
+                        fontSize = 12.5.sp,
+                        color = PinShotColors.TextMuted,
+                        textAlign = TextAlign.Center
                     )
-                    Spacer(Modifier.height(14.dp))
-                    Button(onClick = onPickLocalMedia) {
+                    Spacer(Modifier.height(16.dp))
+                    Button(
+                        onClick = onPickLocalMedia,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
                         Text("立即打开本机视频 / 音频")
                     }
                 }
@@ -1384,17 +1481,18 @@ private fun PlayerTabScreen(
                         .align(Alignment.Center)
                         .fillMaxWidth(0.9f)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xCC0F172A))
+                        .background(PinShotColors.Card.copy(alpha = 0.94f))
+                        .border(1.dp, PinShotColors.BorderSubtle, RoundedCornerShape(16.dp))
                         .padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = null, tint = Color(0xFF38BDF8), modifier = Modifier.size(44.dp))
+                    Icon(Icons.Default.VolumeUp, contentDescription = null, tint = PinShotColors.BrandText, modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(6.dp))
-                    Text(activeItem.title, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(activeItem.title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = PinShotColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         "Hi-Res 全格式音乐 · ${activeItem.extension.uppercase()} · EQ: ${playerPrefs.eqPreset.label}",
                         fontSize = 12.sp,
-                        color = Color(0xFF94A3B8)
+                        color = PinShotColors.TextMuted
                     )
                     if (playerPrefs.showSyncedLyricsInAudio && subtitles.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
@@ -1409,20 +1507,20 @@ private fun PlayerTabScreen(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(if (isCur) Color(0x3338BDF8) else Color.Transparent)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isCur) PinShotColors.BrandSoft else Color.Transparent)
                                         .clickable { player.seekTo(cue.startMs) }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
                                     Text(
                                         cue.primaryText,
-                                        color = if (isCur) Color.White else Color(0xAA94A3B8),
+                                        color = if (isCur) PinShotColors.TextPrimary else PinShotColors.TextMuted,
                                         fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
                                         fontSize = if (isCur) 14.sp else 12.5.sp
                                     )
                                     if (cue.secondaryText.isNotBlank()) {
-                                        Text(cue.secondaryText, color = Color(0xFFBAE6FD), fontSize = 11.5.sp)
+                                        Text(cue.secondaryText, color = PinShotColors.BrandText, fontSize = 11.5.sp)
                                     }
                                 }
                             }
@@ -1436,13 +1534,15 @@ private fun PlayerTabScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 16.dp),
-                    color = Color(0xCC020617),
-                    shape = RoundedCornerShape(12.dp)
+                    color = PinShotColors.Canvas.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, PinShotColors.BrandRing),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
                         text = hudText,
-                        color = Color(0xFFE0F2FE),
+                        color = PinShotColors.TextPrimary,
                         fontSize = 13.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
                 }
@@ -1454,18 +1554,22 @@ private fun PlayerTabScreen(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp)
-                        .fillMaxWidth(0.75f)
+                        .fillMaxWidth(0.78f)
                         .heightIn(max = 280.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xF00F172A))
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, PinShotColors.BorderStrong),
+                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card.copy(alpha = 0.96f))
                 ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
+                    Column(modifier = Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("播放队列 (${queueItems.size})", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
-                            Text("✕", modifier = Modifier.clickable { showQueueOverlay = false }.padding(4.dp))
+                            Text("播放队列 (${queueItems.size})", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = PinShotColors.TextPrimary, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { showQueueOverlay = false }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭播放队列", tint = PinShotColors.TextMuted, modifier = Modifier.size(16.dp))
+                            }
                         }
                         Spacer(Modifier.height(6.dp))
                         if (queueItems.isEmpty()) {
-                            Text("暂无队列，请先在海报墙扫描本机或刮削片源。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            Text("暂无队列，请先在海报墙扫描本机或刮削片源。", fontSize = 12.sp, color = PinShotColors.TextMuted)
                         } else {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 items(queueItems, key = { it.id }) { q ->
@@ -1473,16 +1577,18 @@ private fun PlayerTabScreen(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(if (isCur) Color(0xFF1D4ED8) else Color(0xFF1E293B))
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (isCur) PinShotColors.BrandPrimary else PinShotColors.Elevated)
                                             .clickable {
                                                 onPlayQueueItem(q)
                                                 showQueueOverlay = false
                                             }
-                                            .padding(8.dp)
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(q.title, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                        Text(q.extension.uppercase(), fontSize = 10.5.sp, color = Color(0xFF94A3B8))
+                                        Text(q.title, fontSize = 12.sp, color = if (isCur) Color.White else PinShotColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(q.extension.uppercase(), fontSize = 10.5.sp, color = if (isCur) Color(0xFFDBEAFE) else PinShotColors.TextMuted)
                                     }
                                 }
                             }
@@ -1545,7 +1651,8 @@ private fun PlayerTabScreen(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .fillMaxWidth(0.9f),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xF50F172A)),
+                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card.copy(alpha = 0.97f)),
+                    border = BorderStroke(1.dp, PinShotColors.BorderStrong),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
@@ -1553,25 +1660,21 @@ private fun PlayerTabScreen(
                             Text(
                                 text = "${hit.query}  ${hit.phonetic}  ${hit.pos}",
                                 fontWeight = FontWeight.Bold,
-                                color = Color(0xFF7DD3FC),
+                                color = PinShotColors.BrandText,
                                 fontSize = 15.sp,
                                 modifier = Modifier.weight(1f)
                             )
-                            IconButton(onClick = { onSpeakWord(hit.lemma.ifBlank { hit.query }) }) {
-                                Icon(Icons.Default.VolumeUp, contentDescription = "英文朗读", tint = Color(0xFF38BDF8))
+                            IconButton(onClick = { onSpeakWord(hit.lemma.ifBlank { hit.query }) }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Default.VolumeUp, contentDescription = "英文朗读", tint = PinShotColors.BrandText, modifier = Modifier.size(18.dp))
                             }
-                            Text(
-                                text = "✕",
-                                color = Color(0xFF94A3B8),
-                                modifier = Modifier
-                                    .clickable { lookupHit = null }
-                                    .padding(6.dp)
-                            )
+                            IconButton(onClick = { lookupHit = null }, modifier = Modifier.size(34.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "关闭查词弹窗", tint = PinShotColors.TextMuted, modifier = Modifier.size(18.dp))
+                            }
                         }
-                        Text(hit.meaningZh, fontSize = 13.5.sp, color = Color.White)
+                        Text(hit.meaningZh, fontSize = 13.5.sp, color = PinShotColors.TextPrimary)
                         if (lookupSentence.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
-                            Text(lookupSentence, fontSize = 11.5.sp, color = Color(0xFF94A3B8))
+                            Text(lookupSentence, fontSize = 11.5.sp, color = PinShotColors.TextMuted)
                         }
                         Spacer(Modifier.height(10.dp))
                         Button(
@@ -1592,6 +1695,7 @@ private fun PlayerTabScreen(
                                 )
                                 lookupHit = null
                             },
+                            shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("+ 加入精听生词本（支持 Anki 导出）")
@@ -1603,11 +1707,12 @@ private fun PlayerTabScreen(
 
         // Bottom Controls (hidden when screenLocked or in PiP)
         if (!screenLocked && !isInPipMode) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(PinShotColors.BorderSubtle))
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0F172A))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .background(PinShotColors.Card)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 val sliderMax = durationMs.coerceAtLeast(1L).toFloat()
                 val shownMs = if (isScrubbing) scrubMs else currentMs
@@ -1629,28 +1734,36 @@ private fun PlayerTabScreen(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    IconButton(onClick = { onPlayAdjacent(-1) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = "上一曲", tint = Color.White)
+                    IconButton(onClick = { onPlayAdjacent(-1) }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.SkipPrevious, contentDescription = "上一曲", tint = PinShotColors.TextPrimary)
                     }
-                    IconButton(
-                        onClick = { if (isPlaying) player.pause() else player.play() },
-                        modifier = Modifier.size(34.dp)
+                    Surface(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .clickable { if (isPlaying) player.pause() else player.play() },
+                        color = PinShotColors.BrandPrimary,
+                        shape = CircleShape
                     ) {
-                        Icon(
-                            if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "播放/暂停",
-                            tint = Color.White
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = "播放/暂停",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
-                    IconButton(onClick = { onPlayAdjacent(1) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.SkipNext, contentDescription = "下一曲", tint = Color.White)
+                    IconButton(onClick = { onPlayAdjacent(1) }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.SkipNext, contentDescription = "下一曲", tint = PinShotColors.TextPrimary)
                     }
                     Text(
                         "${SubtitleStudyEngine.formatMsToClock(currentMs)} / ${SubtitleStudyEngine.formatMsToClock(durationMs)}",
-                        fontSize = 11.sp,
-                        color = Color(0xFFCBD5E1)
+                        fontSize = 11.5.sp,
+                        color = PinShotColors.TextSecondary,
+                        style = TextStyle(fontFeatureSettings = "tnum")
                     )
                     Spacer(Modifier.weight(1f))
                     SmallActionPill("-1F") {
@@ -1661,21 +1774,21 @@ private fun PlayerTabScreen(
                         val t = playerController.stepFrame(1)
                         hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
                     }
-                    SmallActionPill("${String.format(Locale.ROOT, "%.2f", speed)}×") {
+                    SmallActionPill("${String.format(Locale.ROOT, "%.2f", speed)}×", active = speed != 1.0f) {
                         val next = if (speed >= 2.5f) 0.5f else speed + 0.25f
                         speed = playerController.setPlaybackSpeed(next, playerPrefs.preservePitch)
                         hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
                     }
                 }
 
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SmallActionPill(playerPrefs.repeatMode.label) {
+                    SmallActionPill(playerPrefs.repeatMode.label, active = playerPrefs.repeatMode != MobileRepeatMode.OFF) {
                         val next = playerPrefs.repeatMode.next()
                         onUpdatePrefs(playerPrefs.copy(repeatMode = next))
                         hudText = "循环模式：${next.label}"
@@ -1699,7 +1812,8 @@ private fun PlayerTabScreen(
                             playerPrefs.sleepTimerMinutes == -1 -> "定时:播完停"
                             sleepRemainingSec > 0 -> "定时:${(sleepRemainingSec + 59) / 60}m"
                             else -> "睡眠定时"
-                        }
+                        },
+                        active = playerPrefs.sleepTimerMinutes != 0
                     ) {
                         val cycle = listOf(0, 15, 30, 60, -1)
                         val next = cycle[(cycle.indexOf(playerPrefs.sleepTimerMinutes) + 1) % cycle.size]
@@ -1710,11 +1824,11 @@ private fun PlayerTabScreen(
                             else -> "定时：$next 分钟后暂停"
                         }
                     }
-                    SmallActionPill(if (abLoop.startMs >= 0) "A已设" else "设A点") {
+                    SmallActionPill(if (abLoop.startMs >= 0) "A已设" else "设A点", accentGold = abLoop.startMs >= 0) {
                         abLoop = abLoop.copy(startMs = currentMs)
                         hudText = "已设 A 点 ${SubtitleStudyEngine.formatMsToClock(currentMs)}"
                     }
-                    SmallActionPill(if (abLoop.enabled) "停复读(${abLoop.repeatCount})" else "设B复读") {
+                    SmallActionPill(if (abLoop.enabled) "停复读(${abLoop.repeatCount})" else "设B复读", accentGold = abLoop.enabled) {
                         if (abLoop.enabled) {
                             abLoop = AbLoopState()
                             hudText = "已关闭 A-B 复读"
@@ -1728,8 +1842,8 @@ private fun PlayerTabScreen(
                     SmallActionPill("AI双语字幕") { onRunWhisper() }
                     SmallActionPill("AI翻译字幕") { onTranslateSubtitles() }
                     SmallActionPill("字幕/歌词") { onPickSubtitle() }
-                    SmallActionPill(if (customSubtitleFontName.isNotEmpty()) "字体✓" else "外挂字体") { onPickFont() }
-                    SmallActionPill("画质:${enhancePreset.label}") {
+                    SmallActionPill(if (customSubtitleFontName.isNotEmpty()) "字体已载" else "外挂字体", active = customSubtitleFontName.isNotEmpty()) { onPickFont() }
+                    SmallActionPill("画质:${enhancePreset.label}", active = enhancePreset != VideoEnhancePreset.ORIGINAL) {
                         if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, entitlement)) {
                             onRequirePro("轻量画质增强为 Pro 专业版功能，请先解锁")
                         } else {
@@ -1749,7 +1863,8 @@ private fun PlayerTabScreen(
                             "bilingual" -> "字幕:双语"
                             "primary" -> "字幕:原文"
                             else -> "字幕:关"
-                        }
+                        },
+                        active = subtitleMode != "off"
                     ) {
                         subtitleMode = when (subtitleMode) {
                             "bilingual" -> "primary"
@@ -1764,18 +1879,42 @@ private fun PlayerTabScreen(
 }
 
 @Composable
-private fun SmallActionPill(text: String, onClick: () -> Unit) {
+private fun SmallActionPill(
+    text: String,
+    active: Boolean = false,
+    accentGold: Boolean = false,
+    onClick: () -> Unit
+) {
+    val bgColor = when {
+        accentGold -> PinShotColors.ProBg
+        active -> PinShotColors.BrandSoft
+        else -> PinShotColors.Elevated
+    }
+    val borderColor = when {
+        accentGold -> PinShotColors.ProBorder
+        active -> PinShotColors.BrandRing
+        else -> PinShotColors.BorderSubtle
+    }
+    val textColor = when {
+        accentGold -> PinShotColors.ProText
+        active -> PinShotColors.BrandText
+        else -> PinShotColors.TextPrimary
+    }
     Surface(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick),
-        color = Color(0xFF1E293B)
+        shape = RoundedCornerShape(8.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor)
     ) {
         Text(
             text = text,
-            color = Color(0xFFE2E8F0),
+            color = textColor,
             fontSize = 11.5.sp,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+            fontWeight = if (active || accentGold) FontWeight.SemiBold else FontWeight.Normal,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
         )
     }
 }
@@ -1785,7 +1924,8 @@ private fun PosterWallTabScreen(
     posters: List<MediaPosterItem>,
     onPlay: (MediaPosterItem) -> Unit,
     onScanLocalDevice: () -> Unit,
-    onPickLocalMedia: () -> Unit
+    onPickLocalMedia: () -> Unit,
+    onOpenSources: () -> Unit
 ) {
     var filter by remember { mutableStateOf("ALL") }
     val filtered = remember(posters, filter) {
@@ -1797,31 +1937,46 @@ private fun PosterWallTabScreen(
             else -> posters
         }
     }
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = PinShotColors.BrandSoft,
+        selectedLabelColor = PinShotColors.BrandText,
+        containerColor = PinShotColors.Card,
+        labelColor = PinShotColors.TextSecondary
+    )
 
-    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("云盘 / NAS 刮削海报墙", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text("已汇总 ${posters.size} 部本机与云端片源", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                Text("云盘 / NAS 刮削海报墙", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PinShotColors.TextPrimary)
+                Text("已汇总 ${posters.size} 部本机与云端片源", fontSize = 12.sp, color = PinShotColors.TextMuted)
             }
-            OutlinedButton(onClick = onScanLocalDevice) {
+            OutlinedButton(
+                onClick = onScanLocalDevice,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
                 Text("扫描本机", fontSize = 12.sp)
             }
             Spacer(Modifier.width(6.dp))
-            Button(onClick = onPickLocalMedia) {
+            Button(
+                onClick = onPickLocalMedia,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+            ) {
                 Text("打开", fontSize = 12.sp)
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf("ALL" to "全部", "MOVIE" to "电影", "TV" to "剧集", "COURSE" to "网课精听", "MUSIC" to "无损音频").forEach { (key, label) ->
+            listOf("ALL" to "全部", "MOVIE" to "电影", "TV" to "剧集", "COURSE" to "网课精听", "MUSIC" to "无损音乐").forEach { (key, label) ->
                 FilterChip(
                     selected = filter == key,
                     onClick = { filter = key },
+                    colors = chipColors,
                     label = { Text(label, fontSize = 12.sp) }
                 )
             }
@@ -1831,26 +1986,37 @@ private fun PosterWallTabScreen(
         if (filtered.isEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+                colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
             ) {
-                Column(modifier = Modifier.padding(20.dp)) {
-                    Text("海报墙暂无片源", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Spacer(Modifier.height(6.dp))
+                Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("海报墙暂无片源", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
                     Text(
                         "点击右上角「扫描本机」索引手机里的电影/网课/无损音乐，或在「云盘/NAS」页接入 WebDAV / SMB / Emby / Jellyfin / 主流网盘自动刮削封面与双语字幕。",
                         fontSize = 12.5.sp,
-                        color = Color(0xFF94A3B8)
+                        color = PinShotColors.TextMuted
                     )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onScanLocalDevice, shape = RoundedCornerShape(8.dp)) {
+                            Text("扫描本机影音", fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = onOpenSources, shape = RoundedCornerShape(8.dp)) {
+                            Text("配置云盘 / NAS", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(filtered, key = { it.id }) { item ->
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onPlay(item) },
-                        colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+                        colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
@@ -1858,20 +2024,21 @@ private fun PosterWallTabScreen(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(width = 52.dp, height = 68.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0xFF1E293B)),
+                                    .size(width = 52.dp, height = 74.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(PinShotColors.Elevated)
+                                    .border(1.dp, PinShotColors.BorderSubtle, RoundedCornerShape(9.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     if (item.assetKind == MediaAssetKind.AUDIO) Icons.Default.VolumeUp else Icons.Default.Movie,
                                     contentDescription = null,
-                                    tint = Color(0xFF38BDF8)
+                                    tint = PinShotColors.BrandText
                                 )
                             }
                             Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(item.title, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, color = PinShotColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val badges = listOfNotNull(
                                     item.extension.uppercase(),
                                     item.resolution.takeIf { it.isNotEmpty() },
@@ -1879,12 +2046,17 @@ private fun PosterWallTabScreen(
                                     item.audioTag.takeIf { it.isNotEmpty() },
                                     item.year?.toString()
                                 ).joinToString(" · ")
-                                Text(badges, fontSize = 11.5.sp, color = Color(0xFF7DD3FC))
+                                Text(badges, fontSize = 11.5.sp, color = PinShotColors.BrandText)
                                 if (item.overview.isNotBlank()) {
-                                    Text(item.overview, fontSize = 11.5.sp, color = Color(0xFF94A3B8), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Text(item.overview, fontSize = 11.5.sp, color = PinShotColors.TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                            Button(onClick = { onPlay(item) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { onPlay(item) },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
                                 Text("播放", fontSize = 12.sp)
                             }
                         }
@@ -1911,20 +2083,29 @@ private fun MediaSourcesTabScreen(
     var secret by remember { mutableStateOf("") }
     var tmdbApiKey by remember { mutableStateOf("") }
     var presetHint by remember { mutableStateOf(MediaSourceClient.PRESETS.first().hint) }
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = PinShotColors.BrandSoft,
+        selectedLabelColor = PinShotColors.BrandText,
+        containerColor = PinShotColors.Card,
+        labelColor = PinShotColors.TextSecondary
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("接入云盘 / NAS / 媒体服务器", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "当前状态：${entitlement.tierLabel} · 支持 WebDAV / SMB2-3 / Emby / Jellyfin / 主流网盘聚合",
-            fontSize = 12.sp,
-            color = Color(0xFF94A3B8)
-        )
+        Column {
+            Text("接入云盘 / NAS / 媒体服务器", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = PinShotColors.TextPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "当前状态：${entitlement.tierLabel} · 支持 WebDAV / SMB2-3 / Emby / Jellyfin / 主流网盘聚合",
+                fontSize = 12.sp,
+                color = PinShotColors.TextMuted
+            )
+        }
 
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1939,68 +2120,79 @@ private fun MediaSourcesTabScreen(
                         rootPath = preset.rootPlaceholder
                         presetHint = preset.hint
                     },
+                    colors = chipColors,
                     label = { Text(preset.name.substringBefore("（"), fontSize = 11.5.sp) }
                 )
             }
         }
 
-        Text(presetHint, fontSize = 11.5.sp, color = Color(0xFF7DD3FC))
-
-        OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("片库名称") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, label = { Text("服务器地址 (推荐 HTTPS 或 smb://)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(value = rootPath, onValueChange = { rootPath = it }, label = { Text("起始路径 (默认 /Movies)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名 (Emby/Jellyfin 可留空)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-        OutlinedTextField(
-            value = secret,
-            onValueChange = { secret = it },
-            label = { Text("密码或 API Key") },
-            visualTransformation = PasswordVisualTransformation(),
+        Card(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        OutlinedTextField(value = tmdbApiKey, onValueChange = { tmdbApiKey = it }, label = { Text("TMDB API Key（可选，自动补全高清海报与简介）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-
-        Button(
-            onClick = {
-                val cfg = MediaSourceConfig(
-                    id = "src_${System.currentTimeMillis()}",
-                    name = name.ifBlank { "我的片库" },
-                    kind = selectedKind,
-                    endpoint = endpoint.trim(),
-                    rootPath = rootPath.ifBlank { "/" },
-                    username = username.trim(),
-                    secret = secret.trim(),
-                    tmdbApiKey = tmdbApiKey.trim()
-                )
-                onSaveSource(cfg)
-                secret = ""
-            },
-            modifier = Modifier.fillMaxWidth()
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
-            Text("保存媒体源")
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(presetHint, fontSize = 12.sp, color = PinShotColors.BrandText)
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("片库名称") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = endpoint, onValueChange = { endpoint = it }, label = { Text("服务器地址 (推荐 HTTPS 或 smb://)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = rootPath, onValueChange = { rootPath = it }, label = { Text("起始路径 (默认 /Movies)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("用户名 (Emby/Jellyfin 可留空)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(
+                    value = secret,
+                    onValueChange = { secret = it },
+                    label = { Text("密码或 API Key") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+                OutlinedTextField(value = tmdbApiKey, onValueChange = { tmdbApiKey = it }, label = { Text("TMDB API Key（可选，自动补全高清海报与简介）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                Button(
+                    onClick = {
+                        val cfg = MediaSourceConfig(
+                            id = "src_${System.currentTimeMillis()}",
+                            name = name.ifBlank { "我的片库" },
+                            kind = selectedKind,
+                            endpoint = endpoint.trim(),
+                            rootPath = rootPath.ifBlank { "/" },
+                            username = username.trim(),
+                            secret = secret.trim(),
+                            tmdbApiKey = tmdbApiKey.trim()
+                        )
+                        onSaveSource(cfg)
+                        secret = ""
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("保存媒体源")
+                }
+            }
         }
 
         if (sources.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            Text("已配置片源 (${sources.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text("已配置片源 (${sources.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
             sources.forEach { src ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
                 ) {
                     Row(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("${src.name} [${src.kind.label}]", fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                            Text("${src.endpoint} · ${src.itemCount} 部", fontSize = 11.5.sp, color = Color(0xFF94A3B8), maxLines = 1)
+                            Text("${src.name} [${src.kind.label}]", fontWeight = FontWeight.Bold, fontSize = 13.5.sp, color = PinShotColors.TextPrimary)
+                            Text("${src.endpoint} · ${src.itemCount} 部", fontSize = 11.5.sp, color = PinShotColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Button(onClick = { onScrapeSource(src) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                        Spacer(Modifier.width(8.dp))
+                        Button(onClick = { onScrapeSource(src) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                             Text("刮削", fontSize = 12.sp)
                         }
                         Spacer(Modifier.width(6.dp))
-                        OutlinedButton(onClick = { onDeleteSource(src.id) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                        OutlinedButton(onClick = { onDeleteSource(src.id) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                             Text("删除", fontSize = 12.sp)
                         }
                     }
@@ -2046,20 +2238,43 @@ private fun StudySettingsAndProTabScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(12.dp),
+            .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Pro Membership Card (Google Play Billing in `play` flavor vs Direct Code in `direct` flavor)
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, if (entitlement.isPro || entitlement.isTrialActive) PinShotColors.ProBorder else PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("PinShot 会员权益：${entitlement.tierLabel}", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color(0xFF7DD3FC))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "PinShot 会员权益",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = PinShotColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (entitlement.isPro || entitlement.isTrialActive) PinShotColors.ProBg else PinShotColors.Elevated,
+                        border = BorderStroke(1.dp, if (entitlement.isPro || entitlement.isTrialActive) PinShotColors.ProBorder else PinShotColors.BorderSubtle)
+                    ) {
+                        Text(
+                            text = entitlement.tierLabel,
+                            color = if (entitlement.isPro || entitlement.isTrialActive) PinShotColors.ProText else PinShotColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                        )
+                    }
+                }
                 Text(
                     "免费版永久包含全格式视频/音频播放、外挂字幕、手势调速与逐帧步进；Pro 专业版解锁离线 AI 双语字幕精听、云盘/NAS 刮削海报墙与画质增强/外挂字体。",
                     fontSize = 12.sp,
-                    color = Color(0xFFCBD5E1)
+                    color = PinShotColors.TextSecondary
                 )
 
                 if (BuildConfig.IS_PLAY_STORE) {
@@ -2124,10 +2339,12 @@ private fun StudySettingsAndProTabScreen(
         // 2. Comprehensive Playback & Touch Gesture Settings (PotPlayer / Infuse / Poweramp style)
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("播放操控与手势偏好设置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF7DD3FC))
+                Text("播放操控与手势偏好设置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.BrandText)
 
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("双击快进 / 快退步长", fontSize = 13.sp, modifier = Modifier.weight(1f))
@@ -2213,17 +2430,17 @@ private fun StudySettingsAndProTabScreen(
 
                 if (showShortcutGuide) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("额外支持数字键 0–9 跳 0%–90% 及蓝牙耳机/锁屏媒体按键", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                        Text("额外支持数字键 0–9 跳 0%–90% 及蓝牙耳机/锁屏媒体按键", fontSize = 11.sp, color = PinShotColors.TextMuted)
                         HardwareShortcutAction.entries.forEach { act ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xFF1E293B))
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(PinShotColors.Elevated)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
-                                Text(act.label, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                                Text(act.keyHint, fontSize = 11.5.sp, color = Color(0xFF7DD3FC), fontWeight = FontWeight.Medium)
+                                Text(act.label, fontSize = 12.sp, color = PinShotColors.TextPrimary, modifier = Modifier.weight(1f))
+                                Text(act.keyHint, fontSize = 11.5.sp, color = PinShotColors.BrandText, fontWeight = FontWeight.Medium)
                             }
                         }
                     }
@@ -2234,13 +2451,15 @@ private fun StudySettingsAndProTabScreen(
         // 3. Offline Whisper Models & AI Bilingual Subtitle Config
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Subtitles, contentDescription = null, tint = Color(0xFF38BDF8))
+                    Icon(Icons.Default.Subtitles, contentDescription = null, tint = PinShotColors.BrandText)
                     Spacer(Modifier.width(6.dp))
-                    Text("离线 Whisper 模型库 & 双语翻译配置", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("离线 Whisper 模型库 & 双语翻译配置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
                 }
 
                 WhisperAndEntitlementCore.WHISPER_MODELS.forEach { spec ->
@@ -2249,21 +2468,22 @@ private fun StudySettingsAndProTabScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF1E293B))
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(PinShotColors.Elevated)
+                            .border(1.dp, PinShotColors.BorderSubtle, RoundedCornerShape(10.dp))
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(spec.label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Text(spec.description, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            Text(spec.label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = PinShotColors.TextPrimary)
+                            Text(spec.description, fontSize = 11.sp, color = PinShotColors.TextMuted)
                         }
                         if (installed) {
-                            Text("已下载 ✓", color = Color(0xFF4ADE80), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text("已下载", color = PinShotColors.Success, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         } else if (pct != null) {
-                            Text("$pct%", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                            Text("$pct%", color = PinShotColors.BrandText, fontSize = 12.sp, style = TextStyle(fontFeatureSettings = "tnum"))
                         } else {
-                            OutlinedButton(onClick = { onDownloadModel(spec) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
+                            OutlinedButton(onClick = { onDownloadModel(spec) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
                                 Text("下载", fontSize = 12.sp)
                             }
                         }
@@ -2290,39 +2510,43 @@ private fun StudySettingsAndProTabScreen(
         // 4. Vocabulary Notebook
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("精听生词本 (${vocabCards.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                    OutlinedButton(onClick = onExportAnki, enabled = vocabCards.isNotEmpty(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Text("精听生词本 (${vocabCards.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary, modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = onExportAnki, enabled = vocabCards.isNotEmpty(), shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text("复制 Anki", fontSize = 11.5.sp)
                     }
                     Spacer(Modifier.width(6.dp))
-                    OutlinedButton(onClick = onExportMarkdown, enabled = vocabCards.isNotEmpty(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    OutlinedButton(onClick = onExportMarkdown, enabled = vocabCards.isNotEmpty(), shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                         Text("复制 MD", fontSize = 11.5.sp)
                     }
                 }
                 if (vocabCards.isEmpty()) {
-                    Text("播放英文视频或网课时，直接点击字幕里的英文单词即可离线查词并收藏到生词本。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    Text("播放英文视频或网课时，直接点击字幕里的英文单词即可离线查词并收藏到生词本。", fontSize = 12.sp, color = PinShotColors.TextMuted)
                 } else {
                     vocabCards.forEach { card ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Color(0xFF1E293B))
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PinShotColors.Elevated)
+                                .border(1.dp, PinShotColors.BorderSubtle, RoundedCornerShape(10.dp))
                                 .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("${card.word}  ${card.phonetic}  ${card.pos}", fontWeight = FontWeight.Bold, color = Color(0xFF7DD3FC), fontSize = 13.5.sp)
-                                Text(card.meaningZh, fontSize = 12.5.sp)
+                                Text("${card.word}  ${card.phonetic}  ${card.pos}", fontWeight = FontWeight.Bold, color = PinShotColors.BrandText, fontSize = 13.5.sp)
+                                Text(card.meaningZh, fontSize = 12.5.sp, color = PinShotColors.TextPrimary)
                                 if (card.contextSentence.isNotBlank()) {
-                                    Text(card.contextSentence, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                                    Text(card.contextSentence, fontSize = 11.sp, color = PinShotColors.TextMuted)
                                 }
                             }
-                            OutlinedButton(onClick = { onDeleteVocab(card.id) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(onClick = { onDeleteVocab(card.id) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                                 Text("删除", fontSize = 11.sp)
                             }
                         }
@@ -2334,28 +2558,31 @@ private fun StudySettingsAndProTabScreen(
         // 5. Privacy Policy, Terms & Data Control (Google Play Data Safety Compliance)
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, PinShotColors.BorderSubtle),
+            colors = CardDefaults.cardColors(containerColor = PinShotColors.Card)
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("隐私安全与合规（fwpt.cn）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                Text("隐私安全与合规（fwpt.cn）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
                 Text(
                     "PinShot 遵循本地离线优先原则：不收集、不上传用户媒体文件、播放记录与 NAS 凭据。联系支持：admin@fwpt.cn",
                     fontSize = 11.5.sp,
-                    color = Color(0xFF94A3B8)
+                    color = PinShotColors.TextMuted
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-privacy.html") }, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-privacy.html") }, shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f)) {
                         Text("隐私政策", fontSize = 12.sp)
                     }
-                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-terms.html") }, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-terms.html") }, shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f)) {
                         Text("用户协议", fontSize = 12.sp)
                     }
                 }
                 OutlinedButton(
                     onClick = onClearAllLocalData,
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("一键清除本机全部数据与片源凭据", color = Color(0xFFFCA5A5), fontSize = 12.sp)
+                    Text("一键清除本机全部数据与片源凭据", color = PinShotColors.Danger, fontSize = 12.sp)
                 }
             }
         }

@@ -1,7 +1,7 @@
 <resources>
     <style name="Theme.PinShotMobile" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#070B14</item>
-        <item name="android:navigationBarColor">#070B14</item>
-        <item name="android:windowBackground">#070B14</item>
+        <item name="android:statusBarColor">#0B0E14</item>
+        <item name="android:navigationBarColor">#0F141E</item>
+        <item name="android:windowBackground">#0B0E14</item>
     </style>
 </resources>
