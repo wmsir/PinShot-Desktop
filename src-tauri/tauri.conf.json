@@ -84,8 +84,27 @@
       },
       {
         "ext": [
-          "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "flv", "f4v",
-          "rm", "rmvb", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp", "asf", "mxf"
+          "mp4",
+          "m4v",
+          "mkv",
+          "webm",
+          "mov",
+          "avi",
+          "wmv",
+          "flv",
+          "f4v",
+          "rm",
+          "rmvb",
+          "ts",
+          "m2ts",
+          "mts",
+          "mpg",
+          "mpeg",
+          "vob",
+          "ogv",
+          "3gp",
+          "asf",
+          "mxf"
         ],
         "name": "PinShot Video",
         "description": "PinShot Universal Video File",
@@ -93,8 +112,27 @@
       },
       {
         "ext": [
-          "mp3", "flac", "wav", "m4a", "aac", "ogg", "oga", "opus", "wma",
-          "ape", "alac", "aiff", "aif", "ac3", "eac3", "dts", "mka", "wv", "dsf", "dff", "amr"
+          "mp3",
+          "flac",
+          "wav",
+          "m4a",
+          "aac",
+          "ogg",
+          "oga",
+          "opus",
+          "wma",
+          "ape",
+          "alac",
+          "aiff",
+          "aif",
+          "ac3",
+          "eac3",
+          "dts",
+          "mka",
+          "wv",
+          "dsf",
+          "dff",
+          "amr"
         ],
         "name": "PinShot Audio",
         "description": "PinShot Universal Audio File",
@@ -130,14 +168,18 @@
         ],
         "customLanguageFiles": {
           "Hindi": "nsis/Hindi.nsh",
-          "Indonesian": "nsis/Indonesian.nsh"
+          "Indonesian": "nsis/Indonesian.nsh",
+          "SimpChinese": "nsis/SimpChinese.nsh",
+          "English": "nsis/English.nsh",
+          "TradChinese": "nsis/TradChinese.nsh"
         },
         "installerHooks": "windows/hooks.nsh",
         "displayLanguageSelector": true,
         "installerIcon": "icons/icon.ico",
         "sidebarImage": "nsis/sidebar.bmp",
         "headerImage": "nsis/header.bmp"
-      }
+      },
+      "allowDowngrades": true
     },
     "macOS": {
       "minimumSystemVersion": "12.0"
