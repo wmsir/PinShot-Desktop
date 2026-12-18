@@ -56,6 +56,7 @@ private enum PinShotTheme {
 struct PinShotRootView: View {
     @EnvironmentObject private var storeKit: StoreKitManager
     @EnvironmentObject private var player: DualEnginePlayerController
+    @AppStorage(FwptTelemetryService.optOutKey) private var telemetryOptOut: Bool = false
 
     @State private var selectedTab: Int = 0
     @State private var posterFilter: String = "ALL"
@@ -1118,6 +1119,7 @@ struct PinShotRootView: View {
                 }
 
                 Section("隐私安全、开源许可与法律条款 (fwpt.cn)") {
+                    Toggle("退出匿名版本兼容与活跃度统计", isOn: $telemetryOptOut)
                     Link("隐私政策 (Privacy Policy)", destination: URL(string: "https://fwpt.cn/pinshot-privacy.html")!)
                     Link("用户服务协议 (Terms of Use)", destination: URL(string: "https://fwpt.cn/pinshot-terms.html")!)
                     Text("第三方开源组件声明：本应用集成 MobileVLCKit（LGPL-2.1 协议）提供全格式软硬件解码支持。所有 NAS 凭据均通过 iOS 钥匙串（Keychain）本地加密存储。")

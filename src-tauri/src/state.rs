@@ -2759,7 +2759,7 @@ impl AppState {
 /// Sanitizes panic/error text before persisting locally so no file paths, emails, or tokens leak.
 pub fn sanitize_crash_text(raw: &str) -> String {
     let mut cleaned = raw.replace(['\r', '\n'], " | ");
-    for prefix in ["PINSHOT1.", "PS-", "Bearer ", "ghp_", "sk-", "eyJ"] {
+    for prefix in ["PINSHOT1.", "PS-", "FWP-", "FWPT-", "Bearer ", "ghp_", "sk-", "eyJ"] {
         while let Some(pos) = cleaned.find(prefix) {
             let end = cleaned[pos..]
                 .find(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '"' || c == '\'')

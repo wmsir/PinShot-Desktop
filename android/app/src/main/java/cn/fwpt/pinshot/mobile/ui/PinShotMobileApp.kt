@@ -119,6 +119,7 @@ import cn.fwpt.pinshot.mobile.billing.StoreProductOffer
 import cn.fwpt.pinshot.mobile.core.AbLoopState
 import cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
+import cn.fwpt.pinshot.mobile.core.FwptTelemetryService
 import cn.fwpt.pinshot.mobile.core.HardwareShortcutAction
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
@@ -222,6 +223,7 @@ fun PinShotMobileApp(
     var storeOffers by remember { mutableStateOf<List<StoreProductOffer>>(emptyList()) }
 
     var whisperBridgeUrl by remember { mutableStateOf(prefs.getString("whisper_bridge_url", "") ?: "") }
+    var telemetryOptOut by remember { mutableStateOf(FwptTelemetryService.isOptedOut(prefs)) }
     var translateEndpoint by remember { mutableStateOf(prefs.getString("translate_endpoint", "") ?: "") }
     var translateApiKey by remember {
         mutableStateOf(
@@ -832,6 +834,12 @@ fun PinShotMobileApp(
                                 }
                             }
                         },
+                        telemetryOptOut = telemetryOptOut,
+                        onToggleTelemetryOptOut = { optedOut ->
+                            telemetryOptOut = optedOut
+                            FwptTelemetryService.setOptOut(prefs, optedOut)
+                            statusBanner = if (optedOut) "已关闭匿名版本运行状态上报" else "已开启匿名版本运行状态上报"
+                        },
                         onOpenWebUrl = { url ->
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -855,6 +863,7 @@ fun PinShotMobileApp(
                             customSubtitleFontName = ""
                             installedWhisperModels = emptySet()
                             playerPrefs = MobilePlayerPreferences()
+                            telemetryOptOut = false
                             entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)
                             scope.launch(Dispatchers.IO) {
                                 runCatching { File(appContext.filesDir, "whisper-models").deleteRecursively() }
@@ -2224,6 +2233,8 @@ private fun StudySettingsAndProTabScreen(
     onExportMarkdown: () -> Unit,
     onStartTrial: () -> Unit,
     onActivateCode: (String) -> Unit,
+    telemetryOptOut: Boolean,
+    onToggleTelemetryOptOut: (Boolean) -> Unit,
     onOpenWebUrl: (String) -> Unit,
     onClearAllLocalData: () -> Unit
 ) {
@@ -2324,7 +2335,7 @@ private fun StudySettingsAndProTabScreen(
                         OutlinedTextField(
                             value = licenseInput,
                             onValueChange = { licenseInput = it },
-                            label = { Text("输入跨端激活码 (PS-XXXX-...)") },
+                            label = { Text("输入跨端激活码 (PS- / FWP- 全家桶通票)") },
                             modifier = Modifier.weight(1f),
                             singleLine = true
                         )
@@ -2332,6 +2343,11 @@ private fun StudySettingsAndProTabScreen(
                             Text("激活")
                         }
                     }
+                    Text(
+                        "支持单品激活码（PS-XXXX-...）及 FWPT 全家桶通票（FWP-XXXX-... / FWPT-XXXX-...）。",
+                        fontSize = 11.sp,
+                        color = PinShotColors.TextMuted
+                    )
                 }
             }
         }
@@ -2568,6 +2584,11 @@ private fun StudySettingsAndProTabScreen(
                     "PinShot 遵循本地离线优先原则：不收集、不上传用户媒体文件、播放记录与 NAS 凭据。联系支持：admin@fwpt.cn",
                     fontSize = 11.5.sp,
                     color = PinShotColors.TextMuted
+                )
+                SettingSwitchRow(
+                    label = "退出匿名版本兼容与活跃度统计（关闭设备心跳）",
+                    checked = telemetryOptOut,
+                    onCheckedChange = onToggleTelemetryOptOut
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { onOpenWebUrl("https://fwpt.cn/pinshot-privacy.html") }, shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f)) {

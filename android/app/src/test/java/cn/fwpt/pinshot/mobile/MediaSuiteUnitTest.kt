@@ -1,6 +1,7 @@
 package cn.fwpt.pinshot.mobile
 
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
+import cn.fwpt.pinshot.mobile.core.FwptTelemetryService
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
 import cn.fwpt.pinshot.mobile.core.MediaSourceClient
@@ -210,5 +211,36 @@ class MediaSuiteUnitTest {
             "cn.fwpt.pinshot.pro.lifetime",
             cn.fwpt.pinshot.mobile.billing.PlayBillingManager.PRODUCT_PRO_LIFETIME
         )
+    }
+
+    @Test
+    fun licenseRegexAcceptsPsAndFwptSuitePassCodesAndTelemetryBuildsValidPayload() {
+        assertTrue(WhisperAndEntitlementCore.isValidLicenseCode("PS-ABCD-1234-EFGH-5678"))
+        assertTrue(WhisperAndEntitlementCore.isValidLicenseCode("FWP-PASS-TEST-1234-5678"))
+        assertTrue(WhisperAndEntitlementCore.isValidLicenseCode("FWPT-PASS-TEST-1234-5678"))
+        assertTrue(WhisperAndEntitlementCore.isValidLicenseCode("  fwp-suite-2026-abcd  "))
+        assertFalse(WhisperAndEntitlementCore.isValidLicenseCode("INVALID-1234-5678"))
+        assertFalse(WhisperAndEntitlementCore.isValidLicenseCode("FWP-123"))
+
+        val anonId = FwptTelemetryService.generateAnonymousDeviceId()
+        assertEquals(32, anonId.length)
+        assertTrue(anonId.all { it in '0'..'9' || it in 'a'..'f' })
+
+        val payloadJson = FwptTelemetryService.buildPingPayloadJson(
+            deviceId = anonId,
+            appVersion = "1.12.2",
+            osVersion = "Android 15",
+            arch = "arm64-v8a",
+            channel = "android-direct",
+            deviceName = "Android Pixel 9",
+            deviceModel = "Pixel 9",
+            locale = "zh-CN"
+        )
+        val obj = org.json.JSONObject(payloadJson)
+        assertEquals("pinshot", obj.getString("appKey"))
+        assertEquals("android", obj.getString("os"))
+        assertEquals(anonId, obj.getString("deviceId"))
+        assertEquals("1.12.2", obj.getString("appVersion"))
+        assertEquals("zh-CN", obj.getString("locale"))
     }
 }

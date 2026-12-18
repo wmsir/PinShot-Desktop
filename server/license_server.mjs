@@ -15,7 +15,7 @@
  *   POST /api/v1/webhooks/payment       - (HMAC X-PinShot-Signature or Admin) Paid auto-mint / Refund auto-revoke
  *   POST /api/v1/iap/huawei/sync        - (OneID Bearer) Record HarmonyOS AppGallery IAP purchase bridge
  *   GET  /api/v1/account/entitlements   - (OneID Bearer) Account licenses, devices, unbind quota & recent orders
- *   POST /api/v1/account/claim-code     - (OneID Bearer) Bind standalone PS-XXXX code permanently to account
+ *   POST /api/v1/account/claim-code     - (OneID Bearer) Bind standalone PS-XXXX or FWPT Suite Pass (FWP-/FWPT-) code to account
  *   POST /api/v1/account/activate-device- (OneID Bearer) Activate/refresh current device & return 30d leased token
  *   POST /api/v1/account/unbind-device  - (OneID Bearer) Remote unbind device (2/30d & 6/365d anti-abuse cap)
  *   POST /api/v1/license/heartbeat      - Rolling 30-day lease refresh / immediate remote-unbind & refund revoke
@@ -1124,7 +1124,7 @@ export class LicenseLedgerStore {
         tier,
         planScope,
         accountId: String(rec.accountId || '').trim(),
-        source: ['manual', 'order', 'huawei_iap'].includes(rec.source) ? rec.source : 'manual',
+        source: ['manual', 'order', 'huawei_iap', 'fwpt_suite'].includes(rec.source) ? rec.source : 'manual',
         issuedAt,
         expiresAt,
         durationYears,
@@ -1527,6 +1527,11 @@ function summarizeLicenseForAccount(record, currentDeviceHash, nowMs) {
     activeDevicesCount: record.activeDevices.length,
     remainingUnbinds30d: quota.remaining30d,
     maxUnbinds30d: UNBIND_LIMIT_30D,
+    isSuitePass: Boolean(
+      record.source === 'fwpt_suite' ||
+        String(record.productId || '').includes('fwpt_suite') ||
+        String(record.licenseId || '').startsWith('ULIC-FWP-')
+    ),
     devices: record.activeDevices.map((d) => ({
       deviceIdHash: d.deviceIdHash,
       deviceIdMasked: d.deviceIdMasked,
@@ -1745,7 +1750,7 @@ export function createLicenseServer(options = {}) {
   const FWPT_SUITE_PRODUCT_ID = 'cn.fwpt.pinshot.all.fwpt_suite';
 
   function isFwptSuiteCode(code) {
-    return /^FWP-[A-Z0-9-]{8,}$/i.test(String(code || '').trim());
+    return /^(?:FWP|FWPT)-[A-Z0-9-]{8,}$/i.test(String(code || '').trim());
   }
 
   function isFwptSuitePayload(payload) {
@@ -3792,6 +3797,184 @@ export function createLicenseServer(options = {}) {
         return;
       }
 
+      // FWPT Unified Suite Pass (FWP- / FWPT-) claim-code bridge via Inquiry service
+      if (isFwptSuiteCode(rawCode)) {
+        const normCode = normalizeLicenseCode(rawCode);
+        const suiteCheck = await callFwptInquiry('/api/v1/inquiry/license/verify', {
+          appKey: 'pinshot',
+          licenseCode: normCode,
+        });
+        if (suiteCheck.networkError) {
+          sendJson(req, res, 503, {
+            ok: false,
+            errorCode: 'SUITE_SERVICE_UNAVAILABLE',
+            error: suiteCheck.message || '全家桶授权中心暂不可达，请稍后重试',
+          });
+          return;
+        }
+        const d = suiteCheck.data || {};
+        if (!suiteCheck.ok || !d.valid) {
+          const msg = String(d.reason || suiteCheck.message || '全家桶通票无效或不含瞬贴');
+          const statusCode =
+            d.revoked || d.expired || /吊销|过期|不含/.test(msg) ? 403 : 404;
+          const errorCode = d.revoked
+            ? 'LICENSE_REVOKED'
+            : d.expired
+              ? 'LICENSE_EXPIRED'
+              : /不含/.test(msg)
+                ? 'SUITE_APP_NOT_COVERED'
+                : 'LICENSE_NOT_FOUND';
+          sendJson(req, res, statusCode, { ok: false, errorCode, error: msg });
+          return;
+        }
+
+        const suiteResult = await serializeMutation(() => {
+          const nowMs = nowFn();
+          const suiteLicenseId =
+            String(d.licenseId || '').trim() || `ULIC-FWP-${sha256Hex(normCode).slice(0, 12).toUpperCase()}`;
+          const expMs = parseFwptExpiryMs(d.expiresAt);
+          const durationDays = Math.max(0, Math.trunc(Number(d.durationDays || 0)));
+          const isUnactivatedDuration =
+            !expMs && durationDays > 0 && String(d.status || '').toLowerCase() === 'unactivated';
+          const tier = expMs > nowMs || isUnactivatedDuration ? 'pro_yearly' : 'pro_lifetime';
+          const maxDevices = Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(d.maxDevices || 5))));
+          const encryptedCode = encryptOrderLicenseCode(normCode);
+          const hint = String(d.customerName || maskSensitiveId(user.email || user.name || user.sub)).slice(0, 80);
+
+          const existing = store.getByLicenseCode(normCode) || store.getById(suiteLicenseId);
+          if (existing && existing.accountId && existing.accountId !== user.sub) {
+            return {
+              statusCode: 409,
+              body: {
+                ok: false,
+                errorCode: 'LICENSE_ALREADY_CLAIMED',
+                error: '该全家桶通票已绑定至其他 FWPT 账号，不可重复归集',
+              },
+            };
+          }
+
+          if (existing && existing.accountId === user.sub) {
+            existing.productId = FWPT_SUITE_PRODUCT_ID;
+            existing.tier = tier;
+            existing.planScope = 'all_platforms';
+            existing.source = 'fwpt_suite';
+            existing.expiresAt = tier === 'pro_yearly' ? expMs : 0;
+            existing.durationDays = durationDays;
+            existing.startOnFirstActivation = isUnactivatedDuration;
+            existing.maxDevices = maxDevices;
+            existing.status = 'active';
+            existing.codeHash = sha256Hex(normCode);
+            existing.codeMasked = maskSensitiveId(normCode);
+            if (encryptedCode) existing.licenseCodeEnc = encryptedCode;
+            if (hint) existing.licenseeHint = hint;
+            existing.updatedAt = nowMs;
+            store.upsert(existing);
+
+            const licenses = store
+              .listByAccountId(user.sub)
+              .map((r) => summarizeLicenseForAccount(r, '', nowMs));
+            return {
+              statusCode: 200,
+              body: {
+                ok: true,
+                claimed: true,
+                merged: false,
+                idempotent: true,
+                isSuitePass: true,
+                autoUpgradedToLifetime: false,
+                cumulativeYears: 0,
+                license: summarizeLicenseForAccount(existing, '', nowMs),
+                licenses,
+                message: '该 FWPT 全家桶通票已在当前账号下',
+                syncedAt: nowMs,
+              },
+            };
+          }
+
+          const suiteRecord = existing
+            ? {
+                ...existing,
+                accountId: user.sub,
+                productId: FWPT_SUITE_PRODUCT_ID,
+                tier,
+                planScope: 'all_platforms',
+                source: 'fwpt_suite',
+                expiresAt: tier === 'pro_yearly' ? expMs : 0,
+                durationDays,
+                startOnFirstActivation: isUnactivatedDuration,
+                maxDevices,
+                status: 'active',
+                codeHash: sha256Hex(normCode),
+                codeMasked: maskSensitiveId(normCode),
+                licenseCodeEnc: encryptedCode || existing.licenseCodeEnc || '',
+                licenseeHint: hint || existing.licenseeHint || '',
+                updatedAt: nowMs,
+              }
+            : {
+                licenseId: suiteLicenseId,
+                codeHash: sha256Hex(normCode),
+                codeMasked: maskSensitiveId(normCode),
+                licenseCodeEnc: encryptedCode,
+                productId: FWPT_SUITE_PRODUCT_ID,
+                tier,
+                planScope: 'all_platforms',
+                accountId: user.sub,
+                source: 'fwpt_suite',
+                issuedAt: nowMs,
+                expiresAt: tier === 'pro_yearly' ? expMs : 0,
+                durationYears: 0,
+                durationDays,
+                cumulativeYears: 0,
+                autoUpgradedToLifetime: false,
+                upgradedAt: 0,
+                autoUpgradeOnThreeYears: false,
+                startOnFirstActivation: isUnactivatedDuration,
+                firstActivatedAt: isUnactivatedDuration ? 0 : nowMs,
+                mergedIntoLicenseId: '',
+                contributions: [],
+                maxDevices,
+                activeDevices: [],
+                unbindHistory: [],
+                status: 'active',
+                revokedAt: 0,
+                revokedReason: '',
+                licenseeHint: hint,
+                customerName: String(d.customerName || '').trim().slice(0, 80),
+                customerCompany: '',
+                customerContact: '',
+                customerNote: '',
+                salesChannel: 'fwpt_suite',
+                externalOrderNo: '',
+                paidAmountCents: 0,
+                orderRefMasked: '',
+                orderId: '',
+                huaweiPurchaseHash: '',
+                updatedAt: nowMs,
+              };
+          store.upsert(suiteRecord);
+          const licenses = store
+            .listByAccountId(user.sub)
+            .map((r) => summarizeLicenseForAccount(r, '', nowMs));
+          return {
+            statusCode: 200,
+            body: {
+              ok: true,
+              claimed: true,
+              merged: false,
+              isSuitePass: true,
+              autoUpgradedToLifetime: false,
+              cumulativeYears: 0,
+              license: summarizeLicenseForAccount(suiteRecord, '', nowMs),
+              licenses,
+              message: '已成功将 FWPT 全家桶通票归集至当前账号',
+              syncedAt: nowMs,
+            },
+          };
+        });
+        sendJson(req, res, suiteResult.statusCode, suiteResult.body);
+        return;
+      }
+
       const result = await serializeMutation(() => {
         const nowMs = nowFn();
         const record = store.getByLicenseCode(rawCode);
@@ -3947,13 +4130,65 @@ export function createLicenseServer(options = {}) {
     if (pathname === '/api/v1/account/activate-device') {
       const user = await requireOneIdUser(req, res);
       if (!user) return;
-      const deviceId = String(body.deviceId || '').trim();
+      const deviceId = String(body.deviceId || body.device_id || '').trim();
       const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
       const platform = String(body.platform || '').trim().slice(0, 32);
       const requestedLicenseId = String(body.licenseId || '').trim();
       if (!deviceId) {
         sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'deviceId 为必填项' });
         return;
+      }
+
+      // Pre-check if target account license is a claimed FWPT Unified Suite Pass so we bridge
+      // seat activation to Inquiry Service without holding the ledger mutation lock during network I/O.
+      let preSuiteSync = null;
+      {
+        const peekNowMs = nowFn();
+        const peekRecords = store.listByAccountId(user.sub);
+        const peekTarget = requestedLicenseId
+          ? peekRecords.find((r) => r.licenseId === requestedLicenseId) || null
+          : selectBestActiveLicense(peekRecords, peekNowMs);
+        if (
+          peekTarget &&
+          (peekTarget.source === 'fwpt_suite' || isFwptSuitePayload(peekTarget)) &&
+          peekTarget.status === 'active'
+        ) {
+          const suiteCode = decryptOrderLicenseCode(peekTarget.licenseCodeEnc);
+          if (suiteCode) {
+            const suiteResp = await callFwptInquiry('/api/v1/inquiry/license/activate', {
+              appKey: 'pinshot',
+              licenseCode: suiteCode.toUpperCase(),
+              deviceId,
+              deviceName: deviceLabel || `PinShot (${platform || 'desktop'})`,
+              platform: platform || 'desktop',
+            });
+            if (!suiteResp.ok || !suiteResp.data?.activated) {
+              const msg = suiteResp.message || '全家桶通票激活验证失败';
+              const statusCode = suiteResp.networkError
+                ? 503
+                : /上限/.test(msg)
+                  ? 409
+                  : /吊销|过期|不含/.test(msg)
+                    ? 403
+                    : 404;
+              const errorCode = suiteResp.networkError
+                ? 'SUITE_SERVICE_UNAVAILABLE'
+                : /上限/.test(msg)
+                  ? 'DEVICE_LIMIT_REACHED'
+                  : /吊销/.test(msg)
+                    ? 'LICENSE_REVOKED'
+                    : /过期/.test(msg)
+                      ? 'LICENSE_EXPIRED'
+                      : 'LICENSE_NOT_FOUND';
+              sendJson(req, res, statusCode, { ok: false, errorCode, error: msg });
+              return;
+            }
+            preSuiteSync = {
+              licenseId: peekTarget.licenseId,
+              data: suiteResp.data,
+            };
+          }
+        }
       }
 
       const result = await serializeMutation(() => {
@@ -4013,6 +4248,19 @@ export function createLicenseServer(options = {}) {
               syncedAt: nowMs,
             },
           };
+        }
+
+        if (preSuiteSync && preSuiteSync.licenseId === target.licenseId && preSuiteSync.data) {
+          const sd = preSuiteSync.data;
+          const expMs = parseFwptExpiryMs(sd.expiresAt);
+          target.tier = expMs > nowMs ? 'pro_yearly' : 'pro_lifetime';
+          target.expiresAt = target.tier === 'pro_yearly' ? expMs : 0;
+          target.maxDevices = Math.max(1, Math.min(MAX_DEVICES_CAP, Math.trunc(Number(sd.maxDevices || target.maxDevices || 5))));
+          if (sd.customerName) {
+            target.licenseeHint = String(sd.customerName).slice(0, 80);
+          }
+          target.startOnFirstActivation = false;
+          if (!target.firstActivatedAt) target.firstActivatedAt = nowMs;
         }
 
         const existingDev = target.activeDevices.find((d) => d.deviceIdHash === devHash);
@@ -4080,6 +4328,7 @@ export function createLicenseServer(options = {}) {
             ok: true,
             activated: true,
             hasActiveLicense: true,
+            isSuitePass: Boolean(target.source === 'fwpt_suite' || isFwptSuitePayload(target)),
             licenseId: target.licenseId,
             productId: target.productId,
             tier: target.tier,
@@ -4930,7 +5179,7 @@ export function createLicenseServer(options = {}) {
     // ------------------------------------------------------------------------
     if (pathname === '/api/v1/license/activate') {
       const rawCode = String(body.licenseCode ?? body.licenseKey ?? body.code ?? '').trim();
-      const deviceId = String(body.deviceId || '').trim();
+      const deviceId = String(body.deviceId || body.device_id || '').trim();
       const deviceLabel = String(body.deviceLabel || '').trim().slice(0, 64);
       const platform = String(body.platform || '').trim().slice(0, 32);
       const rawExistingToken = String(body.existingLicenseToken || '').trim();

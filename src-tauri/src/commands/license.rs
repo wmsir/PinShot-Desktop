@@ -1799,7 +1799,7 @@ pub async fn claim_license_code_to_account(
 ) -> Result<AccountEntitlementsSnapshot, String> {
     let trimmed = license_code.trim().to_string();
     if trimmed.is_empty() {
-        return Err("请输入需要归集到账号的授权码（PS-XXXX-...）".to_string());
+        return Err("请输入需要归集到账号的授权码（PS-XXXX-... 或 FWPT 全家桶通票 FWP-XXXX-...）".to_string());
     }
 
     let session = ensure_fresh_access_token(&app).await?;

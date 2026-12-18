@@ -12,6 +12,9 @@ struct PinShotApp: App {
                 .environmentObject(storeKit)
                 .environmentObject(playerController)
                 .preferredColorScheme(.dark)
+                .task {
+                    await FwptTelemetryService.pingOnStartupIfAllowed()
+                }
         }
     }
 }

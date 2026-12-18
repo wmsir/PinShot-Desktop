@@ -13,9 +13,12 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.lifecycleScope
+import cn.fwpt.pinshot.mobile.core.FwptTelemetryService
 import cn.fwpt.pinshot.mobile.core.HardwareShortcutAction
 import cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore
 import cn.fwpt.pinshot.mobile.ui.PinShotMobileApp
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -52,6 +55,9 @@ class MainActivity : ComponentActivity() {
                 },
                 onEnterPip = { requestPipMode() }
             )
+        }
+        lifecycleScope.launch {
+            FwptTelemetryService.pingOnStartupIfAllowed(applicationContext)
         }
     }
 

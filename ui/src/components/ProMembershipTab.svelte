@@ -665,8 +665,8 @@
             type="text"
             class="field-input mono"
             bind:value={claimInput}
-            placeholder="输入已购买的 PS-XXXX-... 授权码，归集到当前 FWPT 账号统一管理"
-            aria-label="输入独立授权码以归集到当前官方账号"
+            placeholder="输入已购买的 PS- / FWP- 全家桶通票授权码，归集到当前 FWPT 账号统一管理"
+            aria-label="输入独立授权码或 FWPT 全家桶通票以归集到当前官方账号"
             onkeydown={(e) => !e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && submitClaimCode()}
           />
           <button
@@ -683,7 +683,7 @@
 
       {#if accountLicenses.length === 0}
         <div class="acct-empty-note">
-          当前账号下暂无已归集的专业版授权；免登录购买后也可在上方输入 <code class="mono">PS-</code> 授权码归集到账号。
+          当前账号下暂无已归集的专业版授权；免登录购买后也可在上方输入 <code class="mono">PS-</code> 或 <code class="mono">FWP-</code> 全家桶通票归集到账号。
         </div>
       {:else}
         <div class="licenses-list">
@@ -913,13 +913,13 @@
         已有授权码 / 离线激活
       </span>
       <span class="fold-hint">
-        输入 PS- 授权码或解绑当前电脑
+        输入 PS- / FWP- 授权码或解绑当前电脑
         <Icon name="chevron-down" size={14} />
       </span>
     </summary>
     <div class="fold-body">
       <p class="muted">
-        支持 <strong>1 年 / 2 年 / 3 年或永久激活码</strong>（<code class="mono">PS-XXXX-XXXX-XXXX-XXXX</code>）：有效期激活码从<strong>客户端首次激活起算</strong>；在本机继续输入新的按年激活码将自动累加顺延有效期，<strong>累计满 3 年即自动升级为永久专业版</strong>（换机可点下方解绑释放名额）。
+        支持 <strong>1 年 / 2 年 / 3 年或永久激活码</strong>（<code class="mono">PS-XXXX-XXXX-XXXX-XXXX</code>）及 <strong>FWPT 全家桶通票</strong>（<code class="mono">FWP-XXXX-XXXX-XXXX-XXXX</code>）：有效期激活码从<strong>客户端首次激活起算</strong>；在本机继续输入新的按年激活码将自动累加顺延有效期，<strong>累计满 3 年即自动升级为永久专业版</strong>（换机可点下方解绑释放名额）。
       </p>
       <div class="license-row">
         <input
@@ -927,8 +927,8 @@
           class="field-input mono"
           bind:this={licenseInputEl}
           bind:value={licenseInput}
-          placeholder="粘贴 PS-XXXX-XXXX-XXXX-XXXX 授权码…"
-          aria-label="输入专业版授权码"
+          placeholder="粘贴 PS- 或 FWP- 全家桶通票授权码…"
+          aria-label="输入专业版授权码或 FWPT 全家桶通票"
           onkeydown={(e) => !e.isComposing && e.keyCode !== 229 && e.key === 'Enter' && submitLicense()}
         />
         <button

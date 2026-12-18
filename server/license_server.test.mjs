@@ -2770,3 +2770,209 @@ test('FWPT Unified Suite Pass (FWP-): activate, rolling heartbeat refresh/revoke
     await srv.close();
   }
 });
+
+test('FWPT Unified Suite Pass (FWP- / FWPT-): account claim-code, anti-hijack, activate-device & heartbeat bridge', async () => {
+  const startMs = 1_765_000_000_000;
+  let clockMs = startMs;
+  const rsaKey = createTestRsaKey('fwpt-suite-claim-k1');
+  const suiteCodes = new Map([
+    [
+      'FWP-SUITE-CLAIM-1111-2222',
+      { licenseId: 'ULIC-FWP-CLAIM-001', revoked: false, maxDevices: 5, boundDevices: new Set(), customerName: '全家桶用户A' },
+    ],
+    [
+      'FWPT-SUITE-CLAIM-3333-4444',
+      { licenseId: 'ULIC-FWP-CLAIM-002', revoked: false, maxDevices: 5, boundDevices: new Set(), customerName: '全家桶用户B' },
+    ],
+    [
+      'FWP-REVOKED-9999-0000',
+      { licenseId: 'ULIC-FWP-REVOKED-003', revoked: true, maxDevices: 5, boundDevices: new Set(), customerName: '已吊销用户' },
+    ],
+  ]);
+  let inquiryOffline = false;
+  const srv = await startTestServer({
+    now: () => clockMs,
+    jwksProvider: async () => ({ keys: [rsaKey.jwk] }),
+    fwptInquiryFetcher: async (apiPath, payload) => {
+      assert.equal(payload.appKey, 'pinshot');
+      if (inquiryOffline) {
+        return { ok: false, networkError: true, statusCode: 503, message: '全家桶授权中心连接超时', data: null };
+      }
+      if (apiPath === '/api/v1/inquiry/license/verify') {
+        const entry = payload.licenseCode
+          ? suiteCodes.get(String(payload.licenseCode).toUpperCase())
+          : [...suiteCodes.values()].find((e) => e.licenseId === payload.licenseId);
+        if (!entry) {
+          return { ok: true, networkError: false, statusCode: 200, data: { valid: false, reason: '秘钥无效或不属于当前软件' } };
+        }
+        if (entry.revoked) {
+          return {
+            ok: true,
+            networkError: false,
+            statusCode: 200,
+            data: { valid: false, revoked: true, reason: '该秘钥已被吊销', licenseId: entry.licenseId },
+          };
+        }
+        return {
+          ok: true,
+          networkError: false,
+          statusCode: 200,
+          data: {
+            valid: true,
+            licenseId: entry.licenseId,
+            isSuitePass: true,
+            status: 'active',
+            maxDevices: entry.maxDevices,
+            activeDevices: entry.boundDevices.size,
+            deviceBound: payload.deviceId ? entry.boundDevices.has(payload.deviceId) : false,
+            expiresAt: null,
+            customerName: entry.customerName,
+          },
+        };
+      }
+      if (apiPath === '/api/v1/inquiry/license/activate') {
+        const entry = suiteCodes.get(String(payload.licenseCode || '').toUpperCase());
+        if (!entry) {
+          return { ok: false, networkError: false, statusCode: 400, message: '秘钥不存在或不属于当前软件', data: null };
+        }
+        if (entry.revoked) {
+          return { ok: false, networkError: false, statusCode: 400, message: '该秘钥已被吊销', data: null };
+        }
+        entry.boundDevices.add(payload.deviceId);
+        return {
+          ok: true,
+          networkError: false,
+          statusCode: 200,
+          data: {
+            activated: true,
+            licenseId: entry.licenseId,
+            appKey: 'pinshot',
+            edition: 'suite_all',
+            isSuitePass: true,
+            customerName: entry.customerName,
+            maxDevices: entry.maxDevices,
+            activeDevices: entry.boundDevices.size,
+            expiresAt: null,
+          },
+        };
+      }
+      throw new Error(`Unexpected inquiry path: ${apiPath}`);
+    },
+  });
+
+  try {
+    const aliceJwt = () => signTestOneIdJwt(rsaKey, { sub: 'usr_suite_alice', name: 'Alice', email: 'alice@fwpt.cn', _nowMs: clockMs });
+    const bobJwt = () => signTestOneIdJwt(rsaKey, { sub: 'usr_suite_bob', name: 'Bob', email: 'bob@fwpt.cn', _nowMs: clockMs });
+
+    // 1. Alice claims FWP- Unified Suite Pass to her FWPT account
+    const claim1 = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'fwp-suite-claim-1111-2222' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(claim1.status, 200);
+    assert.equal(claim1.json.ok, true);
+    assert.equal(claim1.json.claimed, true);
+    assert.equal(claim1.json.isSuitePass, true);
+    assert.equal(claim1.json.license.licenseId, 'ULIC-FWP-CLAIM-001');
+    assert.equal(claim1.json.license.planScope, 'all_platforms');
+    assert.equal(claim1.json.license.isSuitePass, true);
+
+    // 2. Idempotent re-claim by Alice succeeds cleanly
+    const claimAgain = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWP-SUITE-CLAIM-1111-2222' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(claimAgain.status, 200);
+    assert.equal(claimAgain.json.idempotent, true);
+
+    // 3. Anti-hijack: Bob cannot claim Alice's already-claimed FWP- code (409)
+    const hijack = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWP-SUITE-CLAIM-1111-2222' },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(hijack.status, 409);
+    assert.equal(hijack.json.errorCode, 'LICENSE_ALREADY_CLAIMED');
+
+    // 4. Bob claims FWPT- prefixed Unified Suite Pass (also supported!)
+    const claimFwpt = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWPT-SUITE-CLAIM-3333-4444' },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(claimFwpt.status, 200);
+    assert.equal(claimFwpt.json.isSuitePass, true);
+    assert.equal(claimFwpt.json.license.licenseId, 'ULIC-FWP-CLAIM-002');
+
+    // 5. Alice activates her desktop via account/activate-device -> bridges seat to inquiry service!
+    const aliceDev = 'hw2-alice-suite-device-0000000001';
+    const accAct = await srv.requestJson(
+      'POST',
+      '/api/v1/account/activate-device',
+      { deviceId: aliceDev, deviceLabel: 'Alice-PC', platform: 'windows' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(accAct.status, 200);
+    assert.equal(accAct.json.activated, true);
+    assert.equal(accAct.json.isSuitePass, true);
+    assert.ok(accAct.json.licenseToken.startsWith('PINSHOT1.'));
+    assert.ok(suiteCodes.get('FWP-SUITE-CLAIM-1111-2222').boundDevices.has(aliceDev));
+
+    // 6. Heartbeat for Alice's account-activated Suite Pass refreshes cleanly (deviceBound=true!)
+    clockMs += 5 * MS_PER_DAY;
+    const hb = await srv.requestJson('POST', '/api/v1/license/heartbeat', {
+      licenseToken: accAct.json.licenseToken,
+      deviceId: aliceDev,
+    });
+    assert.equal(hb.status, 200);
+    assert.equal(hb.json.action, 'refresh');
+    assert.equal(hb.json.isSuitePass, true);
+
+    // 7. Direct FWPT- activate with mobile device_id field works too
+    const mobileAct = await srv.requestJson('POST', '/api/v1/license/activate', {
+      code: 'FWPT-SUITE-CLAIM-3333-4444',
+      device_id: 'android-device-000000000001',
+      platform: 'android',
+    });
+    assert.equal(mobileAct.status, 200);
+    assert.equal(mobileAct.json.activated, true);
+    assert.equal(mobileAct.json.isSuitePass, true);
+
+    // 8. Error handling: revoked (403), missing (404), and inquiry offline (503)
+    const revClaim = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWP-REVOKED-9999-0000' },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(revClaim.status, 403);
+    assert.equal(revClaim.json.errorCode, 'LICENSE_REVOKED');
+
+    const missClaim = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWP-DOES-NOT-EXIST-9999' },
+      { Authorization: `Bearer ${bobJwt()}` }
+    );
+    assert.equal(missClaim.status, 404);
+    assert.equal(missClaim.json.errorCode, 'LICENSE_NOT_FOUND');
+
+    inquiryOffline = true;
+    const offlineClaim = await srv.requestJson(
+      'POST',
+      '/api/v1/account/claim-code',
+      { licenseCode: 'FWP-SUITE-CLAIM-1111-2222' },
+      { Authorization: `Bearer ${aliceJwt()}` }
+    );
+    assert.equal(offlineClaim.status, 503);
+    assert.equal(offlineClaim.json.errorCode, 'SUITE_SERVICE_UNAVAILABLE');
+  } finally {
+    await srv.close();
+  }
+});

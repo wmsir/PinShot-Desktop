@@ -93,7 +93,12 @@ object WhisperAndEntitlementCore {
     private const val MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024
     private const val MIN_MODEL_BYTES = 1 * 1024 * 1024L
     private val NUMBERED_PREFIX_REGEX = Regex("""^\d+[.)、\s]+""")
-    private val LICENSE_CODE_REGEX = Regex("""^PS-[A-Z0-9-]{8,}$""")
+    private val LICENSE_CODE_REGEX = Regex("""^(PS|FWP|FWPT)-[A-Z0-9-]{8,}$""")
+
+    fun isValidLicenseCode(rawCode: String): Boolean {
+        val normalized = rawCode.trim().uppercase(Locale.ROOT)
+        return LICENSE_CODE_REGEX.matches(normalized)
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -378,7 +383,9 @@ object WhisperAndEntitlementCore {
         val trialActive = trialRemainingMs > 0L
         val trialDays = if (trialActive) ((trialRemainingMs + 86_399_999L) / 86_400_000L).toInt() else 0
         val masked = if (code.length >= 8) "${code.take(4)}****${code.takeLast(4)}" else code
+        val isSuitePass = code.startsWith("FWP-", ignoreCase = true) || code.startsWith("FWPT-", ignoreCase = true)
         val label = when {
+            isPro && isSuitePass -> "Pro 专业版 · 全家桶通票"
             isPro -> "Pro 专业版"
             trialActive -> "Pro 7天体验中（剩余 ${trialDays} 天）"
             else -> "免费版"
@@ -410,17 +417,20 @@ object WhisperAndEntitlementCore {
                 error("当前 Google Play 版本请通过 Google Play 订阅或买断解锁 Pro")
             }
             val code = rawCode.trim().uppercase(Locale.ROOT)
-            if (!LICENSE_CODE_REGEX.matches(code)) {
-                error("激活码格式无效，应为 PS-XXXX-XXXX-XXXX")
+            if (!isValidLicenseCode(code)) {
+                error("激活码格式无效，应为 PS-XXXX-... 或 FWPT 全家桶通票 FWP-XXXX-...")
             }
             val payload = JSONObject().apply {
+                put("licenseCode", code)
                 put("code", code)
+                put("deviceId", deviceId)
                 put("device_id", deviceId)
                 put("platform", "android")
+                put("appVersion", BuildConfig.VERSION_NAME)
                 put("app_version", BuildConfig.VERSION_NAME)
             }.toString()
             val req = Request.Builder()
-                .url("$LICENSE_SERVER_URL/v1/licenses/activate")
+                .url("$LICENSE_SERVER_URL/api/v1/license/activate")
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
