@@ -7,10 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.view.LayoutInflater
 import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -79,6 +83,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,7 +99,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import cn.fwpt.pinshot.mobile.BuildConfig
@@ -117,6 +124,7 @@ import cn.fwpt.pinshot.mobile.core.MobileRepeatMode
 import cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore
 import cn.fwpt.pinshot.mobile.core.ProFeatureKey
 import cn.fwpt.pinshot.mobile.core.ScrapedMediaType
+import cn.fwpt.pinshot.mobile.core.SecureSecretStore
 import cn.fwpt.pinshot.mobile.core.SubtitleStudyEngine
 import cn.fwpt.pinshot.mobile.core.SwipeGestureAction
 import cn.fwpt.pinshot.mobile.core.TouchGestureIntent
@@ -126,10 +134,14 @@ import cn.fwpt.pinshot.mobile.core.WhisperModelSpec
 import cn.fwpt.pinshot.mobile.core.WordLookupResult
 import cn.fwpt.pinshot.mobile.player.UniversalPlayerController
 import cn.fwpt.pinshot.mobile.player.VideoEnhancePreset
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 
 private val PinShotDarkPalette = darkColorScheme(
@@ -150,20 +162,26 @@ fun PinShotMobileApp(
     shortcutTick: Int = 0,
     shortcutAction: HardwareShortcutAction? = null,
     percentJump: Int? = null,
+    isInPipMode: Boolean = false,
+    onActiveTabChanged: (Int) -> Unit = {},
+    onVideoSizeChanged: (Int, Int) -> Unit = { _, _ -> },
     onEnterPip: () -> Boolean = { false }
 ) {
     val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
     val activity = context as? Activity
+    val lifecycleOwner = context as? LifecycleOwner
     val scope = rememberCoroutineScope()
-    val prefs = remember { context.getSharedPreferences("pinshot_mobile_v1", Context.MODE_PRIVATE) }
-    val playerController = remember { UniversalPlayerController(context) }
+    val prefs = remember { appContext.getSharedPreferences("pinshot_mobile_v1", Context.MODE_PRIVATE) }
+    val secretStore = remember { SecureSecretStore(appContext) }
+    val playerController = remember { UniversalPlayerController(appContext) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var entitlement by remember { mutableStateOf(WhisperAndEntitlementCore.loadEntitlement(prefs)) }
+    var entitlement by remember { mutableStateOf(WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)) }
     var playerPrefs by remember { mutableStateOf(PlayerPreferencesStore.load(prefs)) }
     var activeItem by remember { mutableStateOf<MediaPosterItem?>(null) }
     var posters by remember { mutableStateOf<List<MediaPosterItem>>(emptyList()) }
-    var sources by remember { mutableStateOf(loadSavedSources(prefs)) }
+    var sources by remember { mutableStateOf(loadSavedSources(prefs, secretStore)) }
     var vocabCards by remember { mutableStateOf(loadSavedVocab(prefs)) }
     var subtitles by remember { mutableStateOf<List<BilingualSubtitleCue>>(emptyList()) }
     var statusBanner by remember { mutableStateOf("") }
@@ -171,17 +189,31 @@ fun PinShotMobileApp(
 
     var whisperBridgeUrl by remember { mutableStateOf(prefs.getString("whisper_bridge_url", "") ?: "") }
     var translateEndpoint by remember { mutableStateOf(prefs.getString("translate_endpoint", "") ?: "") }
-    var translateApiKey by remember { mutableStateOf(prefs.getString("translate_api_key", "") ?: "") }
+    var translateApiKey by remember {
+        mutableStateOf(
+            loadAndMigrateSecret(prefs, secretStore, "translate_api_key")
+        )
+    }
     var translateModel by remember { mutableStateOf(prefs.getString("translate_model", "qwen2.5:7b") ?: "qwen2.5:7b") }
-    var installedWhisperModels by remember { mutableStateOf(WhisperAndEntitlementCore.getInstalledModels(context)) }
+    var installedWhisperModels by remember { mutableStateOf<Set<String>>(emptySet()) }
     var modelDownloadPct by remember { mutableStateOf<Pair<String, Int>?>(null) }
 
     var customSubtitleFont by remember { mutableStateOf<FontFamily?>(null) }
     var customSubtitleFontName by remember { mutableStateOf("") }
 
+    LaunchedEffect(selectedTab) {
+        onActiveTabChanged(selectedTab)
+    }
+
+    LaunchedEffect(Unit) {
+        installedWhisperModels = withContext(Dispatchers.IO) {
+            WhisperAndEntitlementCore.getInstalledModels(appContext)
+        }
+    }
+
     val billingManager = remember {
         if (BuildConfig.IS_PLAY_STORE) {
-            PlayBillingManager(context, prefs) { snap, msg ->
+            PlayBillingManager(appContext, prefs) { snap, msg ->
                 entitlement = snap
                 if (msg.isNotBlank()) statusBanner = msg
             }
@@ -192,7 +224,7 @@ fun PinShotMobileApp(
 
     val tts = remember {
         var engine: TextToSpeech? = null
-        engine = TextToSpeech(context) { status ->
+        engine = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 engine?.language = Locale.US
             }
@@ -202,6 +234,43 @@ fun PinShotMobileApp(
 
     LaunchedEffect(billingManager) {
         billingManager?.connect { offers -> storeOffers = offers }
+    }
+
+    val latestInPip by rememberUpdatedState(isInPipMode)
+    val latestPlayerPrefs by rememberUpdatedState(playerPrefs)
+    val latestActiveItem by rememberUpdatedState(activeItem)
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    latestActiveItem?.let { item ->
+                        val dur = playerController.exoPlayer.duration
+                        if (dur != C.TIME_UNSET && dur > 0L) {
+                            PlayerPreferencesStore.saveResumePosition(
+                                prefs,
+                                item.id,
+                                playerController.exoPlayer.currentPosition,
+                                dur
+                            )
+                        }
+                    }
+                    if (!latestInPip && !latestPlayerPrefs.backgroundAudioEnabled) {
+                        playerController.exoPlayer.pause()
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (BuildConfig.IS_PLAY_STORE) {
+                        billingManager?.restorePurchases(silent = true)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(playerPrefs.keepScreenOn, playerPrefs.orientationMode) {
@@ -227,29 +296,37 @@ fun PinShotMobileApp(
 
     DisposableEffect(Unit) {
         onDispose {
-            activeItem?.let { item ->
-                PlayerPreferencesStore.saveResumePosition(
-                    prefs,
-                    item.id,
-                    playerController.exoPlayer.currentPosition,
-                    playerController.exoPlayer.duration
-                )
+            runCatching {
+                latestActiveItem?.let { item ->
+                    val dur = playerController.exoPlayer.duration
+                    if (dur != C.TIME_UNSET && dur > 0L) {
+                        PlayerPreferencesStore.saveResumePosition(
+                            prefs,
+                            item.id,
+                            playerController.exoPlayer.currentPosition,
+                            dur
+                        )
+                    }
+                }
             }
-            billingManager?.endConnection()
-            tts.stop()
-            tts.shutdown()
-            playerController.release()
+            runCatching { billingManager?.endConnection() }
+            runCatching { tts.stop() }
+            runCatching { tts.shutdown() }
+            runCatching { playerController.release() }
         }
     }
 
     fun openMedia(item: MediaPosterItem) {
         activeItem?.let { prev ->
-            PlayerPreferencesStore.saveResumePosition(
-                prefs,
-                prev.id,
-                playerController.exoPlayer.currentPosition,
-                playerController.exoPlayer.duration
-            )
+            val dur = playerController.exoPlayer.duration
+            if (dur != C.TIME_UNSET && dur > 0L) {
+                PlayerPreferencesStore.saveResumePosition(
+                    prefs,
+                    prev.id,
+                    playerController.exoPlayer.currentPosition,
+                    dur
+                )
+            }
         }
         activeItem = item
         subtitles = emptyList()
@@ -290,7 +367,8 @@ fun PinShotMobileApp(
 
     LaunchedEffect(initialMediaUri) {
         if (initialMediaUri != null) {
-            val fname = MediaFormatCatalog.extractFileName(initialMediaUri.toString()).ifEmpty { "本地音视频.mp4" }
+            val fname = queryUriDisplayName(appContext, initialMediaUri)
+                ?: MediaFormatCatalog.extractFileName(initialMediaUri.toString()).ifEmpty { "本地音视频.mp4" }
             val parsed = MediaFormatCatalog.parseMediaFilename(fname)
             openMedia(
                 MediaPosterItem(
@@ -316,9 +394,10 @@ fun PinShotMobileApp(
     val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             runCatching {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val fname = MediaFormatCatalog.extractFileName(uri.lastPathSegment ?: uri.toString()).ifEmpty { "local_media.mkv" }
+            val fname = queryUriDisplayName(appContext, uri)
+                ?: MediaFormatCatalog.extractFileName(uri.lastPathSegment ?: uri.toString()).ifEmpty { "local_media.mkv" }
             val parsed = MediaFormatCatalog.parseMediaFilename(fname)
             openMedia(
                 MediaPosterItem(
@@ -343,13 +422,21 @@ fun PinShotMobileApp(
 
     val subtitlePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            runCatching {
-                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
-                val ext = MediaFormatCatalog.extractExtension(uri.lastPathSegment ?: "sub.srt")
-                subtitles = SubtitleStudyEngine.parseSubtitleText(text, ext)
-                statusBanner = "已挂载 ${subtitles.size} 条双语字幕 / LRC 歌词"
-            }.onFailure {
-                statusBanner = "字幕读取失败：${it.message}"
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val displayName = queryUriDisplayName(appContext, uri) ?: uri.lastPathSegment ?: "sub.srt"
+                        val text = readBoundedUriText(appContext, uri, maxBytes = 4 * 1024 * 1024)
+                        val ext = MediaFormatCatalog.extractExtension(displayName).ifEmpty { "srt" }
+                        SubtitleStudyEngine.parseSubtitleText(text, ext)
+                    }
+                }
+                res.onSuccess { cues ->
+                    subtitles = cues
+                    statusBanner = "已挂载 ${cues.size} 条双语字幕 / LRC 歌词"
+                }.onFailure {
+                    statusBanner = "字幕读取失败：${it.message}"
+                }
             }
         }
     }
@@ -361,12 +448,17 @@ fun PinShotMobileApp(
                 selectedTab = 3
                 return@rememberLauncherForActivityResult
             }
-            playerController.loadExternalSubtitleFont(uri).onSuccess { (label, family) ->
-                customSubtitleFontName = label
-                customSubtitleFont = family
-                statusBanner = "已加载外挂字体：$label"
-            }.onFailure {
-                statusBanner = "字体加载失败：${it.message}"
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    playerController.loadExternalSubtitleFont(uri)
+                }
+                res.onSuccess { (label, family) ->
+                    customSubtitleFontName = label
+                    customSubtitleFont = family
+                    statusBanner = "已加载外挂字体：$label"
+                }.onFailure {
+                    statusBanner = "字体加载失败：${it.message}"
+                }
             }
         }
     }
@@ -374,31 +466,33 @@ fun PinShotMobileApp(
     MaterialTheme(colorScheme = PinShotDarkPalette) {
         Scaffold(
             bottomBar = {
-                NavigationBar(containerColor = Color(0xFF0B1120)) {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Default.PlayArrow, contentDescription = "影院播放") },
-                        label = { Text("影院播放", fontSize = 11.sp) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.Movie, contentDescription = "海报墙") },
-                        label = { Text("海报墙", fontSize = 11.sp) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.Cloud, contentDescription = "云盘 NAS") },
-                        label = { Text("云盘/NAS", fontSize = 11.sp) }
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 3,
-                        onClick = { selectedTab = 3 },
-                        icon = { Icon(Icons.Default.Bookmark, contentDescription = "设置与 Pro") },
-                        label = { Text("设置/Pro", fontSize = 11.sp) }
-                    )
+                if (!isInPipMode) {
+                    NavigationBar(containerColor = Color(0xFF0B1120)) {
+                        NavigationBarItem(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            icon = { Icon(Icons.Default.PlayArrow, contentDescription = "影院播放") },
+                            label = { Text("影院播放", fontSize = 11.sp) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            icon = { Icon(Icons.Default.Movie, contentDescription = "海报墙") },
+                            label = { Text("海报墙", fontSize = 11.sp) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = { Icon(Icons.Default.Cloud, contentDescription = "云盘 NAS") },
+                            label = { Text("云盘/NAS", fontSize = 11.sp) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 3,
+                            onClick = { selectedTab = 3 },
+                            icon = { Icon(Icons.Default.Bookmark, contentDescription = "设置与 Pro") },
+                            label = { Text("设置/Pro", fontSize = 11.sp) }
+                        )
+                    }
                 }
             }
         ) { innerPadding ->
@@ -408,7 +502,7 @@ fun PinShotMobileApp(
                     .background(Color(0xFF070B14))
                     .padding(innerPadding)
             ) {
-                if (statusBanner.isNotBlank()) {
+                if (statusBanner.isNotBlank() && !isInPipMode) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -445,6 +539,8 @@ fun PinShotMobileApp(
                         shortcutTick = shortcutTick,
                         shortcutAction = shortcutAction,
                         percentJump = percentJump,
+                        isInPipMode = isInPipMode,
+                        onVideoSizeChanged = onVideoSizeChanged,
                         onUpdatePrefs = { updatePrefs(it) },
                         onPlayQueueItem = { openMedia(it) },
                         onPlayAdjacent = { playAdjacentTrack(it) },
@@ -547,7 +643,7 @@ fun PinShotMobileApp(
                             } else {
                                 val next = sources + cfg
                                 sources = next
-                                persistSources(prefs, next)
+                                persistSources(prefs, secretStore, next)
                                 statusBanner = "已保存媒体源「${cfg.name}」"
                             }
                         },
@@ -555,7 +651,9 @@ fun PinShotMobileApp(
                             val next = sources.filterNot { it.id == id }
                             sources = next
                             posters = posters.filterNot { it.sourceId == id }
-                            persistSources(prefs, next)
+                            secretStore.removeSecret("src_sec_$id")
+                            secretStore.removeSecret("src_tmdb_$id")
+                            persistSources(prefs, secretStore, next)
                             statusBanner = "已删除媒体源"
                         },
                         onScrapeSource = { cfg ->
@@ -567,8 +665,9 @@ fun PinShotMobileApp(
                                     statusBanner = "正在连接 ${cfg.name} 刮削海报与外挂字幕..."
                                     MediaSourceClient.scrapeSource(cfg).onSuccess { discovered ->
                                         posters = posters.filterNot { it.sourceId == cfg.id } + discovered
-                                        sources = sources.map { if (it.id == cfg.id) it.copy(itemCount = discovered.size) else it }
-                                        persistSources(prefs, sources)
+                                        val updatedSources = sources.map { if (it.id == cfg.id) it.copy(itemCount = discovered.size) else it }
+                                        sources = updatedSources
+                                        persistSources(prefs, secretStore, updatedSources)
                                         statusBanner = "刮削完成：共发现 ${discovered.size} 部片源"
                                         selectedTab = 1
                                     }.onFailure { err ->
@@ -604,26 +703,29 @@ fun PinShotMobileApp(
                             billingManager?.restorePurchases(silent = false)
                         },
                         onSaveAiConfig = { whUrl, trUrl, trKey, trModel ->
-                            whisperBridgeUrl = whUrl
-                            translateEndpoint = trUrl
-                            translateApiKey = trKey
-                            translateModel = trModel
+                            whisperBridgeUrl = whUrl.trim()
+                            translateEndpoint = trUrl.trim()
+                            translateApiKey = trKey.trim()
+                            translateModel = trModel.trim()
+                            secretStore.putSecret("translate_api_key", translateApiKey)
                             prefs.edit()
-                                .putString("whisper_bridge_url", whUrl)
-                                .putString("translate_endpoint", trUrl)
-                                .putString("translate_api_key", trKey)
-                                .putString("translate_model", trModel)
+                                .putString("whisper_bridge_url", whisperBridgeUrl)
+                                .putString("translate_endpoint", translateEndpoint)
+                                .remove("translate_api_key")
+                                .putString("translate_model", translateModel)
                                 .apply()
-                            statusBanner = "AI 字幕与双语翻译配置已保存"
+                            statusBanner = "AI 字幕与双语翻译配置已加密保存"
                         },
                         onDownloadModel = { spec ->
                             scope.launch {
                                 statusBanner = "开始下载 ${spec.label}..."
-                                WhisperAndEntitlementCore.downloadWhisperModel(context, spec) { pct ->
+                                WhisperAndEntitlementCore.downloadWhisperModel(appContext, spec) { pct ->
                                     modelDownloadPct = spec.id to pct
                                 }.onSuccess {
                                     modelDownloadPct = null
-                                    installedWhisperModels = WhisperAndEntitlementCore.getInstalledModels(context)
+                                    installedWhisperModels = withContext(Dispatchers.IO) {
+                                        WhisperAndEntitlementCore.getInstalledModels(appContext)
+                                    }
                                     statusBanner = "离线模型 ${spec.label} 已就绪"
                                 }.onFailure { err ->
                                     modelDownloadPct = null
@@ -647,21 +749,25 @@ fun PinShotMobileApp(
                             statusBanner = "已复制 Markdown 精听笔记到剪贴板"
                         },
                         onStartTrial = {
-                            entitlement = WhisperAndEntitlementCore.startSevenDayTrial(prefs)
-                            statusBanner = "已开启 7 天全功能 Pro 体验！"
+                            entitlement = WhisperAndEntitlementCore.startSevenDayTrial(prefs, secretStore)
+                            statusBanner = "已开启 7 天全功能 Pro 免费体验！"
                         },
                         onActivateCode = { code ->
-                            scope.launch {
-                                val deviceId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-                                    ?: "android_pinshot"
-                                WhisperAndEntitlementCore.activateLicenseCode(prefs, code, deviceId)
-                                    .onSuccess { snap ->
-                                        entitlement = snap
-                                        statusBanner = "Pro 专业版激活成功！"
-                                    }
-                                    .onFailure { err ->
-                                        statusBanner = "激活失败：${err.message}"
-                                    }
+                            if (!BuildConfig.ALLOW_EXTERNAL_ACTIVATION_CODE) {
+                                statusBanner = "当前 Google Play 版本请通过 Google Play 商店解锁 Pro"
+                            } else {
+                                scope.launch {
+                                    val deviceId = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID)
+                                        ?: "android_pinshot"
+                                    WhisperAndEntitlementCore.activateLicenseCode(prefs, code, deviceId, secretStore)
+                                        .onSuccess { snap ->
+                                            entitlement = snap
+                                            statusBanner = "Pro 专业版激活成功！"
+                                        }
+                                        .onFailure { err ->
+                                            statusBanner = "激活失败：${err.message}"
+                                        }
+                                }
                             }
                         },
                         onOpenWebUrl = { url ->
@@ -670,14 +776,29 @@ fun PinShotMobileApp(
                             }
                         },
                         onClearAllLocalData = {
+                            playerController.exoPlayer.stop()
+                            playerController.exoPlayer.clearMediaItems()
+                            playerController.clearCredentials()
+                            secretStore.clearAll()
                             prefs.edit().clear().apply()
                             sources = emptyList()
                             posters = emptyList()
+                            activeItem = null
                             vocabCards = emptyList()
                             subtitles = emptyList()
+                            whisperBridgeUrl = ""
+                            translateEndpoint = ""
+                            translateApiKey = ""
+                            customSubtitleFont = null
+                            customSubtitleFontName = ""
+                            installedWhisperModels = emptySet()
                             playerPrefs = MobilePlayerPreferences()
-                            entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs)
-                            statusBanner = "已清除本机全部缓存、片源凭据与学习数据"
+                            entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { File(appContext.filesDir, "whisper-models").deleteRecursively() }
+                                runCatching { File(appContext.filesDir, "subtitle-fonts").deleteRecursively() }
+                            }
+                            statusBanner = "已安全清除本机全部缓存、加密凭据、离线模型与学习数据"
                         }
                     )
                 }
@@ -701,6 +822,8 @@ private fun PlayerTabScreen(
     shortcutTick: Int,
     shortcutAction: HardwareShortcutAction?,
     percentJump: Int?,
+    isInPipMode: Boolean,
+    onVideoSizeChanged: (Int, Int) -> Unit,
     onUpdatePrefs: (MobilePlayerPreferences) -> Unit,
     onPlayQueueItem: (MediaPosterItem) -> Unit,
     onPlayAdjacent: (Int) -> Unit,
@@ -718,14 +841,20 @@ private fun PlayerTabScreen(
     val activity = context as? Activity
     val player = playerController.exoPlayer
 
-    var isPlaying by remember { mutableStateOf(false) }
+    var isPlaying by remember { mutableStateOf(player.isPlaying) }
     var currentMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(1L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubMs by remember { mutableLongStateOf(0L) }
     var speed by remember { mutableFloatStateOf(1.0f) }
     var preBoostSpeed by remember { mutableFloatStateOf(1.0f) }
     var volumePercent by remember { mutableIntStateOf(100) }
     var lastUnmutedVolume by remember { mutableIntStateOf(100) }
-    var brightness by remember { mutableFloatStateOf(0.75f) }
+    var brightness by remember {
+        mutableFloatStateOf(
+            activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1.0f } ?: 0.75f
+        )
+    }
     var enhancePreset by remember { mutableStateOf(VideoEnhancePreset.ORIGINAL) }
     var subtitleMode by remember { mutableStateOf("bilingual") }
     var abLoop by remember { mutableStateOf(AbLoopState()) }
@@ -740,6 +869,20 @@ private fun PlayerTabScreen(
     var lookupSentence by remember { mutableStateOf("") }
     var lookupTranslation by remember { mutableStateOf("") }
 
+    val latestPrefs by rememberUpdatedState(playerPrefs)
+    val latestQueue by rememberUpdatedState(queueItems)
+    val latestOnUpdatePrefs by rememberUpdatedState(onUpdatePrefs)
+    val latestOnPlayAdjacent by rememberUpdatedState(onPlayAdjacent)
+    val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
+
+    // Apply aspect ratio & GPU render effect strictly when changed (never inside 5Hz Compose recompositions)
+    LaunchedEffect(playerViewRef, playerPrefs.aspectMode) {
+        playerController.applyAspectMode(playerViewRef, playerPrefs.aspectMode)
+    }
+    LaunchedEffect(playerViewRef, enhancePreset) {
+        playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, enhancePreset)
+    }
+
     // Track sleep timer countdown
     LaunchedEffect(playerPrefs.sleepTimerMinutes) {
         if (playerPrefs.sleepTimerMinutes > 0) {
@@ -750,25 +893,52 @@ private fun PlayerTabScreen(
             }
             player.pause()
             hudText = "睡眠定时已到，已自动暂停"
-            onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = 0))
+            latestOnUpdatePrefs(latestPrefs.copy(sleepTimerMinutes = 0))
         } else {
             sleepRemainingSec = 0
         }
     }
 
-    // Track playback completion for Repeat / Auto-Play Next / Sleep-After-Track
-    DisposableEffect(player, playerPrefs) {
+    // Track playback state, video size, and completion with fresh references
+    DisposableEffect(player) {
         val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                currentMs = player.currentPosition.coerceAtLeast(0L)
+                val rawDur = player.duration
+                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    latestOnVideoSizeChanged(videoSize.width, videoSize.height)
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (!isScrubbing) {
+                    currentMs = newPosition.positionMs.coerceAtLeast(0L)
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
+                val rawDur = player.duration
+                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+                if (!isScrubbing) currentMs = player.currentPosition.coerceAtLeast(0L)
                 if (playbackState == Player.STATE_ENDED) {
-                    if (playerPrefs.sleepTimerMinutes == -1) {
-                        onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = 0))
+                    val curPrefs = latestPrefs
+                    if (curPrefs.sleepTimerMinutes == -1) {
+                        latestOnUpdatePrefs(curPrefs.copy(sleepTimerMinutes = 0))
                         hudText = "本曲 / 本集已播完，已定时暂停"
-                    } else if (playerPrefs.repeatMode == MobileRepeatMode.ONE) {
-                        player.seekTo(playerPrefs.skipIntroSec * 1000L)
+                    } else if (curPrefs.repeatMode == MobileRepeatMode.ONE) {
+                        player.seekTo(curPrefs.skipIntroSec * 1000L)
                         player.play()
-                    } else if (playerPrefs.autoPlayNext && queueItems.size > 1) {
-                        onPlayAdjacent(1)
+                    } else if (curPrefs.autoPlayNext && latestQueue.size > 1) {
+                        latestOnPlayAdjacent(1)
                     }
                 }
             }
@@ -779,51 +949,71 @@ private fun PlayerTabScreen(
 
     // Hardware Keyboard Shortcuts (Bluetooth keyboards / Tablets / Chromebooks)
     LaunchedEffect(shortcutTick) {
-        if (shortcutTick == 0) return@LaunchedEffect
+        if (shortcutTick == 0 || screenLocked) return@LaunchedEffect
+        val validDuration = durationMs.takeIf { it > 0L } ?: player.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
         val pct = percentJump
-        if (pct != null && durationMs > 0L) {
-            val target = (durationMs * pct) / 100L
+        if (pct != null && validDuration > 0L) {
+            val target = (validDuration * pct) / 100L
             player.seekTo(target)
+            currentMs = target
             hudText = "进度跳至 $pct%"
             return@LaunchedEffect
         }
         when (shortcutAction) {
             HardwareShortcutAction.PLAY_PAUSE -> {
-                if (player.isPlaying) player.pause() else player.play()
-                hudText = if (player.isPlaying) "播放" else "暂停"
+                val willPlay = !player.isPlaying
+                if (willPlay) player.play() else player.pause()
+                hudText = if (willPlay) "播放" else "暂停"
             }
             HardwareShortcutAction.SEEK_BACK_SHORT -> {
                 val sec = playerPrefs.doubleTapSeekSec
-                player.seekTo((player.currentPosition - sec * 1000L).coerceAtLeast(0L))
+                val target = (player.currentPosition - sec * 1000L).coerceAtLeast(0L)
+                player.seekTo(target)
+                currentMs = target
                 hudText = "快退 -${sec}s"
             }
             HardwareShortcutAction.SEEK_FWD_SHORT -> {
                 val sec = playerPrefs.doubleTapSeekSec
-                player.seekTo((player.currentPosition + sec * 1000L).coerceAtMost(durationMs))
+                val rawTarget = player.currentPosition + sec * 1000L
+                val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
+                player.seekTo(target)
+                currentMs = target
                 hudText = "快进 +${sec}s"
             }
             HardwareShortcutAction.SEEK_BACK_FINE -> {
-                player.seekTo((player.currentPosition - 1000L).coerceAtLeast(0L))
+                val target = (player.currentPosition - 1000L).coerceAtLeast(0L)
+                player.seekTo(target)
+                currentMs = target
                 hudText = "微退 -1s"
             }
             HardwareShortcutAction.SEEK_FWD_FINE -> {
-                player.seekTo((player.currentPosition + 1000L).coerceAtMost(durationMs))
+                val rawTarget = player.currentPosition + 1000L
+                val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
+                player.seekTo(target)
+                currentMs = target
                 hudText = "微进 +1s"
             }
             HardwareShortcutAction.SEEK_BACK_LONG -> {
-                player.seekTo((player.currentPosition - 30_000L).coerceAtLeast(0L))
+                val target = (player.currentPosition - 30_000L).coerceAtLeast(0L)
+                player.seekTo(target)
+                currentMs = target
                 hudText = "快退 -30s"
             }
             HardwareShortcutAction.SEEK_FWD_LONG -> {
-                player.seekTo((player.currentPosition + 30_000L).coerceAtMost(durationMs))
+                val rawTarget = player.currentPosition + 30_000L
+                val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
+                player.seekTo(target)
+                currentMs = target
                 hudText = "快进 +30s"
             }
             HardwareShortcutAction.FRAME_PREV -> {
                 val t = playerController.stepFrame(-1)
+                currentMs = t
                 hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
             }
             HardwareShortcutAction.FRAME_NEXT -> {
                 val t = playerController.stepFrame(1)
+                currentMs = t
                 hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
             }
             HardwareShortcutAction.SPEED_RESET -> {
@@ -881,7 +1071,6 @@ private fun PlayerTabScreen(
             HardwareShortcutAction.CYCLE_ASPECT -> {
                 val nextAspect = playerPrefs.aspectMode.next()
                 onUpdatePrefs(playerPrefs.copy(aspectMode = nextAspect))
-                playerController.applyAspectMode(playerViewRef, nextAspect)
                 hudText = "画面比例：${nextAspect.label}"
             }
             HardwareShortcutAction.ENTER_PIP -> {
@@ -893,19 +1082,31 @@ private fun PlayerTabScreen(
         }
     }
 
-    LaunchedEffect(player, abLoop, playerPrefs.skipOutroSec) {
-        while (true) {
-            isPlaying = player.isPlaying
-            currentMs = player.currentPosition.coerceAtLeast(0L)
-            durationMs = player.duration.coerceAtLeast(1L)
-            if (playerPrefs.skipOutroSec > 0 && durationMs > (playerPrefs.skipIntroSec + playerPrefs.skipOutroSec + 10) * 1000L) {
-                if (currentMs >= durationMs - playerPrefs.skipOutroSec * 1000L && queueItems.size > 1) {
-                    hudText = "已自动跳过片尾 (${playerPrefs.skipOutroSec}s)"
-                    onPlayAdjacent(1)
+    // Only poll progress/A-B/outro-skip while actively playing (zero idle CPU wakeups when paused)
+    LaunchedEffect(player, isPlaying, abLoop, playerPrefs.skipOutroSec) {
+        if (!isPlaying) return@LaunchedEffect
+        var outroSkippedForItemId: String? = null
+        while (isPlaying) {
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            if (!isScrubbing) currentMs = pos
+            val rawDur = player.duration
+            if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+            val curPrefs = latestPrefs
+            val curItemId = activeItem?.id
+            if (curPrefs.skipOutroSec > 0 && durationMs > (curPrefs.skipIntroSec + curPrefs.skipOutroSec + 10) * 1000L) {
+                if (pos >= durationMs - curPrefs.skipOutroSec * 1000L && outroSkippedForItemId != curItemId) {
+                    outroSkippedForItemId = curItemId
+                    if (latestQueue.size > 1) {
+                        hudText = "已自动跳过片尾 (${curPrefs.skipOutroSec}s)"
+                        latestOnPlayAdjacent(1)
+                    } else {
+                        player.pause()
+                        hudText = "已到达片尾并暂停"
+                    }
                 }
             }
             if (abLoop.enabled && abLoop.startMs >= 0L && abLoop.endMs > abLoop.startMs) {
-                if (currentMs >= abLoop.endMs) {
+                if (pos >= abLoop.endMs) {
                     if (abLoop.shadowingPauseMs > 0L) {
                         player.pause()
                         delay(abLoop.shadowingPauseMs)
@@ -917,7 +1118,7 @@ private fun PlayerTabScreen(
                     abLoop = abLoop.copy(repeatCount = abLoop.repeatCount + 1)
                 }
             }
-            delay(180L)
+            delay(200L)
         }
     }
 
@@ -931,9 +1132,12 @@ private fun PlayerTabScreen(
     val activeCue = remember(subtitles, currentMs) {
         SubtitleStudyEngine.findActiveCueAtMs(subtitles, currentMs)
     }
+    val activeCueTokens = remember(activeCue?.id, activeCue?.primaryText) {
+        activeCue?.let { SubtitleStudyEngine.tokenizeSubtitleSentence(it.primaryText) } ?: emptyList()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        if (!screenLocked) {
+        if (!screenLocked && !isInPipMode) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -979,19 +1183,24 @@ private fun PlayerTabScreen(
                 .weight(1f)
                 .background(Color(0xFF020617))
                 .onSizeChanged { viewportWidthPx = it.width.toFloat().coerceAtLeast(1f) }
-                .pointerInput(screenLocked, playerPrefs) {
-                    if (screenLocked) return@pointerInput
+                .pointerInput(screenLocked, isInPipMode, playerPrefs) {
+                    if (screenLocked || isInPipMode) return@pointerInput
                     var longPressBoosting = false
                     detectTapGestures(
                         onDoubleTap = { offset ->
                             val stepMs = playerPrefs.doubleTapSeekSec * 1000L
+                            val cap = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                             when {
                                 offset.x < viewportWidthPx * 0.33f -> {
-                                    player.seekTo((player.currentPosition - stepMs).coerceAtLeast(0L))
+                                    val target = (player.currentPosition - stepMs).coerceAtLeast(0L)
+                                    player.seekTo(target)
+                                    currentMs = target
                                     hudText = "快退 ${playerPrefs.doubleTapSeekSec} 秒"
                                 }
                                 offset.x > viewportWidthPx * 0.67f -> {
-                                    player.seekTo((player.currentPosition + stepMs).coerceAtMost(durationMs))
+                                    val target = (player.currentPosition + stepMs).coerceAtMost(cap)
+                                    player.seekTo(target)
+                                    currentMs = target
                                     hudText = "快进 ${playerPrefs.doubleTapSeekSec} 秒"
                                 }
                                 else -> {
@@ -1006,23 +1215,28 @@ private fun PlayerTabScreen(
                             hudText = "长按极速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
                         },
                         onPress = {
-                            tryAwaitRelease()
-                            if (longPressBoosting) {
-                                longPressBoosting = false
-                                speed = playerController.setPlaybackSpeed(preBoostSpeed, playerPrefs.preservePitch)
-                                hudText = "恢复原速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                if (longPressBoosting) {
+                                    longPressBoosting = false
+                                    speed = playerController.setPlaybackSpeed(preBoostSpeed, playerPrefs.preservePitch)
+                                    hudText = "恢复原速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                                }
                             }
                         }
                     )
                 }
-                .pointerInput(screenLocked, playerPrefs) {
-                    if (screenLocked) return@pointerInput
+                .pointerInput(screenLocked, isInPipMode, playerPrefs) {
+                    if (screenLocked || isInPipMode) return@pointerInput
                     var startRatio = 0.5f
                     var totalDx = 0f
                     var totalDy = 0f
                     var startPos = 0L
                     var startVol = 100
                     var startBright = 0.75f
+                    var lockedIntent = TouchGestureIntent.NONE
+                    var pendingSeekMs: Long? = null
                     detectDragGestures(
                         onDragStart = { offset ->
                             startRatio = (offset.x / viewportWidthPx).coerceIn(0f, 1f)
@@ -1030,18 +1244,37 @@ private fun PlayerTabScreen(
                             totalDy = 0f
                             startPos = player.currentPosition.coerceAtLeast(0L)
                             startVol = volumePercent
-                            startBright = brightness
+                            startBright = activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1.0f } ?: brightness
+                            lockedIntent = TouchGestureIntent.NONE
+                            pendingSeekMs = null
+                        },
+                        onDragEnd = {
+                            val target = pendingSeekMs
+                            if (lockedIntent == TouchGestureIntent.SEEK && target != null) {
+                                player.seekTo(target)
+                                currentMs = target
+                            }
+                            lockedIntent = TouchGestureIntent.NONE
+                            pendingSeekMs = null
+                        },
+                        onDragCancel = {
+                            lockedIntent = TouchGestureIntent.NONE
+                            pendingSeekMs = null
                         },
                         onDrag = { change, dragAmount ->
                             change.consume()
                             totalDx += dragAmount.x
                             totalDy += dragAmount.y
-                            when (SubtitleStudyEngine.classifyTouchGesture(totalDx, totalDy, startRatio)) {
+                            if (lockedIntent == TouchGestureIntent.NONE) {
+                                lockedIntent = SubtitleStudyEngine.classifyTouchGesture(totalDx, totalDy, startRatio)
+                            }
+                            when (lockedIntent) {
                                 TouchGestureIntent.SEEK -> {
+                                    val cap = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                                     val deltaMs = (totalDx * 85f * playerPrefs.seekSensitivity).toLong()
-                                    val target = (startPos + deltaMs).coerceIn(0L, durationMs)
-                                    player.seekTo(target)
-                                    hudText = "手势精调 ${SubtitleStudyEngine.formatMsToClock(target)}"
+                                    val target = (startPos + deltaMs).coerceIn(0L, cap)
+                                    pendingSeekMs = target
+                                    hudText = "手势定位 ${SubtitleStudyEngine.formatMsToClock(target)}"
                                 }
                                 TouchGestureIntent.BRIGHTNESS -> {
                                     when (playerPrefs.leftSwipeAction) {
@@ -1097,33 +1330,34 @@ private fun PlayerTabScreen(
                     val view = LayoutInflater.from(ctx).inflate(R.layout.pinshot_player_view, null) as PlayerView
                     view.player = player
                     playerController.applyAspectMode(view, playerPrefs.aspectMode)
+                    playerController.applyVideoEnhanceEffect(view.videoSurfaceView, enhancePreset)
                     playerViewRef = view
                     view
                 },
                 update = { view ->
                     if (view.player !== player) view.player = player
-                    playerController.applyAspectMode(view, playerPrefs.aspectMode)
-                    playerController.applyVideoEnhanceEffect(view.videoSurfaceView, enhancePreset)
                 }
             )
 
-            // Floating Screen Lock Button (always accessible)
-            IconButton(
-                onClick = {
-                    screenLocked = !screenLocked
-                    hudText = if (screenLocked) "屏幕已防误触锁定（点击锁图标解锁）" else "屏幕已解锁"
-                },
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 8.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0x99020617))
-            ) {
-                Icon(
-                    if (screenLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                    contentDescription = if (screenLocked) "解锁屏幕" else "锁定屏幕防误触",
-                    tint = if (screenLocked) Color(0xFF38BDF8) else Color(0xCCFFFFFF)
-                )
+            // Floating Screen Lock Button (hidden in PiP)
+            if (!isInPipMode) {
+                IconButton(
+                    onClick = {
+                        screenLocked = !screenLocked
+                        hudText = if (screenLocked) "屏幕已防误触锁定（点击锁图标解锁）" else "屏幕已解锁"
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x99020617))
+                ) {
+                    Icon(
+                        if (screenLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                        contentDescription = if (screenLocked) "解锁屏幕" else "锁定屏幕防误触",
+                        tint = if (screenLocked) Color(0xFF38BDF8) else Color(0xCCFFFFFF)
+                    )
+                }
             }
 
             if (activeItem == null) {
@@ -1197,7 +1431,7 @@ private fun PlayerTabScreen(
                 }
             }
 
-            if (hudText.isNotEmpty()) {
+            if (hudText.isNotEmpty() && !isInPipMode) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1215,7 +1449,7 @@ private fun PlayerTabScreen(
             }
 
             // Play Queue Overlay
-            if (showQueueOverlay && !screenLocked) {
+            if (showQueueOverlay && !screenLocked && !isInPipMode) {
                 Card(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1269,16 +1503,15 @@ private fun PlayerTabScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (subtitleMode != "secondary") {
-                        val tokens = SubtitleStudyEngine.tokenizeSubtitleSentence(activeCue.primaryText)
                         FlowRow(horizontalArrangement = Arrangement.Center) {
-                            tokens.forEach { tok ->
+                            activeCueTokens.forEach { tok ->
                                 Text(
                                     text = tok.text,
                                     color = Color.White,
                                     fontSize = playerPrefs.subtitleFontSizeSp.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = customSubtitleFont ?: FontFamily.Default,
-                                    modifier = if (tok.clickable && !screenLocked) {
+                                    modifier = if (tok.clickable && !screenLocked && !isInPipMode) {
                                         Modifier.clickable {
                                             if (playerPrefs.pauseOnWordLookup) player.pause()
                                             if (playerPrefs.autoSpeakOnWordLookup) onSpeakWord(tok.normalizedWord)
@@ -1307,7 +1540,7 @@ private fun PlayerTabScreen(
 
             // Instant Offline Word Lookup Popover
             val hit = lookupHit
-            if (hit != null && !screenLocked) {
+            if (hit != null && !screenLocked && !isInPipMode) {
                 Card(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -1368,18 +1601,29 @@ private fun PlayerTabScreen(
             }
         }
 
-        // Bottom Controls (hidden when screenLocked)
-        if (!screenLocked) {
+        // Bottom Controls (hidden when screenLocked or in PiP)
+        if (!screenLocked && !isInPipMode) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xFF0F172A))
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
+                val sliderMax = durationMs.coerceAtLeast(1L).toFloat()
+                val shownMs = if (isScrubbing) scrubMs else currentMs
                 Slider(
-                    value = currentMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                    onValueChange = { player.seekTo(it.toLong()) },
-                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+                    value = shownMs.toFloat().coerceIn(0f, sliderMax),
+                    onValueChange = {
+                        isScrubbing = true
+                        scrubMs = it.toLong()
+                    },
+                    onValueChangeFinished = {
+                        val target = scrubMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
+                        isScrubbing = false
+                        currentMs = target
+                        if (durationMs > 0L) player.seekTo(target)
+                    },
+                    valueRange = 0f..sliderMax,
                     modifier = Modifier.height(28.dp)
                 )
                 Row(
@@ -1820,20 +2064,34 @@ private fun StudySettingsAndProTabScreen(
 
                 if (BuildConfig.IS_PLAY_STORE) {
                     // Google Play Payments Policy compliant UI (ONLY Google Play Billing + Restore + Terms)
-                    storeOffers.forEach { offer ->
-                        Button(
-                            onClick = { onPurchaseStoreProduct(offer.productId) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("${offer.title} · ${offer.formattedPrice}")
+                    if (storeOffers.isEmpty()) {
+                        Text(
+                            "正在向 Google Play 商店获取实时价格方案，请确认已登录 Google 账号...",
+                            fontSize = 11.5.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    } else {
+                        storeOffers.forEach { offer ->
+                            Button(
+                                onClick = { onPurchaseStoreProduct(offer.productId) },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val badge = if (offer.isSubscription && offer.hasFreeTrial) "（含免费试用）" else ""
+                                Text("${offer.title}$badge · ${offer.formattedPrice}")
+                            }
                         }
                     }
                     OutlinedButton(onClick = onRestorePurchases, modifier = Modifier.fillMaxWidth()) {
                         Text("恢复 Google Play 购买记录")
                     }
+                    val trialDisclosure = if (storeOffers.any { it.isSubscription && it.hasFreeTrial }) {
+                        "订阅说明：符合条件的新用户按年订阅可享免费试用，试用结束后自动按年续费；您可随时在 Google Play 商店 → 付款和订阅中取消；永久买断为一次性付费。"
+                    } else {
+                        "订阅说明：按年订阅将在到期前自动续费，您可随时在 Google Play 商店 → 付款和订阅中管理或取消；永久买断为一次性付费。"
+                    }
                     Text(
-                        "订阅说明：按年订阅含 7 天免费试用，试用结束后自动续费，您可随时在 Google Play 商店 → 付款和订阅中取消；永久买断为一次性付费。",
+                        trialDisclosure,
                         fontSize = 11.sp,
                         color = Color(0xFF94A3B8)
                     )
@@ -2117,9 +2375,55 @@ private fun copyTextToClipboard(context: Context, label: String, text: String) {
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
-private fun persistSources(prefs: android.content.SharedPreferences, list: List<MediaSourceConfig>) {
+private fun queryUriDisplayName(context: Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0)?.takeIf { it.isNotBlank() } else null
+        }
+    }.getOrNull()
+}
+
+private fun readBoundedUriText(context: Context, uri: Uri, maxBytes: Int): String {
+    val out = ByteArrayOutputStream()
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) error("字幕文件超过 ${maxBytes / 1024 / 1024} MB 限制")
+            out.write(buf, 0, n)
+        }
+    } ?: error("无法打开所选字幕文件")
+    return out.toString(Charsets.UTF_8.name())
+}
+
+private fun loadAndMigrateSecret(
+    prefs: android.content.SharedPreferences,
+    secretStore: SecureSecretStore,
+    key: String
+): String {
+    val encrypted = secretStore.getSecret(key)
+    if (encrypted.isNotEmpty()) return encrypted
+    val legacy = prefs.getString(key, "") ?: ""
+    if (legacy.isNotEmpty()) {
+        secretStore.putSecret(key, legacy)
+        prefs.edit().remove(key).apply()
+    }
+    return legacy
+}
+
+private fun persistSources(
+    prefs: android.content.SharedPreferences,
+    secretStore: SecureSecretStore,
+    list: List<MediaSourceConfig>
+) {
     val arr = JSONArray()
     list.forEach { s ->
+        // Store credentials exclusively in hardware-backed Android Keystore (never in plaintext JSON)
+        secretStore.putSecret("src_sec_${s.id}", s.secret)
+        secretStore.putSecret("src_tmdb_${s.id}", s.tmdbApiKey)
         arr.put(
             JSONObject().apply {
                 put("id", s.id)
@@ -2128,8 +2432,6 @@ private fun persistSources(prefs: android.content.SharedPreferences, list: List<
                 put("endpoint", s.endpoint)
                 put("rootPath", s.rootPath)
                 put("username", s.username)
-                put("secret", s.secret)
-                put("tmdbApiKey", s.tmdbApiKey)
                 put("itemCount", s.itemCount)
             }
         )
@@ -2137,26 +2439,43 @@ private fun persistSources(prefs: android.content.SharedPreferences, list: List<
     prefs.edit().putString("media_sources_json", arr.toString()).apply()
 }
 
-private fun loadSavedSources(prefs: android.content.SharedPreferences): List<MediaSourceConfig> {
+private fun loadSavedSources(
+    prefs: android.content.SharedPreferences,
+    secretStore: SecureSecretStore
+): List<MediaSourceConfig> {
     val raw = prefs.getString("media_sources_json", "") ?: ""
     if (raw.isBlank()) return emptyList()
-    return runCatching {
+    var needsMigrationRewrite = false
+    val loaded = runCatching {
         val arr = JSONArray(raw)
         (0 until arr.length()).mapNotNull { idx ->
             val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id")
+            if (id.isBlank()) return@mapNotNull null
+            val legacySecret = o.optString("secret", "")
+            val legacyTmdb = o.optString("tmdbApiKey", "")
+            if (legacySecret.isNotEmpty() || legacyTmdb.isNotEmpty()) {
+                needsMigrationRewrite = true
+            }
+            val sec = secretStore.getSecret("src_sec_$id").ifEmpty { legacySecret }
+            val tmdb = secretStore.getSecret("src_tmdb_$id").ifEmpty { legacyTmdb }
             MediaSourceConfig(
-                id = o.optString("id"),
+                id = id,
                 name = o.optString("name"),
                 kind = runCatching { MediaSourceKind.valueOf(o.optString("kind")) }.getOrDefault(MediaSourceKind.WEB_DAV),
                 endpoint = o.optString("endpoint"),
                 rootPath = o.optString("rootPath", "/"),
                 username = o.optString("username", ""),
-                secret = o.optString("secret", ""),
-                tmdbApiKey = o.optString("tmdbApiKey", ""),
+                secret = sec,
+                tmdbApiKey = tmdb,
                 itemCount = o.optInt("itemCount", 0)
             )
         }
     }.getOrDefault(emptyList())
+    if (needsMigrationRewrite) {
+        persistSources(prefs, secretStore, loaded)
+    }
+    return loaded
 }
 
 private fun persistVocab(prefs: android.content.SharedPreferences, list: List<VocabCardItem>) {

@@ -43,7 +43,12 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     let avPlayerLayer = AVPlayerLayer()
     private var pipController: AVPictureInPictureController?
     private let speechSynthesizer = AVSpeechSynthesizer()
-    private var timer: Timer?
+    private var avTimeObserver: Any?
+    private var vlcTimer: Timer?
+    private var activeSecurityScopedURL: URL?
+    private var audioSessionConfigured = false
+    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private var lastPublishedDurationMs: Int64 = 0
     var onTrackEnded: (() -> Void)?
     var onRemoteNext: (() -> Void)?
     var onRemotePrev: (() -> Void)?
@@ -56,29 +61,50 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         super.init()
         avPlayerLayer.player = avPlayer
         avPlayerLayer.videoGravity = .resizeAspect
-        configureAudioSession()
         configureRemoteCommands()
         if AVPictureInPictureController.isPictureInPictureSupported() {
             pipController = AVPictureInPictureController(playerLayer: avPlayerLayer)
         }
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(handleAvItemEnded),
+            selector: #selector(handleAvItemEnded(_:)),
             name: .AVPlayerItemDidPlayToEndTime,
             object: nil
         )
-        startPollingTimer()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: nil
+        )
+        installAvTimeObserver()
     }
 
     deinit {
-        timer?.invalidate()
+        vlcTimer?.invalidate()
+        if let obs = avTimeObserver {
+            avPlayer.removeTimeObserver(obs)
+        }
+        for (cmd, token) in remoteTargets {
+            cmd.removeTarget(token)
+        }
+        activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
         NotificationCenter.default.removeObserver(self)
     }
 
-    private func configureAudioSession() {
+    private func ensureAudioSessionActive() {
+        let session = AVAudioSession.sharedInstance()
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
+            if !audioSessionConfigured {
+                try session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay, .allowBluetoothA2DP])
+                audioSessionConfigured = true
+            }
             try session.setActive(true)
         } catch {
             // Best-effort audio session activation
@@ -87,33 +113,32 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
 
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        func bind(_ cmd: MPRemoteCommand, _ handler: @escaping (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus) {
+            cmd.isEnabled = true
+            let tok = cmd.addTarget(handler: handler)
+            remoteTargets.append((cmd, tok))
+        }
+        bind(center.playCommand) { [weak self] _ in
             Task { @MainActor in self?.play() }
             return .success
         }
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        bind(center.pauseCommand) { [weak self] _ in
             Task { @MainActor in self?.pause() }
             return .success
         }
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        bind(center.togglePlayPauseCommand) { [weak self] _ in
             Task { @MainActor in self?.togglePlayPause() }
             return .success
         }
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        bind(center.nextTrackCommand) { [weak self] _ in
             Task { @MainActor in self?.onRemoteNext?() }
             return .success
         }
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        bind(center.previousTrackCommand) { [weak self] _ in
             Task { @MainActor in self?.onRemotePrev?() }
             return .success
         }
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        bind(center.changePlaybackPositionCommand) { [weak self] event in
             if let posEvent = event as? MPChangePlaybackPositionCommandEvent {
                 Task { @MainActor in self?.seek(toMs: Int64(posEvent.positionTime * 1000.0)) }
                 return .success
@@ -122,43 +147,117 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         }
     }
 
-    @objc private func handleAvItemEnded() {
+    @objc private func handleAvItemEnded(_ note: Notification) {
+        let finishedId = (note.object as? AnyObject).map(ObjectIdentifier.init)
         Task { @MainActor in
-            self.isPlaying = false
+            let currentId = self.avPlayer.currentItem.map(ObjectIdentifier.init)
+            guard finishedId == nil || finishedId == currentId else { return }
+            if self.isPlaying { self.isPlaying = false }
+            self.updateNowPlayingInfo()
             self.onTrackEnded?()
         }
     }
 
-    private func startPollingTimer() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollPlaybackState()
+    @objc private func handleAudioInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+        if type == .began {
+            Task { @MainActor in self.pause() }
+        } else if type == .ended {
+            let optRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            if AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+                Task { @MainActor in self.play() }
             }
         }
     }
 
-    private func pollPlaybackState() {
-        switch activeEngine {
-        case .avPlayer:
-            let cur = CMTimeGetSeconds(avPlayer.currentTime())
-            let dur = CMTimeGetSeconds(avPlayer.currentItem?.duration ?? .zero)
-            if cur.isFinite && cur >= 0 { currentMs = Int64(cur * 1000.0) }
-            if dur.isFinite && dur > 0 { durationMs = Int64(dur * 1000.0) }
-            isPlaying = avPlayer.rate > 0
-        case .vlcKit:
-            #if canImport(MobileVLCKit)
-            let cur = Int64(vlcPlayer.time.intValue)
-            let dur = Int64(vlcPlayer.media?.length.intValue ?? 0)
-            if cur >= 0 { currentMs = cur }
-            if dur > 0 { durationMs = dur }
-            isPlaying = vlcPlayer.isPlaying
-            #endif
+    @objc private func handleAudioRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+              reason == .oldDeviceUnavailable else { return }
+        Task { @MainActor in self.pause() }
+    }
+
+    private func installAvTimeObserver() {
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        avTimeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self, self.activeEngine == .avPlayer else { return }
+                let cur = CMTimeGetSeconds(time)
+                if cur.isFinite && cur >= 0 {
+                    let ms = Int64(cur * 1000.0)
+                    if self.currentMs != ms { self.currentMs = ms }
+                }
+                let dur = CMTimeGetSeconds(self.avPlayer.currentItem?.duration ?? .zero)
+                if dur.isFinite && dur > 0 {
+                    let durMs = Int64(dur * 1000.0)
+                    if self.durationMs != durMs {
+                        self.durationMs = durMs
+                        if self.lastPublishedDurationMs != durMs {
+                            self.lastPublishedDurationMs = durMs
+                            self.updateNowPlayingInfo()
+                        }
+                    }
+                }
+                let playing = self.avPlayer.rate > 0
+                if self.isPlaying != playing {
+                    self.isPlaying = playing
+                    self.updateNowPlayingInfo()
+                }
+            }
         }
-        updateNowPlayingInfo()
+    }
+
+    private func startVlcTimerIfNeeded() {
+        guard activeEngine == .vlcKit else { return }
+        vlcTimer?.invalidate()
+        vlcTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollVlcState()
+            }
+        }
+    }
+
+    private func stopVlcTimer() {
+        vlcTimer?.invalidate()
+        vlcTimer = nil
+    }
+
+    private func pollVlcState() {
+        guard activeEngine == .vlcKit else {
+            stopVlcTimer()
+            return
+        }
+        #if canImport(MobileVLCKit)
+        let cur = Int64(vlcPlayer.time.intValue)
+        let dur = Int64(vlcPlayer.media?.length.intValue ?? 0)
+        if cur >= 0 && currentMs != cur { currentMs = cur }
+        if dur > 0 && durationMs != dur {
+            durationMs = dur
+            if lastPublishedDurationMs != dur {
+                lastPublishedDurationMs = dur
+                updateNowPlayingInfo()
+            }
+        }
+        let playing = vlcPlayer.isPlaying
+        if isPlaying != playing {
+            isPlaying = playing
+            updateNowPlayingInfo()
+            if !playing && cur > 0 && dur > 0 && cur >= dur - 600 {
+                stopVlcTimer()
+                onTrackEnded?()
+            }
+        }
+        #endif
     }
 
     private func updateNowPlayingInfo() {
-        guard let item = activeItem else { return }
+        guard let item = activeItem else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
         let info: [String: Any] = [
             MPMediaItemPropertyTitle: item.title,
             MPMediaItemPropertyArtist: "瞬贴 PinShot",
@@ -170,9 +269,16 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    func playItem(_ item: MediaPosterItem, startMs: Int64 = 0, aspect: VideoAspectMode = .fit) {
+    func playItem(_ item: MediaPosterItem, securityScopedURL: URL? = nil, startMs: Int64 = 0, aspect: VideoAspectMode = .fit) {
         stopAll()
+        if let scoped = securityScopedURL, scoped.startAccessingSecurityScopedResource() {
+            activeSecurityScopedURL = scoped
+        }
+        ensureAudioSessionActive()
         activeItem = item
+        currentMs = max(0, startMs)
+        durationMs = 1
+        lastPublishedDurationMs = 0
         applyAspect(aspect)
 
         let url: URL? = item.playURL.hasPrefix("/") ? URL(fileURLWithPath: item.playURL) : URL(string: item.playURL)
@@ -198,12 +304,22 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             }
             vlcPlayer.rate = Float(playbackSpeed)
             isPlaying = true
+            startVlcTimerIfNeeded()
             #endif
         } else {
             activeEngine = .avPlayer
             var headers: [String: String] = [:]
-            if !item.authHeader.isEmpty {
-                headers["Authorization"] = item.authHeader
+            let cleanAuth = item.authHeader
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if !cleanAuth.isEmpty {
+                if cleanAuth.lowercased().hasPrefix("x-emby-token:") {
+                    let token = String(cleanAuth.dropFirst("x-emby-token:".count)).trimmingCharacters(in: .whitespaces)
+                    if !token.isEmpty { headers["X-Emby-Token"] = token }
+                } else {
+                    headers["Authorization"] = cleanAuth
+                }
             }
             let asset = AVURLAsset(url: mediaURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let playerItem = AVPlayerItem(asset: asset)
@@ -218,15 +334,24 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     }
 
     func stopAll() {
+        stopVlcTimer()
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
         #if canImport(MobileVLCKit)
         vlcPlayer.stop()
         #endif
+        activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeSecurityScopedURL = nil
+        activeItem = nil
         isPlaying = false
+        currentMs = 0
+        durationMs = 1
+        lastPublishedDurationMs = 0
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
     func play() {
+        ensureAudioSessionActive()
         switch activeEngine {
         case .avPlayer:
             avPlayer.playImmediately(atRate: Float(playbackSpeed))
@@ -234,9 +359,11 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             #if canImport(MobileVLCKit)
             vlcPlayer.play()
             vlcPlayer.rate = Float(playbackSpeed)
+            startVlcTimerIfNeeded()
             #endif
         }
         isPlaying = true
+        updateNowPlayingInfo()
     }
 
     func pause() {
@@ -246,9 +373,11 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         case .vlcKit:
             #if canImport(MobileVLCKit)
             vlcPlayer.pause()
+            stopVlcTimer()
             #endif
         }
         isPlaying = false
+        updateNowPlayingInfo()
     }
 
     func togglePlayPause() {
@@ -256,7 +385,8 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     }
 
     func seek(toMs targetMs: Int64) {
-        let clamped = max(0, min(max(durationMs, targetMs), targetMs))
+        let upper = max(0, durationMs)
+        let clamped = upper > 1 ? max(0, min(upper, targetMs)) : max(0, targetMs)
         currentMs = clamped
         switch activeEngine {
         case .avPlayer:
@@ -266,6 +396,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             vlcPlayer.time = VLCTime(int: Int32(min(clamped, Int64(Int32.max))))
             #endif
         }
+        updateNowPlayingInfo()
     }
 
     func stepFrame(delta: Int) -> Int64 {
@@ -286,6 +417,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             vlcPlayer.rate = Float(clamped)
             #endif
         }
+        updateNowPlayingInfo()
     }
 
     func setVolumePercent(_ pct: Int, maxPct: Int = 200) {
@@ -363,10 +495,18 @@ struct VideoSurfaceRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: HostView, context: Context) {
-        controller.avPlayerLayer.isHidden = (controller.activeEngine != .avPlayer)
-        controller.avPlayerLayer.frame = uiView.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let shouldHideAv = (controller.activeEngine != .avPlayer)
+        if controller.avPlayerLayer.isHidden != shouldHideAv {
+            controller.avPlayerLayer.isHidden = shouldHideAv
+        }
+        if controller.avPlayerLayer.frame != uiView.bounds {
+            controller.avPlayerLayer.frame = uiView.bounds
+        }
+        CATransaction.commit()
         #if canImport(MobileVLCKit)
-        if controller.activeEngine == .vlcKit {
+        if controller.activeEngine == .vlcKit, (controller.vlcPlayer.drawable as? UIView) !== uiView {
             controller.vlcPlayer.drawable = uiView
         }
         #endif

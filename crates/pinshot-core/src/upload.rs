@@ -347,6 +347,18 @@ pub fn is_pinshot_managed_cache_filename(name: &str) -> bool {
     const EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mp3"];
 
     let lower = name.trim().to_ascii_lowercase();
+    // Whisper temporary chunk files (e.g. `wh_<uuid>.wav`, `wh_<uuid>.wh_out.json`, `wh_<uuid>.wh_out.srt`)
+    if lower.starts_with("wh_") {
+        for wh_ext in [".wav", ".wh_out.json", ".wh_out.srt"] {
+            if let Some(stem) = lower.strip_suffix(wh_ext) {
+                let tail = &stem[3..];
+                return tail.len() >= 8
+                    && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            }
+        }
+        return false;
+    }
+
     let Some(matched_ext) = EXTS.iter().find(|ext| lower.ends_with(*ext)) else {
         return false;
     };

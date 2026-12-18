@@ -581,11 +581,26 @@ fn decode_xml_entities(raw: &str) -> String {
         .replace("&#39;", "'")
 }
 
+fn find_xml_open_tag(lower: &str, open: &str, from: usize) -> Option<usize> {
+    let mut cursor = from;
+    while let Some(rel) = lower[cursor..].find(open) {
+        let pos = cursor + rel;
+        let next_idx = pos + open.len();
+        if let Some(&b) = lower.as_bytes().get(next_idx) {
+            if b == b'>' || b == b'/' || b.is_ascii_whitespace() {
+                return Some(pos);
+            }
+        }
+        cursor = next_idx;
+    }
+    None
+}
+
 fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+    let open = format!("<{}", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
     let lower = xml.to_ascii_lowercase();
-    let start_pos = lower.find(&open)?;
+    let start_pos = find_xml_open_tag(&lower, &open, 0)?;
     let after_open = &xml[start_pos + open.len()..];
     let gt_rel = after_open.find('>')?;
     let content_start = start_pos + open.len() + gt_rel + 1;
@@ -604,13 +619,12 @@ fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 fn extract_all_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
+    let open = format!("<{}", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
     let lower = xml.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find(&open) {
-        let start_pos = cursor + rel;
+    while let Some(start_pos) = find_xml_open_tag(&lower, &open, cursor) {
         let after_open = &xml[start_pos + open.len()..];
         let Some(gt_rel) = after_open.find('>') else {
             break;

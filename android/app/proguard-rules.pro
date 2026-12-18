@@ -10,8 +10,11 @@
 -keep class com.android.vending.billing.** { *; }
 -keep class com.android.billingclient.api.** { *; }
 
-# Keep jcifs-ng SMB2/SMB3 reflection providers
+# Keep jcifs-ng SMB2/SMB3 & BouncyCastle NTLMv2 crypto providers discovered via reflection
 -keep class jcifs.** { *; }
+-keep class org.bouncycastle.jcajce.** { *; }
+-keep class org.bouncycastle.jce.provider.** { *; }
+-keep class org.bouncycastle.crypto.digests.** { *; }
 -dontwarn jcifs.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.slf4j.**

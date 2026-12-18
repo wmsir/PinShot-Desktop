@@ -91,11 +91,16 @@
         return;
       }
       const combo = normalizeKeyboardEventCombo(e);
+      // Clear any conflicting action bound to the exact same shortcut combo
+      const nextBindings = { ...prefs.keybindings };
+      for (const act of Object.keys(nextBindings) as PlayerShortcutAction[]) {
+        if (act !== recordingAction && nextBindings[act]?.toLowerCase() === combo.toLowerCase()) {
+          nextBindings[act] = '';
+        }
+      }
+      nextBindings[recordingAction] = combo;
       patch({
-        keybindings: {
-          ...prefs.keybindings,
-          [recordingAction]: combo,
-        },
+        keybindings: nextBindings,
       });
       recordingAction = null;
       return;

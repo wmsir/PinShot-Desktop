@@ -74,8 +74,19 @@ public enum MediaFormatCatalog {
         "mp4", "m4v", "mov", "m3u8", "mp3", "aac", "m4a", "m4b", "wav", "aif", "aiff", "alac", "flac", "caf"
     ]
 
+    private static let hdrDvRegex = try? NSRegularExpression(pattern: #"(^|[.\s_\-\[])(DV|DOVI|DOLBY[.\s_-]?VISION)($|[.\s_\-\]])"#)
+    private static let sxeRegex = try? NSRegularExpression(pattern: #"\bS(\d{1,2})[.\s_-]?E(\d{1,3})\b"#, options: [.caseInsensitive])
+    private static let cnEpRegex = try? NSRegularExpression(pattern: #"第\s*(\d{1,3})\s*[集话期课讲]"#)
+    private static let yearRegex = try? NSRegularExpression(pattern: #"(?:^|[.\s_\-(\[])((19|20)\d{2})(?:$|[.\s_\-)\]])"#)
+    private static let bracketsRegex = try? NSRegularExpression(pattern: #"\[[^\]]*\]|\([^)]*\)"#)
+    private static let dotsUnderscoresRegex = try? NSRegularExpression(pattern: #"[._]+"#)
+    private static let whitespaceRegex = try? NSRegularExpression(pattern: #"\s+"#)
+    private static let courseRegex = try? NSRegularExpression(pattern: #"(course|lecture|lesson|mit|stanford|cs\d+|ielts|toefl|english|教程|网课|精听|公开课)"#, options: [.caseInsensitive])
+    private static let genreRegex = try? NSRegularExpression(pattern: #"<genre(?:\s[^>]*)?>(.*?)</genre>"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+
     public static func extractFileName(_ pathOrURL: String) -> String {
-        let stripped = pathOrURL.split(separator: "?").first.map(String.init) ?? pathOrURL
+        let noQuery = pathOrURL.split(separator: "?").first.map(String.init) ?? pathOrURL
+        let stripped = noQuery.split(separator: "#").first.map(String.init) ?? noQuery
         let normalized = stripped.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if let idx = normalized.lastIndex(of: "/") {
             return String(normalized[normalized.index(after: idx)...])
@@ -129,7 +140,7 @@ public enum MediaFormatCatalog {
         }()
 
         let hdrTag: String = {
-            if upper.range(of: #"(^|[.\s_\-\[])(DV|DOVI|DOLBY[.\s_-]?VISION)($|[.\s_\-\]])"#, options: .regularExpression) != nil {
+            if let re = hdrDvRegex, re.firstMatch(in: upper, range: NSRange(upper.startIndex..<upper.endIndex, in: upper)) != nil {
                 return "Dolby Vision"
             }
             if upper.contains("HDR10+") { return "HDR10+" }
@@ -149,33 +160,32 @@ public enum MediaFormatCatalog {
         var episode: Int?
         var cutIndex = stem.endIndex
 
-        if let m = firstMatch(#"(?i)\bS(\d{1,2})[.\s_-]?E(\d{1,3})\b"#, in: stem), m.groups.count >= 3 {
+        if let m = firstMatch(sxeRegex, in: stem), m.groups.count >= 3 {
             season = Int(m.groups[1])
             episode = Int(m.groups[2])
             cutIndex = min(cutIndex, m.range.lowerBound)
-        } else if let m = firstMatch(#"第\s*(\d{1,3})\s*[集话期课讲]"#, in: stem), m.groups.count >= 2 {
+        } else if let m = firstMatch(cnEpRegex, in: stem), m.groups.count >= 2 {
             season = 1
             episode = Int(m.groups[1])
             cutIndex = min(cutIndex, m.range.lowerBound)
         }
 
         var year: Int?
-        if let m = firstMatch(#"(?:^|[.\s_\-(\[])((19|20)\d{2})(?:$|[.\s_\-)\]])"#, in: stem), m.groups.count >= 2 {
+        if let m = firstMatch(yearRegex, in: stem), m.groups.count >= 2 {
             year = Int(m.groups[1])
             cutIndex = min(cutIndex, m.range.lowerBound)
         }
 
         var clean = cutIndex > stem.startIndex ? String(stem[..<cutIndex]) : stem
-        clean = clean
-            .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"[._]+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        clean = replaceAll(bracketsRegex, in: clean, with: " ")
+        clean = replaceAll(dotsUnderscoresRegex, in: clean, with: " ")
+        clean = replaceAll(whitespaceRegex, in: clean, with: " ")
             .trimmingCharacters(in: CharacterSet(charactersIn: " -_"))
         if clean.isEmpty {
-            clean = stem.replacingOccurrences(of: #"[._]+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+            clean = replaceAll(dotsUnderscoresRegex, in: stem, with: " ").trimmingCharacters(in: .whitespaces)
         }
 
-        let isCourse = stem.range(of: #"(?i)(course|lecture|lesson|mit|stanford|cs\d+|ielts|toefl|english|教程|网课|精听|公开课)"#, options: .regularExpression) != nil
+        let isCourse = courseRegex?.firstMatch(in: stem, range: NSRange(stem.startIndex..<stem.endIndex, in: stem)) != nil
         let mediaType: ScrapedMediaType = {
             if kind == .audio { return .music }
             if isCourse { return .course }
@@ -198,18 +208,20 @@ public enum MediaFormatCatalog {
 
     public static func parseNfoXml(_ xml: String) -> ParsedNfoMetadata {
         func tag(_ name: String) -> String {
-            let pattern = "<\(name)[^>]*>(.*?)</\(name)>"
-            guard let m = firstMatch(pattern, in: xml, dotMatchesNewlines: true), m.groups.count >= 2 else { return "" }
+            let pattern = "<\(name)(?:\\s[^>]*)?>(.*?)</\(name)>"
+            guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+                  let m = firstMatch(re, in: xml), m.groups.count >= 2 else { return "" }
             return m.groups[1].trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let genres = allMatches(#"<genre[^>]*>(.*?)</genre>"#, in: xml)
+        let genres = allMatches(genreRegex, in: xml)
             .compactMap { $0.groups.count >= 2 ? $0.groups[1].trimmingCharacters(in: .whitespacesAndNewlines) : nil }
             .filter { !$0.isEmpty }
         let tmdb = tag("tmdbid")
+        let ratingVal = Double(tag("rating")).flatMap { $0.isFinite ? $0 : nil }
         return ParsedNfoMetadata(
             title: tag("title"),
             year: Int(tag("year")),
-            rating: Double(tag("rating")),
+            rating: ratingVal,
             plot: tag("plot").isEmpty ? tag("outline") : tag("plot"),
             genres: genres,
             tmdbId: tmdb
@@ -262,14 +274,18 @@ public enum MediaFormatCatalog {
         let groups: [String]
     }
 
-    private static func firstMatch(_ pattern: String, in text: String, dotMatchesNewlines: Bool = false) -> RegexMatch? {
-        allMatches(pattern, in: text, dotMatchesNewlines: dotMatchesNewlines).first
+    private static func replaceAll(_ re: NSRegularExpression?, in text: String, with template: String) -> String {
+        guard let re else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return re.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }
 
-    private static func allMatches(_ pattern: String, in text: String, dotMatchesNewlines: Bool = false) -> [RegexMatch] {
-        var opts: NSRegularExpression.Options = [.caseInsensitive]
-        if dotMatchesNewlines { opts.insert(.dotMatchesLineSeparators) }
-        guard let re = try? NSRegularExpression(pattern: pattern, options: opts) else { return [] }
+    private static func firstMatch(_ re: NSRegularExpression?, in text: String) -> RegexMatch? {
+        allMatches(re, in: text).first
+    }
+
+    private static func allMatches(_ re: NSRegularExpression?, in text: String) -> [RegexMatch] {
+        guard let re else { return [] }
         let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
         return re.matches(in: text, range: nsRange).compactMap { m in
             guard let fullRange = Range(m.range, in: text) else { return nil }

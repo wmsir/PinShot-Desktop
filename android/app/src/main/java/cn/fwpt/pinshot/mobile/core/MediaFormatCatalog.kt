@@ -84,6 +84,24 @@ object MediaFormatCatalog {
         "jpg", "jpeg", "png", "webp", "bmp"
     )
 
+    private val HDR_DV_REGEX = Regex("""(^|[.\s_\-\[])(DV|DOVI|DOLBY[.\s_-]?VISION)($|[.\s_\-\]])""")
+    private val SXE_REGEX = Regex("""(?i)\bS(\d{1,2})[.\s_-]?E(\d{1,3})\b""")
+    private val CN_EP_REGEX = Regex("""第\s*(\d{1,3})\s*[集话期课讲]""")
+    private val LEC_EP_REGEX = Regex("""(?i)\b(?:Lec|Lecture|Lesson|Ep|Episode|Part|Ch|Chapter)[.\s_-]?(\d{1,3})\b""")
+    private val YEAR_REGEX = Regex("""(?:^|[.\s_\-(\[])((19|20)\d{2})(?:$|[.\s_\-)\]])""")
+    private val BRACKETS_REGEX = Regex("""\[[^\]]*\]|\([^)]*\)""")
+    private val RELEASE_TAGS_REGEX = Regex("""(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|hevc|x265|x264|h265|h264|10bit|bluray|bdrip|web-?dl|webrip|remux|atmos|truehd|dts-?hd|aac|ddp5\.1|flac)\b""")
+    private val DOTS_UNDERSCORES_REGEX = Regex("""[._]+""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val COURSE_REGEX = Regex("""(?i)(course|lecture|lesson|mit|stanford|cs\d+|ielts|toefl|english|教程|网课|精听|公开课|第\d+[课讲])""")
+    private val GENRE_REGEX = Regex("""<genre(?:\s[^>]*)?>(.*?)</genre>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val TMDB_UNIQUE_ID_REGEX = Regex("""<uniqueid\b[^>]*type=["']tmdb["'][^>]*>([^<]+)</uniqueid>""", RegexOption.IGNORE_CASE)
+    private val NFO_TAG_REGEX_CACHE: Map<String, Regex> = listOf(
+        "title", "originaltitle", "year", "rating", "plot", "outline", "tmdbid", "imdbid", "season", "episode"
+    ).associateWith { name ->
+        Regex("""<$name(?:\s[^>]*)?>(.*?)</$name>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    }
+
     fun extractFileName(pathOrUri: String): String {
         val noQuery = pathOrUri.substringBefore('?').substringBefore('#')
         val norm = noQuery.replace('\\', '/')
@@ -145,7 +163,7 @@ object MediaFormatCatalog {
         }
 
         val hdrTag = when {
-            Regex("""(^|[.\s_\-\[])(DV|DOVI|DOLBY[.\s_-]?VISION)($|[.\s_\-\]])""").containsMatchIn(upper) -> "Dolby Vision"
+            HDR_DV_REGEX.containsMatchIn(upper) -> "Dolby Vision"
             "HDR10+" in upper -> "HDR10+"
             "HDR" in upper -> "HDR"
             else -> ""
@@ -163,9 +181,9 @@ object MediaFormatCatalog {
         var season: Int? = null
         var episode: Int? = null
 
-        val sxe = Regex("""(?i)\bS(\d{1,2})[.\s_-]?E(\d{1,3})\b""").find(stem)
-        val cnEp = Regex("""第\s*(\d{1,3})\s*[集话期课讲]""").find(stem)
-        val lecEp = Regex("""(?i)\b(?:Lec|Lecture|Lesson|Ep|Episode|Part|Ch|Chapter)[.\s_-]?(\d{1,3})\b""").find(stem)
+        val sxe = SXE_REGEX.find(stem)
+        val cnEp = CN_EP_REGEX.find(stem)
+        val lecEp = LEC_EP_REGEX.find(stem)
 
         when {
             sxe != null -> {
@@ -181,7 +199,7 @@ object MediaFormatCatalog {
             }
         }
 
-        val yearMatch = Regex("""(?:^|[.\s_\-(\[])((19|20)\d{2})(?:$|[.\s_\-)\]])""").find(stem)
+        val yearMatch = YEAR_REGEX.find(stem)
         val year = yearMatch?.groupValues?.get(1)?.toIntOrNull()
 
         var clean = stem
@@ -194,16 +212,16 @@ object MediaFormatCatalog {
             clean = clean.substring(0, cutPoints.min())
         }
         clean = clean
-            .replace(Regex("""\[[^\]]*\]|\([^)]*\)"""), " ")
-            .replace(Regex("""(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|hevc|x265|x264|h265|h264|10bit|bluray|bdrip|web-?dl|webrip|remux|atmos|truehd|dts-?hd|aac|ddp5\.1|flac)\b"""), " ")
-            .replace(Regex("""[._]+"""), " ")
-            .replace(Regex("""\s+"""), " ")
+            .replace(BRACKETS_REGEX, " ")
+            .replace(RELEASE_TAGS_REGEX, " ")
+            .replace(DOTS_UNDERSCORES_REGEX, " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim(' ', '-', '_')
         if (clean.isEmpty()) {
-            clean = stem.replace(Regex("""[._]+"""), " ").trim()
+            clean = stem.replace(DOTS_UNDERSCORES_REGEX, " ").trim()
         }
 
-        val isCourse = Regex("""(?i)(course|lecture|lesson|mit|stanford|cs\d+|ielts|toefl|english|教程|网课|精听|公开课|第\d+[课讲])""").containsMatchIn(stem)
+        val isCourse = COURSE_REGEX.containsMatchIn(stem)
         val mediaType = when {
             kind == MediaAssetKind.AUDIO -> ScrapedMediaType.MUSIC
             isCourse -> ScrapedMediaType.COURSE
@@ -226,7 +244,9 @@ object MediaFormatCatalog {
 
     fun parseNfoXml(xml: String): ParsedNfoMetadata {
         fun tag(name: String): String {
-            val m = Regex("""<$name[^>]*>(.*?)</$name>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(xml)
+            val regex = NFO_TAG_REGEX_CACHE[name]
+                ?: Regex("""<$name(?:\s[^>]*)?>(.*?)</$name>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            val m = regex.find(xml)
             return m?.groupValues?.get(1)?.trim()
                 ?.replace("&amp;", "&")
                 ?.replace("&lt;", "<")
@@ -236,7 +256,7 @@ object MediaFormatCatalog {
                 ?: ""
         }
 
-        val genres = Regex("""<genre[^>]*>(.*?)</genre>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val genres = GENRE_REGEX
             .findAll(xml)
             .map { it.groupValues[1].trim() }
             .filter { it.isNotEmpty() }
@@ -244,7 +264,7 @@ object MediaFormatCatalog {
             .toList()
 
         val tmdbId = tag("tmdbid").ifEmpty {
-            Regex("""<uniqueid[^>]*type=["']tmdb["'][^>]*>([^<]+)</uniqueid>""", RegexOption.IGNORE_CASE)
+            TMDB_UNIQUE_ID_REGEX
                 .find(xml)?.groupValues?.get(1)?.trim() ?: ""
         }
 
@@ -252,7 +272,7 @@ object MediaFormatCatalog {
             title = tag("title"),
             originalTitle = tag("originaltitle"),
             year = tag("year").toIntOrNull(),
-            rating = tag("rating").toDoubleOrNull(),
+            rating = tag("rating").toDoubleOrNull()?.takeIf { it.isFinite() },
             plot = tag("plot").ifEmpty { tag("outline") },
             genres = genres,
             tmdbId = tmdbId,

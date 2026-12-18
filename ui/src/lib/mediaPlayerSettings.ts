@@ -298,6 +298,19 @@ export function createDefaultMediaPlayerPreferences(): MediaPlayerPreferences {
   };
 }
 
+function sanitizeHexColor(raw: unknown, fallback: string): string {
+  if (typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.trim())) {
+    return raw.trim();
+  }
+  return fallback;
+}
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
   const defaults = createDefaultMediaPlayerPreferences();
   if (typeof window === 'undefined' || !window.localStorage) return defaults;
@@ -308,9 +321,25 @@ export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
     return {
       ...defaults,
       ...parsed,
+      seekShortSec: clampFinite(parsed.seekShortSec, 1, 60, defaults.seekShortSec),
+      seekLongSec: clampFinite(parsed.seekLongSec, 5, 300, defaults.seekLongSec),
+      seekFineSec: clampFinite(parsed.seekFineSec, 0.25, 10, defaults.seekFineSec),
+      holdBoostSpeed: clampFinite(parsed.holdBoostSpeed, 1.25, 4.0, defaults.holdBoostSpeed),
+      speedStep: clampFinite(parsed.speedStep, 0.05, 0.5, defaults.speedStep),
+      skipIntroSec: clampFinite(parsed.skipIntroSec, 0, 600, defaults.skipIntroSec),
+      skipOutroSec: clampFinite(parsed.skipOutroSec, 0, 600, defaults.skipOutroSec),
+      // Sleep timer is transient per session; never resume a ghost countdown on app restart.
+      sleepTimerMinutes: 0,
+      volumeStep: clampFinite(parsed.volumeStep, 1, 25, defaults.volumeStep),
+      maxVolumePercent: clampFinite(parsed.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
+      subtitleFontSizePx: clampFinite(parsed.subtitleFontSizePx, 12, 48, defaults.subtitleFontSizePx),
+      subtitleBgOpacity: clampFinite(parsed.subtitleBgOpacity, 0, 1, defaults.subtitleBgOpacity),
+      subtitleBottomMarginPx: clampFinite(parsed.subtitleBottomMarginPx, 0, 200, defaults.subtitleBottomMarginPx),
+      subtitlePrimaryColor: sanitizeHexColor(parsed.subtitlePrimaryColor, defaults.subtitlePrimaryColor),
+      subtitleSecondaryColor: sanitizeHexColor(parsed.subtitleSecondaryColor, defaults.subtitleSecondaryColor),
       customEqBands:
         Array.isArray(parsed.customEqBands) && parsed.customEqBands.length === 10
-          ? parsed.customEqBands.map((n) => Math.max(-12, Math.min(12, Number(n) || 0)))
+          ? parsed.customEqBands.map((n) => clampFinite(n, -12, 12, 0))
           : defaults.customEqBands,
       keybindings: {
         ...defaults.keybindings,
@@ -341,9 +370,24 @@ export function getEqGainsForPreferences(prefs: MediaPlayerPreferences): number[
   return preset ? [...preset.gainsDb] : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }
 
+const ALT_CODE_MAP: Record<string, string> = {
+  BracketLeft: '[',
+  BracketRight: ']',
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Equal: '=',
+  Minus: '-',
+  Backquote: '`',
+  Semicolon: ';',
+  Quote: "'",
+  Backslash: '\\',
+};
+
 /**
  * Normalizes a DOM KeyboardEvent into a canonical shortcut combo string
  * such as `Space`, `Ctrl+ArrowRight`, `Shift+S`, `Alt+[`, `,`, `.`, `F1`.
+ * Uses `e.code` when `e.altKey` is held so macOS Option dead-keys (`“`, `‘`, `¬`, `ç`) resolve reliably.
  */
 export function normalizeKeyboardEventCombo(e: {
   key: string;
@@ -360,6 +404,16 @@ export function normalizeKeyboardEventCombo(e: {
   let key = e.key;
   if (e.code === 'Space' || key === ' ') {
     key = 'Space';
+  } else if (e.altKey && e.code) {
+    if (e.code.startsWith('Key') && e.code.length === 4) {
+      key = e.code.slice(3).toUpperCase();
+    } else if (e.code.startsWith('Digit') && e.code.length === 6) {
+      key = e.code.slice(5);
+    } else if (ALT_CODE_MAP[e.code]) {
+      key = ALT_CODE_MAP[e.code];
+    } else if (key.length === 1) {
+      key = key.toUpperCase();
+    }
   } else if (key.length === 1) {
     if (key === '?' || key === '+' || key === '_' || key === '<' || key === '>') {
       if (key === '?') {

@@ -217,7 +217,24 @@ fn probe_whisper_help(bin: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return true,
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let out = child.wait_with_output().ok();
+                let combined = out
+                    .map(|o| {
+                        format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        )
+                        .to_ascii_lowercase()
+                    })
+                    .unwrap_or_default();
+                return combined.contains("whisper")
+                    || (combined.contains("--model") && combined.contains("--language"));
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -228,6 +245,28 @@ fn probe_whisper_help(bin: &Path, timeout: Duration) -> bool {
             }
             Err(_) => return false,
         }
+    }
+}
+
+struct TempFileCleanup(Vec<PathBuf>);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn sanitize_whisper_language(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "auto" {
+        return "auto".to_string();
+    }
+    if (2..=3).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
+        trimmed
+    } else {
+        "auto".to_string()
     }
 }
 
@@ -439,6 +478,48 @@ impl WhisperPluginManager {
         Ok(self.get_status())
     }
 
+    /// Fast binary/model lookup without scanning PATH or spawning `--help` subprocesses.
+    /// Verifies pinned `manifest.sha256` whenever a manifest digest is recorded.
+    pub fn resolve_configured_binary(&self) -> MediaResult<(PathBuf, Option<PathBuf>)> {
+        let manifest = self.read_manifest();
+        let binary_path = if !manifest.binary_path.is_empty() && Path::new(&manifest.binary_path).is_file() {
+            let bin = PathBuf::from(&manifest.binary_path);
+            if !manifest.sha256.is_empty() {
+                let actual = compute_file_sha256(&bin)?;
+                if !actual.eq_ignore_ascii_case(&manifest.sha256) {
+                    return Err(MediaError::Plugin(
+                        "本地 Whisper 可执行文件 SHA-256 校验与已登记记录不一致，请重新校验绑定".to_string(),
+                    ));
+                }
+            }
+            Some(bin)
+        } else if self.plugin_binary_path().is_file() {
+            Some(self.plugin_binary_path())
+        } else {
+            detect_system_whisper_candidates()
+                .into_iter()
+                .next()
+                .map(|c| PathBuf::from(c.path))
+        }
+        .ok_or_else(|| {
+            MediaError::Plugin(
+                "尚未检测到本地 Whisper 引擎（whisper-cli），请在「影音 → AI 字幕扩展中心」指定或安装 whisper-cli".to_string(),
+            )
+        })?;
+
+        let active_model = self
+            .model_file_path(&manifest.active_model_id)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                canonical_whisper_models()
+                    .into_iter()
+                    .map(|m| self.models_dir.join(m.filename))
+                    .find(|p| fs::metadata(p).map(|m| m.is_file() && m.len() >= 1024 * 1024).unwrap_or(false))
+            });
+
+        Ok((binary_path, active_model))
+    }
+
     /// Extracts a 16kHz Mono PCM WAV audio window from any local or remote media input via FFmpeg.
     pub fn extract_pcm16k_wav_chunk(
         ffmpeg_bin: &Path,
@@ -448,10 +529,19 @@ impl WhisperPluginManager {
         wav_output: &Path,
         extra_headers: Option<&str>,
     ) -> MediaResult<bool> {
+        let lower_in = source_input.trim().to_ascii_lowercase();
+        let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
+            "http,https,tcp,tls"
+        } else {
+            "file,pipe"
+        };
         let mut cmd = Command::new(ffmpeg_bin);
         configure_hidden_command(&mut cmd);
-        cmd.arg("-y").arg("-loglevel").arg("error");
-        if let Some(hdrs) = extra_headers.filter(|h| !h.trim().is_empty()) {
+        cmd.args(["-y", "-loglevel", "error", "-protocol_whitelist", proto_wl]);
+        if let Some(hdrs) = extra_headers
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.contains('\0') && !h.trim_end_matches(['\r', '\n']).contains(['\r', '\n']))
+        {
             cmd.arg("-headers").arg(hdrs);
         }
         cmd.args([
@@ -492,22 +582,11 @@ impl WhisperPluginManager {
         language: &str,
         model_id_override: Option<&str>,
     ) -> MediaResult<Vec<BilingualSubtitleCue>> {
-        let status = self.get_status();
-        if !status.binary_installed || status.binary_path.is_empty() {
-            return Err(MediaError::Plugin(
-                "尚未检测到本地 Whisper 引擎（whisper-cli），请在「影音 → AI 字幕扩展中心」指定或安装 whisper-cli".to_string(),
-            ));
-        }
+        let (binary_path, default_model) = self.resolve_configured_binary()?;
         let model_path = model_id_override
             .and_then(|id| self.model_file_path(id))
             .filter(|p| p.is_file())
-            .or_else(|| {
-                if !status.active_model_path.is_empty() && Path::new(&status.active_model_path).is_file() {
-                    Some(PathBuf::from(&status.active_model_path))
-                } else {
-                    None
-                }
-            })
+            .or(default_model)
             .ok_or_else(|| {
                 MediaError::Plugin(
                     "尚未下载 Whisper 离线语音模型，请先在「AI 字幕扩展中心」一键下载 Tiny / Base / Small 模型".to_string(),
@@ -517,20 +596,17 @@ impl WhisperPluginManager {
         let out_base = wav_path.with_extension("wh_out");
         let json_out = PathBuf::from(format!("{}.json", out_base.display()));
         let srt_out = PathBuf::from(format!("{}.srt", out_base.display()));
-        let lang = if language.trim().is_empty() {
-            "auto"
-        } else {
-            language.trim()
-        };
+        let _cleanup = TempFileCleanup(vec![json_out.clone(), srt_out.clone()]);
+        let lang = sanitize_whisper_language(language);
 
-        let mut cmd = Command::new(&status.binary_path);
+        let mut cmd = Command::new(&binary_path);
         configure_hidden_command(&mut cmd);
         cmd.arg("-m")
             .arg(&model_path)
             .arg("-f")
             .arg(wav_path)
             .arg("-l")
-            .arg(lang)
+            .arg(&lang)
             .arg("-oj")
             .arg("-osrt")
             .arg("-of")
@@ -559,8 +635,6 @@ impl WhisperPluginManager {
             Vec::new()
         };
 
-        let _ = fs::remove_file(&json_out);
-        let _ = fs::remove_file(&srt_out);
         Ok(cues)
     }
 }

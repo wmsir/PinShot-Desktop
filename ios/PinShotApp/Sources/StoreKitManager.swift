@@ -11,6 +11,7 @@ final class StoreKitManager: ObservableObject {
 
     @Published private(set) var products: [Product] = []
     @Published private(set) var isProUnlocked: Bool = false
+    @Published private(set) var isEligibleForIntroOffer: Bool = false
     @Published private(set) var activeTierLabel: String = "免费版"
     @Published var statusMessage: String = ""
     @Published var isBusy: Bool = false
@@ -27,9 +28,12 @@ final class StoreKitManager: ObservableObject {
                 }
             }
         }
-        Task {
-            await loadProducts()
-            await refreshEntitlements()
+        // Check local StoreKit entitlement immediately so offline Pro users unlock without waiting on product fetch
+        Task { [weak self] in
+            await self?.refreshEntitlements()
+        }
+        Task { [weak self] in
+            await self?.loadProducts()
         }
     }
 
@@ -44,7 +48,19 @@ final class StoreKitManager: ObservableObject {
     func loadProducts() async {
         do {
             let loaded = try await Product.products(for: Self.allProductIDs)
-            products = loaded.sorted { a, _ in a.id == Self.productIDLifetime }
+            // Strict weak ordering: lifetime first, then lexicographical by id
+            products = loaded.sorted { a, b in
+                let ra = a.id == Self.productIDLifetime ? 0 : 1
+                let rb = b.id == Self.productIDLifetime ? 0 : 1
+                return ra == rb ? a.id < b.id : ra < rb
+            }
+            if let yearly = products.first(where: { $0.id == Self.productIDYearly }),
+               let sub = yearly.subscription,
+               sub.introductoryOffer != nil {
+                isEligibleForIntroOffer = await sub.isEligibleForIntroOffer
+            } else {
+                isEligibleForIntroOffer = false
+            }
         } catch {
             statusMessage = "加载 App Store 商品信息失败，请检查网络连接"
         }
@@ -92,8 +108,12 @@ final class StoreKitManager: ObservableObject {
     func refreshEntitlements() async {
         var unlocked = false
         var label = "免费版"
+        let now = Date()
         for await result in Transaction.currentEntitlements {
-            if case .verified(let tx) = result, tx.revocationDate == nil {
+            if case .verified(let tx) = result,
+               tx.revocationDate == nil,
+               !tx.isUpgraded,
+               (tx.expirationDate == nil || tx.expirationDate! > now) {
                 if tx.productID == Self.productIDLifetime {
                     unlocked = true
                     label = "Pro 永久买断版"

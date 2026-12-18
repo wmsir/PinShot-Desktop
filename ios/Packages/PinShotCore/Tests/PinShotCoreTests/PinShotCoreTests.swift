@@ -62,5 +62,29 @@ final class PinShotCoreTests: XCTestCase {
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries[0].name, "Arrival.2016.mkv")
         XCTAssertEqual(entries[0].assetKind, .video)
+
+        // Security & performance hardening tests
+        XCTAssertEqual(MediaSourceScraper.normalizeSmbURL("smb://host/share/%2e%2e/secret"), "")
+        let xxeXml = #"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><D:multistatus xmlns:D="DAV:"><D:response><D:href>/&xxe;</D:href></D:response></D:multistatus>"#
+        XCTAssertTrue(MediaSourceScraper.parseWebDavPropfindXML(xxeXml, rootPath: "/").isEmpty)
+
+        let embyStream = MediaSourceScraper.buildEmbyStreamURL(baseEndpoint: "http://nas:8096", itemId: "abc123", isAudio: false, apiKey: "secret")
+        XCTAssertTrue(embyStream.contains("/Videos/abc123/stream"))
+        XCTAssertFalse(embyStream.contains("api_key="))
+        XCTAssertEqual(MediaSourceScraper.buildEmbyStreamURL(baseEndpoint: "http://nas:8096", itemId: "../etc", isAudio: false), "")
+
+        let embyData = Data(#"{"Items":[{"Id":"abc123","Name":"Arrival","Type":"Movie","ProductionYear":2016,"Path":"/data/Arrival.2016.mkv"}]}"#.utf8)
+        let embySrc = MediaSourceConfig(id: "s1", name: "Emby", kind: .emby, endpoint: "http://nas:8096", secret: "tok999")
+        let embyItems = MediaSourceScraper.parseEmbyItemsJSON(embyData, source: embySrc)
+        XCTAssertEqual(embyItems.count, 1)
+        XCTAssertEqual(embyItems[0].authHeader, "X-Emby-Token:tok999")
+
+        XCTAssertEqual(SubtitleStudyEngine.clampPlaybackSpeed(.nan), 1.0, accuracy: 0.001)
+        XCTAssertEqual(SubtitleStudyEngine.parseTimestampToMs("00:00:NaN"), 0)
+        let overlapCues = [
+            BilingualSubtitleCue(id: "c1", startMs: 1000, endMs: 6000, primaryText: "Long line"),
+            BilingualSubtitleCue(id: "c2", startMs: 2000, endMs: 3000, primaryText: "Short")
+        ]
+        XCTAssertEqual(SubtitleStudyEngine.findActiveCue(in: overlapCues, atMs: 4500)?.id, "c1")
     }
 }

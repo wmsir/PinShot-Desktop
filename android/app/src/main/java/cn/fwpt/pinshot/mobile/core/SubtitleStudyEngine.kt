@@ -72,6 +72,12 @@ data class AbLoopState(
 
 object SubtitleStudyEngine {
     private val CJK_REGEX = Regex("""[\u4E00-\u9FFF\u3400-\u4DBF]""")
+    private val ASS_OVERRIDE_REGEX = Regex("""\{[^}]*\}""")
+    private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val LRC_DETECT_REGEX = Regex("""^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]""", RegexOption.MULTILINE)
+    private val SRT_BLOCK_SPLIT_REGEX = Regex("""\n{2,}""")
+    private val LRC_TAG_REGEX = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]""")
+    private val WORD_TOKEN_REGEX = Regex("""([A-Za-z]+(?:['’\-][A-Za-z]+)*)|([^A-Za-z]+)""")
 
     private val OFFLINE_DICT: Map<String, OfflineWordEntry> = mapOf(
         "synchronize" to OfflineWordEntry("synchronize", "/ˈsɪŋkrənaɪz/", "v.", "同步；使同时发生"),
@@ -186,19 +192,22 @@ object SubtitleStudyEngine {
     fun parseTimestampToMs(raw: String): Long {
         val cleaned = raw.trim().replace(',', '.')
         val parts = cleaned.split(':')
+        fun safeSecondsMs(token: String): Long {
+            val v = token.toDoubleOrNull() ?: return 0L
+            if (!v.isFinite() || v < 0.0) return 0L
+            return (min(v, 86_400.0) * 1000.0).roundToLong()
+        }
         return when (parts.size) {
             3 -> {
-                val h = parts[0].toLongOrNull() ?: 0L
-                val m = parts[1].toLongOrNull() ?: 0L
-                val s = parts[2].toDoubleOrNull() ?: 0.0
-                ((h * 3600L + m * 60L) * 1000L) + (s * 1000.0).roundToLong()
+                val h = (parts[0].toLongOrNull() ?: 0L).coerceIn(0L, 999L)
+                val m = (parts[1].toLongOrNull() ?: 0L).coerceIn(0L, 5999L)
+                ((h * 3600L + m * 60L) * 1000L) + safeSecondsMs(parts[2])
             }
             2 -> {
-                val m = parts[0].toLongOrNull() ?: 0L
-                val s = parts[1].toDoubleOrNull() ?: 0.0
-                (m * 60L * 1000L) + (s * 1000.0).roundToLong()
+                val m = (parts[0].toLongOrNull() ?: 0L).coerceIn(0L, 5999L)
+                (m * 60L * 1000L) + safeSecondsMs(parts[1])
             }
-            else -> ((cleaned.toDoubleOrNull() ?: 0.0) * 1000.0).roundToLong()
+            else -> safeSecondsMs(cleaned)
         }
     }
 
@@ -229,8 +238,8 @@ object SubtitleStudyEngine {
             .replace("\r", "\n")
             .replace("\\N", "\n")
             .replace("\\n", "\n")
-            .replace(Regex("""\{[^}]*\}"""), "")
-            .replace(Regex("""<[^>]+>"""), "")
+            .replace(ASS_OVERRIDE_REGEX, "")
+            .replace(HTML_TAG_REGEX, "")
             .split('\n')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -252,13 +261,13 @@ object SubtitleStudyEngine {
         val ext = formatHint.lowercase(Locale.ROOT)
         return when {
             ext == "ass" || ext == "ssa" || "[Events]" in text -> parseAss(text)
-            ext == "lrc" || Regex("""^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]""", RegexOption.MULTILINE).containsMatchIn(text) -> parseLrc(text)
+            ext == "lrc" || LRC_DETECT_REGEX.containsMatchIn(text) -> parseLrc(text)
             else -> parseSrtOrVtt(text)
         }
     }
 
     private fun parseSrtOrVtt(text: String): List<BilingualSubtitleCue> {
-        val blocks = text.replace("\r\n", "\n").replace("\r", "\n").split(Regex("""\n{2,}"""))
+        val blocks = text.replace("\r\n", "\n").replace("\r", "\n").split(SRT_BLOCK_SPLIT_REGEX)
         val result = mutableListOf<BilingualSubtitleCue>()
         var idx = 0
         for (block in blocks) {
@@ -317,12 +326,11 @@ object SubtitleStudyEngine {
     }
 
     private fun parseLrc(text: String): List<BilingualSubtitleCue> {
-        val tagRegex = Regex("""\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]""")
         val rawEntries = mutableListOf<Pair<Long, String>>()
         for (line in text.replace("\r\n", "\n").split('\n')) {
-            val matches = tagRegex.findAll(line).toList()
+            val matches = LRC_TAG_REGEX.findAll(line).toList()
             if (matches.isEmpty()) continue
-            val lyric = line.replace(tagRegex, "").trim()
+            val lyric = line.replace(LRC_TAG_REGEX, "").trim()
             if (lyric.isEmpty()) continue
             for (m in matches) {
                 val mins = m.groupValues[1].toLongOrNull() ?: 0L
@@ -385,14 +393,36 @@ object SubtitleStudyEngine {
         positionMs: Long,
         offsetMs: Long = 0L
     ): BilingualSubtitleCue? {
+        if (cues.isEmpty()) return null
         val target = positionMs - offsetMs
-        return cues.firstOrNull { target in it.startMs..it.endMs }
+        // Binary search for rightmost cue with startMs <= target
+        var lo = 0
+        var hi = cues.size - 1
+        var rightmost = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (cues[mid].startMs <= target) {
+                rightmost = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        if (rightmost < 0) return null
+        // Scan backwards across up to 32 overlapping cues to find an active cue
+        val minIdx = max(0, rightmost - 32)
+        for (i in rightmost downTo minIdx) {
+            val cue = cues[i]
+            if (target in cue.startMs..cue.endMs) {
+                return cue
+            }
+        }
+        return null
     }
 
     fun tokenizeSubtitleSentence(sentence: String): List<SubtitleWordToken> {
         val tokens = mutableListOf<SubtitleWordToken>()
-        val pattern = Regex("""([A-Za-z]+(?:['’\-][A-Za-z]+)*)|([^A-Za-z]+)""")
-        for (m in pattern.findAll(sentence)) {
+        for (m in WORD_TOKEN_REGEX.findAll(sentence)) {
             val wordGroup = m.groups[1]?.value
             if (wordGroup != null) {
                 tokens.add(
@@ -472,6 +502,7 @@ object SubtitleStudyEngine {
     }
 
     fun clampPlaybackSpeed(speed: Float): Float {
+        if (!speed.isFinite()) return 1.0f
         val clamped = max(0.1f, min(4.0f, speed))
         return (clamped * 20f).roundToInt() / 20f
     }
@@ -519,9 +550,9 @@ object SubtitleStudyEngine {
         for (c in cards) {
             val front = "${c.word} ${c.phonetic}".trim()
             val back = "${c.pos} ${c.meaningZh}<br><i>${c.contextSentence}</i><br>${c.contextTranslation}"
-            sb.append(front.replace('\t', ' '))
+            sb.append(front.replace('\t', ' ').replace('\r', ' ').replace('\n', ' '))
                 .append('\t')
-                .append(back.replace('\t', ' ').replace('\n', ' '))
+                .append(back.replace('\t', ' ').replace('\r', ' ').replace('\n', ' '))
                 .append('\t')
                 .append("PinShot_Android_Study")
                 .append('\n')

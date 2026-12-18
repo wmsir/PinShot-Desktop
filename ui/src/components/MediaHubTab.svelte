@@ -61,6 +61,7 @@
     formatTimecodeWithFrames,
     loadExternalFontFace,
     mergeWhisperChunkCuesClient,
+    sanitizeCssFontFamily,
     stepFramePositionMs,
     stepPlaybackSpeed,
     tokenizeSubtitleSentence,
@@ -180,15 +181,24 @@
   // GPU Video Enhancement
   let enhance = $state<VideoEnhanceParams>(createDefaultEnhanceParams());
   let glEnhancer: WebGlVideoEnhancer | null = null;
+  let glEnhancerCanvas: HTMLCanvasElement | null = null;
   let glReady = $state(false);
   let renderRafId = 0;
 
   // WebAudio Gain (200% volume), 10-Band Graphic EQ & Spectrum
   let audioCtx: AudioContext | null = null;
   let audioSourceNode: MediaElementAudioSourceNode | null = null;
+  let audioSourceVideoEl: HTMLVideoElement | null = null;
   let gainNode: GainNode | null = null;
   let analyserNode: AnalyserNode | null = null;
   let eqFilters: BiquadFilterNode[] = [];
+  let spectrumCtx: CanvasRenderingContext2D | null = null;
+  let spectrumCanvasBound: HTMLCanvasElement | null = null;
+  let spectrumBins: Uint8Array<ArrayBuffer> | null = null;
+  let usingTranscodeStream = $state(false);
+  let initialAutoSeekSessionId = '';
+  let lastSavedProgressMs = -1;
+  let prefsSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Subtitles, Fonts, Whisper & Study
   let cues = $state<BilingualSubtitleCue[]>([]);
@@ -320,10 +330,17 @@
 
   function updatePlayerPrefs(next: MediaPlayerPreferences): void {
     const prevSleep = playerPrefs.sleepTimerMinutes;
+    const prevAspect = playerPrefs.defaultAspectMode;
     playerPrefs = next;
-    saveMediaPlayerPreferences(next);
+    if (prefsSaveTimer) clearTimeout(prefsSaveTimer);
+    prefsSaveTimer = setTimeout(() => {
+      saveMediaPlayerPreferences(playerPrefs);
+      prefsSaveTimer = null;
+    }, 220);
     subtitleFontSize = next.subtitleFontSizePx;
-    aspectMode = next.defaultAspectMode;
+    if (next.defaultAspectMode !== prevAspect) {
+      aspectMode = next.defaultAspectMode;
+    }
     applyEqFiltersFromPrefs(next);
     if (videoEl) {
       (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = next.preservePitch;
@@ -533,7 +550,18 @@
   }
 
   async function applyLoadedSession(next: MediaPlayerSession): Promise<void> {
+    if (shadowPauseTimer) {
+      clearTimeout(shadowPauseTimer);
+      shadowPauseTimer = null;
+    }
+    if (whisperRunning) {
+      whisperRunning = false;
+      void cancelWhisperTranscribe().catch(() => {});
+    }
     session = next;
+    usingTranscodeStream = next.playbackStrategy !== 'direct_native';
+    initialAutoSeekSessionId = '';
+    lastSavedProgressMs = -1;
     transcodeOffsetSec = 0;
     activeAudioTrackOrdinal = 0;
     currentMs = 0;
@@ -557,7 +585,7 @@
       await loadExternalFontFace(f.familyName, f.fontUrl);
     }
     if (next.registeredFonts.length > 0 && isPro) {
-      activeFontFamily = next.registeredFonts[0].familyName;
+      activeFontFamily = sanitizeCssFontFamily(next.registeredFonts[0].familyName);
     }
 
     // Auto-load first matching sidecar subtitle
@@ -606,11 +634,31 @@
   }
 
   function ensureAudioGraph(): void {
-    if (!videoEl || audioCtx) return;
+    if (!videoEl) return;
+    if (audioCtx && audioSourceVideoEl === videoEl) return;
+    // If `<video>` was recreated, cleanly tear down the detached AudioContext before rebinding
+    if (audioCtx && audioSourceVideoEl !== videoEl) {
+      try {
+        audioSourceNode?.disconnect();
+        gainNode?.disconnect();
+        analyserNode?.disconnect();
+        eqFilters.forEach((f) => f.disconnect());
+        void audioCtx.close().catch(() => {});
+      } catch {
+        // Ignore teardown errors
+      }
+      audioCtx = null;
+      audioSourceNode = null;
+      audioSourceVideoEl = null;
+      gainNode = null;
+      analyserNode = null;
+      eqFilters = [];
+    }
     try {
       const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       audioCtx = new Ctx();
       audioSourceNode = audioCtx.createMediaElementSource(videoEl);
+      audioSourceVideoEl = videoEl;
       eqFilters = EQ_BAND_FREQUENCIES_HZ.map((freq, idx) => {
         const f = audioCtx!.createBiquadFilter();
         f.type = idx === 0 ? 'lowshelf' : idx === EQ_BAND_FREQUENCIES_HZ.length - 1 ? 'highshelf' : 'peaking';
@@ -696,9 +744,9 @@
   }
 
   function seekToMs(targetMs: number): void {
-    if (!videoEl || !session) return;
+    if (!videoEl || !session || !Number.isFinite(targetMs)) return;
     const clamped = Math.max(0, Math.min(effectiveDurationMs || targetMs, Math.round(targetMs)));
-    if (session.playbackStrategy === 'direct_native') {
+    if (!usingTranscodeStream) {
       videoEl.currentTime = clamped / 1000;
       currentMs = clamped;
     } else {
@@ -714,6 +762,7 @@
         void videoEl.play().catch(() => {});
       }
     }
+    requestSingleGlFrame();
   }
 
   function stepFrames(deltaFrames: number): void {
@@ -727,6 +776,11 @@
 
   function switchAudioTrack(ordinal: number): void {
     if (!session || !videoEl) return;
+    if (!ffmpegStatus.installed) {
+      notify('切换多音轨需要先在「AI 字幕与扩展」启用 FFmpeg 扩展');
+      return;
+    }
+    usingTranscodeStream = true;
     activeAudioTrackOrdinal = ordinal;
     const posSec = effectivePositionMs / 1000;
     transcodeOffsetSec = posSec;
@@ -734,6 +788,7 @@
     const wasPlaying = !videoEl.paused;
     videoEl.src = `${session.transcodeBaseUrl}?t=${posSec.toFixed(3)}&audio=${ordinal}`;
     videoEl.load();
+    videoEl.playbackRate = playbackSpeed;
     if (wasPlaying) void videoEl.play().catch(() => {});
     flashHud(`已切换至音轨 #${ordinal + 1}`);
   }
@@ -741,7 +796,7 @@
   function handleVideoTimeUpdate(): void {
     if (!videoEl) return;
     currentMs = Math.round(videoEl.currentTime * 1000);
-    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0 && session?.playbackStrategy === 'direct_native') {
+    if (Number.isFinite(videoEl.duration) && videoEl.duration > 0 && !usingTranscodeStream) {
       durationMs = Math.round(videoEl.duration * 1000);
     }
 
@@ -813,6 +868,11 @@
       return;
     }
     if (e.button !== 0 || !stageEl) return;
+    try {
+      (e.currentTarget as HTMLElement)?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events
+    }
     gestureActive = true;
     gestureIntent = 'none';
     gestureStartX = e.clientX;
@@ -857,8 +917,13 @@
       const nextVol = gestureStartVol - dy * 0.65;
       setVolumePercent(nextVol);
     } else if (gestureIntent === 'brightness') {
+      if (!isPro) {
+        flashHud('画质亮度调节为 Pro 专业版功能');
+        return;
+      }
       const nextBright = Math.max(-0.4, Math.min(0.4, gestureStartBright - dy * 0.0025));
       enhance = { ...enhance, enabled: true, brightness: Number(nextBright.toFixed(2)) };
+      requestSingleGlFrame();
       flashHud(`亮度 ${nextBright >= 0 ? '+' : ''}${Math.round(nextBright * 100)}%`);
     }
   }
@@ -911,10 +976,36 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (jumpModalOpen && e.key === 'Escape') {
+      e.preventDefault();
+      jumpModalOpen = false;
+      return;
+    }
     if (settingsModalOpen || jumpModalOpen) return;
-    if (hubView !== 'player' || !session) return;
+    if (hubView !== 'player') return;
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    const combo = normalizeKeyboardEventCombo(e);
+    const action = resolveShortcutAction(combo, playerPrefs.keybindings);
+
+    // Allow global UI modal/drawer shortcuts even before a file is loaded
+    if (!session) {
+      if (action === 'open_player_settings') {
+        e.preventDefault();
+        openPlayerModal('playback');
+      } else if (action === 'toggle_shortcuts_help') {
+        e.preventDefault();
+        openPlayerModal('shortcuts');
+      } else if (action === 'toggle_eq') {
+        e.preventDefault();
+        openPlayerModal('eq');
+      } else if (action === 'toggle_queue') {
+        e.preventDefault();
+        showQueueDrawer = !showQueueDrawer;
+      }
+      return;
+    }
 
     // Instant 0-9 percentage seek & Home/End (PotPlayer / YouTube / VLC standard)
     if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
@@ -939,8 +1030,6 @@
       }
     }
 
-    const combo = normalizeKeyboardEventCombo(e);
-    const action = resolveShortcutAction(combo, playerPrefs.keybindings);
     if (!action) return;
 
     e.preventDefault();
@@ -1180,14 +1269,16 @@
     }
     try {
       await checkMediaProFeature('ai_subtitle_study', '单句精听复读');
+      const cueStart = Math.max(0, activeCue.startMs + subtitleOffsetMs);
+      const cueEnd = Math.max(cueStart + 200, activeCue.endMs + subtitleOffsetMs);
       abLoop = {
         ...abLoop,
-        startMs: activeCue.startMs,
-        endMs: activeCue.endMs,
+        startMs: cueStart,
+        endMs: cueEnd,
         enabled: true,
         repeatCount: 0,
       };
-      seekToMs(activeCue.startMs);
+      seekToMs(cueStart);
       flashHud('单句精听循环中');
     } catch (e) {
       notify(errMsg(e));
@@ -1531,33 +1622,85 @@
     }
   }
 
-  // Main 60fps render loop for WebGL2 GPU enhancement & WebAudio 64-bar spectrum
-  function startRenderLoop(): void {
+  // On-demand GPU video enhancement & audio spectrum renderer (zero idle 60fps CPU/GPU burn)
+  function ensureGlEnhancerBound(): boolean {
+    if (!enhance.enabled || !enhanceCanvasEl || !videoEl || isAudioMode) {
+      return false;
+    }
+    if (glEnhancer && glEnhancerCanvas !== enhanceCanvasEl) {
+      glEnhancer.dispose();
+      glEnhancer = null;
+      glEnhancerCanvas = null;
+      glReady = false;
+    }
+    if (!glEnhancer) {
+      glEnhancer = new WebGlVideoEnhancer(enhanceCanvasEl);
+      glEnhancerCanvas = enhanceCanvasEl;
+      glReady = glEnhancer.isReady();
+    }
+    return glReady;
+  }
+
+  function requestSingleGlFrame(): void {
+    if (ensureGlEnhancerBound() && glEnhancer && videoEl) {
+      glEnhancer.renderFrame(videoEl, enhance);
+    }
+  }
+
+  function stopRenderLoop(): void {
+    if (renderRafId) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = 0;
+    }
+  }
+
+  function syncRenderLoopState(): void {
+    const activeVideoGl =
+      hubView === 'player' && session !== null && enhance.enabled && !isAudioMode && isPlaying;
+    const activeSpectrum =
+      hubView === 'player' && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+    if (!activeVideoGl && !activeSpectrum) {
+      stopRenderLoop();
+      if (hubView === 'player' && session !== null && enhance.enabled && !isAudioMode) {
+        requestSingleGlFrame();
+      }
+      return;
+    }
+    if (renderRafId) return;
+
     const tick = () => {
-      if (enhance.enabled && enhanceCanvasEl && videoEl && !isAudioMode) {
-        if (!glEnhancer) {
-          glEnhancer = new WebGlVideoEnhancer(enhanceCanvasEl);
-          glReady = glEnhancer.isReady();
-        }
-        if (glReady) {
-          glEnhancer.renderFrame(videoEl, enhance);
-        }
+      const stillVideoGl =
+        hubView === 'player' && session !== null && enhance.enabled && !isAudioMode && isPlaying;
+      const stillSpectrum =
+        hubView === 'player' && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+      if (!stillVideoGl && !stillSpectrum) {
+        renderRafId = 0;
+        return;
       }
 
-      if (isAudioMode && spectrumCanvasEl && analyserNode) {
-        const ctx = spectrumCanvasEl.getContext('2d');
-        if (ctx) {
-          const bins = new Uint8Array(analyserNode.frequencyBinCount);
-          analyserNode.getByteFrequencyData(bins);
+      if (stillVideoGl && ensureGlEnhancerBound() && glEnhancer && videoEl) {
+        glEnhancer.renderFrame(videoEl, enhance);
+      }
+
+      if (stillSpectrum && spectrumCanvasEl && analyserNode) {
+        if (spectrumCanvasBound !== spectrumCanvasEl) {
+          spectrumCtx = spectrumCanvasEl.getContext('2d');
+          spectrumCanvasBound = spectrumCanvasEl;
+        }
+        if (spectrumCtx) {
+          if (!spectrumBins || spectrumBins.length !== analyserNode.frequencyBinCount) {
+            spectrumBins = new Uint8Array(analyserNode.frequencyBinCount);
+          }
+          analyserNode.getByteFrequencyData(spectrumBins);
           const w = spectrumCanvasEl.width;
           const h = spectrumCanvasEl.height;
-          ctx.clearRect(0, 0, w, h);
-          const barW = Math.max(3, Math.floor(w / bins.length) - 2);
-          for (let i = 0; i < bins.length; i++) {
-            const ratio = bins[i] / 255;
+          spectrumCtx.clearRect(0, 0, w, h);
+          const barW = Math.max(3, Math.floor(w / spectrumBins.length) - 2);
+          for (let i = 0; i < spectrumBins.length; i++) {
+            const ratio = spectrumBins[i] / 255;
             const barH = Math.max(3, ratio * (h - 8));
-            ctx.fillStyle = `hsl(${205 + i * 1.6}, 88%, ${52 + ratio * 18}%)`;
-            ctx.fillRect(i * (barW + 2), h - barH, barW, barH);
+            spectrumCtx.fillStyle = `hsl(${205 + i * 1.6}, 88%, ${52 + ratio * 18}%)`;
+            spectrumCtx.fillRect(i * (barW + 2), h - barH, barW, barH);
           }
         }
       }
@@ -1567,27 +1710,60 @@
     renderRafId = requestAnimationFrame(tick);
   }
 
+  async function enableEnhanceManualPro(): Promise<void> {
+    if (enhance.enabled && isPro) {
+      requestSingleGlFrame();
+      syncRenderLoopState();
+      return;
+    }
+    try {
+      await checkMediaProFeature('pro_video_enhance', '轻量画质增强');
+      enhance = { ...enhance, enabled: true };
+      requestSingleGlFrame();
+      syncRenderLoopState();
+    } catch (e) {
+      enhance = { ...createDefaultEnhanceParams(), enabled: false };
+      notify(errMsg(e));
+    }
+  }
+
+  $effect(() => {
+    // Re-evaluate on-demand render loop whenever playback state, tab visibility, or GPU enhance changes
+    void hubView;
+    void session;
+    void isPlaying;
+    void isAudioMode;
+    void enhance.enabled;
+    syncRenderLoopState();
+  });
+
   onMount(() => {
     void refreshAllData();
-    startRenderLoop();
 
+    let disposed = false;
     let unlistenSession: (() => void) | null = null;
     let unlistenWhisper: (() => void) | null = null;
     let unlistenDl: (() => void) | null = null;
 
     void (async () => {
-      unlistenSession = await subscribeEvent<MediaPlayerSession>(
+      const fn1 = await subscribeEvent<MediaPlayerSession>(
         'media-player-session-updated',
         (payload) => {
-          if (payload && payload.sessionId !== session?.sessionId) {
+          if (!disposed && payload && payload.sessionId !== session?.sessionId) {
             void applyLoadedSession(payload);
           }
         }
       );
-      unlistenWhisper = await subscribeEvent<WhisperChunkEventPayload>(
+      if (disposed) {
+        fn1();
+        return;
+      }
+      unlistenSession = fn1;
+
+      const fn2 = await subscribeEvent<WhisperChunkEventPayload>(
         'media-whisper-chunk',
         (payload) => {
-          if (!payload || payload.sessionId !== session?.sessionId) return;
+          if (disposed || !payload || payload.sessionId !== session?.sessionId) return;
           whisperProgress = payload.progressPct;
           if (payload.cues.length > 0) {
             cues = mergeWhisperChunkCuesClient(cues, payload.cues, payload.chunkOffsetMs);
@@ -1598,25 +1774,48 @@
           }
         }
       );
-      unlistenDl = await subscribeEvent<WhisperDownloadProgressPayload>(
+      if (disposed) {
+        fn2();
+        return;
+      }
+      unlistenWhisper = fn2;
+
+      const fn3 = await subscribeEvent<WhisperDownloadProgressPayload>(
         'whisper-download-progress',
         (payload) => {
-          downloadProgress = payload;
+          if (!disposed) downloadProgress = payload;
         }
       );
+      if (disposed) {
+        fn3();
+        return;
+      }
+      unlistenDl = fn3;
     })();
 
     const onKey = (ev: KeyboardEvent) => handleKeydown(ev);
+    const onFsChange = () => {
+      isFullscreen = Boolean(document.fullscreenElement);
+    };
     window.addEventListener('keydown', onKey);
+    document.addEventListener('fullscreenchange', onFsChange);
 
     const progressTimer = setInterval(() => {
-      if (session?.posterItemId && effectivePositionMs > 2000) {
+      if (
+        isPlaying &&
+        session?.posterItemId &&
+        effectivePositionMs > 2000 &&
+        Math.abs(effectivePositionMs - lastSavedProgressMs) >= 3000
+      ) {
+        lastSavedProgressMs = effectivePositionMs;
         void saveMediaPlaybackProgress(session.posterItemId, effectivePositionMs, effectiveDurationMs);
       }
     }, 10000);
 
     return () => {
+      disposed = true;
       window.removeEventListener('keydown', onKey);
+      document.removeEventListener('fullscreenchange', onFsChange);
       clearInterval(progressTimer);
       unlistenSession?.();
       unlistenWhisper?.();
@@ -1625,11 +1824,19 @@
   });
 
   onDestroy(() => {
-    if (renderRafId) cancelAnimationFrame(renderRafId);
+    stopRenderLoop();
     if (hudTimer) clearTimeout(hudTimer);
+    if (hoverDebounce) clearTimeout(hoverDebounce);
+    if (holdTimer) clearTimeout(holdTimer);
+    if (prefsSaveTimer) {
+      clearTimeout(prefsSaveTimer);
+      saveMediaPlayerPreferences(playerPrefs);
+    }
     if (shadowPauseTimer) clearTimeout(shadowPauseTimer);
     if (sleepInterval) clearInterval(sleepInterval);
     glEnhancer?.dispose();
+    glEnhancer = null;
+    glEnhancerCanvas = null;
     if (audioCtx) {
       void audioCtx.close().catch(() => {});
     }
@@ -1723,15 +1930,16 @@
 
   <!-- ==================================================================== -->
   <!-- VIEW 1: UNIVERSAL MEDIA PLAYER + AI BILINGUAL SUBTITLE STUDY STUDIO  -->
+  <!-- Kept mounted across tab switches so AudioContext & WebGL2 never detach -->
   <!-- ==================================================================== -->
-  {#if hubView === 'player'}
-    <div class="player-shell" class:with-side={showSidePanel}>
+  <div class="player-shell" class:with-side={showSidePanel} class:tab-hidden={hubView !== 'player'}>
       <section
         class="stage-area"
         bind:this={stageEl}
         onpointerdown={handleStagePointerDown}
         onpointermove={handleStagePointerMove}
         onpointerup={handleStagePointerUp}
+        onpointercancel={handleStagePointerUp}
         onwheel={handleStageWheel}
         aria-label="音视频播放舞台"
       >
@@ -1766,7 +1974,7 @@
               <span>Space 播放/暂停</span>
               <span>C / X / Z 精细调速</span>
               <span>, / . 逐帧步进</span>
-              <span>A / B / L 精听复读</span>
+              <span>A / B / Alt+L 精听复读</span>
               <span>拖画面 定位/亮度/音量</span>
             </div>
           </div>
@@ -1847,24 +2055,35 @@
                 isPlaying = true;
                 syncOsMediaSession();
               }}
-              onpause={() => (isPlaying = false)}
+              onpause={() => {
+                isPlaying = false;
+                if (session?.posterItemId && effectivePositionMs > 2000 && Math.abs(effectivePositionMs - lastSavedProgressMs) >= 1500) {
+                  lastSavedProgressMs = effectivePositionMs;
+                  void saveMediaPlaybackProgress(session.posterItemId, effectivePositionMs, effectiveDurationMs);
+                }
+              }}
+              onseeked={() => requestSingleGlFrame()}
               onended={handleVideoEnded}
               ontimeupdate={handleVideoTimeUpdate}
               onloadedmetadata={() => {
                 if (videoEl) {
                   videoEl.playbackRate = playbackSpeed;
                   (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = playerPrefs.preservePitch;
-                  aspectMode = playerPrefs.defaultAspectMode;
-                  subtitleFontSize = playerPrefs.subtitleFontSizePx;
-                  outroSkippedForSessionId = '';
                   syncOsMediaSession();
-                  if (playerPrefs.autoResume && session && session.resumePositionMs > 5000 && transcodeOffsetSec === 0) {
-                    seekToMs(session.resumePositionMs);
-                    flashHud(`已从 ${formatDurationMmSs(session.resumePositionMs / 1000)} 断点续播`);
-                  } else if (playerPrefs.skipIntroSec > 0 && transcodeOffsetSec === 0) {
-                    seekToMs(playerPrefs.skipIntroSec * 1000);
-                    flashHud(`已自动跳过片头 ${playerPrefs.skipIntroSec}s`);
+                  if (session && initialAutoSeekSessionId !== session.sessionId) {
+                    initialAutoSeekSessionId = session.sessionId;
+                    aspectMode = playerPrefs.defaultAspectMode;
+                    subtitleFontSize = playerPrefs.subtitleFontSizePx;
+                    outroSkippedForSessionId = '';
+                    if (playerPrefs.autoResume && session.resumePositionMs > 5000 && transcodeOffsetSec === 0) {
+                      seekToMs(session.resumePositionMs);
+                      flashHud(`已从 ${formatDurationMmSs(session.resumePositionMs / 1000)} 断点续播`);
+                    } else if (playerPrefs.skipIntroSec > 0 && transcodeOffsetSec === 0) {
+                      seekToMs(playerPrefs.skipIntroSec * 1000);
+                      flashHud(`已自动跳过片头 ${playerPrefs.skipIntroSec}s`);
+                    }
                   }
+                  requestSingleGlFrame();
                 }
               }}
               ondblclick={handleStageDoubleClick}
@@ -2038,7 +2257,7 @@
               <div
                 class="subtitle-overlay"
                 class:blind-masked={subtitleMode === 'blind_mask' && !blindRevealed}
-                style={`font-family: ${activeFontFamily === 'inherit' ? 'inherit' : `"${activeFontFamily}", sans-serif`}; bottom: ${playerPrefs.subtitleBottomMarginPx + 72}px; background: rgba(2, 6, 23, ${playerPrefs.subtitleBgOpacity});`}
+                style={`font-family: ${activeFontFamily === 'inherit' ? 'inherit' : `"${sanitizeCssFontFamily(activeFontFamily)}", sans-serif`}; bottom: ${playerPrefs.subtitleBottomMarginPx + 72}px; background: rgba(2, 6, 23, ${playerPrefs.subtitleBgOpacity});`}
                 onmouseenter={() => (blindRevealed = true)}
                 onmouseleave={() => (blindRevealed = false)}
                 role="region"
@@ -2238,7 +2457,7 @@
                 <button
                   type="button"
                   class="ab-btn"
-                  title="单句复读当前字幕 (快捷键 L)"
+                  title="单句复读当前字幕 (快捷键 Alt+L)"
                   aria-label="单句循环当前台词"
                   onclick={() => void loopCurrentSubtitleCue()}
                 >
@@ -2338,16 +2557,16 @@
                     type="button"
                     class="t-btn-xs"
                     aria-label={muted ? '取消静音' : '静音'}
-                    onclick={() => setVolumePercent(muted ? 100 : 0)}
+                    onclick={() => setVolumePercent(muted ? (lastSavedVolumePct || 100) : 0)}
                   >
                     <Icon name={muted ? 'volume-x' : 'volume-2'} size={14} />
                   </button>
                   <input
                     type="range"
                     min="0"
-                    max="200"
+                    max={playerPrefs.maxVolumePercent || 200}
                     step="5"
-                    aria-label="调节音量最高 200% 增益"
+                    aria-label="调节音量增益"
                     value={volumePct}
                     oninput={(e) => {
                       ensureAudioGraph();
@@ -2658,38 +2877,38 @@
 
                 <label class="slider-row">
                   <span>CAS 锐化 ({enhance.sharpen.toFixed(2)})</span>
-                  <input type="range" min="0" max="1.5" step="0.05" bind:value={enhance.sharpen} oninput={() => (enhance.enabled = true)} />
+                  <input type="range" min="0" max="1.5" step="0.05" bind:value={enhance.sharpen} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
                   <span>轻量降噪 ({enhance.denoise.toFixed(2)})</span>
-                  <input type="range" min="0" max="1.0" step="0.05" bind:value={enhance.denoise} oninput={() => (enhance.enabled = true)} />
+                  <input type="range" min="0" max="1.0" step="0.05" bind:value={enhance.denoise} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
                   <span>对比度 ({enhance.contrast.toFixed(2)})</span>
-                  <input type="range" min="0.5" max="1.8" step="0.02" bind:value={enhance.contrast} oninput={() => (enhance.enabled = true)} />
+                  <input type="range" min="0.5" max="1.8" step="0.02" bind:value={enhance.contrast} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
                   <span>饱和度 ({enhance.saturation.toFixed(2)})</span>
-                  <input type="range" min="0" max="2.0" step="0.02" bind:value={enhance.saturation} oninput={() => (enhance.enabled = true)} />
+                  <input type="range" min="0" max="2.0" step="0.02" bind:value={enhance.saturation} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
                   <span>暗部提亮 Gamma ({enhance.gamma.toFixed(2)})</span>
-                  <input type="range" min="0.6" max="1.8" step="0.02" bind:value={enhance.gamma} oninput={() => (enhance.enabled = true)} />
+                  <input type="range" min="0.6" max="1.8" step="0.02" bind:value={enhance.gamma} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <div class="chk-row">
                   <label class="chk-inline">
-                    <input type="checkbox" bind:checked={enhance.hdrToneMap} onchange={() => (enhance.enabled = true)} />
+                    <input type="checkbox" bind:checked={enhance.hdrToneMap} onchange={() => void enableEnhanceManualPro()} />
                     <span>HDR→SDR 色调映射</span>
                   </label>
                   <label class="chk-inline">
-                    <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => (enhance.enabled = true)} />
+                    <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => void enableEnhanceManualPro()} />
                     <span>原画/增强分屏</span>
                   </label>
                 </div>
                 {#if enhance.splitCompare}
                   <label class="slider-row">
                     <span>分屏线 ({Math.round(enhance.splitRatio * 100)}%)</span>
-                    <input type="range" min="0.05" max="0.95" step="0.01" bind:value={enhance.splitRatio} />
+                    <input type="range" min="0.05" max="0.95" step="0.01" bind:value={enhance.splitRatio} oninput={() => requestSingleGlFrame()} />
                   </label>
                 {/if}
               </div>
@@ -2769,7 +2988,7 @@
   <!-- ==================================================================== -->
   <!-- VIEW 2: CLOUD DRIVE / NAS SCRAPED POSTER WALL                        -->
   <!-- ==================================================================== -->
-  {:else if hubView === 'posters'}
+  {#if hubView === 'posters'}
     <div class="posters-view">
       <div class="posters-toolbar">
         <div class="filter-pills">
@@ -3025,9 +3244,22 @@
                     if (ent.isDir) {
                       void handleBrowseSource(browsingSourceId, ent.path);
                     } else if (ent.assetKind === 'video' || ent.assetKind === 'audio') {
-                      void openMediaFileInPlayer(ent.path, false)
-                        .then((s) => applyLoadedSession(s))
-                        .catch((e) => notify(errMsg(e)));
+                      const src = mediaSources.find((s) => s.id === browsingSourceId);
+                      const matchedPoster = posterItems.find(
+                        (p) =>
+                          p.id === ent.path ||
+                          (p.sourceId === browsingSourceId &&
+                            (p.filePathOrUri === ent.path || p.filePathOrUri.endsWith(ent.path) || p.fileName === ent.name))
+                      );
+                      if (matchedPoster) {
+                        void handleOpenPoster(matchedPoster);
+                      } else if (src && (src.kind === 'local_folder' || src.kind === 'smb')) {
+                        void openMediaFileInPlayer(ent.path, false)
+                          .then((s) => applyLoadedSession(s))
+                          .catch((e) => notify(errMsg(e)));
+                      } else {
+                        notify('请先点击「扫描刮削海报墙」同步该云盘/NAS 片源后直接点播');
+                      }
                     }
                   }}
                 >
@@ -3273,6 +3505,10 @@
 
   .player-shell.with-side {
     grid-template-columns: minmax(0, 1fr) 330px;
+  }
+
+  .player-shell.tab-hidden {
+    display: none;
   }
 
   .stage-area {

@@ -120,46 +120,155 @@ public struct RemoteDirEntry: Equatable, Sendable {
 }
 
 public enum MediaSourceScraper {
+    private static let safeIdRegex = try? NSRegularExpression(pattern: #"^[A-Za-z0-9_-]{1,128}$"#)
+    private static let httpOriginRegex = try? NSRegularExpression(pattern: #"^https?://[^/]+"#, options: [.caseInsensitive])
+    private static let maxXmlLength = 8 * 1024 * 1024
+
+    public static func containsPathTraversal(_ raw: String) -> Bool {
+        if raw.contains("\0") || raw.contains("\r") || raw.contains("\n") { return true }
+        let lower = raw.lowercased()
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") { return true }
+        let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+        return normalized.split(separator: "/").contains("..")
+    }
+
+    public static func isValidEmbyId(_ raw: String) -> Bool {
+        guard !raw.isEmpty, let re = safeIdRegex else { return false }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return re.firstMatch(in: raw, range: range) != nil
+    }
+
     public static func normalizeSmbURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/")
-        if trimmed.isEmpty || trimmed.contains("..") { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || containsPathTraversal(trimmed) { return "" }
+        let slashNorm = trimmed.replacingOccurrences(of: "\\", with: "/")
         let body: String
-        if trimmed.lowercased().hasPrefix("smb://") {
-            body = String(trimmed.dropFirst(6)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if slashNorm.lowercased().hasPrefix("smb://") {
+            body = String(slashNorm.dropFirst(6)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         } else {
-            body = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            body = slashNorm.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         }
         let segments = body.split(separator: "/").map(String.init).filter { !$0.isEmpty }
-        guard segments.count >= 2 else { return "" }
+        guard segments.count >= 2, !segments.contains(".."), !segments.contains(".") else { return "" }
         return "smb://\(segments.joined(separator: "/"))/"
     }
 
-    public static func buildEmbyStreamURL(baseEndpoint: String, itemId: String, isAudio: Bool, apiKey: String) -> String {
+    public static func buildWebDavURL(baseEndpoint: String, path: String, trailingSlash: Bool) -> URL? {
+        let trimmed = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !containsPathTraversal(path),
+              var comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              comps.host != nil else { return nil }
+        let cleanSegments = path.replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard !cleanSegments.contains(".."), !cleanSegments.contains(".") else { return nil }
+        let joined = "/" + cleanSegments.joined(separator: "/")
+        comps.path = trailingSlash ? (joined == "/" ? "/" : joined + "/") : joined
+        comps.query = nil
+        comps.fragment = nil
+        return comps.url
+    }
+
+    public static func buildEmbyItemsURL(baseEndpoint: String, userId: String) -> String {
+        guard isValidEmbyId(userId) else { return "" }
+        let base = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "\(base)/Users/\(userId)/Items?Recursive=true&IncludeItemTypes=Movie,Episode,Video,Audio&Fields=Overview,Path,ProductionYear,CommunityRating,MediaSources&Limit=300"
+    }
+
+    public static func buildEmbyStreamURL(baseEndpoint: String, itemId: String, isAudio: Bool, apiKey: String = "") -> String {
+        guard isValidEmbyId(itemId) else { return "" }
         let base = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let seg = isAudio ? "Audio" : "Videos"
-        let encodedKey = apiKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? apiKey
-        return "\(base)/\(seg)/\(itemId)/stream?static=true&api_key=\(encodedKey)"
+        // Authenticate exclusively via X-Emby-Token request header (never leak api_key in URL/logs)
+        return "\(base)/\(seg)/\(itemId)/stream?static=true"
+    }
+
+    public static func parseEmbyItemsJSON(_ data: Data, source: MediaSourceConfig) -> [MediaPosterItem] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["Items"] as? [[String: Any]] else {
+            return []
+        }
+        let base = source.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanSecret = source.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenHeader = cleanSecret.isEmpty ? "" : "X-Emby-Token:\(cleanSecret)"
+        var out: [MediaPosterItem] = []
+        for obj in items {
+            guard let itemId = obj["Id"] as? String, isValidEmbyId(itemId) else { continue }
+            let typeStr = (obj["Type"] as? String) ?? "Video"
+            let isAudio = typeStr.caseInsensitiveCompare("Audio") == .orderedSame
+            let rawPath = (obj["Path"] as? String) ?? (obj["Name"] as? String) ?? "media.mp4"
+            let fname = MediaFormatCatalog.extractFileName(rawPath)
+            let parsed = MediaFormatCatalog.parseMediaFilename(fname)
+            let name = (obj["Name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = name.isEmpty ? parsed.cleanTitle : name
+            let streamUrl = buildEmbyStreamURL(baseEndpoint: base, itemId: itemId, isAudio: isAudio)
+            if streamUrl.isEmpty { continue }
+            let mediaType: ScrapedMediaType = {
+                if isAudio { return .music }
+                if typeStr.caseInsensitiveCompare("Movie") == .orderedSame { return .movie }
+                if typeStr.caseInsensitiveCompare("Episode") == .orderedSame { return .tvEpisode }
+                return parsed.mediaType
+            }()
+            let year = (obj["ProductionYear"] as? Int).flatMap { $0 > 1900 ? $0 : nil } ?? parsed.year
+            let ratingRaw = (obj["CommunityRating"] as? Double) ?? 0.0
+            let rating = ratingRaw.isFinite ? ratingRaw : 0.0
+            let ext = MediaFormatCatalog.extractExtension(fname)
+            out.append(MediaPosterItem(
+                id: "\(source.id)_\(itemId)",
+                sourceId: source.id,
+                sourceKind: source.kind,
+                title: title,
+                mediaType: mediaType,
+                assetKind: isAudio ? .audio : .video,
+                year: year,
+                rating: rating,
+                overview: (obj["Overview"] as? String) ?? "",
+                playURL: streamUrl,
+                fileName: fname,
+                extensionName: ext.isEmpty ? (isAudio ? "flac" : "mp4") : ext,
+                resolution: parsed.resolution,
+                hdrTag: parsed.hdrTag,
+                posterURL: "\(base)/Items/\(itemId)/Images/Primary?maxWidth=500",
+                authHeader: tokenHeader
+            ))
+        }
+        return out
     }
 
     public static func parseWebDavPropfindXML(_ xml: String, rootPath: String) -> [RemoteDirEntry] {
-        let cleanRoot = "/" + rootPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let respRe = try? NSRegularExpression(pattern: #"<(?:\w+:)?response\b[^>]*>(.*?)</(?:\w+:)?response>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-              let hrefRe = try? NSRegularExpression(pattern: #"<(?:\w+:)?href[^>]*>(.*?)</(?:\w+:)?href>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) else {
+        if xml.isEmpty || xml.utf8.count > maxXmlLength { return [] }
+        let upperProbe = xml.prefix(4096).uppercased()
+        if upperProbe.contains("<!DOCTYPE") || upperProbe.contains("<!ENTITY") {
             return []
         }
-        let matches = respRe.matches(in: xml, range: NSRange(xml.startIndex..<xml.endIndex, in: xml))
+        guard let data = xml.data(using: .utf8) else { return [] }
+        let cleanRoot = "/" + rootPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let delegate = WebDavXMLParserDelegate()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = delegate
+        guard parser.parse() else { return [] }
+
         var out: [RemoteDirEntry] = []
-        for m in matches {
-            guard let br = Range(m.range(at: 1), in: xml) else { continue }
-            let block = String(xml[br])
-            guard let hm = hrefRe.firstMatch(in: block, range: NSRange(block.startIndex..<block.endIndex, in: block)),
-                  let hr = Range(hm.range(at: 1), in: block) else { continue }
-            let rawHref = String(block[hr]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for raw in delegate.responses {
+            let rawHref = raw.href.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawHref.isEmpty { continue }
             let decoded = rawHref.removingPercentEncoding ?? rawHref
-            let pathOnly = decoded.replacingOccurrences(of: #"^https?://[^/]+"#, with: "", options: [.regularExpression, .caseInsensitive])
+            if containsPathTraversal(decoded) { continue }
+            let pathOnly: String
+            if let re = httpOriginRegex {
+                let nsRange = NSRange(decoded.startIndex..<decoded.endIndex, in: decoded)
+                pathOnly = re.stringByReplacingMatches(in: decoded, range: nsRange, withTemplate: "")
+            } else {
+                pathOnly = decoded
+            }
             let normPath = "/" + pathOnly.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             if normPath.lowercased() == cleanRoot.lowercased() || normPath == "/" { continue }
-            let isDir = block.range(of: #"<(?:\w+:)?collection\b"#, options: [.regularExpression, .caseInsensitive]) != nil || rawHref.hasSuffix("/")
+            let isDir = raw.isCollection || rawHref.hasSuffix("/")
             let name = MediaFormatCatalog.extractFileName(normPath)
             if name.isEmpty { continue }
             out.append(RemoteDirEntry(
@@ -170,5 +279,59 @@ public enum MediaSourceScraper {
             ))
         }
         return out
+    }
+
+    private final class WebDavXMLParserDelegate: NSObject, XMLParserDelegate {
+        struct RawResponse {
+            var href: String = ""
+            var isCollection: Bool = false
+        }
+
+        var responses: [RawResponse] = []
+        private var current: RawResponse?
+        private var capturingHref = false
+        private var hrefBuffer = ""
+
+        private func localName(_ elementName: String) -> String {
+            if let idx = elementName.lastIndex(of: ":") {
+                return String(elementName[elementName.index(after: idx)...]).lowercased()
+            }
+            return elementName.lowercased()
+        }
+
+        func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
+            let name = localName(elementName)
+            if name == "response" {
+                current = RawResponse()
+            } else if current != nil {
+                if name == "href" {
+                    capturingHref = true
+                    hrefBuffer = ""
+                } else if name == "collection" {
+                    current?.isCollection = true
+                }
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if capturingHref {
+                hrefBuffer.append(string)
+            }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+            let name = localName(elementName)
+            if name == "href" && capturingHref {
+                capturingHref = false
+                if current?.href.isEmpty == true {
+                    current?.href = hrefBuffer
+                }
+            } else if name == "response", let finished = current {
+                responses.append(finished)
+                current = nil
+                capturingHref = false
+                hrefBuffer = ""
+            }
+        }
     }
 }

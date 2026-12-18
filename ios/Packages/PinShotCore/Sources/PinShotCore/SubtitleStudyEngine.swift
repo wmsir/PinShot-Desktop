@@ -74,6 +74,12 @@ public enum TouchGestureIntent: Equatable, Sendable {
 }
 
 public enum SubtitleStudyEngine {
+    private static let assOverrideRegex = try? NSRegularExpression(pattern: #"\{[^}]*\}"#)
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
+    private static let lrcDetectRegex = try? NSRegularExpression(pattern: #"^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]"#, options: [.anchorsMatchLines])
+    private static let lrcTagRegex = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#)
+    private static let wordTokenRegex = try? NSRegularExpression(pattern: #"([A-Za-z]+(?:['’\-][A-Za-z]+)*)|([^A-Za-z]+)"#)
+
     private static let offlineDict: [String: (String, String, String)] = [
         "synchronize": ("/ˈsɪŋkrənaɪz/", "v.", "同步；使同时发生"),
         "subtitle": ("/ˈsʌbtaɪtl/", "n./v.", "字幕；副标题；加字幕"),
@@ -115,17 +121,19 @@ public enum SubtitleStudyEngine {
     public static func parseTimestampToMs(_ raw: String) -> Int64 {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
         let parts = cleaned.split(separator: ":").map(String.init)
-        if parts.count == 3 {
-            let h = Int64(parts[0]) ?? 0
-            let m = Int64(parts[1]) ?? 0
-            let s = Double(parts[2]) ?? 0
-            return (h * 3600 + m * 60) * 1000 + Int64((s * 1000.0).rounded())
-        } else if parts.count == 2 {
-            let m = Int64(parts[0]) ?? 0
-            let s = Double(parts[1]) ?? 0
-            return m * 60 * 1000 + Int64((s * 1000.0).rounded())
+        func safeSecondsMs(_ token: String) -> Int64 {
+            guard let s = Double(token), s.isFinite, s >= 0 else { return 0 }
+            return Int64((min(s, 86_400.0) * 1000.0).rounded())
         }
-        return Int64(((Double(cleaned) ?? 0) * 1000.0).rounded())
+        if parts.count == 3 {
+            let h = max(0, min(999, Int64(parts[0]) ?? 0))
+            let m = max(0, min(5999, Int64(parts[1]) ?? 0))
+            return (h * 3600 + m * 60) * 1000 + safeSecondsMs(parts[2])
+        } else if parts.count == 2 {
+            let m = max(0, min(5999, Int64(parts[0]) ?? 0))
+            return m * 60 * 1000 + safeSecondsMs(parts[1])
+        }
+        return safeSecondsMs(cleaned)
     }
 
     public static func formatMsToClock(_ ms: Int64) -> String {
@@ -137,12 +145,17 @@ public enum SubtitleStudyEngine {
     }
 
     public static func splitBilingualLines(_ rawText: String) -> (String, String) {
-        let normalized = rawText
+        var normalized = rawText
             .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
             .replacingOccurrences(of: "\\N", with: "\n")
             .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        if let re = assOverrideRegex {
+            normalized = re.stringByReplacingMatches(in: normalized, range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized), withTemplate: "")
+        }
+        if let re = htmlTagRegex {
+            normalized = re.stringByReplacingMatches(in: normalized, range: NSRange(normalized.startIndex..<normalized.endIndex, in: normalized), withTemplate: "")
+        }
         let lines = normalized.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         if lines.isEmpty { return ("", "") }
         if lines.count == 1 { return (lines[0], "") }
@@ -164,7 +177,7 @@ public enum SubtitleStudyEngine {
         if ext == "ass" || ext == "ssa" || clean.contains("[Events]") {
             return parseAss(clean)
         }
-        if ext == "lrc" || clean.range(of: #"\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]"#, options: .regularExpression) != nil {
+        if ext == "lrc" || (lrcDetectRegex?.firstMatch(in: clean, range: NSRange(clean.startIndex..<clean.endIndex, in: clean)) != nil) {
             return parseLrc(clean)
         }
         return parseSrtOrVtt(clean)
@@ -210,7 +223,7 @@ public enum SubtitleStudyEngine {
     }
 
     private static func parseLrc(_ text: String) -> [BilingualSubtitleCue] {
-        guard let re = try? NSRegularExpression(pattern: #"\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]"#) else { return [] }
+        guard let re = lrcTagRegex else { return [] }
         var rows: [(Int64, String)] = []
         for rawLine in text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n") {
             let line = String(rawLine)
@@ -238,12 +251,33 @@ public enum SubtitleStudyEngine {
     }
 
     public static func findActiveCue(in cues: [BilingualSubtitleCue], atMs positionMs: Int64, offsetMs: Int64 = 0) -> BilingualSubtitleCue? {
+        guard !cues.isEmpty else { return nil }
         let target = positionMs - offsetMs
-        return cues.first { target >= $0.startMs && target <= $0.endMs }
+        var lo = 0
+        var hi = cues.count - 1
+        var rightmost = -1
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            if cues[mid].startMs <= target {
+                rightmost = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard rightmost >= 0 else { return nil }
+        let minIdx = max(0, rightmost - 32)
+        for i in stride(from: rightmost, through: minIdx, by: -1) {
+            let cue = cues[i]
+            if target >= cue.startMs && target <= cue.endMs {
+                return cue
+            }
+        }
+        return nil
     }
 
     public static func tokenizeSentence(_ sentence: String) -> [SubtitleWordToken] {
-        guard let re = try? NSRegularExpression(pattern: #"([A-Za-z]+(?:['’\-][A-Za-z]+)*)|([^A-Za-z]+)"#) else { return [] }
+        guard let re = wordTokenRegex else { return [] }
         let matches = re.matches(in: sentence, range: NSRange(sentence.startIndex..<sentence.endIndex, in: sentence))
         return matches.enumerated().compactMap { idx, m in
             if let r = Range(m.range(at: 1), in: sentence) {
@@ -287,6 +321,7 @@ public enum SubtitleStudyEngine {
     }
 
     public static func clampPlaybackSpeed(_ speed: Double) -> Double {
+        guard speed.isFinite else { return 1.0 }
         let clamped = min(4.0, max(0.1, speed))
         return (clamped * 20.0).rounded() / 20.0
     }
@@ -306,9 +341,14 @@ public enum SubtitleStudyEngine {
     }
 
     public static func exportVocabToAnkiTsv(_ cards: [VocabCardItem]) -> String {
-        cards.map { c in
-            let front = "\(c.word) \(c.phonetic)".trimmingCharacters(in: .whitespaces)
-            let back = "\(c.pos) \(c.meaningZh)<br><i>\(c.contextSentence)</i><br>\(c.contextTranslation)"
+        func sanitize(_ s: String) -> String {
+            s.replacingOccurrences(of: "\t", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+        }
+        return cards.map { c in
+            let front = sanitize("\(c.word) \(c.phonetic)".trimmingCharacters(in: .whitespaces))
+            let back = sanitize("\(c.pos) \(c.meaningZh)<br><i>\(c.contextSentence)</i><br>\(c.contextTranslation)")
             return "\(front)\t\(back)\tPinShot_iOS_Study"
         }.joined(separator: "\n")
     }

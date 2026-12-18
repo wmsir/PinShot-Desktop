@@ -1184,8 +1184,18 @@ fn serve_media_range_response(
             .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
     }
 
-    // No Range header: always return RFC-compliant 200 OK with Accept-Ranges: bytes
-    // (never return an unsolicited 206 Partial Content response).
+    // No Range header: cap full-file RAM buffering at 32 MiB to prevent OOM DoS;
+    // larger files must be fetched with RFC 9110 Range requests or via MediaStreamServer.
+    const MAX_UNRANGED_MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+    if total > MAX_UNRANGED_MEDIA_BYTES {
+        return tauri::http::Response::builder()
+            .status(416)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes */{total}"))
+            .header("Access-Control-Allow-Origin", "*")
+            .body(b"range header required for large media".to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
     let mut all_bytes = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
     if file.read_to_end(&mut all_bytes).is_err() {
         return tauri::http::Response::builder()

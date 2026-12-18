@@ -2193,11 +2193,36 @@ pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -
         return Ok(());
     }
     if let Some(dir) = fallback_dir {
+        if key.is_empty()
+            || key.contains("..")
+            || key.contains('/')
+            || key.contains('\\')
+            || key.contains('\0')
+        {
+            return Err(PlatformError::Storage("invalid secret key name".to_string()));
+        }
         fs::create_dir_all(dir)
             .map_err(|e| PlatformError::Storage(format!("fallback dir error: {e}")))?;
         let path = dir.join(format!(".ks_{key}"));
-        fs::write(&path, value)
-            .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| PlatformError::Storage(format!("fallback open error: {e}")))?;
+            f.write_all(value.as_bytes())
+                .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, value)
+                .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
+        }
         // Clear any stale OS keyring entry so `keyring_get_secret` cannot shadow the newer file.
         if let Ok(entry) = keyring::Entry::new(APP_IDENTIFIER, key) {
             let _ = entry.delete_credential();

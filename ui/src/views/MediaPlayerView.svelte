@@ -16,9 +16,14 @@
       } catch {
         // Keep free default
       }
-      unlisten = await subscribeEvent<EntitlementStatus>('entitlement-updated', (next) => {
+      const fn = await subscribeEvent<EntitlementStatus>('entitlement-updated', (next) => {
         if (!disposed && next) entitlement = next;
       });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     })();
     return () => {
       disposed = true;

@@ -110,27 +110,32 @@ object PlayerPreferencesStore {
         if (raw.isBlank()) return MobilePlayerPreferences()
         return runCatching {
             val o = JSONObject(raw)
+            fun safeFloat(key: String, def: Float, lo: Float, hi: Float): Float {
+                val v = o.optDouble(key, def.toDouble())
+                return (if (v.isFinite()) v.toFloat() else def).coerceIn(lo, hi)
+            }
             MobilePlayerPreferences(
                 doubleTapSeekSec = o.optInt("doubleTapSeekSec", 10).coerceIn(3, 60),
-                longPressSpeed = o.optDouble("longPressSpeed", 2.0).toFloat().coerceIn(1.25f, 3.0f),
+                longPressSpeed = safeFloat("longPressSpeed", 2.0f, 1.25f, 3.0f),
                 leftSwipeAction = runCatching { SwipeGestureAction.valueOf(o.optString("leftSwipeAction")) }
                     .getOrDefault(SwipeGestureAction.BRIGHTNESS),
                 rightSwipeAction = runCatching { SwipeGestureAction.valueOf(o.optString("rightSwipeAction")) }
                     .getOrDefault(SwipeGestureAction.VOLUME),
-                seekSensitivity = o.optDouble("seekSensitivity", 1.0).toFloat().coerceIn(0.4f, 2.0f),
+                seekSensitivity = safeFloat("seekSensitivity", 1.0f, 0.4f, 2.0f),
                 autoResume = o.optBoolean("autoResume", true),
                 autoPlayNext = o.optBoolean("autoPlayNext", true),
                 skipIntroSec = o.optInt("skipIntroSec", 0).coerceIn(0, 600),
                 skipOutroSec = o.optInt("skipOutroSec", 0).coerceIn(0, 600),
                 repeatMode = runCatching { MobileRepeatMode.valueOf(o.optString("repeatMode")) }
                     .getOrDefault(MobileRepeatMode.LIST),
-                sleepTimerMinutes = o.optInt("sleepTimerMinutes", 0),
+                // Sleep timer is transient per session and must reset cleanly on cold start
+                sleepTimerMinutes = 0,
                 backgroundAudioEnabled = o.optBoolean("backgroundAudioEnabled", true),
                 keepScreenOn = o.optBoolean("keepScreenOn", true),
                 preservePitch = o.optBoolean("preservePitch", true),
                 maxVolumePercent = o.optInt("maxVolumePercent", 200).coerceIn(100, 200),
                 subtitleFontSizeSp = o.optInt("subtitleFontSizeSp", 17).coerceIn(12, 34),
-                subtitleBgAlpha = o.optDouble("subtitleBgAlpha", 0.75).toFloat().coerceIn(0f, 1f),
+                subtitleBgAlpha = safeFloat("subtitleBgAlpha", 0.75f, 0f, 1f),
                 pauseOnWordLookup = o.optBoolean("pauseOnWordLookup", true),
                 autoSpeakOnWordLookup = o.optBoolean("autoSpeakOnWordLookup", false),
                 aspectMode = runCatching { MobileAspectMode.valueOf(o.optString("aspectMode")) }

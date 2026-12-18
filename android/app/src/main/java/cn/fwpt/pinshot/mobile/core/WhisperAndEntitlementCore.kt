@@ -2,17 +2,25 @@ package cn.fwpt.pinshot.mobile.core
 
 import android.content.Context
 import android.content.SharedPreferences
+import cn.fwpt.pinshot.mobile.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 enum class ProFeatureKey(val wireName: String, val label: String, val isPro: Boolean) {
     UNIVERSAL_MEDIA_PLAYBACK("universal_media_playback", "全格式视频/音频播放与手势逐帧操控", false),
@@ -82,11 +90,65 @@ object WhisperAndEntitlementCore {
         )
     )
 
+    private const val MAX_TEXT_RESPONSE_BYTES = 16 * 1024 * 1024
+    private const val MIN_MODEL_BYTES = 1 * 1024 * 1024L
+    private val NUMBERED_PREFIX_REGEX = Regex("""^\d+[.)、\s]+""")
+    private val LICENSE_CODE_REGEX = Regex("""^PS-[A-Z0-9-]{8,}$""")
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
         .build()
+
+    private fun readBoundedText(resp: Response, maxBytes: Int = MAX_TEXT_RESPONSE_BYTES): String {
+        val body = resp.body ?: return ""
+        val declared = body.contentLength()
+        if (declared > maxBytes.toLong()) error("服务端返回体超过安全限制")
+        val out = ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) error("服务端返回体超过安全限制")
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun isLoopbackHost(host: String): Boolean {
+        val h = host.lowercase(Locale.ROOT)
+        return h == "localhost" || h == "127.0.0.1" || h == "::1"
+    }
+
+    fun stripUriCredentials(rawUri: String): String {
+        val parsed = rawUri.toHttpUrlOrNull()
+        if (parsed != null) {
+            return parsed.newBuilder()
+                .username("")
+                .password("")
+                .query(null)
+                .fragment(null)
+                .build()
+                .toString()
+        }
+        return rawUri.substringBefore('?').substringBefore('#')
+    }
+
+    private fun hasValidGgmlMagic(file: File): Boolean {
+        if (!file.exists() || file.length() < MIN_MODEL_BYTES) return false
+        val header = ByteArray(4)
+        val n = FileInputStream(file).use { it.read(header) }
+        if (n < 4) return false
+        val magic = String(header, Charsets.ISO_8859_1)
+        return magic == "lmgg" || magic == "ggml" || magic == "ggmf" || magic == "ggjt" || magic == "GGUF"
+    }
 
     fun isFeatureUnlocked(feature: ProFeatureKey, entitlement: EntitlementSnapshot): Boolean {
         return !feature.isPro || entitlement.isPro || entitlement.isTrialActive
@@ -95,7 +157,7 @@ object WhisperAndEntitlementCore {
     fun getInstalledModels(context: Context): Set<String> {
         val dir = File(context.filesDir, "whisper-models")
         if (!dir.exists()) return emptySet()
-        return WHISPER_MODELS.filter { File(dir, it.fileName).let { f -> f.exists() && f.length() > 1024L } }
+        return WHISPER_MODELS.filter { File(dir, it.fileName).let { f -> f.exists() && f.length() >= MIN_MODEL_BYTES } }
             .map { it.id }
             .toSet()
     }
@@ -108,7 +170,7 @@ object WhisperAndEntitlementCore {
         runCatching {
             val dir = File(context.filesDir, "whisper-models").apply { mkdirs() }
             val dest = File(dir, spec.fileName)
-            val tmp = File(dir, "${spec.fileName}.part")
+            val tmp = File(dir, "${spec.fileName}.${System.nanoTime()}.part")
             val urls = listOf(spec.mirrorUrl, spec.officialUrl)
             var lastError: Throwable? = null
             for (url in urls) {
@@ -117,23 +179,39 @@ object WhisperAndEntitlementCore {
                     httpClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) error("HTTP ${resp.code}")
                         val body = resp.body ?: error("空响应体")
-                        val total = body.contentLength().coerceAtLeast(1L)
+                        val declaredTotal = body.contentLength()
+                        val total = declaredTotal.coerceAtLeast(1L)
+                        var lastPct = -1
                         body.byteStream().use { input ->
                             FileOutputStream(tmp).use { output ->
                                 val buf = ByteArray(32 * 1024)
                                 var downloaded = 0L
                                 while (true) {
+                                    coroutineContext.ensureActive()
                                     val n = input.read(buf)
                                     if (n <= 0) break
                                     output.write(buf, 0, n)
                                     downloaded += n
-                                    onProgress(((downloaded * 100L) / total).toInt().coerceIn(0, 100))
+                                    val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgress(pct)
+                                    }
+                                }
+                                if (declaredTotal > 0L && downloaded != declaredTotal) {
+                                    error("模型下载不完整 ($downloaded/$declaredTotal bytes)")
                                 }
                             }
                         }
                     }
+                    if (!hasValidGgmlMagic(tmp)) {
+                        error("下载的模型文件校验失败（非有效 GGML/GGUF Whisper 权重）")
+                    }
                     if (dest.exists()) dest.delete()
-                    tmp.renameTo(dest)
+                    if (!tmp.renameTo(dest)) {
+                        tmp.copyTo(dest, overwrite = true)
+                        tmp.delete()
+                    }
                     return@runCatching dest
                 } catch (t: Throwable) {
                     lastError = t
@@ -153,19 +231,25 @@ object WhisperAndEntitlementCore {
         runCatching {
             val cleanUrl = bridgeUrl.trim()
             if (cleanUrl.isEmpty()) error("请先配置局域网 PinShot PC 或本机 Whisper 服务地址")
+            val parsedUrl = cleanUrl.toHttpUrlOrNull()
+                ?: error("Whisper 服务地址无效，请输入合法的 http:// 或 https:// 地址")
+            if (parsedUrl.scheme !in setOf("http", "https")) {
+                error("Whisper 服务地址仅支持 http:// 或 https://")
+            }
+            val safeMediaUri = stripUriCredentials(mediaUri)
             val payload = JSONObject().apply {
-                put("mediaUri", mediaUri)
+                put("mediaUri", safeMediaUri)
                 put("title", title)
                 put("model", modelId)
                 put("bilingual", true)
             }.toString()
             val req = Request.Builder()
-                .url(cleanUrl)
+                .url(parsedUrl)
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Whisper 服务返回 HTTP ${resp.code}")
-                val body = resp.body?.string() ?: ""
+                val body = readBoundedText(resp)
                 parseWhisperBridgeResponse(body)
             }
         }
@@ -180,8 +264,10 @@ object WhisperAndEntitlementCore {
                 val cues = mutableListOf<BilingualSubtitleCue>()
                 for (i in 0 until segments.length()) {
                     val seg = segments.optJSONObject(i) ?: continue
-                    val startMs = seg.optLong("startMs", (seg.optDouble("start", 0.0) * 1000.0).toLong())
-                    val endMs = seg.optLong("endMs", (seg.optDouble("end", 0.0) * 1000.0).toLong())
+                    val startRaw = seg.optDouble("start", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    val endRaw = seg.optDouble("end", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+                    val startMs = seg.optLong("startMs", (startRaw * 1000.0).toLong()).coerceAtLeast(0L)
+                    val endMs = seg.optLong("endMs", (endRaw * 1000.0).toLong()).coerceAtLeast(0L)
                     val text = seg.optString("text", "").trim()
                     val trans = seg.optString("translation", "").trim()
                     if (text.isNotEmpty()) {
@@ -197,7 +283,7 @@ object WhisperAndEntitlementCore {
                         )
                     }
                 }
-                return cues
+                return cues.sortedBy { it.startMs }
             }
             val srtText = json.optString("srt", "")
             if (srtText.isNotEmpty()) {
@@ -216,6 +302,15 @@ object WhisperAndEntitlementCore {
         runCatching {
             val url = endpointUrl.trim()
             if (url.isEmpty()) error("请先填写翻译 API 地址（兼容本地 Ollama / OpenAI / DeepSeek / 通义千问）")
+            val parsedUrl = url.toHttpUrlOrNull()
+                ?: error("翻译 API 地址格式无效，请输入合法的 http:// 或 https:// 地址")
+            if (parsedUrl.scheme !in setOf("http", "https")) {
+                error("翻译 API 地址仅支持 http:// 或 https://")
+            }
+            val trimmedKey = apiKey.trim()
+            if (trimmedKey.isNotEmpty() && parsedUrl.scheme != "https" && !isLoopbackHost(parsedUrl.host)) {
+                error("携带 API Key 调用远程翻译服务时必须使用 HTTPS 加密连接")
+            }
             val numbered = cues.mapIndexed { idx, c -> "${idx + 1}. ${c.primaryText}" }.joinToString("\n")
             val bodyJson = JSONObject().apply {
                 put("model", modelName.ifBlank { "qwen2.5:7b" })
@@ -239,14 +334,14 @@ object WhisperAndEntitlementCore {
                 )
             }.toString()
             val reqBuilder = Request.Builder()
-                .url(url)
+                .url(parsedUrl)
                 .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            if (apiKey.isNotBlank()) {
-                reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+            if (trimmedKey.isNotEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $trimmedKey")
             }
             val reply = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) error("翻译接口失败 (HTTP ${resp.code})")
-                val root = JSONObject(resp.body?.string() ?: "{}")
+                val root = JSONObject(readBoundedText(resp).ifBlank { "{}" })
                 root.optJSONArray("choices")
                     ?.optJSONObject(0)
                     ?.optJSONObject("message")
@@ -255,7 +350,7 @@ object WhisperAndEntitlementCore {
                     ?: ""
             }
             val translatedLines = reply.lines()
-                .map { it.trim().replace(Regex("""^\d+[.)、\s]+"""), "").trim() }
+                .map { it.trim().replace(NUMBERED_PREFIX_REGEX, "").trim() }
                 .filter { it.isNotEmpty() }
             cues.mapIndexed { idx, cue ->
                 val zh = translatedLines.getOrNull(idx) ?: cue.secondaryText
@@ -264,8 +359,18 @@ object WhisperAndEntitlementCore {
         }
     }
 
-    fun loadEntitlement(prefs: SharedPreferences): EntitlementSnapshot {
-        val code = prefs.getString("pro_license_code", "") ?: ""
+    fun loadEntitlement(prefs: SharedPreferences, secretStore: SecureSecretStore? = null): EntitlementSnapshot {
+        var code = secretStore?.getSecret("pro_license_code").orEmpty()
+        if (code.isEmpty()) {
+            val legacy = prefs.getString("pro_license_code", "") ?: ""
+            if (legacy.isNotEmpty() && legacy != "GOOGLE_PLAY" && secretStore != null) {
+                secretStore.putSecret("pro_license_code", legacy)
+                prefs.edit().remove("pro_license_code").apply()
+                code = legacy
+            } else {
+                code = legacy
+            }
+        }
         val isPro = prefs.getBoolean("pro_unlocked", false)
         val trialStart = prefs.getLong("trial_started_at", 0L)
         val now = System.currentTimeMillis()
@@ -287,44 +392,56 @@ object WhisperAndEntitlementCore {
         )
     }
 
-    fun startSevenDayTrial(prefs: SharedPreferences): EntitlementSnapshot {
+    fun startSevenDayTrial(prefs: SharedPreferences, secretStore: SecureSecretStore? = null): EntitlementSnapshot {
         if (prefs.getLong("trial_started_at", 0L) == 0L) {
             prefs.edit().putLong("trial_started_at", System.currentTimeMillis()).apply()
         }
-        return loadEntitlement(prefs)
+        return loadEntitlement(prefs, secretStore)
     }
 
     suspend fun activateLicenseCode(
         prefs: SharedPreferences,
         rawCode: String,
-        deviceId: String
+        deviceId: String,
+        secretStore: SecureSecretStore? = null
     ): Result<EntitlementSnapshot> = withContext(Dispatchers.IO) {
         runCatching {
-            val code = rawCode.trim().uppercase()
-            if (!Regex("""^PS-[A-Z0-9-]{8,}$""").matches(code)) {
+            if (!BuildConfig.ALLOW_EXTERNAL_ACTIVATION_CODE) {
+                error("当前 Google Play 版本请通过 Google Play 订阅或买断解锁 Pro")
+            }
+            val code = rawCode.trim().uppercase(Locale.ROOT)
+            if (!LICENSE_CODE_REGEX.matches(code)) {
                 error("激活码格式无效，应为 PS-XXXX-XXXX-XXXX")
             }
             val payload = JSONObject().apply {
                 put("code", code)
                 put("device_id", deviceId)
                 put("platform", "android")
-                put("app_version", "1.12.0")
+                put("app_version", BuildConfig.VERSION_NAME)
             }.toString()
             val req = Request.Builder()
                 .url("$LICENSE_SERVER_URL/v1/licenses/activate")
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                val bodyStr = resp.body?.string() ?: "{}"
+                val bodyStr = readBoundedText(resp, 1024 * 1024).ifBlank { "{}" }
                 if (!resp.isSuccessful) {
                     val msg = runCatching { JSONObject(bodyStr).optString("error", "") }.getOrDefault("")
                     error(msg.ifEmpty { "激活验证失败 (HTTP ${resp.code})" })
                 }
-                prefs.edit()
-                    .putBoolean("pro_unlocked", true)
-                    .putString("pro_license_code", code)
-                    .apply()
-                loadEntitlement(prefs)
+                if (secretStore != null) {
+                    secretStore.putSecret("pro_license_code", code)
+                    prefs.edit()
+                        .putBoolean("pro_unlocked", true)
+                        .remove("pro_license_code")
+                        .apply()
+                } else {
+                    prefs.edit()
+                        .putBoolean("pro_unlocked", true)
+                        .putString("pro_license_code", code)
+                        .apply()
+                }
+                loadEntitlement(prefs, secretStore)
             }
         }
     }

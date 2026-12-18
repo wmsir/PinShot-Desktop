@@ -414,32 +414,48 @@ pub fn parse_webdav_propfind_xml(xml: &str, request_path: &str) -> Vec<RemoteDir
     entries
 }
 
+fn sanitize_emby_path_segment(seg: &str) -> String {
+    seg.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
 /// Builds Emby / Jellyfin items query URL (both servers share the same core REST schema).
 pub fn build_emby_items_url(base_url: &str, user_id: &str, parent_id: Option<&str>, limit: u32) -> String {
     let base = base_url.trim().trim_end_matches('/');
+    let safe_uid = sanitize_emby_path_segment(user_id);
     let mut url = format!(
-        "{base}/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie,Episode,Audio,MusicVideo,Video&Fields=Overview,Genres,MediaSources,Path,ProviderIds,RunTimeTicks,ProductionYear,CommunityRating&Limit={limit}"
+        "{base}/Users/{safe_uid}/Items?Recursive=true&IncludeItemTypes=Movie,Episode,Audio,MusicVideo,Video&Fields=Overview,Genres,MediaSources,Path,ProviderIds,RunTimeTicks,ProductionYear,CommunityRating&Limit={limit}"
     );
     if let Some(pid) = parent_id.filter(|s| !s.trim().is_empty()) {
-        url.push_str(&format!("&ParentId={}", pid.trim()));
+        let safe_pid = sanitize_emby_path_segment(pid);
+        if !safe_pid.is_empty() {
+            url.push_str(&format!("&ParentId={safe_pid}"));
+        }
     }
     url
 }
 
+/// Builds Emby / Jellyfin static stream URL WITHOUT embedding `api_key` in the query string
+/// (authentication is supplied strictly via the `X-Emby-Token` HTTP header to avoid URL/log leaks).
 pub fn build_emby_stream_url(
     base_url: &str,
     item_id: &str,
     is_audio: bool,
-    api_key: &str,
+    _api_key: &str,
 ) -> String {
     let base = base_url.trim().trim_end_matches('/');
     let kind_seg = if is_audio { "Audio" } else { "Videos" };
-    format!("{base}/{kind_seg}/{item_id}/stream?static=true&api_key={api_key}")
+    let safe_id = sanitize_emby_path_segment(item_id);
+    format!("{base}/{kind_seg}/{safe_id}/stream?static=true")
 }
 
 pub fn build_emby_image_url(base_url: &str, item_id: &str, image_type: &str, max_width: u32) -> String {
     let base = base_url.trim().trim_end_matches('/');
-    format!("{base}/Items/{item_id}/Images/{image_type}?maxWidth={max_width}&quality=90")
+    let safe_id = sanitize_emby_path_segment(item_id);
+    let safe_type = sanitize_emby_path_segment(image_type);
+    format!("{base}/Items/{safe_id}/Images/{safe_type}?maxWidth={max_width}&quality=90")
 }
 
 /// Maps an Emby / Jellyfin `/Users/{id}/Items` JSON payload into normalized `MediaPosterItem` cards.

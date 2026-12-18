@@ -21,28 +21,33 @@ const MAX_TRANSLATE_BLOCKS: usize = 80;
 
 /// Allows HTTPS endpoints anywhere and plain HTTP strictly on local loopback
 /// (`127.0.0.1`, `localhost`, `[::1]`) for local Ollama / LM Studio / vLLM servers.
+/// Uses strict URL parsing to reject prefix spoofing (`http://localhost.evil.com`, `http://localhost@evil.com`).
 pub fn is_safe_translation_endpoint(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("https://") {
-        return !rest.is_empty() && !rest.starts_with('/');
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
     }
-    if let Some(rest) = lower.strip_prefix("http://") {
-        return rest.starts_with("127.0.0.1")
-            || rest.starts_with("localhost")
-            || rest.starts_with("[::1]");
+    match parsed.scheme() {
+        "https" => parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false),
+        "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
     }
-    false
 }
 
 fn is_loopback_http(endpoint: &str) -> bool {
-    let lower = endpoint.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+    let Ok(parsed) = reqwest::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 fn build_openai_chat_url(endpoint: &str) -> String {

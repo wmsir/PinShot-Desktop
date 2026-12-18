@@ -1422,6 +1422,11 @@ impl AppState {
         if let Some(scroll) = self.scroll_session.lock().ok().and_then(|mut g| g.take()) {
             scroll.cancel();
         }
+        if let Ok(mut cancel_guard) = self.whisper_cancel.lock() {
+            if let Some(flag) = cancel_guard.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     pub fn set_background_ocr_sender(&self, tx: SyncSender<BgOcrJob>) {

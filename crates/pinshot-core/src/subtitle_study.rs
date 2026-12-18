@@ -88,6 +88,9 @@ fn parse_hms_timestamp_ms(raw: &str) -> Option<u64> {
     let mut sec_iter = sec_part.split('.');
     let s = sec_iter.next()?.trim().parse::<u64>().ok()?;
     let frac = sec_iter.next().unwrap_or("0").trim();
+    if !frac.is_ascii() {
+        return None;
+    }
     let ms = match frac.len() {
         0 => 0u64,
         1 => frac.parse::<u64>().ok()? * 100,
@@ -201,11 +204,10 @@ fn ass_color_to_css_hex(ass_color: &str) -> String {
         .trim_start_matches("&H")
         .trim_start_matches("&h")
         .trim_end_matches('&');
-    let hex = if cleaned.len() >= 6 {
-        &cleaned[cleaned.len() - 6..]
-    } else {
+    if !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) || cleaned.len() < 6 {
         return "#FFFFFF".to_string();
-    };
+    }
+    let hex = &cleaned[cleaned.len() - 6..];
     let bb = &hex[0..2];
     let gg = &hex[2..4];
     let rr = &hex[4..6];
@@ -660,7 +662,7 @@ pub fn lemmatize_english_word(raw: &str) -> Vec<String> {
             candidates.push(stem.to_string());
             candidates.push(format!("{stem}e"));
             let b = stem.as_bytes();
-            if b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
+            if stem.is_ascii() && b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
                 candidates.push(stem[..stem.len() - 1].to_string());
             }
         }
@@ -670,7 +672,7 @@ pub fn lemmatize_english_word(raw: &str) -> Vec<String> {
             candidates.push(stem.to_string());
             candidates.push(format!("{stem}e"));
             let b = stem.as_bytes();
-            if b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
+            if stem.is_ascii() && b.len() >= 2 && b[b.len() - 1] == b[b.len() - 2] {
                 candidates.push(stem[..stem.len() - 1].to_string());
             }
         }

@@ -27,6 +27,7 @@ const required = [
   'PinShotApp/PrivacyInfo.xcprivacy',
   'PinShotApp/PinShot.storekit',
   'PinShotApp/Sources/PinShotApp.swift',
+  'PinShotApp/Sources/KeychainSecretStore.swift',
   'PinShotApp/Sources/StoreKitManager.swift',
   'PinShotApp/Sources/DualEnginePlayerController.swift',
   'PinShotApp/Sources/PinShotRootView.swift',
@@ -46,6 +47,8 @@ assert(infoPlist.includes('NSLocalNetworkUsageDescription'), 'Info.plist must de
 
 const privacy = fs.readFileSync(path.join(IOS, 'PinShotApp/PrivacyInfo.xcprivacy'), 'utf8');
 assert(privacy.includes('CA92.1'), 'PrivacyInfo.xcprivacy must declare UserDefaults reason CA92.1');
+assert(privacy.includes('35F9.1'), 'PrivacyInfo.xcprivacy must declare SystemBootTime reason 35F9.1');
+assert(privacy.includes('E174.1'), 'PrivacyInfo.xcprivacy must declare DiskSpace reason E174.1');
 
 const storeKitSrc = fs.readFileSync(path.join(IOS, 'PinShotApp/Sources/StoreKitManager.swift'), 'utf8');
 assert(storeKitSrc.includes('cn.fwpt.pinshot.pro.yearly') && storeKitSrc.includes('cn.fwpt.pinshot.pro.lifetime'), 'StoreKitManager missing unified product IDs');

@@ -11,16 +11,24 @@ import jcifs.smb.SmbFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.w3c.dom.Element
+import org.xml.sax.InputSource
+import java.io.ByteArrayOutputStream
+import java.io.StringReader
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.Properties
 import java.util.concurrent.TimeUnit
+import javax.xml.parsers.DocumentBuilderFactory
 
 enum class MediaSourceKind(val wireName: String, val label: String) {
     LOCAL_DEVICE("local_folder", "本机音视频"),
@@ -139,56 +147,170 @@ object MediaSourceClient {
         )
     )
 
+    private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+    private const val MAX_TMDB_LOOKUPS_PER_SCRAPE = 25
+    private val SAFE_EMBY_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,128}$""")
+    private val HTTP_SCHEME_PREFIX_REGEX = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE)
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
+    private fun readBoundedBody(resp: Response, maxBytes: Int = MAX_RESPONSE_BYTES): String {
+        val body = resp.body ?: return ""
+        val declared = body.contentLength()
+        if (declared > maxBytes.toLong()) {
+            error("服务端响应体积超出安全上限 (${declared / 1024 / 1024} MB)")
+        }
+        val out = ByteArrayOutputStream()
+        body.byteStream().use { input ->
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) error("服务端响应体积超出安全上限")
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun executeSameOriginRequest(req: Request, maxHops: Int = 3): Response {
+        var current = req
+        val initialOrigin = current.url.let { "${it.scheme}://${it.host}:${it.port}" }
+        for (hop in 0..maxHops) {
+            val resp = httpClient.newCall(current).execute()
+            if (resp.code !in setOf(301, 302, 303, 307, 308)) {
+                return resp
+            }
+            val location = resp.header("Location")
+            resp.close()
+            if (location.isNullOrBlank() || hop == maxHops) {
+                error("HTTP 重定向无效或次数过多")
+            }
+            val nextUrl = current.url.resolve(location) ?: error("重定向地址无效")
+            val nextOrigin = "${nextUrl.scheme}://${nextUrl.host}:${nextUrl.port}"
+            if (!nextOrigin.equals(initialOrigin, ignoreCase = true)) {
+                error("已拦截跨源重定向以防凭据泄露")
+            }
+            current = current.newBuilder().url(nextUrl).build()
+        }
+        error("HTTP 重定向超出限制")
+    }
+
+    private fun containsPathTraversal(raw: String): Boolean {
+        if (raw.contains('\u0000') || raw.contains('\r') || raw.contains('\n')) return true
+        val lower = raw.lowercase(Locale.ROOT)
+        if ("%2e" in lower || "%2f" in lower || "%5c" in lower) return true
+        val normalized = raw.replace('\\', '/')
+        return normalized.split('/').any { it == ".." }
+    }
+
+    private fun requireValidHttpEndpoint(raw: String): okhttp3.HttpUrl {
+        val url = raw.trim().toHttpUrlOrNull()
+            ?: error("服务器地址无效，请输入合法的 http:// 或 https:// 地址")
+        if (url.scheme !in setOf("http", "https")) {
+            error("仅支持 http:// 或 https:// 媒体服务地址")
+        }
+        return url
+    }
+
+    private fun buildWebDavUrl(baseUrl: okhttp3.HttpUrl, rawPath: String, trailingSlash: Boolean): String {
+        val builder = baseUrl.newBuilder()
+        // Replace path segments cleanly when rawPath is absolute relative to host
+        val cleanSegments = rawPath.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        for (seg in cleanSegments) {
+            if (seg == ".." || seg == ".") error("检测到非法路径遍历片段")
+        }
+        val b = okhttp3.HttpUrl.Builder()
+            .scheme(baseUrl.scheme)
+            .host(baseUrl.host)
+            .port(baseUrl.port)
+        cleanSegments.forEach { b.addPathSegment(it) }
+        if (trailingSlash) {
+            b.addPathSegment("")
+        }
+        return b.build().toString()
+    }
+
     fun normalizeSmbUrl(raw: String): String {
-        val trimmed = raw.trim().replace('\\', '/')
-        if (trimmed.isEmpty() || ".." in trimmed) return ""
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || containsPathTraversal(trimmed)) return ""
+        val slashNorm = trimmed.replace('\\', '/')
         val withScheme = when {
-            trimmed.startsWith("smb://", ignoreCase = true) -> "smb://" + trimmed.substring(6).trimStart('/')
-            trimmed.startsWith("//") -> "smb://" + trimmed.trimStart('/')
-            else -> "smb://$trimmed"
+            slashNorm.startsWith("smb://", ignoreCase = true) -> "smb://" + slashNorm.substring(6).trimStart('/')
+            slashNorm.startsWith("//") -> "smb://" + slashNorm.trimStart('/')
+            else -> "smb://$slashNorm"
         }
         val body = withScheme.removePrefix("smb://").trimEnd('/')
         val segments = body.split('/').filter { it.isNotEmpty() }
-        if (segments.size < 2) return ""
+        if (segments.size < 2 || segments.any { it == ".." || it == "." }) return ""
         return "smb://" + segments.joinToString("/") + "/"
     }
 
     fun buildEmbyItemsUrl(baseEndpoint: String, userId: String): String {
         val base = baseEndpoint.trim().trimEnd('/')
+        if (!SAFE_EMBY_ID_REGEX.matches(userId)) {
+            error("Emby/Jellyfin 用户 ID 格式非法")
+        }
         return "$base/Users/$userId/Items?Recursive=true&IncludeItemTypes=Movie,Episode,Video,Audio&Fields=Overview,Path,ProductionYear,CommunityRating,MediaSources&Limit=300"
     }
 
-    fun buildEmbyStreamUrl(baseEndpoint: String, itemId: String, isAudio: Boolean, apiKey: String): String {
+    fun buildEmbyStreamUrl(baseEndpoint: String, itemId: String, isAudio: Boolean, @Suppress("UNUSED_PARAMETER") apiKey: String = ""): String {
         val base = baseEndpoint.trim().trimEnd('/')
+        if (!SAFE_EMBY_ID_REGEX.matches(itemId)) {
+            error("Emby/Jellyfin 媒体项 ID 格式非法")
+        }
         val segment = if (isAudio) "Audio" else "Videos"
-        return "$base/$segment/$itemId/stream?static=true&api_key=${URLEncoder.encode(apiKey, "UTF-8")}"
+        // Authenticate exclusively via X-Emby-Token request header (never leak api_key in URL/logs)
+        return "$base/$segment/$itemId/stream?static=true"
     }
 
     fun parseWebDavPropfindXml(xml: String, rootPath: String): List<RemoteDirEntry> {
+        if (xml.isBlank() || xml.length > MAX_RESPONSE_BYTES) return emptyList()
+        if (xml.contains("<!DOCTYPE", ignoreCase = true) || xml.contains("<!ENTITY", ignoreCase = true)) {
+            return emptyList()
+        }
         val cleanRoot = "/" + rootPath.trim().trim('/')
-        val responseRegex = Regex("""<(?:\w+:)?response\b[^>]*>(.*?)</(?:\w+:)?response>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val hrefRegex = Regex("""<(?:\w+:)?href[^>]*>(.*?)</(?:\w+:)?href>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val sizeRegex = Regex("""<(?:\w+:)?getcontentlength[^>]*>(\d+)</(?:\w+:)?getcontentlength>""", RegexOption.IGNORE_CASE)
-        val collectionRegex = Regex("""<(?:\w+:)?collection\b""", RegexOption.IGNORE_CASE)
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            isExpandEntityReferences = false
+            runCatching { isXIncludeAware = false }
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+        }
+        val doc = runCatching {
+            val builder = factory.newDocumentBuilder()
+            builder.setEntityResolver { _, _ -> InputSource(StringReader("")) }
+            builder.parse(InputSource(StringReader(xml)))
+        }.getOrNull() ?: return emptyList()
 
+        val responses = doc.getElementsByTagNameNS("*", "response")
         val out = mutableListOf<RemoteDirEntry>()
-        for (m in responseRegex.findAll(xml)) {
-            val block = m.groupValues[1]
-            val rawHref = hrefRegex.find(block)?.groupValues?.get(1)?.trim() ?: continue
+        for (i in 0 until responses.length) {
+            val respEl = responses.item(i) as? Element ?: continue
+            val hrefNode = respEl.getElementsByTagNameNS("*", "href").item(0) ?: continue
+            val rawHref = hrefNode.textContent?.trim() ?: continue
+            if (rawHref.isEmpty()) continue
             val decoded = runCatching { URLDecoder.decode(rawHref, "UTF-8") }.getOrDefault(rawHref)
-            val pathOnly = decoded.replace(Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE), "")
+            if (containsPathTraversal(decoded)) continue
+            val pathOnly = decoded.replace(HTTP_SCHEME_PREFIX_REGEX, "")
             val normPath = "/" + pathOnly.trim('/')
             if (normPath.equals(cleanRoot, ignoreCase = true) || normPath == "/") continue
-            val isDir = collectionRegex.containsMatchIn(block) || rawHref.endsWith("/")
+            val hasCollection = respEl.getElementsByTagNameNS("*", "collection").length > 0
+            val isDir = hasCollection || rawHref.endsWith("/")
             val name = MediaFormatCatalog.extractFileName(normPath)
             if (name.isEmpty()) continue
-            val size = sizeRegex.find(block)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val sizeText = respEl.getElementsByTagNameNS("*", "getcontentlength").item(0)?.textContent?.trim()
+            val size = sizeText?.toLongOrNull() ?: 0L
             out.add(
                 RemoteDirEntry(
                     name = name,
@@ -206,19 +328,20 @@ object MediaSourceClient {
         val root = JSONObject(jsonStr)
         val arr = root.optJSONArray("Items") ?: JSONArray()
         val base = source.endpoint.trim().trimEnd('/')
+        val embyAuthHeader = if (source.secret.isNotBlank()) "X-Emby-Token:${source.secret.trim()}" else ""
         val out = mutableListOf<MediaPosterItem>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val itemId = obj.optString("Id", "")
-            if (itemId.isEmpty()) continue
+            if (!SAFE_EMBY_ID_REGEX.matches(itemId)) continue
             val typeStr = obj.optString("Type", "Video")
             val isAudio = typeStr.equals("Audio", ignoreCase = true)
             val rawPath = obj.optString("Path", obj.optString("Name", "media.mp4"))
             val fname = MediaFormatCatalog.extractFileName(rawPath)
             val parsed = MediaFormatCatalog.parseMediaFilename(fname)
             val title = obj.optString("Name", "").ifEmpty { parsed.cleanTitle }
-            val streamUrl = buildEmbyStreamUrl(base, itemId, isAudio, source.secret)
-            val posterUrl = "$base/Items/$itemId/Images/Primary?maxWidth=500&api_key=${URLEncoder.encode(source.secret, "UTF-8")}"
+            val streamUrl = buildEmbyStreamUrl(base, itemId, isAudio)
+            val posterUrl = "$base/Items/$itemId/Images/Primary?maxWidth=500"
             val mediaType = when {
                 isAudio -> ScrapedMediaType.MUSIC
                 typeStr.equals("Movie", ignoreCase = true) -> ScrapedMediaType.MOVIE
@@ -236,7 +359,7 @@ object MediaSourceClient {
                     year = obj.optInt("ProductionYear", 0).takeIf { it > 1900 } ?: parsed.year,
                     season = obj.optInt("ParentIndexNumber", 0).takeIf { it > 0 } ?: parsed.season,
                     episode = obj.optInt("IndexNumber", 0).takeIf { it > 0 } ?: parsed.episode,
-                    rating = obj.optDouble("CommunityRating", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                    rating = obj.optDouble("CommunityRating", 0.0).takeIf { it.isFinite() } ?: 0.0,
                     overview = obj.optString("Overview", ""),
                     playUri = streamUrl,
                     fileName = fname,
@@ -244,7 +367,8 @@ object MediaSourceClient {
                     resolution = parsed.resolution,
                     hdrTag = parsed.hdrTag,
                     audioTag = parsed.audioTag,
-                    posterUrl = posterUrl
+                    posterUrl = posterUrl,
+                    authHeader = embyAuthHeader
                 )
             )
         }
@@ -276,7 +400,30 @@ object MediaSourceClient {
                 MediaSourceKind.LOCAL_DEVICE -> emptyList()
             }
             if (source.tmdbApiKey.isNotBlank()) {
-                rawItems.map { item -> enrichWithTmdb(item, source.tmdbApiKey) }
+                val tmdbCache = mutableMapOf<String, MediaPosterItem>()
+                var lookups = 0
+                rawItems.map { item ->
+                    if (item.posterUrl.isNotEmpty() || item.assetKind == MediaAssetKind.AUDIO) {
+                        item
+                    } else {
+                        val cacheKey = "${item.mediaType.name}:${item.title.lowercase(Locale.ROOT)}"
+                        tmdbCache[cacheKey]?.let { cached ->
+                            item.copy(
+                                title = cached.title,
+                                overview = cached.overview.ifEmpty { item.overview },
+                                rating = if (cached.rating > 0.0) cached.rating else item.rating,
+                                posterUrl = cached.posterUrl
+                            )
+                        } ?: if (lookups < MAX_TMDB_LOOKUPS_PER_SCRAPE) {
+                            lookups++
+                            val enriched = enrichWithTmdb(item, source.tmdbApiKey)
+                            tmdbCache[cacheKey] = enriched
+                            enriched
+                        } else {
+                            item
+                        }
+                    }
+                }
             } else {
                 rawItems
             }
@@ -284,34 +431,49 @@ object MediaSourceClient {
     }
 
     private fun scrapeEmbyOrJellyfin(source: MediaSourceConfig): List<MediaPosterItem> {
-        val base = source.endpoint.trim().trimEnd('/')
+        val baseUrl = requireValidHttpEndpoint(source.endpoint)
+        val base = baseUrl.toString().trimEnd('/')
+        val token = source.secret.trim()
+        if (token.contains('\r') || token.contains('\n')) error("API Key 包含非法换行字符")
         val userReq = Request.Builder()
             .url("$base/Users")
-            .header("X-Emby-Token", source.secret)
+            .header("X-Emby-Token", token)
             .get()
             .build()
-        val userId = httpClient.newCall(userReq).execute().use { resp ->
+        val userId = executeSameOriginRequest(userReq).use { resp ->
             if (!resp.isSuccessful) error("Emby/Jellyfin 认证失败 (HTTP ${resp.code})")
-            val arr = JSONArray(resp.body?.string() ?: "[]")
+            val arr = JSONArray(readBoundedBody(resp).ifBlank { "[]" })
             if (arr.length() == 0) error("未找到 Emby/Jellyfin 用户，请核对 API Key")
             arr.getJSONObject(0).getString("Id")
         }
         val itemsReq = Request.Builder()
             .url(buildEmbyItemsUrl(base, userId))
-            .header("X-Emby-Token", source.secret)
+            .header("X-Emby-Token", token)
             .get()
             .build()
-        return httpClient.newCall(itemsReq).execute().use { resp ->
+        return executeSameOriginRequest(itemsReq).use { resp ->
             if (!resp.isSuccessful) error("拉取媒体库失败 (HTTP ${resp.code})")
-            parseEmbyItemsJson(resp.body?.string() ?: "{}", source)
+            parseEmbyItemsJson(readBoundedBody(resp).ifBlank { "{}" }, source)
         }
     }
 
     private fun scrapeWebDav(source: MediaSourceConfig): List<MediaPosterItem> {
-        val base = source.endpoint.trim().trimEnd('/')
-        val sub = source.rootPath.trim().trimStart('/')
-        val targetUrl = if (sub.isNotEmpty()) "$base/$sub/" else "$base/"
+        val baseUrl = requireValidHttpEndpoint(source.endpoint)
+        if (containsPathTraversal(source.rootPath)) error("WebDAV 起始路径包含非法路径遍历字符")
+        val basePath = baseUrl.encodedPath.trimEnd('/')
+        val sub = source.rootPath.trim().trim('/')
+        val fullRequestPath = when {
+            sub.isEmpty() -> basePath.ifEmpty { "/" }
+            basePath.isNotEmpty() && ("/$sub").startsWith("$basePath/", ignoreCase = true) -> "/$sub"
+            else -> "$basePath/$sub"
+        }
+        val targetUrl = buildWebDavUrl(baseUrl, fullRequestPath, trailingSlash = true)
         val authHeader = if (source.username.isNotBlank() || source.secret.isNotBlank()) {
+            if (source.username.contains('\r') || source.username.contains('\n') ||
+                source.secret.contains('\r') || source.secret.contains('\n')
+            ) {
+                error("WebDAV 用户名或密码包含非法字符")
+            }
             Credentials.basic(source.username, source.secret)
         } else {
             ""
@@ -325,22 +487,21 @@ object MediaSourceClient {
         if (authHeader.isNotEmpty()) {
             reqBuilder.header("Authorization", authHeader)
         }
-        val xml = httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+        val xml = executeSameOriginRequest(reqBuilder.build()).use { resp ->
             if (!resp.isSuccessful && resp.code != 207) {
                 error("WebDAV 目录访问失败 (HTTP ${resp.code})")
             }
-            resp.body?.string() ?: ""
+            readBoundedBody(resp)
         }
-        val entries = parseWebDavPropfindXml(xml, source.rootPath)
+        val entries = parseWebDavPropfindXml(xml, fullRequestPath)
         val allPaths = entries.filter { !it.isDirectory }.map { it.path }
-        val hostPrefix = Regex("""^(https?://[^/]+)""", RegexOption.IGNORE_CASE).find(base)?.groupValues?.get(1) ?: base
 
         return entries.filter { !it.isDirectory && MediaFormatCatalog.isPlayableMedia(it.name) }.mapIndexed { idx, entry ->
             val parsed = MediaFormatCatalog.parseMediaFilename(entry.name)
             val sidecars = MediaFormatCatalog.matchSidecarAssets(entry.name, allPaths)
-            val fullUrl = "$hostPrefix${entry.path}"
-            val posterUrl = if (sidecars.posterPath.isNotEmpty()) "$hostPrefix${sidecars.posterPath}" else ""
-            val subUrl = sidecars.subtitles.firstOrNull()?.let { "$hostPrefix${it.path}" } ?: ""
+            val fullUrl = buildWebDavUrl(baseUrl, entry.path, trailingSlash = false)
+            val posterUrl = if (sidecars.posterPath.isNotEmpty()) buildWebDavUrl(baseUrl, sidecars.posterPath, trailingSlash = false) else ""
+            val subUrl = sidecars.subtitles.firstOrNull()?.let { buildWebDavUrl(baseUrl, it.path, trailingSlash = false) } ?: ""
             MediaPosterItem(
                 id = "${source.id}_dav_$idx",
                 sourceId = source.id,
@@ -367,43 +528,53 @@ object MediaSourceClient {
     private fun scrapeSmbShare(source: MediaSourceConfig): List<MediaPosterItem> {
         val baseUrl = normalizeSmbUrl(source.endpoint)
         if (baseUrl.isEmpty()) error("SMB 共享地址格式无效，请使用 smb://主机/共享名/")
-        val sub = source.rootPath.trim().trim('/')
+        if (containsPathTraversal(source.rootPath)) error("SMB 起始路径包含非法路径遍历字符")
+        val sub = source.rootPath.trim().replace('\\', '/').trim('/')
         val fullDirUrl = if (sub.isNotEmpty()) "$baseUrl$sub/" else baseUrl
         val ctx = createSmbContext(source.username, source.secret)
-        val dir = SmbFile(fullDirUrl, ctx)
-        val files = dir.listFiles() ?: emptyArray()
-        val siblingPaths = files.filter { !it.isDirectory }.map { it.canonicalPath }
-
-        val out = mutableListOf<MediaPosterItem>()
-        files.forEachIndexed { idx, f ->
-            if (!f.isDirectory && MediaFormatCatalog.isPlayableMedia(f.name)) {
-                val parsed = MediaFormatCatalog.parseMediaFilename(f.name)
-                val sidecars = MediaFormatCatalog.matchSidecarAssets(f.name, siblingPaths)
-                out.add(
-                    MediaPosterItem(
-                        id = "${source.id}_smb_$idx",
-                        sourceId = source.id,
-                        sourceKind = MediaSourceKind.SMB,
-                        title = parsed.cleanTitle,
-                        mediaType = parsed.mediaType,
-                        assetKind = MediaFormatCatalog.classifyAssetKind(f.name),
-                        year = parsed.year,
-                        season = parsed.season,
-                        episode = parsed.episode,
-                        playUri = f.canonicalPath,
-                        fileName = f.name,
-                        extension = MediaFormatCatalog.extractExtension(f.name),
-                        resolution = parsed.resolution,
-                        hdrTag = parsed.hdrTag,
-                        audioTag = parsed.audioTag,
-                        subtitleUrl = sidecars.subtitles.firstOrNull()?.path ?: "",
-                        smbUsername = source.username,
-                        smbPassword = source.secret
-                    )
-                )
+        var dir: SmbFile? = null
+        try {
+            dir = SmbFile(fullDirUrl, ctx)
+            val files = dir.listFiles() ?: emptyArray()
+            try {
+                val siblingPaths = files.filter { !it.isDirectory }.map { it.canonicalPath }
+                val out = mutableListOf<MediaPosterItem>()
+                files.forEachIndexed { idx, f ->
+                    if (!f.isDirectory && MediaFormatCatalog.isPlayableMedia(f.name)) {
+                        val parsed = MediaFormatCatalog.parseMediaFilename(f.name)
+                        val sidecars = MediaFormatCatalog.matchSidecarAssets(f.name, siblingPaths)
+                        out.add(
+                            MediaPosterItem(
+                                id = "${source.id}_smb_$idx",
+                                sourceId = source.id,
+                                sourceKind = MediaSourceKind.SMB,
+                                title = parsed.cleanTitle,
+                                mediaType = parsed.mediaType,
+                                assetKind = MediaFormatCatalog.classifyAssetKind(f.name),
+                                year = parsed.year,
+                                season = parsed.season,
+                                episode = parsed.episode,
+                                playUri = f.canonicalPath,
+                                fileName = f.name,
+                                extension = MediaFormatCatalog.extractExtension(f.name),
+                                resolution = parsed.resolution,
+                                hdrTag = parsed.hdrTag,
+                                audioTag = parsed.audioTag,
+                                subtitleUrl = sidecars.subtitles.firstOrNull()?.path ?: "",
+                                smbUsername = source.username,
+                                smbPassword = source.secret
+                            )
+                        )
+                    }
+                }
+                return out
+            } finally {
+                files.forEach { runCatching { it.close() } }
             }
+        } finally {
+            runCatching { dir?.close() }
+            runCatching { ctx.close() }
         }
-        return out
     }
 
     private fun enrichWithTmdb(item: MediaPosterItem, apiKey: String): MediaPosterItem {
@@ -413,17 +584,22 @@ object MediaSourceClient {
             val q = URLEncoder.encode(item.title, "UTF-8")
             val url = "https://api.themoviedb.org/3/search/$type?api_key=${URLEncoder.encode(apiKey, "UTF-8")}&language=zh-CN&query=$q"
             val req = Request.Builder().url(url).get().build()
-            httpClient.newCall(req).execute().use { resp ->
+            executeSameOriginRequest(req).use { resp ->
                 if (!resp.isSuccessful) return item
-                val results = JSONObject(resp.body?.string() ?: "{}").optJSONArray("results") ?: return item
+                val results = JSONObject(readBoundedBody(resp, 2 * 1024 * 1024).ifBlank { "{}" }).optJSONArray("results") ?: return item
                 if (results.length() == 0) return item
                 val top = results.getJSONObject(0)
                 val posterPath = top.optString("poster_path", "")
+                val safePoster = if (posterPath.startsWith("/") && !containsPathTraversal(posterPath)) {
+                    "https://image.tmdb.org/t/p/w500$posterPath"
+                } else {
+                    item.posterUrl
+                }
                 item.copy(
                     title = top.optString("title", top.optString("name", "")).ifEmpty { item.title },
                     overview = top.optString("overview", "").ifEmpty { item.overview },
-                    rating = top.optDouble("vote_average", item.rating).takeIf { !it.isNaN() } ?: item.rating,
-                    posterUrl = if (posterPath.isNotEmpty()) "https://image.tmdb.org/t/p/w500$posterPath" else item.posterUrl
+                    rating = top.optDouble("vote_average", item.rating).takeIf { it.isFinite() } ?: item.rating,
+                    posterUrl = safePoster
                 )
             }
         }.getOrDefault(item)

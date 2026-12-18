@@ -1,7 +1,39 @@
 import PinShotCore
 import StoreKit
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let orig = task.originalRequest?.url
+        let next = request.url
+        let sameOrigin = orig?.scheme?.lowercased() == next?.scheme?.lowercased()
+            && orig?.host?.lowercased() == next?.host?.lowercased()
+            && orig?.port == next?.port
+        if sameOrigin {
+            completionHandler(request)
+        } else {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "X-Emby-Token")
+            completionHandler(sanitized)
+        }
+    }
+}
+
+private let pinShotSecureURLSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 20
+    config.timeoutIntervalForResource = 45
+    return URLSession(configuration: config, delegate: SameOriginRedirectDelegate(), delegateQueue: nil)
+}()
 
 struct PinShotRootView: View {
     @EnvironmentObject private var storeKit: StoreKitManager
@@ -13,6 +45,8 @@ struct PinShotRootView: View {
     @State private var sources: [MediaSourceConfig] = Self.loadSources()
     @State private var vocabCards: [VocabCardItem] = Self.loadVocab()
     @State private var subtitles: [BilingualSubtitleCue] = []
+    @State private var activeCue: BilingualSubtitleCue?
+    @State private var activeCueTokens: [SubtitleWordToken] = []
     @State private var bannerMessage: String = ""
 
     @State private var showMediaImporter = false
@@ -31,6 +65,17 @@ struct PinShotRootView: View {
     @State private var lookupHit: WordLookupResult?
     @State private var lookupSentence: String = ""
     @State private var lookupTranslation: String = ""
+
+    // Scrubbing & touch-gesture baseline states (prevents cumulative runaway)
+    @State private var isScrubbing: Bool = false
+    @State private var scrubPositionMs: Double = 0
+    @State private var dragLockedIntent: TouchGestureIntent = .none
+    @State private var dragStartMs: Int64 = 0
+    @State private var dragStartBrightness: CGFloat = 0.75
+    @State private var dragStartVolume: Int = 100
+    @State private var dragActive: Bool = false
+    @State private var preBoostSpeed: Double = 1.0
+    @State private var outroHandledItemId: String = ""
 
     // Source form state
     @State private var srcKind: MediaSourceKind = .webDav
@@ -64,20 +109,27 @@ struct PinShotRootView: View {
             player.onRemotePrev = { playAdjacent(-1) }
         }
         .onChange(of: player.currentMs) { curMs in
+            refreshActiveCue(atMs: curMs)
             if abEnabled && abStartMs >= 0 && abEndMs > abStartMs && curMs >= abEndMs {
                 player.seek(toMs: abStartMs)
             }
             if prefs.skipOutroSec > 0 && player.durationMs > Int64((prefs.skipOutroSec + 15) * 1000) {
                 let outroStart = player.durationMs - Int64(prefs.skipOutroSec * 1000)
-                if curMs >= outroStart && player.isPlaying {
+                let curId = player.activeItem?.id ?? ""
+                if curMs >= outroStart && player.isPlaying && !curId.isEmpty && outroHandledItemId != curId {
+                    outroHandledItemId = curId
                     handleTrackEnded()
                 }
             }
             if let deadline = sleepDeadline, Date() >= deadline {
                 sleepDeadline = nil
+                prefs.sleepTimerMinutes = 0
                 player.pause()
                 flashHud("睡眠定时已到，已自动暂停")
             }
+        }
+        .onChange(of: subtitles) { _ in
+            refreshActiveCue(atMs: player.currentMs)
         }
         .onOpenURL { url in
             openLocalMediaURL(url)
@@ -217,16 +269,15 @@ struct PinShotRootView: View {
                         }
                     }
 
-                    // Clickable Bilingual Subtitle Overlay
-                    if let cue = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: player.currentMs),
+                    // Clickable Bilingual Subtitle Overlay (cached cue & tokens)
+                    if let cue = activeCue,
                        subtitleMode != "off",
                        !(player.activeItem?.assetKind == .audio && prefs.showSyncedLyricsInAudio) {
                         VStack {
                             Spacer()
                             VStack(spacing: 4) {
                                 if subtitleMode != "secondary" {
-                                    let tokens = SubtitleStudyEngine.tokenizeSentence(cue.primaryText)
-                                    WrapWordFlowView(tokens: tokens, fontSize: CGFloat(prefs.subtitleFontSizePt), fontName: player.registeredFontName) { word in
+                                    WrapWordFlowView(tokens: activeCueTokens, fontSize: CGFloat(prefs.subtitleFontSizePt), fontName: player.registeredFontName) { word in
                                         guard !screenLocked else { return }
                                         if prefs.pauseOnWordLookup { player.pause() }
                                         if prefs.autoSpeakOnWordLookup { player.speakEnglishWord(word) }
@@ -281,43 +332,43 @@ struct PinShotRootView: View {
                     DragGesture(minimumDistance: 16)
                         .onChanged { val in
                             guard !screenLocked else { return }
+                            if !dragActive {
+                                dragActive = true
+                                dragStartMs = player.currentMs
+                                dragStartBrightness = activeScreen()?.brightness ?? 0.75
+                                dragStartVolume = player.volumePercent
+                                dragLockedIntent = .none
+                            }
                             let ratio = Double(val.startLocation.x / max(1, geo.size.width))
-                            let intent = SubtitleStudyEngine.classifyTouchGesture(
-                                deltaX: Double(val.translation.width),
-                                deltaY: Double(val.translation.height),
-                                startXRatio: ratio
-                            )
-                            switch intent {
+                            if dragLockedIntent == .none {
+                                dragLockedIntent = SubtitleStudyEngine.classifyTouchGesture(
+                                    deltaX: Double(val.translation.width),
+                                    deltaY: Double(val.translation.height),
+                                    startXRatio: ratio
+                                )
+                            }
+                            switch dragLockedIntent {
                             case .seek:
                                 let deltaMs = Int64(Double(val.translation.width) * 70.0 * prefs.seekSensitivity)
-                                let target = max(0, min(player.durationMs, player.currentMs + deltaMs))
+                                let target = max(0, min(player.durationMs, dragStartMs + deltaMs))
                                 flashHud("手势定位 \(SubtitleStudyEngine.formatMsToClock(target))")
                             case .brightness:
-                                if prefs.leftSwipeAction == .brightness {
-                                    let b = max(0.05, min(1.0, UIScreen.main.brightness - val.translation.height / 1800))
-                                    UIScreen.main.brightness = b
-                                    flashHud("屏幕亮度 \(Int(b * 100))%")
-                                }
+                                applyVerticalSwipeAction(prefs.leftSwipeAction, translationY: val.translation.height)
                             case .volume:
-                                if prefs.rightSwipeAction == .volume {
-                                    let v = max(0, min(prefs.maxVolumePercent, player.volumePercent - Int(val.translation.height / 24)))
-                                    player.setVolumePercent(v, maxPct: prefs.maxVolumePercent)
-                                    flashHud("音量 \(v)%")
-                                }
+                                applyVerticalSwipeAction(prefs.rightSwipeAction, translationY: val.translation.height)
                             case .none:
                                 break
                             }
                         }
                         .onEnded { val in
+                            defer {
+                                dragActive = false
+                                dragLockedIntent = .none
+                            }
                             guard !screenLocked else { return }
-                            let ratio = Double(val.startLocation.x / max(1, geo.size.width))
-                            if SubtitleStudyEngine.classifyTouchGesture(
-                                deltaX: Double(val.translation.width),
-                                deltaY: Double(val.translation.height),
-                                startXRatio: ratio
-                            ) == .seek {
+                            if dragLockedIntent == .seek {
                                 let deltaMs = Int64(Double(val.translation.width) * 70.0 * prefs.seekSensitivity)
-                                player.seek(toMs: max(0, min(player.durationMs, player.currentMs + deltaMs)))
+                                player.seek(toMs: max(0, min(player.durationMs, dragStartMs + deltaMs)))
                             }
                         }
                 )
@@ -328,11 +379,12 @@ struct PinShotRootView: View {
                 .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
                     guard !screenLocked else { return }
                     if pressing {
+                        preBoostSpeed = player.playbackSpeed
                         player.setSpeed(prefs.longPressSpeed)
                         flashHud("长按极速 \(String(format: "%.1f", prefs.longPressSpeed))×")
                     } else if player.playbackSpeed == prefs.longPressSpeed {
-                        player.setSpeed(1.0)
-                        flashHud("恢复 1.0×")
+                        player.setSpeed(preBoostSpeed)
+                        flashHud("恢复 \(String(format: "%.2f", preBoostSpeed))×")
                     }
                 }, perform: {})
             }
@@ -341,39 +393,42 @@ struct PinShotRootView: View {
                 bottomControlDeck
             }
         }
-        // iPadOS / Hardware Keyboard Shortcuts (grouped <= 10 per ViewBuilder block for iOS 16 compatibility)
+        // iPadOS / Hardware Keyboard Shortcuts (gated on active player tab & unlocked screen)
         .background(
             ZStack {
                 Group {
-                    Button("") { player.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
-                    Button("") { player.togglePlayPause() }.keyboardShortcut("k", modifiers: [])
-                    Button("") { player.seek(toMs: player.currentMs - Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.leftArrow, modifiers: [])
-                    Button("") { player.seek(toMs: player.currentMs + Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.rightArrow, modifiers: [])
-                    Button("") { player.seek(toMs: player.currentMs - 30_000) }.keyboardShortcut("j", modifiers: [])
-                    Button("") { player.seek(toMs: player.currentMs + 30_000) }.keyboardShortcut("l", modifiers: [])
-                    Button("") { _ = player.stepFrame(delta: -1) }.keyboardShortcut(",", modifiers: [])
-                    Button("") { _ = player.stepFrame(delta: 1) }.keyboardShortcut(".", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut("k", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs - Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs + Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs - 30_000) }.keyboardShortcut("j", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs + 30_000) }.keyboardShortcut("l", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.stepFrame(delta: -1) }.keyboardShortcut(",", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.stepFrame(delta: 1) }.keyboardShortcut(".", modifiers: [])
                 }
                 Group {
-                    Button("") { player.setSpeed(1.0) }.keyboardShortcut("z", modifiers: [])
-                    Button("") { player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("x", modifiers: [])
-                    Button("") { player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("[", modifiers: [])
-                    Button("") { player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("c", modifiers: [])
-                    Button("") { player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("]", modifiers: [])
-                    Button("") { player.setVolumePercent(player.volumePercent + 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.upArrow, modifiers: [])
-                    Button("") { player.setVolumePercent(player.volumePercent - 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.downArrow, modifiers: [])
-                    Button("") { player.setVolumePercent(player.volumePercent > 0 ? 0 : 100, maxPct: prefs.maxVolumePercent) }.keyboardShortcut("m", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(1.0) }.keyboardShortcut("z", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("x", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("[", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("c", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("]", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent + 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent - 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.downArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent > 0 ? 0 : 100, maxPct: prefs.maxVolumePercent) }.keyboardShortcut("m", modifiers: [])
                 }
                 Group {
                     Button("") {
+                        guard !screenLocked, selectedTab == 0 else { return }
                         subtitleMode = subtitleMode == "bilingual" ? "primary" : subtitleMode == "primary" ? "secondary" : subtitleMode == "secondary" ? "off" : "bilingual"
                         flashHud("字幕模式：\(subtitleMode)")
                     }.keyboardShortcut("s", modifiers: [])
                     Button("") {
+                        guard !screenLocked, selectedTab == 0 else { return }
                         abStartMs = player.currentMs
                         flashHud("已设 A 点")
                     }.keyboardShortcut("a", modifiers: [])
                     Button("") {
+                        guard !screenLocked, selectedTab == 0 else { return }
                         if abEnabled {
                             abEnabled = false; abStartMs = -1; abEndMs = -1
                             flashHud("已关闭 A-B 复读")
@@ -385,19 +440,21 @@ struct PinShotRootView: View {
                         }
                     }.keyboardShortcut("b", modifiers: [])
                     Button("") {
+                        guard !screenLocked, selectedTab == 0 else { return }
                         prefs.repeatMode = prefs.repeatMode.next()
                         savePrefs()
                         flashHud("循环：\(prefs.repeatMode.label)")
                     }.keyboardShortcut("r", modifiers: [])
                     Button("") {
+                        guard !screenLocked, selectedTab == 0 else { return }
                         prefs.aspectMode = prefs.aspectMode.next()
                         player.applyAspect(prefs.aspectMode)
                         savePrefs()
                         flashHud("比例：\(prefs.aspectMode.label)")
                     }.keyboardShortcut("v", modifiers: [])
-                    Button("") { _ = player.togglePiP() }.keyboardShortcut("p", modifiers: [])
-                    Button("") { playAdjacent(-1) }.keyboardShortcut("[", modifiers: .command)
-                    Button("") { playAdjacent(1) }.keyboardShortcut("]", modifiers: .command)
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.togglePiP() }.keyboardShortcut("p", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; playAdjacent(-1) }.keyboardShortcut("[", modifiers: .command)
+                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; playAdjacent(1) }.keyboardShortcut("]", modifiers: .command)
                 }
             }
             .opacity(0)
@@ -440,15 +497,15 @@ struct PinShotRootView: View {
             if prefs.showSyncedLyricsInAudio && !subtitles.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: 6) {
-                        let active = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: player.currentMs)
                         ForEach(subtitles) { cue in
+                            let isCur = activeCue?.id == cue.id
                             Button {
                                 player.seek(toMs: cue.startMs)
                             } label: {
                                 VStack(spacing: 2) {
                                     Text(cue.primaryText)
-                                        .font(active?.id == cue.id ? .subheadline.bold() : .caption)
-                                        .foregroundStyle(active?.id == cue.id ? .white : .secondary)
+                                        .font(isCur ? .subheadline.bold() : .caption)
+                                        .foregroundStyle(isCur ? .white : .secondary)
                                     if !cue.secondaryText.isEmpty {
                                         Text(cue.secondaryText).font(.caption2).foregroundStyle(.cyan)
                                     }
@@ -472,10 +529,19 @@ struct PinShotRootView: View {
         VStack(spacing: 6) {
             Slider(
                 value: Binding(
-                    get: { Double(player.currentMs) },
-                    set: { player.seek(toMs: Int64($0)) }
+                    get: { isScrubbing ? scrubPositionMs : Double(player.currentMs) },
+                    set: { scrubPositionMs = $0 }
                 ),
-                in: 0...Double(max(1, player.durationMs))
+                in: 0...Double(max(1, player.durationMs)),
+                onEditingChanged: { editing in
+                    if editing {
+                        isScrubbing = true
+                        scrubPositionMs = Double(player.currentMs)
+                    } else {
+                        isScrubbing = false
+                        player.seek(toMs: Int64(scrubPositionMs))
+                    }
+                }
             )
             .tint(.blue)
 
@@ -684,6 +750,12 @@ struct PinShotRootView: View {
                         }
                     }
                     .onDelete { offsets in
+                        for idx in offsets where sources.indices.contains(idx) {
+                            let id = sources[idx].id
+                            KeychainSecretStore.removeSecret(forKey: "src_sec_\(id)")
+                            KeychainSecretStore.removeSecret(forKey: "src_tmdb_\(id)")
+                            posters.removeAll { $0.sourceId == id }
+                        }
                         sources.remove(atOffsets: offsets)
                         saveSources()
                     }
@@ -735,9 +807,20 @@ struct PinShotRootView: View {
                         Text(storeKit.statusMessage).font(.caption).foregroundStyle(.cyan)
                     }
 
-                    Text("订阅说明：按年订阅含 7 天免费试用，费用将通过您的 Apple ID 账户收取；除非在当前订阅期结束前至少 24 小时关闭自动续期，否则订阅将自动续费。您可随时前往「系统设置 → Apple ID → 订阅」管理或取消。")
+                    Text(
+                        storeKit.isEligibleForIntroOffer
+                            ? "订阅说明：符合条件的新用户按年订阅含 7 天免费试用，费用将通过您的 Apple ID 账户收取；除非在当前订阅期结束前至少 24 小时关闭自动续期，否则订阅将自动续费。您可随时前往「系统设置 → Apple ID → 订阅」管理或取消；永久买断为一次性付费。"
+                            : "订阅说明：按年订阅费用将通过您的 Apple ID 账户收取；除非在当前订阅期结束前至少 24 小时关闭自动续期，否则订阅将自动续费。您可随时前往「系统设置 → Apple ID → 订阅」管理或取消；永久买断为一次性付费。"
+                    )
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+
+                    HStack(spacing: 16) {
+                        Link("隐私政策", destination: URL(string: "https://fwpt.cn/pinshot-privacy.html")!)
+                            .font(.caption)
+                        Link("用户服务协议 (EULA)", destination: URL(string: "https://fwpt.cn/pinshot-terms.html")!)
+                            .font(.caption)
+                    }
                 }
 
                 // Comprehensive Playback & Gesture Settings
@@ -829,9 +912,12 @@ struct PinShotRootView: View {
                     }
                 }
 
-                Section("隐私安全与法律条款 (fwpt.cn)") {
+                Section("隐私安全、开源许可与法律条款 (fwpt.cn)") {
                     Link("隐私政策 (Privacy Policy)", destination: URL(string: "https://fwpt.cn/pinshot-privacy.html")!)
                     Link("用户服务协议 (Terms of Use)", destination: URL(string: "https://fwpt.cn/pinshot-terms.html")!)
+                    Text("第三方开源组件声明：本应用集成 MobileVLCKit（LGPL-2.1 协议）提供全格式软硬件解码支持。所有 NAS 凭据均通过 iOS 钥匙串（Keychain）本地加密存储。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     Button("清除本机全部缓存、片源与学习数据", role: .destructive) {
                         clearAllLocalData()
                     }
@@ -843,8 +929,35 @@ struct PinShotRootView: View {
 
     // MARK: - Actions & Persistence
 
+    private func activeScreen() -> UIScreen? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })?.screen ?? scenes.first?.screen
+    }
+
+    private func applyVerticalSwipeAction(_ action: SwipeGestureAction, translationY: CGFloat) {
+        switch action {
+        case .brightness:
+            let nextB = max(0.05, min(1.0, dragStartBrightness - translationY / 420.0))
+            activeScreen()?.brightness = nextB
+            flashHud("屏幕亮度 \(Int(nextB * 100))%")
+        case .volume:
+            let nextV = max(0, min(prefs.maxVolumePercent, dragStartVolume - Int(translationY / 3.0)))
+            player.setVolumePercent(nextV, maxPct: prefs.maxVolumePercent)
+            flashHud(nextV > 100 ? "音量增益 \(nextV)%" : "音量 \(nextV)%")
+        case .disabled:
+            break
+        }
+    }
+
+    private func refreshActiveCue(atMs ms: Int64) {
+        let next = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: ms)
+        if next?.id != activeCue?.id {
+            activeCue = next
+            activeCueTokens = next.map { SubtitleStudyEngine.tokenizeSentence($0.primaryText) } ?? []
+        }
+    }
+
     private func openLocalMediaURL(_ url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
         let fname = url.lastPathComponent
         let parsed = MediaFormatCatalog.parseMediaFilename(fname)
         let item = MediaPosterItem(
@@ -860,22 +973,35 @@ struct PinShotRootView: View {
             resolution: parsed.resolution,
             hdrTag: parsed.hdrTag
         )
-        openPosterItem(item)
+        openPosterItem(item, securityScopedURL: url)
     }
 
-    private func openPosterItem(_ item: MediaPosterItem) {
+    private func openPosterItem(_ item: MediaPosterItem, securityScopedURL: URL? = nil) {
         subtitles = []
-        player.playItem(item, startMs: Int64(prefs.skipIntroSec * 1000), aspect: prefs.aspectMode)
+        activeCue = nil
+        activeCueTokens = []
+        outroHandledItemId = ""
+        player.playItem(item, securityScopedURL: securityScopedURL, startMs: Int64(prefs.skipIntroSec * 1000), aspect: prefs.aspectMode)
         selectedTab = 0
     }
 
     private func loadSubtitleURL(_ url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        if let text = try? String(contentsOf: url, encoding: .utf8) {
-            subtitles = SubtitleStudyEngine.parseSubtitleText(text, formatHint: url.pathExtension)
-            flashHud("已挂载 \(subtitles.count) 条双语字幕")
+        let maxSubBytes = 4 * 1024 * 1024
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > maxSubBytes {
+            flashHud("字幕文件超过 4 MB 限制")
+            return
         }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count <= maxSubBytes,
+              let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else {
+            flashHud("字幕文件读取失败或编码不受支持")
+            return
+        }
+        subtitles = SubtitleStudyEngine.parseSubtitleText(text, formatHint: url.pathExtension)
+        refreshActiveCue(atMs: player.currentMs)
+        flashHud("已挂载 \(subtitles.count) 条双语字幕")
     }
 
     private func handleTrackEnded() {
@@ -883,6 +1009,8 @@ struct PinShotRootView: View {
             openPosterItem(item)
         } else if prefs.autoPlayNext && posters.count > 1 {
             playAdjacent(1)
+        } else {
+            player.pause()
         }
     }
 
@@ -900,21 +1028,104 @@ struct PinShotRootView: View {
             selectedTab = 3
             return
         }
-        let base = src.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let maxBodyBytes = 8 * 1024 * 1024
+        let cleanEndpoint = src.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if src.kind == .emby || src.kind == .jellyfin {
+            let token = src.secret.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.contains("\r"), !token.contains("\n"),
+                  let usersURL = URL(string: "\(cleanEndpoint)/Users"),
+                  let scheme = usersURL.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                bannerMessage = "Emby / Jellyfin 服务器地址或 API Key 无效"
+                return
+            }
+            var userReq = URLRequest(url: usersURL)
+            userReq.httpMethod = "GET"
+            userReq.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+            do {
+                let (uData, uResp) = try await pinShotSecureURLSession.data(for: userReq)
+                guard let httpU = uResp as? HTTPURLResponse, (200...299).contains(httpU.statusCode) else {
+                    bannerMessage = "Emby / Jellyfin 认证失败，请核对 API Key"
+                    return
+                }
+                guard uData.count <= maxBodyBytes,
+                      let usersArr = try JSONSerialization.jsonObject(with: uData) as? [[String: Any]],
+                      let firstUserId = usersArr.first?["Id"] as? String,
+                      MediaSourceScraper.isValidEmbyId(firstUserId),
+                      let itemsURL = URL(string: MediaSourceScraper.buildEmbyItemsURL(baseEndpoint: cleanEndpoint, userId: firstUserId)) else {
+                    bannerMessage = "未找到 Emby / Jellyfin 用户，请检查服务器配置"
+                    return
+                }
+                var itemsReq = URLRequest(url: itemsURL)
+                itemsReq.httpMethod = "GET"
+                itemsReq.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+                let (iData, iResp) = try await pinShotSecureURLSession.data(for: itemsReq)
+                guard let httpI = iResp as? HTTPURLResponse, (200...299).contains(httpI.statusCode), iData.count <= maxBodyBytes else {
+                    bannerMessage = "拉取 Emby / Jellyfin 媒体库失败"
+                    return
+                }
+                let items = MediaSourceScraper.parseEmbyItemsJSON(iData, source: src)
+                posters = posters.filter { $0.sourceId != src.id } + items
+                bannerMessage = "刮削完成，共同步 \(items.count) 部片源"
+                selectedTab = 1
+            } catch {
+                bannerMessage = "连接 Emby / Jellyfin 失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard let baseURL = URL(string: cleanEndpoint),
+              let scheme = baseURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            bannerMessage = "WebDAV 服务器地址格式无效，请使用 http:// 或 https://"
+            return
+        }
+        let basePath = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let sub = src.rootPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard let url = URL(string: sub.isEmpty ? "\(base)/" : "\(base)/\(sub)/") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = (src.kind == .emby || src.kind == .jellyfin) ? "GET" : "PROPFIND"
+        let combinedPath: String
+        if sub.isEmpty {
+            combinedPath = basePath.isEmpty ? "/" : "/\(basePath)"
+        } else if !basePath.isEmpty && sub.lowercased().hasPrefix(basePath.lowercased() + "/") {
+            combinedPath = "/\(sub)"
+        } else {
+            combinedPath = basePath.isEmpty ? "/\(sub)" : "/\(basePath)/\(sub)"
+        }
+        guard let targetURL = MediaSourceScraper.buildWebDavURL(baseEndpoint: cleanEndpoint, path: combinedPath, trailingSlash: true) else {
+            bannerMessage = "WebDAV 路径无效或包含非法目录遍历字符"
+            return
+        }
+
+        var req = URLRequest(url: targetURL)
+        req.httpMethod = "PROPFIND"
         req.setValue("1", forHTTPHeaderField: "Depth")
-        let authRaw = Data("\(src.username):\(src.secret)".utf8).base64EncodedString()
-        if !src.username.isEmpty || !src.secret.isEmpty {
-            req.setValue("Basic \(authRaw)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#.utf8)
+        let hasCreds = !src.username.isEmpty || !src.secret.isEmpty
+        let authHeaderValue: String
+        if hasCreds {
+            let authRaw = Data("\(src.username):\(src.secret)".utf8).base64EncodedString()
+            authHeaderValue = "Basic \(authRaw)"
+            req.setValue(authHeaderValue, forHTTPHeaderField: "Authorization")
+        } else {
+            authHeaderValue = ""
         }
         do {
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await pinShotSecureURLSession.data(for: req)
+            guard let httpResp = resp as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode) || httpResp.statusCode == 207 else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                bannerMessage = "WebDAV 访问失败 (HTTP \(code))"
+                return
+            }
+            guard data.count <= maxBodyBytes else {
+                bannerMessage = "WebDAV 目录响应体积超出安全上限"
+                return
+            }
             let xml = String(data: data, encoding: .utf8) ?? ""
-            let entries = MediaSourceScraper.parseWebDavPropfindXML(xml, rootPath: src.rootPath)
-            let items: [MediaPosterItem] = entries.filter { !$0.isDirectory && MediaFormatCatalog.isPlayableMedia($0.name) }.enumerated().map { idx, e in
+            let entries = MediaSourceScraper.parseWebDavPropfindXML(xml, rootPath: combinedPath)
+            let items: [MediaPosterItem] = entries.filter { !$0.isDirectory && MediaFormatCatalog.isPlayableMedia($0.name) }.enumerated().compactMap { idx, e in
+                guard let playURL = MediaSourceScraper.buildWebDavURL(baseEndpoint: cleanEndpoint, path: e.path, trailingSlash: false) else {
+                    return nil
+                }
                 let parsed = MediaFormatCatalog.parseMediaFilename(e.name)
                 return MediaPosterItem(
                     id: "\(src.id)_\(idx)",
@@ -924,12 +1135,12 @@ struct PinShotRootView: View {
                     mediaType: parsed.mediaType,
                     assetKind: e.assetKind,
                     year: parsed.year,
-                    playURL: "\(base)\(e.path)",
+                    playURL: playURL.absoluteString,
                     fileName: e.name,
                     extensionName: MediaFormatCatalog.extractExtension(e.name),
                     resolution: parsed.resolution,
                     hdrTag: parsed.hdrTag,
-                    authHeader: "Basic \(authRaw)"
+                    authHeader: authHeaderValue
                 )
             }
             posters = posters.filter { $0.sourceId != src.id } + items
@@ -972,25 +1183,41 @@ struct PinShotRootView: View {
     }
 
     private func clearAllLocalData() {
+        player.stopAll()
+        KeychainSecretStore.clearAll()
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_prefs_v1")
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_sources_v1")
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_vocab_v1")
         prefs = PlayerPreferences()
+        sleepDeadline = nil
         sources = []
         posters = []
         vocabCards = []
         subtitles = []
-        bannerMessage = "已清除本机全部数据"
+        activeCue = nil
+        activeCueTokens = []
+        bannerMessage = "已安全清除本机全部缓存、钥匙串凭据与学习数据"
     }
 
     private func savePrefs() {
-        if let d = try? JSONEncoder().encode(prefs) {
+        var toStore = prefs
+        toStore.sleepTimerMinutes = 0
+        if let d = try? JSONEncoder().encode(toStore) {
             UserDefaults.standard.set(d, forKey: "pinshot_ios_prefs_v1")
         }
     }
 
     private func saveSources() {
-        if let d = try? JSONEncoder().encode(sources) {
+        // Persist secrets exclusively in iOS Keychain; never serialize secret/tmdbApiKey into UserDefaults
+        let sanitized: [MediaSourceConfig] = sources.map { s in
+            KeychainSecretStore.setSecret(s.secret, forKey: "src_sec_\(s.id)")
+            KeychainSecretStore.setSecret(s.tmdbApiKey, forKey: "src_tmdb_\(s.id)")
+            var copy = s
+            copy.secret = ""
+            copy.tmdbApiKey = ""
+            return copy
+        }
+        if let d = try? JSONEncoder().encode(sanitized) {
             UserDefaults.standard.set(d, forKey: "pinshot_ios_sources_v1")
         }
     }
@@ -1003,14 +1230,40 @@ struct PinShotRootView: View {
 
     private static func loadPrefs() -> PlayerPreferences {
         guard let d = UserDefaults.standard.data(forKey: "pinshot_ios_prefs_v1"),
-              let v = try? JSONDecoder().decode(PlayerPreferences.self, from: d) else { return PlayerPreferences() }
+              var v = try? JSONDecoder().decode(PlayerPreferences.self, from: d) else { return PlayerPreferences() }
+        v.sleepTimerMinutes = 0
         return v
     }
 
     private static func loadSources() -> [MediaSourceConfig] {
         guard let d = UserDefaults.standard.data(forKey: "pinshot_ios_sources_v1"),
-              let v = try? JSONDecoder().decode([MediaSourceConfig].self, from: d) else { return [] }
-        return v
+              let raw = try? JSONDecoder().decode([MediaSourceConfig].self, from: d) else { return [] }
+        var needsMigration = false
+        let hydrated: [MediaSourceConfig] = raw.map { s in
+            if !s.secret.isEmpty || !s.tmdbApiKey.isEmpty {
+                needsMigration = true
+            }
+            let sec = KeychainSecretStore.getSecret(forKey: "src_sec_\(s.id)")
+            let tmdb = KeychainSecretStore.getSecret(forKey: "src_tmdb_\(s.id)")
+            var copy = s
+            copy.secret = sec.isEmpty ? s.secret : sec
+            copy.tmdbApiKey = tmdb.isEmpty ? s.tmdbApiKey : tmdb
+            return copy
+        }
+        if needsMigration {
+            let scrubbed = hydrated.map { s -> MediaSourceConfig in
+                KeychainSecretStore.setSecret(s.secret, forKey: "src_sec_\(s.id)")
+                KeychainSecretStore.setSecret(s.tmdbApiKey, forKey: "src_tmdb_\(s.id)")
+                var c = s
+                c.secret = ""
+                c.tmdbApiKey = ""
+                return c
+            }
+            if let encoded = try? JSONEncoder().encode(scrubbed) {
+                UserDefaults.standard.set(encoded, forKey: "pinshot_ios_sources_v1")
+            }
+        }
+        return hydrated
     }
 
     private static func loadVocab() -> [VocabCardItem] {

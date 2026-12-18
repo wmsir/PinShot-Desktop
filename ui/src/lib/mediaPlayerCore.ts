@@ -254,24 +254,36 @@ export function tokenizeSubtitleSentence(sentence: string): SubtitleWordToken[] 
   return tokens;
 }
 
-/** Finds the active subtitle cue at `positionMs` (supporting subtitle time offset in ms). */
+/**
+ * Finds the active subtitle cue at `positionMs` (supporting subtitle time offset and
+ * overlapping ASS/SSA dialogue/sign intervals without dropping active cues).
+ */
 export function findActiveCueAtMs(
   cues: readonly BilingualSubtitleCue[],
   positionMs: number,
   offsetMs = 0
 ): BilingualSubtitleCue | null {
   const target = positionMs - offsetMs;
-  if (cues.length === 0) return null;
+  if (cues.length === 0 || !Number.isFinite(target)) return null;
+  // Binary search for the rightmost cue with `startMs <= target`
   let lo = 0;
   let hi = cues.length - 1;
+  let rightmost = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const c = cues[mid];
-    if (target < c.startMs) {
-      hi = mid - 1;
-    } else if (target > c.endMs) {
+    if (cues[mid].startMs <= target) {
+      rightmost = mid;
       lo = mid + 1;
     } else {
+      hi = mid - 1;
+    }
+  }
+  if (rightmost < 0) return null;
+  // Scan backward across any overlapping cues (bounded lookback for O(log N) amortized speed)
+  const lookbackFloor = Math.max(0, rightmost - 32);
+  for (let i = rightmost; i >= lookbackFloor; i--) {
+    const c = cues[i];
+    if (target >= c.startMs && target <= c.endMs) {
       return c;
     }
   }
@@ -371,13 +383,19 @@ export function buildCssEnhanceFilter(params: VideoEnhanceParams): string {
   return `brightness(${bright.toFixed(2)}) contrast(${contrast.toFixed(2)}) saturate(${sat.toFixed(2)}) hue-rotate(${hue}deg)`;
 }
 
+export function sanitizeCssFontFamily(raw: string): string {
+  const clean = raw.replace(/["';\\{}()<>]/g, '').trim().slice(0, 64);
+  return clean || 'ExternalSubFont';
+}
+
 /** Dynamically registers an external `.ttf/.otf/.woff2` font file into browser `document.fonts`. */
 export async function loadExternalFontFace(familyName: string, fontUrl: string): Promise<boolean> {
   if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !fontUrl) {
     return false;
   }
   try {
-    const face = new FontFace(familyName, `url("${fontUrl}")`);
+    const safeFamily = sanitizeCssFontFamily(familyName);
+    const face = new FontFace(safeFamily, `url("${encodeURI(fontUrl)}")`);
     const loaded = await face.load();
     document.fonts.add(loaded);
     return true;
@@ -485,6 +503,7 @@ export class WebGlVideoEnhancer {
   private gl: WebGL2RenderingContext | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
+  private buffer: WebGLBuffer | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
 
   constructor(private readonly canvas: HTMLCanvasElement) {
@@ -518,13 +537,26 @@ export class WebGlVideoEnhancer {
 
     const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
     const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-    if (!vs || !fs) return;
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return;
+    }
 
     const prog = gl.createProgram();
-    if (!prog) return;
+    if (!prog) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      return;
+    }
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    // Shaders are no longer needed once linked into the program
+    gl.detachShader(prog, vs);
+    gl.detachShader(prog, fs);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
       gl.deleteProgram(prog);
       return;
@@ -551,6 +583,7 @@ export class WebGlVideoEnhancer {
     this.gl = gl;
     this.program = prog;
     this.texture = tex;
+    this.buffer = buf;
     for (const name of [
       'u_tex',
       'u_texel',
@@ -609,10 +642,13 @@ export class WebGlVideoEnhancer {
   public dispose(): void {
     if (this.gl) {
       if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.buffer) this.gl.deleteBuffer(this.buffer);
       if (this.program) this.gl.deleteProgram(this.program);
+      this.gl.getExtension('WEBGL_lose_context')?.loseContext();
     }
     this.gl = null;
     this.program = null;
     this.texture = null;
+    this.buffer = null;
   }
 }

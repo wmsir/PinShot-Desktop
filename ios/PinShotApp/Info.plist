@@ -57,10 +57,6 @@
     </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>PinShot 需要访问局域网以连接您的家庭 NAS（SMB / WebDAV / Emby / Jellyfin）及局域网 Whisper 离线字幕服务。</string>
-    <key>NSPhotoLibraryUsageDescription</key>
-    <string>PinShot 需要访问相册以导入本地视频进行播放与双语精听学习。</string>
-    <key>NSAppleMusicUsageDescription</key>
-    <string>PinShot 可读取您授权的本地音频曲库用于无损音乐播放与均衡器调节。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

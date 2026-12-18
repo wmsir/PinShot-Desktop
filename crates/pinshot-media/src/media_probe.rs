@@ -92,11 +92,42 @@ fn parse_ffprobe_rate(raw: &str) -> f64 {
     if let Some((num_s, den_s)) = raw.split_once('/') {
         let num = num_s.trim().parse::<f64>().unwrap_or(0.0);
         let den = den_s.trim().parse::<f64>().unwrap_or(1.0);
-        if den > 0.0 && num > 0.0 {
-            return (num / den).clamp(1.0, 240.0);
+        if num.is_finite() && den.is_finite() && den > 0.0 && num > 0.0 {
+            let rate = num / den;
+            if rate.is_finite() {
+                return rate.clamp(1.0, 240.0);
+            }
         }
+        return 0.0;
     }
-    raw.trim().parse::<f64>().unwrap_or(0.0).clamp(0.0, 240.0)
+    let val = raw.trim().parse::<f64>().unwrap_or(0.0);
+    if val.is_finite() && val > 0.0 {
+        val.clamp(0.0, 240.0)
+    } else {
+        0.0
+    }
+}
+
+fn protocol_whitelist_for_input(source_input: &str) -> &'static str {
+    let lower = source_input.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        "http,https,tcp,tls"
+    } else {
+        "file,pipe"
+    }
+}
+
+fn sanitize_ffmpeg_headers(extra_headers: Option<&str>) -> Option<&str> {
+    let h = extra_headers?.trim();
+    if h.is_empty() || h.contains('\0') {
+        return None;
+    }
+    // Only allow safe single-line header pairs (optional trailing CRLF); reject embedded line injection
+    let stripped = h.trim_end_matches(['\r', '\n']);
+    if stripped.contains('\r') || stripped.contains('\n') {
+        return None;
+    }
+    Some(h)
 }
 
 /// Parses raw `ffprobe -print_format json -show_format -show_streams` output into a rich media descriptor.
@@ -178,12 +209,19 @@ pub fn parse_ffprobe_json(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let fps_raw = st
+                        let avg_fps = st
                             .get("avg_frame_rate")
-                            .or_else(|| st.get("r_frame_rate"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("0");
-                        let fps = parse_ffprobe_rate(fps_raw);
+                            .map(parse_ffprobe_rate)
+                            .unwrap_or(0.0);
+                        let fps = if avg_fps > 0.0 {
+                            avg_fps
+                        } else {
+                            st.get("r_frame_rate")
+                                .and_then(|v| v.as_str())
+                                .map(parse_ffprobe_rate)
+                                .unwrap_or(0.0)
+                        };
                         if fps > 0.0 {
                             info.fps = fps;
                         }
@@ -292,11 +330,20 @@ pub fn probe_media_universal(
         if let Some(ffprobe) = resolve_sibling_ffprobe(ff) {
             let mut cmd = Command::new(ffprobe);
             configure_hidden_command(&mut cmd);
-            cmd.args(["-v", "quiet", "-print_format", "json", "-show_format", "-show_streams"]);
-            if let Some(hdrs) = extra_headers.filter(|h| !h.trim().is_empty()) {
+            cmd.args([
+                "-v",
+                "quiet",
+                "-protocol_whitelist",
+                protocol_whitelist_for_input(path_or_url),
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ]);
+            if let Some(hdrs) = sanitize_ffmpeg_headers(extra_headers) {
                 cmd.args(["-headers", hdrs]);
             }
-            cmd.arg(path_or_url);
+            cmd.args(["-i", path_or_url]);
             if let Ok(out) = cmd.output() {
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -332,8 +379,13 @@ pub fn build_live_stream_ffmpeg_args(
     audio_track_ordinal: u32,
     extra_headers: Option<&str>,
 ) -> Vec<String> {
-    let mut args = vec!["-loglevel".to_string(), "error".to_string()];
-    if let Some(hdrs) = extra_headers.filter(|h| !h.trim().is_empty()) {
+    let mut args = vec![
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-protocol_whitelist".to_string(),
+        protocol_whitelist_for_input(source_input).to_string(),
+    ];
+    if let Some(hdrs) = sanitize_ffmpeg_headers(extra_headers) {
         args.push("-headers".to_string());
         args.push(hdrs.to_string());
     }
@@ -418,8 +470,13 @@ pub fn extract_embedded_subtitle_ffmpeg(
     };
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_command(&mut cmd);
-    cmd.args(["-loglevel", "error"]);
-    if let Some(hdrs) = extra_headers.filter(|h| !h.trim().is_empty()) {
+    cmd.args([
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        protocol_whitelist_for_input(source_input),
+    ]);
+    if let Some(hdrs) = sanitize_ffmpeg_headers(extra_headers) {
         cmd.args(["-headers", hdrs]);
     }
     cmd.args([
@@ -456,8 +513,13 @@ pub fn extract_frame_jpeg_ffmpeg(
     let clamped_w = max_width.clamp(160, 1280);
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_command(&mut cmd);
-    cmd.args(["-loglevel", "error"]);
-    if let Some(hdrs) = extra_headers.filter(|h| !h.trim().is_empty()) {
+    cmd.args([
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        protocol_whitelist_for_input(source_input),
+    ]);
+    if let Some(hdrs) = sanitize_ffmpeg_headers(extra_headers) {
         cmd.args(["-headers", hdrs]);
     }
     cmd.args([

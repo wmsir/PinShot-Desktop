@@ -2,6 +2,7 @@ package cn.fwpt.pinshot.mobile
 
 import android.app.PictureInPictureParams
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,12 +16,16 @@ import androidx.compose.runtime.setValue
 import cn.fwpt.pinshot.mobile.core.HardwareShortcutAction
 import cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore
 import cn.fwpt.pinshot.mobile.ui.PinShotMobileApp
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private var incomingMediaUri by mutableStateOf<Uri?>(null)
     private var shortcutEventCounter by mutableStateOf(0)
     private var latestShortcutAction by mutableStateOf<HardwareShortcutAction?>(null)
     private var latestPercentJump by mutableStateOf<Int?>(null)
+    private var isInPipMode by mutableStateOf(false)
+    private var isPlayerTabActive by mutableStateOf(true)
+    private var currentVideoAspect = Rational(16, 9)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,6 +36,20 @@ class MainActivity : ComponentActivity() {
                 shortcutTick = shortcutEventCounter,
                 shortcutAction = latestShortcutAction,
                 percentJump = latestPercentJump,
+                isInPipMode = isInPipMode,
+                onActiveTabChanged = { tab -> isPlayerTabActive = (tab == 0) },
+                onVideoSizeChanged = { w, h ->
+                    if (w > 0 && h > 0) {
+                        val ratio = w.toFloat() / h.toFloat()
+                        currentVideoAspect = if (ratio in 0.42f..2.39f) {
+                            Rational(w, h)
+                        } else if (ratio < 0.42f) {
+                            Rational(42, 100)
+                        } else {
+                            Rational(239, 100)
+                        }
+                    }
+                },
                 onEnterPip = { requestPipMode() }
             )
         }
@@ -42,20 +61,24 @@ class MainActivity : ComponentActivity() {
         extractIncomingMediaUri(intent)?.let { incomingMediaUri = it }
     }
 
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode = isInPictureInPictureMode
+    }
+
     fun requestPipMode(): Boolean {
         return runCatching {
             val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9))
+                .setAspectRatio(currentVideoAspect)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 builder.setAutoEnterEnabled(false)
             }
             enterPictureInPictureMode(builder.build())
-            true
         }.getOrDefault(false)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (event != null) {
+        if (event != null && isPlayerTabActive) {
             if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && !event.isCtrlPressed && !event.isAltPressed) {
                 latestPercentJump = (keyCode - KeyEvent.KEYCODE_0) * 10
                 latestShortcutAction = null
@@ -113,7 +136,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractIncomingMediaUri(intent: Intent?): Uri? {
-        if (intent == null) return null
-        return if (intent.action == Intent.ACTION_VIEW) intent.data else null
+        if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        val uri = intent.data ?: return null
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val path = uri.path ?: return null
+            val canonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return null
+            val appDataDir = runCatching { applicationInfo.dataDir?.let { File(it).canonicalPath } }.getOrNull()
+            if (appDataDir != null && (canonical == appDataDir || canonical.startsWith("$appDataDir/"))) {
+                return null
+            }
+            if (canonical.startsWith("/data/data/") || canonical.startsWith("/data/user/")) {
+                return null
+            }
+        }
+        return uri
     }
 }

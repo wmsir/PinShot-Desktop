@@ -138,6 +138,23 @@ class MediaSuiteUnitTest {
         assertEquals(1, embyItems.size)
         assertEquals("Arrival", embyItems[0].title)
         assertTrue(embyItems[0].playUri.contains("/Videos/abc123/stream"))
+        assertFalse(embyItems[0].playUri.contains("api_key="))
+        assertEquals("X-Emby-Token:tok999", embyItems[0].authHeader)
+
+        // Encoded traversal & XXE hardening checks
+        assertEquals("", MediaSourceClient.normalizeSmbUrl("smb://host/share/%2e%2e/secret"))
+        val xxeXml = """<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><D:multistatus xmlns:D="DAV:"><D:response><D:href>/&xxe;</D:href></D:response></D:multistatus>"""
+        assertTrue(MediaSourceClient.parseWebDavPropfindXml(xxeXml, "/").isEmpty())
+
+        // NaN / Infinity safety & overlapping subtitle binary search
+        assertEquals(1.0f, SubtitleStudyEngine.clampPlaybackSpeed(Float.NaN), 0.001f)
+        assertEquals(0L, SubtitleStudyEngine.parseTimestampToMs("00:00:NaN"))
+        assertEquals("https://nas.local/movie.mkv", WhisperAndEntitlementCore.stripUriCredentials("https://user:pass@nas.local/movie.mkv?api_key=secret#frag"))
+        val overlapCues = listOf(
+            cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue("c1", 1000L, 6000L, "Long line"),
+            cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue("c2", 2000L, 3000L, "Short interjection")
+        )
+        assertEquals("c1", SubtitleStudyEngine.findActiveCueAtMs(overlapCues, 4500L)?.id)
 
         val whisperJson = """{"segments":[{"start":0.5,"end":2.5,"text":"Hello world","translation":"你好世界"}]}"""
         val whCues = WhisperAndEntitlementCore.parseWhisperBridgeResponse(whisperJson)
