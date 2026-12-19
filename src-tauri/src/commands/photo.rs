@@ -50,17 +50,20 @@ struct PhotoActionBinaryMeta {
     pub title: Option<String>,
 }
 
-/// Strips inline `<script ...>...</script>` elements from raw SVG text before rendering inside
-/// WebView `<img>` tags so untrusted SVG files cannot carry active markup.
-fn sanitize_svg_markup(raw: &str) -> String {
+/// Strips active/dangerous SVG elements (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`,
+/// `<embed>`), inline event handlers (`on*=`), and active `javascript:`/`vbscript:`/`data:text/html`
+/// URIs before rendering inside WebView `<img>` tags.
+fn strip_svg_tag_block(raw: &str, tag: &str) -> String {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
     let mut out = String::with_capacity(raw.len());
     let lower = raw.to_ascii_lowercase();
     let mut cursor = 0usize;
-    while let Some(rel_start) = lower[cursor..].find("<script") {
+    while let Some(rel_start) = lower[cursor..].find(&open) {
         let start = cursor + rel_start;
         out.push_str(&raw[cursor..start]);
-        if let Some(rel_end) = lower[start..].find("</script>") {
-            cursor = start + rel_end + "</script>".len();
+        if let Some(rel_end) = lower[start..].find(&close) {
+            cursor = start + rel_end + close.len();
         } else if let Some(rel_gt) = lower[start..].find('>') {
             cursor = start + rel_gt + 1;
         } else {
@@ -70,6 +73,53 @@ fn sanitize_svg_markup(raw: &str) -> String {
     }
     if cursor < raw.len() {
         out.push_str(&raw[cursor..]);
+    }
+    out
+}
+
+fn sanitize_svg_markup(raw: &str) -> String {
+    let mut cleaned = raw.to_string();
+    for tag in ["script", "foreignobject", "iframe", "object", "embed"] {
+        cleaned = strip_svg_tag_block(&cleaned, tag);
+    }
+    // Neutralize inline event handlers (`onload=`, `onerror=`, `onclick=`, etc.) and active URIs.
+    let bytes = cleaned.as_bytes();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = cleaned[i..].chars().next().unwrap_or(' ');
+        if ch.is_ascii_whitespace() && i + 4 < bytes.len() {
+            let tail = &cleaned[i + 1..];
+            let tail_lower = tail.to_ascii_lowercase();
+            if tail_lower.starts_with("on") {
+                let mut k = 2usize;
+                let tb = tail.as_bytes();
+                while k < tb.len() && tb[k].is_ascii_alphabetic() {
+                    k += 1;
+                }
+                while k < tb.len() && tb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k > 2 && k < tb.len() && tb[k] == b'=' {
+                    // Replace attribute name prefix `on` -> `data-blocked-on`
+                    out.push(ch);
+                    out.push_str("data-blocked-");
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    for scheme in ["javascript:", "vbscript:", "data:text/html"] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(pos) = lower.find(scheme) else {
+                break;
+            };
+            out.replace_range(pos..pos + scheme.len(), "blocked:");
+        }
     }
     out
 }
@@ -401,6 +451,13 @@ pub async fn save_edited_photo_binary(
         let settings = st.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
         let final_path = if let Some(target) = dest_path {
+            let target = crate::state::validate_export_target_path(
+                &target.to_string_lossy(),
+                &[
+                    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "pdf", "avif",
+                ],
+                &st.app_data_dir,
+            )?;
             if let Some(parent) = target.parent() {
                 let _ = fs::create_dir_all(parent);
             }

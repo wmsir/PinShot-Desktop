@@ -187,6 +187,13 @@ pub async fn save_app_settings(
 ) -> Result<AppSettings, String> {
     settings.record_countdown_explicit = true;
     settings.tray_left_click_explicit = true;
+    let trimmed_license_url = settings.license_server_url.trim().to_string();
+    if !trimmed_license_url.is_empty()
+        && !crate::state::is_trusted_fwpt_license_origin(&trimmed_license_url)
+    {
+        return Err("授权与账号服务地址仅允许指向官方 HTTPS 域名 (fwpt.cn)".to_string());
+    }
+    settings.license_server_url = trimmed_license_url;
     let app_bg = app.clone();
     let settings_to_save = settings.clone();
     let (hotkeys_changed, split_dock_changed, has_secret, has_tr_secret) =
@@ -246,6 +253,7 @@ pub async fn save_app_settings(
         settings.hotkeys = updated_hotkeys.clone();
         let _ = app.emit("hotkeys-updated", &updated_hotkeys);
     }
+    windows::sync_main_window_theme(&app);
     let _ = app.emit("settings-updated", &settings);
     if settings.history_retention_days > 0 {
         // Apply a newly chosen auto-cleanup period right away, off the UI thread.
@@ -589,6 +597,17 @@ pub async fn show_main_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Signals Rust that a hidden-at-boot window has completed its first Svelte frame paint and
+/// can now be revealed with zero white-screen flash (ignored for `main` under `--minimized`).
+#[tauri::command]
+pub async fn notify_window_ready(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    windows::notify_window_ready(&app, window.label());
+    Ok(())
+}
+
 #[tauri::command]
 pub fn exit_application(app: AppHandle) -> Result<(), String> {
     prepare_for_process_exit(&app);
@@ -822,6 +841,26 @@ fn format_diagnostics_report(state: &AppState) -> String {
 /// Returns `None` if unavailable so frontend falls back to `navigator.languages` -> `"en"`.
 #[tauri::command]
 pub fn get_initial_locale() -> Option<String> {
+    static CACHED_INITIAL_LOCALE: std::sync::OnceLock<Option<String>> =
+        std::sync::OnceLock::new();
+    CACHED_INITIAL_LOCALE
+        .get_or_init(detect_initial_locale_uncached)
+        .clone()
+}
+
+/// Keeps native OS tray menus, tray tooltip, and pin right-click context menus aligned with
+/// the user's selected UI locale.
+#[tauri::command]
+pub fn sync_app_locale(app: AppHandle, locale: String) {
+    let trimmed = locale.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return;
+    }
+    crate::native_l10n::set_active_locale(trimmed);
+    crate::refresh_tray_locale(&app);
+}
+
+fn detect_initial_locale_uncached() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "advapi32")]
@@ -910,7 +949,7 @@ pub fn get_initial_locale() -> Option<String> {
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(output) = std::process::Command::new("defaults")
+        if let Ok(output) = std::process::Command::new("/usr/bin/defaults")
             .args(["read", "-g", "AppleLocale"])
             .output()
         {

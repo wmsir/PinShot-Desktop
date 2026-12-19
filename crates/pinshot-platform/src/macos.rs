@@ -163,11 +163,6 @@ pub fn raw_os_machine_id() -> Option<String> {
     let output = Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
         .output()
-        .or_else(|_| {
-            Command::new("ioreg")
-                .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-                .output()
-        })
         .ok()?;
     if !output.status.success() {
         return None;

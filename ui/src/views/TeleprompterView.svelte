@@ -45,6 +45,11 @@
     lastTick = performance.now();
     const tick = (now: number): void => {
       if (!playing) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastTick = now;
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
       const dt = Math.min(0.1, Math.max(0, (now - lastTick) / 1000));
       lastTick = now;
       if (scrollEl) {
@@ -114,17 +119,35 @@
   }
 
   onMount(() => {
+    let disposed = false;
     void refreshText();
     let unlisten: (() => void) | null = null;
+    const onVisibility = () => {
+      if (document.hidden && playing) {
+        stopAutoScroll();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
     void (async () => {
-      unlisten = await subscribeEvent<boolean>('teleprompter-updated', () => {
-        if (!editing) {
+      const fn = await subscribeEvent<boolean>('teleprompter-updated', () => {
+        if (!disposed && !editing) {
           void refreshText();
         }
       });
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     })();
     return () => {
+      disposed = true;
       stopAutoScroll();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
       if (unlisten) unlisten();
     };
   });

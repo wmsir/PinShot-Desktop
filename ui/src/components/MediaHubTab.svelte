@@ -479,11 +479,15 @@
       if (!ctx) return;
       ctx.drawImage(videoEl, 0, 0, c.width, c.height);
       const blob = await new Promise<Blob | null>((resolve) => c.toBlob(resolve, 'image/png'));
+      const w = c.width;
+      const h = c.height;
+      c.width = 0;
+      c.height = 0;
       if (blob && navigator.clipboard && 'ClipboardItem' in window) {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        flashHud(`已截取高清帧 (${c.width}×${c.height}) 并复制到剪贴板`);
+        flashHud(`已截取高清帧 (${w}×${h}) 并复制到剪贴板`);
       } else {
-        flashHud(`已捕获当前视频帧 (${c.width}×${c.height})`);
+        flashHud(`已捕获当前视频帧 (${w}×${h})`);
       }
     } catch {
       flashHud('跨域视频流无法直接写入剪贴板，请使用 PinShot 快捷键截屏');
@@ -526,24 +530,31 @@
 
   async function refreshAllData(): Promise<void> {
     try {
-      const [active, posters, presets, sources, vocabs, wh, ff] = await Promise.all([
+      const [active, posters, presets, sources, vocabs] = await Promise.all([
         getActiveMediaPlayerSession(),
         listPosterWallItems(),
         getMediaSourcePresets(),
         listMediaSources(),
         listVocabCards(),
-        getWhisperEngineStatus(),
-        getFfmpegPluginStatus(),
       ]);
       posterItems = posters;
       sourcePresets = presets;
       mediaSources = sources;
       vocabCards = vocabs;
-      whisperStatus = wh;
-      ffmpegStatus = ff;
       if (active) {
         await applyLoadedSession(active);
       }
+      // Probe external Whisper / FFmpeg plugins asynchronously without blocking session or poster wall paint.
+      void getWhisperEngineStatus()
+        .then((wh) => {
+          whisperStatus = wh;
+        })
+        .catch(() => {});
+      void getFfmpegPluginStatus()
+        .then((ff) => {
+          ffmpegStatus = ff;
+        })
+        .catch(() => {});
     } catch (e) {
       notify(errMsg(e));
     }
@@ -1825,6 +1836,15 @@
 
   onDestroy(() => {
     stopRenderLoop();
+    if (whisperRunning) {
+      whisperRunning = false;
+      void cancelWhisperTranscribe().catch(() => {});
+    }
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    }
     if (hudTimer) clearTimeout(hudTimer);
     if (hoverDebounce) clearTimeout(hoverDebounce);
     if (holdTimer) clearTimeout(holdTimer);

@@ -155,6 +155,24 @@
     panY = 0;
   }
 
+  let diffScratchA: HTMLCanvasElement | null = null;
+  let diffScratchB: HTMLCanvasElement | null = null;
+  let diffScheduleTimer: ReturnType<typeof setTimeout> | null = null;
+  let diffRafId = 0;
+
+  function releaseDiffScratchCanvases(): void {
+    if (diffScratchA) {
+      diffScratchA.width = 0;
+      diffScratchA.height = 0;
+      diffScratchA = null;
+    }
+    if (diffScratchB) {
+      diffScratchB.width = 0;
+      diffScratchB.height = 0;
+      diffScratchB = null;
+    }
+  }
+
   $effect(() => {
     const activeMode = mode;
     const tol = diffTolerance;
@@ -166,59 +184,81 @@
     const canvas = diffCanvasEl;
     const imgA = imgAEl;
     const imgB = imgBEl;
+    if (diffScheduleTimer) {
+      clearTimeout(diffScheduleTimer);
+      diffScheduleTimer = null;
+    }
+    if (diffRafId) {
+      cancelAnimationFrame(diffRafId);
+      diffRafId = 0;
+    }
     if (activeMode !== 'diff' || !canvas || !imgA || !imgB || !aOk || !bOk) return;
 
-    const targetW = stretch ? imgA.naturalWidth : Math.max(imgA.naturalWidth, imgB.naturalWidth, 1);
-    const targetH = stretch ? imgA.naturalHeight : Math.max(imgA.naturalHeight, imgB.naturalHeight, 1);
-    const w = Math.min(2048, Math.max(targetW, 1));
-    const h = Math.min(2048, Math.max(targetH, 1));
-    const scaleDown = Math.min(1, w / Math.max(targetW, 1), h / Math.max(targetH, 1));
-    const cw = Math.max(1, Math.round(targetW * scaleDown));
-    const ch = Math.max(1, Math.round(targetH * scaleDown));
+    diffScheduleTimer = setTimeout(() => {
+      diffScheduleTimer = null;
+      diffRafId = requestAnimationFrame(() => {
+        diffRafId = 0;
+        const targetW = stretch ? imgA.naturalWidth : Math.max(imgA.naturalWidth, imgB.naturalWidth, 1);
+        const targetH = stretch ? imgA.naturalHeight : Math.max(imgA.naturalHeight, imgB.naturalHeight, 1);
+        const w = Math.min(2048, Math.max(targetW, 1));
+        const h = Math.min(2048, Math.max(targetH, 1));
+        const scaleDown = Math.min(1, w / Math.max(targetW, 1), h / Math.max(targetH, 1));
+        const cw = Math.max(1, Math.round(targetW * scaleDown));
+        const ch = Math.max(1, Math.round(targetH * scaleDown));
 
-    const offA = document.createElement('canvas');
-    offA.width = cw;
-    offA.height = ch;
-    const ctxA = offA.getContext('2d', { willReadFrequently: true });
-    const offB = document.createElement('canvas');
-    offB.width = cw;
-    offB.height = ch;
-    const ctxB = offB.getContext('2d', { willReadFrequently: true });
-    if (!ctxA || !ctxB) return;
+        if (!diffScratchA) diffScratchA = document.createElement('canvas');
+        if (!diffScratchB) diffScratchB = document.createElement('canvas');
+        if (diffScratchA.width !== cw || diffScratchA.height !== ch) {
+          diffScratchA.width = cw;
+          diffScratchA.height = ch;
+        }
+        if (diffScratchB.width !== cw || diffScratchB.height !== ch) {
+          diffScratchB.width = cw;
+          diffScratchB.height = ch;
+        }
+        const ctxA = diffScratchA.getContext('2d', { willReadFrequently: true });
+        const ctxB = diffScratchB.getContext('2d', { willReadFrequently: true });
+        if (!ctxA || !ctxB) return;
 
-    ctxA.drawImage(
-      imgA,
-      0,
-      0,
-      Math.round(imgA.naturalWidth * scaleDown),
-      Math.round(imgA.naturalHeight * scaleDown)
-    );
-    const drawBW = stretch ? imgA.naturalWidth : imgB.naturalWidth;
-    const drawBH = stretch ? imgA.naturalHeight : imgB.naturalHeight;
-    ctxB.drawImage(
-      imgB,
-      Math.round(ox * scaleDown),
-      Math.round(oy * scaleDown),
-      Math.round(drawBW * scaleDown),
-      Math.round(drawBH * scaleDown)
-    );
+        ctxA.clearRect(0, 0, cw, ch);
+        ctxB.clearRect(0, 0, cw, ch);
+        ctxA.drawImage(
+          imgA,
+          0,
+          0,
+          Math.round(imgA.naturalWidth * scaleDown),
+          Math.round(imgA.naturalHeight * scaleDown)
+        );
+        const drawBW = stretch ? imgA.naturalWidth : imgB.naturalWidth;
+        const drawBH = stretch ? imgA.naturalHeight : imgB.naturalHeight;
+        ctxB.drawImage(
+          imgB,
+          Math.round(ox * scaleDown),
+          Math.round(oy * scaleDown),
+          Math.round(drawBW * scaleDown),
+          Math.round(drawBH * scaleDown)
+        );
 
-    try {
-      const dataA = ctxA.getImageData(0, 0, cw, ch).data;
-      const dataB = ctxB.getImageData(0, 0, cw, ch).data;
-      const diff = computeRgbaPixelDiff(dataA, dataB, cw, ch, tol);
-      diffRatioPercent = diff.diffRatioPercent;
-      canvas.width = cw;
-      canvas.height = ch;
-      const outCtx = canvas.getContext('2d');
-      if (outCtx) {
-        const imgData = outCtx.createImageData(cw, ch);
-        imgData.data.set(diff.output);
-        outCtx.putImageData(imgData, 0, 0);
-      }
-    } catch {
-      diffRatioPercent = 0;
-    }
+        try {
+          const dataA = ctxA.getImageData(0, 0, cw, ch).data;
+          const dataB = ctxB.getImageData(0, 0, cw, ch).data;
+          const diff = computeRgbaPixelDiff(dataA, dataB, cw, ch, tol);
+          diffRatioPercent = diff.diffRatioPercent;
+          if (canvas.width !== cw || canvas.height !== ch) {
+            canvas.width = cw;
+            canvas.height = ch;
+          }
+          const outCtx = canvas.getContext('2d');
+          if (outCtx) {
+            const imgData = outCtx.createImageData(cw, ch);
+            imgData.data.set(diff.output);
+            outCtx.putImageData(imgData, 0, 0);
+          }
+        } catch {
+          diffRatioPercent = 0;
+        }
+      });
+    }, 55);
   });
 
   onMount(() => {
@@ -331,6 +371,9 @@
       window.removeEventListener('mouseup', onWindowUp);
       window.removeEventListener('focus', onWindowFocus);
       if (pendingFocusTimer) clearTimeout(pendingFocusTimer);
+      if (diffScheduleTimer) clearTimeout(diffScheduleTimer);
+      if (diffRafId) cancelAnimationFrame(diffRafId);
+      releaseDiffScratchCanvases();
       if (resizeObs) resizeObs.disconnect();
       for (const fn of unlisteners) fn();
       if (noticeTimer) clearTimeout(noticeTimer);

@@ -358,6 +358,9 @@ pub fn parse_webdav_propfind_xml(xml: &str, request_path: &str) -> Vec<RemoteDir
         let Some(raw_href) = find_tag_value_ns(block, "href") else {
             continue;
         };
+        if raw_href.bytes().any(|b| b < 0x20 || b == 0x7f) || raw_href.contains('\\') {
+            continue;
+        }
         let href_path = if let Some(after_scheme) = raw_href
             .strip_prefix("http://")
             .or_else(|| raw_href.strip_prefix("https://"))
@@ -367,9 +370,17 @@ pub fn parse_webdav_propfind_xml(xml: &str, request_path: &str) -> Vec<RemoteDir
                 None => "/",
             }
         } else {
-            raw_href.as_str()
+            // Relative WebDAV href MUST start with '/' and must never inject authority syntax (`@`, `//host`).
+            let trimmed = raw_href.trim();
+            if !trimmed.starts_with('/') || trimmed.starts_with("//") || trimmed.contains('@') {
+                continue;
+            }
+            trimmed
         };
         let decoded_path = percent_decode_utf8(href_path);
+        if !decoded_path.starts_with('/') || decoded_path.starts_with("//") {
+            continue;
+        }
         let trimmed_path = decoded_path.trim_end_matches('/');
         if trimmed_path == norm_req || trimmed_path.is_empty() {
             continue;
@@ -803,6 +814,33 @@ mod tests {
         assert_eq!(items[1].name, "星际穿越.2014.mkv");
         assert_eq!(items[1].size_bytes, 4_294_967_296);
         assert_eq!(items[1].asset_kind, MediaAssetKind::Video);
+    }
+
+    #[test]
+    fn webdav_propfind_rejects_authority_injection_and_malformed_hrefs() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>@evil.example/steal.mkv</D:href>
+            <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>relative/no-leading-slash.mkv</D:href>
+            <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/Movies/bad\path.mkv</D:href>
+            <D:propstat><D:prop><D:getcontentlength>1024</D:getcontentlength></D:prop></D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/Movies/safe.mkv</D:href>
+            <D:propstat><D:prop><D:getcontentlength>2048</D:getcontentlength></D:prop></D:propstat>
+          </D:response>
+        </D:multistatus>"#;
+
+        let items = parse_webdav_propfind_xml(xml, "/Movies/");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "safe.mkv");
     }
 
     #[test]

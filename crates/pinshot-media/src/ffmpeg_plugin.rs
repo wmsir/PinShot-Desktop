@@ -148,6 +148,8 @@ pub fn build_trim_speed_args(
             args.push(format!("{:.3}", end - safe_start));
         }
     }
+    args.push("-protocol_whitelist".to_string());
+    args.push("file,pipe".to_string());
     args.push("-i".to_string());
     args.push(input_path.to_string_lossy().into_owned());
     args.push("-vf".to_string());
@@ -374,23 +376,39 @@ impl FfmpegPluginManager {
         }
     }
 
-    /// Enables a user-approved system FFmpeg installation (PATH / Homebrew / Winget) after live version verification.
+    /// Enables a user-approved system FFmpeg installation (PATH / Homebrew / Winget) after strict basename & version verification.
     pub fn enable_system_binary(&self, binary_path: &Path) -> MediaResult<FfmpegPluginStatus> {
+        let raw_str = binary_path.to_string_lossy();
+        if raw_str.starts_with("\\\\") || raw_str.starts_with("//") {
+            return Err(MediaError::Plugin(
+                "出于安全考虑，不允许直接执行网络共享路径上的可执行文件".to_string(),
+            ));
+        }
+        let fname = binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(fname.as_str(), "ffmpeg" | "ffmpeg.exe") {
+            return Err(MediaError::Plugin(
+                "请选择标准的 ffmpeg 可执行文件（文件名须为 ffmpeg 或 ffmpeg.exe）".to_string(),
+            ));
+        }
         if !binary_path.is_file() {
             return Err(MediaError::Plugin(format!(
                 "指定的系统 FFmpeg 可执行文件不存在: {}",
                 binary_path.display()
             )));
         }
-        let version = probe_ffmpeg_version_with_timeout(binary_path, Duration::from_secs(2))
+        let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        let version = probe_ffmpeg_version_with_timeout(&canonical, Duration::from_secs(2))
             .ok_or_else(|| {
                 MediaError::Plugin("未能验证有效的 FFmpeg 可执行文件（-version 校验未通过）".to_string())
             })?;
-        let sha256 = compute_file_sha256(binary_path)?;
+        let sha256 = compute_file_sha256(&canonical)?;
         fs::create_dir_all(&self.plugin_dir)
             .map_err(|e| MediaError::Plugin(format!("create plugin dir failed: {e}")))?;
 
-        let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
         let manifest = FfmpegPluginManifest {
             sha256,
             version,
@@ -486,10 +504,13 @@ impl FfmpegPluginManager {
             .and_then(|txt| serde_json::from_str(&txt).ok());
 
         if let Some(m) = manifest.as_ref() {
-            if m.source_kind == "system" && !m.system_path.is_empty() {
+            if m.source_kind == "system" && !m.system_path.is_empty() && m.verified && !m.sha256.is_empty() {
                 let sys_bin = PathBuf::from(&m.system_path);
                 if sys_bin.is_file() {
-                    return Ok(sys_bin);
+                    let actual_hash = compute_file_sha256_cached(&sys_bin).unwrap_or_default();
+                    if m.sha256.eq_ignore_ascii_case(&actual_hash) {
+                        return Ok(sys_bin);
+                    }
                 }
             }
         }
@@ -529,7 +550,8 @@ impl FfmpegPluginManager {
         let bin = self.require_verified_binary()?;
         let mut cmd = Command::new(&bin);
         configure_hidden_command(&mut cmd);
-        cmd.arg("-y").arg("-i").arg(input_path);
+        cmd.args(["-y", "-protocol_whitelist", "file,pipe", "-i"])
+            .arg(input_path);
 
         match profile {
             VideoTranscodeProfile::FfmpegWebmVp9 => {

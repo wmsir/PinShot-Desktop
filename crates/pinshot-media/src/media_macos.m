@@ -550,8 +550,18 @@ int pinshot_macos_recorder_append_rgba(
             return -3;
         }
 
-        CVPixelBufferLockBaseAddress(pixelBuffer, 0);
+        if (CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
+            CVPixelBufferRelease(pixelBuffer);
+            pinshot_media_write_err(err_buf, err_len, @"Failed to lock CVPixelBuffer base address");
+            return -3;
+        }
         uint8_t *dstBase = (uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
+        if (dstBase == NULL) {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+            CVPixelBufferRelease(pixelBuffer);
+            pinshot_media_write_err(err_buf, err_len, @"CVPixelBuffer base address is NULL");
+            return -3;
+        }
         size_t dstStride = CVPixelBufferGetBytesPerRow(pixelBuffer);
         uint32_t copyW = width < rec.width ? width : rec.width;
         uint32_t copyH = height < rec.height ? height : rec.height;

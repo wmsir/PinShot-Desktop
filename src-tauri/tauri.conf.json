@@ -30,7 +30,8 @@
         "center": true,
         "fullscreen": false,
         "decorations": true,
-        "shadow": true
+        "shadow": true,
+        "visible": false
       }
     ],
     "security": {

@@ -225,47 +225,62 @@
     }
   }
 
+  let playbackRafId = 0;
+  let viewDisposed = false;
+
+  function stopPlaybackLoop(): void {
+    if (playbackRafId) {
+      cancelAnimationFrame(playbackRafId);
+      playbackRafId = 0;
+    }
+  }
+
+  function startPlaybackLoop(): void {
+    if (viewDisposed || playbackRafId) return;
+    const tick = (): void => {
+      playbackRafId = 0;
+      if (viewDisposed) return;
+      if (!videoEl || videoFallbackToCover || !project || videoEl.paused || videoEl.ended) {
+        return;
+      }
+      const ms = Math.round(videoEl.currentTime * 1000);
+      const active = timelineMapper.sourceToOutput(ms);
+      if (!active) {
+        const nextActive = timelineMapper.nextActiveSourceMs(ms);
+        if (nextActive && nextActive.srcMs < totalSrcMs - 40) {
+          videoEl.currentTime = nextActive.srcMs / 1000;
+          currentSrcMs = nextActive.srcMs;
+        } else {
+          videoEl.pause();
+          isPlaying = false;
+          renderOnce();
+          return;
+        }
+      } else {
+        currentSrcMs = ms;
+        const targetRate = Math.min(8, Math.max(0.25, active.speed));
+        if (Math.abs(videoEl.playbackRate - targetRate) > 0.02) {
+          videoEl.playbackRate = targetRate;
+        }
+        const shouldMute = project.audio.muted || active.muted || project.audio.gain <= 0.01;
+        if (videoEl.muted !== shouldMute) {
+          videoEl.muted = shouldMute;
+        }
+        const targetVol = Math.min(1, Math.max(0, project.audio.gain));
+        if (Math.abs(videoEl.volume - targetVol) > 0.02) {
+          videoEl.volume = targetVol;
+        }
+      }
+      renderOnce();
+      playbackRafId = requestAnimationFrame(tick);
+    };
+    playbackRafId = requestAnimationFrame(tick);
+  }
+
   onMount(() => {
     let disposed = false;
-    let rafId = 0;
+    viewDisposed = false;
     const unlisteners: Array<() => void> = [];
-
-    const tick = (): void => {
-      if (disposed) return;
-      if (videoEl && !videoFallbackToCover && project) {
-        const ms = Math.round(videoEl.currentTime * 1000);
-        if (!videoEl.paused && !videoEl.ended) {
-          const active = timelineMapper.sourceToOutput(ms);
-          if (!active) {
-            const nextActive = timelineMapper.nextActiveSourceMs(ms);
-            if (nextActive && nextActive.srcMs < totalSrcMs - 40) {
-              videoEl.currentTime = nextActive.srcMs / 1000;
-              currentSrcMs = nextActive.srcMs;
-            } else {
-              videoEl.pause();
-              isPlaying = false;
-            }
-          } else {
-            currentSrcMs = ms;
-            const targetRate = Math.min(8, Math.max(0.25, active.speed));
-            if (Math.abs(videoEl.playbackRate - targetRate) > 0.02) {
-              videoEl.playbackRate = targetRate;
-            }
-            const shouldMute = project.audio.muted || active.muted || project.audio.gain <= 0.01;
-            if (videoEl.muted !== shouldMute) {
-              videoEl.muted = shouldMute;
-            }
-            const targetVol = Math.min(1, Math.max(0, project.audio.gain));
-            if (Math.abs(videoEl.volume - targetVol) > 0.02) {
-              videoEl.volume = targetVol;
-            }
-          }
-        }
-        renderOnce();
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
 
     const refresh = async (allowRetry = true): Promise<void> => {
       if (disposed) return;
@@ -330,7 +345,13 @@
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(rafId);
+      viewDisposed = true;
+      stopPlaybackLoop();
+      if (videoEl) {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      }
       for (const fn of unlisteners) fn();
       if (isPlayerFullscreen && isTauriRuntime() && !wasWinFullscreen) {
         void getCurrentWindow()
@@ -1052,9 +1073,20 @@
               }
               renderOnce();
             }}
-            onplay={() => (isPlaying = true)}
-            onpause={() => (isPlaying = false)}
-            onended={() => (isPlaying = false)}
+            onplay={() => {
+              isPlaying = true;
+              startPlaybackLoop();
+            }}
+            onpause={() => {
+              isPlaying = false;
+              stopPlaybackLoop();
+              renderOnce();
+            }}
+            onended={() => {
+              isPlaying = false;
+              stopPlaybackLoop();
+              renderOnce();
+            }}
             onseeked={() => renderOnce()}
             onerror={() => {
               videoFallbackToCover = true;

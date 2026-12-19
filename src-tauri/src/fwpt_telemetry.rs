@@ -49,7 +49,13 @@ fn resolve_endpoint() -> String {
     std::env::var("FWPT_PLATFORM_PING_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1"))
+        .filter(|s| {
+            reqwest::Url::parse(s).is_ok_and(|u| {
+                (u.scheme() == "https" && u.host_str().is_some())
+                    || (u.scheme() == "http"
+                        && matches!(u.host_str(), Some("127.0.0.1") | Some("localhost")))
+            })
+        })
         .unwrap_or_else(|| DEFAULT_PLATFORM_PING_URL.to_string())
 }
 

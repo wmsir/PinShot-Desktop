@@ -2179,10 +2179,166 @@ pub fn detect_common_storage_targets(
     targets
 }
 
+fn is_valid_secret_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && !key.contains("..")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+#[cfg(target_os = "windows")]
+mod dpapi_fallback {
+    use std::ffi::c_void;
+
+    const DPAPI_PREFIX: &str = "DPAPI1:";
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    struct CryptIntegerBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptIntegerBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptIntegerBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptIntegerBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptIntegerBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+        let bytes = hex.as_bytes();
+        if bytes.len() % 2 != 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        for pair in bytes.chunks_exact(2) {
+            out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+        }
+        Some(out)
+    }
+
+    pub fn protect(plaintext: &str) -> Result<String, String> {
+        let mut raw = plaintext.as_bytes().to_vec();
+        let cb = u32::try_from(raw.len()).map_err(|_| "secret payload too large".to_string())?;
+        let input = CryptIntegerBlob {
+            cb_data: cb,
+            pb_data: raw.as_mut_ptr(),
+        };
+        let mut output = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".to_string());
+        }
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let encoded = format!("{DPAPI_PREFIX}{}", hex_encode(slice));
+        unsafe {
+            LocalFree(output.pb_data as *mut c_void);
+        }
+        Ok(encoded)
+    }
+
+    pub fn unprotect(stored: &str) -> Option<String> {
+        let hex = stored.strip_prefix(DPAPI_PREFIX)?;
+        let mut cipher = hex_decode(hex.trim())?;
+        let cb = u32::try_from(cipher.len()).ok()?;
+        let input = CryptIntegerBlob {
+            cb_data: cb,
+            pb_data: cipher.as_mut_ptr(),
+        };
+        let mut output = CryptIntegerBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 || output.pb_data.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let plain = String::from_utf8(slice.to_vec()).ok();
+        unsafe {
+            LocalFree(output.pb_data as *mut c_void);
+        }
+        plain
+    }
+
+    pub fn is_protected(stored: &str) -> bool {
+        stored.starts_with(DPAPI_PREFIX)
+    }
+}
+
 /// Persists a sensitive secret in the OS Keyring (Credential Manager / macOS Keychain / Secret Service)
-/// with an optional fallback file inside the app data directory when running headless or when an
-/// OS keyring rejects large credential blobs (e.g., Windows Credential Manager's 2,560-byte limit).
+/// with an optional fallback file inside the app data directory (Windows DPAPI user-encrypted on
+/// Windows, `0o600` on Unix) when running headless or when an OS keyring rejects large credential
+/// blobs (e.g., Windows Credential Manager's 2,560-byte limit).
 pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -> PlatformResult<()> {
+    if !is_valid_secret_key(key) {
+        return Err(PlatformError::Storage("invalid secret key name".to_string()));
+    }
     let entry_res = keyring::Entry::new(APP_IDENTIFIER, key)
         .and_then(|entry| entry.set_password(value));
     if entry_res.is_ok() {
@@ -2193,14 +2349,6 @@ pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -
         return Ok(());
     }
     if let Some(dir) = fallback_dir {
-        if key.is_empty()
-            || key.contains("..")
-            || key.contains('/')
-            || key.contains('\\')
-            || key.contains('\0')
-        {
-            return Err(PlatformError::Storage("invalid secret key name".to_string()));
-        }
         fs::create_dir_all(dir)
             .map_err(|e| PlatformError::Storage(format!("fallback dir error: {e}")))?;
         let path = dir.join(format!(".ks_{key}"));
@@ -2218,7 +2366,14 @@ pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -
             f.write_all(value.as_bytes())
                 .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        {
+            let protected = dpapi_fallback::protect(value)
+                .map_err(|e| PlatformError::Storage(format!("fallback protect error: {e}")))?;
+            fs::write(&path, protected)
+                .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
+        }
+        #[cfg(all(not(unix), not(target_os = "windows")))]
         {
             fs::write(&path, value)
                 .map_err(|e| PlatformError::Storage(format!("fallback write error: {e}")))?;
@@ -2237,8 +2392,11 @@ pub fn keyring_set_secret(key: &str, value: &str, fallback_dir: Option<&Path>) -
     ))
 }
 
-/// Reads a persisted secret from OS Keyring (falling back to app data fallback file if unavailable).
+/// Reads a persisted secret from OS Keyring (falling back to encrypted app data fallback file if unavailable).
 pub fn keyring_get_secret(key: &str, fallback_dir: Option<&Path>) -> Option<String> {
+    if !is_valid_secret_key(key) {
+        return None;
+    }
     if let Ok(entry) = keyring::Entry::new(APP_IDENTIFIER, key) {
         if let Ok(val) = entry.get_password() {
             if !val.is_empty() {
@@ -2248,9 +2406,23 @@ pub fn keyring_get_secret(key: &str, fallback_dir: Option<&Path>) -> Option<Stri
     }
     if let Some(dir) = fallback_dir {
         let path = dir.join(format!(".ks_{key}"));
-        if let Ok(val) = fs::read_to_string(path) {
-            if !val.is_empty() {
-                return Some(val);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if !raw.is_empty() {
+                #[cfg(target_os = "windows")]
+                {
+                    if dpapi_fallback::is_protected(&raw) {
+                        return dpapi_fallback::unprotect(&raw).filter(|s| !s.is_empty());
+                    }
+                    // Transparently migrate legacy plaintext fallback file to user-scoped DPAPI.
+                    if let Ok(protected) = dpapi_fallback::protect(&raw) {
+                        let _ = fs::write(&path, protected);
+                    }
+                    return Some(raw);
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    return Some(raw);
+                }
             }
         }
     }
@@ -2259,6 +2431,9 @@ pub fn keyring_get_secret(key: &str, fallback_dir: Option<&Path>) -> Option<Stri
 
 /// Removes a persisted secret from OS Keyring and optional fallback file.
 pub fn keyring_delete_secret(key: &str, fallback_dir: Option<&Path>) {
+    if !is_valid_secret_key(key) {
+        return;
+    }
     if let Ok(entry) = keyring::Entry::new(APP_IDENTIFIER, key) {
         let _ = entry.delete_credential();
     }
@@ -2808,5 +2983,27 @@ mod storage_tests {
         assert_ne!(saved, saved2);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secret_key_validation_blocks_path_traversal() {
+        assert!(is_valid_secret_key("fwpt_account_token"));
+        assert!(is_valid_secret_key("media.source-123"));
+        assert!(!is_valid_secret_key(""));
+        assert!(!is_valid_secret_key("../escape"));
+        assert!(!is_valid_secret_key("nested/key"));
+        assert!(!is_valid_secret_key(r"nested\key"));
+        assert!(!is_valid_secret_key("key with space"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_fallback_roundtrips_secret_without_plaintext_leak() {
+        let secret = "pinshot_super_secret_token_v1";
+        let protected = dpapi_fallback::protect(secret).expect("dpapi protect");
+        assert!(dpapi_fallback::is_protected(&protected));
+        assert!(!protected.contains(secret));
+        let restored = dpapi_fallback::unprotect(&protected).expect("dpapi unprotect");
+        assert_eq!(restored, secret);
     }
 }

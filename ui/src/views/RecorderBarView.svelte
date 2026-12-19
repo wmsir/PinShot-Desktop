@@ -157,10 +157,17 @@
             cameraVisible = Boolean(cfg.enabled);
           }
         }),
+        subscribeEvent<boolean>('teleprompter-visibility-changed', (visible) => {
+          if (!disposed) {
+            teleprompterVisible = Boolean(visible);
+          }
+        }),
         subscribeEvent<RecordingMarker>('recording-marker-added', () => {
           if (disposed) return;
           markerFlash = true;
-          setTimeout(() => {
+          if (markerFlashTimer) clearTimeout(markerFlashTimer);
+          markerFlashTimer = setTimeout(() => {
+            markerFlashTimer = null;
             markerFlash = false;
           }, 650);
           void refresh();
@@ -184,6 +191,10 @@
     return () => {
       disposed = true;
       stopPolling();
+      if (markerFlashTimer) {
+        clearTimeout(markerFlashTimer);
+        markerFlashTimer = null;
+      }
       for (const fn of unlisteners) fn();
     };
   });
@@ -229,6 +240,7 @@
   }
 
   let teleprompterVisible = $state(false);
+  let markerFlashTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function toggleTeleprompter(): Promise<void> {
     try {
@@ -257,7 +269,9 @@
     try {
       await addRecordingMarker();
       markerFlash = true;
-      setTimeout(() => {
+      if (markerFlashTimer) clearTimeout(markerFlashTimer);
+      markerFlashTimer = setTimeout(() => {
+        markerFlashTimer = null;
         markerFlash = false;
       }, 650);
       stateData = {

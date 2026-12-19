@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Scoped Tauri v2 capabilities for 瞬贴 PinShot Desktop windows (main, overlay, independent pins, recorder/GIF/scroll HUDs, video studio, OCR workbench, paywall).",
+  "description": "Least-privilege core window & event permissions shared across all 瞬贴 PinShot Desktop windows.",
   "windows": [
     "main",
     "overlay",
@@ -45,16 +45,6 @@
     "core:window:allow-set-theme",
     "core:window:allow-is-maximized",
     "core:window:allow-is-fullscreen",
-    "core:window:allow-set-fullscreen",
-    "dialog:default",
-    "fs:default",
-    "opener:default",
-    "global-shortcut:allow-register",
-    "global-shortcut:allow-unregister",
-    "global-shortcut:allow-is-registered",
-    "autostart:allow-enable",
-    "autostart:allow-disable",
-    "autostart:allow-is-enabled",
-    "updater:default"
+    "core:window:allow-set-fullscreen"
   ]
 }

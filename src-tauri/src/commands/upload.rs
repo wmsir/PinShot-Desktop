@@ -78,9 +78,66 @@ fn join_remote_prefix(base_prefix: &str, sub_prefix: &str) -> String {
     }
 }
 
+const MAX_REMOTE_SYNC_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err("远端响应体积超过 32 MB 安全上限".to_string());
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取远端响应体失败: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("远端响应体积超过 32 MB 安全上限".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn sanitize_sync_entry_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        format!("cb_{}", uuid::Uuid::new_v4().simple())
+    } else {
+        clean
+    }
+}
+
 fn build_upload_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let same_origin_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        if !matches!(next.scheme(), "http" | "https") {
+            return attempt.stop();
+        }
+        if let Some(prev) = attempt.previous().last() {
+            let same_origin = prev.scheme() == next.scheme()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default();
+            if !same_origin {
+                return attempt.stop();
+            }
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(same_origin_policy)
         .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
         .build()
         .map_err(|e| format!("初始化上传网络客户端失败: {e}"))
@@ -333,11 +390,8 @@ async fn get_bytes_from_remote(
             if !status.is_success() {
                 return Err(format!("WebDAV 拉取失败（HTTP {status}），请检查账号权限"));
             }
-            let data = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取 WebDAV 响应体失败: {e}"))?;
-            Ok(Some(data.to_vec()))
+            let data = read_bounded_bytes(resp, MAX_REMOTE_SYNC_PAYLOAD_BYTES).await?;
+            Ok(Some(data))
         }
         ImageUploadProvider::S3Compatible => {
             let object_key = normalize_object_key(&effective_prefix, file_name);
@@ -371,11 +425,8 @@ async fn get_bytes_from_remote(
             if !status.is_success() {
                 return Err(format!("对象存储拉取失败（HTTP {status}），请检查存储桶与密钥"));
             }
-            let data = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取对象存储响应体失败: {e}"))?;
-            Ok(Some(data.to_vec()))
+            let data = read_bounded_bytes(resp, MAX_REMOTE_SYNC_PAYLOAD_BYTES).await?;
+            Ok(Some(data))
         }
         ImageUploadProvider::CustomHttp => {
             Err("自定义 HTTP 图床仅支持单向图片上传，请使用 WebDAV 或 S3 兼容协议（云盘/NAS）同步剪贴板".to_string())
@@ -1038,7 +1089,8 @@ pub async fn sync_storage_to_cloud_nas(
                 .lock()
                 .map_err(|_| "clipboard lock poisoned".to_string())?
                 .iter()
-                .filter(|e| !(e.is_sensitive && !e.pinned))
+                // Never upload sensitive clipboard secrets (passwords/API keys/cards) to Cloud/NAS even if pinned.
+                .filter(|e| !e.is_sensitive)
                 .map(|e| {
                     let img = e
                         .image_path
@@ -1328,13 +1380,22 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
     let mut images_downloaded = 0u32;
     for entry in &mut remote_entries {
         if entry.kind == ClipboardItemKind::Image {
-            let fname = entry
+            let safe_id = sanitize_sync_entry_id(&entry.id);
+            let raw_fname = entry
                 .image_path
                 .as_deref()
                 .and_then(crate::state::extract_cross_platform_file_name)
                 .map(ToString::to_string)
-                .unwrap_or_else(|| format!("{}.png", entry.id));
+                .unwrap_or_else(|| format!("{safe_id}.png"));
+            let fname = crate::state::extract_cross_platform_file_name(&raw_fname)
+                .filter(|s| !s.contains("..") && !s.contains('/') && !s.contains('\\'))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{safe_id}.png"));
             let local_path = cb_images_dir.join(&fname);
+            if local_path.parent() != Some(cb_images_dir.as_path()) {
+                entry.image_path = None;
+                continue;
+            }
             if !local_path.is_file() {
                 if let Ok(Some(img_bytes)) =
                     get_bytes_from_remote(&client, &cfg, &secret, "clipboard/images", &fname).await

@@ -166,13 +166,22 @@
 
     return () => {
       disposed = true;
+      if (noticeTimer) {
+        clearTimeout(noticeTimer);
+        noticeTimer = null;
+      }
       for (const fn of unlisteners) fn();
     };
   });
 
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   function showNotice(msg: string): void {
     notice = msg;
-    setTimeout(() => {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+    }
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null;
       if (notice === msg) notice = '';
     }, 3200);
   }

@@ -2366,17 +2366,28 @@ pub async fn load_video_studio_project(
 
 #[tauri::command]
 pub async fn save_video_studio_project(
+    state: State<'_, AppState>,
     project: VideoStudioProject,
 ) -> Result<String, String> {
     if project.video_path.trim().is_empty() {
         return Err("演播室工程缺少源视频路径".to_string());
     }
+    let app_data_dir = state.app_data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let proj_p = studio_project_path(Path::new(project.video_path.trim()));
+        let video_p = Path::new(project.video_path.trim());
+        if !video_p.is_file() {
+            return Err("源视频文件不存在，无法保存演播室工程".to_string());
+        }
+        let proj_p = studio_project_path(video_p);
+        let safe_proj = crate::state::validate_export_target_path(
+            &proj_p.to_string_lossy(),
+            &["json"],
+            &app_data_dir,
+        )?;
         let json = serde_json::to_string_pretty(&project)
             .map_err(|e| format!("序列化演播室工程失败: {e}"))?;
-        fs::write(&proj_p, json).map_err(|e| format!("写入演播室工程失败: {e}"))?;
-        Ok::<String, String>(proj_p.to_string_lossy().into_owned())
+        fs::write(&safe_proj, json).map_err(|e| format!("写入演播室工程失败: {e}"))?;
+        Ok::<String, String>(safe_proj.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| format!("保存演播室工程线程异常: {e}"))?

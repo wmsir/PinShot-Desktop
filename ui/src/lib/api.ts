@@ -267,11 +267,24 @@ export function startWindowDragFromEvent(e: MouseEvent): void {
   void startWindowDragging();
 }
 
+const SAFE_EXTERNAL_URL_RE = /^(https?:\/\/|mailto:)/i;
+
+export function isSafeExternalUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 4096) return false;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  return SAFE_EXTERNAL_URL_RE.test(trimmed);
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!isSafeExternalUrl(trimmed)) {
+    throw new Error('仅允许打开 https://、http:// 或 mailto: 链接');
+  }
   if (isTauriRuntime()) {
-    await openUrl(url);
+    await openUrl(trimmed);
   } else if (typeof window !== 'undefined') {
-    window.open(url, '_blank', 'noopener,noreferrer');
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
   }
 }
 
@@ -1600,9 +1613,18 @@ export async function getLocalFunnelMetrics(): Promise<LocalFunnelMetrics> {
 
 // ---------- Settings, Hotkeys, Privacy, Permissions & Diagnostics ----------
 
+let inFlightSettingsPromise: Promise<AppSettings> | null = null;
+
 export async function getAppSettings(): Promise<AppSettings> {
   if (!isTauriRuntime()) return createDefaultAppSettings();
-  return invoke<AppSettings>('get_app_settings');
+  if (inFlightSettingsPromise) return inFlightSettingsPromise;
+  const req = invoke<AppSettings>('get_app_settings').finally(() => {
+    if (inFlightSettingsPromise === req) {
+      inFlightSettingsPromise = null;
+    }
+  });
+  inFlightSettingsPromise = req;
+  return req;
 }
 
 export async function saveAppSettings(settings: AppSettings): Promise<AppSettings> {
@@ -1727,6 +1749,15 @@ export async function installAppUpdate(): Promise<string> {
 export async function showMainWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('show_main_window');
+}
+
+export async function notifyWindowReady(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('notify_window_ready');
+  } catch {
+    // Non-fatal in legacy / non-Tauri environments
+  }
 }
 
 // ---------- Clipboard Manager, Paste Stack, Teleprompter & Staging Shelf ----------
@@ -2502,6 +2533,15 @@ export async function broadcastLocaleChanged(locale: string): Promise<void> {
     await emit('locale-changed', locale);
   } catch {
     // Ignore when running outside full Tauri event bus
+  }
+}
+
+export async function syncAppLocale(locale: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke<void>('sync_app_locale', { locale });
+  } catch {
+    // Non-fatal in non-Tauri or test runtimes
   }
 }
 

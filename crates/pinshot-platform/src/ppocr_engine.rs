@@ -76,6 +76,7 @@ pub fn default_ppocr_pack_size_label() -> &'static str {
 pub struct InstalledPpOcrMeta {
     pub version: String,
     pub pack_sha256: String,
+    pub runtime_lib_sha256: String,
     pub installed_at: u64,
 }
 
@@ -253,10 +254,12 @@ pub fn install_ppocr_pack_from_zip_bytes(
         DICT_FILE,
     ];
 
+    const MAX_PPOCR_ENTRY_BYTES: u64 = 96 * 1024 * 1024;
     let mut extracted_count = 0usize;
+    let mut runtime_lib_sha256 = String::new();
     let extract_res: PlatformResult<()> = (|| {
         for idx in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(idx)
                 .map_err(|e| PlatformError::Ocr(format!("读取 ZIP 条目失败: {e}")))?;
             if file.is_dir() {
@@ -273,9 +276,18 @@ pub fn install_ppocr_pack_from_zip_bytes(
             if !allowed_names.contains(&file_name) {
                 continue;
             }
-            let mut buf = Vec::with_capacity(file.size().min(64 * 1024 * 1024) as usize);
-            file.read_to_end(&mut buf)
+            let mut buf = Vec::with_capacity(file.size().min(16 * 1024 * 1024) as usize);
+            file.take(MAX_PPOCR_ENTRY_BYTES + 1)
+                .read_to_end(&mut buf)
                 .map_err(|e| PlatformError::Ocr(format!("读取 {file_name} 失败: {e}")))?;
+            if (buf.len() as u64) > MAX_PPOCR_ENTRY_BYTES {
+                return Err(PlatformError::Ocr(format!(
+                    "压缩包内文件 `{file_name}` 解压体积超过安全上限，已拒绝安装"
+                )));
+            }
+            if file_name == ORT_RUNTIME_LIB_NAME {
+                runtime_lib_sha256 = sha256_hex_bytes(&buf);
+            }
             fs::write(stage_dir.join(file_name), &buf)
                 .map_err(|e| PlatformError::Storage(format!("写入 {file_name} 失败: {e}")))?;
             extracted_count += 1;
@@ -332,6 +344,7 @@ pub fn install_ppocr_pack_from_zip_bytes(
             .unwrap_or(DEFAULT_PPOCR_VERSION)
             .to_string(),
         pack_sha256: actual_sha,
+        runtime_lib_sha256,
         installed_at: now_epoch_ms(),
     };
     if let Ok(meta_json) = serde_json::to_string_pretty(&meta) {
@@ -399,6 +412,28 @@ fn load_or_get_sessions<'a>(
             return Err(PlatformError::Ocr(
                 "尚未安装高精度离线 OCR 引擎包（PP-OCRv5），请在设置中心或 OCR 窗口点击一键安装".to_string(),
             ));
+        }
+
+        // Verify runtime library integrity against installed manifest before dynamic loading.
+        let meta_path = model_dir.join(INSTALLED_META_FILE);
+        let installed_meta: InstalledPpOcrMeta = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .ok_or_else(|| {
+                PlatformError::Ocr(
+                    "高精度 OCR 引擎包缺少完整性清单，请重新安装官方引擎包".to_string(),
+                )
+            })?;
+        let expected_rt_sha = installed_meta.runtime_lib_sha256.trim();
+        if !expected_rt_sha.is_empty() {
+            let rt_bytes = fs::read(&lib_path)
+                .map_err(|e| PlatformError::Ocr(format!("读取推理运行库失败: {e}")))?;
+            let actual_rt_sha = sha256_hex_bytes(&rt_bytes);
+            if !actual_rt_sha.eq_ignore_ascii_case(expected_rt_sha) {
+                return Err(PlatformError::Ocr(
+                    "高精度 OCR 推理运行库 SHA-256 完整性校验失败，已阻止加载，请重新安装".to_string(),
+                ));
+            }
         }
 
         let env = ensure_ort_env(&lib_path)?;

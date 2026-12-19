@@ -185,6 +185,58 @@ fn parse_openai_translation_payload(
         .collect()
 }
 
+const MAX_TRANSLATE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+async fn read_bounded_response_text(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err("翻译接口响应体超过 8 MB 安全上限".to_string());
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取翻译接口响应失败: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("翻译接口响应体超过 8 MB 安全上限".to_string());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn build_translation_http_client() -> Result<reqwest::Client, String> {
+    let same_origin_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        if !matches!(next.scheme(), "http" | "https") {
+            return attempt.stop();
+        }
+        if let Some(prev) = attempt.previous().last() {
+            let same_origin = prev.scheme() == next.scheme()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default();
+            if !same_origin {
+                return attempt.stop();
+            }
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(35))
+        .redirect(same_origin_policy)
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化翻译网络客户端失败: {e}"))
+}
+
 pub(crate) async fn call_translation_provider(
     cfg: &TranslationConfig,
     secret: &str,
@@ -205,11 +257,7 @@ pub(crate) async fn call_translation_provider(
         );
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(35))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化翻译网络客户端失败: {e}"))?;
+    let client = build_translation_http_client()?;
 
     match cfg.provider {
         TranslationProvider::None => unreachable!(),
@@ -257,7 +305,8 @@ pub(crate) async fn call_translation_provider(
                 .await
                 .map_err(|e| format!("连接翻译接口失败，请确认服务已启动且网络畅通 ({e})"))?;
             let status = resp.status();
-            let text_body = resp.text().await.unwrap_or_default();
+            let text_body =
+                read_bounded_response_text(resp, MAX_TRANSLATE_RESPONSE_BYTES).await?;
             if !status.is_success() {
                 let snippet: String = text_body.chars().take(180).collect();
                 return Err(format!("翻译接口返回 HTTP {status}: {snippet}"));
@@ -297,7 +346,8 @@ pub(crate) async fn call_translation_provider(
                 .await
                 .map_err(|e| format!("连接 DeepL 服务失败: {e}"))?;
             let status = resp.status();
-            let text_body = resp.text().await.unwrap_or_default();
+            let text_body =
+                read_bounded_response_text(resp, MAX_TRANSLATE_RESPONSE_BYTES).await?;
             if !status.is_success() {
                 let snippet: String = text_body.chars().take(180).collect();
                 return Err(format!("DeepL 返回 HTTP {status}: {snippet}"));

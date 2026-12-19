@@ -591,7 +591,10 @@ pub async fn download_ppocr_engine(
         "正在校验 SHA-256 指纹并解压模型...",
     );
 
-    let expected_sha = pack.sha256.clone();
+    let expected_sha = pack.sha256.trim().to_string();
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("远端 OCR 引擎清单缺少有效 SHA-256 校验指纹，已拒绝安装".to_string());
+    }
     let version_label = manifest.version.clone();
     let app_bg = app.clone();
     let status =
@@ -600,11 +603,7 @@ pub async fn download_ppocr_engine(
             install_ppocr_pack_from_zip_bytes(
                 &st.app_data_dir,
                 &zip_bytes,
-                if expected_sha.trim().is_empty() {
-                    None
-                } else {
-                    Some(expected_sha.as_str())
-                },
+                Some(expected_sha.as_str()),
                 if version_label.trim().is_empty() {
                     None
                 } else {
@@ -934,13 +933,19 @@ pub async fn save_text_file(
 ) -> Result<String, String> {
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let default_dir = state.effective_images_dir();
+    let app_data_dir = state.app_data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(path_str) = target_path {
             let trimmed = path_str.trim();
             if !trimmed.is_empty() {
-                fs::write(trimmed, content.as_bytes())
+                let safe_path = crate::state::validate_export_target_path(
+                    trimmed,
+                    &["txt", "md", "json", "csv", "tsv", "srt", "vtt", "ass", "html"],
+                    &app_data_dir,
+                )?;
+                fs::write(&safe_path, content.as_bytes())
                     .map_err(|e| format!("写入文本文件失败: {e}"))?;
-                return Ok(trimmed.to_string());
+                return Ok(safe_path.to_string_lossy().into_owned());
             }
         }
         let tag = prefix
@@ -1601,6 +1606,7 @@ pub async fn export_history_to_pdf(
         .clone();
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let default_dir = state.effective_images_dir();
+    let app_data_dir = state.app_data_dir.clone();
     let pdf_source_paths: Vec<PathBuf> = history_ids
         .iter()
         .filter_map(|id| {
@@ -1639,8 +1645,13 @@ pub async fn export_history_to_pdf(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            fs::write(path_str, &pdf_bytes).map_err(|e| format!("写入 PDF 文件失败: {e}"))?;
-            path_str.to_string()
+            let safe_pdf = crate::state::validate_export_target_path(
+                path_str,
+                &["pdf"],
+                &app_data_dir,
+            )?;
+            fs::write(&safe_pdf, &pdf_bytes).map_err(|e| format!("写入 PDF 文件失败: {e}"))?;
+            safe_pdf.to_string_lossy().into_owned()
         } else {
             let base = format_export_file_name(&settings.filename_template, "Export", None, None);
             let file_name = format!("{base}.pdf");
@@ -1856,6 +1867,7 @@ pub async fn export_operation_guide(
         .clone();
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
     let default_images_dir = state.effective_images_dir();
+    let app_data_dir = state.app_data_dir.clone();
     let req_steps = request.steps.clone();
     let req_format = request.format;
     let req_target_path = request.target_path.clone();
@@ -1916,7 +1928,11 @@ pub async fn export_operation_guide(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let pb = PathBuf::from(explicit);
+                let pb = crate::state::validate_export_target_path(
+                    explicit,
+                    &["html", "htm", "md", "pdf", "png"],
+                    &app_data_dir,
+                )?;
                 if let Some(parent) = pb.parent() {
                     if !parent.as_os_str().is_empty() {
                         let _ = fs::create_dir_all(parent);

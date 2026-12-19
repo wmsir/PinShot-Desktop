@@ -17,6 +17,7 @@ use pinshot_platform::{
     render_text_card_rgba, ClipboardPayload,
 };
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -81,15 +82,35 @@ pub fn spawn_clipboard_watcher(app: AppHandle) {
         .name("pinshot-clipboard-watcher".to_string())
         .spawn(move || {
             let mut last_token: Option<u64> = clipboard_change_token();
+            let mut token_supported = last_token.is_some();
             let mut burn_tick: u32 = 0;
             loop {
-                let token_supported = last_token.is_some() || clipboard_change_token().is_some();
-                thread::sleep(Duration::from_millis(if token_supported { 650 } else { 1200 }));
+                let is_idle_paused = app
+                    .try_state::<AppState>()
+                    .is_some_and(|st| {
+                        st.clipboard_paused.load(Ordering::Relaxed)
+                            || st
+                                .settings
+                                .lock()
+                                .map(|s| !s.clipboard_history_enabled)
+                                .unwrap_or(false)
+                    });
+                let sleep_ms = if is_idle_paused {
+                    2500
+                } else if token_supported {
+                    650
+                } else {
+                    1200
+                };
+                thread::sleep(Duration::from_millis(sleep_ms));
 
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     burn_tick = burn_tick.wrapping_add(1);
                     let run_burn_check = burn_tick.is_multiple_of(8);
                     let current_token = clipboard_change_token();
+                    if current_token.is_some() {
+                        token_supported = true;
+                    }
 
                     // Fast zero-lock, zero-allocation idle path:
                     // When the OS clipboard sequence number has not changed and it is not
@@ -877,7 +898,10 @@ pub fn delete_clipboard_entry(
     }
     if let Some(path) = removed_path {
         if !path.is_empty() {
-            let _ = fs::remove_file(path);
+            let pb = Path::new(&path);
+            if state.is_path_inside_managed_storage(pb) {
+                let _ = fs::remove_file(pb);
+            }
         }
     }
     state.remove_cached_thumbnail(&entry_id);
@@ -931,10 +955,13 @@ pub fn clear_clipboard_entries(
     let _ = thread::Builder::new()
         .name("pinshot-clipboard-clear".to_string())
         .spawn(move || {
-            for p in removed_paths {
-                let _ = fs::remove_file(p);
-            }
             if let Some(st) = app_bg.try_state::<AppState>() {
+                for p in removed_paths {
+                    let pb = Path::new(&p);
+                    if st.is_path_inside_managed_storage(pb) {
+                        let _ = fs::remove_file(pb);
+                    }
+                }
                 for id in removed_ids {
                     st.remove_cached_thumbnail(&id);
                 }

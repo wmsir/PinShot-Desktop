@@ -31,6 +31,70 @@ const MAX_ART_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TICKETS: usize = 512;
 const MAX_FONTS: usize = 256;
 const MAX_ARTS: usize = 4096;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONCURRENT_TRANSCODES: usize = 3;
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_safe_http_content_range(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.len() > 128 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.split_once('/') else {
+        return false;
+    };
+    let total_ok = total_part == "*"
+        || (!total_part.is_empty() && total_part.bytes().all(|b| b.is_ascii_digit()));
+    if !total_ok {
+        return false;
+    }
+    if range_part == "*" {
+        return true;
+    }
+    let Some((start, end)) = range_part.split_once('-') else {
+        return false;
+    };
+    !start.is_empty()
+        && !end.is_empty()
+        && start.bytes().all(|b| b.is_ascii_digit())
+        && end.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_client_range_header(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.len() > 96 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return false;
+    };
+    if spec.is_empty() {
+        return false;
+    }
+    spec.split(',').all(|part| {
+        let seg = part.trim();
+        let Some((start, end)) = seg.split_once('-') else {
+            return false;
+        };
+        if start.is_empty() && end.is_empty() {
+            return false;
+        }
+        start.bytes().all(|b| b.is_ascii_digit()) && end.bytes().all(|b| b.is_ascii_digit())
+    })
+}
 
 #[derive(Debug, Clone)]
 pub enum StreamTicketTarget {
@@ -89,28 +153,40 @@ pub struct MediaStreamServer {
     registry: Arc<Mutex<MediaStreamRegistry>>,
     http_client: reqwest::Client,
     ffmpeg_semaphore: Arc<Semaphore>,
+    transcode_semaphore: Arc<Semaphore>,
+    conn_semaphore: Arc<Semaphore>,
 }
 
 /// Checks whether an `Origin` header belongs to PinShot's own Tauri WebView.
 fn is_allowed_media_origin(origin: &str) -> bool {
+    if origin.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
     if matches!(
         origin,
         "tauri://localhost" | "https://tauri.localhost" | "http://tauri.localhost"
     ) {
         return true;
     }
-    cfg!(debug_assertions)
-        && (origin.starts_with("http://localhost:") || origin.starts_with("http://127.0.0.1:"))
+    if cfg!(debug_assertions) {
+        if let Ok(parsed) = reqwest::Url::parse(origin) {
+            return parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("localhost") | Some("127.0.0.1"))
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && parsed.username().is_empty();
+        }
+    }
+    false
 }
 
 fn cors_headers_for_origin(origin: Option<&str>) -> String {
     match origin {
-        None => "Access-Control-Allow-Origin: *\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\n"
-            .to_string(),
         Some(o) if is_allowed_media_origin(o) => format!(
             "Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\n"
         ),
-        Some(_) => "Vary: Origin\r\nX-Content-Type-Options: nosniff\r\n".to_string(),
+        _ => "Vary: Origin\r\nX-Content-Type-Options: nosniff\r\n".to_string(),
     }
 }
 
@@ -162,7 +238,13 @@ pub fn build_safe_media_http_client(read_timeout_secs: u64) -> reqwest::Client {
         .read_timeout(Duration::from_secs(read_timeout_secs))
         .redirect(policy)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(read_timeout_secs.max(30)))
+                .build()
+                .expect("failed to build fallback safe media HTTP client")
+        })
 }
 
 impl MediaStreamServer {
@@ -181,6 +263,8 @@ impl MediaStreamServer {
             registry: Arc::new(Mutex::new(MediaStreamRegistry::new())),
             http_client,
             ffmpeg_semaphore: Arc::new(Semaphore::new(3)),
+            transcode_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSCODES)),
+            conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         })
     }
 
@@ -205,8 +289,13 @@ impl MediaStreamServer {
             loop {
                 match listener.accept().await {
                     Ok((socket, _addr)) => {
+                        let Ok(permit) = server.conn_semaphore.clone().try_acquire_owned() else {
+                            drop(socket);
+                            continue;
+                        };
                         let srv = Arc::clone(&server);
                         tauri::async_runtime::spawn(async move {
+                            let _guard = permit;
                             let _ = srv.handle_connection(socket).await;
                         });
                     }
@@ -337,6 +426,7 @@ impl MediaStreamServer {
 
         let mut range_header: Option<String> = None;
         let mut origin_header: Option<String> = None;
+        let mut host_header: Option<String> = None;
         for line in lines {
             if line.is_empty() {
                 break;
@@ -347,10 +437,22 @@ impl MediaStreamServer {
                     range_header = Some(v.trim().to_string());
                 } else if kl.eq_ignore_ascii_case("origin") {
                     origin_header = Some(v.trim().to_string());
+                } else if kl.eq_ignore_ascii_case("host") {
+                    host_header = Some(v.trim().to_string());
                 }
             }
         }
         let origin_ref = origin_header.as_deref();
+        if let Some(bound_port) = self.port.get() {
+            let expected_host = format!("127.0.0.1:{bound_port}");
+            let host_ok = host_header
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host));
+            if !host_ok {
+                write_simple_error(&mut stream, 403, "Forbidden Host", origin_ref).await;
+                return Ok(());
+            }
+        }
         let cors_hdrs = cors_headers_for_origin(origin_ref);
 
         if method == "OPTIONS" {
@@ -367,11 +469,18 @@ impl MediaStreamServer {
         let is_head = method == "HEAD";
 
         let (path_only, query_str) = full_target.split_once('?').unwrap_or((full_target, ""));
-        let prefix = format!("/s/{}/", self.token);
-        let Some(rest) = path_only.strip_prefix(&prefix) else {
+        let Some(after_s) = path_only.strip_prefix("/s/") else {
             write_simple_error(&mut stream, 403, "Forbidden", origin_ref).await;
             return Ok(());
         };
+        let Some((provided_token, rest)) = after_s.split_once('/') else {
+            write_simple_error(&mut stream, 403, "Forbidden", origin_ref).await;
+            return Ok(());
+        };
+        if !constant_time_eq_bytes(provided_token.as_bytes(), self.token.as_bytes()) {
+            write_simple_error(&mut stream, 403, "Forbidden", origin_ref).await;
+            return Ok(());
+        }
         let Some((route, id)) = rest.split_once('/') else {
             write_simple_error(&mut stream, 404, "Not Found", origin_ref).await;
             return Ok(());
@@ -566,6 +675,11 @@ impl MediaStreamServer {
             return Ok(());
         }
 
+        let Ok(_transcode_permit) = self.transcode_semaphore.clone().acquire_owned().await else {
+            write_simple_error(stream, 503, "Transcode Busy", origin).await;
+            return Ok(());
+        };
+
         let args = build_live_stream_ffmpeg_args(
             &source_input,
             strategy,
@@ -699,7 +813,12 @@ impl MediaStreamServer {
             req = req.header(k, v);
         }
         if let Some(rh) = range_header {
-            req = req.header("Range", rh);
+            if is_safe_client_range_header(rh) {
+                req = req.header("Range", rh.trim());
+            } else {
+                write_simple_error(stream, 400, "Invalid Range Header", origin).await;
+                return Ok(());
+            }
         }
 
         let mut resp = match req.send().await {
@@ -711,6 +830,18 @@ impl MediaStreamServer {
         };
 
         let status = resp.status();
+        let code = status.as_u16();
+        if code != 200 && code != 206 {
+            let safe_code = if (400..=599).contains(&code) { code } else { 502 };
+            write_simple_error(
+                stream,
+                safe_code,
+                status.canonical_reason().unwrap_or("Upstream Error"),
+                origin,
+            )
+            .await;
+            return Ok(());
+        }
         let mime = sanitize_media_mime(
             resp.headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -721,22 +852,24 @@ impl MediaStreamServer {
 
         let mut hdr = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\n{cors}Connection: close\r\n",
-            status.as_u16(),
+            code,
             status.canonical_reason().unwrap_or("OK")
         );
-        if let Some(cl) = resp
+        if let Some(cl_val) = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
         {
-            hdr.push_str(&format!("Content-Length: {cl}\r\n"));
+            hdr.push_str(&format!("Content-Length: {cl_val}\r\n"));
         }
         if let Some(cr) = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
+            .filter(|s| is_safe_http_content_range(s))
         {
-            hdr.push_str(&format!("Content-Range: {cr}\r\n"));
+            hdr.push_str(&format!("Content-Range: {}\r\n", cr.trim()));
         }
         hdr.push_str("\r\n");
         stream.write_all(hdr.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -991,4 +1124,37 @@ async fn write_simple_error(stream: &mut TcpStream, code: u16, msg: &str, origin
     );
     let _ = stream.write_all(resp.as_bytes()).await;
     let _ = stream.write_all(body).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_and_range_guards_reject_malformed_headers() {
+        assert!(constant_time_eq_bytes(b"token123", b"token123"));
+        assert!(!constant_time_eq_bytes(b"token123", b"token124"));
+        assert!(!constant_time_eq_bytes(b"token123", b"token12"));
+
+        assert!(is_safe_http_content_range("bytes 0-1023/2048"));
+        assert!(is_safe_http_content_range("bytes */2048"));
+        assert!(!is_safe_http_content_range("bytes 0-10\r\nX-Injected: 1"));
+        assert!(!is_safe_http_content_range("items 0-10/20"));
+
+        assert!(is_safe_client_range_header("bytes=0-1023"));
+        assert!(is_safe_client_range_header("bytes=1024-"));
+        assert!(is_safe_client_range_header("bytes=-512"));
+        assert!(!is_safe_client_range_header("bytes=0-10\r\nHost: evil"));
+        assert!(!is_safe_client_range_header("bytes=-"));
+
+        // Never emit wildcard CORS when Origin is absent or untrusted
+        assert!(!cors_headers_for_origin(None).contains("Access-Control-Allow-Origin"));
+        assert!(cors_headers_for_origin(None).contains("X-Content-Type-Options: nosniff"));
+        assert!(
+            !cors_headers_for_origin(Some("https://evil.example"))
+                .contains("Access-Control-Allow-Origin")
+        );
+        assert!(cors_headers_for_origin(Some("http://tauri.localhost"))
+            .contains("Access-Control-Allow-Origin: http://tauri.localhost"));
+    }
 }

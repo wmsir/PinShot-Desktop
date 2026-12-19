@@ -2542,6 +2542,11 @@ mod macos_impl {
             )
         };
         if ptr.is_null() || out_w == 0 || out_h == 0 || out_len == 0 {
+            if !ptr.is_null() {
+                unsafe {
+                    pinshot_macos_free_bytes(ptr);
+                }
+            }
             return Err(MediaError::Probe(read_err_buf(
                 &err_buf,
                 "AVAssetImageGenerator frame extraction failed",
@@ -3358,6 +3363,45 @@ mod windows_impl {
             .unwrap_or_else(|| MediaError::Recording("IMFSinkWriter initialization failed".to_string())))
     }
 
+    struct MfBufferLockGuard<'a>(&'a IMFMediaBuffer);
+
+    impl Drop for MfBufferLockGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.Unlock();
+            }
+        }
+    }
+
+    unsafe fn lock_mf_buffer<'a>(
+        buffer: &'a IMFMediaBuffer,
+        required_bytes: usize,
+        context: &str,
+    ) -> MediaResult<(*mut u8, MfBufferLockGuard<'a>)> {
+        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        let mut max_len: u32 = 0;
+        buffer
+            .Lock(&mut dst_ptr, Some(&mut max_len), None)
+            .map_err(|e| MediaError::Recording(format!("{context} Lock failed: {e}")))?;
+        let guard = MfBufferLockGuard(buffer);
+        if dst_ptr.is_null() || (max_len as usize) < required_bytes {
+            return Err(MediaError::Recording(format!(
+                "{context} locked buffer too small (max={max_len}, required={required_bytes})"
+            )));
+        }
+        Ok((dst_ptr, guard))
+    }
+
+    unsafe fn checked_frame_byte_len(width: u32, height: u32) -> MediaResult<(usize, u32)> {
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| MediaError::Recording("frame dimensions overflow byte size".to_string()))?;
+        let byte_len_u32 = u32::try_from(byte_len)
+            .map_err(|_| MediaError::Recording("frame byte size exceeds u32::MAX".to_string()))?;
+        Ok((byte_len, byte_len_u32))
+    }
+
     unsafe fn write_pcm_audio_sample(
         writer: &IMFSinkWriter,
         audio_stream_index: u32,
@@ -3368,20 +3412,19 @@ mod windows_impl {
         if valid_len == 0 {
             return Ok(0);
         }
+        let valid_len_u32 = u32::try_from(valid_len)
+            .map_err(|_| MediaError::Recording("audio buffer exceeds u32::MAX".to_string()))?;
         let frames = (valid_len / (AUDIO_BLOCK_ALIGN as usize)) as i64;
         let duration_hns = (frames * 10_000_000) / i64::from(AUDIO_SAMPLE_RATE);
 
-        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(valid_len as u32)
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(valid_len_u32)
             .map_err(|e| MediaError::Recording(format!("audio MFCreateMemoryBuffer failed: {e}")))?;
-        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        {
+            let (dst_ptr, _lock) = lock_mf_buffer(&buffer, valid_len, "audio buffer")?;
+            std::ptr::copy_nonoverlapping(pcm_bytes.as_ptr(), dst_ptr, valid_len);
+        }
         buffer
-            .Lock(&mut dst_ptr, None, None)
-            .map_err(|e| MediaError::Recording(format!("audio buffer Lock failed: {e}")))?;
-        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, valid_len);
-        dst_slice.copy_from_slice(&pcm_bytes[..valid_len]);
-        let _ = buffer.Unlock();
-        buffer
-            .SetCurrentLength(valid_len as u32)
+            .SetCurrentLength(valid_len_u32)
             .map_err(|e| MediaError::Recording(format!("audio SetCurrentLength failed: {e}")))?;
 
         let sample: IMFSample = MFCreateSample()
@@ -3415,21 +3458,18 @@ mod windows_impl {
         pts_hns: i64,
         duration_hns: i64,
     ) -> MediaResult<()> {
-        let byte_len = (out_w as usize) * (out_h as usize) * 4;
-        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+        let (byte_len, byte_len_u32) = checked_frame_byte_len(out_w, out_h)?;
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len_u32)
             .map_err(|e| MediaError::Recording(format!("MFCreateMemoryBuffer failed: {e}")))?;
 
-        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+        {
+            let (dst_ptr, _lock) = lock_mf_buffer(&buffer, byte_len, "IMFMediaBuffer")?;
+            std::ptr::write_bytes(dst_ptr, 0, byte_len);
+            let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
+            resize_plan.scale_into(src_bgra, dst_slice);
+        }
         buffer
-            .Lock(&mut dst_ptr, None, None)
-            .map_err(|e| MediaError::Recording(format!("IMFMediaBuffer::Lock failed: {e}")))?;
-
-        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
-        resize_plan.scale_into(src_bgra, dst_slice);
-
-        let _ = buffer.Unlock();
-        buffer
-            .SetCurrentLength(byte_len as u32)
+            .SetCurrentLength(byte_len_u32)
             .map_err(|e| MediaError::Recording(format!("SetCurrentLength failed: {e}")))?;
 
         let sample: IMFSample = MFCreateSample()
@@ -3458,32 +3498,25 @@ mod windows_impl {
         pts_hns: i64,
         duration_hns: i64,
     ) -> MediaResult<()> {
-        let byte_len = (frame.width as usize) * (frame.height as usize) * 4;
-        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+        let (byte_len, byte_len_u32) = checked_frame_byte_len(frame.width, frame.height)?;
+        if frame.rgba.len() < byte_len {
+            return Err(MediaError::Recording("RGBA frame buffer shorter than dimensions".to_string()));
+        }
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len_u32)
             .map_err(|e| MediaError::Recording(format!("MFCreateMemoryBuffer failed: {e}")))?;
 
-        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-        buffer
-            .Lock(&mut dst_ptr, None, None)
-            .map_err(|e| MediaError::Recording(format!("IMFMediaBuffer::Lock failed: {e}")))?;
-
-        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
-        for (src_px, dst_px) in frame
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
         {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = 255;
+            let (dst_ptr, _lock) = lock_mf_buffer(&buffer, byte_len, "IMFMediaBuffer")?;
+            for (idx, src_px) in frame.rgba[..byte_len].as_chunks::<4>().0.iter().enumerate() {
+                let off = idx * 4;
+                *dst_ptr.add(off) = src_px[2];
+                *dst_ptr.add(off + 1) = src_px[1];
+                *dst_ptr.add(off + 2) = src_px[0];
+                *dst_ptr.add(off + 3) = 255;
+            }
         }
-
-        let _ = buffer.Unlock();
         buffer
-            .SetCurrentLength(byte_len as u32)
+            .SetCurrentLength(byte_len_u32)
             .map_err(|e| MediaError::Recording(format!("SetCurrentLength failed: {e}")))?;
 
         let sample: IMFSample = MFCreateSample()
@@ -3514,34 +3547,25 @@ mod windows_impl {
         pts_hns: i64,
         duration_hns: i64,
     ) -> MediaResult<()> {
-        let byte_len = (width as usize) * (height as usize) * 4;
+        let (byte_len, byte_len_u32) = checked_frame_byte_len(width, height)?;
         if rgba.len() < byte_len {
             return Err(MediaError::Transcode("RGBA slice shorter than target frame".to_string()));
         }
-        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len as u32)
+        let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(byte_len_u32)
             .map_err(|e| MediaError::Transcode(format!("MFCreateMemoryBuffer failed: {e}")))?;
 
-        let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-        buffer
-            .Lock(&mut dst_ptr, None, None)
-            .map_err(|e| MediaError::Transcode(format!("IMFMediaBuffer::Lock failed: {e}")))?;
-
-        let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, byte_len);
-        for (src_px, dst_px) in rgba[..byte_len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(dst_slice.as_chunks_mut::<4>().0.iter_mut())
         {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = 255;
+            let (dst_ptr, _lock) = lock_mf_buffer(&buffer, byte_len, "IMFMediaBuffer")?;
+            for (idx, src_px) in rgba[..byte_len].as_chunks::<4>().0.iter().enumerate() {
+                let off = idx * 4;
+                *dst_ptr.add(off) = src_px[2];
+                *dst_ptr.add(off + 1) = src_px[1];
+                *dst_ptr.add(off + 2) = src_px[0];
+                *dst_ptr.add(off + 3) = 255;
+            }
         }
-
-        let _ = buffer.Unlock();
         buffer
-            .SetCurrentLength(byte_len as u32)
+            .SetCurrentLength(byte_len_u32)
             .map_err(|e| MediaError::Transcode(format!("SetCurrentLength failed: {e}")))?;
 
         let sample: IMFSample = MFCreateSample()

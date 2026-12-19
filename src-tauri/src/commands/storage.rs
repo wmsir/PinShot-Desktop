@@ -322,6 +322,14 @@ pub async fn update_storage_locations(
                 }
             } else {
                 // Adopt & merge existing index files from a shared cloud/NAS sync folder without overwriting local entries.
+                // Confine every imported file path strictly to leaf filenames inside the configured storage subdirs.
+                let new_captures = new_images.join("captures");
+                let new_gifs = new_images.join("gifs");
+                let new_thumbs = new_images.join("thumbs");
+                let new_recordings = new_videos.join("recordings");
+                let new_covers = new_videos.join("covers");
+                let new_cb_images = new_clipboard.join("images");
+
                 let target_hist_file = new_images.join("history.json");
                 if new_images != old_images && target_hist_file.is_file() {
                     if let Ok(raw) = fs::read_to_string(&target_hist_file) {
@@ -331,8 +339,27 @@ pub async fn update_storage_locations(
                             if let Ok(mut guard) = st.history.lock() {
                                 let mut seen: HashSet<String> =
                                     guard.iter().map(|h| h.id.clone()).collect();
-                                for item in remote_items {
+                                for mut item in remote_items {
                                     if seen.insert(item.id.clone()) {
+                                        let target_dir = match item.kind {
+                                            CaptureHistoryKind::Recording => &new_recordings,
+                                            CaptureHistoryKind::Gif => &new_gifs,
+                                            _ => &new_captures,
+                                        };
+                                        item.file_path =
+                                            rewrite_path_into_dir(&item.file_path, target_dir)
+                                                .unwrap_or_default();
+                                        item.thumbnail_path = item.thumbnail_path.as_deref().and_then(
+                                            |tp| {
+                                                let td = if item.kind == CaptureHistoryKind::Recording
+                                                {
+                                                    &new_covers
+                                                } else {
+                                                    &new_thumbs
+                                                };
+                                                rewrite_path_into_dir(tp, td)
+                                            },
+                                        );
                                         guard.push(item);
                                     }
                                 }
@@ -356,7 +383,11 @@ pub async fn update_storage_locations(
                                 .unwrap_or(pinshot_core::DEFAULT_CLIPBOARD_MAX_ITEMS);
                             remote_entries.sort_by_key(|e| e.updated_at);
                             if let Ok(mut guard) = st.clipboard_entries.lock() {
-                                for entry in remote_entries {
+                                for mut entry in remote_entries {
+                                    entry.image_path = entry
+                                        .image_path
+                                        .as_deref()
+                                        .and_then(|p| rewrite_path_into_dir(p, &new_cb_images));
                                     let _ = upsert_clipboard_entry(&mut guard, entry, max_items);
                                 }
                             }

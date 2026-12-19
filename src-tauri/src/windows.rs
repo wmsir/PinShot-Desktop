@@ -1,17 +1,17 @@
 use crate::state::AppState;
 use pinshot_core::{
     CameraBubbleConfig, CameraBubbleCorner, CameraBubbleShape, CameraBubbleSize,
-    CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, RectArea,
+    CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, RectArea, ThemeMode,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::webview::Color;
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Theme, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
 };
 
@@ -37,6 +37,126 @@ pub const WINDOW_MEDIA_PLAYER: &str = "media-player";
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
 const HUD_DARK_BG: Color = Color(15, 23, 42, 255);
+/// Exact FWPT Unified Studio light/dark canvas colors (`--bg-canvas` in `tokens.css`) so
+/// native HWND/WebView2 surfaces match the first CSS frame with zero white-flash transition.
+pub const STUDIO_LIGHT_BG: Color = Color(250, 248, 255, 255);
+pub const STUDIO_DARK_BG: Color = Color(17, 19, 28, 255);
+
+static MAIN_WINDOW_START_MINIMIZED: AtomicBool = AtomicBool::new(false);
+static MAIN_WINDOW_REVEALED: AtomicBool = AtomicBool::new(false);
+static PENDING_REVEAL_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn pending_reveal_set() -> &'static Mutex<HashSet<String>> {
+    PENDING_REVEAL_WINDOWS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn resolve_surface_bg_and_theme(
+    app: &AppHandle,
+    win: Option<&WebviewWindow>,
+) -> (Color, Option<Theme>) {
+    let mode = app
+        .try_state::<AppState>()
+        .and_then(|st| st.settings.lock().ok().map(|s| s.theme_mode))
+        .unwrap_or(ThemeMode::System);
+    match mode {
+        ThemeMode::Dark => (STUDIO_DARK_BG, Some(Theme::Dark)),
+        ThemeMode::Light => (STUDIO_LIGHT_BG, Some(Theme::Light)),
+        ThemeMode::System => {
+            let os_theme = win
+                .and_then(|w| w.theme().ok())
+                .or_else(|| app.get_webview_window(WINDOW_MAIN).and_then(|w| w.theme().ok()));
+            let bg = match os_theme {
+                Some(Theme::Dark) => STUDIO_DARK_BG,
+                _ => STUDIO_LIGHT_BG,
+            };
+            (bg, None)
+        }
+    }
+}
+
+pub fn apply_surface_theme_to_window(app: &AppHandle, win: &WebviewWindow) {
+    let (bg, native_theme) = resolve_surface_bg_and_theme(app, Some(win));
+    let _ = win.set_theme(native_theme);
+    let _ = win.set_background_color(Some(bg));
+}
+
+pub fn sync_main_window_theme(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        apply_surface_theme_to_window(app, &win);
+    }
+}
+
+pub fn is_dark_studio_window(label: &str) -> bool {
+    matches!(
+        label,
+        WINDOW_VIDEO_PREVIEW | WINDOW_PHOTO_EDITOR | WINDOW_MEDIA_PLAYER
+    )
+}
+
+/// Configures `main` during `.setup()` while still hidden (`visible: false` in `tauri.conf.json`):
+/// disables DWM ghosting, aligns native HWND background & titlebar theme with `settings.theme_mode`,
+/// and arms a safety fallback reveal unless launched with `--minimized`.
+pub fn configure_main_window_startup(app: &AppHandle, start_minimized: bool) {
+    configure_main_window_dwm(app);
+    sync_main_window_theme(app);
+    MAIN_WINDOW_START_MINIMIZED.store(start_minimized, Ordering::SeqCst);
+    MAIN_WINDOW_REVEALED.store(false, Ordering::SeqCst);
+    if start_minimized {
+        if let Ok(mut pending) = pending_reveal_set().lock() {
+            pending.remove(WINDOW_MAIN);
+        }
+        return;
+    }
+    if let Ok(mut pending) = pending_reveal_set().lock() {
+        pending.insert(WINDOW_MAIN.to_string());
+    }
+    // Safety net: reveal main after 1400ms even if a degraded WebView delays its ready handshake.
+    let app_fallback = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        if !MAIN_WINDOW_START_MINIMIZED.load(Ordering::SeqCst)
+            && !MAIN_WINDOW_REVEALED.load(Ordering::SeqCst)
+        {
+            notify_window_ready(&app_fallback, WINDOW_MAIN);
+        }
+    });
+}
+
+/// Called by the frontend right after its first Svelte paint (`notify_window_ready` IPC) or by
+/// the safety fallback timer to reveal hidden-at-boot windows with zero white flash.
+pub fn notify_window_ready(app: &AppHandle, label: &str) {
+    if label == WINDOW_MAIN {
+        if MAIN_WINDOW_START_MINIMIZED.load(Ordering::SeqCst) {
+            if let Ok(mut pending) = pending_reveal_set().lock() {
+                pending.remove(WINDOW_MAIN);
+            }
+            return;
+        }
+        if let Ok(mut pending) = pending_reveal_set().lock() {
+            pending.remove(WINDOW_MAIN);
+        }
+        if !MAIN_WINDOW_REVEALED.swap(true, Ordering::SeqCst) {
+            show_main_window(app);
+        }
+        return;
+    }
+
+    let was_pending = pending_reveal_set()
+        .lock()
+        .map(|mut set| set.remove(label))
+        .unwrap_or(false);
+    if !was_pending {
+        return;
+    }
+    if let Some(win) = app.get_webview_window(label) {
+        let should_focus = win.is_decorated().unwrap_or(true);
+        let _ = win.show();
+        if should_focus {
+            let _ = win.set_focus();
+        }
+        wake_webview_compositor(&win, true);
+    }
+}
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
 pub const SCROLL_HUD_LOGICAL_HEIGHT: f64 = 340.0;
 pub const RECORDER_BAR_LOGICAL_WIDTH: f64 = 780.0;
@@ -247,14 +367,19 @@ pub fn wake_webview_compositor(win: &WebviewWindow, force_cycle: bool) {
                     if has_bounds {
                         let _ = unsafe { controller.SetBounds(bounds) };
                     }
+                    let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
+                    if hwnd_raw != 0 {
+                        pinshot_platform::force_window_repaint(hwnd_raw);
+                    }
                 }
-                let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
             }
         });
-        if hwnd_raw != 0 {
-            pinshot_platform::force_window_repaint(hwnd_raw);
+        if force_cycle {
+            if hwnd_raw != 0 {
+                pinshot_platform::force_window_repaint(hwnd_raw);
+            }
+            let _ = win.eval("window.__pinshotWakePaint && window.__pinshotWakePaint()");
         }
-        let _ = win.eval("window.__pinshotWakePaint && window.__pinshotWakePaint()");
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -389,12 +514,7 @@ pub fn sync_recording_border_menu_state(app: &AppHandle, mode_override: Option<&
 /// recording state at a glance and click the tray to restore controls or stop.
 pub fn update_tray_recording_tooltip(app: &AppHandle, recording: bool) {
     if let Some(tray) = app.tray_by_id("pinshot_tray") {
-        let tip = if recording {
-            "瞬贴 PinShot · 正在后台录屏（单击托盘显示控制栏，或按 Ctrl+Shift+R 停止）"
-        } else {
-            "瞬贴 PinShot"
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(crate::native_l10n::tray_tooltip(recording)));
     }
 }
 
@@ -952,8 +1072,14 @@ pub fn hide_overlay_window(app: &AppHandle) {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    MAIN_WINDOW_START_MINIMIZED.store(false, Ordering::SeqCst);
+    MAIN_WINDOW_REVEALED.store(true, Ordering::SeqCst);
+    if let Ok(mut pending) = pending_reveal_set().lock() {
+        pending.remove(WINDOW_MAIN);
+    }
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
         disable_dwm_transitions(&win);
+        apply_surface_theme_to_window(app, &win);
         let should_exclude = app
             .try_state::<AppState>()
             .is_some_and(|s| s.should_exclude_self_during_recording());
@@ -1196,6 +1322,7 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
     let exclude_self = app
         .try_state::<AppState>()
         .is_some_and(|s| s.should_exclude_self_during_recording());
+    let (surface_bg, surface_theme) = resolve_surface_bg_and_theme(app, None);
     let win = if let Some(existing) = app.get_webview_window(WINDOW_CLIPBOARD_POPUP) {
         existing
     } else {
@@ -1211,7 +1338,8 @@ pub fn open_clipboard_popup_window(app: &AppHandle) -> Result<(), String> {
         )
         .decorations(false)
         .transparent(false)
-        .background_color(HUD_DARK_BG)
+        .background_color(surface_bg)
+        .theme(surface_theme)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -1357,6 +1485,7 @@ pub fn open_teleprompter_window(app: &AppHandle) -> Result<(), String> {
     focus_window_foreground(&win);
     wake_webview_compositor(&win, true);
     let _ = app.emit("teleprompter-updated", true);
+    let _ = app.emit("teleprompter-visibility-changed", true);
     sync_recording_border_menu_state(app, None);
     Ok(())
 }
@@ -1365,6 +1494,7 @@ pub fn hide_teleprompter_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_TELEPROMPTER) {
         let _ = win.hide();
     }
+    let _ = app.emit("teleprompter-visibility-changed", false);
     sync_recording_border_menu_state(app, None);
 }
 
@@ -1372,6 +1502,8 @@ pub fn toggle_teleprompter_window(app: &AppHandle) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window(WINDOW_TELEPROMPTER) {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
+            let _ = app.emit("teleprompter-visibility-changed", false);
+            sync_recording_border_menu_state(app, None);
             return Ok(false);
         }
     }
@@ -1430,6 +1562,7 @@ pub fn open_or_focus_tool_window(
         return Ok(());
     }
 
+    let (surface_bg, surface_theme) = resolve_surface_bg_and_theme(app, None);
     let url = format!("index.html?view={view_param}");
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
@@ -1444,7 +1577,14 @@ pub fn open_or_focus_tool_window(
     if label == WINDOW_VIDEO_PREVIEW {
         builder = builder
             .min_inner_size(760.0, 560.0)
-            .background_color(HUD_DARK_BG);
+            .background_color(HUD_DARK_BG)
+            .theme(Some(Theme::Dark));
+    } else if is_dark_studio_window(label) {
+        builder = builder
+            .background_color(STUDIO_DARK_BG)
+            .theme(Some(Theme::Dark));
+    } else if decorations && !transparent {
+        builder = builder.background_color(surface_bg).theme(surface_theme);
     }
     if !decorations {
         builder = builder
@@ -1459,8 +1599,23 @@ pub fn open_or_focus_tool_window(
     if should_exclude {
         apply_window_capture_exclusion(&win, true);
     }
-    let _ = win.show();
-    wake_webview_compositor(&win, true);
+    // Keep newly built decorated tool windows hidden until the frontend completes its first
+    // painted frame (`notify_window_ready`), backed by a 450ms safety fallback so windows never
+    // flash solid white on cold WebView2 boot.
+    if decorations {
+        if let Ok(mut pending) = pending_reveal_set().lock() {
+            pending.insert(label.to_string());
+        }
+        let app_fb = app.clone();
+        let label_fb = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            notify_window_ready(&app_fb, &label_fb);
+        });
+    } else {
+        let _ = win.show();
+        wake_webview_compositor(&win, true);
+    }
 
     let _ = app.emit(&format!("{label}-updated"), true);
     Ok(())
@@ -1775,6 +1930,7 @@ pub fn open_or_position_split_dock_window(
     exclude_from_capture: bool,
     apply_geometry_now: bool,
 ) -> Result<isize, String> {
+    let (surface_bg, surface_theme) = resolve_surface_bg_and_theme(app, None);
     let win = if let Some(existing) = app.get_webview_window(WINDOW_SPLIT_DOCK) {
         existing
     } else {
@@ -1787,7 +1943,8 @@ pub fn open_or_position_split_dock_window(
         .inner_size(380.0, 760.0)
         .decorations(false)
         .transparent(false)
-        .background_color(HUD_DARK_BG)
+        .background_color(surface_bg)
+        .theme(surface_theme)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
@@ -2200,8 +2357,8 @@ pub fn show_corner_toast(
 
     let seq = generation.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     let app_clone = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(2200));
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2200)).await;
         if generation.load(Ordering::SeqCst) == seq {
             if let Some(w) = app_clone.get_webview_window(WINDOW_TOAST) {
                 let _ = w.hide();

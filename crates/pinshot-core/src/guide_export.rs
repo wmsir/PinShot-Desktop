@@ -307,7 +307,11 @@ pub fn render_operation_guide_markdown(
                     other => other,
                 })
                 .collect();
-            let _ = writeln!(&mut md, "![步骤 {num}：{safe_alt}]({safe_src})");
+            let safe_md_src = safe_src
+                .replace(' ', "%20")
+                .replace('(', "%28")
+                .replace(')', "%29");
+            let _ = writeln!(&mut md, "![步骤 {num}：{safe_alt}]({safe_md_src})");
             let _ = writeln!(&mut md);
         }
     }

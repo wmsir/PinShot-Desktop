@@ -184,10 +184,6 @@
   $effect(() => {
     const q = keyword.trim();
     const filter = activeFilter;
-    const itemRevision = items
-      .map((it) => `${it.id}:${it.ocrIndexed ? 1 : 0}:${it.ocrPreview.length}`)
-      .join('|');
-    void itemRevision;
 
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -199,6 +195,11 @@
       searching = false;
       return;
     }
+
+    const itemRevision = items
+      .map((it) => `${it.id}:${it.ocrIndexed ? 1 : 0}:${it.ocrPreview.length}`)
+      .join('|');
+    void itemRevision;
 
     const seq = ++searchSeq;
     searching = true;
@@ -381,11 +382,27 @@
     }
   }
 
+  const selectedIndexMap = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < selectedIds.length; i += 1) {
+      map.set(selectedIds[i], i);
+    }
+    return map;
+  });
+
+  const allFilteredSelected = $derived.by(() => {
+    const limit = Math.min(displayEntries.length, MAX_BATCH_SELECT);
+    if (limit === 0) return false;
+    for (let i = 0; i < limit; i += 1) {
+      if (!selectedIndexMap.has(displayEntries[i].item.id)) return false;
+    }
+    return true;
+  });
+
   function toggleSelectAllFiltered(): void {
     resetBatchDeleteArm();
     const filteredIds = displayEntries.slice(0, MAX_BATCH_SELECT).map((e) => e.item.id);
-    const allPicked = filteredIds.length > 0 && filteredIds.every((id) => selectedIds.includes(id));
-    selectedIds = allPicked ? [] : filteredIds;
+    selectedIds = allFilteredSelected ? [] : filteredIds;
   }
 
   function toggleStitchMode(): void {
@@ -683,8 +700,7 @@
           aria-label="全选或取消全选当前筛选出的历史记录"
           onclick={toggleSelectAllFiltered}
         >
-          {displayEntries.length > 0 &&
-          displayEntries.slice(0, MAX_BATCH_SELECT).every((e) => selectedIds.includes(e.item.id))
+          {allFilteredSelected
             ? '取消全选'
             : `全选当前 (${Math.min(displayEntries.length, MAX_BATCH_SELECT)})`}
         </button>
@@ -927,7 +943,7 @@
     <div class="grid">
       {#each visibleEntries as entry (entry.item.id)}
         {@const item = entry.item}
-        {@const selectIdx = selectedIds.indexOf(item.id)}
+        {@const selectIdx = selectedIndexMap.get(item.id) ?? -1}
         <article
           class="hist-card card"
           class:selected={selectIdx >= 0}

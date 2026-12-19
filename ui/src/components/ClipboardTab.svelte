@@ -113,9 +113,14 @@
   let vaultNotice = $state('');
   let vaultExpanded = $state(false);
 
+  let vaultNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let nowTick = $state(Date.now());
+
   function showVaultNotice(msg: string): void {
     vaultNotice = msg;
-    setTimeout(() => {
+    if (vaultNoticeTimer) clearTimeout(vaultNoticeTimer);
+    vaultNoticeTimer = setTimeout(() => {
+      vaultNoticeTimer = null;
       if (vaultNotice === msg) vaultNotice = '';
     }, 3200);
   }
@@ -141,8 +146,20 @@
       if (disposed) fn();
       else unlisten = fn;
     })();
+    let tickTimer: ReturnType<typeof setInterval> | null = null;
+    if (typeof window !== 'undefined') {
+      tickTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const hasExpiring = entries.some((e) => Boolean(e.expiresAt && e.expiresAt > Date.now()));
+        if (hasExpiring || Math.floor(Date.now() / 1000) % 30 === 0) {
+          nowTick = Date.now();
+        }
+      }, 1000);
+    }
     return () => {
       disposed = true;
+      if (tickTimer) clearInterval(tickTimer);
+      if (vaultNoticeTimer) clearTimeout(vaultNoticeTimer);
       if (unlisten) unlisten();
     };
   });
@@ -234,14 +251,14 @@
     const k = kindFilter;
     const p = pinnedOnly;
     const src = sourceAppFilter;
-    const entriesRevision = entries
-      .map((e) => `${e.id}:${e.pinned ? 1 : 0}:${e.createdAt}:${e.note.length}:${(e.ocrText ?? '').length}`)
-      .join('|');
-    void entriesRevision;
     if (!onSearch || (!q && !src)) {
       remoteFiltered = null;
       return;
     }
+    const entriesRevision = entries
+      .map((e) => `${e.id}:${e.pinned ? 1 : 0}:${e.createdAt}:${e.note.length}:${(e.ocrText ?? '').length}`)
+      .join('|');
+    void entriesRevision;
     const seq = ++searchSeq;
     const timer = setTimeout(() => {
       void onSearch({
@@ -260,8 +277,11 @@
     return () => clearTimeout(timer);
   });
 
+  const selectedIdSet = $derived(new Set(selectedIds));
+  const hasUnpinnedEntries = $derived(entries.some((e) => !e.pinned));
+
   function toggleSelected(id: string): void {
-    if (selectedIds.includes(id)) {
+    if (selectedIdSet.has(id)) {
       selectedIds = selectedIds.filter((x) => x !== id);
     } else {
       selectedIds = [...selectedIds, id];
@@ -270,7 +290,7 @@
 
   function formatRemainingBurn(expiresAt?: number | null): string {
     if (!expiresAt) return '';
-    const remSec = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    const remSec = Math.max(0, Math.ceil((expiresAt - nowTick) / 1000));
     if (remSec < 60) return `${remSec}秒后焚毁`;
     return `${Math.ceil(remSec / 60)}分钟后焚毁`;
   }
@@ -329,7 +349,7 @@
 
   function formatRelativeTime(epochMs: number): string {
     if (!epochMs) return '刚刚';
-    const diffSec = Math.max(0, Math.floor((Date.now() - epochMs) / 1000));
+    const diffSec = Math.max(0, Math.floor((nowTick - epochMs) / 1000));
     if (diffSec < 60) return '刚刚';
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
@@ -405,7 +425,7 @@
       <button
         type="button"
         class="btn btn-sm btn-danger"
-        disabled={entries.filter((e) => !e.pinned).length === 0}
+        disabled={!hasUnpinnedEntries}
         aria-label="清空全部未收藏的剪贴板历史记录"
         onclick={onClearUnpinned}
       >
@@ -790,7 +810,7 @@
             <div class="entry-badges">
               <input
                 type="checkbox"
-                checked={selectedIds.includes(entry.id)}
+                checked={selectedIdSet.has(entry.id)}
                 aria-label={`多选此剪贴板条目：${entry.previewText.slice(0, 20)}`}
                 onchange={() => toggleSelected(entry.id)}
               />

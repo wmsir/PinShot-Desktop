@@ -387,4 +387,48 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(libRs).toContain('TrayIconEvent::DoubleClick');
     expect(settingsTabSrc.indexOf("id: 'show_main'")).toBeLessThan(settingsTabSrc.indexOf("id: 'capture'"));
   });
+
+  it('guards zero-flash startup, route code-splitting, least-privilege capabilities, theme sync & native localization', () => {
+    const tauriConf = JSON.parse(
+      readFileSync(resolve(__dirname, '../../../../src-tauri/tauri.conf.json'), 'utf8')
+    );
+    const defaultCap = JSON.parse(
+      readFileSync(resolve(__dirname, '../../../../src-tauri/capabilities/default.json'), 'utf8')
+    );
+    const indexHtml = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
+    const bootJs = readFileSync(resolve(__dirname, '../../../public/boot.js'), 'utf8');
+    const appSvelte = readFileSync(resolve(__dirname, '../../App.svelte'), 'utf8');
+    const themeTs = readFileSync(resolve(__dirname, '../theme.ts'), 'utf8');
+    const apiTs = readFileSync(resolve(__dirname, '../api.ts'), 'utf8');
+    const i18nIndexTs = readFileSync(resolve(__dirname, '../i18n/index.ts'), 'utf8');
+
+    // 1. Main window boots hidden until WebView2 first paint signals notify_window_ready
+    const mainWin = tauriConf.app.windows.find((w: { label: string }) => w.label === 'main');
+    expect(mainWin?.visible).toBe(false);
+    expect(indexHtml).toContain('<script src="/boot.js"></script>');
+    const scriptTags = [...indexHtml.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+    expect(scriptTags.length).toBeGreaterThanOrEqual(2);
+    for (const [, attrs, body] of scriptTags) {
+      expect(attrs).toMatch(/\bsrc=/);
+      expect(body.trim()).toBe('');
+    }
+    expect(bootJs).toContain('pinshot.theme.v1');
+    expect(bootJs).toContain('ps-boot-surface');
+
+    // 2. App.svelte lazily loads views per route instead of eagerly importing all 19 views on startup
+    expect(appSvelte).toContain('VIEW_LOADERS');
+    expect(appSvelte).toContain('notifyWindowReady');
+    expect(appSvelte).not.toContain("import VideoPreviewView from './views/VideoPreviewView.svelte'");
+    expect(appSvelte).not.toContain("import PhotoEditorView from './views/PhotoEditorView.svelte'");
+
+    // 3. Theme persistence + native OS titlebar sync
+    expect(themeTs).toContain('pinshot.theme.v1');
+    expect(themeTs).toContain('setTheme');
+
+    // 4. Least-privilege capabilities (no global fs:default) & safe external URL guard
+    expect(defaultCap.permissions).not.toContain('fs:default');
+    expect(apiTs).toContain('isSafeExternalUrl');
+    expect(apiTs).toContain('sync_app_locale');
+    expect(i18nIndexTs).toContain('syncAppLocale');
+  });
 });

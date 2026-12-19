@@ -14,6 +14,7 @@ if (!target) {
 }
 
 let remountTimestamps: number[] = [];
+let wakeRafId = 0;
 
 function mountRoot(): void {
   target!.innerHTML = '';
@@ -22,11 +23,13 @@ function mountRoot(): void {
 
 function wakeCompositorAndVerifyRoot(): void {
   const docEl = document.documentElement;
-  if (docEl) {
-    // Force a zero-flicker GPU layer repaint commit after Windows WebView2 hide/show or GPU reset.
-    docEl.style.willChange = 'transform';
-    requestAnimationFrame(() => {
-      docEl.style.willChange = '';
+  if (docEl && wakeRafId === 0) {
+    // Force a lightweight compositor repaint commit after Windows WebView2 hide/show or GPU reset
+    // without promoting <html> via willChange='transform' (which alters fixed containing blocks).
+    docEl.style.opacity = '0.9999';
+    wakeRafId = requestAnimationFrame(() => {
+      wakeRafId = 0;
+      docEl.style.opacity = '';
     });
   }
 
@@ -63,10 +66,6 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     requestAnimationFrame(wakeCompositorAndVerifyRoot);
   }
-});
-
-window.addEventListener('focus', () => {
-  requestAnimationFrame(wakeCompositorAndVerifyRoot);
 });
 
 mountRoot();

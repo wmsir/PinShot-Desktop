@@ -46,6 +46,7 @@
     computeTransformedBaseDims,
     createDefaultAdjustments,
     createDefaultPhotoEditState,
+    disposePhotoWorkCanvas,
     fitCropRectToAspect,
     renderPhotoToCanvas,
     type CropAspectPresetId,
@@ -299,6 +300,7 @@
 
   function endSliderGesture(): void {
     sliderSnapshotTaken = false;
+    schedulePreviewRender(false);
   }
 
   function inferDefaultExportFormat(s: PhotoEditorSession): PhotoExportFormat {
@@ -311,7 +313,10 @@
     return 'png';
   }
 
+  let hydrateSeq = 0;
+
   async function hydrateSession(next: PhotoEditorSession | null): Promise<void> {
+    const seq = ++hydrateSeq;
     session = next;
     loadError = '';
     overwriteArmed = false;
@@ -337,6 +342,7 @@
     const imgUrl = next.svgDataUrl ? next.svgDataUrl : frameUrl(next.frameId);
     try {
       const img = await loadImageElement(imgUrl);
+      if (seq !== hydrateSeq) return;
       const nw = img.naturalWidth || next.width || 1024;
       const nh = img.naturalHeight || next.height || 1024;
       sourceImage = img;
@@ -347,12 +353,16 @@
         void getCurrentWindow().setTitle(`${next.fileName} — 照片编辑 · 瞬贴 PinShot`);
       }
       await tick();
-      schedulePreviewRender();
+      if (seq !== hydrateSeq) return;
+      schedulePreviewRender(false);
     } catch (err) {
+      if (seq !== hydrateSeq) return;
       sourceImage = null;
       loadError = `照片加载渲染失败：${errMsg(err)}`;
     } finally {
-      loadingPhoto = false;
+      if (seq === hydrateSeq) {
+        loadingPhoto = false;
+      }
     }
   }
 
@@ -367,15 +377,32 @@
   }
 
   let renderRafId: number | null = null;
-  function schedulePreviewRender(): void {
+  let refinePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingInteractivePreview = false;
+
+  function schedulePreviewRender(interactive = sliderSnapshotTaken || cropDragKind !== null): void {
+    pendingInteractivePreview = interactive;
+    if (refinePreviewTimer) {
+      clearTimeout(refinePreviewTimer);
+      refinePreviewTimer = null;
+    }
     if (renderRafId !== null) return;
     renderRafId = requestAnimationFrame(() => {
       renderRafId = null;
-      renderPreviewNow();
+      const isInteractive = pendingInteractivePreview;
+      renderPreviewNow(isInteractive ? 960 : 2048);
+      if (isInteractive) {
+        refinePreviewTimer = setTimeout(() => {
+          refinePreviewTimer = null;
+          if (!sliderSnapshotTaken && cropDragKind === null) {
+            renderPreviewNow(2048);
+          }
+        }, 120);
+      }
     });
   }
 
-  function renderPreviewNow(): void {
+  function renderPreviewNow(previewMaxEdge = 2048): void {
     if (!previewCanvasEl || !sourceImage || srcWidth <= 0 || srcHeight <= 0) return;
     const renderState: PhotoEditState = drawingAnnot
       ? { ...editState, annotations: [...editState.annotations, drawingAnnot] }
@@ -387,7 +414,7 @@
       srcHeight,
       renderState,
       {
-        previewMaxEdge: 2048,
+        previewMaxEdge,
         showOriginal,
         skipCrop: activeTab === 'crop',
         selectedAnnotationId: activeTab === 'annotate' ? selectedAnnotId : null,
@@ -758,6 +785,7 @@
 
   function onCropPointerUp(): void {
     cropDragKind = null;
+    schedulePreviewRender(false);
   }
 
   // ---------- Interactive Canvas Annotation Handlers ----------
@@ -1015,9 +1043,13 @@
     );
     const ctx = offscreen.getContext('2d', { willReadFrequently: true });
     if (!ctx) {
+      offscreen.width = 0;
+      offscreen.height = 0;
       throw new Error('无法初始化离屏渲染上下文');
     }
     const imgData = ctx.getImageData(0, 0, metrics.outputWidth, metrics.outputHeight);
+    offscreen.width = 0;
+    offscreen.height = 0;
     return {
       rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
       width: metrics.outputWidth,
@@ -1294,6 +1326,24 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      if (textDraftOpen) {
+        e.preventDefault();
+        textDraftOpen = false;
+        return;
+      }
+      if (selectedAnnotId) {
+        e.preventDefault();
+        selectedAnnotId = null;
+        return;
+      }
+      if (showOriginal) {
+        e.preventDefault();
+        showOriginal = false;
+        return;
+      }
+    }
     const tag = (e.target as HTMLElement | null)?.tagName;
     const isInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     if (isInput) return;
@@ -1411,6 +1461,16 @@
 
     return () => {
       disposed = true;
+      hydrateSeq += 1;
+      if (renderRafId !== null) {
+        cancelAnimationFrame(renderRafId);
+        renderRafId = null;
+      }
+      if (refinePreviewTimer) {
+        clearTimeout(refinePreviewTimer);
+        refinePreviewTimer = null;
+      }
+      disposePhotoWorkCanvas();
       if (ro) ro.disconnect();
       for (const fn of unlisteners) fn();
     };

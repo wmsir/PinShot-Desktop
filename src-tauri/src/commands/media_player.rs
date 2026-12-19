@@ -527,7 +527,12 @@ pub async fn open_poster_item_in_player(
         }
         _ => {
             let url = item.file_path_or_uri.clone();
-            (url, build_basic_auth_header(&source.username, &secret))
+            let auth = if urls_share_origin(&url, &source.endpoint) {
+                build_basic_auth_header(&source.username, &secret)
+            } else {
+                return Err("媒体条目地址与已配置媒体源域名不一致，已阻止发送认证凭据".to_string());
+            };
+            (url, auth)
         }
     };
 
@@ -550,25 +555,40 @@ pub async fn open_poster_item_in_player(
     } else {
         format!("{base_url}/transcode/{ticket_id}?t=0&audio=0")
     };
+    let allowed_local_roots: Vec<PathBuf> = state
+        .media_sources
+        .lock()
+        .map(|list| {
+            list.iter()
+                .filter(|s| matches!(s.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb))
+                .map(|s| PathBuf::from(&s.endpoint))
+                .collect()
+        })
+        .unwrap_or_default();
     let cover_art_url = if !item.poster_url.is_empty() {
         if item.poster_url.starts_with("http://") || item.poster_url.starts_with("https://") {
-            // Only attach NAS/Emby credentials when the artwork URL shares the exact origin
-            // of the configured media source (never send credentials to image.tmdb.org or 3rd parties).
-            let art_auth = if urls_share_origin(&item.poster_url, &source.endpoint) {
-                auth_header
+            let same_origin = urls_share_origin(&item.poster_url, &source.endpoint);
+            if !same_origin && !is_safe_public_remote_url(&item.poster_url) {
+                String::new()
             } else {
-                None
-            };
-            let art_id = state.media_stream_server.register_art(ArtAssetTarget::RemoteImage {
-                url: item.poster_url.clone(),
-                auth_header: art_auth,
-            });
-            format!("{base_url}/art/{art_id}")
-        } else {
+                // Only attach NAS/Emby credentials when the artwork URL shares the exact origin
+                // of the configured media source (never send credentials to image.tmdb.org or 3rd parties).
+                let art_auth = if same_origin { auth_header } else { None };
+                let art_id = state.media_stream_server.register_art(ArtAssetTarget::RemoteImage {
+                    url: item.poster_url.clone(),
+                    auth_header: art_auth,
+                });
+                format!("{base_url}/art/{art_id}")
+            }
+        } else if let Some(safe_local) =
+            validate_local_artwork_path(Path::new(&item.poster_url), &allowed_local_roots)
+        {
             let art_id = state
                 .media_stream_server
-                .register_art(ArtAssetTarget::LocalImage(PathBuf::from(&item.poster_url)));
+                .register_art(ArtAssetTarget::LocalImage(safe_local));
             format!("{base_url}/art/{art_id}")
+        } else {
+            String::new()
         }
     } else {
         String::new()
@@ -651,11 +671,18 @@ pub async fn load_subtitle_file(
 ) -> Result<ParsedSubtitleDocument, String> {
     let trimmed = path_or_url.trim().to_string();
     let ext = lowercase_extension(&trimmed);
+    if !matches!(
+        ext.as_str(),
+        "srt" | "vtt" | "ass" | "ssa" | "lrc" | "sub"
+    ) {
+        return Err("仅支持加载标准字幕文件（.srt / .vtt / .ass / .ssa / .lrc / .sub）".to_string());
+    }
 
     let raw_text = if is_remote.unwrap_or(false)
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
     {
+        let mut matched_source_origin = false;
         let client = build_safe_media_http_client(20);
         let mut req = client
             .get(&trimmed)
@@ -669,6 +696,7 @@ pub async fn load_subtitle_file(
             if let Some(s) = src {
                 // Only attach credentials when the subtitle URL shares the exact origin of the media source.
                 if urls_share_origin(&trimmed, &s.endpoint) {
+                    matched_source_origin = true;
                     let sec = load_media_source_secret(&state.app_data_dir, &s.id);
                     if matches!(s.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
                         if let Some((k, v)) = build_emby_auth_header(&sec) {
@@ -679,6 +707,9 @@ pub async fn load_subtitle_file(
                     }
                 }
             }
+        }
+        if !matched_source_origin && !is_safe_public_remote_url(&trimmed) {
+            return Err("远程字幕地址不允许指向内网、环回或元数据服务地址".to_string());
         }
         let resp = req
             .send()
@@ -792,31 +823,47 @@ pub async fn register_external_font_file(
 }
 
 #[tauri::command]
-pub fn save_media_playback_progress(
-    state: State<'_, AppState>,
+pub async fn save_media_playback_progress(
+    app: AppHandle,
     item_id: String,
     position_ms: u64,
     duration_ms: u64,
 ) -> Result<(), String> {
-    let now = now_epoch_ms();
-    if let Ok(mut items) = state.poster_wall_items.lock() {
-        let mut changed = false;
-        if let Some(it) = items.iter_mut().find(|x| x.id == item_id || x.file_path_or_uri == item_id) {
-            if it.resume_position_ms.abs_diff(position_ms) >= 1500
-                || (duration_ms > 0 && it.duration_ms == 0)
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_bg.state::<AppState>();
+        let now = now_epoch_ms();
+        let snapshot = if let Ok(mut items) = state.poster_wall_items.lock() {
+            let mut changed = false;
+            if let Some(it) = items
+                .iter_mut()
+                .find(|x| x.id == item_id || x.file_path_or_uri == item_id)
             {
-                it.resume_position_ms = position_ms;
-                if duration_ms > 0 && it.duration_ms == 0 {
-                    it.duration_ms = duration_ms;
+                if it.resume_position_ms.abs_diff(position_ms) >= 1500
+                    || (duration_ms > 0 && it.duration_ms == 0)
+                {
+                    it.resume_position_ms = position_ms;
+                    if duration_ms > 0 && it.duration_ms == 0 {
+                        it.duration_ms = duration_ms;
+                    }
+                    it.last_played_at = now;
+                    changed = true;
                 }
-                it.last_played_at = now;
-                changed = true;
             }
+            if changed {
+                Some(items.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(items_to_save) = snapshot {
+            state.persist_poster_wall(&items_to_save);
         }
-        if changed {
-            state.persist_poster_wall(&items);
-        }
-    }
+    })
+    .await
+    .map_err(|e| format!("保存播放进度线程异常: {e}"))?;
     Ok(())
 }
 
@@ -859,27 +906,39 @@ pub async fn enable_whisper_binary(
 }
 
 #[tauri::command]
-pub fn set_active_whisper_model(
-    state: State<'_, AppState>,
+pub async fn set_active_whisper_model(
+    app: AppHandle,
     model_id: String,
 ) -> Result<WhisperEngineStatus, String> {
-    state
-        .media_manager
-        .whisper_manager()
-        .set_active_model(model_id.trim())
-        .map_err(|e| e.to_string())
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .whisper_manager()
+            .set_active_model(model_id.trim())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("切换 Whisper 模型线程异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_whisper_model(
-    state: State<'_, AppState>,
+pub async fn delete_whisper_model(
+    app: AppHandle,
     model_id: String,
 ) -> Result<WhisperEngineStatus, String> {
-    state
-        .media_manager
-        .whisper_manager()
-        .delete_model(model_id.trim())
-        .map_err(|e| e.to_string())
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app_bg
+            .state::<AppState>()
+            .media_manager
+            .whisper_manager()
+            .delete_model(model_id.trim())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("删除 Whisper 模型线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1036,11 +1095,16 @@ pub async fn start_whisper_realtime_transcribe(
 ) -> Result<(), String> {
     ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕").await?;
 
-    let ff = state
-        .media_manager
-        .verified_ffmpeg_binary()
-        .ok_or_else(|| "实时转录需要先启用本机或插件版 FFmpeg".to_string())?;
-    let wh_status = state.media_manager.whisper_manager().get_status();
+    let app_probe = app.clone();
+    let (ff, wh_status) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_probe.state::<AppState>();
+        let ff = st.media_manager.verified_ffmpeg_binary();
+        let wh = st.media_manager.whisper_manager().get_status();
+        (ff, wh)
+    })
+    .await
+    .map_err(|e| format!("探测转录引擎线程异常: {e}"))?;
+    let ff = ff.ok_or_else(|| "实时转录需要先启用本机或插件版 FFmpeg".to_string())?;
     if !wh_status.binary_installed || wh_status.active_model_path.is_empty() {
         return Err("请先在「AI 字幕扩展中心」配置 whisper-cli 并下载至少一个离线语音模型".to_string());
     }
@@ -1431,7 +1495,11 @@ pub async fn export_vocab_cards(
     } else {
         export_vocab_markdown(&cards)
     };
-    let out_path = PathBuf::from(target_path.trim());
+    let out_path = crate::state::validate_export_target_path(
+        &target_path,
+        &["md", "txt", "tsv", "csv"],
+        &state.app_data_dir,
+    )?;
     tokio::fs::write(&out_path, content.as_bytes())
         .await
         .map_err(|e| format!("写入生词本文件失败: {e}"))?;
@@ -1440,17 +1508,22 @@ pub async fn export_vocab_cards(
 
 #[tauri::command]
 pub async fn export_bilingual_subtitle_file(
+    state: State<'_, AppState>,
     cues: Vec<BilingualSubtitleCue>,
     format: String,
     font_name: Option<String>,
     target_path: String,
 ) -> Result<String, String> {
+    let out_path = crate::state::validate_export_target_path(
+        &target_path,
+        &["srt", "ass", "vtt"],
+        &state.app_data_dir,
+    )?;
     let content = if format.eq_ignore_ascii_case("ass") {
         export_bilingual_ass(&cues, font_name.as_deref().unwrap_or("Noto Sans SC"))
     } else {
         export_bilingual_srt(&cues)
     };
-    let out_path = PathBuf::from(target_path.trim());
     tokio::fs::write(&out_path, content.as_bytes())
         .await
         .map_err(|e| format!("保存双语字幕文件失败: {e}"))?;
@@ -1483,6 +1556,9 @@ pub async fn save_media_source(
     secret: Option<String>,
     clear_secret: Option<bool>,
 ) -> Result<Vec<MediaSourceConfig>, String> {
+    if !state.is_privacy_consent_accepted() {
+        return Err("请先同意隐私声明后再配置媒体源".to_string());
+    }
     if config.kind != MediaSourceKind::LocalFolder {
         ensure_media_pro_or_paywall(&app, ProFeatureKey::MediaPosterWall, "云盘 / NAS 媒体源接入")
             .await?;
@@ -1505,8 +1581,23 @@ pub async fn save_media_source(
             return Err("密码或 API Key 包含非法换行/控制字符".to_string());
         }
     }
-    if config.kind == MediaSourceKind::Smb {
-        config.endpoint = normalize_smb_unc_path(&config.endpoint)?;
+    match config.kind {
+        MediaSourceKind::Smb => {
+            config.endpoint = normalize_smb_unc_path(&config.endpoint)?;
+        }
+        MediaSourceKind::LocalFolder => {
+            let p = Path::new(&config.endpoint);
+            if p.parent().is_none() || config.endpoint == "/" || config.endpoint.len() <= 3 {
+                return Err("请勿直接将系统根目录添加为本地媒体源，请选择具体媒体文件夹".to_string());
+            }
+        }
+        _ => {
+            let parsed = reqwest::Url::parse(&config.endpoint)
+                .map_err(|_| "媒体源地址格式无效，请输入完整的 http:// 或 https:// 地址".to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                return Err("媒体源地址仅支持 http:// 或 https:// 协议".to_string());
+            }
+        }
     }
     if config.id.trim().is_empty() {
         config.id = format!("msrc_{}", uuid::Uuid::new_v4().simple());
@@ -1828,6 +1919,81 @@ pub async fn browse_media_source_dir(
     }
 }
 
+const MAX_NFO_FILE_BYTES: u64 = 512 * 1024;
+
+fn is_allowed_artwork_extension(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "bmp"
+    )
+}
+
+fn validate_local_artwork_path(candidate: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if !is_allowed_artwork_extension(candidate) {
+        return None;
+    }
+    let canon = fs::canonicalize(candidate).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    for root in allowed_roots {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if canon.starts_with(&canon_root) {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+fn is_safe_public_remote_url(raw: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let s = host_raw.to_ascii_lowercase();
+    if s.is_empty() || s == "localhost" || s.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = s.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_loopback()
+                    && !v4.is_private()
+                    && !v4.is_link_local()
+                    && !v4.is_unspecified()
+                    && !v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && (v6.segments()[0] & 0xfe00) != 0xfc00
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+            }
+        };
+    }
+    true
+}
+
+fn is_safe_tmdb_image_path(raw: &str) -> bool {
+    raw.starts_with('/')
+        && !raw.starts_with("//")
+        && !raw.contains("..")
+        && !raw.contains('@')
+        && !raw.contains('\\')
+        && !raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 /// Projects canonical persisted `poster_url` values (local paths, Emby/Jellyfin/WebDAV URLs)
 /// into live loopback `/art/<art_id>` URLs for WebView rendering without persisting ephemeral tokens.
 async fn project_poster_items_for_ui(
@@ -1843,6 +2009,11 @@ async fn project_poster_items_for_ui(
         .lock()
         .map(|g| g.iter().map(|s| (s.id.clone(), s.clone())).collect())
         .unwrap_or_default();
+    let local_roots: Vec<PathBuf> = sources_map
+        .values()
+        .filter(|s| matches!(s.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb))
+        .map(|s| PathBuf::from(&s.endpoint))
+        .collect();
     let mut secret_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     raw_items
@@ -1862,10 +2033,12 @@ async fn project_poster_items_for_ui(
                 return item;
             }
             if item.poster_url.starts_with("http://") || item.poster_url.starts_with("https://") {
+                let mut same_origin = false;
                 let auth_header = sources_map.get(&item.source_id).and_then(|src| {
                     if !urls_share_origin(&item.poster_url, &src.endpoint) {
                         return None;
                     }
+                    same_origin = true;
                     let sec = secret_cache
                         .entry(src.id.clone())
                         .or_insert_with(|| load_media_source_secret(&state.app_data_dir, &src.id));
@@ -1875,16 +2048,24 @@ async fn project_poster_items_for_ui(
                         build_basic_auth_header(&src.username, sec)
                     }
                 });
+                if !same_origin && !is_safe_public_remote_url(&item.poster_url) {
+                    item.poster_url.clear();
+                    return item;
+                }
                 let art_id = state.media_stream_server.register_art(ArtAssetTarget::RemoteImage {
                     url: item.poster_url.clone(),
                     auth_header,
                 });
                 item.poster_url = format!("{base_stream}/art/{art_id}");
-            } else {
+            } else if let Some(safe_local) =
+                validate_local_artwork_path(Path::new(&item.poster_url), &local_roots)
+            {
                 let art_id = state
                     .media_stream_server
-                    .register_art(ArtAssetTarget::LocalImage(PathBuf::from(&item.poster_url)));
+                    .register_art(ArtAssetTarget::LocalImage(safe_local));
                 item.poster_url = format!("{base_stream}/art/{art_id}");
+            } else {
+                item.poster_url.clear();
             }
             item
         })
@@ -1921,7 +2102,7 @@ async fn enrich_item_with_tmdb(
     };
     let mut url = format!(
         "https://api.themoviedb.org/3/search/{search_type}?api_key={}&language=zh-CN&query={}",
-        tmdb_api_key.trim(),
+        url_encode_query(tmdb_api_key.trim()),
         url_encode_query(&item.title)
     );
     if let Some(y) = item.year {
@@ -1959,10 +2140,18 @@ async fn enrich_item_with_tmdb(
     if let Some(id_num) = first.get("id").and_then(|v| v.as_u64()) {
         item.tmdb_id = id_num.to_string();
     }
-    if let Some(pp) = first.get("poster_path").and_then(|v| v.as_str()) {
+    if let Some(pp) = first
+        .get("poster_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_safe_tmdb_image_path(s))
+    {
         item.poster_url = format!("https://image.tmdb.org/t/p/w500{pp}");
     }
-    if let Some(bp) = first.get("backdrop_path").and_then(|v| v.as_str()) {
+    if let Some(bp) = first
+        .get("backdrop_path")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_safe_tmdb_image_path(s))
+    {
         item.backdrop_url = format!("https://image.tmdb.org/t/p/w1280{bp}");
     }
 }
@@ -2071,34 +2260,62 @@ fn scan_local_media_recursive(
         };
 
         if let Some(nfo_p) = sidecars.nfo_path {
-            if let Ok(xml) = fs::read_to_string(&nfo_p) {
-                let nfo = parse_nfo_xml(&xml);
-                if !nfo.title.is_empty() {
-                    item.title = nfo.title;
-                }
-                if !nfo.original_title.is_empty() {
-                    item.original_title = nfo.original_title;
-                }
-                if nfo.year.is_some() {
-                    item.year = nfo.year;
-                }
-                if nfo.rating.is_some() {
-                    item.rating = nfo.rating;
-                }
-                if !nfo.plot.is_empty() {
-                    item.overview = nfo.plot;
-                }
-                if !nfo.genres.is_empty() {
-                    item.genres = nfo.genres;
-                }
-                if !nfo.tmdb_id.is_empty() {
-                    item.tmdb_id = nfo.tmdb_id;
-                }
-                if item.poster_url.is_empty() && !nfo.poster_url.is_empty() {
-                    item.poster_url = nfo.poster_url;
-                }
-                if item.backdrop_url.is_empty() && !nfo.backdrop_url.is_empty() {
-                    item.backdrop_url = nfo.backdrop_url;
+            let nfo_ok = fs::metadata(&nfo_p)
+                .map(|m| m.is_file() && m.len() <= MAX_NFO_FILE_BYTES)
+                .unwrap_or(false);
+            if nfo_ok {
+                if let Ok(xml) = fs::read_to_string(&nfo_p) {
+                    let nfo = parse_nfo_xml(&xml);
+                    if !nfo.title.is_empty() {
+                        item.title = nfo.title;
+                    }
+                    if !nfo.original_title.is_empty() {
+                        item.original_title = nfo.original_title;
+                    }
+                    if nfo.year.is_some() {
+                        item.year = nfo.year;
+                    }
+                    if nfo.rating.is_some() {
+                        item.rating = nfo.rating;
+                    }
+                    if !nfo.plot.is_empty() {
+                        item.overview = nfo.plot;
+                    }
+                    if !nfo.genres.is_empty() {
+                        item.genres = nfo.genres;
+                    }
+                    if !nfo.tmdb_id.is_empty() {
+                        item.tmdb_id = nfo.tmdb_id;
+                    }
+                    let root_slice = [root.to_path_buf()];
+                    if item.poster_url.is_empty() && !nfo.poster_url.is_empty() {
+                        if nfo.poster_url.starts_with("http://")
+                            || nfo.poster_url.starts_with("https://")
+                        {
+                            if is_safe_public_remote_url(&nfo.poster_url) {
+                                item.poster_url = nfo.poster_url;
+                            }
+                        } else if let Some(safe) = validate_local_artwork_path(
+                            &root.join(&nfo.poster_url),
+                            &root_slice,
+                        ) {
+                            item.poster_url = safe.to_string_lossy().into_owned();
+                        }
+                    }
+                    if item.backdrop_url.is_empty() && !nfo.backdrop_url.is_empty() {
+                        if nfo.backdrop_url.starts_with("http://")
+                            || nfo.backdrop_url.starts_with("https://")
+                        {
+                            if is_safe_public_remote_url(&nfo.backdrop_url) {
+                                item.backdrop_url = nfo.backdrop_url;
+                            }
+                        } else if let Some(safe) = validate_local_artwork_path(
+                            &root.join(&nfo.backdrop_url),
+                            &root_slice,
+                        ) {
+                            item.backdrop_url = safe.to_string_lossy().into_owned();
+                        }
+                    }
                 }
             }
         }

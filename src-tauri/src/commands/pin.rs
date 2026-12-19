@@ -913,22 +913,23 @@ pub fn show_pin_context_menu(
     let rot = normalize_quarter_rotation(meta.rotation_deg);
     let can_transform = !meta.locked;
 
+    let tr = crate::native_l10n::tr;
     let item_copy_text = if meta.is_text_card && meta.card_text.is_some() {
         Some(
-            MenuItem::with_id(&app, id("copy_text"), "复制文字内容", true, None::<&str>)
+            MenuItem::with_id(&app, id("copy_text"), tr("复制文字内容"), true, None::<&str>)
                 .map_err(|e| e.to_string())?,
         )
     } else {
         None
     };
-    let item_copy = MenuItem::with_id(&app, id("copy"), "复制图片 (Ctrl+C)", true, None::<&str>)
+    let item_copy = MenuItem::with_id(&app, id("copy"), tr("复制图片 (Ctrl+C)"), true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_save = MenuItem::with_id(&app, id("save"), "保存文件 (Ctrl+S)", true, None::<&str>)
+    let item_save = MenuItem::with_id(&app, id("save"), tr("保存文件 (Ctrl+S)"), true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_beautify = MenuItem::with_id(
         &app,
         id("save_beautify"),
-        "一键美化保存",
+        tr("一键美化保存"),
         true,
         None::<&str>,
     )
@@ -936,19 +937,19 @@ pub fn show_pin_context_menu(
     let item_reannotate = MenuItem::with_id(
         &app,
         id("re_annotate"),
-        "重新进入标注画布 (E)",
+        tr("重新进入标注画布 (E)"),
         true,
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_ocr = MenuItem::with_id(&app, id("ocr"), "离线 OCR 识字 (O)", true, None::<&str>)
+    let item_ocr = MenuItem::with_id(&app, id("ocr"), tr("离线 OCR 识字 (O)"), true, None::<&str>)
         .map_err(|e| e.to_string())?;
-    let item_qr = MenuItem::with_id(&app, id("qr"), "离线扫码 (Q)", true, None::<&str>)
+    let item_qr = MenuItem::with_id(&app, id("qr"), tr("离线扫码 (Q)"), true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let item_dock = MenuItem::with_id(
         &app,
         id("move_to_split_dock"),
-        "移入侧边分屏停靠栏 (D)",
+        tr("移入侧边分屏停靠栏 (D)"),
         true,
         None::<&str>,
     )
@@ -956,7 +957,7 @@ pub fn show_pin_context_menu(
     let item_compare = MenuItem::with_id(
         &app,
         id("compare_pin"),
-        "双图分屏 / 卷帘对比 (C)",
+        tr("双图分屏 / 卷帘对比 (C)"),
         true,
         None::<&str>,
     )
@@ -966,7 +967,7 @@ pub fn show_pin_context_menu(
     let item_rot_cw = MenuItem::with_id(
         &app,
         id("rotate_cw"),
-        "顺时针旋转 90° (R)",
+        tr("顺时针旋转 90° (R)"),
         can_transform,
         None::<&str>,
     )
@@ -974,7 +975,7 @@ pub fn show_pin_context_menu(
     let item_rot_ccw = MenuItem::with_id(
         &app,
         id("rotate_ccw"),
-        "逆时针旋转 90° (Shift+R)",
+        tr("逆时针旋转 90° (Shift+R)"),
         can_transform,
         None::<&str>,
     )
@@ -982,59 +983,64 @@ pub fn show_pin_context_menu(
     let item_rot_180 = MenuItem::with_id(
         &app,
         id("rotate_180"),
-        "旋转 180°（上下倒置）",
+        tr("旋转 180°（上下倒置）"),
         can_transform,
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
 
-    let item_dir_0 = CheckMenuItemBuilder::with_id(id("set_rot_0"), "↑ 朝上 · 0°（原始方向）")
-        .checked(rot == 0)
-        .enabled(can_transform)
-        .build(&app)
-        .map_err(|e| e.to_string())?;
-    let item_dir_90 = CheckMenuItemBuilder::with_id(id("set_rot_90"), "→ 朝右 · 90°（右转）")
-        .checked(rot == 90)
-        .enabled(can_transform)
-        .build(&app)
-        .map_err(|e| e.to_string())?;
-    let item_dir_180 = CheckMenuItemBuilder::with_id(id("set_rot_180"), "↓ 朝下 · 180°（倒置）")
-        .checked(rot == 180)
-        .enabled(can_transform)
-        .build(&app)
-        .map_err(|e| e.to_string())?;
-    let item_dir_270 = CheckMenuItemBuilder::with_id(id("set_rot_270"), "← 朝左 · 270°（左转）")
-        .checked(rot == 270)
-        .enabled(can_transform)
-        .build(&app)
-        .map_err(|e| e.to_string())?;
-    let item_flip_h = CheckMenuItemBuilder::with_id(id("flip_h"), "水平镜像 (H)")
+    let item_dir_0 =
+        CheckMenuItemBuilder::with_id(id("set_rot_0"), tr("↑ 朝上 · 0°（原始方向）"))
+            .checked(rot == 0)
+            .enabled(can_transform)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
+    let item_dir_90 =
+        CheckMenuItemBuilder::with_id(id("set_rot_90"), tr("→ 朝右 · 90°（右转）"))
+            .checked(rot == 90)
+            .enabled(can_transform)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
+    let item_dir_180 =
+        CheckMenuItemBuilder::with_id(id("set_rot_180"), tr("↓ 朝下 · 180°（倒置）"))
+            .checked(rot == 180)
+            .enabled(can_transform)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
+    let item_dir_270 =
+        CheckMenuItemBuilder::with_id(id("set_rot_270"), tr("← 朝左 · 270°（左转）"))
+            .checked(rot == 270)
+            .enabled(can_transform)
+            .build(&app)
+            .map_err(|e| e.to_string())?;
+    let item_flip_h = CheckMenuItemBuilder::with_id(id("flip_h"), tr("水平镜像 (H)"))
         .checked(meta.flip_horizontal)
         .enabled(can_transform)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_flip_v = CheckMenuItemBuilder::with_id(id("flip_v"), "垂直翻转 (V)")
+    let item_flip_v = CheckMenuItemBuilder::with_id(id("flip_v"), tr("垂直翻转 (V)"))
         .checked(meta.flip_vertical)
         .enabled(can_transform)
         .build(&app)
         .map_err(|e| e.to_string())?;
 
-    let rotate_submenu = SubmenuBuilder::new(&app, format!("四方向旋转与镜像（当前 {rot}°）"))
-        .item(&item_dir_0)
-        .item(&item_dir_90)
-        .item(&item_dir_180)
-        .item(&item_dir_270)
-        .separator()
-        .item(&item_rot_180)
-        .item(&item_flip_h)
-        .item(&item_flip_v)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let rotate_submenu =
+        SubmenuBuilder::new(&app, crate::native_l10n::pin_rotate_submenu_label(rot))
+            .item(&item_dir_0)
+            .item(&item_dir_90)
+            .item(&item_dir_180)
+            .item(&item_dir_270)
+            .separator()
+            .item(&item_rot_180)
+            .item(&item_flip_h)
+            .item(&item_flip_v)
+            .build()
+            .map_err(|e| e.to_string())?;
 
     let item_zoom_in = MenuItem::with_id(
         &app,
         id("zoom_in"),
-        "放大 +10% (+)",
+        tr("放大 +10% (+)"),
         can_transform,
         None::<&str>,
     )
@@ -1042,34 +1048,33 @@ pub fn show_pin_context_menu(
     let item_zoom_out = MenuItem::with_id(
         &app,
         id("zoom_out"),
-        "缩小 -10% (-)",
+        tr("缩小 -10% (-)"),
         can_transform,
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_op_100 = CheckMenuItemBuilder::with_id(id("opacity_100"), "不透明度 100%")
+    let item_op_100 = CheckMenuItemBuilder::with_id(id("opacity_100"), tr("不透明度 100%"))
         .checked((meta.opacity - 1.0).abs() < 0.05)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_op_80 = CheckMenuItemBuilder::with_id(id("opacity_80"), "不透明度 80%")
+    let item_op_80 = CheckMenuItemBuilder::with_id(id("opacity_80"), tr("不透明度 80%"))
         .checked((meta.opacity - 0.8).abs() < 0.05)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_op_60 = CheckMenuItemBuilder::with_id(id("opacity_60"), "不透明度 60%")
+    let item_op_60 = CheckMenuItemBuilder::with_id(id("opacity_60"), tr("不透明度 60%"))
         .checked((meta.opacity - 0.6).abs() < 0.05)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_op_40 = CheckMenuItemBuilder::with_id(id("opacity_40"), "不透明度 40%")
+    let item_op_40 = CheckMenuItemBuilder::with_id(id("opacity_40"), tr("不透明度 40%"))
         .checked((meta.opacity - 0.4).abs() < 0.05)
         .build(&app)
         .map_err(|e| e.to_string())?;
 
     let view_submenu = SubmenuBuilder::new(
         &app,
-        format!(
-            "缩放与透明度（{}% / {}%）",
+        crate::native_l10n::pin_view_submenu_label(
             (meta.scale * 100.0).round() as u32,
-            (meta.opacity * 100.0).round() as u32
+            (meta.opacity * 100.0).round() as u32,
         ),
     )
     .item(&item_zoom_in)
@@ -1082,27 +1087,27 @@ pub fn show_pin_context_menu(
     .build()
     .map_err(|e| e.to_string())?;
 
-    let item_thumb = CheckMenuItemBuilder::with_id(id("toggle_thumbnail"), "缩略图模式 (M)")
+    let item_thumb = CheckMenuItemBuilder::with_id(id("toggle_thumbnail"), tr("缩略图模式 (M)"))
         .checked(meta.thumbnail_mode)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_lock = CheckMenuItemBuilder::with_id(id("toggle_lock"), "锁定位置与缩放 (L)")
+    let item_lock = CheckMenuItemBuilder::with_id(id("toggle_lock"), tr("锁定位置与缩放 (L)"))
         .checked(meta.locked)
         .build(&app)
         .map_err(|e| e.to_string())?;
-    let item_gray = CheckMenuItemBuilder::with_id(id("toggle_grayscale"), "灰阶对比 (G)")
+    let item_gray = CheckMenuItemBuilder::with_id(id("toggle_grayscale"), tr("灰阶对比 (G)"))
         .checked(meta.grayscale)
         .build(&app)
         .map_err(|e| e.to_string())?;
     let item_collapse =
-        CheckMenuItemBuilder::with_id(id("toggle_collapse"), "折叠为标题条 (Space)")
+        CheckMenuItemBuilder::with_id(id("toggle_collapse"), tr("折叠为标题条 (Space)"))
             .checked(meta.collapsed)
             .build(&app)
             .map_err(|e| e.to_string())?;
     let item_ct = MenuItem::with_id(
         &app,
         id("enable_click_through"),
-        "开启鼠标穿透 (Ctrl+Shift+T 恢复)",
+        tr("开启鼠标穿透 (Ctrl+Shift+T 恢复)"),
         !meta.click_through,
         None::<&str>,
     )
@@ -1110,13 +1115,14 @@ pub fn show_pin_context_menu(
     let item_reset = MenuItem::with_id(
         &app,
         id("reset"),
-        "恢复 100% 与原始方向 (0)",
+        tr("恢复 100% 与原始方向 (0)"),
         true,
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
-    let item_close = MenuItem::with_id(&app, id("close"), "关闭贴图 (Esc)", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_close =
+        MenuItem::with_id(&app, id("close"), tr("关闭贴图 (Esc)"), true, None::<&str>)
+            .map_err(|e| e.to_string())?;
 
     let mut builder = MenuBuilder::new(&app);
     if let Some(ref copy_txt) = item_copy_text {

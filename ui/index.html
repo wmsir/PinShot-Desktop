@@ -16,8 +16,8 @@
       html.ps-boot-dark,
       html.ps-boot-dark body,
       html.ps-boot-dark #app {
-        background: #0f172a !important;
-        color: #f8fafc;
+        background: #11131c !important;
+        color: #e1e1ee;
       }
       html.ps-boot-transparent,
       html.ps-boot-transparent body,
@@ -27,47 +27,25 @@
       html.ps-boot-surface,
       html.ps-boot-surface body,
       html.ps-boot-surface #app {
-        background: #f4f6f9;
-        color: #0f172a;
+        background: #faf8ff;
+        color: #191b24;
+      }
+      html.ps-boot-surface[data-theme='dark'],
+      html.ps-boot-surface[data-theme='dark'] body,
+      html.ps-boot-surface[data-theme='dark'] #app {
+        background: #11131c;
+        color: #e1e1ee;
       }
       @media (prefers-color-scheme: dark) {
-        html.ps-boot-surface,
-        html.ps-boot-surface body,
-        html.ps-boot-surface #app {
-          background: #0b0e14;
-          color: #f1f5f9;
+        html.ps-boot-surface:not([data-theme='light']),
+        html.ps-boot-surface:not([data-theme='light']) body,
+        html.ps-boot-surface:not([data-theme='light']) #app {
+          background: #11131c;
+          color: #e1e1ee;
         }
       }
     </style>
-    <script>
-      (function () {
-        var view = '';
-        try {
-          view = new URLSearchParams(window.location.search).get('view') || 'main';
-        } catch (_e) {
-          view = 'main';
-        }
-        var root = document.documentElement;
-        if (view === 'overlay' || view === 'pin' || view === 'recording-border') {
-          root.classList.add('ps-boot-transparent');
-        } else if (
-          view === 'recorder' ||
-          view === 'gif' ||
-          view === 'video' ||
-          view === 'scroll' ||
-          view === 'sop' ||
-          view === 'teleprompter' ||
-          view === 'camera-bubble' ||
-          view === 'clipboard' ||
-          view === 'split-dock' ||
-          view === 'toast'
-        ) {
-          root.classList.add('ps-boot-dark');
-        } else {
-          root.classList.add('ps-boot-surface');
-        }
-      })();
-    </script>
+    <script src="/boot.js"></script>
   </head>
   <body>
     <div id="app"></div>

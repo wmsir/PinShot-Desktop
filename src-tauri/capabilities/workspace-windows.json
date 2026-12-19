@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workspace-windows",
+  "description": "Scoped file-dialog, external-opener, and desktop management permissions restricted only to windows that require them.",
+  "windows": [
+    "main",
+    "overlay",
+    "pin-*",
+    "gif-bar",
+    "scroll-hud",
+    "video-preview",
+    "ocr-result",
+    "paywall",
+    "split-dock",
+    "split-compare",
+    "photo-editor",
+    "media-player"
+  ],
+  "permissions": [
+    "dialog:default",
+    "opener:default"
+  ]
+}

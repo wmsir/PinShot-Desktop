@@ -131,6 +131,7 @@
     syncStorageToCloudNas,
     testImageUploadConfig,
     testTranslationConfig,
+    thumbUrl,
     toggleAllPinsVisibility,
     toggleClipboardEntryPinned,
     togglePinGroupVisibility,
@@ -160,6 +161,7 @@
     canRepeatLastCapture,
     formatLastCaptureBadge,
     formatUpdateSummary,
+    isEditableEventTarget,
   } from '../lib/studioHelpers';
   import { applyThemePreference } from '../lib/theme';
   import { mergeSettingsPreservingRefs } from '../lib/settingsMerge';
@@ -217,20 +219,39 @@
     type UpdateCheckResult,
   } from '../lib/types';
 
-  import HistoryTab from '../components/HistoryTab.svelte';
-  import MediaHubTab from '../components/MediaHubTab.svelte';
   import Icon, { type IconName } from '../components/Icon.svelte';
-  import ClipboardTab from '../components/ClipboardTab.svelte';
-  import PinManagerTab from '../components/PinManagerTab.svelte';
-  import SettingsTab from '../components/SettingsTab.svelte';
-  import ProMembershipTab from '../components/ProMembershipTab.svelte';
-  import PrivacyConsentModal from '../components/PrivacyConsentModal.svelte';
-  import LegalDocModal from '../components/LegalDocModal.svelte';
-  import OnboardingModal from '../components/OnboardingModal.svelte';
-  import ShortcutSheetModal from '../components/ShortcutSheetModal.svelte';
-  import FeedbackModal from '../components/FeedbackModal.svelte';
-  import StudioRecorderModal from '../components/StudioRecorderModal.svelte';
+  import type HistoryTabComponent from '../components/HistoryTab.svelte';
+  import type MediaHubTabComponent from '../components/MediaHubTab.svelte';
+  import type ClipboardTabComponent from '../components/ClipboardTab.svelte';
+  import type PinManagerTabComponent from '../components/PinManagerTab.svelte';
+  import type SettingsTabComponent from '../components/SettingsTab.svelte';
+  import type ProMembershipTabComponent from '../components/ProMembershipTab.svelte';
+  import type PrivacyConsentModalComponent from '../components/PrivacyConsentModal.svelte';
+  import type LegalDocModalComponent from '../components/LegalDocModal.svelte';
+  import type OnboardingModalComponent from '../components/OnboardingModal.svelte';
+  import type ShortcutSheetModalComponent from '../components/ShortcutSheetModal.svelte';
+  import type FeedbackModalComponent from '../components/FeedbackModal.svelte';
+  import type StudioRecorderModalComponent from '../components/StudioRecorderModal.svelte';
   import type { LegalDocTab } from '../lib/legalDocs';
+
+  interface Props {
+    onInitialReady?: () => void;
+  }
+
+  let { onInitialReady }: Props = $props();
+
+  let LoadedHistoryTab = $state<typeof HistoryTabComponent | null>(null);
+  let LoadedMediaHubTab = $state<typeof MediaHubTabComponent | null>(null);
+  let LoadedClipboardTab = $state<typeof ClipboardTabComponent | null>(null);
+  let LoadedPinManagerTab = $state<typeof PinManagerTabComponent | null>(null);
+  let LoadedSettingsTab = $state<typeof SettingsTabComponent | null>(null);
+  let LoadedProMembershipTab = $state<typeof ProMembershipTabComponent | null>(null);
+  let LoadedPrivacyConsentModal = $state<typeof PrivacyConsentModalComponent | null>(null);
+  let LoadedLegalDocModal = $state<typeof LegalDocModalComponent | null>(null);
+  let LoadedOnboardingModal = $state<typeof OnboardingModalComponent | null>(null);
+  let LoadedShortcutSheetModal = $state<typeof ShortcutSheetModalComponent | null>(null);
+  let LoadedFeedbackModal = $state<typeof FeedbackModalComponent | null>(null);
+  let LoadedStudioRecorderModal = $state<typeof StudioRecorderModalComponent | null>(null);
 
   type NavTab = 'launchpad' | 'media' | 'pins' | 'clipboard' | 'history' | 'settings' | 'pro';
 
@@ -240,6 +261,7 @@
   let settings = $state<AppSettings>(createDefaultAppSettings());
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
   let consent = $state<PrivacyConsentState>({ accepted: true, version: PRIVACY_POLICY_VERSION, acceptedAt: 0 });
+  let consentLoaded = $state(false);
   let displays = $state<DisplayTargetInfo[]>([]);
   let pins = $state<PinWindowMeta[]>([]);
   let pinGroups = $state<PinGroupInfo[]>([
@@ -382,7 +404,184 @@
     return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
   }
 
-  async function refreshAll(): Promise<void> {
+  let historyLoaded = false;
+  let clipboardListLoaded = false;
+  let settingsDetailsLoaded = false;
+  let proMetricsLoaded = false;
+  let audioDevicesLoaded = false;
+
+  const dirtyFlags = {
+    pins: false,
+    pinGroups: false,
+    history: false,
+    swatches: false,
+    clipboard: false,
+    stagingShelf: false,
+  };
+
+  async function ensureHistoryLoaded(force = false): Promise<void> {
+    if (historyLoaded && !force) return;
+    historyLoaded = true;
+    try {
+      history = await listHistory();
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function ensureClipboardLoaded(force = false): Promise<void> {
+    if (clipboardListLoaded && !force) return;
+    clipboardListLoaded = true;
+    const [entries, st, q] = await Promise.all([
+      listClipboardEntries().catch(() => clipboardEntries),
+      getClipboardStatus().catch(() => clipboardStatus),
+      getClipboardQueue().catch(() => clipboardQueue),
+    ]);
+    clipboardEntries = entries;
+    clipboardStatus = st;
+    clipboardQueue = q;
+  }
+
+  async function ensureAudioDevicesLoaded(force = false): Promise<void> {
+    if (audioDevicesLoaded && !force) return;
+    audioDevicesLoaded = true;
+    audioInputDevices = await listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]);
+  }
+
+  async function ensureSettingsDetailsLoaded(force = false): Promise<void> {
+    if (settingsDetailsLoaded && !force) return;
+    settingsDetailsLoaded = true;
+    const [ff, ocrStatus, storageOv, audioDevs] = await Promise.all([
+      getFfmpegPluginStatus().catch(() => ffmpegStatus),
+      getOcrEngineStatus().catch(() => createDefaultOcrEngineStatus()),
+      getStorageOverview().catch(() => createDefaultStorageOverviewStatus()),
+      listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
+    ]);
+    ffmpegStatus = ff;
+    ocrEngineStatus = ocrStatus;
+    storageOverview = storageOv;
+    audioInputDevices = audioDevs;
+    audioDevicesLoaded = true;
+  }
+
+  async function ensureProMetricsLoaded(force = false): Promise<void> {
+    if (proMetricsLoaded && !force) return;
+    proMetricsLoaded = true;
+    funnelMetrics = await getLocalFunnelMetrics().catch(() => funnelMetrics);
+  }
+
+  async function flushDirtyWhenVisible(): Promise<void> {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const tasks: Array<Promise<unknown>> = [];
+    if (dirtyFlags.pins) {
+      dirtyFlags.pins = false;
+      tasks.push(listPins().then((v) => (pins = v)).catch(() => {}));
+    }
+    if (dirtyFlags.pinGroups) {
+      dirtyFlags.pinGroups = false;
+      tasks.push(listPinGroups().then((v) => (pinGroups = v)).catch(() => {}));
+    }
+    if (dirtyFlags.history && (activeTab === 'history' || historyLoaded)) {
+      dirtyFlags.history = false;
+      tasks.push(
+        Promise.all([listHistory(), getAppSettings()])
+          .then(([h, fresh]) => {
+            history = h;
+            settings = mergeSettingsPreservingRefs(settings, fresh);
+          })
+          .catch(() => {})
+      );
+    }
+    if (dirtyFlags.swatches) {
+      dirtyFlags.swatches = false;
+      tasks.push(getColorSwatches().then((v) => (swatches = v)).catch(() => {}));
+    }
+    if (dirtyFlags.clipboard) {
+      dirtyFlags.clipboard = false;
+      if (activeTab === 'clipboard' || clipboardListLoaded) {
+        tasks.push(ensureClipboardLoaded(true));
+      } else {
+        tasks.push(getClipboardStatus().then((st) => (clipboardStatus = st)).catch(() => {}));
+      }
+    }
+    if (dirtyFlags.stagingShelf) {
+      dirtyFlags.stagingShelf = false;
+      tasks.push(listStagingShelf().then((v) => (stagingShelf = v)).catch(() => {}));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  // Lazy-load tab chunks and their Tier-2 IPC payloads strictly on demand.
+  $effect(() => {
+    const tab = activeTab;
+    if (tab === 'media' && !LoadedMediaHubTab) {
+      void import('../components/MediaHubTab.svelte').then((m) => (LoadedMediaHubTab = m.default));
+    } else if (tab === 'pins' && !LoadedPinManagerTab) {
+      void import('../components/PinManagerTab.svelte').then((m) => (LoadedPinManagerTab = m.default));
+    } else if (tab === 'clipboard') {
+      if (!LoadedClipboardTab) {
+        void import('../components/ClipboardTab.svelte').then((m) => (LoadedClipboardTab = m.default));
+      }
+      void ensureClipboardLoaded(dirtyFlags.clipboard);
+      dirtyFlags.clipboard = false;
+    } else if (tab === 'history') {
+      if (!LoadedHistoryTab) {
+        void import('../components/HistoryTab.svelte').then((m) => (LoadedHistoryTab = m.default));
+      }
+      void ensureHistoryLoaded(dirtyFlags.history);
+      dirtyFlags.history = false;
+    } else if (tab === 'settings') {
+      if (!LoadedSettingsTab) {
+        void import('../components/SettingsTab.svelte').then((m) => (LoadedSettingsTab = m.default));
+      }
+      void ensureSettingsDetailsLoaded();
+    } else if (tab === 'pro') {
+      if (!LoadedProMembershipTab) {
+        void import('../components/ProMembershipTab.svelte').then(
+          (m) => (LoadedProMembershipTab = m.default)
+        );
+      }
+      void ensureProMetricsLoaded();
+    }
+  });
+
+  // Lazy-load modal chunks only when opened.
+  $effect(() => {
+    if (showStudioRecorder) {
+      if (!LoadedStudioRecorderModal) {
+        void import('../components/StudioRecorderModal.svelte').then(
+          (m) => (LoadedStudioRecorderModal = m.default)
+        );
+      }
+      void ensureAudioDevicesLoaded();
+    }
+    if (showShortcutSheet && !LoadedShortcutSheetModal) {
+      void import('../components/ShortcutSheetModal.svelte').then(
+        (m) => (LoadedShortcutSheetModal = m.default)
+      );
+    }
+    if (showFeedbackModal && !LoadedFeedbackModal) {
+      void import('../components/FeedbackModal.svelte').then((m) => (LoadedFeedbackModal = m.default));
+    }
+    if (consent.accepted && showOnboarding && !LoadedOnboardingModal) {
+      void import('../components/OnboardingModal.svelte').then(
+        (m) => (LoadedOnboardingModal = m.default)
+      );
+    }
+    if (consentLoaded && !consent.accepted && !LoadedPrivacyConsentModal) {
+      void import('../components/PrivacyConsentModal.svelte').then(
+        (m) => (LoadedPrivacyConsentModal = m.default)
+      );
+    }
+    if (activeLegalDoc && !LoadedLegalDocModal) {
+      void import('../components/LegalDocModal.svelte').then((m) => (LoadedLegalDocModal = m.default));
+    }
+  });
+
+  /** Tier-1 fast in-memory IPC hydration (~10–25ms): zero child processes, zero recursive disk scans. */
+  async function refreshCore(): Promise<void> {
     const [
       st,
       ent,
@@ -390,21 +589,12 @@
       disp,
       pinList,
       grpList,
-      hist,
       sw,
       qr,
-      ff,
-      perms,
-      metrics,
       hkReports,
-      audioDevs,
       acctProf,
-      cbEntries,
       cbStatus,
-      cbQueue,
       shelfItems,
-      ocrStatus,
-      storageOv,
     ] = await Promise.all([
       getAppSettings(),
       getEntitlementStatus(),
@@ -412,16 +602,10 @@
       listDisplays(),
       listPins(),
       listPinGroups(),
-      listHistory(),
       getColorSwatches(),
       getActiveQrResult(),
-      getFfmpegPluginStatus(),
-      getPlatformPermissions(),
-      getLocalFunnelMetrics(),
       getHotkeyStatuses(),
-      listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
       getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile()),
-      listClipboardEntries().catch(() => [] as ClipboardEntry[]),
       getClipboardStatus().catch(
         () =>
           ({
@@ -435,10 +619,7 @@
             autoBurnSeconds: 300,
           }) as ClipboardMonitorStatus
       ),
-      getClipboardQueue().catch(() => [] as ClipboardEntry[]),
       listStagingShelf().catch(() => [] as StagingShelfItem[]),
-      getOcrEngineStatus().catch(() => createDefaultOcrEngineStatus()),
-      getStorageOverview().catch(() => createDefaultStorageOverviewStatus()),
     ]);
 
     settings = st;
@@ -446,25 +627,17 @@
     applyThemePreference(st.themeMode);
     entitlement = ent;
     consent = pc;
+    consentLoaded = true;
     showOnboarding = pc.accepted && !st.onboardingCompleted;
     displays = disp;
     pins = pinList;
     pinGroups = grpList;
-    history = hist;
     swatches = sw;
     qrResult = qr;
-    ffmpegStatus = ff;
-    permissions = perms;
-    funnelMetrics = metrics;
     hotkeyReports = hkReports;
-    audioInputDevices = audioDevs;
     accountProfile = acctProf;
-    clipboardEntries = cbEntries;
     clipboardStatus = cbStatus;
-    clipboardQueue = cbQueue;
     stagingShelf = shelfItems;
-    ocrEngineStatus = ocrStatus;
-    storageOverview = storageOv;
   }
 
   onMount(() => {
@@ -479,13 +652,37 @@
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (!disposed && !document.hidden) {
+        void flushDirtyWhenVisible();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      register(() => document.removeEventListener('visibilitychange', handleVisibilityChange));
+    }
+
     void (async () => {
       try {
-        await refreshAll();
+        await refreshCore();
       } catch (err) {
+        consentLoaded = true;
         if (!disposed) notify(`初始化状态失败：${errText(err)}`);
       }
       if (disposed) return;
+
+      // Signal native window ready immediately after Tier-1 state hydrates (zero white flash).
+      onInitialReady?.();
+
+      // Defer non-blocking Launchpad badge/permission hydration after first paint.
+      void Promise.all([
+        getPlatformPermissions()
+          .then((p) => {
+            if (!disposed) permissions = p;
+          })
+          .catch(() => {}),
+        ensureHistoryLoaded(),
+      ]);
 
       if (accountProfile.loggedIn || entitlement.accountLoggedIn) {
         void syncFwptAccountLicense()
@@ -506,21 +703,41 @@
 
       const subs = await Promise.all([
         subscribeEvent('pins-updated', async () => {
-          if (!disposed) pins = await listPins();
+          if (disposed) return;
+          if (document.hidden) {
+            dirtyFlags.pins = true;
+            return;
+          }
+          pins = await listPins();
         }),
         subscribeEvent('pin-groups-updated', async () => {
-          if (!disposed) pinGroups = await listPinGroups();
+          if (disposed) return;
+          if (document.hidden) {
+            dirtyFlags.pinGroups = true;
+            return;
+          }
+          pinGroups = await listPinGroups();
         }),
         subscribeEvent('history-updated', async () => {
           if (disposed) return;
+          if (document.hidden) {
+            dirtyFlags.history = true;
+            return;
+          }
           history = await listHistory();
+          historyLoaded = true;
           if (disposed) return;
           // Keep unchanged sub-objects so open settings drafts are not wiped after each capture.
           const fresh = await getAppSettings();
           if (!disposed) settings = mergeSettingsPreservingRefs(settings, fresh);
         }),
         subscribeEvent('swatches-updated', async () => {
-          if (!disposed) swatches = await getColorSwatches();
+          if (disposed) return;
+          if (document.hidden) {
+            dirtyFlags.swatches = true;
+            return;
+          }
+          swatches = await getColorSwatches();
         }),
         subscribeEvent('qr-result-updated', async () => {
           if (!disposed) qrResult = await getActiveQrResult();
@@ -529,23 +746,21 @@
           if (disposed) return;
           entitlement = await getEntitlementStatus();
           if (!disposed) {
-            funnelMetrics = await getLocalFunnelMetrics();
+            if (activeTab === 'pro' || proMetricsLoaded) {
+              funnelMetrics = await getLocalFunnelMetrics();
+            }
             accountProfile = await getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile());
           }
         }),
         subscribeEvent('settings-updated', async () => {
           if (disposed) return;
-          const [nextSettings, nextOcrStatus] = await Promise.all([
-            getAppSettings(),
-            getOcrEngineStatus().catch(() => ocrEngineStatus),
-          ]);
+          const nextSettings = await getAppSettings();
           if (disposed) return;
-          settings = nextSettings;
-          ocrEngineStatus = nextOcrStatus;
+          settings = mergeSettingsPreservingRefs(settings, nextSettings);
           applyThemePreference(settings.themeMode);
         }),
         subscribeEvent('ffmpeg-status-updated', async () => {
-          if (!disposed) {
+          if (!disposed && settingsDetailsLoaded) {
             ffmpegStatus = await getFfmpegPluginStatus().catch(() => ffmpegStatus);
           }
         }),
@@ -557,21 +772,34 @@
         }),
         subscribeEvent('clipboard-updated', async () => {
           if (disposed) return;
-          const [entries, st, q] = await Promise.all([
-            listClipboardEntries().catch(() => clipboardEntries),
-            getClipboardStatus().catch(() => clipboardStatus),
-            getClipboardQueue().catch(() => clipboardQueue),
-          ]);
-          if (!disposed) {
-            clipboardEntries = entries;
-            clipboardStatus = st;
-            clipboardQueue = q;
+          if (document.hidden) {
+            dirtyFlags.clipboard = true;
+            return;
+          }
+          if (activeTab === 'clipboard' || clipboardListLoaded) {
+            const [entries, st, q] = await Promise.all([
+              listClipboardEntries().catch(() => clipboardEntries),
+              getClipboardStatus().catch(() => clipboardStatus),
+              getClipboardQueue().catch(() => clipboardQueue),
+            ]);
+            if (!disposed) {
+              clipboardEntries = entries;
+              clipboardStatus = st;
+              clipboardQueue = q;
+              clipboardListLoaded = true;
+            }
+          } else {
+            const st = await getClipboardStatus().catch(() => clipboardStatus);
+            if (!disposed) clipboardStatus = st;
           }
         }),
         subscribeEvent('staging-shelf-updated', async () => {
-          if (!disposed) {
-            stagingShelf = await listStagingShelf().catch(() => stagingShelf);
+          if (disposed) return;
+          if (document.hidden) {
+            dirtyFlags.stagingShelf = true;
+            return;
           }
+          stagingShelf = await listStagingShelf().catch(() => stagingShelf);
         }),
         subscribeEvent<OcrEngineStatus>('ocr-engine-updated', (st) => {
           if (!disposed && st) {
@@ -593,6 +821,7 @@
         subscribeEvent<SopRecorderState>('sop-recording-finished', async (sopRes) => {
           if (disposed || !sopRes) return;
           history = await listHistory();
+          historyLoaded = true;
           if (disposed) return;
           if (sopRes.capturedHistoryIds && sopRes.capturedHistoryIds.length > 0) {
             activeTab = 'history';
@@ -609,14 +838,15 @@
       ]);
       for (const fn of subs) register(fn);
 
-      // Native Tauri v2 OS file drag-and-drop listener
+      // Native Tauri v2 OS file drag-and-drop listener + reuse already-loaded accountProfile.
       if (!disposed && isTauriRuntime()) {
-        void getFwptAccountProfile()
-          .then((p) => (p.loggedIn ? listFwptFeedbacks() : null))
-          .then((res) => {
-            if (!disposed && res) feedbackUnreadCount = res.unread_count || 0;
-          })
-          .catch(() => {});
+        if (accountProfile.loggedIn) {
+          void listFwptFeedbacks()
+            .then((res) => {
+              if (!disposed && res) feedbackUnreadCount = res.unread_count || 0;
+            })
+            .catch(() => {});
+        }
         try {
           const unDrop = await getCurrentWindow().onDragDropEvent((event) => {
             if (disposed) return;
@@ -647,6 +877,22 @@
       if (startupUpdateRetryTimer) clearTimeout(startupUpdateRetryTimer);
     };
   });
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape' && showStagingShelf && !isEditableEventTarget(e.target)) {
+      if (
+        !showStudioRecorder &&
+        !showShortcutSheet &&
+        !showFeedbackModal &&
+        !activeLegalDoc &&
+        consent.accepted
+      ) {
+        e.preventDefault();
+        showStagingShelf = false;
+      }
+    }
+  }
 
   function selectedDisplayArg(): number | undefined {
     return settings.selectedDisplayId >= 0 ? settings.selectedDisplayId : undefined;
@@ -2037,6 +2283,8 @@
   ];
 </script>
 
+<svelte:window onkeydown={handleWindowKeyDown} />
+
 <div class="shell">
   <!-- Left Desktop Sidebar -->
   <aside class="sidebar" aria-label="主导航栏">
@@ -2073,8 +2321,8 @@
           <span class="nav-label">{nav.label}</span>
           {#if nav.id === 'pins' && pins.length > 0}
             <span class="nav-count mono">{pins.length}</span>
-          {:else if nav.id === 'clipboard' && clipboardEntries.length > 0}
-            <span class="nav-count mono">{clipboardEntries.length}</span>
+          {:else if nav.id === 'clipboard' && (clipboardEntries.length > 0 || clipboardStatus.totalItems > 0)}
+            <span class="nav-count mono">{clipboardEntries.length || clipboardStatus.totalItems}</span>
           {:else if nav.id === 'history' && history.length > 0}
             <span class="nav-count mono">{history.length}</span>
           {/if}
@@ -2774,13 +3022,16 @@
         </section>
       </div>
     {:else if activeTab === 'media'}
-      <MediaHubTab
-        isPro={entitlement.isPro}
-        onNotify={notify}
-        onOpenProTab={() => (activeTab = 'pro')}
-      />
+      {#if LoadedMediaHubTab}
+        <LoadedMediaHubTab
+          isPro={entitlement.isPro}
+          onNotify={notify}
+          onOpenProTab={() => (activeTab = 'pro')}
+        />
+      {/if}
     {:else if activeTab === 'pins'}
-      <PinManagerTab
+      {#if LoadedPinManagerTab}
+        <LoadedPinManagerTab
         {pins}
         groups={pinGroups}
         onPinClipboard={() => runQuickAction('pin_clipboard')}
@@ -2855,8 +3106,10 @@
           }
         }}
       />
+      {/if}
     {:else if activeTab === 'clipboard'}
-      <ClipboardTab
+      {#if LoadedClipboardTab}
+        <LoadedClipboardTab
         entries={clipboardEntries}
         queueItems={clipboardQueue}
         status={clipboardStatus}
@@ -3066,8 +3319,10 @@
         }}
         onOpenUrl={openExternalUrl}
       />
+      {/if}
     {:else if activeTab === 'history'}
-      <HistoryTab
+      {#if LoadedHistoryTab}
+        <LoadedHistoryTab
         items={history}
         isPro={entitlement.isPro}
         uploadEnabled={Boolean(settings.imageUpload?.enabled && settings.imageUpload.provider !== 'none')}
@@ -3229,8 +3484,10 @@
         {pendingSopGuide}
         onOpenProTab={() => (activeTab = 'pro')}
       />
+      {/if}
     {:else if activeTab === 'settings'}
-      <SettingsTab
+      {#if LoadedSettingsTab}
+        <LoadedSettingsTab
         {settings}
         isPro={entitlement.isPro}
         {ffmpegStatus}
@@ -3295,8 +3552,10 @@
         onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
         onOpenUrl={openExternalUrl}
       />
+      {/if}
     {:else}
-      <ProMembershipTab
+      {#if LoadedProMembershipTab}
+        <LoadedProMembershipTab
         {entitlement}
         metrics={funnelMetrics}
         {accountProfile}
@@ -3332,6 +3591,7 @@
         onOpenLegalDoc={(tab) => (activeLegalDoc = tab)}
         onOpenUrl={openExternalUrl}
       />
+      {/if}
     {/if}
   </main>
 </div>
@@ -3439,7 +3699,7 @@
         {#each stagingShelf as it (it.id)}
           <div class="shelf-card">
             {#if it.frameId}
-              <img src={frameUrl(it.frameId)} alt={it.title} class="shelf-thumb" />
+              <img src={thumbUrl(it.frameId)} alt={it.title} class="shelf-thumb" />
             {:else}
               <div class="shelf-icon">
                 <Icon name={it.kind === 'video' ? 'video' : 'clipboard'} size={15} />
@@ -3540,8 +3800,8 @@
   <div class="toast hud-glass" role="status" aria-live="polite">{toastMessage}</div>
 {/if}
 
-{#if showStudioRecorder}
-  <StudioRecorderModal
+{#if showStudioRecorder && LoadedStudioRecorderModal}
+  <LoadedStudioRecorderModal
     {settings}
     {displays}
     {audioInputDevices}
@@ -3571,12 +3831,12 @@
   />
 {/if}
 
-{#if showShortcutSheet}
-  <ShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
+{#if showShortcutSheet && LoadedShortcutSheetModal}
+  <LoadedShortcutSheetModal hotkeys={settings.hotkeys} onClose={() => (showShortcutSheet = false)} />
 {/if}
 
-{#if showFeedbackModal}
-  <FeedbackModal
+{#if showFeedbackModal && LoadedFeedbackModal}
+  <LoadedFeedbackModal
     {accountProfile}
     platformName={permissions.platformName}
     onClose={() => (showFeedbackModal = false)}
@@ -3602,8 +3862,8 @@
   />
 {/if}
 
-{#if consent.accepted && showOnboarding}
-  <OnboardingModal
+{#if consent.accepted && showOnboarding && LoadedOnboardingModal}
+  <LoadedOnboardingModal
     onComplete={async (startTrialNow = false) => {
       showOnboarding = false;
       try {
@@ -3620,8 +3880,8 @@
   />
 {/if}
 
-{#if !consent.accepted}
-  <PrivacyConsentModal
+{#if consentLoaded && !consent.accepted && LoadedPrivacyConsentModal}
+  <LoadedPrivacyConsentModal
     onAccept={async () => {
       consent = await acceptPrivacyConsent();
       entitlement = await getEntitlementStatus();
@@ -3636,8 +3896,8 @@
   />
 {/if}
 
-{#if activeLegalDoc}
-  <LegalDocModal
+{#if activeLegalDoc && LoadedLegalDocModal}
+  <LoadedLegalDocModal
     initialTab={activeLegalDoc}
     onClose={() => (activeLegalDoc = null)}
   />

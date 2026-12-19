@@ -599,6 +599,31 @@ export interface PhotoRenderMetrics {
   photoH: number;
 }
 
+let pooledWorkCanvas: HTMLCanvasElement | null = null;
+
+/** Releases the reusable scratch canvas backing store when PhotoEditorView unmounts. */
+export function disposePhotoWorkCanvas(): void {
+  if (pooledWorkCanvas) {
+    pooledWorkCanvas.width = 0;
+    pooledWorkCanvas.height = 0;
+    pooledWorkCanvas = null;
+  }
+}
+
+function acquireWorkCanvas(width: number, height: number): HTMLCanvasElement {
+  if (typeof document === 'undefined') {
+    throw new Error('Canvas unavailable outside browser environment');
+  }
+  if (!pooledWorkCanvas) {
+    pooledWorkCanvas = document.createElement('canvas');
+  }
+  if (pooledWorkCanvas.width !== width || pooledWorkCanvas.height !== height) {
+    pooledWorkCanvas.width = width;
+    pooledWorkCanvas.height = height;
+  }
+  return pooledWorkCanvas;
+}
+
 /**
  * Full WYSIWYG Photo Editor Canvas2D Renderer:
  * 1. Rotate90 + FlipH/V + Straighten (with auto-zoom so rotated corners never show empty wedges)
@@ -662,12 +687,11 @@ export function renderPhotoToCanvas(
   }
   ctx.clearRect(0, 0, outW, outH);
 
-  // Step 1: Render transformed + cropped photo onto an offscreen work canvas
-  const work = document.createElement('canvas');
-  work.width = photoW;
-  work.height = photoH;
+  // Step 1: Render transformed + cropped photo onto a pooled offscreen work canvas
+  const work = acquireWorkCanvas(photoW, photoH);
   const wctx = work.getContext('2d', { willReadFrequently: true });
   if (wctx) {
+    wctx.clearRect(0, 0, photoW, photoH);
     wctx.imageSmoothingEnabled = true;
     wctx.imageSmoothingQuality = 'high';
     if (!options.showOriginal) {

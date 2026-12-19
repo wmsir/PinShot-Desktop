@@ -436,19 +436,38 @@ impl WhisperPluginManager {
     }
 
     pub fn enable_binary(&self, binary_path: &Path) -> MediaResult<WhisperEngineStatus> {
+        let raw_str = binary_path.to_string_lossy();
+        if raw_str.starts_with("\\\\") || raw_str.starts_with("//") {
+            return Err(MediaError::Plugin(
+                "出于安全考虑，不允许直接执行网络共享路径上的可执行文件".to_string(),
+            ));
+        }
+        let fname = binary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(
+            fname.as_str(),
+            "whisper-cli" | "whisper-cli.exe" | "whisper" | "whisper.exe" | "main" | "main.exe"
+        ) {
+            return Err(MediaError::Plugin(
+                "请选择标准的 whisper-cli 可执行文件".to_string(),
+            ));
+        }
         if !binary_path.is_file() {
             return Err(MediaError::Plugin(format!(
                 "指定的 Whisper 可执行文件不存在: {}",
                 binary_path.display()
             )));
         }
-        if !probe_whisper_help(binary_path, Duration::from_secs(3)) {
+        let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        if !probe_whisper_help(&canonical, Duration::from_secs(3)) {
             return Err(MediaError::Plugin(
                 "未能验证有效的 whisper-cli 可执行文件（--help 执行失败）".to_string(),
             ));
         }
-        let sha256 = compute_file_sha256(binary_path)?;
-        let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        let sha256 = compute_file_sha256(&canonical)?;
         let mut manifest = self.read_manifest();
         manifest.source_kind = "system".to_string();
         manifest.binary_path = canonical.to_string_lossy().into_owned();
@@ -484,22 +503,29 @@ impl WhisperPluginManager {
         let manifest = self.read_manifest();
         let binary_path = if !manifest.binary_path.is_empty() && Path::new(&manifest.binary_path).is_file() {
             let bin = PathBuf::from(&manifest.binary_path);
-            if !manifest.sha256.is_empty() {
-                let actual = compute_file_sha256(&bin)?;
-                if !actual.eq_ignore_ascii_case(&manifest.sha256) {
-                    return Err(MediaError::Plugin(
-                        "本地 Whisper 可执行文件 SHA-256 校验与已登记记录不一致，请重新校验绑定".to_string(),
-                    ));
-                }
+            if manifest.sha256.is_empty() {
+                return Err(MediaError::Plugin(
+                    "本地 Whisper 可执行文件缺少 SHA-256 校验记录，请重新校验绑定".to_string(),
+                ));
+            }
+            let actual = compute_file_sha256(&bin)?;
+            if !actual.eq_ignore_ascii_case(&manifest.sha256) {
+                return Err(MediaError::Plugin(
+                    "本地 Whisper 可执行文件 SHA-256 校验与已登记记录不一致，请重新校验绑定".to_string(),
+                ));
             }
             Some(bin)
-        } else if self.plugin_binary_path().is_file() {
-            Some(self.plugin_binary_path())
+        } else if self.plugin_binary_path().is_file() && !manifest.sha256.is_empty() {
+            let bin = self.plugin_binary_path();
+            let actual = compute_file_sha256(&bin)?;
+            if !actual.eq_ignore_ascii_case(&manifest.sha256) {
+                return Err(MediaError::Plugin(
+                    "插件版 Whisper 可执行文件 SHA-256 校验失败，请重新绑定".to_string(),
+                ));
+            }
+            Some(bin)
         } else {
-            detect_system_whisper_candidates()
-                .into_iter()
-                .next()
-                .map(|c| PathBuf::from(c.path))
+            None
         }
         .ok_or_else(|| {
             MediaError::Plugin(

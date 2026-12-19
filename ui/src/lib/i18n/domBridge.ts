@@ -149,8 +149,9 @@ function isSkippedElement(el: Element | null): boolean {
 
 function processTextNode(node: Text): void {
   if (!node.isConnected) return;
-  const rec = textOriginals.get(node);
   const currentData = node.data;
+  if (!currentData) return;
+  const rec = textOriginals.get(node);
   if (rec && currentData === rec.shown) return;
 
   if (currentLangCode === 'zh-CN') {
@@ -158,6 +159,7 @@ function processTextNode(node: Text): void {
     return;
   }
 
+  // Fast-path skip for ASCII/numeric/timecode updates BEFORE expensive closest(SKIP_SELECTOR) walk.
   if (!HAN_RE.test(currentData) || isSkippedElement(node.parentElement)) return;
   const shown = translateStringWithCompiled(currentData, activeDict, fallbackDict);
   if (shown === currentData) return;

@@ -23,8 +23,11 @@
   let loadingCam = $state(true);
   let hovered = $state(false);
   let activeStream: MediaStream | null = null;
+  let bubbleDisposed = false;
+  let cameraReqSeq = 0;
 
   function stopStream(): void {
+    cameraReqSeq += 1;
     if (activeStream) {
       for (const track of activeStream.getTracks()) {
         track.stop();
@@ -40,6 +43,7 @@
     loadingCam = true;
     streamError = '';
     stopStream();
+    const seq = ++cameraReqSeq;
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       loadingCam = false;
       streamError = '当前环境未检测到可用摄像头接口';
@@ -53,20 +57,31 @@
         audio: false,
       };
       const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (bubbleDisposed || seq !== cameraReqSeq) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
       activeStream = stream;
       if (videoEl) {
         videoEl.srcObject = stream;
         await videoEl.play().catch(() => {});
       }
       const all = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-      devices = all.filter((d) => d.kind === 'videoinput');
+      if (!bubbleDisposed && seq === cameraReqSeq) {
+        devices = all.filter((d) => d.kind === 'videoinput');
+      }
     } catch (err) {
+      if (bubbleDisposed || seq !== cameraReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       streamError = msg.includes('NotAllowed') || msg.includes('Permission')
         ? '未授予摄像头访问权限'
         : '未检测到摄像头设备或被其他软件占用';
     } finally {
-      loadingCam = false;
+      if (!bubbleDisposed && seq === cameraReqSeq) {
+        loadingCam = false;
+      }
     }
   }
 
@@ -120,6 +135,7 @@
 
   onMount(() => {
     let disposed = false;
+    bubbleDisposed = false;
     let unlisten: (() => void) | null = null;
 
     void (async () => {
@@ -151,10 +167,18 @@
 
     return () => {
       disposed = true;
+      bubbleDisposed = true;
       stopStream();
       if (unlisten) unlisten();
     };
   });
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void handleClose();
+    }
+  }
 
   const shapeLabel = $derived(
     config.shape === 'circle' ? '圆形' : config.shape === 'rounded' ? '圆角' : '宽屏'
@@ -164,7 +188,7 @@
   );
 </script>
 
-<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+<svelte:window onkeydown={handleWindowKeyDown} oncontextmenu={(e) => e.preventDefault()} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div

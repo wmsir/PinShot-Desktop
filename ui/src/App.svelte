@@ -1,48 +1,107 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { getAppSettings, subscribeEvent } from './lib/api';
+  import { onMount, type Component } from 'svelte';
+  import { getAppSettings, notifyWindowReady, subscribeEvent } from './lib/api';
   import { initLocaleFromHost, setLocale } from './lib/i18n';
-  import { applyThemePreference } from './lib/theme';
+  import { applyThemePreference, getSavedThemePreference } from './lib/theme';
   import type { AppSettings } from './lib/types';
 
-  import DashboardView from './views/DashboardView.svelte';
-  import CaptureOverlayView from './views/CaptureOverlayView.svelte';
-  import PinWindowView from './views/PinWindowView.svelte';
-  import RecorderBarView from './views/RecorderBarView.svelte';
-  import GifBarView from './views/GifBarView.svelte';
-  import ScrollHudView from './views/ScrollHudView.svelte';
-  import VideoPreviewView from './views/VideoPreviewView.svelte';
-  import OcrResultView from './views/OcrResultView.svelte';
-  import PaywallView from './views/PaywallView.svelte';
-  import ToastView from './views/ToastView.svelte';
-  import RecordingBorderView from './views/RecordingBorderView.svelte';
-  import ClipboardPopupView from './views/ClipboardPopupView.svelte';
-  import TeleprompterView from './views/TeleprompterView.svelte';
-  import SopBarView from './views/SopBarView.svelte';
-  import SplitDockView from './views/SplitDockView.svelte';
-  import SplitCompareView from './views/SplitCompareView.svelte';
-  import CameraBubbleView from './views/CameraBubbleView.svelte';
-  import PhotoEditorView from './views/PhotoEditorView.svelte';
-  import MediaPlayerView from './views/MediaPlayerView.svelte';
+  type AnyViewComponent = Component<any, any, any>;
+
+  const VIEW_LOADERS: Record<string, () => Promise<{ default: AnyViewComponent }>> = {
+    main: () => import('./views/DashboardView.svelte'),
+    overlay: () => import('./views/CaptureOverlayView.svelte'),
+    pin: () => import('./views/PinWindowView.svelte'),
+    recorder: () => import('./views/RecorderBarView.svelte'),
+    gif: () => import('./views/GifBarView.svelte'),
+    scroll: () => import('./views/ScrollHudView.svelte'),
+    video: () => import('./views/VideoPreviewView.svelte'),
+    ocr: () => import('./views/OcrResultView.svelte'),
+    paywall: () => import('./views/PaywallView.svelte'),
+    toast: () => import('./views/ToastView.svelte'),
+    'recording-border': () => import('./views/RecordingBorderView.svelte'),
+    clipboard: () => import('./views/ClipboardPopupView.svelte'),
+    teleprompter: () => import('./views/TeleprompterView.svelte'),
+    sop: () => import('./views/SopBarView.svelte'),
+    'split-dock': () => import('./views/SplitDockView.svelte'),
+    'split-compare': () => import('./views/SplitCompareView.svelte'),
+    'camera-bubble': () => import('./views/CameraBubbleView.svelte'),
+    'photo-editor': () => import('./views/PhotoEditorView.svelte'),
+    'media-player': () => import('./views/MediaPlayerView.svelte'),
+  };
+
+  const DARK_ONLY_VIEWS = new Set([
+    'recorder',
+    'gif',
+    'video',
+    'scroll',
+    'sop',
+    'teleprompter',
+    'camera-bubble',
+    'toast',
+    'photo-editor',
+    'media-player',
+  ]);
 
   const params =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const activeView = params.get('view') || 'main';
   const pinIdParam = params.get('pinId') || '';
 
+  let ActiveViewComponent = $state<AnyViewComponent | null>(null);
+  let readySignaled = false;
+
+  function signalWindowReadyAfterPaint(): void {
+    if (readySignaled) return;
+    readySignaled = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        void notifyWindowReady();
+      });
+    });
+  }
+
   onMount(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let unlistenLocale: (() => void) | null = null;
 
-    void initLocaleFromHost();
+    // Apply cached theme synchronously on mount before IPC completes to avoid any light/dark flash.
+    if (!DARK_ONLY_VIEWS.has(activeView)) {
+      applyThemePreference(getSavedThemePreference() ?? 'system');
+    }
+
+    const loader = VIEW_LOADERS[activeView] ?? VIEW_LOADERS.main;
+    const readyCapTimer = window.setTimeout(() => {
+      if (!disposed) signalWindowReadyAfterPaint();
+    }, activeView === 'main' ? 380 : 220);
+
+    const localeInitPromise = initLocaleFromHost().catch(() => undefined);
+
+    void loader()
+      .then((mod) => {
+        if (disposed) return;
+        ActiveViewComponent = mod.default;
+        // For non-main windows, reveal immediately after the view mounts & commits a painted frame.
+        // For `main`, DashboardView calls `onInitialReady` once Tier-1 settings/consent hydrate
+        // (capped at 380ms above so cold startup is always instantaneous and zero-white-flash).
+        if (activeView !== 'main') {
+          void localeInitPromise.finally(() => {
+            if (!disposed) signalWindowReadyAfterPaint();
+          });
+        }
+      })
+      .catch(() => {
+        if (!disposed) signalWindowReadyAfterPaint();
+      });
 
     void (async () => {
-      try {
-        const settings = await getAppSettings();
-        if (!disposed) applyThemePreference(settings.themeMode);
-      } catch {
-        if (!disposed) applyThemePreference('system');
+      if (!DARK_ONLY_VIEWS.has(activeView)) {
+        try {
+          const settings = await getAppSettings();
+          if (!disposed) applyThemePreference(settings.themeMode);
+        } catch {
+          if (!disposed) applyThemePreference('system');
+        }
       }
 
       const fnLocale = await subscribeEvent<string>('locale-changed', (nextLocale) => {
@@ -56,7 +115,7 @@
       }
 
       const fn = await subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
-        if (disposed) return;
+        if (disposed || DARK_ONLY_VIEWS.has(activeView)) return;
         if (payload && typeof payload === 'object' && 'themeMode' in payload) {
           applyThemePreference(payload.themeMode);
         } else {
@@ -77,48 +136,19 @@
 
     return () => {
       disposed = true;
+      window.clearTimeout(readyCapTimer);
       if (unlisten) unlisten();
       if (unlistenLocale) unlistenLocale();
     };
   });
 </script>
 
-{#if activeView === 'overlay'}
-  <CaptureOverlayView />
-{:else if activeView === 'pin'}
-  <PinWindowView pinId={pinIdParam} />
-{:else if activeView === 'recorder'}
-  <RecorderBarView />
-{:else if activeView === 'gif'}
-  <GifBarView />
-{:else if activeView === 'scroll'}
-  <ScrollHudView />
-{:else if activeView === 'video'}
-  <VideoPreviewView />
-{:else if activeView === 'ocr'}
-  <OcrResultView />
-{:else if activeView === 'paywall'}
-  <PaywallView />
-{:else if activeView === 'toast'}
-  <ToastView />
-{:else if activeView === 'recording-border'}
-  <RecordingBorderView />
-{:else if activeView === 'clipboard'}
-  <ClipboardPopupView />
-{:else if activeView === 'teleprompter'}
-  <TeleprompterView />
-{:else if activeView === 'sop'}
-  <SopBarView />
-{:else if activeView === 'split-dock'}
-  <SplitDockView />
-{:else if activeView === 'split-compare'}
-  <SplitCompareView />
-{:else if activeView === 'camera-bubble'}
-  <CameraBubbleView />
-{:else if activeView === 'photo-editor'}
-  <PhotoEditorView />
-{:else if activeView === 'media-player'}
-  <MediaPlayerView />
-{:else}
-  <DashboardView />
+{#if ActiveViewComponent}
+  {#if activeView === 'pin'}
+    <ActiveViewComponent pinId={pinIdParam} />
+  {:else if activeView === 'main'}
+    <ActiveViewComponent onInitialReady={signalWindowReadyAfterPaint} />
+  {:else}
+    <ActiveViewComponent />
+  {/if}
 {/if}

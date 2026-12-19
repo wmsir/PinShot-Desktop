@@ -12,13 +12,17 @@ pub struct WifiQrInfo {
 }
 
 /// Strictly allows ONLY `http://` or `https://` URLs with a valid non-empty host.
-/// Rejects `javascript:`, `file:`, `data:`, `intent:`, `mailto:`, userinfo `@`, and control chars.
+/// Rejects `javascript:`, `file:`, `data:`, `intent:`, `mailto:`, backslashes, userinfo `@`,
+/// malformed IPv6 bracket hosts, invalid ports, and control chars.
 pub fn is_safe_http_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return false;
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -33,20 +37,42 @@ pub fn is_safe_http_url(raw: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        authority.split(':').next().unwrap_or("")
+    if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let ipv6 = &authority[1..end];
+        let after = &authority[end + 1..];
+        if ipv6.is_empty() || ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return true;
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    let (host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
     };
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
     if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
         return false;
     }
     host.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
 /// Parses standard `WIFI:T:WPA;S:MyNet;P:Secret;H:false;;` QR payloads with full
@@ -292,11 +318,16 @@ mod tests {
     fn url_allowlist_blocks_unsafe_schemes() {
         assert!(is_safe_http_url("https://fwpt.cn/pinshot.html"));
         assert!(is_safe_http_url("http://localhost:8080/test?a=1"));
+        assert!(is_safe_http_url("http://[::1]:8080/ok"));
         assert!(!is_safe_http_url("javascript:alert(1)"));
         assert!(!is_safe_http_url("file:///etc/passwd"));
         assert!(!is_safe_http_url("data:text/html,<h1>x</h1>"));
         assert!(!is_safe_http_url("https://user@evil.com"));
         assert!(!is_safe_http_url("https://bad host.com"));
+        assert!(!is_safe_http_url("https://evil.com\\@fwpt.cn"));
+        assert!(!is_safe_http_url("https://[::1]trailing/path"));
+        assert!(!is_safe_http_url("https://example.com:99999/badport"));
+        assert!(!is_safe_http_url("https://[not-ipv6]/x"));
     }
 
     #[test]

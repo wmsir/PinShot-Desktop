@@ -448,15 +448,7 @@
     dpr = nativeDpr;
     if (next.mode === 'standard' && !next.sessionId.startsWith('hist_nav_')) {
       historyCursor = -1;
-      void listHistory()
-        .then((list) => {
-          if (!overlayDisposed) {
-            historyItems = list.filter(
-              (item) => item.kind === 'screenshot' || item.kind === 'long_screenshot'
-            );
-          }
-        })
-        .catch(() => {});
+      historyItemsLoaded = false;
     }
 
     const img = new Image();
@@ -1499,11 +1491,28 @@
     showNotice('已清空全部标注（Ctrl+Z 可撤销）');
   }
 
-  async function stepCaptureHistory(delta: -1 | 1): Promise<void> {
-    if (steppingHistory || actionBusy || historyItems.length === 0) {
-      if (historyItems.length === 0) {
-        showNotice('暂无可回溯的历史截图记录');
+  let historyItemsLoaded = false;
+
+  async function ensureOverlayHistoryLoaded(): Promise<void> {
+    if (historyItemsLoaded) return;
+    historyItemsLoaded = true;
+    try {
+      const list = await listHistory();
+      if (!overlayDisposed) {
+        historyItems = list.filter(
+          (item) => item.kind === 'screenshot' || item.kind === 'long_screenshot'
+        );
       }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async function stepCaptureHistory(delta: -1 | 1): Promise<void> {
+    if (steppingHistory || actionBusy) return;
+    await ensureOverlayHistoryLoaded();
+    if (historyItems.length === 0) {
+      showNotice('暂无可回溯的历史截图记录');
       return;
     }
     const nextIdx =
@@ -2402,7 +2411,7 @@
             🖥 当前显示器 · {session.screenWidthPx}×{session.screenHeightPx}
           </span>
         {/if}
-        {#if historyItems.length > 0 && !isEyedropper && !isRecordMode}
+        {#if session.mode === 'standard' && !isEyedropper && !isRecordMode}
           <span class="mon-hint mono">|</span>
           <button
             type="button"

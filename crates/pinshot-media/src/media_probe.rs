@@ -7,6 +7,7 @@ use pinshot_core::{
     PlaybackStrategy,
 };
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,17 +73,27 @@ fn configure_hidden_command(cmd: &mut Command) {
     }
 }
 
-/// Resolves sibling `ffprobe` binary alongside a verified `ffmpeg` binary if present.
+/// Resolves sibling `ffprobe` binary alongside a verified `ffmpeg` binary if present,
+/// ensuring it resolves canonically within the same local directory (no UNC or symlink escape).
 pub fn resolve_sibling_ffprobe(ffmpeg_bin: &Path) -> Option<PathBuf> {
     let dir = ffmpeg_bin.parent()?;
+    let canon_dir = fs::canonicalize(dir).ok()?;
     let probe_name = if cfg!(target_os = "windows") {
         "ffprobe.exe"
     } else {
         "ffprobe"
     };
     let candidate = dir.join(probe_name);
-    if candidate.is_file() {
-        Some(candidate)
+    let raw = candidate.to_string_lossy();
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return None;
+    }
+    if !candidate.is_file() {
+        return None;
+    }
+    let canon_probe = fs::canonicalize(&candidate).ok()?;
+    if canon_probe.parent() == Some(canon_dir.as_path()) {
+        Some(canon_probe)
     } else {
         None
     }
@@ -555,7 +566,7 @@ pub fn extract_embedded_cover_jpeg_ffmpeg(
 ) -> MediaResult<Vec<u8>> {
     let mut cmd = Command::new(ffmpeg_bin);
     configure_hidden_command(&mut cmd);
-    cmd.args(["-loglevel", "error", "-i"])
+    cmd.args(["-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
         .arg(local_audio_path)
         .args(["-an", "-vcodec", "mjpeg", "-frames:v", "1", "-f", "image2pipe", "pipe:1"]);
     let out = cmd

@@ -108,6 +108,16 @@ impl StoredFrame {
             .get_or_init(|| encode_rgba_png_fast(&self.frame).ok())
             .as_deref()
     }
+
+    /// Total estimated RAM footprint including raw RGBA and cached PNG bytes.
+    pub fn approx_bytes(&self) -> usize {
+        let png_len = self
+            .encoded_png
+            .get()
+            .and_then(|opt| opt.as_ref().map(|v| v.len()))
+            .unwrap_or(0);
+        self.frame.rgba.len().saturating_add(png_len)
+    }
 }
 
 /// Bounded in-memory RGBA frame store served via `pinshot://localhost/frame/<id>` with zero Base64 IPC bloat.
@@ -200,7 +210,14 @@ impl PixelFrameStore {
             .map(ToOwned::to_owned)
     }
 
+    fn current_total_bytes(&self) -> usize {
+        self.frames
+            .values()
+            .fold(0usize, |acc, entry| acc.saturating_add(entry.approx_bytes()))
+    }
+
     fn evict_if_needed(&mut self, protected_id: &str) {
+        self.total_bytes = self.current_total_bytes();
         while self.frames.len() > self.max_frames || self.total_bytes > self.max_bytes {
             if let Some(pos) = self
                 .order
@@ -209,8 +226,9 @@ impl PixelFrameStore {
             {
                 if let Some(evicted) = self.order.remove(pos) {
                     if let Some(removed) = self.frames.remove(&evicted) {
-                        self.total_bytes =
-                            self.total_bytes.saturating_sub(removed.frame.rgba.len());
+                        self.total_bytes = self
+                            .total_bytes
+                            .saturating_sub(removed.approx_bytes());
                     }
                     continue;
                 }
@@ -776,6 +794,7 @@ pub struct AppState {
     pub split_dock: Mutex<SplitDockState>,
     pub split_compare: Mutex<SplitCompareSession>,
     pub cached_yearly_last_seen: Mutex<u64>,
+    pub cached_entitlement: Mutex<Option<(u64, EntitlementStatus)>>,
     pub fwpt_login_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub ppocr_downloading: AtomicBool,
     bg_ocr_tx: OnceLock<SyncSender<BgOcrJob>>,
@@ -917,7 +936,8 @@ impl AppState {
         let vocab_cards: Vec<VocabCardItem> =
             load_json_or_default(&app_data_dir.join("vocab_cards.json"));
         let media_stream_server = crate::media_stream_server::MediaStreamServer::new();
-        media_stream_server.update_ffmpeg_binary(media_manager.verified_ffmpeg_binary());
+        // FFmpeg SHA-256 verification is deferred to a post-setup background task in `lib.rs`
+        // so cold launch never hashes ~100 MB binaries synchronously before first paint.
 
         // Strictly avoid reading or writing OS Keyring before privacy consent is accepted.
         let (device_id, cached_yearly_last_seen) = if privacy_consent.accepted {
@@ -944,8 +964,18 @@ impl AppState {
         let clipboard_entries = Arc::new(Mutex::new(clipboard_entries));
         let history_writer =
             DebouncedJsonWriter::for_list(primary_history_path, Arc::clone(&history));
-        let clipboard_writer =
-            DebouncedJsonWriter::for_list(primary_clipboard_path, Arc::clone(&clipboard_entries));
+        // Keep sensitive clipboard items strictly RAM-only: omit `is_sensitive == true` entries
+        // from plaintext `clipboard.json` on disk while preserving full in-memory auto-burn UX.
+        let cb_for_writer = Arc::clone(&clipboard_entries);
+        let clipboard_writer = DebouncedJsonWriter::new(
+            primary_clipboard_path,
+            Box::new(move || {
+                let guard = cb_for_writer.lock().unwrap_or_else(|e| e.into_inner());
+                let safe_entries: Vec<&ClipboardEntry> =
+                    guard.iter().filter(|e| !e.is_sensitive).collect();
+                serde_json::to_vec(&safe_entries).ok()
+            }),
+        );
         let initial_split_dock = SplitDockState {
             edge: settings.split_dock_config.edge,
             width_logical: settings.split_dock_config.width_logical,
@@ -1016,6 +1046,7 @@ impl AppState {
             split_dock: Mutex::new(initial_split_dock),
             split_compare: Mutex::new(SplitCompareSession::default()),
             cached_yearly_last_seen: Mutex::new(cached_yearly_last_seen),
+            cached_entitlement: Mutex::new(None),
             fwpt_login_cancel: Mutex::new(None),
             ppocr_downloading: AtomicBool::new(false),
             bg_ocr_tx: OnceLock::new(),
@@ -1118,8 +1149,38 @@ impl AppState {
             .set_path(clipboard_dir.join("clipboard.json"));
     }
 
+    /// Returns all canonicalized local directories owned by PinShot storage so crafted
+    /// `history.json` / `clipboard.json` entries can never read or delete arbitrary OS files.
+    fn managed_storage_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(5);
+        for raw in [
+            self.app_data_dir.clone(),
+            self.default_storage_root.clone(),
+            self.effective_images_dir(),
+            self.effective_videos_dir(),
+            self.effective_clipboard_dir(),
+        ] {
+            if let Ok(canon) = fs::canonicalize(&raw) {
+                if !roots.contains(&canon) {
+                    roots.push(canon);
+                }
+            }
+        }
+        roots
+    }
+
+    pub fn is_path_inside_managed_storage(&self, path: &Path) -> bool {
+        let Ok(canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        self.managed_storage_roots()
+            .iter()
+            .any(|root| canon.starts_with(root))
+    }
+
     /// Resolves a stored history media path even if the portable folder moved drives or was synced
-    /// from another PC with a different user directory.
+    /// from another PC with a different user directory. Rejects arbitrary paths outside PinShot's
+    /// managed storage roots.
     pub fn resolve_existing_media_path(
         &self,
         stored_path: &str,
@@ -1130,7 +1191,7 @@ impl AppState {
             return None;
         }
         let direct = PathBuf::from(trimmed);
-        if direct.is_file() {
+        if direct.is_file() && self.is_path_inside_managed_storage(&direct) {
             return Some(direct);
         }
         let file_name = extract_cross_platform_file_name(trimmed)?;
@@ -1153,7 +1214,9 @@ impl AppState {
                 self.app_data_dir.join("captures").join(file_name),
             ],
         };
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+            .into_iter()
+            .find(|p| p.is_file() && self.is_path_inside_managed_storage(p))
     }
 
     /// Resolves a stored clipboard image path even across moved portable folders or synced Cloud/NAS PCs.
@@ -1163,7 +1226,7 @@ impl AppState {
             return None;
         }
         let direct = PathBuf::from(trimmed);
-        if direct.is_file() {
+        if direct.is_file() && self.is_path_inside_managed_storage(&direct) {
             return Some(direct);
         }
         let file_name = extract_cross_platform_file_name(trimmed)?;
@@ -1172,7 +1235,9 @@ impl AppState {
             self.effective_clipboard_dir().join(file_name),
             self.app_data_dir.join("clipboard").join(file_name),
         ];
-        candidates.into_iter().find(|p| p.is_file())
+        candidates
+            .into_iter()
+            .find(|p| p.is_file() && self.is_path_inside_managed_storage(p))
     }
 
     /// Removes `frame_id` from the in-memory `PixelFrameStore` only when NO active Pin,
@@ -1302,7 +1367,21 @@ impl AppState {
         }
     }
 
+    pub fn is_privacy_consent_accepted(&self) -> bool {
+        self.privacy_consent
+            .lock()
+            .map(|c| c.accepted)
+            .unwrap_or(false)
+    }
+
+    pub fn invalidate_entitlement_cache(&self) {
+        if let Ok(mut cache) = self.cached_entitlement.lock() {
+            *cache = None;
+        }
+    }
+
     pub fn persist_privacy_consent(&self, consent: &PrivacyConsentState) {
+        self.invalidate_entitlement_cache();
         save_json_atomic(&self.app_data_dir.join("privacy.json"), consent);
     }
 
@@ -1344,18 +1423,20 @@ impl AppState {
 
     /// Deletes the media file, cover and cached thumbnails of a history item that has already
     /// been taken out of the history list, and releases its in-memory frame.
+    /// Confines all deletions strictly to PinShot's managed storage roots.
     pub fn delete_history_item_files(&self, removed: &CaptureHistoryItem) {
         if !removed.file_path.is_empty() {
             if let Some(resolved) =
                 self.resolve_existing_media_path(&removed.file_path, removed.kind)
             {
                 let _ = fs::remove_file(&resolved);
-            } else {
-                let _ = fs::remove_file(&removed.file_path);
             }
         }
         if let Some(thumb) = &removed.thumbnail_path {
-            let _ = fs::remove_file(thumb);
+            let tp = Path::new(thumb);
+            if self.is_path_inside_managed_storage(tp) {
+                let _ = fs::remove_file(tp);
+            }
         }
         self.remove_cached_thumbnail(&removed.id);
         if removed.frame_id != removed.id {
@@ -2254,16 +2335,21 @@ impl AppState {
     }
 
     pub fn resolve_entitlement_status(&self) -> EntitlementStatus {
-        let consented = self
-            .privacy_consent
-            .lock()
-            .map(|c| c.accepted)
-            .unwrap_or(false);
+        const ENTITLEMENT_CACHE_TTL_MS: u64 = 15_000;
+        let consented = self.is_privacy_consent_accepted();
         if !consented {
+            self.invalidate_entitlement_cache();
             return EntitlementStatus::default();
         }
-        let dev_id = self.get_or_init_device_id();
         let now = now_epoch_ms();
+        if let Ok(cache) = self.cached_entitlement.lock() {
+            if let Some((ts, ref cached)) = *cache {
+                if now >= ts && now.saturating_sub(ts) < ENTITLEMENT_CACHE_TTL_MS {
+                    return cached.clone();
+                }
+            }
+        }
+        let dev_id = self.get_or_init_device_id();
         let trial = self.load_and_evaluate_trial(&dev_id, now);
         let verified_license = keyring_get_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir))
             .and_then(|tok| {
@@ -2312,6 +2398,9 @@ impl AppState {
         if sync_meta.max_devices > 0 && status.max_devices == 0 {
             status.max_devices = sync_meta.max_devices;
         }
+        if let Ok(mut cache) = self.cached_entitlement.lock() {
+            *cache = Some((now, status.clone()));
+        }
         status
     }
 
@@ -2338,6 +2427,7 @@ impl AppState {
         self.track_funnel(|m| {
             m.trial_starts = m.trial_starts.saturating_add(1);
         });
+        self.invalidate_entitlement_cache();
         Ok(self.resolve_entitlement_status())
     }
 
@@ -2394,6 +2484,7 @@ impl AppState {
                 m.trial_conversions = m.trial_conversions.saturating_add(1);
             }
         });
+        self.invalidate_entitlement_cache();
         Ok(self.resolve_entitlement_status())
     }
 
@@ -2423,12 +2514,14 @@ impl AppState {
                 Some(&self.app_data_dir),
             );
         }
+        self.invalidate_entitlement_cache();
         Ok(self.resolve_entitlement_status())
     }
 
     pub fn revoke_local_license_from_server(&self) -> EntitlementStatus {
         keyring_delete_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir));
         keyring_delete_secret(KEYRING_ONLINE_LICENSE_CODE, Some(&self.app_data_dir));
+        self.invalidate_entitlement_cache();
         self.resolve_entitlement_status()
     }
 
@@ -2438,7 +2531,7 @@ impl AppState {
             .lock()
             .map(|s| s.license_server_url.trim().to_string())
             .unwrap_or_default();
-        if raw.is_empty() {
+        if raw.is_empty() || !is_trusted_fwpt_license_origin(&raw) {
             DEFAULT_LICENSE_SERVER_URL.to_string()
         } else {
             raw
@@ -2478,12 +2571,15 @@ impl AppState {
             &json,
             Some(&self.app_data_dir),
         )
-        .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))
+        .map_err(|e| format!("无法安全写入系统钥匙串: {e}"))?;
+        self.invalidate_entitlement_cache();
+        Ok(())
     }
 
     pub fn clear_fwpt_account_session(&self) {
         keyring_delete_secret(KEYRING_FWPT_ACCOUNT_SESSION, Some(&self.app_data_dir));
         keyring_delete_secret(KEYRING_ACCOUNT_SYNC_META, Some(&self.app_data_dir));
+        self.invalidate_entitlement_cache();
     }
 
     /// Cancels any previous pending FWPT browser login listener and returns a fresh cancellation notifier.
@@ -2540,12 +2636,14 @@ impl AppState {
         }
         if let Ok(json) = serde_json::to_string(meta) {
             let _ = keyring_set_secret(KEYRING_ACCOUNT_SYNC_META, &json, Some(&self.app_data_dir));
+            self.invalidate_entitlement_cache();
         }
     }
 
     pub fn deactivate_license(&self) -> EntitlementStatus {
         keyring_delete_secret(KEYRING_LICENSE_TOKEN, Some(&self.app_data_dir));
         keyring_delete_secret(KEYRING_ONLINE_LICENSE_CODE, Some(&self.app_data_dir));
+        self.invalidate_entitlement_cache();
         self.resolve_entitlement_status()
     }
 
@@ -2756,14 +2854,179 @@ impl AppState {
     }
 }
 
+/// Verifies that a license/account API endpoint belongs to an official HTTPS `fwpt.cn` origin
+/// (with local loopback permitted solely in debug/test builds), preventing OneID Bearer token
+/// exfiltration or remote license revocation via tampered settings.
+pub fn is_trusted_fwpt_license_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if parsed.scheme() == "https" && (host == "fwpt.cn" || host.ends_with(".fwpt.cn")) {
+        return true;
+    }
+    cfg!(any(debug_assertions, test))
+        && parsed.scheme() == "http"
+        && matches!(host.as_str(), "127.0.0.1" | "localhost")
+}
+
+/// Validates a frontend-supplied export target path against an extension allowlist and blocks
+/// writes into PinShot's own `app_data_dir`, executable directory, UNC shares, or OS startup/SSH folders.
+pub fn validate_export_target_path(
+    raw_path: &str,
+    allowed_exts: &[&str],
+    app_data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("导出文件路径不能为空或包含非法字符".to_string());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("出于安全考虑，不允许直接写入网络共享 UNC 路径".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("导出路径不允许包含上级目录跳转 (`..`)".to_string());
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|allowed| *allowed == ext) {
+        return Err(format!(
+            "不支持的导出文件扩展名 `.{ext}`，允许类型：{}",
+            allowed_exts.join(", ")
+        ));
+    }
+
+    let norm_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+    for forbidden in [
+        "/.ssh/",
+        "/start menu/programs/startup/",
+        "/launchagents/",
+        "/launchdaemons/",
+        "/.bashrc",
+        "/.zshrc",
+        "/.profile",
+        "/authorized_keys",
+    ] {
+        if norm_lower.contains(forbidden) {
+            return Err("出于安全考虑，禁止写入系统启动项或敏感配置目录".to_string());
+        }
+    }
+
+    let resolve_logical_canon = |target: &Path| -> Option<PathBuf> {
+        if let Ok(c) = fs::canonicalize(target) {
+            return Some(c);
+        }
+        let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = Some(target);
+        while let Some(p) = cur {
+            if let Ok(canon_p) = fs::canonicalize(p) {
+                let mut full = canon_p;
+                for part in suffix_parts.into_iter().rev() {
+                    full.push(part);
+                }
+                return Some(full);
+            }
+            if let Some(name) = p.file_name() {
+                suffix_parts.push(name.to_os_string());
+            }
+            cur = p.parent();
+        }
+        None
+    };
+
+    if let (Ok(canon_app_data), Some(resolved_target)) =
+        (fs::canonicalize(app_data_dir), resolve_logical_canon(&path))
+    {
+        if let Ok(rel) = resolved_target.strip_prefix(&canon_app_data) {
+            // Allow user-visible media subfolders (`images/`, `videos/`, `recordings/`, `captures/`)
+            // even before the subfolder exists on disk, while strictly blocking PinShot's root
+            // config/keyring files and native plugin directories (`ocr_models/`, `plugins/`, `whisper/`).
+            let first_sub = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .map(str::to_ascii_lowercase);
+            let is_user_media_subfolder = matches!(
+                first_sub.as_deref(),
+                Some("images" | "videos" | "recordings" | "captures")
+            );
+            if !is_user_media_subfolder {
+                return Err("禁止覆盖写入 PinShot 内部应用数据目录".to_string());
+            }
+        }
+    }
+    if let Ok(exe_dir) = std::env::current_exe().and_then(|p| {
+        p.parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no exe dir"))
+    }) {
+        if let (Ok(canon_exe_dir), Some(resolved_target)) =
+            (fs::canonicalize(&exe_dir), resolve_logical_canon(&path))
+        {
+            if resolved_target.parent() == Some(canon_exe_dir.as_path()) {
+                return Err("禁止覆盖写入程序安装目录".to_string());
+            }
+        }
+    }
+
+    Ok(path)
+}
+
 /// Sanitizes panic/error text before persisting locally so no file paths, emails, or tokens leak.
 pub fn sanitize_crash_text(raw: &str) -> String {
     let mut cleaned = raw.replace(['\r', '\n'], " | ");
-    for prefix in ["PINSHOT1.", "PS-", "FWP-", "FWPT-", "Bearer ", "ghp_", "sk-", "eyJ"] {
+    for prefix in [
+        "PINSHOT1.",
+        "PS-",
+        "FWP-",
+        "FWPT-",
+        "Bearer ",
+        "Basic ",
+        "DeepL-Auth-Key ",
+        "X-Emby-Token",
+        "AKIA",
+        "ghp_",
+        "github_pat_",
+        "sk-",
+        "eyJ",
+        "api_key=",
+        "access_token=",
+        "refresh_token=",
+    ] {
         while let Some(pos) = cleaned.find(prefix) {
-            let end = cleaned[pos..]
-                .find(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '"' || c == '\'')
-                .map(|rel| pos + rel)
+            let mut value_start = pos + prefix.len();
+            if prefix.ends_with(' ')
+                || prefix.ends_with('=')
+                || prefix == "X-Emby-Token"
+            {
+                while let Some(ch) = cleaned[value_start..].chars().next() {
+                    if ch == ' ' || ch == '\t' || ch == ':' || ch == '=' {
+                        value_start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let end = cleaned[value_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || c == ',' || c == '|' || c == '"' || c == '\'' || c == '&'
+                })
+                .map(|rel| value_start + rel)
                 .unwrap_or(cleaned.len());
             cleaned.replace_range(pos..end, "<redacted>");
         }
@@ -3332,6 +3595,87 @@ mod tests {
             .resolve_existing_clipboard_image_path(&fake_other_pc_path)
             .expect("must resolve via filename fallback");
         assert!(resolved.is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn security_helpers_guard_origins_exports_crash_logs_and_sensitive_clipboard() {
+        assert!(is_trusted_fwpt_license_origin("https://fwpt.cn"));
+        assert!(is_trusted_fwpt_license_origin("https://auth.fwpt.cn/api"));
+        assert!(!is_trusted_fwpt_license_origin("https://evil.example.com"));
+        assert!(!is_trusted_fwpt_license_origin("https://fwpt.cn.evil.com"));
+        assert!(!is_trusted_fwpt_license_origin("http://fwpt.cn"));
+        assert!(!is_trusted_fwpt_license_origin("https://user@fwpt.cn"));
+
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_state_sec_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let app_data = base.join("appdata");
+        let storage_root = base.join("storage");
+        let state =
+            AppState::initialize_with_storage_root(app_data.clone(), storage_root.clone(), true);
+
+        // Export target path validation
+        let good_export = base.join("notes.txt");
+        assert!(validate_export_target_path(
+            &good_export.to_string_lossy(),
+            &["txt", "md"],
+            &app_data,
+        )
+        .is_ok());
+        assert!(validate_export_target_path(
+            &base.join("payload.exe").to_string_lossy(),
+            &["txt", "md"],
+            &app_data,
+        )
+        .is_err());
+        assert!(validate_export_target_path(
+            r"\\attacker\share\out.txt",
+            &["txt"],
+            &app_data,
+        )
+        .is_err());
+        assert!(validate_export_target_path(
+            &app_data.join("settings.json").to_string_lossy(),
+            &["json"],
+            &app_data,
+        )
+        .is_err());
+        assert!(validate_export_target_path(
+            &app_data
+                .join("videos")
+                .join("demo.pinshot-video.json")
+                .to_string_lossy(),
+            &["json"],
+            &app_data,
+        )
+        .is_ok());
+
+        // Crash log redaction
+        let sanitized = sanitize_crash_text(
+            "Authorization: Bearer abc.def.ghi Basic dXNlcjpwYXNz X-Emby-Token: tok123 api_key=mysecret AKIA1234567890ABCD",
+        );
+        assert!(!sanitized.contains("abc.def.ghi"));
+        assert!(!sanitized.contains("dXNlcjpwYXNz"));
+        assert!(!sanitized.contains("tok123"));
+        assert!(!sanitized.contains("mysecret"));
+        assert!(!sanitized.contains("AKIA1234567890ABCD"));
+
+        // Sensitive clipboard entries stay RAM-only and are never written to clipboard.json
+        let sensitive_text = "sk-proj-supersecretkey1234567890abcdef";
+        let _ = state.ingest_clipboard_text_with_source(
+            sensitive_text.to_string(),
+            String::new(),
+            false,
+            "Terminal".to_string(),
+            "shell".to_string(),
+        );
+        state.flush_pending_persistence();
+        let persisted = fs::read_to_string(state.effective_clipboard_dir().join("clipboard.json"))
+            .unwrap_or_default();
+        assert!(!persisted.contains(sensitive_text));
 
         let _ = fs::remove_dir_all(&base);
     }

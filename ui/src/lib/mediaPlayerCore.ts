@@ -388,16 +388,35 @@ export function sanitizeCssFontFamily(raw: string): string {
   return clean || 'ExternalSubFont';
 }
 
+const loadedExternalFontKeys = new Set<string>();
+
+function isSafeLoopbackFontUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
 /** Dynamically registers an external `.ttf/.otf/.woff2` font file into browser `document.fonts`. */
 export async function loadExternalFontFace(familyName: string, fontUrl: string): Promise<boolean> {
   if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !fontUrl) {
     return false;
   }
+  if (!isSafeLoopbackFontUrl(fontUrl)) {
+    return false;
+  }
   try {
     const safeFamily = sanitizeCssFontFamily(familyName);
+    const cacheKey = `${safeFamily}::${fontUrl}`;
+    if (loadedExternalFontKeys.has(cacheKey)) {
+      return true;
+    }
     const face = new FontFace(safeFamily, `url("${encodeURI(fontUrl)}")`);
     const loaded = await face.load();
     document.fonts.add(loaded);
+    loadedExternalFontKeys.add(cacheKey);
     return true;
   } catch {
     return false;

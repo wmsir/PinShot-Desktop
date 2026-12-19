@@ -11,7 +11,7 @@
  *   4. Fallback `'en'`
  */
 import { writable, get } from 'svelte/store';
-import { broadcastLocaleChanged, getInitialLocale } from '../api';
+import { broadcastLocaleChanged, getInitialLocale, syncAppLocale } from '../api';
 import { applyDomTranslation, initDomObserver, translateStringWithCompiled, compileLocaleDictionary, type CompiledLocaleDict } from './domBridge';
 
 export type LocaleCode =
@@ -217,6 +217,7 @@ export async function loadCompiledLocale(code: LocaleCode): Promise<CompiledLoca
 let activeCompiled: CompiledLocaleDict | null = null;
 let fallbackEnCompiled: CompiledLocaleDict | null = null;
 let applyToken = 0;
+let lastSyncedHostLocale: LocaleCode | null = null;
 
 export const localeStore = writable<LocaleCode>(getSavedLocale() ?? detectNavigatorLocale());
 
@@ -237,6 +238,10 @@ async function activateLocaleInternal(code: LocaleCode): Promise<void> {
   const seq = ++applyToken;
   localeStore.set(code);
   applyDocumentDirection(code);
+  if (lastSyncedHostLocale !== code) {
+    lastSyncedHostLocale = code;
+    void syncAppLocale(code);
+  }
 
   if (code === 'zh-CN') {
     activeCompiled = null;

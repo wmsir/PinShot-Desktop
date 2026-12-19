@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod fwpt_telemetry;
 pub mod media_stream_server;
+pub mod native_l10n;
 pub mod state;
 pub mod windows;
 
@@ -134,8 +135,10 @@ pub fn rebind_global_shortcuts(app: &AppHandle, state: &AppState) -> Vec<HotkeyR
 
     refresh_tray_hotkey_labels(&bindings);
     if let Ok(mut guard) = state.settings.lock() {
-        guard.hotkeys = bindings;
-        state.persist_settings(&guard);
+        if guard.hotkeys != bindings {
+            guard.hotkeys = bindings;
+            state.persist_settings(&guard);
+        }
     }
     if let Ok(mut rep_guard) = state.hotkey_reports.lock() {
         *rep_guard = reports.clone();
@@ -625,9 +628,12 @@ fn dispatch_native_recording_border_action(
     });
 }
 
-/// Tray menu items whose label shows the user's current global hotkey, refreshed on rebinding.
+/// Tray menu items whose label shows the user's current global hotkey, refreshed on rebinding
+/// or when the active UI locale changes.
 type TrayHotkeyItem = (HotkeyAction, &'static str, MenuItem<tauri::Wry>);
+type TrayStaticItem = (&'static str, MenuItem<tauri::Wry>);
 static TRAY_HOTKEY_ITEMS: std::sync::Mutex<Vec<TrayHotkeyItem>> = std::sync::Mutex::new(Vec::new());
+static TRAY_STATIC_ITEMS: std::sync::Mutex<Vec<TrayStaticItem>> = std::sync::Mutex::new(Vec::new());
 static SYSTEM_TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn tray_hotkey_item(
@@ -637,10 +643,24 @@ fn tray_hotkey_item(
     action: HotkeyAction,
     hotkeys: &[HotkeyBinding],
 ) -> Result<MenuItem<tauri::Wry>, String> {
-    let label = tray_menu_label(base, action, hotkeys, cfg!(target_os = "macos"));
+    let localized_base = native_l10n::tr(base);
+    let label = tray_menu_label(localized_base, action, hotkeys, cfg!(target_os = "macos"));
     let item = MenuItem::with_id(app, id, label, true, None::<&str>).map_err(|e| e.to_string())?;
     if let Ok(mut registry) = TRAY_HOTKEY_ITEMS.lock() {
         registry.push((action, base, item.clone()));
+    }
+    Ok(item)
+}
+
+fn tray_static_item(
+    app: &AppHandle,
+    id: &str,
+    base: &'static str,
+) -> Result<MenuItem<tauri::Wry>, String> {
+    let item = MenuItem::with_id(app, id, native_l10n::tr(base), true, None::<&str>)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut registry) = TRAY_STATIC_ITEMS.lock() {
+        registry.push((base, item.clone()));
     }
     Ok(item)
 }
@@ -652,9 +672,28 @@ fn refresh_tray_hotkey_labels(hotkeys: &[HotkeyBinding]) {
         return;
     };
     for (action, base, item) in registry.iter() {
-        let label = tray_menu_label(base, *action, hotkeys, cfg!(target_os = "macos"));
+        let localized_base = native_l10n::tr(base);
+        let label = tray_menu_label(localized_base, *action, hotkeys, cfg!(target_os = "macos"));
         let _ = item.set_text(label);
     }
+}
+
+/// Updates all native tray menu labels and the tray tooltip to match the active UI locale.
+pub fn refresh_tray_locale(app: &AppHandle) {
+    let hotkeys = app
+        .try_state::<AppState>()
+        .and_then(|st| st.settings.lock().ok().map(|s| s.hotkeys.clone()))
+        .unwrap_or_default();
+    refresh_tray_hotkey_labels(&hotkeys);
+    if let Ok(registry) = TRAY_STATIC_ITEMS.lock() {
+        for (base, item) in registry.iter() {
+            let _ = item.set_text(native_l10n::tr(base));
+        }
+    }
+    let is_recording = app
+        .try_state::<AppState>()
+        .is_some_and(|st| st.video_recorder.lock().is_ok_and(|g| g.is_some()));
+    windows::update_tray_recording_tooltip(app, is_recording);
 }
 
 fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
@@ -663,6 +702,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .and_then(|st| st.settings.lock().ok().map(|s| s.hotkeys.clone()))
         .unwrap_or_default();
     if let Ok(mut registry) = TRAY_HOTKEY_ITEMS.lock() {
+        registry.clear();
+    }
+    if let Ok(mut registry) = TRAY_STATIC_ITEMS.lock() {
         registry.clear();
     }
     let item_capture = tray_hotkey_item(
@@ -707,14 +749,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::ToggleSplitDock,
         &hotkeys,
     )?;
-    let item_split_compare = MenuItem::with_id(
-        app,
-        "tray_split_compare",
-        "双图分屏 / 卷帘对比",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let item_split_compare = tray_static_item(app, "tray_split_compare", "双图分屏 / 卷帘对比")?;
     let item_clipboard = tray_hotkey_item(
         app,
         "tray_clipboard",
@@ -736,14 +771,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::ToggleTeleprompter,
         &hotkeys,
     )?;
-    let item_camera_bubble = MenuItem::with_id(
-        app,
-        "tray_camera_bubble",
-        "摄像头画中画悬浮窗",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let item_camera_bubble = tray_static_item(app, "tray_camera_bubble", "摄像头画中画悬浮窗")?;
     let item_scroll = tray_hotkey_item(
         app,
         "tray_scroll",
@@ -758,8 +786,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::OcrCapture,
         &hotkeys,
     )?;
-    let item_sop = MenuItem::with_id(app, "tray_sop", "自动录制 SOP 手册", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_sop = tray_static_item(app, "tray_sop", "自动录制 SOP 手册")?;
     let item_record_full = tray_hotkey_item(
         app,
         "tray_record_full",
@@ -774,14 +801,8 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::RecordRegion,
         &hotkeys,
     )?;
-    let item_toggle_rec_bar = MenuItem::with_id(
-        app,
-        "tray_toggle_recorder_bar",
-        "显示/隐藏后台录屏控制栏",
-        true,
-        None::<&str>,
-    )
-    .map_err(|e| e.to_string())?;
+    let item_toggle_rec_bar =
+        tray_static_item(app, "tray_toggle_recorder_bar", "显示/隐藏后台录屏控制栏")?;
     let item_gif = tray_hotkey_item(
         app,
         "tray_gif",
@@ -803,13 +824,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         HotkeyAction::QrScan,
         &hotkeys,
     )?;
-    let item_rescue =
-        MenuItem::with_id(app, "tray_clear_ct", "解除全部鼠标穿透", true, None::<&str>)
-            .map_err(|e| e.to_string())?;
-    let item_show = MenuItem::with_id(app, "tray_show", "打开主界面", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
-    let item_quit = MenuItem::with_id(app, "tray_quit", "退出 瞬贴 PinShot", true, None::<&str>)
-        .map_err(|e| e.to_string())?;
+    let item_rescue = tray_static_item(app, "tray_clear_ct", "解除全部鼠标穿透")?;
+    let item_show = tray_static_item(app, "tray_show", "打开主界面")?;
+    let item_quit = tray_static_item(app, "tray_quit", "退出 瞬贴 PinShot")?;
 
     let menu = MenuBuilder::new(app)
         .item(&item_capture)
@@ -855,7 +872,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let builder = builder.icon(tray_icon);
 
     builder
-        .tooltip("瞬贴 PinShot")
+        .tooltip(native_l10n::tray_tooltip(false))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|handle, event| match event.id().as_ref() {
@@ -1487,7 +1504,6 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Asynchronous zero-Base64 binary frame + HTTP 206 media streaming protocol:
@@ -1505,7 +1521,7 @@ pub fn run() {
                     .status(204)
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-                    .header("Access-Control-Allow-Headers", "Range, *")
+                    .header("Access-Control-Allow-Headers", "Range, Content-Type")
                     .header(
                         "Access-Control-Expose-Headers",
                         "Content-Range, Accept-Ranges, Content-Length",
@@ -1569,12 +1585,29 @@ pub fn run() {
             app.on_menu_event(|handle, event| {
                 commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
             });
+            let start_minimized = consented
+                && tray_ready
+                && std::env::args().any(|arg| arg == "--minimized");
             windows::configure_main_window_dwm(app.handle());
-            let _ = windows::prewarm_overlay_window(app.handle());
-            // Pre-warm ONLY the latency-critical capture overlay + recorder bar off the UI thread.
-            // Recording border uses a ~16 KB native Win32 hollow HWND (0 WebView2 processes), while
-            // secondary HUDs (toast, scroll-hud, gif-bar) initialize lazily on first use, saving
-            // ~150-220 MB of idle WebView2 RAM and eliminating background startup CPU spikes.
+            windows::configure_main_window_startup(app.handle(), start_minimized);
+            // Defer FFmpeg SHA-256 verification off the synchronous setup thread so cold start
+            // never hashes a ~100 MB binary before first paint.
+            let ffmpeg_init_app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Some(st) = ffmpeg_init_app.try_state::<AppState>() {
+                    let bin = st.media_manager.verified_ffmpeg_binary();
+                    st.media_stream_server.update_ffmpeg_binary(bin);
+                }
+            });
+            // Pre-warm ONLY the latency-critical capture overlay + recorder bar asynchronously
+            // after main finishes its first paint, avoiding two WebView2 processes competing for
+            // CPU/disk on frame 0 (if capture is triggered earlier, `show_overlay_for_display`
+            // builds the overlay immediately on demand).
+            let prewarm_overlay_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                let _ = windows::prewarm_overlay_window(&prewarm_overlay_handle);
+            });
             let prewarm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
@@ -1591,8 +1624,13 @@ pub fn run() {
             spawn_deferred_orphan_prune(app.handle().clone());
 
             if consented {
+                let trial_app = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(st) = trial_app.try_state::<AppState>() {
+                        let _ = st.ensure_auto_trial_if_eligible();
+                    }
+                });
                 let managed = app.state::<AppState>();
-                let _ = managed.ensure_auto_trial_if_eligible();
                 let _ = apply_registered_hotkeys(app.handle(), &managed);
                 let startup_args: Vec<String> = std::env::args().skip(1).collect();
                 if let Some(photo_path) = extract_first_photo_arg(&startup_args, None) {
@@ -1616,7 +1654,7 @@ pub fn run() {
                         )
                         .await;
                     });
-                } else if std::env::args().any(|arg| arg == "--minimized") {
+                } else if start_minimized {
                     windows::hide_main_window(app.handle());
                 }
             }
@@ -1693,11 +1731,14 @@ pub fn run() {
                     if let Some(dock_state) = updated {
                         let _ = app.emit("split-dock-updated", &dock_state);
                     }
-                } else if label == windows::WINDOW_CLIPBOARD_POPUP
-                    || label == windows::WINDOW_TELEPROMPTER
-                {
+                } else if label == windows::WINDOW_CLIPBOARD_POPUP {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if label == windows::WINDOW_TELEPROMPTER {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("teleprompter-visibility-changed", false);
+                    windows::sync_recording_border_menu_state(window.app_handle(), None);
                 } else if label == windows::WINDOW_CAMERA_BUBBLE {
                     api.prevent_close();
                     let _ = window.hide();
@@ -2131,6 +2172,7 @@ pub fn run() {
             commands::license::delete_fwpt_account_direct,
             // Settings, Hotkeys, Autostart, Privacy, Permissions & Diagnostics
             commands::settings::get_initial_locale,
+            commands::settings::sync_app_locale,
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
             commands::settings::update_hotkey_binding,
@@ -2150,6 +2192,7 @@ pub fn run() {
             commands::settings::build_support_diagnostics,
             commands::settings::copy_support_diagnostics,
             commands::settings::show_main_window,
+            commands::settings::notify_window_ready,
             commands::settings::exit_application,
             commands::settings::check_for_updates,
             commands::settings::install_app_update,

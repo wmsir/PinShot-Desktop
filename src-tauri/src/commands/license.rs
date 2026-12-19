@@ -344,7 +344,7 @@ fn extract_auth_code_from_redirect_url(
         return Err(format!("FWPT 账号登录失败: {desc}"));
     }
     let state = params.get("state").map(String::as_str).unwrap_or("");
-    if state != expected_state {
+    if !constant_time_eq_str(state, expected_state) {
         return Err("登录状态校验失败，请重试".to_string());
     }
     let code = params
@@ -355,9 +355,59 @@ fn extract_auth_code_from_redirect_url(
     Ok(code)
 }
 
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_http_host_header(raw_http: &str) -> Option<String> {
+    for line in raw_http.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let same_origin_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.stop();
+        }
+        let next = attempt.url();
+        if next.scheme() != "https"
+            && !(cfg!(any(debug_assertions, test))
+                && next.scheme() == "http"
+                && matches!(next.host_str(), Some("127.0.0.1") | Some("localhost")))
+        {
+            return attempt.stop();
+        }
+        if let Some(prev) = attempt.previous().last() {
+            let same_origin = prev.scheme() == next.scheme()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default();
+            if !same_origin {
+                return attempt.stop();
+            }
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(same_origin_policy)
         .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
@@ -510,6 +560,7 @@ async fn wait_for_loopback_auth_code(
     expected_state: &str,
     cancel: Arc<tokio::sync::Notify>,
 ) -> Result<String, String> {
+    let expected_port = listener.local_addr().ok().map(|a| a.port());
     let deadline = Instant::now() + Duration::from_secs(PKCE_CALLBACK_TIMEOUT_SECS);
     loop {
         let now = Instant::now();
@@ -539,6 +590,19 @@ async fn wait_for_loopback_auth_code(
         };
 
         let req_text = String::from_utf8_lossy(&buf[..n]);
+        if let Some(port) = expected_port {
+            let expected_ip = format!("127.0.0.1:{port}");
+            let expected_local = format!("localhost:{port}");
+            let host_ok = parse_http_host_header(&req_text).is_some_and(|h| {
+                h.eq_ignore_ascii_case(&expected_ip) || h.eq_ignore_ascii_case(&expected_local)
+            });
+            if !host_ok {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+                continue;
+            }
+        }
         let Some(target) = parse_http_request_target(&req_text) else {
             let _ = socket
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
@@ -565,7 +629,7 @@ async fn wait_for_loopback_auth_code(
         }
 
         let got_state = params.get("state").map(String::as_str).unwrap_or("");
-        if got_state != expected_state {
+        if !constant_time_eq_str(got_state, expected_state) {
             let html = callback_result_html(
                 "安全校验失败",
                 "登录安全校验未通过，请回到瞬贴 PinShot 重新发起登录。",
@@ -1345,9 +1409,15 @@ pub async fn poll_in_app_order_status(
 #[tauri::command]
 pub async fn get_device_request_code(app: AppHandle) -> Result<String, String> {
     let app_bg = app.clone();
-    tauri::async_runtime::spawn_blocking(move || app_bg.state::<AppState>().get_or_init_device_id())
-        .await
-        .map_err(|e| format!("获取本机识别码异常: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        if !st.is_privacy_consent_accepted() {
+            return Err("请先同意隐私声明后再获取本机设备识别码".to_string());
+        }
+        Ok(st.get_or_init_device_id())
+    })
+    .await
+    .map_err(|e| format!("获取本机识别码异常: {e}"))?
 }
 
 /// Unbinds the current device from the online license server (best-effort) and clears

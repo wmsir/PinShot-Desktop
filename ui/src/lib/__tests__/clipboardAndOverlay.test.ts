@@ -148,7 +148,7 @@ describe('v1.4.1 1:1 HiDPI crisp preview, filled shapes, upgraded pins & clipboa
     expect(libRs).toContain('SYSTEM_TRAY_READY');
 
     const appSrc = readFileSync(resolve(__dirname, '../../App.svelte'), 'utf8');
-    expect(appSrc).toContain("activeView === 'clipboard'");
+    expect(appSrc).toMatch(/activeView === 'clipboard'|clipboard:\s*\(\)\s*=>\s*import\(['"]\.\/views\/ClipboardPopupView\.svelte['"]\)/);
     expect(appSrc).toContain('ClipboardPopupView');
 
     const dashSrc = readFileSync(resolve(__dirname, '../../views/DashboardView.svelte'), 'utf8');
