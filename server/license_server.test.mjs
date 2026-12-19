@@ -2976,3 +2976,85 @@ test('FWPT Unified Suite Pass (FWP- / FWPT-): account claim-code, anti-hijack, a
     await srv.close();
   }
 });
+
+test('Super-Admin order edit & delete endpoints validate updates and guard paid orders', async () => {
+  const srv = await startTestServer();
+  const adminHeaders = { 'X-Admin-Token': ADMIN_TOKEN };
+  try {
+    // 1. Create a pending guest order
+    const created = await srv.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'pro_lifetime',
+      payChannel: 'wechat',
+      contactEmail: 'guest@example.com',
+    });
+    assert.equal(created.status, 201);
+    const orderId = created.json.order.orderId;
+
+    // 2. Edit pending order metadata, amount, channel, status, and note
+    const upd = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/orders/update',
+      {
+        orderId,
+        planName: '专业版 · 渠道特惠买断',
+        amountYuan: 25.5,
+        payChannel: 'alipay',
+        contactEmailMasked: 'vip@example.com',
+        accountNameMasked: '王先生',
+        externalTxnId: 'ALI-20261219-001',
+        adminNote: '客服核对后调整金额',
+      },
+      adminHeaders
+    );
+    assert.equal(upd.status, 200);
+    assert.equal(upd.json.ok, true);
+    assert.equal(upd.json.order.planName, '专业版 · 渠道特惠买断');
+    assert.equal(upd.json.order.amountFen, 2550);
+    assert.equal(upd.json.order.amountYuan, 25.5);
+    assert.equal(upd.json.order.payChannel, 'alipay');
+    assert.equal(upd.json.order.contactEmailMasked, 'vip@example.com');
+    assert.equal(upd.json.order.adminNote, '客服核对后调整金额');
+
+    // 3. Reject marking pending order as paid via raw edit (must use confirm)
+    const badPaid = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/orders/update',
+      { orderId, status: 'paid' },
+      adminHeaders
+    );
+    assert.equal(badPaid.status, 400);
+    assert.equal(badPaid.json.errorCode, 'USE_CONFIRM_ORDER');
+
+    // 4. Delete pending order succeeds cleanly
+    const delPending = await srv.requestJson('POST', '/api/v1/admin/orders/delete', { orderId }, adminHeaders);
+    assert.equal(delPending.status, 200);
+    assert.equal(delPending.json.deleted, true);
+
+    const listAfterDel = await srv.requestJson('GET', '/api/v1/admin/orders', undefined, adminHeaders);
+    assert.equal(listAfterDel.json.orders.some((o) => o.orderId === orderId), false);
+
+    // 5. Paid order with license is protected from accidental delete unless force=true
+    const created2 = await srv.requestJson('POST', '/api/v1/orders/create', {
+      planId: 'pro_lifetime',
+      payChannel: 'wechat',
+    });
+    const orderId2 = created2.json.order.orderId;
+    const conf = await srv.requestJson('POST', '/api/v1/orders/confirm', { orderId: orderId2 }, adminHeaders);
+    assert.equal(conf.status, 200);
+
+    const delGuard = await srv.requestJson('POST', '/api/v1/admin/orders/delete', { orderId: orderId2 }, adminHeaders);
+    assert.equal(delGuard.status, 409);
+    assert.equal(delGuard.json.errorCode, 'ORDER_PAID_HAS_LICENSE');
+
+    const delForce = await srv.requestJson(
+      'POST',
+      '/api/v1/admin/orders/delete',
+      { orderId: orderId2, force: true },
+      adminHeaders
+    );
+    assert.equal(delForce.status, 200);
+    assert.equal(delForce.json.deleted, true);
+  } finally {
+    await srv.close();
+  }
+});

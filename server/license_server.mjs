@@ -1199,13 +1199,14 @@ export class LicenseLedgerStore {
         amountFen: Math.max(0, Math.trunc(Number(ord.amountFen || 0))),
         amountYuan: Number(ord.amountYuan || 0),
         currency: String(ord.currency || 'CNY'),
-        payChannel: ord.payChannel === 'alipay' ? 'alipay' : 'wechat',
+        payChannel: ['wechat', 'alipay', 'manual'].includes(ord.payChannel) ? ord.payChannel : 'wechat',
         status: ['pending', 'paid', 'refunded', 'cancelled'].includes(ord.status) ? ord.status : 'pending',
         createdAt: Number(ord.createdAt || 0),
         expiresAt: Number(ord.expiresAt || 0),
         paidAt: Number(ord.paidAt || 0),
         refundedAt: Number(ord.refundedAt || 0),
         externalTxnIdMasked: String(ord.externalTxnIdMasked || ''),
+        adminNote: String(ord.adminNote || '').trim().slice(0, 240),
         licenseId: String(ord.licenseId || ''),
         codeMasked: String(ord.codeMasked || ''),
         upgradedToLifetime: Boolean(ord.upgradedToLifetime),
@@ -1418,6 +1419,23 @@ export class LicenseLedgerStore {
     this.setOrder(order);
     this.saveAtomic();
     return order;
+  }
+
+  deleteOrder(orderId) {
+    const id = String(orderId || '').trim();
+    if (!id) return null;
+    const existing = this.orders.get(id);
+    if (!existing) return null;
+    this.orders.delete(id);
+    if (existing.accountId) {
+      const set = this.ordersByAccount.get(existing.accountId);
+      if (set) {
+        set.delete(id);
+        if (set.size === 0) this.ordersByAccount.delete(existing.accountId);
+      }
+    }
+    this.saveAtomic();
+    return existing;
   }
 }
 
@@ -2431,7 +2449,10 @@ export function createLicenseServer(options = {}) {
     '/api/v1/admin/licenses/rotate-code',
     '/api/v1/admin/licenses/rotate-legacy-all',
     '/api/v1/admin/licenses/update-customer',
+    '/api/v1/admin/licenses/update',
     '/api/v1/admin/orders',
+    '/api/v1/admin/orders/update',
+    '/api/v1/admin/orders/delete',
     '/api/v1/admin/devices/unbind',
     '/api/v1/orders/confirm',
     '/api/v1/license/issue',
@@ -2851,6 +2872,7 @@ export function createLicenseServer(options = {}) {
               ord.licenseCode,
               ord.codeMasked,
               ord.externalTxnId,
+              ord.adminNote,
             ];
             const matched = fields.some((val) => String(val || '').toLowerCase().includes(q));
             if (!matched) return false;
@@ -2969,6 +2991,9 @@ export function createLicenseServer(options = {}) {
       '/api/v1/admin/licenses/rotate-code',
       '/api/v1/admin/licenses/rotate-legacy-all',
       '/api/v1/admin/licenses/update-customer',
+      '/api/v1/admin/licenses/update',
+      '/api/v1/admin/orders/update',
+      '/api/v1/admin/orders/delete',
       '/api/v1/orders/create',
       '/api/v1/orders/confirm',
       '/api/v1/webhooks/payment',
@@ -3402,6 +3427,167 @@ export function createLicenseServer(options = {}) {
             ok: true,
             licenseId: record.licenseId,
             license: summarizeLicenseForAdmin(record, nowMs, { licenseCode: resolveAdminLicenseCode(record) }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/orders/update (Super-Admin — edit order metadata/plan/amount/status/note)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/orders/update') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const orderId = String(body.orderId || '').trim();
+      if (!orderId) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'orderId 为必填项' });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const nowMs = nowFn();
+        const order = store.getOrderById(orderId);
+        if (!order) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'ORDER_NOT_FOUND', error: '未找到对应的订单记录' } };
+        }
+        if (body.planId !== undefined) {
+          const nextPlanId = String(body.planId || '').trim().slice(0, 64);
+          if (nextPlanId) {
+            order.planId = nextPlanId;
+            const matchedPlan = COMMERCIAL_PLANS.find((p) => p.planId === nextPlanId);
+            if (matchedPlan) {
+              if (body.planName === undefined) order.planName = matchedPlan.name;
+              order.productId = matchedPlan.productId || order.productId;
+              order.tier = matchedPlan.tier || order.tier;
+              order.planScope = matchedPlan.planScope || order.planScope;
+              order.maxDevices = matchedPlan.maxDevices || order.maxDevices;
+              order.durationDays = Number(matchedPlan.durationDays || 0);
+              order.durationYears = Number(matchedPlan.durationYears || 0);
+            }
+          }
+        }
+        if (body.planName !== undefined) {
+          const nextPlanName = String(body.planName || '').trim().slice(0, 80);
+          if (nextPlanName) order.planName = nextPlanName;
+        }
+        if (body.amountFen !== undefined && body.amountFen !== null && String(body.amountFen).trim() !== '') {
+          const fen = Number(body.amountFen);
+          if (!Number.isFinite(fen) || fen < 0 || fen > 100_000_000) {
+            return { statusCode: 400, body: { ok: false, errorCode: 'INVALID_AMOUNT', error: '订单金额(分)格式无效' } };
+          }
+          order.amountFen = Math.round(fen);
+          order.amountYuan = Number((order.amountFen / 100).toFixed(2));
+        } else if (body.amountYuan !== undefined && body.amountYuan !== null && String(body.amountYuan).trim() !== '') {
+          const yuan = Number(body.amountYuan);
+          if (!Number.isFinite(yuan) || yuan < 0 || yuan > 1_000_000) {
+            return { statusCode: 400, body: { ok: false, errorCode: 'INVALID_AMOUNT', error: '订单金额(元)格式无效' } };
+          }
+          order.amountFen = Math.round(yuan * 100);
+          order.amountYuan = Number((order.amountFen / 100).toFixed(2));
+        }
+        if (body.payChannel !== undefined && String(body.payChannel).trim() !== '') {
+          const ch = String(body.payChannel).trim().toLowerCase();
+          if (!['wechat', 'alipay', 'manual'].includes(ch)) {
+            return { statusCode: 400, body: { ok: false, errorCode: 'INVALID_PAY_CHANNEL', error: '支付渠道仅支持 wechat / alipay / manual' } };
+          }
+          order.payChannel = ch;
+        }
+        if (body.accountId !== undefined) {
+          order.accountId = String(body.accountId || '').trim().slice(0, 80);
+          order.isGuest = !order.accountId;
+        }
+        if (body.accountNameMasked !== undefined) {
+          order.accountNameMasked = String(body.accountNameMasked || '').trim().slice(0, 80);
+        } else if (body.accountName !== undefined) {
+          order.accountNameMasked = String(body.accountName || '').trim().slice(0, 80);
+        }
+        if (body.contactEmailMasked !== undefined) {
+          order.contactEmailMasked = String(body.contactEmailMasked || '').trim().slice(0, 120);
+        } else if (body.contactEmail !== undefined) {
+          order.contactEmailMasked = String(body.contactEmail || '').trim().slice(0, 120);
+        }
+        if (body.externalTxnId !== undefined) {
+          order.externalTxnIdMasked = String(body.externalTxnId || '').trim().slice(0, 80);
+        } else if (body.externalTxnIdMasked !== undefined) {
+          order.externalTxnIdMasked = String(body.externalTxnIdMasked || '').trim().slice(0, 80);
+        }
+        if (body.adminNote !== undefined) {
+          order.adminNote = String(body.adminNote || '').trim().slice(0, 240);
+        } else if (body.note !== undefined) {
+          order.adminNote = String(body.note || '').trim().slice(0, 240);
+        }
+        if (body.status !== undefined && String(body.status).trim() !== '') {
+          const nextStatus = String(body.status).trim().toLowerCase();
+          if (!['pending', 'paid', 'refunded', 'cancelled'].includes(nextStatus)) {
+            return { statusCode: 400, body: { ok: false, errorCode: 'INVALID_ORDER_STATUS', error: '订单状态无效' } };
+          }
+          if (order.status === 'pending' && nextStatus === 'paid') {
+            return {
+              statusCode: 400,
+              body: {
+                ok: false,
+                errorCode: 'USE_CONFIRM_ORDER',
+                error: '将待确认订单标记为已支付请使用「确认收款并发码」，以自动签发激活码',
+              },
+            };
+          }
+          order.status = nextStatus;
+        }
+        order.updatedAt = nowMs;
+        store.upsertOrder(order);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            orderId: order.orderId,
+            order: sanitizeOrderForResponse(order, {
+              includeLicenseCode: true,
+              extra: {
+                isGuest: !order.accountId,
+                issuedLicenseId: order.licenseId || '',
+                externalTxnId: order.externalTxnIdMasked || '',
+              },
+            }),
+          },
+        };
+      });
+      sendJson(req, res, result.statusCode, result.body);
+      return;
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /api/v1/admin/orders/delete (Super-Admin — delete order record safely)
+    // ------------------------------------------------------------------------
+    if (pathname === '/api/v1/admin/orders/delete') {
+      if (!(await requireAdminAuth(req, res))) return;
+      const orderId = String(body.orderId || '').trim();
+      const force = body.force === true;
+      if (!orderId) {
+        sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: 'orderId 为必填项' });
+        return;
+      }
+      const result = await serializeMutation(() => {
+        const order = store.getOrderById(orderId);
+        if (!order) {
+          return { statusCode: 404, body: { ok: false, errorCode: 'ORDER_NOT_FOUND', error: '未找到对应的订单记录' } };
+        }
+        if (order.status === 'paid' && order.licenseId && !force) {
+          return {
+            statusCode: 409,
+            body: {
+              ok: false,
+              errorCode: 'ORDER_PAID_HAS_LICENSE',
+              error: '该订单已支付并关联授权，请先退款并吊销，或勾选强制删除仅清理订单记录',
+            },
+          };
+        }
+        store.deleteOrder(orderId);
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            deleted: true,
+            orderId,
           },
         };
       });
