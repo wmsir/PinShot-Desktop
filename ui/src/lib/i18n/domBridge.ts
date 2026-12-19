@@ -15,8 +15,10 @@ export interface CompiledLocalePattern {
 export interface CompiledLocaleDict {
   readonly exact: Map<string, string>;
   readonly patterns: readonly CompiledLocalePattern[];
+  readonly cache: Map<string, string | null>;
 }
 
+const MAX_LOOKUP_CACHE_SIZE = 2048;
 const HAN_RE = /[\u3400-\u9fff]/;
 const TRANSLATABLE_ATTRS = ['title', 'placeholder', 'aria-label', 'alt'] as const;
 
@@ -38,6 +40,25 @@ const SKIP_SELECTOR = [
   '.teleprompter-script',
   '.diag-pre',
   '.mono-value',
+  '.row-text',
+  '.row-note',
+  '.tag-src',
+  '.cue-p',
+  '.cue-s',
+  '.sub-primary',
+  '.sub-secondary',
+  '.lyric-line',
+  '.poster-title',
+  '.vc-ctx',
+  '.vc-mean',
+  '.media-title-text',
+  '.qd-title',
+  '.bb-name',
+  '.qr-val',
+  '.qr-text',
+  '.fb-ticket-title',
+  '.fb-ticket-text',
+  '.card-title',
 ].join(',');
 
 const textOriginals = new WeakMap<Text, { orig: string; shown: string }>();
@@ -48,6 +69,7 @@ let activeDict: CompiledLocaleDict | null = null;
 let fallbackDict: CompiledLocaleDict | null = null;
 let observer: MutationObserver | null = null;
 let dialogsPatched = false;
+let originalDocumentTitle: string | null = null;
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -83,7 +105,7 @@ export function compileLocaleDictionary(raw: Record<string, string>): CompiledLo
   }
 
   patterns.sort((a, b) => b.re.source.length - a.re.source.length);
-  return { exact, patterns };
+  return { exact, patterns, cache: new Map() };
 }
 
 function lookupCompiled(
@@ -95,11 +117,15 @@ function lookupCompiled(
   if (!dict) return null;
   const hit = dict.exact.get(core);
   if (hit !== undefined) return hit;
+  if (depth === 0 && dict.cache.has(core)) {
+    return dict.cache.get(core) ?? null;
+  }
   if (depth > 1) return null;
+  let resolved: string | null = null;
   for (const pat of dict.patterns) {
     const m = core.match(pat.re);
     if (!m) continue;
-    return pat.out.replace(/\{(\d+)\}/g, (_match, nStr: string) => {
+    resolved = pat.out.replace(/\{(\d+)\}/g, (_match, nStr: string) => {
       const idx = pat.groups.indexOf(Number(nStr));
       const captured = idx >= 0 ? (m[idx + 1] ?? '') : '';
       if (HAN_RE.test(captured)) {
@@ -108,8 +134,15 @@ function lookupCompiled(
       }
       return captured;
     });
+    break;
   }
-  return null;
+  if (depth === 0) {
+    if (dict.cache.size >= MAX_LOOKUP_CACHE_SIZE) {
+      dict.cache.clear();
+    }
+    dict.cache.set(core, resolved);
+  }
+  return resolved;
 }
 
 function lookupWithFallback(
@@ -324,11 +357,21 @@ export function applyDomTranslation(
   fallbackDict = fallback;
 
   if (typeof document === 'undefined' || !document.body) return;
+  if (originalDocumentTitle === null && document.title) {
+    originalDocumentTitle = document.title;
+  }
   restoreOriginals(document.body);
-  if (langCode !== 'zh-CN' && primary) {
+  if (langCode === 'zh-CN' || !primary) {
+    if (originalDocumentTitle !== null && document.title !== originalDocumentTitle) {
+      document.title = originalDocumentTitle;
+    }
+  } else {
     walkAndTranslate(document.body);
-    if (document.title && HAN_RE.test(document.title)) {
-      document.title = translateStringWithCompiled(document.title, primary, fallback);
+    const baseTitle = originalDocumentTitle ?? document.title;
+    if (baseTitle && HAN_RE.test(baseTitle)) {
+      document.title = translateStringWithCompiled(baseTitle, primary, fallback);
     }
   }
+  // Discard synthetic mutation records caused by our own bulk translation pass.
+  observer?.takeRecords();
 }

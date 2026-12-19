@@ -175,9 +175,17 @@ pub fn create_and_open_pin(
         card_text,
     };
 
-    windows::open_pin_window(app, &meta)?;
+    // Register metadata BEFORE opening the WebView so the newly mounted pin window never races
+    // `get_pin_meta`, and roll back both metadata and pinned frame if window creation fails.
     if let Ok(mut pins) = state.pins.lock() {
         pins.push(meta.clone());
+    }
+    if let Err(err) = windows::open_pin_window(app, &meta) {
+        if let Ok(mut pins) = state.pins.lock() {
+            pins.retain(|p| p.pin_id != meta.pin_id);
+        }
+        let _ = state.release_frame_if_unreferenced(&meta.frame_id);
+        return Err(err);
     }
     let _ = app.emit("pins-updated", true);
     Ok(meta)
@@ -238,10 +246,11 @@ pub fn replace_existing_pin_frame(
             .pins
             .lock()
             .map_err(|_| "pins lock poisoned".to_string())?;
-        let meta = pins
-            .iter_mut()
-            .find(|p| p.pin_id == pin_id)
-            .ok_or_else(|| "原置顶贴图已关闭，请重新贴图".to_string())?;
+        let Some(meta) = pins.iter_mut().find(|p| p.pin_id == pin_id) else {
+            drop(pins);
+            let _ = state.release_frame_if_unreferenced(&new_frame_id);
+            return Err("原置顶贴图已关闭，请重新贴图".to_string());
+        };
         let old_id = std::mem::replace(&mut meta.frame_id, new_frame_id);
         meta.original_width = new_w;
         meta.original_height = new_h;
@@ -448,6 +457,26 @@ pub async fn update_pin_transform(
     thumbnail_mode: Option<bool>,
     locked: Option<bool>,
 ) -> Result<PinWindowMeta, String> {
+    // Query the OS window position OUTSIDE `state.pins` mutex to avoid cross-thread UI-pump
+    // AB-BA deadlocks with `WindowEvent::Destroyed` on the main thread.
+    let (window_label, pre_was_compact) = {
+        let pins = state
+            .pins
+            .lock()
+            .map_err(|_| "pins lock poisoned".to_string())?;
+        let meta = pins
+            .iter()
+            .find(|p| p.pin_id == pin_id)
+            .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
+        (meta.window_label.clone(), meta.collapsed || meta.thumbnail_mode)
+    };
+    let live_outer_pos = if !pre_was_compact {
+        app.get_webview_window(&window_label)
+            .and_then(|win| win.outer_position().ok())
+    } else {
+        None
+    };
+
     let (was_compact, mut updated) = {
         let mut pins = state
             .pins
@@ -459,11 +488,9 @@ pub async fn update_pin_transform(
             .ok_or_else(|| "未找到目标贴图窗口".to_string())?;
         let was_compact = meta.collapsed || meta.thumbnail_mode;
         if !was_compact {
-            if let Some(win) = app.get_webview_window(&meta.window_label) {
-                if let Ok(pos) = win.outer_position() {
-                    meta.x = pos.x;
-                    meta.y = pos.y;
-                }
+            if let Some(pos) = live_outer_pos {
+                meta.x = pos.x;
+                meta.y = pos.y;
             }
         }
 
@@ -1269,16 +1296,45 @@ pub async fn toggle_pin_group_visibility(
     .await
     .map_err(|e| format!("切换分组可见性线程异常: {e}"))??;
 
-    if next_visible {
-        if let Ok(mut h) = state.all_pins_hidden.lock() {
-            *h = false;
-        }
-    }
+    let cleared_global_hide = if next_visible {
+        state
+            .all_pins_hidden
+            .lock()
+            .map(|mut h| {
+                let prev = *h;
+                *h = false;
+                prev
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
+    let visible_group_ids: std::collections::HashSet<String> = state
+        .pin_groups
+        .lock()
+        .map(|groups| {
+            groups
+                .iter()
+                .filter(|g| g.visible)
+                .map(|g| g.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let pins = state.pins.lock().map(|p| p.clone()).unwrap_or_default();
-    for meta in pins.iter().filter(|p| p.group_id == group_id) {
+    for meta in &pins {
+        let should_update = meta.group_id == group_id
+            || (cleared_global_hide && visible_group_ids.contains(&meta.group_id));
+        if !should_update {
+            continue;
+        }
+        let target_vis = if meta.group_id == group_id {
+            next_visible
+        } else {
+            true
+        };
         if let Some(win) = app.get_webview_window(&meta.window_label) {
-            if next_visible {
+            if target_vis {
                 windows::show_pin_window_if_allowed(&app, &win, &meta.window_label);
             } else {
                 let _ = win.hide();

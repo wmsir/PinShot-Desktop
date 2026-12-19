@@ -4414,6 +4414,55 @@ mod windows_impl {
         30
     }
 
+    struct PartialMp4Cleanup<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+
+    impl Drop for PartialMp4Cleanup<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+
+    /// Writes zeroed 48kHz stereo PCM silence chunks when an input audio sample's mapped
+    /// presentation timestamp jumps ahead of `audio_cursor_hns` (e.g. silent desktop spans or
+    /// initial muted-mic gaps), preserving exact A/V sync across trim and studio exports.
+    unsafe fn pad_pcm_silence_gap(
+        writer: &IMFSinkWriter,
+        stream_index: u32,
+        mut cursor_hns: i64,
+        target_pts_hns: i64,
+    ) -> i64 {
+        const SILENCE_GAP_THRESHOLD_HNS: i64 = 250_000; // 25 ms
+        const CHUNK_FRAMES: usize = (AUDIO_SAMPLE_RATE as usize) / 5; // 200 ms
+        let gap_hns = target_pts_hns.saturating_sub(cursor_hns);
+        if gap_hns <= SILENCE_GAP_THRESHOLD_HNS {
+            return cursor_hns;
+        }
+        // Cap single-gap padding to 2 hours to prevent malformed timestamps from hanging export.
+        let capped_target = cursor_hns.saturating_add(gap_hns.min(2 * 3600 * 10_000_000));
+        let silent_chunk = vec![0u8; CHUNK_FRAMES * (AUDIO_BLOCK_ALIGN as usize)];
+        while cursor_hns + SILENCE_GAP_THRESHOLD_HNS < capped_target {
+            let rem_hns = capped_target.saturating_sub(cursor_hns);
+            let rem_frames = ((rem_hns as u128 * u128::from(AUDIO_SAMPLE_RATE)) / 10_000_000)
+                .clamp(1, CHUNK_FRAMES as u128) as usize;
+            let byte_len = rem_frames * (AUDIO_BLOCK_ALIGN as usize);
+            match write_pcm_audio_sample(
+                writer,
+                stream_index,
+                &silent_chunk[..byte_len],
+                cursor_hns,
+            ) {
+                Ok(dur) if dur > 0 => cursor_hns = cursor_hns.saturating_add(dur),
+                _ => break,
+            }
+        }
+        cursor_hns
+    }
+
     pub fn transcode_mp4(
         input_path: &Path,
         output_path: &Path,
@@ -4422,6 +4471,10 @@ mod windows_impl {
         bitrate: u32,
         use_hevc: bool,
     ) -> MediaResult<()> {
+        let mut partial_guard = PartialMp4Cleanup {
+            path: output_path,
+            armed: true,
+        };
         let _mf = MfSessionGuard::start()?;
         let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
         let (video_reader_idx_opt, audio_reader_idx_opt) =
@@ -4569,6 +4622,7 @@ mod windows_impl {
                 .Finalize()
                 .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
         }
+        partial_guard.armed = false;
         Ok(())
     }
 
@@ -4579,6 +4633,10 @@ mod windows_impl {
         end_sec: Option<f64>,
         speed_factor: f64,
     ) -> MediaResult<()> {
+        let mut partial_guard = PartialMp4Cleanup {
+            path: output_path,
+            armed: true,
+        };
         let _mf = MfSessionGuard::start()?;
         let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
         let (video_reader_idx_opt, audio_reader_idx_opt) =
@@ -4732,6 +4790,16 @@ mod windows_impl {
                                 let scaled_pcm =
                                     resample_pcm16_stereo_bytes_speed(&pcm, speed_factor);
                                 if !scaled_pcm.is_empty() {
+                                    let mapped_pts_hns =
+                                        (((ts.saturating_sub(start_hns).max(0)) as f64)
+                                            / speed_factor)
+                                            .round() as i64;
+                                    audio_cursor_hns = pad_pcm_silence_gap(
+                                        &writer,
+                                        a_out_idx,
+                                        audio_cursor_hns,
+                                        mapped_pts_hns,
+                                    );
                                     if let Ok(dur_hns) = write_pcm_audio_sample(
                                         &writer,
                                         a_out_idx,
@@ -4777,6 +4845,7 @@ mod windows_impl {
                 .Finalize()
                 .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
         }
+        partial_guard.armed = false;
         Ok(())
     }
 
@@ -4793,6 +4862,10 @@ mod windows_impl {
     {
         use pinshot_core::StudioAudioProcessor;
 
+        let mut partial_guard = PartialMp4Cleanup {
+            path: output_path,
+            armed: true,
+        };
         let _mf = MfSessionGuard::start()?;
         let (reader, mut fmt) = unsafe { create_video_reader(input_path)? };
         let (video_reader_idx_opt, audio_reader_idx_opt) =
@@ -4959,13 +5032,20 @@ mod windows_impl {
                         (sample, writer_audio_idx, audio_reader_fmt)
                     {
                         let src_ms = (ts.max(0) / 10_000) as u64;
-                        if let Some((_out_ms, seg_speed, seg_muted)) =
+                        if let Some((out_ms, seg_speed, seg_muted)) =
                             mapper.source_to_output(src_ms)
                         {
                             if let Some(pcm) = sample_to_pcm16_stereo_48k(&smp, a_fmt) {
                                 let mut scaled_pcm =
                                     resample_pcm16_stereo_bytes_speed(&pcm, seg_speed);
                                 if !scaled_pcm.is_empty() {
+                                    let mapped_pts_hns = (out_ms as i64).saturating_mul(10_000);
+                                    audio_cursor_hns = pad_pcm_silence_gap(
+                                        &writer,
+                                        a_out_idx,
+                                        audio_cursor_hns,
+                                        mapped_pts_hns,
+                                    );
                                     audio_proc.process_pcm16_stereo_bytes(
                                         &mut scaled_pcm,
                                         seg_muted,
@@ -5021,6 +5101,7 @@ mod windows_impl {
                 .Finalize()
                 .map_err(|e| MediaError::Transcode(format!("Finalize failed: {e}")))?;
         }
+        partial_guard.armed = false;
 
         progress_cb(StudioExportProgress {
             percent: 100.0,

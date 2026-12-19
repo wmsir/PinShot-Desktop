@@ -560,11 +560,24 @@
     }
   }
 
+  let sessionLoadSeq = 0;
+  let translateSeq = 0;
+  let lookupSeq = 0;
+  let browseSeq = 0;
+  let savingSource = $state(false);
+
   async function applyLoadedSession(next: MediaPlayerSession): Promise<void> {
+    const seq = ++sessionLoadSeq;
     if (shadowPauseTimer) {
       clearTimeout(shadowPauseTimer);
       shadowPauseTimer = null;
     }
+    if (hoverDebounce) {
+      clearTimeout(hoverDebounce);
+      hoverDebounce = null;
+    }
+    hoverPreviewVisible = false;
+    hoverPreviewUrl = '';
     if (whisperRunning) {
       whisperRunning = false;
       void cancelWhisperTranscribe().catch(() => {});
@@ -594,8 +607,9 @@
     // Load sidecar external fonts automatically
     for (const f of next.registeredFonts) {
       await loadExternalFontFace(f.familyName, f.fontUrl);
+      if (seq !== sessionLoadSeq) return;
     }
-    if (next.registeredFonts.length > 0 && isPro) {
+    if (next.registeredFonts.length > 0 && isPro && seq === sessionLoadSeq) {
       activeFontFamily = sanitizeCssFontFamily(next.registeredFonts[0].familyName);
     }
 
@@ -610,6 +624,7 @@
           preferred.sourceId,
           preferred.isRemote
         );
+        if (seq !== sessionLoadSeq || session?.sessionId !== next.sessionId) return;
         cues = doc.cues;
         flashHud(`已自动挂载外挂字幕：${preferred.label}`);
       } catch {
@@ -617,7 +632,7 @@
       }
     }
 
-    if (next.requiresFfmpegPlugin) {
+    if (seq === sessionLoadSeq && next.requiresFfmpegPlugin) {
       notify('该冷门音视频编码需要启用 FFmpeg 扩展进行实时解封装播放，请前往「AI 字幕与扩展」一键检测启用。');
     }
   }
@@ -626,7 +641,9 @@
     try {
       const picked = await pickLocalMediaFile();
       if (!picked) return;
+      const reqSeq = sessionLoadSeq;
       const loaded = await openMediaFileInPlayer(picked, false);
+      if (reqSeq !== sessionLoadSeq) return;
       await applyLoadedSession(loaded);
       flashHud(`已载入：${loaded.title}`);
     } catch (e) {
@@ -635,12 +652,14 @@
   }
 
   async function handleOpenPoster(item: MediaPosterItem): Promise<void> {
+    const reqSeq = ++sessionLoadSeq;
     try {
       const loaded = await openPosterItemInPlayer(item.id, false);
+      if (reqSeq !== sessionLoadSeq) return;
       await applyLoadedSession(loaded);
       flashHud(`正在播放：${item.title}`);
     } catch (e) {
-      notify(errMsg(e));
+      if (reqSeq === sessionLoadSeq) notify(errMsg(e));
     }
   }
 
@@ -756,6 +775,10 @@
 
   function seekToMs(targetMs: number): void {
     if (!videoEl || !session || !Number.isFinite(targetMs)) return;
+    if (shadowPauseTimer) {
+      clearTimeout(shadowPauseTimer);
+      shadowPauseTimer = null;
+    }
     const clamped = Math.max(0, Math.min(effectiveDurationMs || targetMs, Math.round(targetMs)));
     if (!usingTranscodeStream) {
       videoEl.currentTime = clamped / 1000;
@@ -875,7 +898,11 @@
 
   // PotPlayer-grade Stage Pointer Gestures & Hold-for-2x
   function handleStagePointerDown(e: PointerEvent): void {
-    if ((e.target as HTMLElement)?.closest('button, input, select, .sub-word, .word-popover, .transport-bar')) {
+    if (
+      (e.target as HTMLElement)?.closest(
+        'button, input, select, .sub-word, .word-popover, .transport-bar, .queue-drawer, .jump-popover, .stage-topbar, .audio-lyrics-scroll, .subtitle-overlay'
+      )
+    ) {
       return;
     }
     if (e.button !== 0 || !stageEl) return;
@@ -962,6 +989,15 @@
 
   function handleStageWheel(e: WheelEvent): void {
     if (!session) return;
+    const target = e.target as HTMLElement | null;
+    if (target) {
+      const scrollable = target.closest(
+        '.queue-drawer, .qd-list, .audio-lyrics-scroll, .word-popover'
+      ) as HTMLElement | null;
+      if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
+        return;
+      }
+    }
     e.preventDefault();
     const dir = e.deltaY < 0 ? 1 : -1;
     if (e.ctrlKey || (!e.shiftKey && playerPrefs.mouseWheelAction === 'zoom')) {
@@ -987,6 +1023,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (jumpModalOpen && e.key === 'Escape') {
       e.preventDefault();
       jumpModalOpen = false;
@@ -994,8 +1031,22 @@
     }
     if (settingsModalOpen || jumpModalOpen) return;
     if (hubView !== 'player') return;
-    const tag = (e.target as HTMLElement)?.tagName;
+    if (e.key === 'Escape') {
+      if (lookupResult) {
+        e.preventDefault();
+        lookupResult = null;
+        return;
+      }
+      if (showQueueDrawer) {
+        e.preventDefault();
+        showQueueDrawer = false;
+        return;
+      }
+    }
+    const targetEl = e.target as HTMLElement | null;
+    const tag = targetEl?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.key === ' ' || e.key === 'Enter') && targetEl?.closest('button, a, summary')) return;
 
     const combo = normalizeKeyboardEventCombo(e);
     const action = resolveShortcutAction(combo, playerPrefs.keybindings);
@@ -1363,22 +1414,32 @@
   }
 
   async function handleStopWhisper(): Promise<void> {
-    await cancelWhisperTranscribe();
-    whisperRunning = false;
-    flashHud('已停止实时转录');
+    try {
+      await cancelWhisperTranscribe();
+    } catch {
+      // Ignore transient cancel failure and reset UI flag
+    } finally {
+      whisperRunning = false;
+      flashHud('已停止实时转录');
+    }
   }
 
   async function handleBatchTranslateSubtitles(): Promise<void> {
-    if (cues.length === 0) return;
+    if (cues.length === 0 || translatingSubs) return;
+    const seq = ++translateSeq;
+    const targetSessionId = session?.sessionId ?? '';
+    const snapshot = [...cues];
     translatingSubs = true;
     try {
-      cues = await translateSubtitleCues(cues, 'zh-CN');
+      const translated = await translateSubtitleCues(snapshot, 'zh-CN');
+      if (seq !== translateSeq || (session?.sessionId ?? '') !== targetSessionId) return;
+      cues = translated;
       subtitleMode = 'bilingual';
       flashHud(`已完成 ${cues.length} 条双语字幕翻译`);
     } catch (e) {
-      notify(errMsg(e));
+      if (seq === translateSeq) notify(errMsg(e));
     } finally {
-      translatingSubs = false;
+      if (seq === translateSeq) translatingSubs = false;
     }
   }
 
@@ -1397,6 +1458,7 @@
   }
 
   async function handleWordClick(word: string, cue: BilingualSubtitleCue): Promise<void> {
+    const seq = ++lookupSeq;
     if (playerPrefs.pauseOnWordLookup && videoEl && !videoEl.paused) {
       videoEl.pause();
     }
@@ -1406,21 +1468,27 @@
     lookupContextSentence = cue.primaryText;
     lookupContextTranslation = cue.secondaryText;
     try {
-      lookupResult = await lookupStudyWord(word, cue.primaryText, false);
+      const res = await lookupStudyWord(word, cue.primaryText, false);
+      if (seq !== lookupSeq) return;
+      lookupResult = res;
     } catch (e) {
-      notify(errMsg(e));
+      if (seq === lookupSeq) notify(errMsg(e));
     }
   }
 
   async function handleWordAiExplain(): Promise<void> {
-    if (!lookupResult) return;
+    if (!lookupResult || lookupLoadingAi) return;
+    const seq = ++lookupSeq;
+    const query = lookupResult.query;
     lookupLoadingAi = true;
     try {
-      lookupResult = await lookupStudyWord(lookupResult.query, lookupContextSentence, true);
+      const res = await lookupStudyWord(query, lookupContextSentence, true);
+      if (seq !== lookupSeq) return;
+      lookupResult = res;
     } catch (e) {
-      notify(errMsg(e));
+      if (seq === lookupSeq) notify(errMsg(e));
     } finally {
-      lookupLoadingAi = false;
+      if (seq === lookupSeq) lookupLoadingAi = false;
     }
   }
 
@@ -1534,13 +1602,27 @@
   }
 
   async function handleSaveSource(): Promise<void> {
+    if (savingSource) return;
+    if (!editingSource.name.trim() || !editingSource.endpoint.trim()) {
+      notify('请填写媒体源名称与服务器地址/路径');
+      return;
+    }
+    savingSource = true;
     try {
       mediaSources = await saveMediaSource(editingSource, editingSecret || undefined, false);
+      const savedMatch = mediaSources.find(
+        (s) => s.id === editingSource.id || s.name === editingSource.name.trim()
+      );
+      if (savedMatch) {
+        editingSource = { ...savedMatch };
+      }
       editingSecret = '';
       sourceTestMessage = '媒体源已保存（凭据已存入系统钥匙串）';
       notify('云盘 / NAS 媒体源已保存');
     } catch (e) {
       notify(errMsg(e));
+    } finally {
+      savingSource = false;
     }
   }
 
@@ -1559,12 +1641,15 @@
   }
 
   async function handleBrowseSource(sourceId: string, path = '/'): Promise<void> {
+    const seq = ++browseSeq;
     browsingSourceId = sourceId;
     browsingPath = path;
     try {
-      browseEntries = await browseMediaSourceDir(sourceId, path);
+      const entries = await browseMediaSourceDir(sourceId, path);
+      if (seq !== browseSeq) return;
+      browseEntries = entries;
     } catch (e) {
-      notify(errMsg(e));
+      if (seq === browseSeq) notify(errMsg(e));
     }
   }
 
@@ -1632,6 +1717,27 @@
       isFullscreen = !isFullscreen;
     }
   }
+
+  // Dispose WebGL context & shrink backing store whenever enhancement is toggled off.
+  function releaseGlEnhancerIfDisabled(): void {
+    if (enhance.enabled) return;
+    if (glEnhancer) {
+      glEnhancer.dispose();
+      glEnhancer = null;
+      glEnhancerCanvas = null;
+      glReady = false;
+    }
+    if (enhanceCanvasEl) {
+      enhanceCanvasEl.width = 0;
+      enhanceCanvasEl.height = 0;
+    }
+  }
+
+  $effect(() => {
+    if (!enhance.enabled) {
+      releaseGlEnhancerIfDisabled();
+    }
+  });
 
   // On-demand GPU video enhancement & audio spectrum renderer (zero idle 60fps CPU/GPU burn)
   function ensureGlEnhancerBound(): boolean {
@@ -1860,6 +1966,24 @@
     if (audioCtx) {
       void audioCtx.close().catch(() => {});
     }
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.metadata = null;
+        for (const action of [
+          'play',
+          'pause',
+          'seekbackward',
+          'seekforward',
+          'previoustrack',
+          'nexttrack',
+          'seekto',
+        ] as MediaSessionAction[]) {
+          navigator.mediaSession.setActionHandler(action, null);
+        }
+      } catch {
+        // Ignore unsupported mediaSession cleanup
+      }
+    }
   });
 </script>
 
@@ -1930,7 +2054,12 @@
           type="button"
           class="btn-ghost-sm"
           aria-label="弹出独立影院播放窗口"
-          onclick={() => void openMediaPlayerPopout()}
+          onclick={() => {
+            if (videoEl && !videoEl.paused) {
+              videoEl.pause();
+            }
+            void openMediaPlayerPopout();
+          }}
         >
           <Icon name="external-link" size={14} />
           <span>独立影院窗</span>
@@ -1950,7 +2079,7 @@
 
   <!-- ==================================================================== -->
   <!-- VIEW 1: UNIVERSAL MEDIA PLAYER + AI BILINGUAL SUBTITLE STUDY STUDIO  -->
-  <!-- Kept mounted across tab switches so AudioContext & WebGL2 never detach -->
+  <!-- Kept mounted across tab switches so audio & hardware video enhancement contexts never detach -->
   <!-- ==================================================================== -->
   <div class="player-shell" class:with-side={showSidePanel} class:tab-hidden={hubView !== 'player'}>
       <section
@@ -2077,10 +2206,18 @@
               }}
               onpause={() => {
                 isPlaying = false;
+                if (shadowPauseTimer) {
+                  clearTimeout(shadowPauseTimer);
+                  shadowPauseTimer = null;
+                }
                 if (session?.posterItemId && effectivePositionMs > 2000 && Math.abs(effectivePositionMs - lastSavedProgressMs) >= 1500) {
                   lastSavedProgressMs = effectivePositionMs;
                   void saveMediaPlaybackProgress(session.posterItemId, effectivePositionMs, effectiveDurationMs);
                 }
+              }}
+              onerror={() => {
+                isPlaying = false;
+                notify('媒体流加载或解码失败，请检查文件是否完整、网络源是否在线，或启用解码扩展后重试');
               }}
               onseeked={() => requestSingleGlFrame()}
               onended={handleVideoEnded}
@@ -2376,7 +2513,13 @@
             <div
               class="timeline-track"
               onmousemove={handleTimelineHover}
-              onmouseleave={() => (hoverPreviewVisible = false)}
+              onmouseleave={() => {
+                hoverPreviewVisible = false;
+                if (hoverDebounce) {
+                  clearTimeout(hoverDebounce);
+                  hoverDebounce = null;
+                }
+              }}
               onclick={handleTimelineClick}
             >
               {#if hoverPreviewVisible}
@@ -2881,7 +3024,7 @@
             <!-- GPU Video Enhancement + External Font + Geometry Panel -->
             <div class="side-body enhance-panel">
               <div class="panel-section">
-                <h4>轻量 GPU 画质增强 (WebGL2)</h4>
+                <h4>轻量硬件画质增强</h4>
                 <div class="preset-chips">
                   {#each VIDEO_ENHANCE_PRESETS as preset}
                     <button
@@ -3188,8 +3331,14 @@
             <button type="button" class="btn-ghost-sm" aria-label="测试媒体源连通性" onclick={handleTestSource}>
               测试连接
             </button>
-            <button type="button" class="btn-primary-sm" aria-label="保存媒体源配置" onclick={handleSaveSource}>
-              保存媒体源
+            <button
+              type="button"
+              class="btn-primary-sm"
+              disabled={savingSource}
+              aria-label="保存媒体源配置"
+              onclick={handleSaveSource}
+            >
+              {savingSource ? '保存中…' : '保存媒体源'}
             </button>
           </div>
         </div>
@@ -3330,7 +3479,7 @@
       <div class="engine-card">
         <div class="ec-head">
           <div>
-            <h3>本地离线 Whisper 语音转录引擎 (whisper.cpp)</h3>
+            <h3>本地离线语音转录引擎</h3>
             <p>100% 在本机 CPU / GPU 离线运行，视频声音绝不上传第三方云端；配合 PinShot 现有本地 Ollama / 大模型配置自动生成双语字幕。</p>
           </div>
           <span class="engine-pill" class:ready={whisperStatus.binaryInstalled}>
@@ -3341,8 +3490,8 @@
           <div class="ec-path mono">{whisperStatus.binaryPath}</div>
         {/if}
         <div class="ec-actions">
-          <button type="button" class="btn-primary-sm" aria-label="选择本机 whisper-cli 可执行文件" onclick={handlePickWhisperBinary}>
-            指定 whisper-cli 路径
+          <button type="button" class="btn-primary-sm" aria-label="选择本机离线语音转录引擎程序" onclick={handlePickWhisperBinary}>
+            指定本地引擎路径
           </button>
           <label class="chk-inline">
             <input type="checkbox" bind:checked={whisperUseMirror} />
@@ -3931,6 +4080,7 @@
 
   .timeline-track {
     position: relative;
+    direction: ltr;
     height: 8px;
     border-radius: 999px;
     background: rgba(148, 163, 184, 0.28);
@@ -4382,6 +4532,11 @@
     border-radius: 9px;
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+  }
+
+  .poster-search-box:focus-within {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand-primary) 20%, transparent);
   }
 
   .poster-search-box input {

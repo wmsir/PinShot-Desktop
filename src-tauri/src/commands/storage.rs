@@ -35,16 +35,47 @@ fn dir_size_and_file_count(dir: &Path, max_depth: usize) -> (u64, u32) {
     (total_bytes, total_files)
 }
 
+/// Returns `true` when `a` and `b` refer to the exact same underlying filesystem path
+/// (handling Windows/macOS case-insensitive volumes, trailing separators, and symlinks/junctions).
+fn paths_refer_to_same_location(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        if norm(a) == norm(b) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Moves one managed file without ever leaving a truncated copy behind: a rename when both
 /// directories are on the same volume, otherwise copy to a temp name, check the size, then
 /// rename into place and delete the source. Returns `true` when the file now lives only at `dst`.
 fn move_file_safely(src: &Path, dst: &Path) -> bool {
+    if paths_refer_to_same_location(src, dst) {
+        // Never delete `src` when `src` and `dst` resolve to the same physical file
+        // (e.g. case-only directory rename on Windows NTFS / macOS APFS or symlink alias).
+        return true;
+    }
     let Ok(src_len) = fs::metadata(src).map(|m| m.len()) else {
         return false;
     };
     if let Ok(dst_meta) = fs::metadata(dst) {
         // Same name already in the target (e.g. an earlier, interrupted move). Only treat it as
-        // done when it is a complete copy; otherwise keep the source where it is.
+        // done when it is a complete copy of a *distinct* file; otherwise keep the source intact.
         if dst_meta.is_file() && dst_meta.len() == src_len {
             let _ = fs::remove_file(src);
             return true;
@@ -69,7 +100,7 @@ fn move_file_safely(src: &Path, dst: &Path) -> bool {
 
 /// Moves PinShot-managed files from `src_dir` to `dst_dir`. Returns `(moved, failed)`.
 fn migrate_managed_subdir_files(src_dir: &Path, dst_dir: &Path) -> (u32, u32) {
-    if src_dir == dst_dir || !src_dir.is_dir() {
+    if paths_refer_to_same_location(src_dir, dst_dir) || !src_dir.is_dir() {
         return (0, 0);
     }
     let Ok(entries) = fs::read_dir(src_dir) else {
@@ -113,6 +144,19 @@ fn rewrite_path_into_dir(old_path: &str, new_dir: &Path) -> Option<String> {
     }
     let fname = crate::state::extract_cross_platform_file_name(old_path)?;
     let candidate = new_dir.join(fname);
+    if candidate.is_file() {
+        Some(candidate.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+/// Resolves an adopted/imported record's path strictly to a leaf filename inside `target_dir`
+/// without rejecting records whose original path also exists on this machine (e.g. local adopt
+/// or same-drive portable/NAS folder).
+fn adopt_path_into_dir(raw_path: &str, target_dir: &Path) -> Option<String> {
+    let fname = crate::state::extract_cross_platform_file_name(raw_path)?;
+    let candidate = target_dir.join(fname);
     if candidate.is_file() {
         Some(candidate.to_string_lossy().into_owned())
     } else {
@@ -227,7 +271,7 @@ pub async fn update_storage_locations(
                 failed_total = failed_total.saturating_add(f);
             };
             if do_migrate {
-                if new_images != old_images {
+                if !paths_refer_to_same_location(&new_images, &old_images) {
                     let new_captures = new_images.join("captures");
                     let new_gifs = new_images.join("gifs");
                     let new_thumbs = new_images.join("thumbs");
@@ -268,7 +312,7 @@ pub async fn update_storage_locations(
                     }
                 }
 
-                if new_videos != old_videos {
+                if !paths_refer_to_same_location(&new_videos, &old_videos) {
                     let new_recordings = new_videos.join("recordings");
                     let new_covers = new_videos.join("covers");
                     tally(migrate_managed_subdir_files(
@@ -301,7 +345,7 @@ pub async fn update_storage_locations(
                     }
                 }
 
-                if new_clipboard != old_clipboard {
+                if !paths_refer_to_same_location(&new_clipboard, &old_clipboard) {
                     let new_cb_images = new_clipboard.join("images");
                     tally(migrate_managed_subdir_files(
                         &old_clipboard.join("images"),
@@ -331,7 +375,9 @@ pub async fn update_storage_locations(
                 let new_cb_images = new_clipboard.join("images");
 
                 let target_hist_file = new_images.join("history.json");
-                if new_images != old_images && target_hist_file.is_file() {
+                if !paths_refer_to_same_location(&new_images, &old_images)
+                    && target_hist_file.is_file()
+                {
                     if let Ok(raw) = fs::read_to_string(&target_hist_file) {
                         if let Ok(remote_items) =
                             serde_json::from_str::<Vec<CaptureHistoryItem>>(&raw)
@@ -347,7 +393,7 @@ pub async fn update_storage_locations(
                                             _ => &new_captures,
                                         };
                                         item.file_path =
-                                            rewrite_path_into_dir(&item.file_path, target_dir)
+                                            adopt_path_into_dir(&item.file_path, target_dir)
                                                 .unwrap_or_default();
                                         item.thumbnail_path = item.thumbnail_path.as_deref().and_then(
                                             |tp| {
@@ -357,7 +403,7 @@ pub async fn update_storage_locations(
                                                 } else {
                                                     &new_thumbs
                                                 };
-                                                rewrite_path_into_dir(tp, td)
+                                                adopt_path_into_dir(tp, td)
                                             },
                                         );
                                         guard.push(item);
@@ -371,7 +417,9 @@ pub async fn update_storage_locations(
                 }
 
                 let target_cb_file = new_clipboard.join("clipboard.json");
-                if new_clipboard != old_clipboard && target_cb_file.is_file() {
+                if !paths_refer_to_same_location(&new_clipboard, &old_clipboard)
+                    && target_cb_file.is_file()
+                {
                     if let Ok(raw) = fs::read_to_string(&target_cb_file) {
                         if let Ok(mut remote_entries) =
                             serde_json::from_str::<Vec<ClipboardEntry>>(&raw)
@@ -387,7 +435,7 @@ pub async fn update_storage_locations(
                                     entry.image_path = entry
                                         .image_path
                                         .as_deref()
-                                        .and_then(|p| rewrite_path_into_dir(p, &new_cb_images));
+                                        .and_then(|p| adopt_path_into_dir(p, &new_cb_images));
                                     let _ = upsert_clipboard_entry(&mut guard, entry, max_items);
                                 }
                             }
@@ -456,4 +504,59 @@ pub async fn open_storage_directory(app: AppHandle, target: String) -> Result<()
     app.opener()
         .open_path(dir_str, None::<&str>)
         .map_err(|e| format!("打开目录失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_location_migration_never_deletes_file_and_adopt_confines_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_storage_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir = base.join("Captures");
+        fs::create_dir_all(&dir).expect("create dir");
+        let file = dir.join("hist_0123456789abcdef.png");
+        fs::write(&file, b"png-bytes").expect("write file");
+
+        assert!(paths_refer_to_same_location(&dir, &dir));
+        #[cfg(target_os = "windows")]
+        {
+            let upper_dir = base.join("CAPTURES");
+            assert!(paths_refer_to_same_location(&dir, &upper_dir));
+            let upper_file = upper_dir.join("hist_0123456789abcdef.png");
+            assert!(
+                move_file_safely(&file, &upper_file),
+                "case-only same path must be a no-op"
+            );
+            assert!(
+                file.is_file(),
+                "moving a file onto a different-case alias of itself must never delete it"
+            );
+            assert_eq!(fs::read(&file).expect("read"), b"png-bytes");
+        }
+
+        // Adopt & merge must keep valid files inside target_dir while rejecting traversal
+        let adopted = adopt_path_into_dir(&file.to_string_lossy(), &dir);
+        assert_eq!(adopted, Some(file.to_string_lossy().into_owned()));
+
+        let remote_adopted = adopt_path_into_dir(
+            r"Z:\OtherPC\PinShot\captures\hist_0123456789abcdef.png",
+            &dir,
+        );
+        assert_eq!(remote_adopted, Some(file.to_string_lossy().into_owned()));
+
+        let outside = base.join("outside.png");
+        fs::write(&outside, b"secret").expect("write outside");
+        assert_eq!(
+            adopt_path_into_dir(&outside.to_string_lossy(), &dir),
+            None,
+            "adopt must not expose files outside target_dir"
+        );
+        assert_eq!(adopt_path_into_dir("../../etc/passwd", &dir), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

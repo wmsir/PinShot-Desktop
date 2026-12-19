@@ -11,9 +11,7 @@
 use pinshot_core::{
     lowercase_extension, mime_type_for_media_extension, parse_byte_range, PlaybackStrategy,
 };
-use pinshot_media::{
-    build_live_stream_ffmpeg_args, extract_embedded_cover_jpeg_ffmpeg, extract_frame_jpeg_ffmpeg,
-};
+use pinshot_media::build_live_stream_ffmpeg_args;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -931,17 +929,51 @@ impl MediaStreamServer {
             }
         };
 
-        let jpeg = tokio::time::timeout(
-            Duration::from_secs(12),
-            tokio::task::spawn_blocking(move || {
-                extract_frame_jpeg_ffmpeg(&ff, &src, ts_ms, width, hdrs.as_deref())
-            }),
-        )
-        .await;
+        let sec = (ts_ms as f64) / 1000.0;
+        let clamped_w = width.clamp(160, 1280);
+        let lower_in = src.trim().to_ascii_lowercase();
+        let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
+            "http,https,tcp,tls"
+        } else {
+            "file,pipe"
+        };
+        let mut args: Vec<String> = vec![
+            "-loglevel".into(),
+            "error".into(),
+            "-protocol_whitelist".into(),
+            proto_wl.into(),
+        ];
+        if let Some(h) = hdrs
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.contains('\0') && !v.trim_end_matches(['\r', '\n']).contains(['\r', '\n']))
+        {
+            args.push("-headers".into());
+            args.push(h.into());
+        }
+        args.extend([
+            "-ss".into(),
+            format!("{sec:.3}"),
+            "-i".into(),
+            src,
+            "-frames:v".into(),
+            "1".into(),
+            "-vf".into(),
+            format!("scale=min({clamped_w}\\,iw):-2"),
+            "-q:v".into(),
+            "4".into(),
+            "-f".into(),
+            "image2pipe".into(),
+            "-vcodec".into(),
+            "mjpeg".into(),
+            "pipe:1".into(),
+        ]);
+
+        let jpeg = run_ffmpeg_pipe_bytes(&ff, &args, Duration::from_secs(12), MAX_ART_BYTES).await;
 
         let cors = cors_headers_for_origin(origin);
         match jpeg {
-            Ok(Ok(Ok(bytes))) => {
+            Ok(bytes) if bytes.len() >= 128 => {
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n{cors}Cache-Control: public, max-age=120\r\nConnection: close\r\n\r\n",
                     bytes.len()
@@ -1045,13 +1077,28 @@ impl MediaStreamServer {
                     write_simple_error(stream, 503, "Cover Extractor Busy", origin).await;
                     return Ok(());
                 };
-                let res = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    tokio::task::spawn_blocking(move || extract_embedded_cover_jpeg_ffmpeg(&ff, &p)),
-                )
-                .await;
+                let args: Vec<String> = vec![
+                    "-loglevel".into(),
+                    "error".into(),
+                    "-protocol_whitelist".into(),
+                    "file,pipe".into(),
+                    "-i".into(),
+                    p.to_string_lossy().into_owned(),
+                    "-an".into(),
+                    "-vcodec".into(),
+                    "mjpeg".into(),
+                    "-frames:v".into(),
+                    "1".into(),
+                    "-f".into(),
+                    "image2pipe".into(),
+                    "pipe:1".into(),
+                ];
+                let res =
+                    run_ffmpeg_pipe_bytes(&ff, &args, Duration::from_secs(10), MAX_ART_BYTES).await;
                 match res {
-                    Ok(Ok(Ok(b))) if b.len() <= MAX_ART_BYTES => (b, "image/jpeg".to_string()),
+                    Ok(b) if b.len() >= 128 && b.len() <= MAX_ART_BYTES => {
+                        (b, "image/jpeg".to_string())
+                    }
                     _ => {
                         write_simple_error(stream, 404, "No Embedded Cover", origin).await;
                         return Ok(());
@@ -1100,6 +1147,60 @@ impl MediaStreamServer {
             let _ = stream.write_all(&bytes).await;
         }
         Ok(())
+    }
+}
+
+/// Runs an FFmpeg pipe command asynchronously with `kill_on_drop(true)` and a strict timeout +
+/// byte cap so timed-out or canceled requests genuinely terminate the FFmpeg child process.
+async fn run_ffmpeg_pipe_bytes(
+    ffmpeg_bin: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ()> {
+    let mut cmd = TokioCommand::new(ffmpeg_bin);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| ())?;
+    let mut stdout = child.stdout.take().ok_or(())?;
+
+    let read_res = tokio::time::timeout(timeout, async {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = stdout.read(&mut buf).await.map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(());
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        let status = child.wait().await.map_err(|_| ())?;
+        if !status.success() {
+            return Err(());
+        }
+        Ok(out)
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(bytes)) => Ok(bytes),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(())
+        }
     }
 }
 

@@ -317,13 +317,20 @@ impl FfmpegPluginManager {
                     let version = probe_ffmpeg_version_with_timeout(&sys_bin, Duration::from_secs(2))
                         .unwrap_or_else(|| m.version.clone());
                     let actual_hash = compute_file_sha256_cached(&sys_bin).unwrap_or_default();
+                    let verified = !m.sha256.is_empty()
+                        && !actual_hash.is_empty()
+                        && actual_hash.eq_ignore_ascii_case(&m.sha256);
                     return FfmpegPluginStatus {
-                        installed: true,
+                        installed: verified,
                         binary_path: m.system_path.clone(),
                         version,
                         sha256: actual_hash,
-                        verified: true,
-                        capabilities: ffmpeg_capabilities(),
+                        verified,
+                        capabilities: if verified {
+                            ffmpeg_capabilities()
+                        } else {
+                            Vec::new()
+                        },
                         detected_system_candidates: detected,
                         source_kind: "system".to_string(),
                     };
@@ -740,16 +747,24 @@ fn probe_ffmpeg_version_with_timeout(bin: &Path, timeout: Duration) -> Option<St
         .stderr(Stdio::null());
 
     let mut child = cmd.spawn().ok()?;
+    // Drain stdout concurrently so >4 KiB `--configuration` banners never deadlock the Windows
+    // anonymous pipe buffer before the child exits.
+    let stdout_reader = child.stdout.take().map(|out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let buf = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 if !status.success() {
                     return None;
-                }
-                let mut buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut buf);
                 }
                 return parse_ffmpeg_version_output(&buf);
             }
@@ -757,11 +772,21 @@ fn probe_ffmpeg_version_with_timeout(bin: &Path, timeout: Duration) -> Option<St
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
                     return None;
                 }
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_reader {
+                    let _ = h.join();
+                }
+                return None;
+            }
         }
     }
 }

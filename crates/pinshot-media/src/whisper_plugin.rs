@@ -8,6 +8,7 @@ use pinshot_core::{parse_subtitle_text, BilingualSubtitleCue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -214,24 +215,32 @@ fn probe_whisper_help(bin: &Path, timeout: Duration) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
+    // Drain stdout and stderr concurrently so large `--help` output never fills Windows' 4 KiB
+    // anonymous pipe buffer and deadlocks the child before exit.
+    let out_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stdout_txt = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+                let stderr_txt = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
                 if !status.success() {
                     return false;
                 }
-                let out = child.wait_with_output().ok();
-                let combined = out
-                    .map(|o| {
-                        format!(
-                            "{}\n{}",
-                            String::from_utf8_lossy(&o.stdout),
-                            String::from_utf8_lossy(&o.stderr)
-                        )
-                        .to_ascii_lowercase()
-                    })
-                    .unwrap_or_default();
+                let combined = format!("{stdout_txt}\n{stderr_txt}").to_ascii_lowercase();
                 return combined.contains("whisper")
                     || (combined.contains("--model") && combined.contains("--language"));
             }
@@ -239,11 +248,87 @@ fn probe_whisper_help(bin: &Path, timeout: Duration) -> bool {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = out_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_reader {
+                        let _ = h.join();
+                    }
                     return false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return false,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
+                return false;
+            }
+        }
+    }
+}
+
+/// Runs a subprocess with `stdin(null)`, bounded stderr capture, cooperative cancellation, and
+/// a hard timeout — killing and reaping the child immediately on cancel or timeout.
+fn run_cancelable_command(
+    cmd: &mut Command,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    timeout: Duration,
+    label: &str,
+) -> MediaResult<(bool, String)> {
+    use std::sync::atomic::Ordering;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MediaError::Plugin(format!("{label}: {e}")))?;
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = err_reader {
+                let _ = h.join();
+            }
+            return Err(MediaError::Plugin("任务已取消".to_string()));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr_txt = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+                return Ok((status.success(), stderr_txt));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = err_reader {
+                        let _ = h.join();
+                    }
+                    return Err(MediaError::Plugin(format!("{label}: 执行超时")));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Plugin(format!("{label}: {e}")));
+            }
         }
     }
 }
@@ -372,11 +457,18 @@ impl WhisperPluginManager {
         let manifest = self.read_manifest();
         let detected = detect_system_whisper_candidates();
 
+        // Keep `binary_installed` strictly aligned with `resolve_configured_binary()` so the UI
+        // never displays "Ready" for an unpinned PATH candidate or a modified/stale SHA-256 hash.
         let (binary_installed, binary_path, source_kind) = if !manifest.binary_path.is_empty()
             && Path::new(&manifest.binary_path).is_file()
         {
+            let bin = Path::new(&manifest.binary_path);
+            let verified = !manifest.sha256.is_empty()
+                && compute_file_sha256(bin)
+                    .map(|actual| actual.eq_ignore_ascii_case(&manifest.sha256))
+                    .unwrap_or(false);
             (
-                true,
+                verified,
                 manifest.binary_path.clone(),
                 if manifest.source_kind.is_empty() {
                     "system".to_string()
@@ -385,13 +477,16 @@ impl WhisperPluginManager {
                 },
             )
         } else if self.plugin_binary_path().is_file() {
+            let bin = self.plugin_binary_path();
+            let verified = !manifest.sha256.is_empty()
+                && compute_file_sha256(&bin)
+                    .map(|actual| actual.eq_ignore_ascii_case(&manifest.sha256))
+                    .unwrap_or(false);
             (
-                true,
-                self.plugin_binary_path().to_string_lossy().into_owned(),
+                verified,
+                bin.to_string_lossy().into_owned(),
                 "plugin".to_string(),
             )
-        } else if let Some(first) = detected.first() {
-            (true, first.path.clone(), "system".to_string())
         } else {
             (false, String::new(), "none".to_string())
         };
@@ -449,10 +544,17 @@ impl WhisperPluginManager {
             .unwrap_or_default();
         if !matches!(
             fname.as_str(),
-            "whisper-cli" | "whisper-cli.exe" | "whisper" | "whisper.exe" | "main" | "main.exe"
+            "whisper-cli"
+                | "whisper-cli.exe"
+                | "whisper-cpp"
+                | "whisper-cpp.exe"
+                | "whisper"
+                | "whisper.exe"
+                | "main"
+                | "main.exe"
         ) {
             return Err(MediaError::Plugin(
-                "请选择标准的 whisper-cli 可执行文件".to_string(),
+                "请选择标准的离线语音转录可执行文件".to_string(),
             ));
         }
         if !binary_path.is_file() {
@@ -555,6 +657,26 @@ impl WhisperPluginManager {
         wav_output: &Path,
         extra_headers: Option<&str>,
     ) -> MediaResult<bool> {
+        Self::extract_pcm16k_wav_chunk_cancelable(
+            ffmpeg_bin,
+            source_input,
+            start_sec,
+            duration_sec,
+            wav_output,
+            extra_headers,
+            None,
+        )
+    }
+
+    pub fn extract_pcm16k_wav_chunk_cancelable(
+        ffmpeg_bin: &Path,
+        source_input: &str,
+        start_sec: f64,
+        duration_sec: f64,
+        wav_output: &Path,
+        extra_headers: Option<&str>,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> MediaResult<bool> {
         let lower_in = source_input.trim().to_ascii_lowercase();
         let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
             "http,https,tcp,tls"
@@ -586,14 +708,16 @@ impl WhisperPluginManager {
             "pcm_s16le",
         ]);
         cmd.arg(wav_output);
-        let out = cmd
-            .output()
-            .map_err(|e| MediaError::Plugin(format!("调用 FFmpeg 抽取音频分片失败: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
+        let (ok, stderr) = run_cancelable_command(
+            &mut cmd,
+            cancel_flag,
+            Duration::from_secs(90),
+            "调用 FFmpeg 抽取音频分片失败",
+        )?;
+        if !ok {
             return Err(MediaError::Plugin(format!(
                 "音频分片抽取失败: {}",
-                err.lines().next_back().unwrap_or("unknown")
+                stderr.lines().next_back().unwrap_or("unknown")
             )));
         }
         let size = fs::metadata(wav_output).map(|m| m.len()).unwrap_or(0);
@@ -601,12 +725,22 @@ impl WhisperPluginManager {
         Ok(size > 1600)
     }
 
-    /// Runs local `whisper-cli` on a 16kHz WAV file and parses timestamped cues.
+    /// Runs local Whisper transcription on a 16kHz WAV file and parses timestamped cues.
     pub fn transcribe_wav_chunk(
         &self,
         wav_path: &Path,
         language: &str,
         model_id_override: Option<&str>,
+    ) -> MediaResult<Vec<BilingualSubtitleCue>> {
+        self.transcribe_wav_chunk_cancelable(wav_path, language, model_id_override, None)
+    }
+
+    pub fn transcribe_wav_chunk_cancelable(
+        &self,
+        wav_path: &Path,
+        language: &str,
+        model_id_override: Option<&str>,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> MediaResult<Vec<BilingualSubtitleCue>> {
         let (binary_path, default_model) = self.resolve_configured_binary()?;
         let model_path = model_id_override
@@ -639,9 +773,12 @@ impl WhisperPluginManager {
             .arg(&out_base)
             .arg("--no-prints");
 
-        let output = cmd
-            .output()
-            .map_err(|e| MediaError::Plugin(format!("启动 whisper-cli 失败: {e}")))?;
+        let (ok, stderr) = run_cancelable_command(
+            &mut cmd,
+            cancel_flag,
+            Duration::from_secs(180),
+            "启动离线语音转录引擎失败",
+        )?;
 
         let cues = if json_out.is_file() {
             let txt = fs::read_to_string(&json_out)
@@ -651,8 +788,7 @@ impl WhisperPluginManager {
             let txt = fs::read_to_string(&srt_out)
                 .map_err(|e| MediaError::Plugin(format!("读取 Whisper SRT 失败: {e}")))?;
             parse_subtitle_text(&txt, "srt").cues
-        } else if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        } else if !ok {
             return Err(MediaError::Plugin(format!(
                 "Whisper 离线转录失败: {}",
                 stderr.lines().next_back().unwrap_or("unknown")

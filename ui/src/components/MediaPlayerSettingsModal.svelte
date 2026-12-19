@@ -80,7 +80,7 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent): void {
-    if (!open) return;
+    if (!open || e.isComposing || e.keyCode === 229) return;
     if (recordingAction) {
       e.preventDefault();
       e.stopPropagation();
@@ -111,16 +111,26 @@
       onClose();
     }
   }
+
+  $effect(() => {
+    if (!open || typeof window === 'undefined') return;
+    // Capture-phase listener ensures binding `Enter`/`Space` is captured BEFORE focused keycap buttons toggle.
+    window.addEventListener('keydown', handleWindowKeydown, true);
+    return () => window.removeEventListener('keydown', handleWindowKeydown, true);
+  });
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
-
 {#if open}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="mps-backdrop"
     role="dialog"
     aria-modal="true"
+    tabindex="-1"
     aria-label="播放操作设置、10 段均衡器与快捷键速查"
+    onmousedown={(e) => {
+      if (e.target === e.currentTarget && !recordingAction) onClose();
+    }}
   >
     <div class="mps-modal">
       <header class="mps-head">
@@ -136,6 +146,8 @@
       <div class="mps-tabs" role="tablist" aria-label="播放器设置分类">
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === 'playback'}
           class="mps-tab"
           class:active={activeTab === 'playback'}
           aria-label="播放与手势习惯设置"
@@ -145,6 +157,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === 'eq'}
           class="mps-tab"
           class:active={activeTab === 'eq'}
           aria-label="10 段音乐与人声均衡器"
@@ -154,6 +168,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === 'subtitle'}
           class="mps-tab"
           class:active={activeTab === 'subtitle'}
           aria-label="双语字幕外观与划词精听设置"
@@ -163,6 +179,8 @@
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === 'shortcuts'}
           class="mps-tab"
           class:active={activeTab === 'shortcuts'}
           aria-label="快捷键速查表与自定义键位"

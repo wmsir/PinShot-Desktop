@@ -95,18 +95,30 @@
     return () => {
       disposed = true;
       stopPolling();
+      if (errorTipTimer) clearTimeout(errorTipTimer);
       for (const fn of unlisteners) fn();
     };
   });
 
+  let errorTipTimer: ReturnType<typeof setTimeout> | null = null;
+  function showErrorTip(msg: string): void {
+    errorTip = msg;
+    if (errorTipTimer) clearTimeout(errorTipTimer);
+    if (!msg) return;
+    errorTipTimer = setTimeout(() => {
+      errorTip = '';
+      errorTipTimer = null;
+    }, 3800);
+  }
+
   async function handleStop(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     let pausedForDialog = false;
     try {
       const st = await getAppSettings();
-      if (!st.autoSaveToDownloadDir) {
+      if (!st.autoSaveToDownloadDir && gifState.status !== 'encoding') {
         pausedForDialog = await setGifRecordingPaused(true).catch(() => false);
       }
       const baseName = previewFilenameTemplate(st.filenameTemplate, 'gif');
@@ -120,7 +132,12 @@
         if (pausedForDialog) {
           await setGifRecordingPaused(false).catch(() => {});
         }
-        autoStopTriggered = false;
+        // When max duration already moved the recorder into `'encoding'`, keep
+        // `autoStopTriggered = true` so the 300ms poller does not reopen the Save dialog forever;
+        // the user can click "保存 GIF" or "✕" whenever ready.
+        if (gifState.status !== 'encoding') {
+          autoStopTriggered = false;
+        }
         busy = false;
         return;
       }
@@ -129,7 +146,7 @@
       if (pausedForDialog) {
         await setGifRecordingPaused(false).catch(() => {});
       }
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -138,11 +155,11 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       await cancelGifRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -166,12 +183,12 @@
     <button
       type="button"
       class="hud-btn stop"
-      disabled={busy || gifState.status === 'encoding'}
+      disabled={busy}
       aria-label="停止录制并导出 GIF 动图"
       onclick={handleStop}
     >
-      <Icon name={gifState.status === 'encoding' ? 'loader' : 'square'} size={11} />
-      {gifState.status === 'encoding' ? '编码中…' : '保存 GIF'}
+      <Icon name={busy && gifState.status === 'encoding' ? 'loader' : 'square'} size={11} />
+      {busy && gifState.status === 'encoding' ? '编码中…' : '保存 GIF'}
     </button>
 
     <button
@@ -236,7 +253,7 @@
     min-height: 56px;
     display: flex;
     align-items: center;
-    justify-content: center;
+    justify-content: space-between;
     gap: 8px;
     padding: 0 12px;
     border-radius: 0;
@@ -244,6 +261,13 @@
     border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .pill::-webkit-scrollbar {
+    display: none;
   }
 
   .drag-handle {

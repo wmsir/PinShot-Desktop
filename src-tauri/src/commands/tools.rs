@@ -177,13 +177,24 @@ pub(crate) async fn finish_ocr_on_frame(
 
     let fid = frame_id.clone();
     let app_bg = app.clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let ocr_res = tauri::async_runtime::spawn_blocking(move || {
         app_bg
             .state::<AppState>()
             .recognize_frame_ocr(&frame, &fid, None)
     })
     .await
-    .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
+    .map_err(|e| format!("离线 OCR 线程异常: {e}"));
+    let result = match ocr_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            let _ = state.release_frame_if_unreferenced(&frame_id);
+            return Err(err);
+        }
+        Err(err) => {
+            let _ = state.release_frame_if_unreferenced(&frame_id);
+            return Err(err);
+        }
+    };
 
     let prev_fid = state
         .active_ocr
@@ -254,8 +265,15 @@ pub async fn run_ocr_on_frame(
     .await
     .map_err(|e| format!("离线 OCR 线程异常: {e}"))??;
 
-    if let Ok(mut active) = state.active_ocr.lock() {
-        *active = Some(result.clone());
+    let prev_fid = state
+        .active_ocr
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(result.clone()).map(|o| o.source_frame_id));
+    if let Some(old_fid) = prev_fid {
+        if old_fid != result.source_frame_id {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
     }
     windows::open_ocr_result_window(&app)?;
     let _ = app.emit("ocr-result-updated", true);
@@ -374,8 +392,15 @@ pub async fn rerun_ocr_on_active_frame(
     .await
     .map_err(|e| format!("重新识别线程异常: {e}"))??;
 
-    if let Ok(mut active) = state.active_ocr.lock() {
-        *active = Some(result.clone());
+    let prev_fid = state
+        .active_ocr
+        .lock()
+        .ok()
+        .and_then(|mut active| active.replace(result.clone()).map(|o| o.source_frame_id));
+    if let Some(old_fid) = prev_fid {
+        if old_fid != result.source_frame_id {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
+        }
     }
     let _ = app.emit("ocr-result-updated", true);
     Ok(result)
@@ -1153,7 +1178,7 @@ pub async fn reveal_history_item_in_folder(
     app: AppHandle,
     history_id: String,
 ) -> Result<(), String> {
-    let path = {
+    let (raw_path, kind) = {
         let st = app.state::<AppState>();
         let guard = st
             .history
@@ -1163,12 +1188,21 @@ pub async fn reveal_history_item_in_folder(
             .iter()
             .find(|h| h.id == history_id)
             .ok_or_else(|| "未找到目标历史记录".to_string())?;
-        st.resolve_existing_media_path(&item.file_path, item.kind)
-            .unwrap_or_else(|| PathBuf::from(&item.file_path))
+        (item.file_path.clone(), item.kind)
     };
-    if !path.is_file() {
-        return Err("文件已被移动或删除，无法在文件夹中显示".to_string());
-    }
+    let app_bg = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let resolved = st
+            .resolve_existing_media_path(&raw_path, kind)
+            .unwrap_or_else(|| PathBuf::from(&raw_path));
+        if !resolved.is_file() {
+            return Err("文件已被移动或删除，无法在文件夹中显示".to_string());
+        }
+        Ok::<PathBuf, String>(resolved)
+    })
+    .await
+    .map_err(|e| format!("定位历史文件线程异常: {e}"))??;
     app.opener()
         .reveal_item_in_dir(&path)
         .map_err(|e| format!("打开所在文件夹失败: {e}"))
@@ -1231,14 +1265,14 @@ pub async fn export_history_items_to_folder(
     history_ids: Vec<String>,
     target_dir: String,
 ) -> Result<HistoryExportResult, String> {
-    let dir = PathBuf::from(target_dir.trim());
-    if target_dir.trim().is_empty() || !dir.is_dir() {
-        return Err("请选择一个已存在的文件夹".to_string());
-    }
     if history_ids.is_empty() {
         return Err("请先选择要导出的记录".to_string());
     }
-    let selected: Vec<(CaptureHistoryItem, PathBuf)> = {
+    let dir = {
+        let st = app.state::<AppState>();
+        crate::state::validate_export_target_dir(&target_dir, &st.app_data_dir)?
+    };
+    let selected: Vec<(CaptureHistoryItem, String, CaptureHistoryKind)> = {
         let st = app.state::<AppState>();
         let guard = st
             .history
@@ -1250,19 +1284,22 @@ pub async fn export_history_items_to_folder(
             .filter(|id| seen.insert(id.as_str()))
             .take(MAX_HISTORY_EXPORT_ITEMS)
             .filter_map(|id| {
-                guard.iter().find(|h| &h.id == id).map(|h| {
-                    let resolved = st
-                        .resolve_existing_media_path(&h.file_path, h.kind)
-                        .unwrap_or_else(|| PathBuf::from(&h.file_path));
-                    (h.list_view(), resolved)
-                })
+                guard
+                    .iter()
+                    .find(|h| &h.id == id)
+                    .map(|h| (h.list_view(), h.file_path.clone(), h.kind))
             })
             .collect()
     };
+    let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
         let mut exported = 0u32;
         let mut failed = 0u32;
-        for (item, src) in &selected {
+        for (item, raw_path, kind) in &selected {
+            let src = st
+                .resolve_existing_media_path(raw_path, *kind)
+                .unwrap_or_else(|| PathBuf::from(raw_path));
             let ext = src
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1282,7 +1319,7 @@ pub async fn export_history_items_to_folder(
                 format!("{stem}.{ext}")
             };
             let dst = resolve_unique_file_path(&dir, &file_name);
-            if src.is_file() && fs::copy(src, &dst).is_ok() {
+            if src.is_file() && fs::copy(&src, &dst).is_ok() {
                 exported = exported.saturating_add(1);
             } else {
                 let _ = fs::remove_file(&dst);

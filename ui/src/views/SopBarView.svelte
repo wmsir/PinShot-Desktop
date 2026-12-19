@@ -90,18 +90,30 @@
     return () => {
       disposed = true;
       stopPolling();
+      if (errorTipTimer) clearTimeout(errorTipTimer);
       for (const fn of unlisteners) fn();
     };
   });
 
+  let errorTipTimer: ReturnType<typeof setTimeout> | null = null;
+  function showErrorTip(msg: string): void {
+    errorTip = msg;
+    if (errorTipTimer) clearTimeout(errorTipTimer);
+    if (!msg) return;
+    errorTipTimer = setTimeout(() => {
+      errorTip = '';
+      errorTipTimer = null;
+    }, 3800);
+  }
+
   async function handlePauseToggle(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       sopState = await pauseOrResumeSopRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -110,11 +122,11 @@
   async function handleManualStep(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       sopState = await captureSopManualStep();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -123,11 +135,11 @@
   async function handleUndoStep(): Promise<void> {
     if (busy || sopState.stepCount === 0) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       sopState = await undoLastSopStep();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -136,11 +148,11 @@
   async function handleToggleCaptureMode(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       sopState = await setSopCaptureActiveWindow(!sopState.captureActiveWindow);
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -149,11 +161,11 @@
   async function handleFinish(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       await finishSopRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -162,11 +174,11 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       await cancelSopRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -289,13 +301,20 @@
     min-height: 56px;
     display: flex;
     align-items: center;
-    justify-content: center;
+    justify-content: space-between;
     gap: 8px;
     padding: 0 12px;
     background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
     border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .pill::-webkit-scrollbar {
+    display: none;
   }
 
   .drag-handle {

@@ -7,6 +7,16 @@ pub enum NativeLocale {
     En,
 }
 
+impl NativeLocale {
+    pub fn code(self) -> &'static str {
+        match self {
+            NativeLocale::ZhCn => "zh-CN",
+            NativeLocale::ZhTw => "zh-TW",
+            NativeLocale::En => "en",
+        }
+    }
+}
+
 static ACTIVE_LOCALE: OnceLock<Mutex<NativeLocale>> = OnceLock::new();
 
 pub fn normalize_native_locale(raw: Option<&str>) -> NativeLocale {

@@ -1168,23 +1168,30 @@ pub async fn start_whisper_realtime_transcribe(
             let wav_clone = wav_path.clone();
             let lang_clone = lang.clone();
             let wh_mgr = app_bg.state::<AppState>().media_manager.whisper_manager().clone();
+            let cancel_for_chunk = Arc::clone(&cancel_flag);
 
             let chunk_res = tauri::async_runtime::spawn_blocking(move || {
                 let _wav_guard = TempPathGuard(Some(wav_clone.clone()));
-                let has_audio = WhisperPluginManager::extract_pcm16k_wav_chunk(
+                let has_audio = WhisperPluginManager::extract_pcm16k_wav_chunk_cancelable(
                     &ff_clone,
                     &src_clone,
                     cursor_s,
                     win_s,
                     &wav_clone,
                     hdr_clone.as_deref(),
+                    Some(cancel_for_chunk.as_ref()),
                 )
                 .map_err(|e| e.to_string())?;
                 if !has_audio {
                     return Ok::<(bool, Vec<BilingualSubtitleCue>), String>((false, Vec::new()));
                 }
                 let cues = wh_mgr
-                    .transcribe_wav_chunk(&wav_clone, &lang_clone, None)
+                    .transcribe_wav_chunk_cancelable(
+                        &wav_clone,
+                        &lang_clone,
+                        None,
+                        Some(cancel_for_chunk.as_ref()),
+                    )
                     .map_err(|e| e.to_string())?;
                 Ok((true, cues))
             })
@@ -1257,6 +1264,12 @@ pub async fn start_whisper_realtime_transcribe(
                         }
                     }
                 }
+            }
+
+            // Re-check cancellation after async translation so a canceled/restarted job never
+            // emits stale subtitle chunks into a newer media session.
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
             }
 
             let next_cursor = cursor_s + win_s;

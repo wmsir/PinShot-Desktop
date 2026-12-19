@@ -304,8 +304,11 @@
     }
   }
 
+  let checkoutCreateSeq = 0;
+
   async function createOrderNow(plan: CommercialPlanSpec, channel: 'wechat' | 'alipay'): Promise<void> {
     if (!onCreateInAppOrder) return;
+    const seq = ++checkoutCreateSeq;
     stopCheckoutPolling();
     checkoutCreating = true;
     checkoutError = '';
@@ -314,7 +317,7 @@
     checkoutOrder = null;
     try {
       const order = await onCreateInAppOrder(plan.id, channel, undefined);
-      if (destroyed || !checkoutOpen) return;
+      if (destroyed || !checkoutOpen || seq !== checkoutCreateSeq) return;
       checkoutOrder = order;
       if (onPollInAppOrderStatus) {
         pollInterval = setInterval(() => {
@@ -322,11 +325,11 @@
         }, 3000);
       }
     } catch (err) {
-      if (!destroyed) {
+      if (!destroyed && seq === checkoutCreateSeq) {
         checkoutError = `创建订单失败：${String(err)}`;
       }
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === checkoutCreateSeq) {
         checkoutCreating = false;
       }
     }
@@ -350,6 +353,7 @@
       checkoutError = '当前订单已超时失效（超过 30 分钟未支付），请点击下方「重试下单」重新生成订单。';
       return;
     }
+    const pollOrderId = checkoutOrder.orderId;
     checkoutPolling = true;
     if (manual) {
       checkoutError = '';
@@ -357,10 +361,10 @@
     }
     try {
       const res = await onPollInAppOrderStatus(
-        checkoutOrder.orderId,
+        pollOrderId,
         checkoutOrder.guestAccessToken || undefined
       );
-      if (destroyed) return;
+      if (destroyed || checkoutOrder?.orderId !== pollOrderId) return;
       if (res.paid) {
         stopCheckoutPolling();
         checkoutPaidResult = res;
@@ -1161,6 +1165,10 @@
     aria-label="应用内快速购买专业版"
     onmousedown={(e) => {
       if (e.target === e.currentTarget) {
+        // Protect uncopied paid guest license codes from accidental scrim clicks (matches Esc guard).
+        if (checkoutPaidResult?.licenseCode) {
+          return;
+        }
         if (checkoutPaidResult) {
           finishCheckoutPaid();
         } else {

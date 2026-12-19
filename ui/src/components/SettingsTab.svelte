@@ -229,13 +229,14 @@
 
   // Storage Locations local draft (Images / Videos / Clipboard — defaults to current exe sibling dir)
   let storageDraft = $state<StorageLocationsConfig>(createDefaultStorageLocationsConfig());
-  let lastSyncedStorageRef: StorageLocationsConfig | null = null;
+  let lastSyncedStorageKey = '';
   let migrateExistingData = $state(true);
 
   $effect(() => {
     const incoming = settings.storageLocations ?? createDefaultStorageLocationsConfig();
-    if (incoming !== lastSyncedStorageRef) {
-      lastSyncedStorageRef = incoming;
+    const key = JSON.stringify(incoming);
+    if (key !== lastSyncedStorageKey) {
+      lastSyncedStorageKey = key;
       storageDraft = { ...incoming };
     }
   });
@@ -286,7 +287,7 @@
   // Cloud Drive & NAS Remote Sync / Image Host local draft (secret kept out of settings.json, saved directly to OS keyring)
   let uploadDraft = $state<ImageUploadConfig>(createDefaultImageUploadConfig());
   let uploadSecretInput = $state('');
-  let lastSyncedUploadRef: ImageUploadConfig | null = null;
+  let lastSyncedUploadKey = '';
   let activePresetCategory = $state<'nas' | 'cloud_drive' | 'object_storage'>('nas');
 
   const PRESET_CATEGORIES: Array<{
@@ -308,8 +309,9 @@
 
   $effect(() => {
     const incoming = settings.imageUpload ?? createDefaultImageUploadConfig();
-    if (incoming !== lastSyncedUploadRef) {
-      lastSyncedUploadRef = incoming;
+    const key = JSON.stringify(incoming);
+    if (key !== lastSyncedUploadKey) {
+      lastSyncedUploadKey = key;
       uploadDraft = {
         ...createDefaultImageUploadConfig(),
         ...incoming,
@@ -381,12 +383,13 @@
   // BYO Screen In-Place Translation local draft (API key stored strictly in OS Keyring)
   let translationDraft = $state<TranslationConfig>(createDefaultTranslationConfig());
   let translationSecretInput = $state('');
-  let lastSyncedTranslationRef: TranslationConfig | null = null;
+  let lastSyncedTranslationKey = '';
 
   $effect(() => {
     const incoming = settings.translationConfig ?? createDefaultTranslationConfig();
-    if (incoming !== lastSyncedTranslationRef) {
-      lastSyncedTranslationRef = incoming;
+    const key = JSON.stringify(incoming);
+    if (key !== lastSyncedTranslationKey) {
+      lastSyncedTranslationKey = key;
       translationDraft = { ...incoming };
     }
   });
@@ -654,8 +657,13 @@
   }
 
   let ignoredAppsDraft = $state('');
+  let lastSyncedIgnoredAppsKey = '';
   $effect(() => {
-    ignoredAppsDraft = (settings.clipboardIgnoredApps ?? []).join(', ');
+    const joined = (settings.clipboardIgnoredApps ?? []).join(', ');
+    if (joined !== lastSyncedIgnoredAppsKey) {
+      lastSyncedIgnoredAppsKey = joined;
+      ignoredAppsDraft = joined;
+    }
   });
 
   function commitIgnoredApps(): void {
@@ -663,8 +671,34 @@
       .split(/[,，\n]/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    const current = settings.clipboardIgnoredApps ?? [];
+    if (
+      parsed.length === current.length &&
+      parsed.every((item, idx) => item === current[idx])
+    ) {
+      return;
+    }
     patch('clipboardIgnoredApps', parsed);
   }
+
+  let jpegQualityDraft = $state(92);
+  let lastSyncedJpegQuality = -1;
+  $effect(() => {
+    if (settings.jpegQuality !== lastSyncedJpegQuality) {
+      lastSyncedJpegQuality = settings.jpegQuality;
+      jpegQualityDraft = settings.jpegQuality;
+    }
+  });
+
+  let pinOpacityDraft = $state(100);
+  let lastSyncedPinOpacity = -1;
+  $effect(() => {
+    const pct = Math.round(settings.defaultPinOpacity * 100);
+    if (pct !== lastSyncedPinOpacity) {
+      lastSyncedPinOpacity = pct;
+      pinOpacityDraft = pct;
+    }
+  });
   const SETTINGS_SECTIONS = [
     { id: 'sec-appearance', label: '外观与集成' },
     { id: 'sec-clipboard', label: '剪贴板' },
@@ -968,7 +1002,7 @@
           aria-label="开启防遮挡专属分屏工作区"
           onchange={(e) => patchSplitDock('reserveWorkArea', e.currentTarget.checked)}
         />
-        <span>开启专属防遮挡工作区（Windows 系统级 AppBar 保留区 / macOS 智能并排）</span>
+        <span>开启专属防遮挡工作区（Windows 系统防遮挡保留区 / macOS 智能并排）</span>
       </label>
 
       <label class="toggle-item">
@@ -1368,7 +1402,7 @@
     {#if settings.exportFormat !== 'png'}
       <div class="setting-row">
         <div>
-          <strong>有损压缩画质 ({settings.jpegQuality}%)</strong>
+          <strong>有损压缩画质 ({jpegQualityDraft}%)</strong>
           <p>仅对 JPEG / WebP 生效，推荐 85% – 95%</p>
         </div>
         <input
@@ -1376,9 +1410,10 @@
           min="60"
           max="100"
           step="2"
-          value={settings.jpegQuality}
+          value={jpegQualityDraft}
           aria-label="调节 JPEG 或 WebP 导出质量"
-          oninput={(e) => patch('jpegQuality', Number(e.currentTarget.value))}
+          oninput={(e) => (jpegQualityDraft = Number(e.currentTarget.value))}
+          onchange={(e) => patch('jpegQuality', Number(e.currentTarget.value))}
         />
       </div>
     {/if}
@@ -1495,7 +1530,7 @@
 
     <div class="setting-row">
       <div>
-        <strong>新建置顶贴图默认不透明度 ({Math.round(settings.defaultPinOpacity * 100)}%)</strong>
+        <strong>新建置顶贴图默认不透明度 ({pinOpacityDraft}%)</strong>
         <p>设为半透明后配合鼠标穿透，可直接垫在页面上方核对像素细节</p>
       </div>
       <input
@@ -1503,9 +1538,10 @@
         min="30"
         max="100"
         step="5"
-        value={Math.round(settings.defaultPinOpacity * 100)}
+        value={pinOpacityDraft}
         aria-label="调节新建置顶贴图默认不透明度"
-        oninput={(e) => patch('defaultPinOpacity', Number(e.currentTarget.value) / 100)}
+        oninput={(e) => (pinOpacityDraft = Number(e.currentTarget.value))}
+        onchange={(e) => patch('defaultPinOpacity', Number(e.currentTarget.value) / 100)}
       />
     </div>
   </section>
@@ -1540,6 +1576,8 @@
         {#each OCR_MODES as mode (mode.id)}
           <button
             type="button"
+            role="tab"
+            aria-selected={(settings.ocrEngineMode ?? 'auto') === mode.id}
             class="seg-btn"
             class:active={(settings.ocrEngineMode ?? 'auto') === mode.id}
             disabled={mode.id === 'ppocr_v5' && !ocrEngineStatus.ppocrInstalled}
@@ -2226,7 +2264,7 @@
             onclick={() => handleSaveTranslation(false)}
           >
             <Icon name={savingTranslationConfig ? 'loader' : 'save'} size={13} />
-          {savingTranslationConfig ? '正在保存…' : '保存翻译配置'}
+            {savingTranslationConfig ? '正在保存…' : '保存翻译配置'}
           </button>
         {/if}
         {#if onTestTranslationConfig}
@@ -2240,6 +2278,19 @@
             {testingTranslationConfig ? '测试连接中…' : '🧪 测试翻译连接'}
           </button>
         {/if}
+      </div>
+    {:else if settings.translationConfig?.enabled && onSaveTranslationConfig}
+      <div class="upload-actions">
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled={savingTranslationConfig}
+          aria-label="保存并关闭屏幕原位翻译"
+          onclick={() => handleSaveTranslation(false)}
+        >
+          <Icon name={savingTranslationConfig ? 'loader' : 'save'} size={13} />
+          {savingTranslationConfig ? '正在保存…' : '保存关闭设置'}
+        </button>
       </div>
     {/if}
   </section>
@@ -2627,7 +2678,9 @@
                 <span class="hk-badge off">已停用</span>
               {:else if conflictMsg}
                 <span class="hk-badge warn">冲突</span>
-              {:else if report?.registered || !conflictMsg}
+              {:else if report && !report.registered}
+                <span class="hk-badge off">未注册</span>
+              {:else}
                 <span class="hk-badge ok">已生效</span>
               {/if}
             </div>

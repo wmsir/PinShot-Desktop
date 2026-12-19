@@ -58,6 +58,23 @@
   function pinCountInGroup(groupId: string): number {
     return pins.filter((p) => p.groupId === groupId).length;
   }
+
+  function handleCloseAllPins(): void {
+    if (pins.length === 0) return;
+    if (pins.length > 1 && !window.confirm(`确定关闭当前全部 ${pins.length} 张桌面置顶贴图吗？`)) {
+      return;
+    }
+    onCloseAllPins();
+  }
+
+  function handleCloseGroupPins(group: PinGroupInfo): void {
+    const count = pinCountInGroup(group.id);
+    if (count === 0) return;
+    if (count > 1 && !window.confirm(`确定关闭分组「${group.name}」内的全部 ${count} 张贴图吗？`)) {
+      return;
+    }
+    onCloseGroupPins(group.id);
+  }
 </script>
 
 <div class="tab-wrap">
@@ -125,7 +142,7 @@
           type="button"
           class="btn btn-danger"
           aria-label="关闭全部置顶贴图窗口"
-          onclick={onCloseAllPins}
+          onclick={handleCloseAllPins}
         >
           关闭全部
         </button>
@@ -208,7 +225,7 @@
                 type="button"
                 class="btn btn-sm btn-secondary"
                 aria-label={`关闭分组 ${g.name} 内的全部贴图`}
-                onclick={() => onCloseGroupPins(g.id)}
+                onclick={() => handleCloseGroupPins(g)}
               >
                 清空贴图
               </button>
@@ -245,12 +262,18 @@
                 {#if pin.clickThrough}
                   <span class="warn-tag">穿透中</span>
                 {/if}
+                {#if pin.locked}
+                  <span class="tag">已锁定</span>
+                {/if}
+                {#if pin.thumbnailMode}
+                  <span class="tag">缩略图</span>
+                {/if}
                 {#if pin.collapsed}
                   <span class="tag">已折叠</span>
                 {/if}
               </div>
               <div class="pin-sub mono">
-                位置 ({pin.x}, {pin.y}) · 旋转 {pin.rotationDeg}°{pin.grayscale ? ' · 灰阶' : ''}{pin.flipHorizontal ? ' · 镜像' : ''}
+                位置 ({pin.x}, {pin.y}) · 旋转 {pin.rotationDeg}°{pin.grayscale ? ' · 灰阶' : ''}{pin.flipHorizontal ? ' · 水平镜像' : ''}{pin.flipVertical ? ' · 垂直翻转' : ''}
               </div>
             </div>
 

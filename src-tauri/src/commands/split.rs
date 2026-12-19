@@ -125,6 +125,15 @@ pub fn apply_split_dock_window_and_work_area(
             dock_rect = os_dock;
             remaining_rect = os_rem;
             reserved_active = true;
+            if defer_to_win_appbar {
+                // `apply_split_dock_work_area` reveals the HWND via Win32 `SWP_SHOWWINDOW`, which
+                // bypasses Tauri/WebView2 controller visibility notifications; explicitly wake
+                // the WebView2 compositor so re-opened Split Dock never appears blank/white.
+                if let Some(win) = app.get_webview_window(windows::WINDOW_SPLIT_DOCK) {
+                    let _ = win.show();
+                    windows::wake_webview_compositor(&win, true);
+                }
+            }
             if auto_fit_external {
                 let _ = fit_external_window_to_rect(remaining_rect, scale);
             }
@@ -634,7 +643,9 @@ pub async fn add_item_to_split_dock(
                 if !is_feature_unlocked(&status, ProFeatureKey::UnlimitedPin, current_count) {
                     break;
                 }
-                let (fid, w, h) = materialize_pin_frame_for_split(&state, &meta, "dock")?;
+                let Ok((fid, w, h)) = materialize_pin_frame_for_split(&state, &meta, "dock") else {
+                    continue;
+                };
                 let item = SplitDockItem {
                     id: format!("dock_{}", uuid::Uuid::new_v4().simple()),
                     kind: if meta.is_text_card {

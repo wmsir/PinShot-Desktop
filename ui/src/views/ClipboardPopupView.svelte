@@ -116,9 +116,15 @@
     }
   }
 
+  let initialFilterSynced = false;
   $effect(() => {
     const query = searchQuery;
     void kindFilter;
+    // Skip duplicate initial fetch on mount (onMount already calls refreshData(false)).
+    if (!initialFilterSynced) {
+      initialFilterSynced = true;
+      return;
+    }
     // A new query or filter starts from the best match at the top; typing is debounced so a
     // burst of keystrokes triggers one backend search instead of one per key.
     activeIndex = 0;
@@ -327,6 +333,10 @@
     if (!active) return;
 
     if (e.key === 'Enter') {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('button, a')) {
+        return;
+      }
       e.preventDefault();
       void handleCopyAndHide(active, e.shiftKey);
       return;
@@ -385,7 +395,11 @@
         class:queue-on={Boolean(status.queueMode)}
         title="开启后每次复制自动加入顺序粘贴队列，按 Ctrl+Alt+V 依次出队"
         aria-label={status.queueMode ? '关闭队列顺序粘贴录制模式' : '开启队列顺序粘贴录制模式'}
-        onclick={() => setClipboardQueueMode(!status.queueMode).then((st) => (status = st))}
+        onclick={() => {
+          void setClipboardQueueMode(!status.queueMode)
+            .then((st) => (status = st))
+            .catch((err) => flash(String(err)));
+        }}
       >
         {status.queueMode ? `队列中(${status.queueLength ?? 0})` : `队列(${status.queueLength ?? 0})`}
       </button>
@@ -396,8 +410,12 @@
           title="将队列下一条内容写入系统剪贴板 (Ctrl+Alt+V)"
           aria-label="出队下一条粘贴队列记录"
           onclick={async () => {
-            await popPasteStackNext();
-            await closeClipboardPopup();
+            try {
+              await popPasteStackNext();
+              await closeClipboardPopup();
+            } catch (err) {
+              flash(String(err));
+            }
           }}
         >
           <Icon name="zap" size={11} />
@@ -410,7 +428,11 @@
         class:warn={status.paused}
         title={status.paused ? '已暂停监听，点击恢复' : '暂停后台记录（隐私保护）'}
         aria-label={status.paused ? '恢复剪贴板自动记录' : '暂停剪贴板自动记录'}
-        onclick={() => setClipboardPaused(!status.paused).then((st) => (status = st))}
+        onclick={() => {
+          void setClipboardPaused(!status.paused)
+            .then((st) => (status = st))
+            .catch((err) => flash(String(err)));
+        }}
       >
         <Icon name={status.paused ? 'play' : 'pause'} size={11} />
         {status.paused ? '恢复' : '暂停'}
@@ -421,8 +443,12 @@
         title="打开主界面管理全部记录"
         aria-label="打开瞬贴主窗口"
         onclick={async () => {
-          await closeClipboardPopup();
-          await showMainWindow();
+          try {
+            await closeClipboardPopup();
+            await showMainWindow();
+          } catch (err) {
+            flash(String(err));
+          }
         }}
       >
         管理
@@ -432,7 +458,7 @@
         class="mini-btn close"
         title="关闭 (Esc)"
         aria-label="关闭快速剪贴板面板"
-        onclick={() => closeClipboardPopup()}
+        onclick={() => void closeClipboardPopup().catch(() => {})}
       >
         <Icon name="x" size={13} />
       </button>
@@ -491,7 +517,12 @@
             }
           }}
           onkeydown={(e) => {
-            if (e.key === 'Enter') void handleCopyAndHide(entry, e.shiftKey);
+            if (e.isComposing || e.keyCode === 229) return;
+            if (e.key === 'Enter' && e.target === e.currentTarget) {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleCopyAndHide(entry, e.shiftKey);
+            }
           }}
         >
           <span class="kind-pill kind-{entry.kind}">{KIND_TAG[entry.kind]}</span>
@@ -655,10 +686,12 @@
   }
 
   .popup-head {
-    padding: 10px 12px;
+    padding: 8px 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
     background: var(--bg-card);
     border-bottom: 1px solid var(--border-subtle);
     cursor: grab;
@@ -689,7 +722,14 @@
   .head-btns {
     display: flex;
     align-items: center;
-    gap: 5px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .mini-btn.close {
+    flex-shrink: 0;
   }
 
   .mini-btn {

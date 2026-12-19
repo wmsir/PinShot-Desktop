@@ -107,6 +107,7 @@
   });
 
   function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (e.key === 'Escape') {
       if (focusedItemId) {
@@ -378,6 +379,11 @@
 
   function handleFocusWheel(e: WheelEvent): void {
     if (!focusedItem) return;
+    const el = e.currentTarget as HTMLElement | null;
+    const canScrollY = el ? el.scrollHeight > el.clientHeight + 2 : false;
+    if (!(e.ctrlKey || e.metaKey) && canScrollY) {
+      return;
+    }
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.15 : -0.15;
     focusZoom = Math.max(0.5, Math.min(3.5, Number((focusZoom + delta).toFixed(2))));
@@ -603,8 +609,17 @@
             class="note-input"
             rows="3"
             bind:value={quickNoteText}
-            placeholder="输入接口字段、代码片段或演讲提纲，回车加入侧边参考栏…"
+            placeholder="输入接口字段、代码片段或演讲提纲，回车加入侧边参考栏（Shift+Enter 换行）…"
             aria-label="输入分屏参考便签文本内容"
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                if (quickNoteText.trim() && !busy) {
+                  void handleSubmitQuickNote();
+                }
+              }
+            }}
           ></textarea>
           <div class="note-actions">
             <button
@@ -966,8 +981,21 @@
   .brand-lockup {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .title-text,
+  .mode-pill {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .win-btns {
+    flex-shrink: 0;
   }
 
   .brand-dot {
@@ -1416,11 +1444,12 @@
     background: var(--bg-stage);
     display: flex;
     align-items: flex-start;
-    justify-content: center;
+    justify-content: flex-start;
   }
 
   .focus-img {
     height: auto;
+    margin: 0 auto;
     border-radius: var(--radius-sm);
     box-shadow: var(--shadow-md);
   }

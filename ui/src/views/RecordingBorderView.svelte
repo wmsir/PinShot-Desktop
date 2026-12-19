@@ -13,6 +13,7 @@
     borderPx?: number;
   }
 
+  let active = $state(true);
   let paused = $state(false);
   let mode = $state<RecordingBorderMode>('mp4');
 
@@ -57,6 +58,7 @@
       const subs = await Promise.all([
         subscribeEvent<RecordingBorderPayload>('recording-border-updated', (payload) => {
           if (disposed || !payload || typeof payload !== 'object') return;
+          if (typeof payload.active === 'boolean') active = payload.active;
           if (payload.mode === 'gif' || payload.mode === 'mp4' || payload.mode === 'scroll') {
             mode = payload.mode;
           }
@@ -66,9 +68,8 @@
           if (!disposed && mode === 'mp4') void syncRecState();
         }),
         subscribeEvent('gif-bar-updated', () => {
-          if (!disposed) {
+          if (!disposed && mode === 'gif') {
             paused = false;
-            mode = 'gif';
           }
         }),
       ]);
@@ -93,6 +94,7 @@
 -->
 <div
   class="border-shell"
+  class:inactive={!active}
   class:paused
   class:gif={mode === 'gif'}
   class:scroll={mode === 'scroll'}
@@ -130,6 +132,10 @@
 
   .border-shell.scroll .perimeter {
     border-color: rgba(56, 189, 248, 0.94);
+  }
+
+  .border-shell.inactive .perimeter {
+    animation: none;
   }
 
   .border-shell.paused .perimeter {

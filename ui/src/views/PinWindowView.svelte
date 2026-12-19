@@ -194,29 +194,32 @@
     }
   }
 
+  $effect(() => {
+    const el = shellEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    syncViewportSize();
+    const ro = new ResizeObserver(() => syncViewportSize());
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
   onMount(() => {
     let disposed = false;
     let un1: (() => void) | null = null;
     let un2: (() => void) | null = null;
     let un3: (() => void) | null = null;
-    let ro: ResizeObserver | null = null;
 
     syncViewportSize();
     const onResize = () => syncViewportSize();
     window.addEventListener('resize', onResize);
 
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => syncViewportSize());
-      if (shellEl) ro.observe(shellEl);
-    }
-
     void (async () => {
-      await refreshMeta();
-      if (disposed) return;
-      if (ro && shellEl) {
-        ro.disconnect();
-        ro.observe(shellEl);
+      try {
+        await refreshMeta();
+      } catch {
+        // Keep subscribing so pin-updated / pins-updated can still recover metadata
       }
+      if (disposed) return;
 
       const fn1 = await subscribeEvent<PinWindowMeta>('pin-updated', (updated) => {
         if (!disposed && updated && updated.pinId === pinId) {
@@ -254,7 +257,6 @@
     return () => {
       disposed = true;
       window.removeEventListener('resize', onResize);
-      if (ro) ro.disconnect();
       if (un1) un1();
       if (un2) un2();
       if (un3) un3();
@@ -273,28 +275,59 @@
     });
   }
 
-  async function handleWheel(e: WheelEvent): Promise<void> {
+  let wheelBusy = false;
+  let pendingWheelPatch: { scale?: number; opacity?: number } | null = null;
+
+  async function flushWheelPatch(): Promise<void> {
+    if (wheelBusy || !meta) return;
+    wheelBusy = true;
+    try {
+      while (pendingWheelPatch && meta) {
+        const nextPatch = pendingWheelPatch;
+        pendingWheelPatch = null;
+        const updated = await updatePinTransform({ pinId: meta.pinId, ...nextPatch });
+        meta = updated;
+      }
+    } catch {
+      // Ignore transient wheel transform errors
+    } finally {
+      wheelBusy = false;
+    }
+  }
+
+  function handleWheel(e: WheelEvent): void {
     if (!meta || meta.collapsed) return;
+    const target = e.target as HTMLElement | null;
+    if (!(e.ctrlKey || e.metaKey) && target) {
+      const scrollable = target.closest('.text-pin-body, .qr-overlay') as HTMLElement | null;
+      if (scrollable && scrollable.scrollHeight > scrollable.clientHeight + 2) {
+        return;
+      }
+    }
     e.preventDefault();
     const step = e.deltaY < 0 ? 1 : -1;
     if (e.ctrlKey || e.metaKey) {
+      const baseOpacity = pendingWheelPatch?.opacity ?? meta.opacity;
       const nextOpacity = Math.max(
         0.2,
-        Math.min(1.0, Number((meta.opacity + step * 0.08).toFixed(2)))
+        Math.min(1.0, Number((baseOpacity + step * 0.08).toFixed(2)))
       );
-      meta = await updatePinTransform({ pinId: meta.pinId, opacity: nextOpacity });
+      pendingWheelPatch = { ...(pendingWheelPatch ?? {}), opacity: nextOpacity };
       flashHud(`透明度 ${Math.round(nextOpacity * 100)}%`);
+      void flushWheelPatch();
     } else if (!meta.thumbnailMode) {
       if (meta.locked) {
         flashHud('贴图已锁定 (L 解锁)');
         return;
       }
+      const baseScale = pendingWheelPatch?.scale ?? meta.scale;
       const nextScale = Math.max(
         0.3,
-        Math.min(3.0, Number((meta.scale + step * 0.1).toFixed(2)))
+        Math.min(3.0, Number((baseScale + step * 0.1).toFixed(2)))
       );
-      meta = await updatePinTransform({ pinId: meta.pinId, scale: nextScale });
+      pendingWheelPatch = { ...(pendingWheelPatch ?? {}), scale: nextScale };
       flashHud(`${Math.round(nextScale * 100)}%`);
+      void flushWheelPatch();
     }
   }
 
@@ -506,6 +539,10 @@
       e.preventDefault();
       void handleSave(false);
     } else if (e.key === ' ') {
+      const target = e.target as HTMLElement | null;
+      if (target && target.closest('button, a, input, textarea, select')) {
+        return;
+      }
       e.preventDefault();
       void handleToggleCollapse();
     } else if (e.key === '0') {
@@ -552,9 +589,11 @@
       const step = e.shiftKey ? 10 : 1;
       const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
       const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
-      void nudgePinPosition(meta.pinId, dx, dy).then((next) => {
-        meta = next;
-      });
+      void nudgePinPosition(meta.pinId, dx, dy)
+        .then((next) => {
+          meta = next;
+        })
+        .catch(() => {});
     } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
       if (lower === 'r') {
         void handleRotateBy(e.shiftKey ? -90 : 90);
@@ -1074,8 +1113,14 @@
     flex-wrap: nowrap;
     white-space: nowrap;
     max-width: calc(100% - 10px);
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     z-index: 30;
+  }
+
+  .hover-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .hover-bar.is-micro {

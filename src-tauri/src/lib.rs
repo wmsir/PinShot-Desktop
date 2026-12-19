@@ -376,37 +376,52 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
                 );
             }
             HotkeyAction::RepeatLastCapture => {
-                let _ =
+                report_hotkey_failure(
+                    &app_owned,
+                    "重复上次截屏失败",
                     commands::capture::repeat_last_capture(app_owned.clone(), state, Some(true))
-                        .await;
+                        .await,
+                );
             }
             HotkeyAction::DelayCapture => {
-                let _ = commands::capture::start_delayed_capture(
-                    app_owned.clone(),
-                    state,
-                    None,
-                    Some(CaptureMode::Standard),
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "延时截屏未能启动",
+                    commands::capture::start_delayed_capture(
+                        app_owned.clone(),
+                        state,
+                        None,
+                        Some(CaptureMode::Standard),
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::ToggleAllPins => {
                 let _ = commands::pin::toggle_all_pins_visibility(app_owned.clone(), state).await;
             }
             HotkeyAction::ToggleSplitDock => {
-                let _ = commands::split::open_or_toggle_split_dock(
-                    app_owned.clone(),
-                    state,
-                    None,
-                    None,
-                )
-                .await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "侧边分屏停靠栏启动失败",
+                    commands::split::open_or_toggle_split_dock(
+                        app_owned.clone(),
+                        state,
+                        None,
+                        None,
+                    )
+                    .await,
+                );
             }
             HotkeyAction::ClipboardHistory => {
                 let _ = windows::toggle_clipboard_popup_window(&app_owned);
             }
             HotkeyAction::PasteStackNext => {
-                let _ = commands::clipboard::pop_paste_stack_next(app_owned.clone(), state).await;
+                report_hotkey_failure(
+                    &app_owned,
+                    "队列粘贴失败",
+                    commands::clipboard::pop_paste_stack_next(app_owned.clone(), state).await,
+                );
             }
             HotkeyAction::ToggleTeleprompter => {
                 let _ = windows::toggle_teleprompter_window(&app_owned);
@@ -973,11 +988,11 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_clear_ct" => dispatch_hotkey_action(handle, HotkeyAction::ToggleClickThrough),
             "tray_show" => windows::show_main_window(handle),
             "tray_quit" => {
-                if let Some(st) = handle.try_state::<AppState>() {
-                    st.finalize_active_media_on_exit();
-                    st.flush_pending_persistence();
-                }
-                handle.exit(0);
+                let app_exit = handle.clone();
+                std::thread::spawn(move || {
+                    commands::settings::prepare_for_process_exit(&app_exit);
+                    app_exit.exit(0);
+                });
             }
             _ => {}
         })
@@ -1473,6 +1488,14 @@ pub fn run() {
     tauri::Builder::default()
         // Single-instance plugin MUST be registered FIRST in Tauri v2.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let consented = app
+                .try_state::<AppState>()
+                .is_some_and(|st| st.is_privacy_consent_accepted());
+            if !consented {
+                windows::show_main_window(app);
+                let _ = app.emit("single-instance-focus", true);
+                return;
+            }
             let cli_args: Vec<String> = argv.into_iter().skip(1).collect();
             if let Some(photo_path) = extract_first_photo_arg(&cli_args, Some(&cwd)) {
                 let app_open = app.clone();
@@ -1712,6 +1735,17 @@ pub fn run() {
                     if should_hide {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        // Hidden prewarmed tool windows (`overlay`, `recorder-bar`) would keep the
+                        // process alive as an unrecoverable headless zombie if `main` were simply
+                        // closed; perform graceful shutdown and terminate the app cleanly instead.
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let app_exit = app.clone();
+                        std::thread::spawn(move || {
+                            commands::settings::prepare_for_process_exit(&app_exit);
+                            app_exit.exit(0);
+                        });
                     }
                 } else if label == windows::WINDOW_SPLIT_DOCK {
                     // Intercept Alt+F4 / OS close on the Split-Screen Reference Dock so the Win32
@@ -1748,7 +1782,14 @@ pub fn run() {
                             cfg.enabled = false;
                             let _ = app.emit("camera-bubble-updated", &*cfg);
                         }
+                        if let Ok(mut s) = st.settings.lock() {
+                            if s.camera_bubble.enabled {
+                                s.camera_bubble.enabled = false;
+                                st.persist_settings(&s);
+                            }
+                        }
                     }
+                    windows::sync_recording_border_menu_state(app, None);
                 } else if label == windows::WINDOW_PHOTO_EDITOR {
                     if let Some(state) = window.app_handle().try_state::<AppState>() {
                         let prev = state
@@ -1772,7 +1813,10 @@ pub fn run() {
                     let app_owned = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let st = app_owned.state::<AppState>();
-                        let active = st.video_recorder.lock().is_ok_and(|g| g.is_some());
+                        let active = st.video_recorder.lock().is_ok_and(|g| g.is_some())
+                            || st.recording_state.lock().is_ok_and(|r| {
+                                !matches!(r.status, pinshot_core::RecordingStatus::Idle)
+                            });
                         if active {
                             let _ = commands::media::cancel_screen_recording(app_owned.clone(), st)
                                 .await;
@@ -1784,7 +1828,10 @@ pub fn run() {
                     let app_owned = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let st = app_owned.state::<AppState>();
-                        let active = st.gif_recorder.lock().is_ok_and(|g| g.is_some());
+                        let active = st.gif_recorder.lock().is_ok_and(|g| g.is_some())
+                            || st.gif_state.lock().is_ok_and(|g| {
+                                !matches!(g.status, pinshot_core::GifRecordingStatus::Idle)
+                            });
                         if active {
                             let _ =
                                 commands::media::cancel_gif_recording(app_owned.clone(), st).await;
@@ -1796,11 +1843,8 @@ pub fn run() {
                     let app_owned = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let st = app_owned.state::<AppState>();
-                        let active = st.scroll_session.lock().is_ok_and(|g| g.is_some());
-                        if active {
-                            let _ =
-                                commands::media::cancel_scroll_capture(app_owned.clone(), st).await;
-                        }
+                        let _ =
+                            commands::media::cancel_scroll_capture(app_owned.clone(), st).await;
                     });
                 }
             }
@@ -1877,10 +1921,27 @@ pub fn run() {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
                     }
+                } else if label == windows::WINDOW_VIDEO_PREVIEW {
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let prev = state
+                            .active_video_export
+                            .lock()
+                            .ok()
+                            .and_then(|mut active| active.take().map(|s| s.cover_frame_id));
+                        if let Some(fid) = prev {
+                            let _ = state.release_frame_if_unreferenced(&fid);
+                        }
+                    }
                 } else if label == windows::WINDOW_SOP_BAR {
                     if let Some(state) = app.try_state::<AppState>() {
                         commands::sop::abort_sop_recorder_nonblocking(app, &state);
                     }
+                } else if label == windows::WINDOW_MAIN {
+                    let app_exit = app.clone();
+                    std::thread::spawn(move || {
+                        commands::settings::prepare_for_process_exit(&app_exit);
+                        app_exit.exit(0);
+                    });
                 }
             }
             _ => {}
@@ -2202,6 +2263,13 @@ pub fn run() {
         .run(|app, event| match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Opened { urls } => {
+                let consented = app
+                    .try_state::<AppState>()
+                    .is_some_and(|st| st.is_privacy_consent_accepted());
+                if !consented {
+                    windows::show_main_window(app);
+                    return;
+                }
                 for url in urls {
                     if let Ok(path) = url.to_file_path() {
                         if path.is_file() && pinshot_platform::is_supported_photo_path(&path) {

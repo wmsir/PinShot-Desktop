@@ -497,6 +497,38 @@ pub fn sync_recording_border_menu_state(app: &AppHandle, mode_override: Option<&
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
 
+    let format_hotkey = |raw: &str| -> String {
+        #[cfg(target_os = "macos")]
+        {
+            raw.replace("CommandOrControl", "Cmd")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            raw.replace("CommandOrControl", "Ctrl")
+        }
+    };
+    let (stop_shortcut, marker_shortcut) = st
+        .settings
+        .lock()
+        .map(|s| {
+            let stop = s
+                .hotkeys
+                .iter()
+                .find(|h| h.action == pinshot_core::HotkeyAction::RecordScreen)
+                .filter(|h| h.enabled && !h.shortcut.trim().is_empty())
+                .map(|h| format_hotkey(&h.shortcut))
+                .unwrap_or_default();
+            let marker = s
+                .hotkeys
+                .iter()
+                .find(|h| h.action == pinshot_core::HotkeyAction::RecordingMarker)
+                .filter(|h| h.enabled && !h.shortcut.trim().is_empty())
+                .map(|h| format_hotkey(&h.shortcut))
+                .unwrap_or_default();
+            (stop, marker)
+        })
+        .unwrap_or_else(|_| ("Ctrl+Shift+R".to_string(), "Ctrl+Shift+M".to_string()));
+
     pinshot_platform::sync_native_recording_border_menu_state(
         pinshot_platform::NativeRecordingBorderMenuState {
             mode,
@@ -506,6 +538,9 @@ pub fn sync_recording_border_menu_state(app: &AppHandle, mode_override: Option<&
             mic_muted,
             camera_visible,
             teleprompter_visible,
+            locale: crate::native_l10n::active_locale().code().to_string(),
+            stop_shortcut,
+            marker_shortcut,
         },
     );
 }
@@ -1953,6 +1988,7 @@ pub fn open_or_position_split_dock_window(
         .visible(false)
         .build()
         .map_err(|e| format!("failed to open split-dock window: {e}"))?;
+        disable_dwm_transitions(&created);
         apply_window_capture_exclusion(&created, exclude_from_capture);
         created
     };

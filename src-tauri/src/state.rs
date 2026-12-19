@@ -743,7 +743,7 @@ pub struct AppState {
     pub device_id: Mutex<Option<String>>,
     pub media_manager: MediaEngineManager,
     pub frames: Arc<Mutex<PixelFrameStore>>,
-    pub media_files: Mutex<HashMap<String, PathBuf>>,
+    pub media_files: Mutex<std::collections::VecDeque<(String, PathBuf)>>,
     pub hotkey_reports: Mutex<Vec<HotkeyRegistrationReport>>,
     pub toast_generation: Arc<AtomicU64>,
     pub active_capture: Mutex<Option<CaptureSessionData>>,
@@ -812,6 +812,7 @@ impl AppState {
         default_storage_root: PathBuf,
         is_exe_sibling_writable: bool,
     ) -> Self {
+        register_app_data_dir(&app_data_dir);
         let _ = fs::create_dir_all(&app_data_dir);
         let _ = fs::create_dir_all(app_data_dir.join("transcode_tmp"));
         let _ = fs::create_dir_all(&default_storage_root);
@@ -996,7 +997,7 @@ impl AppState {
             device_id: Mutex::new(device_id),
             media_manager,
             frames: Arc::new(Mutex::new(PixelFrameStore::new())),
-            media_files: Mutex::new(HashMap::new()),
+            media_files: Mutex::new(std::collections::VecDeque::new()),
             hotkey_reports: Mutex::new(Vec::new()),
             toast_generation: Arc::new(AtomicU64::new(0)),
             active_capture: Mutex::new(None),
@@ -1430,6 +1431,16 @@ impl AppState {
                 self.resolve_existing_media_path(&removed.file_path, removed.kind)
             {
                 let _ = fs::remove_file(&resolved);
+                if removed.kind == CaptureHistoryKind::Recording {
+                    for suffix in [".pinshot-rec.json", ".pinshot-studio.json"] {
+                        let mut sidecar = resolved.as_os_str().to_os_string();
+                        sidecar.push(suffix);
+                        let sidecar_path = PathBuf::from(sidecar);
+                        if self.is_path_inside_managed_storage(&sidecar_path) {
+                            let _ = fs::remove_file(&sidecar_path);
+                        }
+                    }
+                }
             }
         }
         if let Some(thumb) = &removed.thumbnail_path {
@@ -1502,6 +1513,9 @@ impl AppState {
         }
         if let Some(scroll) = self.scroll_session.lock().ok().and_then(|mut g| g.take()) {
             scroll.cancel();
+        }
+        if let Some(mut sop) = self.sop_recorder.lock().ok().and_then(|mut g| g.take()) {
+            let _ = sop.stop_and_join();
         }
         if let Ok(mut cancel_guard) = self.whisper_cancel.lock() {
             if let Some(flag) = cancel_guard.take() {
@@ -1611,7 +1625,7 @@ impl AppState {
 
         for old in evicted {
             if let Some(path) = old.image_path {
-                if !path.is_empty() {
+                if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(&path)) {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -1735,7 +1749,7 @@ impl AppState {
 
         for old in evicted {
             if let Some(path) = old.image_path {
-                if !path.is_empty() {
+                if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(&path)) {
                     let _ = fs::remove_file(path);
                 }
             }
@@ -1791,7 +1805,7 @@ impl AppState {
             }
             for item in &removed {
                 if let Some(ref path) = item.image_path {
-                    if !path.is_empty() {
+                    if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(path)) {
                         let _ = fs::remove_file(path);
                     }
                 }
@@ -1949,25 +1963,28 @@ impl AppState {
     }
 
     /// Registers an on-disk video file for zero-copy HTTP 206 streaming via `pinshot://localhost/media/<id>`.
+    /// Uses strict FIFO eviction so newly opened / active playback entries are never evicted at random.
     pub fn register_media_file(&self, path: &Path) -> String {
         let mut guard = self.media_files.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((existing_id, _)) = guard.iter().find(|(_, p)| p.as_path() == path) {
-            return existing_id.clone();
-        }
-        if guard.len() >= 32 {
-            if let Some(first_key) = guard.keys().next().cloned() {
-                guard.remove(&first_key);
+        if let Some(pos) = guard.iter().position(|(_, p)| p.as_path() == path) {
+            if let Some(entry) = guard.remove(pos) {
+                let id = entry.0.clone();
+                guard.push_back(entry);
+                return id;
             }
         }
+        while guard.len() >= 32 {
+            let _ = guard.pop_front();
+        }
         let media_id = format!("media_{}", uuid::Uuid::new_v4().simple());
-        guard.insert(media_id.clone(), path.to_path_buf());
+        guard.push_back((media_id.clone(), path.to_path_buf()));
         media_id
     }
 
     /// Resolves a registered media ID back to its on-disk video path (falling back to persisted recording history).
     pub fn resolve_media_file_path(&self, media_id: &str) -> Option<PathBuf> {
         if let Ok(guard) = self.media_files.lock() {
-            if let Some(path) = guard.get(media_id) {
+            if let Some((_, path)) = guard.iter().find(|(id, _)| id == media_id) {
                 if path.is_file() {
                     return Some(path.clone());
                 }
@@ -2263,6 +2280,11 @@ impl AppState {
         for p in &live_paths {
             if let Some(fname) = extract_cross_platform_file_name(p) {
                 live_filenames.insert(fname.to_string());
+                let lower = fname.to_ascii_lowercase();
+                if lower.ends_with(".mp4") || lower.ends_with(".webm") {
+                    live_filenames.insert(format!("{fname}.pinshot-rec.json"));
+                    live_filenames.insert(format!("{fname}.pinshot-studio.json"));
+                }
             }
         }
 
@@ -2877,6 +2899,82 @@ pub fn is_trusted_fwpt_license_origin(raw: &str) -> bool {
     cfg!(any(debug_assertions, test))
         && parsed.scheme() == "http"
         && matches!(host.as_str(), "127.0.0.1" | "localhost")
+}
+
+static REGISTERED_APP_DATA_DIR: std::sync::RwLock<Option<PathBuf>> =
+    std::sync::RwLock::new(None);
+
+pub(crate) fn register_app_data_dir(dir: &Path) {
+    if let Ok(mut guard) = REGISTERED_APP_DATA_DIR.write() {
+        *guard = Some(dir.to_path_buf());
+    }
+}
+
+pub fn registered_app_data_dir() -> Option<PathBuf> {
+    REGISTERED_APP_DATA_DIR
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Validates a frontend-supplied export target folder (blocking UNC shares, `..`, system
+/// startup/SSH directories, PinShot's internal config/plugin root, and the executable directory).
+pub fn validate_export_target_dir(raw_dir: &str, app_data_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("导出文件夹路径不能为空或包含非法字符".to_string());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("出于安全考虑，不允许直接导出到网络共享 UNC 路径".to_string());
+    }
+    let dir = PathBuf::from(trimmed);
+    for comp in dir.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("导出文件夹路径不允许包含上级目录跳转 (`..`)".to_string());
+        }
+    }
+    if !dir.is_dir() {
+        return Err("请选择一个已存在的文件夹".to_string());
+    }
+    let norm_lower = format!("{}/", trimmed.replace('\\', "/").trim_end_matches('/')).to_ascii_lowercase();
+    for forbidden in [
+        "/.ssh/",
+        "/start menu/programs/startup/",
+        "/launchagents/",
+        "/launchdaemons/",
+    ] {
+        if norm_lower.contains(forbidden) {
+            return Err("出于安全考虑，禁止导出到系统启动项或敏感配置目录".to_string());
+        }
+    }
+    if let (Ok(canon_app_data), Ok(canon_dir)) = (fs::canonicalize(app_data_dir), fs::canonicalize(&dir)) {
+        if let Ok(rel) = canon_dir.strip_prefix(&canon_app_data) {
+            let first_sub = rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .map(str::to_ascii_lowercase);
+            let is_user_media_subfolder = matches!(
+                first_sub.as_deref(),
+                Some("images" | "videos" | "recordings" | "captures")
+            );
+            if !is_user_media_subfolder {
+                return Err("禁止导出到 PinShot 内部应用数据目录".to_string());
+            }
+        }
+    }
+    if let Ok(exe_dir) = std::env::current_exe().and_then(|p| {
+        p.parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no exe dir"))
+    }) {
+        if let (Ok(canon_exe_dir), Ok(canon_dir)) = (fs::canonicalize(&exe_dir), fs::canonicalize(&dir)) {
+            if canon_dir == canon_exe_dir {
+                return Err("禁止导出到程序安装目录".to_string());
+            }
+        }
+    }
+    Ok(dir)
 }
 
 /// Validates a frontend-supplied export target path against an extension allowlist and blocks
@@ -3676,6 +3774,30 @@ mod tests {
         let persisted = fs::read_to_string(state.effective_clipboard_dir().join("clipboard.json"))
             .unwrap_or_default();
         assert!(!persisted.contains(sensitive_text));
+
+        // Export target directory validation blocks UNC / sensitive / app_data root
+        let good_dir = base.join("exports");
+        let app_data_videos = app_data.join("videos");
+        fs::create_dir_all(&good_dir).expect("create good dir");
+        fs::create_dir_all(&app_data_videos).expect("create app_data videos dir");
+        assert!(validate_export_target_dir(&good_dir.to_string_lossy(), &app_data).is_ok());
+        assert!(validate_export_target_dir(r"\\attacker\share\out", &app_data).is_err());
+        assert!(validate_export_target_dir(&app_data.to_string_lossy(), &app_data).is_err());
+        assert!(validate_export_target_dir(&app_data_videos.to_string_lossy(), &app_data).is_ok());
+
+        // FIFO media_files registry preserves newest 32 entries and drops oldest deterministically
+        let media_dir = base.join("media_fifo");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        let mut ids = Vec::new();
+        for idx in 0..35usize {
+            let p = media_dir.join(format!("clip_{idx:02}.mp4"));
+            fs::write(&p, b"mp4").expect("write clip");
+            ids.push(state.register_media_file(&p));
+        }
+        assert!(state.resolve_media_file_path(&ids[0]).is_none());
+        assert!(state.resolve_media_file_path(&ids[2]).is_none());
+        assert!(state.resolve_media_file_path(&ids[3]).is_some());
+        assert!(state.resolve_media_file_path(&ids[34]).is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

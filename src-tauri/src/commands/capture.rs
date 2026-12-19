@@ -338,6 +338,9 @@ pub async fn switch_capture_display(
     state: State<'_, AppState>,
     display_id: u32,
 ) -> Result<CaptureSessionData, String> {
+    let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
+        return Err("正在准备截屏画面，请稍候".to_string());
+    };
     let target_mode = state
         .active_capture
         .lock()
@@ -349,49 +352,62 @@ pub async fn switch_capture_display(
         .lock()
         .map(|s| {
             (
-                s.enable_smart_snap && target_mode != CaptureMode::Eyedropper,
+                s.enable_smart_snap
+                    && !matches!(
+                        target_mode,
+                        CaptureMode::Eyedropper | CaptureMode::RecordFullscreen
+                    ),
                 s.hdr_tone_mapping_enabled,
             )
         })
-        .unwrap_or((target_mode != CaptureMode::Eyedropper, false));
+        .unwrap_or((
+            !matches!(
+                target_mode,
+                CaptureMode::Eyedropper | CaptureMode::RecordFullscreen
+            ),
+            false,
+        ));
 
     let was_overlay_vis = windows::is_overlay_window_visible(&app);
     windows::hide_overlay_window_silent(&app);
     windows::wait_for_compositor_after_hide(was_overlay_vis).await;
 
-    let capture_result = tauri::async_runtime::spawn_blocking(move || {
-        let available_displays = platform_list_displays().unwrap_or_default();
-        let (display_info, mut frame) =
-            capture_display(Some(display_id)).map_err(|e| format!("切换显示器截屏失败: {e}"))?;
-        if hdr_tone_map {
-            apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
-        }
-        let window_rects = list_visible_window_rects(
-            display_info.x,
-            display_info.y,
-            display_info.width_px,
-            display_info.height_px,
-            display_info.scale_factor,
-        );
-        let smart_snap_rects = if enable_smart_snap {
-            detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
-        } else {
-            Vec::new()
-        };
-        Ok::<_, String>((
-            display_info,
-            frame,
-            window_rects,
-            smart_snap_rects,
-            available_displays,
-        ))
-    })
+    let capture_result = tokio::time::timeout(
+        Duration::from_secs(12),
+        tauri::async_runtime::spawn_blocking(move || {
+            let available_displays = platform_list_displays().unwrap_or_default();
+            let (display_info, mut frame) = capture_display(Some(display_id))
+                .map_err(|e| format!("切换显示器截屏失败: {e}"))?;
+            if hdr_tone_map {
+                apply_hdr_soft_tone_map_rgba(&mut frame.rgba);
+            }
+            let window_rects = list_visible_window_rects(
+                display_info.x,
+                display_info.y,
+                display_info.width_px,
+                display_info.height_px,
+                display_info.scale_factor,
+            );
+            let smart_snap_rects = if enable_smart_snap {
+                detect_smart_snap_regions(&frame.rgba, frame.width, frame.height)
+            } else {
+                Vec::new()
+            };
+            Ok::<_, String>((
+                display_info,
+                frame,
+                window_rects,
+                smart_snap_rects,
+                available_displays,
+            ))
+        }),
+    )
     .await;
 
     let (display_info, frame, window_rects, smart_snap_rects, available_displays) =
         match capture_result {
-            Ok(Ok(data)) => data,
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(data))) => data,
+            Ok(Ok(Err(err))) => {
                 // Recover the previously active overlay so the user is never stranded with an invisible session.
                 if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
                     let _ = win.set_always_on_top(true);
@@ -400,13 +416,21 @@ pub async fn switch_capture_display(
                 }
                 return Err(err);
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
                     let _ = win.set_always_on_top(true);
                     let _ = win.show();
                     windows::focus_window_foreground(&win);
                 }
                 return Err(format!("切换显示器截屏线程异常: {err}"));
+            }
+            Err(_) => {
+                if let Some(win) = app.get_webview_window(windows::WINDOW_OVERLAY) {
+                    let _ = win.set_always_on_top(true);
+                    let _ = win.show();
+                    windows::focus_window_foreground(&win);
+                }
+                return Err("切换显示器截屏超时，请稍后重试".to_string());
             }
         };
 
@@ -459,6 +483,9 @@ pub async fn start_window_pick_capture(
     state: State<'_, AppState>,
     window_id: u32,
 ) -> Result<CaptureSessionData, String> {
+    let Some(_capture_guard) = CaptureInFlightGuard::try_acquire(&state.capture_in_flight) else {
+        return Err("正在准备截屏画面，请稍候".to_string());
+    };
     let any_hidden = windows::hide_windows_for_screen_capture(&app);
     windows::wait_for_compositor_after_hide(any_hidden).await;
     let frame = tauri::async_runtime::spawn_blocking(move || {
@@ -668,8 +695,12 @@ pub async fn focus_overlay_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+static DELAYED_CAPTURE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Starts a delayed screenshot after a visible non-focus-stealing corner countdown so users can
 /// open hover menus, tooltips, or context popups before the screen freezes.
+/// Re-triggering supersedes any earlier countdown cleanly instead of spawning overlapping timers.
 #[tauri::command]
 pub async fn start_delayed_capture(
     app: AppHandle,
@@ -678,6 +709,9 @@ pub async fn start_delayed_capture(
     mode: Option<CaptureMode>,
     display_id: Option<u32>,
 ) -> Result<CaptureSessionData, String> {
+    let my_gen = DELAYED_CAPTURE_GEN
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
     let default_secs = state
         .settings
         .lock()
@@ -690,6 +724,9 @@ pub async fn start_delayed_capture(
     windows::hide_clipboard_popup_window(&app);
 
     for remaining in (1..=secs).rev() {
+        if DELAYED_CAPTURE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+            return Err("延时截图已取消或被新任务替换".to_string());
+        }
         let payload = CornerToastPayload {
             title: format!("延时截图倒计时 · {remaining} 秒"),
             subtitle: "请展开目标菜单、弹窗或悬停界面".to_string(),
@@ -697,6 +734,13 @@ pub async fn start_delayed_capture(
         };
         let _ = windows::show_corner_toast(&app, Arc::clone(&state.toast_generation), &payload);
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    if DELAYED_CAPTURE_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+        return Err("延时截图已取消或被新任务替换".to_string());
+    }
+    if windows::is_overlay_window_visible(&app) {
+        return Err("已有正在进行的截图会话，已跳过延时截屏".to_string());
     }
 
     if let Some(toast_win) = app.get_webview_window(windows::WINDOW_TOAST) {
@@ -855,8 +899,13 @@ pub async fn complete_color_pick(
 
     let stay_open = keep_open.unwrap_or(false);
     if !stay_open {
-        if let Ok(mut active) = state.active_capture.lock() {
-            *active = None;
+        let prev_fid = state
+            .active_capture
+            .lock()
+            .ok()
+            .and_then(|mut active| active.take().map(|s| s.frame_id));
+        if let Some(old_fid) = prev_fid {
+            let _ = state.release_frame_if_unreferenced(&old_fid);
         }
         windows::hide_overlay_window(&app);
     }
@@ -1615,23 +1664,34 @@ pub async fn repeat_last_capture(
         return Err("正在准备截屏画面，请稍候".to_string());
     };
 
+    let hdr_tone_map = state
+        .settings
+        .lock()
+        .map(|s| s.hdr_tone_mapping_enabled)
+        .unwrap_or(false);
+
     let any_hidden = windows::hide_windows_for_screen_capture(&app);
     windows::wait_for_compositor_after_hide(any_hidden).await;
 
-    let cropped = tauri::async_runtime::spawn_blocking(move || {
-        let displays = platform_list_displays().unwrap_or_default();
-        let target_display = if displays.iter().any(|d| d.display_id == last.display_id) {
-            Some(last.display_id)
-        } else {
-            None
-        };
-        let (_display_info, full_frame) =
-            capture_display(target_display).map_err(|e| format!("重复选区截屏失败: {e}"))?;
-        let clamped = clamp_rect_to_bounds(last.region, full_frame.width, full_frame.height)
-            .ok_or_else(|| "上次截图选区超出当前屏幕范围，请重新框选".to_string())?;
-        crop_rgba(&full_frame, clamped).map_err(|e| format!("裁剪重复选区失败: {e}"))
-    })
+    let cropped = tokio::time::timeout(
+        Duration::from_secs(12),
+        tauri::async_runtime::spawn_blocking(move || {
+            let displays = platform_list_displays().unwrap_or_default();
+            if !displays.iter().any(|d| d.display_id == last.display_id) {
+                return Err("上次截图所在的显示器已断开，请重新框选截图".to_string());
+            }
+            let (_display_info, mut full_frame) = capture_display(Some(last.display_id))
+                .map_err(|e| format!("重复选区截屏失败: {e}"))?;
+            if hdr_tone_map {
+                apply_hdr_soft_tone_map_rgba(&mut full_frame.rgba);
+            }
+            let clamped = clamp_rect_to_bounds(last.region, full_frame.width, full_frame.height)
+                .ok_or_else(|| "上次截图选区超出当前屏幕范围，请重新框选".to_string())?;
+            crop_rgba(&full_frame, clamped).map_err(|e| format!("裁剪重复选区失败: {e}"))
+        }),
+    )
     .await
+    .map_err(|_| "重复选区截屏超时，请稍后重试".to_string())?
     .map_err(|e| format!("重复选区截屏线程异常: {e}"))??;
 
     if auto_copy.unwrap_or(true) {
@@ -1723,11 +1783,18 @@ pub fn save_frame_with_policy(
     if let Some(path_str) = explicit_target_path {
         let trimmed = path_str.trim();
         if !trimmed.is_empty() {
+            let app_data_dir = crate::state::registered_app_data_dir()
+                .unwrap_or_else(|| default_dir.to_path_buf());
+            let safe_target = crate::state::validate_export_target_path(
+                trimmed,
+                &["png", "jpg", "jpeg", "webp"],
+                &app_data_dir,
+            )?;
             let fmt = infer_format_from_path(trimmed).unwrap_or(format);
             let bytes = encode_rgba_image(frame, fmt, settings.jpeg_quality)
                 .map_err(|e| format!("编码图片失败: {e}"))?;
-            fs::write(trimmed, &bytes).map_err(|e| format!("写入文件失败: {e}"))?;
-            return Ok(trimmed.to_string());
+            fs::write(&safe_target, &bytes).map_err(|e| format!("写入文件失败: {e}"))?;
+            return Ok(safe_target.to_string_lossy().into_owned());
         }
     }
 

@@ -431,4 +431,36 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(apiTs).toContain('sync_app_locale');
     expect(i18nIndexTs).toContain('syncAppLocale');
   });
+
+  it('guards pass-2 domBridge caching, overlay/HUD interaction safety, modal IME/confirm hardening & zero tech-stack copy', () => {
+    const domBridgeTs = readFileSync(resolve(__dirname, '../i18n/domBridge.ts'), 'utf8');
+    const overlaySrc = readFileSync(resolve(__dirname, '../../views/CaptureOverlayView.svelte'), 'utf8');
+    const gifBarSrc = readFileSync(resolve(__dirname, '../../views/GifBarView.svelte'), 'utf8');
+    const mediaHubSrc = readFileSync(resolve(__dirname, '../../components/MediaHubTab.svelte'), 'utf8');
+    const settingsTabSrc = readFileSync(resolve(__dirname, '../../components/SettingsTab.svelte'), 'utf8');
+    const feedbackModalSrc = readFileSync(resolve(__dirname, '../../components/FeedbackModal.svelte'), 'utf8');
+    const studioModalSrc = readFileSync(resolve(__dirname, '../../components/StudioRecorderModal.svelte'), 'utf8');
+
+    // 1. domBridge skips user-generated content and caches dictionary lookups
+    expect(domBridgeTs).toContain('.row-text');
+    expect(domBridgeTs).toContain('.cue-p');
+    expect(domBridgeTs).toContain('.poster-title');
+    expect(domBridgeTs).toContain('dict.cache');
+
+    // 2. CaptureOverlay supports Ctrl/Cmd+Shift+Z redo and guards annotations against stray outside clicks
+    expect(overlaySrc).toMatch(/k === 'z'[\s\S]*?if \(e\.shiftKey\)[\s\S]*?redoAnnotations\(\)/);
+    expect(overlaySrc).toContain('annotations.length === 0');
+
+    // 3. GifBar encoding status does not loop save dialog on cancel
+    expect(gifBarSrc).toContain("gifState.status !== 'encoding'");
+
+    // 4. Modals guard IME composition & destructive account deletion requires two-step confirmation
+    expect(feedbackModalSrc).toContain('confirmDeleteArmed');
+    expect(feedbackModalSrc).toContain('e.isComposing');
+    expect(studioModalSrc).toContain('e.isComposing');
+
+    // 5. User-facing UI copy must not expose implementation tech-stack terms
+    expect(mediaHubSrc).not.toMatch(/WebGL2|whisper\.cpp|whisper-cli/);
+    expect(settingsTabSrc).not.toContain('AppBar');
+  });
 });

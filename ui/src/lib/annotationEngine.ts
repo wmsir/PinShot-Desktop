@@ -1623,7 +1623,16 @@ function renderAnnotatedSelectionCanvas(
   const renderScale = (mapping.pxPerCssX + mapping.pxPerCssY) / 2;
 
   const localItems = items.map((it) => moveAnnotation(it, -cropOriginCssX, -cropOriginCssY));
-  renderAnnotationsToContext(ctx, localItems, cropCssW, cropCssH, renderScale, null, false);
+  renderAnnotationsToContext(
+    ctx,
+    localItems,
+    cropCssW,
+    cropCssH,
+    mapping.pxPerCssX,
+    null,
+    false,
+    mapping.pxPerCssY
+  );
   if (watermark) {
     renderWatermarkToContext(ctx, cropCssW, cropCssH, watermark, renderScale);
   }
@@ -1643,7 +1652,7 @@ export function exportAnnotatedSelectionRgba(
   stageRect?: BoundsRect,
   watermark?: WatermarkConfig | null
 ): RgbaExportResult {
-  const { ctx, width, height } = renderAnnotatedSelectionCanvas(
+  const { canvas, ctx, width, height } = renderAnnotatedSelectionCanvas(
     sourceImage,
     selection,
     items,
@@ -1652,12 +1661,17 @@ export function exportAnnotatedSelectionRgba(
     true,
     watermark
   );
-  const imgData = ctx.getImageData(0, 0, width, height);
-  return {
-    rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
-    width,
-    height,
-  };
+  try {
+    const imgData = ctx.getImageData(0, 0, width, height);
+    return {
+      rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+      width,
+      height,
+    };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /**
@@ -1682,10 +1696,15 @@ export async function exportAnnotatedSelectionPng(
     false,
     watermark
   );
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-  if (!blob) {
-    throw new Error('Failed to encode annotated selection to PNG');
+  try {
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) {
+      throw new Error('Failed to encode annotated selection to PNG');
+    }
+    const buf = await blob.arrayBuffer();
+    return new Uint8Array(buf);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  const buf = await blob.arrayBuffer();
-  return new Uint8Array(buf);
 }

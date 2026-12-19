@@ -24,7 +24,7 @@ use pinshot_platform::{
     now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -645,6 +645,20 @@ pub async fn start_gif_recording(
         }
     };
 
+    // If the user closed/canceled the GIF bar while initialization was still running, tear down
+    // the freshly created recorder immediately so it never runs headless in the background.
+    let canceled_during_init = state
+        .gif_state
+        .lock()
+        .is_ok_and(|s| matches!(s.status, GifRecordingStatus::Idle));
+    if canceled_during_init {
+        tauri::async_runtime::spawn_blocking(move || recorder.cancel());
+        windows::hide_gif_bar_window(&app);
+        windows::hide_recording_border(&app);
+        restore_self_window_exclusion_if_idle(&app, &state);
+        return Err("GIF 录制已取消".to_string());
+    }
+
     let prev_rec = state
         .gif_recorder
         .lock()
@@ -762,6 +776,11 @@ pub async fn stop_gif_recording(
             gs.output_path = gif_path_str;
         }
 
+        let mut gif_cleanup = TempFileGuard::new(if settings.auto_save_to_history {
+            None
+        } else {
+            Some(gif_path.clone())
+        });
         let exported = export_media_file_with_policy(
             &gif_path,
             "Gif",
@@ -770,9 +789,7 @@ pub async fn stop_gif_recording(
             target_path.as_deref(),
             &st.effective_images_dir(),
         )?;
-        if !settings.auto_save_to_history {
-            let _ = fs::remove_file(&gif_path);
-        }
+        gif_cleanup.cleanup_now();
         Ok::<String, String>(exported)
     })
     .await;
@@ -1548,8 +1565,13 @@ pub async fn close_video_export_studio(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if let Ok(mut active) = state.active_video_export.lock() {
-        *active = None;
+    let prev_cover = state
+        .active_video_export
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|s| s.cover_frame_id));
+    if let Some(fid) = prev_cover {
+        let _ = state.release_frame_if_unreferenced(&fid);
     }
     windows::close_window_if_open(&app, windows::WINDOW_VIDEO_PREVIEW);
     Ok(())
@@ -1811,11 +1833,13 @@ pub async fn transcode_active_video(
             .app_data_dir
             .join("transcode_tmp")
             .join(format!("tx_{}.{ext}", uuid::Uuid::new_v4().simple()));
+        let _tmp_guard = TempFileGuard::new(Some(tmp_out.clone()));
 
         let produced = st
             .media_manager
             .transcode_video(Path::new(&session.video_path), &tmp_out, profile)
             .map_err(|e| e.to_string())?;
+        let _produced_guard = TempFileGuard::new(Some(produced.clone()));
 
         let final_path = export_media_file_with_policy(
             &produced,
@@ -1825,7 +1849,6 @@ pub async fn transcode_active_video(
             target_path.as_deref(),
             &st.effective_videos_dir(),
         )?;
-        let _ = fs::remove_file(&produced);
         Ok::<String, String>(final_path)
     })
     .await
@@ -1856,6 +1879,7 @@ pub async fn convert_active_video_to_gif(
         let tmp_gif = st
             .effective_images_gifs_dir()
             .join(format!("vgif_{}.gif", uuid::Uuid::new_v4().simple()));
+        let mut tmp_gif_guard = TempFileGuard::new(Some(tmp_gif.clone()));
 
         let (gif_path, w, h, frames) = st
             .media_manager
@@ -1864,6 +1888,7 @@ pub async fn convert_active_video_to_gif(
         let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
         if settings.auto_save_to_history {
+            tmp_gif_guard.disarm();
             let vgif_id = format!("vgif_{}", uuid::Uuid::new_v4().simple());
             st.record_history_item(CaptureHistoryItem {
                 id: vgif_id.clone(),
@@ -1891,9 +1916,6 @@ pub async fn convert_active_video_to_gif(
             target_path.as_deref(),
             &st.effective_images_dir(),
         )?;
-        if !settings.auto_save_to_history {
-            let _ = fs::remove_file(&gif_path);
-        }
         Ok::<String, String>(exported)
     })
     .await
@@ -1922,6 +1944,7 @@ pub async fn convert_video_segment_to_gif(
         let tmp_gif = st
             .effective_images_gifs_dir()
             .join(format!("seggif_{}.gif", uuid::Uuid::new_v4().simple()));
+        let mut tmp_gif_guard = TempFileGuard::new(Some(tmp_gif.clone()));
 
         let fps = request.fps.clamp(4, 15);
         let max_w = request.max_width_px.clamp(240, 1280);
@@ -1939,6 +1962,7 @@ pub async fn convert_video_segment_to_gif(
         let size = fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
 
         if settings.auto_save_to_history {
+            tmp_gif_guard.disarm();
             let seg_id = format!("seggif_{}", uuid::Uuid::new_v4().simple());
             st.record_history_item(CaptureHistoryItem {
                 id: seg_id.clone(),
@@ -1966,9 +1990,6 @@ pub async fn convert_video_segment_to_gif(
             target_path.as_deref(),
             &st.effective_images_dir(),
         )?;
-        if !settings.auto_save_to_history {
-            let _ = fs::remove_file(&gif_path);
-        }
         Ok::<String, String>(exported)
     })
     .await
@@ -2003,6 +2024,7 @@ pub async fn trim_speed_video_with_ffmpeg(
             .app_data_dir
             .join("transcode_tmp")
             .join(format!("trim_{}.mp4", uuid::Uuid::new_v4().simple()));
+        let _tmp_guard = TempFileGuard::new(Some(tmp_out.clone()));
         let end_opt = if request.end_sec > request.start_sec + 0.05 {
             Some(request.end_sec)
         } else {
@@ -2020,6 +2042,7 @@ pub async fn trim_speed_video_with_ffmpeg(
                 has_audio,
             )
             .map_err(|e| e.to_string())?;
+        let _produced_guard = TempFileGuard::new(Some(produced.clone()));
 
         let final_path = export_media_file_with_policy(
             &produced,
@@ -2029,7 +2052,6 @@ pub async fn trim_speed_video_with_ffmpeg(
             request.target_path.as_deref(),
             &st.effective_videos_dir(),
         )?;
-        let _ = fs::remove_file(&produced);
         Ok::<String, String>(final_path)
     })
     .await
@@ -2142,6 +2164,28 @@ pub async fn uninstall_ffmpeg_plugin(app: AppHandle) -> Result<FfmpegPluginStatu
     Ok(status)
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+    fn cleanup_now(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 fn export_media_file_with_policy(
     src_path: &Path,
     type_tag: &str,
@@ -2153,8 +2197,17 @@ fn export_media_file_with_policy(
     if let Some(path_str) = explicit_target {
         let trimmed = path_str.trim();
         if !trimmed.is_empty() {
-            fs::copy(src_path, trimmed).map_err(|e| format!("导出文件失败: {e}"))?;
-            return Ok(trimmed.to_string());
+            let app_data_dir = crate::state::registered_app_data_dir()
+                .unwrap_or_else(|| default_dir.to_path_buf());
+            let allowed_exts: &[&str] = match ext.to_ascii_lowercase().as_str() {
+                "gif" => &["gif"],
+                "webm" => &["webm", "mp4"],
+                _ => &["mp4", "mov", "mkv", "webm"],
+            };
+            let safe_target =
+                crate::state::validate_export_target_path(trimmed, allowed_exts, &app_data_dir)?;
+            fs::copy(src_path, &safe_target).map_err(|e| format!("导出文件失败: {e}"))?;
+            return Ok(safe_target.to_string_lossy().into_owned());
         }
     }
     let base = format_export_file_name(&settings.filename_template, type_tag, None, None);
@@ -2435,14 +2488,21 @@ pub async fn export_studio_video(
     let req_bg = request.clone();
     let tmp_bg = tmp_out.clone();
     let (final_path, probe) = tauri::async_runtime::spawn_blocking(move || {
+        let _tmp_guard = TempFileGuard::new(Some(tmp_bg.clone()));
         let st = app_bg.state::<AppState>();
-        // Persist latest project state alongside source recording automatically
-        if !req_bg.project.video_path.trim().is_empty() {
-            if let Ok(json) = serde_json::to_string_pretty(&req_bg.project) {
-                let _ = fs::write(
-                    studio_project_path(Path::new(req_bg.project.video_path.trim())),
-                    json,
-                );
+        // Persist latest project state alongside source recording automatically (only when
+        // the source recording exists and the sidecar path passes export safety validation).
+        let src_video_path = Path::new(req_bg.project.video_path.trim());
+        if src_video_path.is_file() {
+            let sidecar_target = studio_project_path(src_video_path);
+            if let Ok(safe_sidecar) = crate::state::validate_export_target_path(
+                &sidecar_target.to_string_lossy(),
+                &["json"],
+                &st.app_data_dir,
+            ) {
+                if let Ok(json) = serde_json::to_string_pretty(&req_bg.project) {
+                    let _ = fs::write(safe_sidecar, json);
+                }
             }
         }
         let app_emit = app_bg.clone();

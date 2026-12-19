@@ -68,6 +68,8 @@
   let cameraConfig = $state<CameraBubbleConfig>(createDefaultCameraBubbleConfig());
   let busy = $state(false);
   let errorMsg = $state('');
+  let disposed = false;
+  let refreshSeq = 0;
 
   const selectedWindow = $derived(
     windowsList.find((w) => w.windowId === selectedWindowId) ?? null
@@ -83,24 +85,31 @@
   });
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && !busy) {
+      e.preventDefault();
       e.stopPropagation();
       onClose();
     }
   }
 
   async function refreshWindows(): Promise<void> {
+    const reqSeq = ++refreshSeq;
     loadingWindows = true;
     try {
       const list = await listRecordableWindows();
+      if (disposed || reqSeq !== refreshSeq) return;
       windowsList = list;
       if (list.length > 0 && !list.some((w) => w.windowId === selectedWindowId)) {
         selectedWindowId = list[0].windowId;
       }
     } catch (err) {
+      if (disposed || reqSeq !== refreshSeq) return;
       errorMsg = String(err);
     } finally {
-      loadingWindows = false;
+      if (!disposed && reqSeq === refreshSeq) {
+        loadingWindows = false;
+      }
     }
   }
 
@@ -149,8 +158,8 @@
       });
 
       if (targetKind === 'region') {
-        onClose();
         await onStartRegionSelect(selectedDisplayId > 0 ? selectedDisplayId : undefined);
+        if (!disposed) onClose();
         return;
       }
 
@@ -183,15 +192,18 @@
         autoZoomEnabled,
         hideOsCursorForStudio: workflowMode === 'studio' && hideOsCursor,
       };
-      onClose();
       await onStartRecording(cfg);
+      if (!disposed) onClose();
     } catch (err) {
-      errorMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-      busy = false;
+      if (!disposed) {
+        errorMsg = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+        busy = false;
+      }
     }
   }
 
   onMount(() => {
+    disposed = false;
     targetKind = initialTargetKind ?? 'display';
     workflowMode = settings.recordingWorkflowMode ?? 'studio';
     selectedDisplayId =
@@ -209,10 +221,13 @@
       : createDefaultCameraBubbleConfig();
     void getCameraBubbleConfig()
       .then((cfg) => {
-        cameraConfig = cfg;
+        if (!disposed) cameraConfig = cfg;
       })
       .catch(() => {});
     void refreshWindows();
+    return () => {
+      disposed = true;
+    };
   });
 </script>
 
@@ -237,6 +252,7 @@
       <button
         type="button"
         class="close-btn"
+        disabled={busy}
         aria-label="关闭演播室录屏启动器"
         onclick={onClose}
       >
@@ -286,6 +302,8 @@
         <div class="target-tabs" role="tablist" aria-label="选择录制目标类型">
           <button
             type="button"
+            role="tab"
+            aria-selected={targetKind === 'display'}
             class="target-tab"
             class:active={targetKind === 'display'}
             aria-label="录制整个显示器全屏"
@@ -296,6 +314,8 @@
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={targetKind === 'window'}
             class="target-tab"
             class:active={targetKind === 'window'}
             aria-label="独占录制单个应用窗口"
@@ -309,6 +329,8 @@
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={targetKind === 'region'}
             class="target-tab"
             class:active={targetKind === 'region'}
             aria-label="框选自定义屏幕区域录制"
@@ -362,6 +384,8 @@
                 {#each windowsList as w (w.windowId)}
                   <button
                     type="button"
+                    role="option"
+                    aria-selected={selectedWindowId === w.windowId}
                     class="window-row"
                     class:active={selectedWindowId === w.windowId}
                     aria-label={`选择窗口 ${w.appName || ''} ${w.title}`}
@@ -567,7 +591,13 @@
         需点击确认后才开始录制 · 区域录制时右键红线弹出操作菜单 · <kbd class="studio-kbd">{recordShortcutLabel}</kbd> 停止
       </span>
       <div class="foot-actions">
-        <button type="button" class="btn btn-secondary" aria-label="取消启动录屏" onclick={onClose}>
+        <button
+          type="button"
+          class="btn btn-secondary"
+          disabled={busy}
+          aria-label="取消启动录屏"
+          onclick={onClose}
+        >
           取消
         </button>
         <button
@@ -711,7 +741,7 @@
   }
 
   .mode-card {
-    text-align: left;
+    text-align: start;
     padding: 12px 14px;
     border-radius: 12px;
     border: 1.5px solid var(--border-subtle);
@@ -749,7 +779,7 @@
   }
 
   .mode-tag {
-    margin-left: auto;
+    margin-inline-start: auto;
     font-size: 10px;
     font-weight: 700;
     padding: 2px 7px;
@@ -876,7 +906,7 @@
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
     color: var(--text-primary);
-    text-align: left;
+    text-align: start;
     cursor: pointer;
   }
 
@@ -1097,7 +1127,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-left: auto;
+    margin-inline-start: auto;
   }
 
   .start-cta {

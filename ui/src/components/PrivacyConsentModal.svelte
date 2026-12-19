@@ -8,6 +8,19 @@
   }
 
   let { onAccept, onDecline, onOpenLegalDoc }: Props = $props();
+  let submitting = $state(false);
+
+  function handleAccept(): void {
+    if (submitting) return;
+    submitting = true;
+    onAccept();
+  }
+
+  function handleDecline(): void {
+    if (submitting) return;
+    submitting = true;
+    onDecline();
+  }
 </script>
 
 <div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 隐私与使用协议确认">
@@ -61,16 +74,18 @@
       <button
         type="button"
         class="btn btn-secondary"
+        disabled={submitting}
         aria-label="暂不同意隐私政策并退出应用"
-        onclick={onDecline}
+        onclick={handleDecline}
       >
         暂不同意并退出
       </button>
       <button
         type="button"
         class="btn btn-primary"
+        disabled={submitting}
         aria-label="同意隐私政策并进入瞬贴 PinShot"
-        onclick={onAccept}
+        onclick={handleAccept}
       >
         同意并继续使用
       </button>
@@ -142,7 +157,7 @@
 
   .pledge-list {
     margin: 0;
-    padding-left: 18px;
+    padding-inline-start: 18px;
     display: flex;
     flex-direction: column;
     gap: 8px;

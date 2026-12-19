@@ -164,6 +164,19 @@
     const found = annotations.find((it) => it.id === selectedAnnId);
     return found && found.tool === 'text' ? found : null;
   });
+  const selectedShapeAnnotation = $derived.by(() => {
+    if (!selectedAnnId) return null;
+    const found = annotations.find((it) => it.id === selectedAnnId);
+    return found && (found.tool === 'rect' || found.tool === 'ellipse') ? found : null;
+  });
+  const dimPillSizePx = $derived.by(() => {
+    if (!selection) return { w: 0, h: 0 };
+    if (baseCanvas && frameLoaded) {
+      const m = computeExportCropMapping(baseCanvas.width, baseCanvas.height, selection, dpr, imageStageRect);
+      return { w: m.outW, h: m.outH };
+    }
+    return { w: Math.round(selection.width * dpr), h: Math.round(selection.height * dpr) };
+  });
   const toolbarTextBgColor = $derived(
     !textDraft && activeTool === 'select' && selectedTextAnnotation
       ? normalizeTextBackgroundColor(selectedTextAnnotation.backgroundColor)
@@ -299,6 +312,9 @@
     const prev = history.undo();
     if (prev) {
       annotations = prev;
+      if (selectedAnnId && !prev.some((it) => it.id === selectedAnnId)) {
+        selectedAnnId = null;
+      }
       historyVersion += 1;
     }
   }
@@ -308,8 +324,24 @@
     const next = history.redo();
     if (next) {
       annotations = next;
+      if (selectedAnnId && !next.some((it) => it.id === selectedAnnId)) {
+        selectedAnnId = null;
+      }
       historyVersion += 1;
     }
+  }
+
+  let beautifySaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleBeautifySettingsSave(next: typeof beautifyConfig): void {
+    if (beautifySaveTimer) clearTimeout(beautifySaveTimer);
+    beautifySaveTimer = setTimeout(() => {
+      beautifySaveTimer = null;
+      if (overlayDisposed) return;
+      void getAppSettings()
+        .then((fresh) => saveAppSettings({ ...fresh, beautifyConfig: next }))
+        .catch(() => saveAppSettings({ ...settings, beautifyConfig: next }).catch(() => {}));
+    }, 250);
   }
 
   function showNotice(msg: string): void {
@@ -321,6 +353,10 @@
   }
 
   function cancelPendingRafs(): void {
+    if (beautifySaveTimer !== null) {
+      clearTimeout(beautifySaveTimer);
+      beautifySaveTimer = null;
+    }
     if (frameLoadWatchdog !== null) {
       clearTimeout(frameLoadWatchdog);
       frameLoadWatchdog = null;
@@ -972,15 +1008,16 @@
     }
 
     if (val.length > 0) {
+      const clampedPos = clampTextEditorPosition(draft.x, draft.y, viewportW, viewportH, 280, 108);
       const item: AnnotationItem = {
         id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         tool: 'text',
         color: activeColor,
         strokeWidth,
-        startX: draft.x,
-        startY: draft.y,
-        endX: draft.x + 120,
-        endY: draft.y + 32,
+        startX: clampedPos.left,
+        startY: clampedPos.top,
+        endX: clampedPos.left + 120,
+        endY: clampedPos.top + 32,
         points: [],
         text: val,
         fontSize: computeTextFontSize(strokeWidth),
@@ -995,17 +1032,17 @@
     if (switchingDisplay || actionBusy || !session || session.displayId === targetDisplayId) return;
     switchingDisplay = true;
     cancelPendingRafs();
-    selecting = false;
-    resizingEdge = null;
-    selection = null;
-    hoveredSnapRect = null;
-    textDraft = null;
-    showBeautifyPanel = false;
-    qrOverlay = null;
-    resetAnnotations([]);
     try {
       const nextSession = await switchCaptureDisplay(targetDisplayId);
-      if (nextSession && nextSession.sessionId !== session?.sessionId) {
+      if (!overlayDisposed && nextSession && nextSession.sessionId !== session?.sessionId) {
+        selecting = false;
+        resizingEdge = null;
+        selection = null;
+        hoveredSnapRect = null;
+        textDraft = null;
+        showBeautifyPanel = false;
+        qrOverlay = null;
+        resetAnnotations([]);
         loadSessionFrame(nextSession);
       }
     } catch (err) {
@@ -1079,11 +1116,20 @@
       return;
     }
 
-    // Left-click outside existing selection starts a fresh selection immediately
-    // (Guard: in text annotation mode, prevent accidental misclick near the edge from wiping annotations!)
+    // Left-click outside existing selection: protect active drawing tools and existing annotations
+    // from being silently wiped by a 1px stray click near the edge.
     if (!isInsideSelection(x, y)) {
       if (activeTool === 'text') {
         showNotice('请在选区内部点击输入文字标注（按 Esc 可退出文字工具）');
+        return;
+      }
+      if (activeTool !== 'select') {
+        showNotice('请在选区内部绘制标注（按 Esc 返回选择模式）');
+        return;
+      }
+      if (annotations.length > 0) {
+        selectedAnnId = null;
+        showNotice('选区已有标注，如需重选区域请先清空标注或拖拽边缘手柄调整');
         return;
       }
       selectedAnnId = null;
@@ -1510,26 +1556,28 @@
 
   async function stepCaptureHistory(delta: -1 | 1): Promise<void> {
     if (steppingHistory || actionBusy) return;
-    await ensureOverlayHistoryLoaded();
-    if (historyItems.length === 0) {
-      showNotice('暂无可回溯的历史截图记录');
-      return;
-    }
-    const nextIdx =
-      historyCursor < 0
-        ? delta < 0
-          ? 0
-          : -1
-        : historyCursor - delta;
-    if (nextIdx < 0 || nextIdx >= historyItems.length) {
-      showNotice(nextIdx < 0 ? '已是最新一张截图' : '已到达最早一条历史截图');
-      return;
-    }
-    const target = historyItems[nextIdx];
-    if (!target) return;
     steppingHistory = true;
     try {
+      await ensureOverlayHistoryLoaded();
+      if (overlayDisposed) return;
+      if (historyItems.length === 0) {
+        showNotice('暂无可回溯的历史截图记录');
+        return;
+      }
+      const nextIdx =
+        historyCursor < 0
+          ? delta < 0
+            ? 0
+            : -1
+          : historyCursor - delta;
+      if (nextIdx < 0 || nextIdx >= historyItems.length) {
+        showNotice(nextIdx < 0 ? '已是最新一张截图' : '已到达最早一条历史截图');
+        return;
+      }
+      const target = historyItems[nextIdx];
+      if (!target) return;
       const nextSession = await loadHistoryFrameIntoOverlay(target.id);
+      if (overlayDisposed) return;
       historyCursor = nextIdx;
       if (nextSession && nextSession.sessionId !== session?.sessionId) {
         loadSessionFrame(nextSession);
@@ -1779,11 +1827,14 @@
   }
 
   async function handleSmartRedact(): Promise<void> {
-    if (!selection || redacting || actionBusy) return;
+    if (!selection || !session || redacting || actionBusy) return;
     if (textDraft) commitTextDraft();
+    const reqSessionId = session.sessionId;
+    const reqSelection = { ...selection };
     const ok = await requireProPreservingCapture('offline_ocr');
-    if (!ok) return;
+    if (!ok || overlayDisposed || session?.sessionId !== reqSessionId || !selection) return;
     redacting = true;
+    actionBusy = true;
     try {
       let matches;
       if (annotations.length === 0 && session?.frameId) {
@@ -1792,26 +1843,27 @@
         if (!baseCanvas) throw new Error('截图画布未就绪');
         const exported = exportAnnotatedSelectionRgba(
           baseCanvas,
-          selection,
+          reqSelection,
           annotations,
           dpr,
           imageStageRect
         );
         matches = await runSmartAutoRedactBinary(exported.rgba, 'rgba', exported.width, exported.height);
       }
+      if (overlayDisposed || session?.sessionId !== reqSessionId || !selection) return;
       if (matches.length === 0) {
         showNotice('未检测到手机号、身份证、银行卡、金额或密钥等敏感信息');
         return;
       }
       const mapping = baseCanvas
-        ? computeExportCropMapping(baseCanvas.width, baseCanvas.height, selection, dpr, imageStageRect)
+        ? computeExportCropMapping(baseCanvas.width, baseCanvas.height, reqSelection, dpr, imageStageRect)
         : {
             sx: 0,
             sy: 0,
-            sw: selection.width,
-            sh: selection.height,
-            outW: selection.width,
-            outH: selection.height,
+            sw: reqSelection.width,
+            sh: reqSelection.height,
+            outW: reqSelection.width,
+            outH: reqSelection.height,
             pxPerCssX: dpr,
             pxPerCssY: dpr,
           };
@@ -1835,13 +1887,17 @@
       showNotice(`智能脱敏失败：${String(err)}`);
     } finally {
       redacting = false;
+      actionBusy = false;
     }
   }
 
   async function handleScanQr(): Promise<void> {
-    if (!selection || scanningQr || actionBusy) return;
+    if (!selection || !session || scanningQr || actionBusy) return;
     if (textDraft) commitTextDraft();
+    const reqSessionId = session.sessionId;
+    const reqSelection = { ...selection };
     scanningQr = true;
+    actionBusy = true;
     try {
       let res;
       if (annotations.length === 0 && session?.frameId) {
@@ -1850,13 +1906,14 @@
         if (!baseCanvas) throw new Error('截图画布未就绪');
         const exported = exportAnnotatedSelectionRgba(
           baseCanvas,
-          selection,
+          reqSelection,
           annotations,
           dpr,
           imageStageRect
         );
         res = await scanQrOnBinary(exported.rgba, 'rgba', exported.width, exported.height);
       }
+      if (overlayDisposed || session?.sessionId !== reqSessionId || !selection) return;
       if (res.items.length > 0) {
         qrOverlay = res;
       } else {
@@ -1866,14 +1923,16 @@
       showNotice(`扫码失败：${String(err)}`);
     } finally {
       scanningQr = false;
+      actionBusy = false;
     }
   }
 
   async function handleStartScroll(): Promise<void> {
-    if (!selection || !session) return;
+    if (!selection || !session || actionBusy) return;
     if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('long_screenshot');
-    if (!ok) return;
+    if (!ok || overlayDisposed || !selection || !session) return;
+    actionBusy = true;
     try {
       const region = computePhysicalRegionForSelection();
       const dispId = session.displayId;
@@ -1881,14 +1940,17 @@
       await startScrollCapture(region, dispId, true);
     } catch (err) {
       showNotice(`启动滚动长截图失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function handleStartGif(): Promise<void> {
-    if (!selection || !session) return;
+    if (!selection || !session || actionBusy) return;
     if (textDraft) commitTextDraft();
     const ok = await requireProPreservingCapture('screen_record');
-    if (!ok) return;
+    if (!ok || overlayDisposed || !selection || !session) return;
+    actionBusy = true;
     try {
       const region = computePhysicalRegionForSelection();
       const dispId = session.displayId;
@@ -1896,6 +1958,8 @@
       await startGifRecording(region, dispId);
     } catch (err) {
       showNotice(`启动区域 GIF 录制失败：${String(err)}`);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -2082,10 +2146,15 @@
 
     if (e.key === 'Escape') {
       e.preventDefault();
-      if (qrOverlay) {
+      if (draftItem) {
+        draftItem = null;
+      } else if (qrOverlay) {
         qrOverlay = null;
       } else if (showBeautifyPanel) {
         showBeautifyPanel = false;
+      } else if (activeTool !== 'select' && selection && !isRecordMode) {
+        activeTool = 'select';
+        showNotice('已返回选择模式（再按一次 Esc 退出截图）');
       } else {
         void cancelCapture();
       }
@@ -2133,7 +2202,11 @@
 
     if ((e.ctrlKey || e.metaKey) && k === 'z' && !isRecordMode) {
       e.preventDefault();
-      undoAnnotations();
+      if (e.shiftKey) {
+        redoAnnotations();
+      } else {
+        undoAnnotations();
+      }
       return;
     }
     if ((e.ctrlKey || e.metaKey) && k === 'y' && !isRecordMode) {
@@ -2654,10 +2727,10 @@
   {#if selection && !isEyedropper}
     <div
       class="dim-pill hud-glass mono"
-      style:left="{Math.max(8, selection.x)}px"
+      style:left="{Math.min(Math.max(8, selection.x), Math.max(8, viewportW - 260))}px"
       style:top="{Math.max(8, selection.y - 30)}px"
     >
-      <span>{Math.round(selection.width * dpr)} × {Math.round(selection.height * dpr)}</span>
+      <span>{dimPillSizePx.w} × {dimPillSizePx.h}</span>
       <span class="sep">|</span>
       {#each ['free', '16:9', '4:3', '1:1'] as ratio}
         <button
@@ -2805,7 +2878,7 @@
         textBgColor={toolbarTextBgColor}
         showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}
         {shapeFilled}
-        showShapeFillControl={activeTool === 'rect' || activeTool === 'ellipse'}
+        showShapeFillControl={activeTool === 'rect' || activeTool === 'ellipse' || (activeTool === 'select' && selectedShapeAnnotation !== null)}
         annotationsCount={annotations.length}
         {canUndo}
         {canRedo}
@@ -2980,7 +3053,7 @@
       onChange={(next) => {
         beautifyConfig = next;
         settings = { ...settings, beautifyConfig: next };
-        void saveAppSettings(settings).catch(() => {});
+        scheduleBeautifySettingsSave(next);
       }}
       onClose={() => (showBeautifyPanel = false)}
     />
@@ -3344,7 +3417,7 @@
 
   .notice {
     position: fixed;
-    top: 20px;
+    top: 62px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 65;

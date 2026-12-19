@@ -7,6 +7,7 @@
 
   let { onComplete }: Props = $props();
   let step = $state(0);
+  let completing = $state(false);
 
   const steps = [
     {
@@ -14,8 +15,8 @@
       title: 'F1 瞬时截图，F3 桌面置顶贴图',
       desc: '预热无边框全屏遮罩毫秒级呼出；自动识别系统窗口边界，支持 1px 方向键微调、像素标尺、免费马赛克与高斯模糊打码。',
       highlights: [
-        'F1 / Ctrl+Shift+A：区域截图与 13 种高分标注工具',
-        'F3 / Ctrl+Shift+P：将剪贴板图片或文本秒变置顶贴图',
+        'F1：区域截图与 15 种高分标注工具',
+        'F3：将剪贴板图片或文本秒变置顶贴图',
         'Ctrl+Shift+T：一键解除全部贴图鼠标穿透状态',
       ],
     },
@@ -41,13 +42,23 @@
     },
   ];
 
+  function finishOnboarding(startTrialNow: boolean): void {
+    if (completing) return;
+    completing = true;
+    onComplete(startTrialNow);
+  }
+
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229 || completing) return;
     if (e.key === 'Escape') {
+      e.preventDefault();
       e.stopPropagation();
-      onComplete(false);
+      finishOnboarding(false);
     } else if (e.key === 'ArrowRight' && step < steps.length - 1) {
+      e.preventDefault();
       step += 1;
     } else if (e.key === 'ArrowLeft' && step > 0) {
+      e.preventDefault();
       step -= 1;
     }
   }
@@ -62,8 +73,9 @@
       <button
         type="button"
         class="btn btn-sm btn-secondary"
+        disabled={completing}
         aria-label="跳过新手引导"
-        onclick={() => onComplete(false)}
+        onclick={() => finishOnboarding(false)}
       >
         跳过
       </button>
@@ -93,6 +105,7 @@
           <button
             type="button"
             class="btn btn-secondary"
+            disabled={completing}
             aria-label="返回上一步引导"
             onclick={() => (step -= 1)}
           >
@@ -104,6 +117,7 @@
           <button
             type="button"
             class="btn btn-primary"
+            disabled={completing}
             aria-label="进入下一步引导"
             onclick={() => (step += 1)}
           >
@@ -113,8 +127,9 @@
           <button
             type="button"
             class="btn btn-primary"
+            disabled={completing}
             aria-label="开始使用瞬贴 PinShot（已自动开启 7 天全功能免费体验）"
-            onclick={() => onComplete(true)}
+            onclick={() => finishOnboarding(true)}
           >
             <Icon name="sparkles" size={14} />
             开始使用（7 天免费体验已就绪）

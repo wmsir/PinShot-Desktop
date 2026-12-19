@@ -359,6 +359,22 @@ pub fn is_pinshot_managed_cache_filename(name: &str) -> bool {
         return false;
     }
 
+    // Video Studio sidecar metadata files (e.g. `rec_<id>.mp4.pinshot-rec.json`, `rec_<id>.mp4.pinshot-studio.json`)
+    if lower.starts_with("rec_") {
+        for sidecar_ext in [
+            ".mp4.pinshot-rec.json",
+            ".mp4.pinshot-studio.json",
+            ".webm.pinshot-rec.json",
+            ".webm.pinshot-studio.json",
+        ] {
+            if let Some(stem) = lower.strip_suffix(sidecar_ext) {
+                let tail = &stem[4..];
+                return tail.len() >= 8
+                    && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            }
+        }
+    }
+
     let Some(matched_ext) = EXTS.iter().find(|ext| lower.ends_with(*ext)) else {
         return false;
     };
@@ -753,9 +769,14 @@ mod tests {
         assert!(is_pinshot_managed_cache_filename("hist_0123456789abcdef.png"));
         assert!(is_pinshot_managed_cache_filename("cb_abcdef123456.png"));
         assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.mp4"));
+        assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.mp4.pinshot-rec.json"));
+        assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.mp4.pinshot-studio.json"));
+        assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.webm.pinshot-rec.json"));
+        assert!(is_pinshot_managed_cache_filename("rec_20261212_235959.webm.pinshot-studio.json"));
         assert!(!is_pinshot_managed_cache_filename("PinShot_Shot_20261212_235959.png"));
         assert!(!is_pinshot_managed_cache_filename("family_photo.jpg"));
         assert!(!is_pinshot_managed_cache_filename("clipboard.json"));
+        assert!(!is_pinshot_managed_cache_filename("random.pinshot-rec.json"));
         assert!(!is_pinshot_managed_cache_filename("rec_notes.txt"));
     }
 }

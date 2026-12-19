@@ -84,7 +84,7 @@
 <style>
   :global(html),
   :global(body) {
-    background: var(--hud-surface);
+    background: transparent;
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -97,7 +97,7 @@
     align-items: stretch;
     justify-content: stretch;
     padding: 0;
-    background: var(--hud-surface);
+    background: transparent;
     pointer-events: none;
   }
 

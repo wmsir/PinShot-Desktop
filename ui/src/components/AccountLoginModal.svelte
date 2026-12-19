@@ -117,14 +117,16 @@
     }
   }
 
-  function handleBackdropClick(e: MouseEvent): void {
+  function handleBackdropMouseDown(e: MouseEvent): void {
     if (e.target === e.currentTarget && !submitting) {
       onClose();
     }
   }
 
   function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (open && e.key === 'Escape' && !submitting) {
+      e.preventDefault();
       e.stopPropagation();
       onClose();
     }
@@ -134,14 +136,14 @@
 <svelte:window onkeydown={handleWindowKeyDown} />
 
 {#if open}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     class="login-backdrop"
     role="dialog"
     aria-modal="true"
     aria-labelledby="fwpt-direct-login-title"
     tabindex="-1"
-    onclick={handleBackdropClick}
+    onmousedown={handleBackdropMouseDown}
   >
     <div class="login-modal card">
       <div class="lm-head">
@@ -273,6 +275,11 @@
               />
             </label>
           </div>
+
+          <label class="lm-show-pwd">
+            <input type="checkbox" bind:checked={showPassword} disabled={submitting} />
+            <span>显示明文密码</span>
+          </label>
 
           <div class="lm-grid-2">
             <label class="lm-field">
@@ -480,6 +487,21 @@
     font-weight: 500;
     cursor: pointer;
     padding: 0;
+  }
+
+  .lm-show-pwd {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    align-self: flex-start;
+  }
+
+  .lm-show-pwd input[type='checkbox'] {
+    margin: 0;
+    cursor: pointer;
   }
 
   .lm-input {

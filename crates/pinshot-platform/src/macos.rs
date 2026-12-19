@@ -33,6 +33,7 @@ extern "C" {
     ) -> *mut c_char;
     fn pinshot_macos_free_string(ptr: *mut c_char);
     fn pinshot_macos_get_screen_visible_rect(
+        display_id: u32,
         disp_x_px: i32,
         disp_y_px: i32,
         out_x: *mut i32,
@@ -316,7 +317,15 @@ pub fn query_display_work_area(display: &DisplayTargetInfo) -> RectArea {
     let mut w = 0_u32;
     let mut h = 0_u32;
     let ok = unsafe {
-        pinshot_macos_get_screen_visible_rect(display.x, display.y, &mut x, &mut y, &mut w, &mut h)
+        pinshot_macos_get_screen_visible_rect(
+            display.display_id,
+            display.x,
+            display.y,
+            &mut x,
+            &mut y,
+            &mut w,
+            &mut h,
+        )
     };
     if ok && w > 0 && h > 0 {
         RectArea {

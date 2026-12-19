@@ -26,35 +26,78 @@ const CLICK_POLL_INTERVAL_MS: u64 = 32;
 const INITIAL_GRACE_MS: u64 = 450;
 const MIN_STEP_DEBOUNCE_MS: u64 = 420;
 
+#[derive(Debug, Default)]
+struct SopClock {
+    started_at_ms: u64,
+    paused_accum_ms: u64,
+    pause_started_ms: Option<u64>,
+}
+
+impl SopClock {
+    fn new(started_at_ms: u64) -> Self {
+        Self {
+            started_at_ms,
+            paused_accum_ms: 0,
+            pause_started_ms: None,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        let now = now_epoch_ms();
+        let active_pause = self
+            .pause_started_ms
+            .map(|p| now.saturating_sub(p))
+            .unwrap_or(0);
+        now.saturating_sub(self.started_at_ms)
+            .saturating_sub(self.paused_accum_ms.saturating_add(active_pause))
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        let now = now_epoch_ms();
+        if paused {
+            if self.pause_started_ms.is_none() {
+                self.pause_started_ms = Some(now);
+            }
+        } else if let Some(start) = self.pause_started_ms.take() {
+            self.paused_accum_ms = self.paused_accum_ms.saturating_add(now.saturating_sub(start));
+        }
+    }
+}
+
 pub struct ActiveSopRecorder {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
     snapshot: Arc<Mutex<SopRecorderState>>,
     capture_active_window: Arc<AtomicBool>,
-    started_at_ms: u64,
+    clock: Arc<Mutex<SopClock>>,
+    next_step_seq: Arc<std::sync::atomic::AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ActiveSopRecorder {
+    fn elapsed_ms(&self) -> u64 {
+        self.clock.lock().map(|c| c.elapsed_ms()).unwrap_or(0)
+    }
+
     fn current_state(&self) -> SopRecorderState {
         let mut st = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
         if matches!(
             st.status,
             SopRecordingStatus::Recording | SopRecordingStatus::Paused
         ) {
-            st.elapsed_ms = now_epoch_ms().saturating_sub(self.started_at_ms);
+            st.elapsed_ms = self.elapsed_ms();
         }
         st
     }
 
-    fn stop_and_join(&mut self) -> SopRecorderState {
+    pub(crate) fn stop_and_join(&mut self) -> SopRecorderState {
         self.stop_flag.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
         let mut st = self.current_state();
         st.status = SopRecordingStatus::Completed;
-        st.elapsed_ms = now_epoch_ms().saturating_sub(self.started_at_ms);
+        st.elapsed_ms = self.elapsed_ms();
         st
     }
 }
@@ -80,6 +123,21 @@ fn format_sop_step_title(step_number: u32, app_name: &str, window_title: &str) -
         return format!("步骤 {step_number} · {short_title}");
     }
     format!("步骤 {step_number} · 点击操作")
+}
+
+fn discard_history_item_by_id(st: &AppState, history_id: &str) {
+    let removed = {
+        let Ok(mut guard) = st.history.lock() else {
+            return;
+        };
+        let Some(pos) = guard.iter().position(|item| item.id == history_id) else {
+            return;
+        };
+        let item = guard.remove(pos);
+        st.persist_history();
+        item
+    };
+    st.delete_history_item_files(&removed);
 }
 
 fn capture_and_record_sop_step(
@@ -243,14 +301,16 @@ pub async fn start_sop_recording(
         return Err("鼠标点击自动生成 SOP 手册为专业版功能，请先升级专业版".to_string());
     }
 
-    // Cleanly stop any stale SOP recording session first
-    if let Some(mut existing) = state
-        .sop_recorder
-        .lock()
-        .map_err(|_| "sop_recorder lock poisoned".to_string())?
-        .take()
-    {
-        let _ = existing.stop_and_join();
+    // Cleanly stop any stale SOP recording session off the async worker thread first
+    let existing_sop = {
+        state
+            .sop_recorder
+            .lock()
+            .map_err(|_| "sop_recorder lock poisoned".to_string())?
+            .take()
+    };
+    if let Some(mut existing) = existing_sop {
+        let _ = tauri::async_runtime::spawn_blocking(move || existing.stop_and_join()).await;
     }
 
     let doc_title = title
@@ -282,6 +342,8 @@ pub async fn start_sop_recording(
     let paused_flag = Arc::new(AtomicBool::new(false));
     let active_win_flag = Arc::new(AtomicBool::new(active_win_mode));
     let snapshot = Arc::new(Mutex::new(init_state.clone()));
+    let clock = Arc::new(Mutex::new(SopClock::new(started_at_ms)));
+    let next_step_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     let displays = tauri::async_runtime::spawn_blocking(|| list_displays().unwrap_or_default())
         .await
@@ -301,6 +363,8 @@ pub async fn start_sop_recording(
     let paused_c = Arc::clone(&paused_flag);
     let active_win_c = Arc::clone(&active_win_flag);
     let snap_c = Arc::clone(&snapshot);
+    let clock_c = Arc::clone(&clock);
+    let seq_c = Arc::clone(&next_step_seq);
 
     let handle = thread::Builder::new()
         .name("pinshot-sop-click-watcher".to_string())
@@ -337,15 +401,14 @@ pub async fn start_sop_recording(
                     continue;
                 }
 
-                let next_step = match snap_c.lock() {
-                    Ok(g) => {
-                        if g.captured_history_ids.len() >= MAX_PDF_PAGES {
-                            continue;
-                        }
-                        g.step_count.saturating_add(1)
-                    }
-                    Err(_) => continue,
-                };
+                let at_limit = snap_c
+                    .lock()
+                    .map(|g| g.captured_history_ids.len() >= MAX_PDF_PAGES)
+                    .unwrap_or(true);
+                if at_limit {
+                    continue;
+                }
+                let next_step = seq_c.fetch_add(1, Ordering::SeqCst).saturating_add(1);
 
                 // Brief settle window so button active feedback & OS window activation finish before grabbing pixels
                 thread::sleep(Duration::from_millis(45));
@@ -357,10 +420,15 @@ pub async fn start_sop_recording(
                 if let Ok((hist_id, step_title)) =
                     capture_and_record_sop_step(&app_bg, cursor_xy, next_step, crop_win)
                 {
+                    if stop_c.load(Ordering::SeqCst) {
+                        discard_history_item_by_id(&app_bg.state::<AppState>(), &hist_id);
+                        break;
+                    }
                     last_capture = Some(Instant::now());
+                    let elapsed = clock_c.lock().map(|c| c.elapsed_ms()).unwrap_or(0);
                     let updated_opt = if let Ok(mut g) = snap_c.lock() {
                         g.step_count = g.step_count.saturating_add(1);
-                        g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+                        g.elapsed_ms = elapsed;
                         g.captured_history_ids.push(hist_id);
                         g.last_step_title = step_title;
                         g.status_message = format!("已自动捕获第 {} 步", g.step_count);
@@ -381,16 +449,20 @@ pub async fn start_sop_recording(
         paused_flag,
         snapshot,
         capture_active_window: active_win_flag,
-        started_at_ms,
+        clock,
+        next_step_seq,
         handle: Some(handle),
     };
 
-    {
+    let displaced = {
         let mut guard = state
             .sop_recorder
             .lock()
             .map_err(|_| "sop_recorder lock poisoned".to_string())?;
-        *guard = Some(recorder);
+        guard.replace(recorder)
+    };
+    if let Some(mut old_rec) = displaced {
+        let _ = tauri::async_runtime::spawn_blocking(move || old_rec.stop_and_join()).await;
     }
 
     let _ = app.emit("sop-recorder-updated", &init_state);
@@ -417,7 +489,7 @@ pub fn pause_or_resume_sop_recording(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SopRecorderState, String> {
-    let (paused_flag, snap_arc, started_at_ms) = {
+    let (paused_flag, snap_arc, clock_arc) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -428,11 +500,17 @@ pub fn pause_or_resume_sop_recording(
         (
             Arc::clone(&rec.paused_flag),
             Arc::clone(&rec.snapshot),
-            rec.started_at_ms,
+            Arc::clone(&rec.clock),
         )
     };
     let now_paused = !paused_flag.load(Ordering::SeqCst);
     paused_flag.store(now_paused, Ordering::SeqCst);
+    let elapsed = if let Ok(mut clk) = clock_arc.lock() {
+        clk.set_paused(now_paused);
+        clk.elapsed_ms()
+    } else {
+        0
+    };
     let mut g = snap_arc
         .lock()
         .map_err(|_| "sop snapshot lock poisoned".to_string())?;
@@ -441,7 +519,7 @@ pub fn pause_or_resume_sop_recording(
     } else {
         SopRecordingStatus::Recording
     };
-    g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+    g.elapsed_ms = elapsed;
     g.status_message = if now_paused {
         "已暂停自动捕获，点击「继续」恢复".to_string()
     } else {
@@ -458,7 +536,7 @@ pub async fn capture_sop_manual_step(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SopRecorderState, String> {
-    let (next_step, active_win_mode, snap_arc, started_at_ms) = {
+    let (next_step, active_win_mode, snap_arc, clock_arc, stop_flag) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -466,25 +544,24 @@ pub async fn capture_sop_manual_step(
         let Some(rec) = guard.as_ref() else {
             return Err("当前没有进行中的 SOP 步骤录制".to_string());
         };
-        let step_num = rec
+        let at_limit = rec
             .snapshot
             .lock()
-            .map(|g| {
-                if g.captured_history_ids.len() >= MAX_PDF_PAGES {
-                    0
-                } else {
-                    g.step_count.saturating_add(1)
-                }
-            })
-            .unwrap_or(1);
-        if step_num == 0 {
+            .map(|g| g.captured_history_ids.len() >= MAX_PDF_PAGES)
+            .unwrap_or(true);
+        if at_limit {
             return Err(format!("单份 SOP 手册最多支持 {MAX_PDF_PAGES} 个步骤"));
         }
+        let step_num = rec
+            .next_step_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         (
             step_num,
             rec.capture_active_window.load(Ordering::SeqCst),
             Arc::clone(&rec.snapshot),
-            rec.started_at_ms,
+            Arc::clone(&rec.clock),
+            Arc::clone(&rec.stop_flag),
         )
     };
 
@@ -495,12 +572,25 @@ pub async fn capture_sop_manual_step(
     .await
     .map_err(|e| format!("手动捕获 SOP 步骤线程异常: {e}"))??;
 
+    // If the user canceled or finished SOP recording while the manual screenshot was being
+    // captured, discard the orphan history item and never emit a stale `Recording` update.
+    if stop_flag.load(Ordering::SeqCst) {
+        let app_del = app.clone();
+        let hid_del = hist_id.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            discard_history_item_by_id(&app_del.state::<AppState>(), &hid_del);
+        })
+        .await;
+        return Err("SOP 录制已结束".to_string());
+    }
+
+    let elapsed = clock_arc.lock().map(|c| c.elapsed_ms()).unwrap_or(0);
     let updated = {
         let mut g = snap_arc
             .lock()
             .map_err(|_| "sop snapshot lock poisoned".to_string())?;
         g.step_count = g.step_count.saturating_add(1);
-        g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+        g.elapsed_ms = elapsed;
         g.captured_history_ids.push(hist_id);
         g.last_step_title = step_title;
         g.status_message = format!("已手动补录第 {} 步", g.step_count);
@@ -516,7 +606,7 @@ pub async fn undo_last_sop_step(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SopRecorderState, String> {
-    let (snap_arc, started_at_ms) = {
+    let (snap_arc, clock_arc) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -524,9 +614,10 @@ pub async fn undo_last_sop_step(
         let Some(rec) = guard.as_ref() else {
             return Err("当前没有进行中的 SOP 步骤录制".to_string());
         };
-        (Arc::clone(&rec.snapshot), rec.started_at_ms)
+        (Arc::clone(&rec.snapshot), Arc::clone(&rec.clock))
     };
 
+    let elapsed = clock_arc.lock().map(|c| c.elapsed_ms()).unwrap_or(0);
     let (popped_id, updated) = {
         let mut g = snap_arc
             .lock()
@@ -535,7 +626,7 @@ pub async fn undo_last_sop_step(
             return Err("当前还没有可撤回的步骤".to_string());
         };
         g.step_count = g.captured_history_ids.len() as u32;
-        g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+        g.elapsed_ms = elapsed;
         g.last_step_title = if g.step_count == 0 {
             String::new()
         } else {
@@ -565,7 +656,7 @@ pub fn set_sop_capture_active_window(
     state: State<'_, AppState>,
     capture_active_window: bool,
 ) -> Result<SopRecorderState, String> {
-    let (active_win_flag, snap_arc, started_at_ms) = {
+    let (active_win_flag, snap_arc, clock_arc) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -576,15 +667,16 @@ pub fn set_sop_capture_active_window(
         (
             Arc::clone(&rec.capture_active_window),
             Arc::clone(&rec.snapshot),
-            rec.started_at_ms,
+            Arc::clone(&rec.clock),
         )
     };
     active_win_flag.store(capture_active_window, Ordering::SeqCst);
+    let elapsed = clock_arc.lock().map(|c| c.elapsed_ms()).unwrap_or(0);
     let mut g = snap_arc
         .lock()
         .map_err(|_| "sop snapshot lock poisoned".to_string())?;
     g.capture_active_window = capture_active_window;
-    g.elapsed_ms = now_epoch_ms().saturating_sub(started_at_ms);
+    g.elapsed_ms = elapsed;
     g.status_message = if capture_active_window {
         "已切换为「仅捕获目标窗口」模式".to_string()
     } else {

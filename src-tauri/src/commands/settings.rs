@@ -292,6 +292,7 @@ pub async fn update_hotkey_binding(
     .map_err(|e| format!("更新快捷键线程异常: {e}"))??;
 
     let updated = crate::apply_registered_hotkeys(&app, &state);
+    crate::windows::sync_recording_border_menu_state(&app, None);
     let _ = app.emit("hotkeys-updated", &updated);
     Ok(updated)
 }
@@ -324,6 +325,7 @@ pub async fn rebind_hotkeys(
     .map_err(|e| format!("绑定快捷键线程异常: {e}"))??;
 
     let reports = crate::rebind_global_shortcuts(&app, &state);
+    crate::windows::sync_recording_border_menu_state(&app, None);
     if let Ok(settings) = state.settings.lock() {
         let _ = app.emit("hotkeys-updated", &settings.hotkeys);
         let _ = app.emit("settings-updated", &*settings);
@@ -351,6 +353,7 @@ pub async fn reset_default_hotkeys(
     .map_err(|e| format!("重置快捷键线程异常: {e}"))??;
 
     let reports = crate::rebind_global_shortcuts(&app, &state);
+    crate::windows::sync_recording_border_menu_state(&app, None);
     if let Ok(settings) = state.settings.lock() {
         let _ = app.emit("hotkeys-updated", &settings.hotkeys);
         let _ = app.emit("settings-updated", &*settings);
@@ -858,6 +861,7 @@ pub fn sync_app_locale(app: AppHandle, locale: String) {
     }
     crate::native_l10n::set_active_locale(trimmed);
     crate::refresh_tray_locale(&app);
+    crate::windows::sync_recording_border_menu_state(&app, None);
 }
 
 fn detect_initial_locale_uncached() -> Option<String> {

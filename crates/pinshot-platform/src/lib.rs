@@ -27,8 +27,8 @@ pub use ppocr_engine::{
 };
 
 pub use common::{
-    apply_exif_orientation, build_pixel_color_sample, build_win32_cf_dib_bytes, capture_display,
-    capture_display_region, capture_window_by_id, compute_global_region_bounds,
+    apply_exif_orientation, border_menu_labels, build_pixel_color_sample, build_win32_cf_dib_bytes,
+    capture_display, capture_display_region, capture_window_by_id, compute_global_region_bounds,
     compute_global_region_center, compute_ocr_downscale_dims, compute_ocr_vertical_bands,
     copy_file_to_dir, copy_file_to_download_dir, copy_rgba_to_clipboard, copy_text_to_clipboard,
     create_color_swatch, crop_rgba, decode_image_bytes_pure_rust, describe_local_device_label,
@@ -46,8 +46,8 @@ pub use common::{
     save_rgba_to_dir, save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical,
     scroll_wheel_down, select_display_for_cursor, select_display_for_logical_cursor,
     ClipboardPayload, DecodedPhotoFrame, NativeRecordingBorderAction,
-    NativeRecordingBorderMenuState, PlatformError, PlatformResult, RgbaFrame,
-    MAX_PHOTO_DECODE_DIMENSION, SUPPORTED_PHOTO_EXTENSIONS,
+    NativeRecordingBorderMenuLabels, NativeRecordingBorderMenuState, PlatformError, PlatformResult,
+    RgbaFrame, MAX_PHOTO_DECODE_DIMENSION, SUPPORTED_PHOTO_EXTENSIONS,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

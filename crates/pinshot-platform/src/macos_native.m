@@ -5,6 +5,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Vision/Vision.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -277,6 +278,7 @@ void pinshot_macos_free_string(char *ptr) {
     }
 }
 
+static pthread_mutex_t g_pinshot_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_pinshot_last_ext_pid = 0;
 static bool g_pinshot_has_saved_ext_frame = false;
 static pid_t g_pinshot_saved_ext_pid = 0;
@@ -286,8 +288,11 @@ static CGSize g_pinshot_saved_ext_size = {0, 0};
 /**
  * Returns the screen's usable visible frame (excluding the macOS Menu Bar and Dock) in
  * top-left physical pixel coordinates matching `DisplayTargetInfo`.
+ * Matches directly by `CGDirectDisplayID` (`NSScreenNumber`) first to stay accurate across
+ * mixed-DPI Retina + 1x multi-monitor layouts.
  */
 bool pinshot_macos_get_screen_visible_rect(
+    uint32_t display_id,
     int32_t disp_x_px,
     int32_t disp_y_px,
     int32_t *out_x,
@@ -305,20 +310,36 @@ bool pinshot_macos_get_screen_visible_rect(
         }
         NSScreen *primary = screens[0];
         CGFloat primary_h_pt = primary.frame.size.height;
-        NSScreen *matched = primary;
-        for (NSScreen *scr in screens) {
-            CGFloat scale = scr.backingScaleFactor > 0.5 ? scr.backingScaleFactor : 1.0;
-            CGRect f = scr.frame;
-            CGFloat top_y_pt = primary_h_pt - (f.origin.y + f.size.height);
-            int32_t sx = (int32_t)llround(f.origin.x * scale);
-            int32_t sy = (int32_t)llround(top_y_pt * scale);
-            int32_t sw = (int32_t)llround(f.size.width * scale);
-            int32_t sh = (int32_t)llround(f.size.height * scale);
-            if (disp_x_px >= sx - 8 && disp_x_px < sx + sw + 8 &&
-                disp_y_px >= sy - 8 && disp_y_px < sy + sh + 8) {
-                matched = scr;
-                break;
+        NSScreen *matched = nil;
+
+        if (display_id != 0) {
+            for (NSScreen *scr in screens) {
+                NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+                if (num != nil && num.unsignedIntValue == display_id) {
+                    matched = scr;
+                    break;
+                }
             }
+        }
+        if (matched == nil) {
+            int64_t best_dist = INT64_MAX;
+            for (NSScreen *scr in screens) {
+                CGFloat scale = scr.backingScaleFactor > 0.5 ? scr.backingScaleFactor : 1.0;
+                CGRect f = scr.frame;
+                CGFloat top_y_pt = primary_h_pt - (f.origin.y + f.size.height);
+                int32_t sx = (int32_t)llround(f.origin.x * scale);
+                int32_t sy = (int32_t)llround(top_y_pt * scale);
+                int64_t dx = (int64_t)disp_x_px - (int64_t)sx;
+                int64_t dy = (int64_t)disp_y_px - (int64_t)sy;
+                int64_t dist = llabs(dx) + llabs(dy);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    matched = scr;
+                }
+            }
+        }
+        if (matched == nil) {
+            matched = primary;
         }
         CGFloat scale = matched.backingScaleFactor > 0.5 ? matched.backingScaleFactor : 1.0;
         CGRect vis = matched.visibleFrame;
@@ -339,7 +360,9 @@ void pinshot_macos_record_external_front_app(void) {
         }
         pid_t pid = app.processIdentifier;
         if (pid > 0 && pid != getpid()) {
+            pthread_mutex_lock(&g_pinshot_ext_lock);
             g_pinshot_last_ext_pid = pid;
+            pthread_mutex_unlock(&g_pinshot_ext_lock);
         }
     }
 }
@@ -348,7 +371,11 @@ bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, do
     if (!AXIsProcessTrusted() || w_pt < 200.0 || h_pt < 160.0) {
         return false;
     }
+    pthread_mutex_lock(&g_pinshot_ext_lock);
     pid_t pid = g_pinshot_last_ext_pid;
+    bool need_save = !g_pinshot_has_saved_ext_frame || g_pinshot_saved_ext_pid != pid;
+    pthread_mutex_unlock(&g_pinshot_ext_lock);
+
     if (pid <= 0 || pid == getpid()) {
         return false;
     }
@@ -367,7 +394,7 @@ bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, do
     }
     AXUIElementRef win_elem = (AXUIElementRef)win_ref;
 
-    if (!g_pinshot_has_saved_ext_frame || g_pinshot_saved_ext_pid != pid) {
+    if (need_save) {
         CFTypeRef pos_ref = NULL;
         CFTypeRef size_ref = NULL;
         CGPoint cur_pos = {0, 0};
@@ -381,10 +408,12 @@ bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, do
         if (pos_ref != NULL) CFRelease(pos_ref);
         if (size_ref != NULL) CFRelease(size_ref);
         if (got_pos && got_size) {
+            pthread_mutex_lock(&g_pinshot_ext_lock);
             g_pinshot_has_saved_ext_frame = true;
             g_pinshot_saved_ext_pid = pid;
             g_pinshot_saved_ext_pos = cur_pos;
             g_pinshot_saved_ext_size = cur_size;
+            pthread_mutex_unlock(&g_pinshot_ext_lock);
         }
     }
 
@@ -405,14 +434,20 @@ bool pinshot_macos_fit_external_window(double x_pt, double y_pt, double w_pt, do
 }
 
 bool pinshot_macos_restore_external_window(void) {
-    if (!g_pinshot_has_saved_ext_frame || !AXIsProcessTrusted()) {
-        g_pinshot_has_saved_ext_frame = false;
+    pthread_mutex_lock(&g_pinshot_ext_lock);
+    if (!g_pinshot_has_saved_ext_frame) {
+        pthread_mutex_unlock(&g_pinshot_ext_lock);
         return false;
     }
     pid_t pid = g_pinshot_saved_ext_pid;
     CGPoint pt = g_pinshot_saved_ext_pos;
     CGSize sz = g_pinshot_saved_ext_size;
     g_pinshot_has_saved_ext_frame = false;
+    pthread_mutex_unlock(&g_pinshot_ext_lock);
+
+    if (!AXIsProcessTrusted()) {
+        return false;
+    }
 
     AXUIElementRef app_elem = AXUIElementCreateApplication(pid);
     if (app_elem == NULL) {

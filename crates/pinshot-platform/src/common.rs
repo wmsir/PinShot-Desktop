@@ -112,6 +112,9 @@ pub struct NativeRecordingBorderMenuState {
     pub mic_muted: bool,
     pub camera_visible: bool,
     pub teleprompter_visible: bool,
+    pub locale: String,
+    pub stop_shortcut: String,
+    pub marker_shortcut: String,
 }
 
 impl Default for NativeRecordingBorderMenuState {
@@ -124,6 +127,215 @@ impl Default for NativeRecordingBorderMenuState {
             mic_muted: false,
             camera_visible: false,
             teleprompter_visible: false,
+            locale: "zh-CN".to_string(),
+            stop_shortcut: "Ctrl+Shift+R".to_string(),
+            marker_shortcut: "Ctrl+Shift+M".to_string(),
+        }
+    }
+}
+
+/// Localized labels rendered inside the native exterior recording border context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRecordingBorderMenuLabels {
+    pub gif_stop: String,
+    pub gif_toggle_pause: String,
+    pub gif_toggle_bar: String,
+    pub gif_cancel: String,
+    pub scroll_stop: String,
+    pub scroll_cancel: String,
+    pub video_stop: String,
+    pub video_toggle_pause: String,
+    pub video_restart: String,
+    pub video_add_marker: String,
+    pub video_toggle_mic: String,
+    pub video_toggle_bar: String,
+    pub video_toggle_camera: String,
+    pub video_toggle_teleprompter: String,
+    pub video_cancel: String,
+}
+
+fn append_shortcut_suffix(base: &str, shortcut: &str) -> String {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} ({trimmed})")
+    }
+}
+
+/// Builds localized menu labels for the native recording border context menu,
+/// incorporating the user's active locale (`zh-CN`, `zh-TW`, or English fallback)
+/// and configured recording hotkeys.
+pub fn border_menu_labels(state: &NativeRecordingBorderMenuState) -> NativeRecordingBorderMenuLabels {
+    let norm = state.locale.trim().replace('_', "-").to_ascii_lowercase();
+    let is_zh_tw = norm == "zh-tw"
+        || norm == "zh-hk"
+        || norm == "zh-mo"
+        || norm.starts_with("zh-hant");
+    let is_zh_cn = norm.is_empty()
+        || norm == "zh"
+        || norm == "zh-cn"
+        || norm == "zh-sg"
+        || norm.starts_with("zh-hans");
+
+    if is_zh_cn {
+        NativeRecordingBorderMenuLabels {
+            gif_stop: "完成并保存 GIF 动图".to_string(),
+            gif_toggle_pause: if state.paused {
+                "恢复 GIF 录制"
+            } else {
+                "暂停 GIF 录制"
+            }
+            .to_string(),
+            gif_toggle_bar: if state.bar_visible {
+                "隐藏 GIF 控制栏（后台继续录）"
+            } else {
+                "显示 GIF 控制栏"
+            }
+            .to_string(),
+            gif_cancel: "取消本次 GIF 录制".to_string(),
+            scroll_stop: "完成滚动长截图并复制".to_string(),
+            scroll_cancel: "取消滚动长截图".to_string(),
+            video_stop: append_shortcut_suffix("完成并导出视频", &state.stop_shortcut),
+            video_toggle_pause: if state.paused {
+                "恢复录制"
+            } else {
+                "暂停录制"
+            }
+            .to_string(),
+            video_restart: "放弃当前片段并重新录制".to_string(),
+            video_add_marker: append_shortcut_suffix("添加重点打点标记", &state.marker_shortcut),
+            video_toggle_mic: if state.mic_muted {
+                "恢复麦克风收音"
+            } else {
+                "静音麦克风"
+            }
+            .to_string(),
+            video_toggle_bar: if state.bar_visible {
+                "隐藏录屏悬浮条（转后台录屏）"
+            } else {
+                "显示录屏悬浮控制条"
+            }
+            .to_string(),
+            video_toggle_camera: if state.camera_visible {
+                "关闭摄像头画中画"
+            } else {
+                "开启摄像头画中画"
+            }
+            .to_string(),
+            video_toggle_teleprompter: if state.teleprompter_visible {
+                "隐藏录屏隐形提词器"
+            } else {
+                "呼出录屏隐形提词器"
+            }
+            .to_string(),
+            video_cancel: "取消并放弃本次录屏".to_string(),
+        }
+    } else if is_zh_tw {
+        NativeRecordingBorderMenuLabels {
+            gif_stop: "完成並儲存 GIF 動圖".to_string(),
+            gif_toggle_pause: if state.paused {
+                "恢復 GIF 錄製"
+            } else {
+                "暫停 GIF 錄製"
+            }
+            .to_string(),
+            gif_toggle_bar: if state.bar_visible {
+                "隱藏 GIF 控制欄（後台繼續錄）"
+            } else {
+                "顯示 GIF 控制欄"
+            }
+            .to_string(),
+            gif_cancel: "取消本次 GIF 錄製".to_string(),
+            scroll_stop: "完成滾動長截圖並複製".to_string(),
+            scroll_cancel: "取消滾動長截圖".to_string(),
+            video_stop: append_shortcut_suffix("完成並匯出影片", &state.stop_shortcut),
+            video_toggle_pause: if state.paused {
+                "恢復錄製"
+            } else {
+                "暫停錄製"
+            }
+            .to_string(),
+            video_restart: "放棄目前片段並重新錄製".to_string(),
+            video_add_marker: append_shortcut_suffix("新增重點打點標記", &state.marker_shortcut),
+            video_toggle_mic: if state.mic_muted {
+                "恢復麥克風收音"
+            } else {
+                "靜音麥克風"
+            }
+            .to_string(),
+            video_toggle_bar: if state.bar_visible {
+                "隱藏錄屏懸浮條（轉後台錄屏）"
+            } else {
+                "顯示錄屏懸浮控制條"
+            }
+            .to_string(),
+            video_toggle_camera: if state.camera_visible {
+                "關閉攝影機畫中畫"
+            } else {
+                "開啟攝影機畫中畫"
+            }
+            .to_string(),
+            video_toggle_teleprompter: if state.teleprompter_visible {
+                "隱藏錄屏隱形提詞器"
+            } else {
+                "喚出錄屏隱形提詞器"
+            }
+            .to_string(),
+            video_cancel: "取消並放棄本次錄屏".to_string(),
+        }
+    } else {
+        NativeRecordingBorderMenuLabels {
+            gif_stop: "Finish & Save GIF".to_string(),
+            gif_toggle_pause: if state.paused {
+                "Resume GIF Recording"
+            } else {
+                "Pause GIF Recording"
+            }
+            .to_string(),
+            gif_toggle_bar: if state.bar_visible {
+                "Hide GIF Control Bar (Keep Recording)"
+            } else {
+                "Show GIF Control Bar"
+            }
+            .to_string(),
+            gif_cancel: "Cancel GIF Recording".to_string(),
+            scroll_stop: "Finish Scrolling Capture & Copy".to_string(),
+            scroll_cancel: "Cancel Scrolling Capture".to_string(),
+            video_stop: append_shortcut_suffix("Finish & Export Video", &state.stop_shortcut),
+            video_toggle_pause: if state.paused {
+                "Resume Recording"
+            } else {
+                "Pause Recording"
+            }
+            .to_string(),
+            video_restart: "Discard & Restart Recording".to_string(),
+            video_add_marker: append_shortcut_suffix("Add Key Marker", &state.marker_shortcut),
+            video_toggle_mic: if state.mic_muted {
+                "Unmute Microphone"
+            } else {
+                "Mute Microphone"
+            }
+            .to_string(),
+            video_toggle_bar: if state.bar_visible {
+                "Hide Recording Bar (Record in Background)"
+            } else {
+                "Show Recording Control Bar"
+            }
+            .to_string(),
+            video_toggle_camera: if state.camera_visible {
+                "Close Camera Bubble"
+            } else {
+                "Open Camera Bubble"
+            }
+            .to_string(),
+            video_toggle_teleprompter: if state.teleprompter_visible {
+                "Hide Stealth Teleprompter"
+            } else {
+                "Show Stealth Teleprompter"
+            }
+            .to_string(),
+            video_cancel: "Cancel & Discard Recording".to_string(),
         }
     }
 }
@@ -3005,5 +3217,37 @@ mod storage_tests {
         assert!(!protected.contains(secret));
         let restored = dpapi_fallback::unprotect(&protected).expect("dpapi unprotect");
         assert_eq!(restored, secret);
+    }
+
+    #[test]
+    fn border_menu_labels_localize_and_format_custom_shortcuts() {
+        let mut st = NativeRecordingBorderMenuState {
+            locale: "en".to_string(),
+            stop_shortcut: "Alt+F9".to_string(),
+            marker_shortcut: "".to_string(),
+            paused: true,
+            bar_visible: false,
+            mic_muted: true,
+            camera_visible: true,
+            teleprompter_visible: true,
+            ..Default::default()
+        };
+        let en = border_menu_labels(&st);
+        assert_eq!(en.video_stop, "Finish & Export Video (Alt+F9)");
+        assert_eq!(en.video_add_marker, "Add Key Marker");
+        assert_eq!(en.video_toggle_pause, "Resume Recording");
+        assert_eq!(en.video_toggle_mic, "Unmute Microphone");
+        assert_eq!(en.gif_stop, "Finish & Save GIF");
+
+        st.locale = "zh-TW".to_string();
+        st.paused = false;
+        let tw = border_menu_labels(&st);
+        assert_eq!(tw.video_stop, "完成並匯出影片 (Alt+F9)");
+        assert_eq!(tw.video_toggle_pause, "暫停錄製");
+
+        st.locale = "zh-CN".to_string();
+        st.marker_shortcut = "Ctrl+Shift+M".to_string();
+        let cn = border_menu_labels(&st);
+        assert_eq!(cn.video_add_marker, "添加重点打点标记 (Ctrl+Shift+M)");
     }
 }

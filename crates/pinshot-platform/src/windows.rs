@@ -1032,8 +1032,9 @@ pub fn apply_split_dock_work_area(
                 rc: RawRect::default(),
                 l_param: 0,
             };
-            unsafe {
-                let _ = SHAppBarMessage(ABM_NEW, &mut reg);
+            let registered = unsafe { SHAppBarMessage(ABM_NEW, &mut reg) != 0 };
+            if !registered {
+                return None;
             }
             *guard = Some(ActiveWinAppBar {
                 hwnd: hwnd_raw,
@@ -1079,6 +1080,7 @@ pub fn apply_split_dock_work_area(
 
     let dock_rect = raw_rect_to_area(abd.rc);
     if dock_rect.width == 0 || dock_rect.height == 0 {
+        let _ = release_split_dock_work_area();
         return None;
     }
 
@@ -1155,12 +1157,19 @@ pub fn fit_external_window_to_rect(target: RectArea, _scale_factor: f64) -> bool
         if IsIconic(hwnd_raw) != 0 {
             let _ = ShowWindow(hwnd_raw, SW_RESTORE);
         }
-        // Maximized windows automatically reflow to the reserved AppBar rcWork; re-applying
-        // maximize guarantees instant reflow even if Explorer deferred the broadcast.
+        // Only use the maximize-reflow fast path when a Win32 AppBar work-area reservation is
+        // actually active; otherwise unmaximize and size the window explicitly to `target` so it
+        // does not re-maximize behind the dock.
+        let appbar_active = ACTIVE_SPLIT_APPBAR
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
         if IsZoomed(hwnd_raw) != 0 {
             let _ = ShowWindow(hwnd_raw, SW_RESTORE);
-            let _ = ShowWindow(hwnd_raw, SW_SHOWMAXIMIZED);
-            return true;
+            if appbar_active {
+                let _ = ShowWindow(hwnd_raw, SW_SHOWMAXIMIZED);
+                return true;
+            }
         }
 
         let mut win_rc = RawRect::default();
@@ -1425,99 +1434,42 @@ mod native_border_and_capture {
             return;
         };
 
+        let labels = crate::common::border_menu_labels(&menu_state);
         let mode = menu_state.mode.as_str();
         if mode == "gif" {
-            append_menu_label(hmenu, CMD_STOP, "完成并保存 GIF 动图", false);
-            append_menu_label(
-                hmenu,
-                CMD_TOGGLE_PAUSE,
-                if menu_state.paused {
-                    "恢复 GIF 录制"
-                } else {
-                    "暂停 GIF 录制"
-                },
-                false,
-            );
-            append_menu_label(
-                hmenu,
-                CMD_TOGGLE_BAR,
-                if menu_state.bar_visible {
-                    "隐藏 GIF 控制栏（后台继续录）"
-                } else {
-                    "显示 GIF 控制栏"
-                },
-                false,
-            );
+            append_menu_label(hmenu, CMD_STOP, &labels.gif_stop, false);
+            append_menu_label(hmenu, CMD_TOGGLE_PAUSE, &labels.gif_toggle_pause, false);
+            append_menu_label(hmenu, CMD_TOGGLE_BAR, &labels.gif_toggle_bar, false);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_label(hmenu, CMD_CANCEL, "取消本次 GIF 录制", false);
+            append_menu_label(hmenu, CMD_CANCEL, &labels.gif_cancel, false);
         } else if mode == "scroll" {
-            append_menu_label(hmenu, CMD_STOP, "完成滚动长截图并复制", false);
+            append_menu_label(hmenu, CMD_STOP, &labels.scroll_stop, false);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_label(hmenu, CMD_CANCEL, "取消滚动长截图", false);
+            append_menu_label(hmenu, CMD_CANCEL, &labels.scroll_cancel, false);
         } else {
-            append_menu_label(hmenu, CMD_STOP, "完成并导出视频 (Ctrl+Shift+R)", false);
-            append_menu_label(
-                hmenu,
-                CMD_TOGGLE_PAUSE,
-                if menu_state.paused {
-                    "恢复录制"
-                } else {
-                    "暂停录制"
-                },
-                false,
-            );
-            append_menu_label(hmenu, CMD_RESTART, "放弃当前片段并重新录制", false);
+            append_menu_label(hmenu, CMD_STOP, &labels.video_stop, false);
+            append_menu_label(hmenu, CMD_TOGGLE_PAUSE, &labels.video_toggle_pause, false);
+            append_menu_label(hmenu, CMD_RESTART, &labels.video_restart, false);
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
             append_menu_label(
                 hmenu,
                 CMD_ADD_MARKER,
-                "添加重点打点标记 (Ctrl+Shift+M)",
+                &labels.video_add_marker,
                 menu_state.paused,
             );
             if menu_state.mic_enabled {
-                append_menu_label(
-                    hmenu,
-                    CMD_TOGGLE_MIC,
-                    if menu_state.mic_muted {
-                        "恢复麦克风收音"
-                    } else {
-                        "静音麦克风"
-                    },
-                    false,
-                );
+                append_menu_label(hmenu, CMD_TOGGLE_MIC, &labels.video_toggle_mic, false);
             }
-            append_menu_label(
-                hmenu,
-                CMD_TOGGLE_BAR,
-                if menu_state.bar_visible {
-                    "隐藏录屏悬浮条（转后台录屏）"
-                } else {
-                    "显示录屏悬浮控制条"
-                },
-                false,
-            );
-            append_menu_label(
-                hmenu,
-                CMD_TOGGLE_CAMERA,
-                if menu_state.camera_visible {
-                    "关闭摄像头画中画"
-                } else {
-                    "开启摄像头画中画"
-                },
-                false,
-            );
+            append_menu_label(hmenu, CMD_TOGGLE_BAR, &labels.video_toggle_bar, false);
+            append_menu_label(hmenu, CMD_TOGGLE_CAMERA, &labels.video_toggle_camera, false);
             append_menu_label(
                 hmenu,
                 CMD_TOGGLE_TELEPROMPTER,
-                if menu_state.teleprompter_visible {
-                    "隐藏录屏隐形提词器"
-                } else {
-                    "呼出录屏隐形提词器"
-                },
+                &labels.video_toggle_teleprompter,
                 false,
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_menu_label(hmenu, CMD_CANCEL, "取消并放弃本次录屏", false);
+            append_menu_label(hmenu, CMD_CANCEL, &labels.video_cancel, false);
         }
 
         let mut pt = POINT::default();

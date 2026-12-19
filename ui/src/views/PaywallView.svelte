@@ -141,7 +141,10 @@
       if (disposed) return;
       const subs = await Promise.all([
         subscribeEvent('paywall-updated', () => {
-          if (!disposed) void refresh();
+          if (!disposed) {
+            notice = '';
+            void refresh();
+          }
         }),
         subscribeEvent('entitlement-updated', () => {
           if (!disposed) void refresh();
@@ -202,7 +205,14 @@
   </header>
 
   {#if notice}
-    <div class="notice card" role="status">{notice}</div>
+    {@const isErrNotice = notice.includes('失败') || notice.includes('无效') || notice.includes('错误')}
+    <div
+      class="notice card"
+      class:is-error={isErrNotice}
+      role={isErrNotice ? 'alert' : 'status'}
+    >
+      {notice}
+    </div>
   {/if}
 
   <div class="body">
@@ -219,6 +229,7 @@
         proTabModalState = st;
       }}
       onStartTrial={async () => {
+        if (activating) return;
         activating = true;
         try {
           entitlement = await startFreeTrial();
@@ -226,12 +237,13 @@
           notice = `已成功开启 ${TRIAL_DURATION_DAYS} 天全功能免费体验！正在自动返回继续刚才的操作…`;
           scheduleAutoClose(450);
         } catch (err) {
-          notice = String(err);
+          notice = `开启体验失败：${String(err)}`;
         } finally {
           activating = false;
         }
       }}
       onActivateLicense={async (key) => {
+        if (activating) return;
         activating = true;
         try {
           entitlement = await activateLicenseKey(key);
@@ -245,6 +257,7 @@
         }
       }}
       onActivateLicenseOnline={async (code) => {
+        if (activating) return;
         activating = true;
         try {
           entitlement = await activateLicenseOnline(code);
@@ -265,6 +278,7 @@
         }
       }}
       onDeactivateLicense={async () => {
+        if (activating) return;
         activating = true;
         try {
           entitlement = await deactivateDeviceLicense();
@@ -527,6 +541,11 @@
     font-size: 12.5px;
     color: var(--status-success);
     border-color: var(--status-success);
+  }
+
+  .notice.is-error {
+    color: var(--status-danger);
+    border-color: var(--status-danger);
   }
 
   .body {

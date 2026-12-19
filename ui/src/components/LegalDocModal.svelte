@@ -46,6 +46,7 @@
   }
 
   function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -78,7 +79,6 @@
 
 <svelte:window onkeydown={handleWindowKeyDown} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="legal-scrim studio-modal-scrim"
@@ -86,7 +86,7 @@
   aria-modal="true"
   tabindex="-1"
   aria-label={currentDoc.title}
-  onclick={(e) => {
+  onmousedown={(e) => {
     if (e.target === e.currentTarget) onClose();
   }}
 >
@@ -405,7 +405,7 @@
 
   .lm-list {
     margin: 0;
-    padding-left: 18px;
+    padding-inline-start: 18px;
     display: flex;
     flex-direction: column;
     gap: 7px;
@@ -434,15 +434,15 @@
   .lm-table td {
     padding: 8px 10px;
     border-bottom: 1px solid var(--border-subtle);
-    border-right: 1px solid var(--border-subtle);
-    text-align: left;
+    border-inline-end: 1px solid var(--border-subtle);
+    text-align: start;
     vertical-align: top;
     line-height: 1.55;
   }
 
   .lm-table th:last-child,
   .lm-table td:last-child {
-    border-right: none;
+    border-inline-end: none;
   }
 
   .lm-table tbody tr:last-child td {

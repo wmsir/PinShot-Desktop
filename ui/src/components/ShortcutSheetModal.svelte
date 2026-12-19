@@ -81,7 +81,9 @@
   ]);
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
+      e.preventDefault();
       e.stopPropagation();
       onClose();
     }
@@ -90,7 +92,17 @@
 
 <svelte:window onkeydown={handleKeyDown} />
 
-<div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="快捷键速查表">
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<div
+  class="scrim studio-modal-scrim"
+  role="dialog"
+  aria-modal="true"
+  tabindex="-1"
+  aria-label="快捷键速查表"
+  onmousedown={(e) => {
+    if (e.target === e.currentTarget) onClose();
+  }}
+>
   <div class="modal studio-modal-card">
     <div class="header">
       <h2 class="modal-title"><Icon name="keyboard" size={16} /> 快捷键速查表</h2>
@@ -158,7 +170,7 @@
     grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 14px;
     overflow-y: auto;
-    padding-right: 4px;
+    padding-inline-end: 4px;
   }
 
   .group {

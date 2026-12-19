@@ -45,9 +45,13 @@
   let tickets = $state<FwptFeedbackTicket[]>([]);
   let unreadCount = $state(0);
   let loadingTickets = $state(false);
+  let markingRead = $state(false);
 
   let deletePassword = $state('');
   let deletingAccount = $state(false);
+  let confirmDeleteArmed = $state(false);
+  let disposed = false;
+  let ticketFetchSeq = 0;
 
   const STATUS_TEXT: Record<string, string> = {
     open: '待受理',
@@ -64,30 +68,39 @@
       onUnreadChange(0);
       return;
     }
+    const reqSeq = ++ticketFetchSeq;
     loadingTickets = true;
     try {
       const res = await listFwptFeedbacks();
+      if (disposed || reqSeq !== ticketFetchSeq) return;
       tickets = res.items || [];
       unreadCount = res.unread_count || 0;
       onUnreadChange(unreadCount);
     } catch {
       // Non-fatal on offline transient error
     } finally {
-      loadingTickets = false;
+      if (!disposed && reqSeq === ticketFetchSeq) {
+        loadingTickets = false;
+      }
     }
   }
 
   onMount(() => {
+    disposed = false;
     if (!contact && accountProfile.email) {
       contact = accountProfile.email;
     }
     if (accountProfile.loggedIn) {
       void refreshTickets();
     }
+    return () => {
+      disposed = true;
+    };
   });
 
   async function handleSubmit(e: SubmitEvent): Promise<void> {
     e.preventDefault();
+    if (submitting) return;
     if (content.trim().length < 4) {
       onNotify('反馈内容请至少填写 4 个字');
       return;
@@ -109,6 +122,7 @@
             }
           : undefined,
       });
+      if (disposed) return;
       const no = res?.data?.ticket_no || '';
       onNotify(no ? `反馈已提交（工单号 ${no}）` : '反馈已提交，感谢您的宝贵建议');
       title = '';
@@ -116,44 +130,63 @@
       activeView = 'mine';
       await refreshTickets();
     } catch (err) {
-      onNotify(`提交失败：${err instanceof Error ? err.message : String(err)}`);
+      if (!disposed) {
+        onNotify(`提交失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
-      submitting = false;
+      if (!disposed) submitting = false;
     }
   }
 
   async function handleMarkAllRead(): Promise<void> {
+    if (markingRead) return;
+    markingRead = true;
     try {
       await markFwptFeedbackRead(null, true);
+      if (disposed) return;
       tickets = tickets.map((item) => ({ ...item, user_read: true }));
       unreadCount = 0;
       onUnreadChange(0);
       onNotify('已将全部官方回复标记为已读');
     } catch (err) {
-      onNotify(String(err));
+      if (!disposed) onNotify(String(err));
+    } finally {
+      if (!disposed) markingRead = false;
     }
   }
 
   async function handleDeleteAccount(): Promise<void> {
+    if (deletingAccount) return;
     if (!deletePassword) {
       onNotify('请输入当前账号密码以确认注销');
+      return;
+    }
+    if (!confirmDeleteArmed) {
+      confirmDeleteArmed = true;
       return;
     }
     deletingAccount = true;
     try {
       const msg = await deleteFwptAccountDirect(deletePassword);
       deletePassword = '';
+      confirmDeleteArmed = false;
       onNotify(msg || '账号已永久注销');
       await onAccountDeleted();
-      onClose();
+      if (!disposed) onClose();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err));
+      if (!disposed) {
+        confirmDeleteArmed = false;
+        onNotify(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      deletingAccount = false;
+      if (!disposed) deletingAccount = false;
     }
   }
+
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && !submitting && !deletingAccount) {
+      e.preventDefault();
       e.stopPropagation();
       onClose();
     }
@@ -166,7 +199,7 @@
   class="fb-backdrop"
   role="presentation"
   onmousedown={(e) => {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget && !submitting && !deletingAccount) onClose();
   }}
 >
   <div class="studio-modal-card fb-dialog" role="dialog" aria-modal="true" aria-label="意见反馈与官方回复">
@@ -178,6 +211,7 @@
       <button
         type="button"
         class="btn btn-sm btn-ghost"
+        disabled={submitting || deletingAccount}
         aria-label="关闭意见反馈窗口"
         onclick={onClose}
       >
@@ -210,16 +244,22 @@
             <button
               type="button"
               class="btn btn-sm {activeView === 'submit' ? 'btn-primary' : 'btn-secondary'}"
+              disabled={submitting || deletingAccount}
               aria-label="切换到提交反馈表单"
-              onclick={() => (activeView = 'submit')}
+              onclick={() => {
+                confirmDeleteArmed = false;
+                activeView = 'submit';
+              }}
             >
               提交反馈
             </button>
             <button
               type="button"
               class="btn btn-sm {activeView === 'mine' ? 'btn-primary' : 'btn-secondary'}"
+              disabled={submitting || deletingAccount}
               aria-label="切换到我的反馈与官方回复列表"
               onclick={() => {
+                confirmDeleteArmed = false;
                 activeView = 'mine';
                 void refreshTickets();
               }}
@@ -229,8 +269,12 @@
             <button
               type="button"
               class="btn btn-sm {activeView === 'account' ? 'btn-primary' : 'btn-secondary'}"
+              disabled={submitting || deletingAccount}
               aria-label="切换到账号安全与自助注销"
-              onclick={() => (activeView = 'account')}
+              onclick={() => {
+                confirmDeleteArmed = false;
+                activeView = 'account';
+              }}
             >
               账号注销
             </button>
@@ -323,10 +367,11 @@
                 <button
                   type="button"
                   class="btn btn-sm btn-soft"
+                  disabled={markingRead}
                   aria-label="将全部官方回复标记为已读"
                   onclick={handleMarkAllRead}
                 >
-                  全部已读
+                  {markingRead ? '处理中…' : '全部已读'}
                 </button>
               {/if}
               <button
@@ -380,8 +425,23 @@
                 class="fb-input"
                 placeholder="请输入当前账号密码以确认注销"
                 aria-label="输入当前账号密码确认永久注销"
+                disabled={deletingAccount}
                 bind:value={deletePassword}
+                oninput={() => {
+                  confirmDeleteArmed = false;
+                }}
               />
+              {#if confirmDeleteArmed}
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  disabled={deletingAccount}
+                  aria-label="取消注销账号"
+                  onclick={() => (confirmDeleteArmed = false)}
+                >
+                  取消
+                </button>
+              {/if}
               <button
                 type="button"
                 class="btn btn-danger"
@@ -389,9 +449,20 @@
                 aria-label="确认永久注销当前 FWPT 账号"
                 onclick={handleDeleteAccount}
               >
-                {deletingAccount ? '注销中…' : '确认永久注销'}
+                {#if deletingAccount}
+                  注销中…
+                {:else if confirmDeleteArmed}
+                  再次点击确认永久注销
+                {:else}
+                  确认永久注销
+                {/if}
               </button>
             </div>
+            {#if confirmDeleteArmed}
+              <p class="fb-danger-confirm" role="alert">
+                二次确认：此操作将永久注销当前账号且无法恢复，请再次点击红色按钮完成注销，或点击「取消」返回。
+              </p>
+            {/if}
           </div>
         {/if}
       {/if}
@@ -615,5 +686,11 @@
   .fb-danger-box .fb-input {
     flex: 1;
     min-width: 200px;
+  }
+  .fb-danger-confirm {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--status-danger) !important;
   }
 </style>
