@@ -14,6 +14,7 @@ import {
   resolveLocale,
 } from '../i18n';
 import { compileLocaleDictionary, translateStringWithCompiled } from '../i18n/domBridge';
+import { AUDIO_EQ_PRESETS } from '../mediaPlayerSettings';
 
 describe('PinShot Desktop 16-language (17-locale) i18n & L10n', () => {
   it('declares all 17 canonical locales with native names and Arabic RTL flag', () => {
@@ -122,5 +123,35 @@ describe('PinShot Desktop 16-language (17-locale) i18n & L10n', () => {
     expect(appSrc).toContain('initLocaleFromHost');
     expect(appSrc).toContain("'locale-changed'");
     expect(tokensCss).toContain("html[dir='rtl']");
+  });
+
+  it('localizes all AUDIO_EQ_PRESETS and PrivacyConsentModal / LegalDocModal aria-labels across all 17 locales', () => {
+    const requiredKeys = [
+      ...AUDIO_EQ_PRESETS.flatMap((p) => [p.label, p.desc]),
+      '瞬贴 PinShot 隐私与使用协议确认',
+      '在软件内查看完整隐私政策与双清单',
+      '在软件内查看瞬贴 PinShot 用户服务协议',
+      '暂不同意隐私政策并退出应用',
+      '同意隐私政策并进入瞬贴 PinShot',
+      '关闭内置法律条款阅读器',
+      '切换隐私政策与用户服务协议',
+      '查看瞬贴 PinShot 隐私政策与双清单',
+      '查看瞬贴 PinShot 用户服务协议',
+      '章节快速跳转',
+      '复制官方客服与隐私保护邮箱',
+      '完成阅读并关闭协议窗口',
+    ];
+
+    for (const loc of SUPPORTED_LOCALES) {
+      const dict = JSON.parse(
+        readFileSync(resolve(__dirname, `../i18n/locales/${loc.code}.json`), 'utf8')
+      ) as Record<string, string>;
+      for (const key of requiredKeys) {
+        expect(dict[key], `[${loc.code}] missing translation for "${key}"`).toBeTruthy();
+        if (loc.code !== 'zh-CN' && loc.code !== 'zh-TW' && loc.code !== 'ja') {
+          expect(dict[key], `[${loc.code}] CJK leak in "${key}"`).not.toMatch(/[\u3400-\u9fff]/);
+        }
+      }
+    }
   });
 });

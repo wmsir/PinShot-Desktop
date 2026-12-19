@@ -168,6 +168,7 @@
     APP_VERSION,
     DEFAULT_PIN_GROUP_ID,
     LANDING_PAGE_URL,
+    PRIVACY_POLICY_VERSION,
     SUPPORT_EMAIL,
     TRIAL_DURATION_DAYS,
     createDefaultAppSettings,
@@ -238,7 +239,7 @@
   let focusLicenseSignal = $state(0);
   let settings = $state<AppSettings>(createDefaultAppSettings());
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
-  let consent = $state<PrivacyConsentState>({ accepted: true, version: '2.0.0', acceptedAt: 0 });
+  let consent = $state<PrivacyConsentState>({ accepted: true, version: PRIVACY_POLICY_VERSION, acceptedAt: 0 });
   let displays = $state<DisplayTargetInfo[]>([]);
   let pins = $state<PinWindowMeta[]>([]);
   let pinGroups = $state<PinGroupInfo[]>([

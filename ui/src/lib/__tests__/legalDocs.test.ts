@@ -1,7 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { LEGAL_DOCS, PRIVACY_POLICY_DOC, TERMS_OF_SERVICE_DOC } from '../legalDocs';
+import {
+  LEGAL_DOCS,
+  PRIVACY_POLICY_DOC,
+  PRIVACY_POLICY_DOC_EN,
+  PRIVACY_POLICY_DOC_ZH_TW,
+  TERMS_OF_SERVICE_DOC,
+  TERMS_OF_SERVICE_DOC_EN,
+  TERMS_OF_SERVICE_DOC_ZH_TW,
+  getPinShotLegalDoc,
+} from '../legalDocs';
 import { PRIVACY_POLICY_VERSION } from '../types';
 
 function serializeDoc(doc: typeof PRIVACY_POLICY_DOC): string {
@@ -10,7 +19,8 @@ function serializeDoc(doc: typeof PRIVACY_POLICY_DOC): string {
 
 describe('Built-in Offline Legal Docs Reader (v1.3.1)', () => {
   it('contains complete v2.2.0 Privacy Policy (with both Dual Disclosure Tables) and v1.3 Terms of Service', () => {
-    expect(PRIVACY_POLICY_VERSION).toBe('2.0.0');
+    expect(PRIVACY_POLICY_VERSION).toBe('2.2.0');
+    expect(LEGAL_DOCS.privacy.version).toBe(`v${PRIVACY_POLICY_VERSION}`);
     expect(LEGAL_DOCS.privacy.version).toBe('v2.2.0');
     expect(LEGAL_DOCS.privacy.effectiveDate).toBe('2026年12月9日');
     expect(LEGAL_DOCS.terms.version).toBe('v1.4');
@@ -93,5 +103,69 @@ describe('Built-in Offline Legal Docs Reader (v1.3.1)', () => {
     expect(legalModalSrc).not.toContain('openExternalUrl');
     expect(legalModalSrc).not.toContain('target="_blank"');
     expect(legalModalSrc).toContain('z-index: 120');
+    expect(legalModalSrc).toContain('getPinShotLegalDoc');
+    expect(legalModalSrc).toContain('localeStore');
+  });
+
+  it('resolves localized legal docs cleanly for zh-CN, zh-TW, en, and non-Chinese fallback locales (ja/de)', () => {
+    // Simplified Chinese
+    expect(getPinShotLegalDoc('privacy', 'zh-CN')).toBe(PRIVACY_POLICY_DOC);
+    expect(getPinShotLegalDoc('terms', 'zh-CN')).toBe(TERMS_OF_SERVICE_DOC);
+
+    // Traditional Chinese (zh-TW / zh-HK)
+    const privacyTw = getPinShotLegalDoc('privacy', 'zh-TW');
+    const termsTw = getPinShotLegalDoc('terms', 'zh-TW');
+    expect(privacyTw).toBe(PRIVACY_POLICY_DOC_ZH_TW);
+    expect(termsTw).toBe(TERMS_OF_SERVICE_DOC_ZH_TW);
+    expect(getPinShotLegalDoc('privacy', 'zh-HK')).toBe(PRIVACY_POLICY_DOC_ZH_TW);
+    expect(privacyTw.version).toBe('v2.2.0');
+    expect(privacyTw.effectiveDate).toBe('2026年12月9日');
+    expect(privacyTw.sections).toHaveLength(PRIVACY_POLICY_DOC.sections.length);
+    expect(privacyTw.sections.find((s) => s.id === 'privacy-collected')?.table?.headers).toHaveLength(7);
+    expect(privacyTw.sections.find((s) => s.id === 'privacy-collected')?.table?.rows.length).toBeGreaterThanOrEqual(8);
+    expect(privacyTw.sections.find((s) => s.id === 'privacy-third-party')?.table?.headers).toHaveLength(6);
+    expect(privacyTw.sections.find((s) => s.id === 'privacy-third-party')?.table?.rows.length).toBeGreaterThanOrEqual(3);
+    expect(termsTw.version).toBe('v1.4');
+    expect(termsTw.effectiveDate).toBe('2026年12月10日');
+    expect(termsTw.sections).toHaveLength(TERMS_OF_SERVICE_DOC.sections.length);
+    expect(termsTw.sections.find((s) => s.id === 'terms-plans')?.table?.headers).toHaveLength(4);
+    expect(termsTw.sections.find((s) => s.id === 'terms-plans')?.table?.rows).toHaveLength(2);
+    expect(termsTw.sections.find((s) => s.crossRef?.targetTab === 'privacy')).toBeDefined();
+
+    // English & non-Chinese fallback locales (ja, de, omitted)
+    for (const loc of ['en', 'ja', 'de', undefined] as const) {
+      expect(getPinShotLegalDoc('privacy', loc)).toBe(PRIVACY_POLICY_DOC_EN);
+      expect(getPinShotLegalDoc('terms', loc)).toBe(TERMS_OF_SERVICE_DOC_EN);
+    }
+
+    const privacyEn = getPinShotLegalDoc('privacy', 'en');
+    const termsEn = getPinShotLegalDoc('terms', 'en');
+    expect(privacyEn.version).toBe('v2.2.0');
+    expect(privacyEn.effectiveDate).toBe('December 9, 2026');
+    expect(privacyEn.sections).toHaveLength(PRIVACY_POLICY_DOC.sections.length);
+    expect(privacyEn.sections.find((s) => s.id === 'privacy-collected')?.table?.headers).toHaveLength(7);
+    expect(privacyEn.sections.find((s) => s.id === 'privacy-collected')?.table?.rows.length).toBeGreaterThanOrEqual(8);
+    expect(privacyEn.sections.find((s) => s.id === 'privacy-third-party')?.table?.headers).toHaveLength(6);
+    expect(privacyEn.sections.find((s) => s.id === 'privacy-third-party')?.table?.rows.length).toBeGreaterThanOrEqual(3);
+
+    expect(termsEn.version).toBe('v1.4');
+    expect(termsEn.effectiveDate).toBe('December 10, 2026');
+    expect(termsEn.sections).toHaveLength(TERMS_OF_SERVICE_DOC.sections.length);
+    expect(termsEn.sections.find((s) => s.id === 'terms-plans')?.table?.headers).toHaveLength(4);
+    expect(termsEn.sections.find((s) => s.id === 'terms-plans')?.table?.rows).toHaveLength(2);
+    expect(termsEn.sections.find((s) => s.crossRef?.targetTab === 'privacy')).toBeDefined();
+
+    // Zero CJK characters or fullwidth punctuation leaked in English docs
+    const enCombined = `${serializeDoc(privacyEn)}\n${serializeDoc(termsEn)}`;
+    expect(enCombined).not.toMatch(/[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/);
+    expect(enCombined).toContain('fwpt.cn');
+    expect(enCombined).toContain('admin@fwpt.cn');
+    expect(enCombined).toContain('v2.2.0');
+    expect(enCombined).toContain('v1.4');
+
+    // Zero tech-stack, GitHub, or banned legacy entity leaks across all localized docs
+    const allLocalized = `${serializeDoc(privacyTw)}\n${serializeDoc(termsTw)}\n${enCombined}`;
+    expect(allLocalized).not.toMatch(/\b(Rust|Tauri|Svelte|WebView2|SwiftUI|Chromium|WebCrypto|GitHub)\b/i);
+    expect(allLocalized).not.toMatch(/包头市青山区精诚科创网络科技工作室|Baotou\s+Qingshan|92150204MA7N301753/i);
   });
 });

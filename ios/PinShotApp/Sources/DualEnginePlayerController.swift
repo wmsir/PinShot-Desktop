@@ -295,7 +295,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             activeEngine = .vlcKit
             let media = VLCMedia(url: mediaURL)
             if !item.authHeader.isEmpty {
-                media.addOption(":http-user-agent=PinShot-iOS/1.12.2")
+                media.addOption(":http-user-agent=PinShot-iOS/1.12.3")
             }
             vlcPlayer.media = media
             vlcPlayer.play()

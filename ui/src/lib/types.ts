@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.2';
+export const APP_VERSION = '1.12.3';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -13,7 +13,7 @@ export const LANDING_PAGE_URL = 'https://fwpt.cn/pinshot.html';
 export const PRICING_PAGE_URL = 'https://fwpt.cn/pinshot.html#pricing';
 export const PRIVACY_POLICY_URL = 'https://fwpt.cn/pinshot-privacy.html';
 export const TERMS_OF_SERVICE_URL = 'https://fwpt.cn/pinshot-terms.html';
-export const PRIVACY_POLICY_VERSION = '2.0.0';
+export const PRIVACY_POLICY_VERSION = '2.2.0';
 export const DEFAULT_LICENSE_SERVER_URL = 'https://fwpt.cn/pinshot-api';
 export const DEFAULT_FWPT_AUTH_ISSUER = 'https://fwpt.cn/auth';
 export const DEFAULT_FWPT_CLIENT_ID = 'pinshot-desktop';

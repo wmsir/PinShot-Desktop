@@ -228,7 +228,7 @@ class MediaSuiteUnitTest {
 
         val payloadJson = FwptTelemetryService.buildPingPayloadJson(
             deviceId = anonId,
-            appVersion = "1.12.2",
+            appVersion = "1.12.3",
             osVersion = "Android 15",
             arch = "arm64-v8a",
             channel = "android-direct",
@@ -240,7 +240,7 @@ class MediaSuiteUnitTest {
         assertEquals("pinshot", obj.getString("appKey"))
         assertEquals("android", obj.getString("os"))
         assertEquals(anonId, obj.getString("deviceId"))
-        assertEquals("1.12.2", obj.getString("appVersion"))
+        assertEquals("1.12.3", obj.getString("appVersion"))
         assertEquals("zh-CN", obj.getString("locale"))
     }
 }

@@ -2,7 +2,8 @@
   import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import { copyTextToClipboard } from '../lib/api';
-  import { LEGAL_DOCS, type LegalDocTab } from '../lib/legalDocs';
+  import { localeStore } from '../lib/i18n';
+  import { getPinShotLegalDoc, type LegalDocTab } from '../lib/legalDocs';
   import { DEVELOPER_LEGAL_ENTITY, SUPPORT_EMAIL } from '../lib/types';
 
   interface Props {
@@ -25,7 +26,9 @@
     if (copyTimer) clearTimeout(copyTimer);
   });
 
-  const currentDoc = $derived(LEGAL_DOCS[activeTab]);
+  const activeLocale = $derived($localeStore);
+  const currentDoc = $derived(getPinShotLegalDoc(activeTab, activeLocale));
+  const isChineseDoc = $derived(activeLocale === 'zh-CN' || activeLocale === 'zh-TW');
 
   function switchTab(tab: LegalDocTab): void {
     activeTab = tab;
@@ -92,7 +95,7 @@
     <div class="lm-header">
       <div class="lm-head-top">
         <div class="lm-title-group">
-          <h2>{currentDoc.title}</h2>
+          <h2 data-i18n-skip>{currentDoc.title}</h2>
           <span class="lm-meta mono">
             {currentDoc.version} · 生效日期：{currentDoc.effectiveDate} · 离线内置全文
           </span>
@@ -145,16 +148,16 @@
             aria-label={`跳转到章节：${sec.title}`}
             onclick={() => jumpToSection(sec.id)}
           >
-            {sec.shortLabel}
+            <span data-i18n-skip>{sec.shortLabel}</span>
           </button>
         {/each}
       </div>
     </div>
 
     <!-- Scrollable Document Body (Selectable Text, Zero External Links) -->
-    <div class="lm-body selectable" bind:this={bodyEl}>
+    <div class="lm-body selectable" data-i18n-skip bind:this={bodyEl}>
       <div class="lm-summary-box">
-        <strong>{currentDoc.summaryTitle}：</strong>
+        <strong>{currentDoc.summaryTitle}{isChineseDoc ? '：' : ': '}</strong>
         <span>{currentDoc.summaryText}</span>
       </div>
 
@@ -172,7 +175,7 @@
             <ul class="lm-list">
               {#each sec.bullets as b}
                 <li>
-                  <strong>{b.lead}</strong>{b.text}
+                  <strong>{b.lead}</strong>{#if !isChineseDoc && !b.lead.endsWith(' ')}{' '}{/if}{b.text}
                 </li>
               {/each}
             </ul>

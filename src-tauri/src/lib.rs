@@ -628,6 +628,7 @@ fn dispatch_native_recording_border_action(
 /// Tray menu items whose label shows the user's current global hotkey, refreshed on rebinding.
 type TrayHotkeyItem = (HotkeyAction, &'static str, MenuItem<tauri::Wry>);
 static TRAY_HOTKEY_ITEMS: std::sync::Mutex<Vec<TrayHotkeyItem>> = std::sync::Mutex::new(Vec::new());
+static SYSTEM_TRAY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn tray_hotkey_item(
     app: &AppHandle,
@@ -1557,7 +1558,8 @@ pub fn run() {
                 .unwrap_or(false);
             app.manage(state);
 
-            let _ = setup_system_tray(app.handle());
+            let tray_ready = setup_system_tray(app.handle()).is_ok();
+            SYSTEM_TRAY_READY.store(tray_ready, std::sync::atomic::Ordering::SeqCst);
             let border_action_app = app.handle().clone();
             pinshot_platform::set_native_recording_border_menu_handler(std::sync::Arc::new(
                 move |action| {
@@ -1665,7 +1667,8 @@ pub fn run() {
                                 .lock()
                                 .map(|cfg| cfg.minimize_to_tray_on_close)
                                 .unwrap_or(true);
-                            consented && min_to_tray
+                            let tray_ok = SYSTEM_TRAY_READY.load(std::sync::atomic::Ordering::SeqCst);
+                            tray_ok && consented && min_to_tray
                         })
                         .unwrap_or(false);
                     if should_hide {

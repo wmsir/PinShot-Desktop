@@ -11,7 +11,7 @@ pub const DEVELOPER_ENTITY_ICP: &str = "陕ICP备2026025219号";
 pub const SUPPORT_EMAIL: &str = "admin@fwpt.cn";
 pub const LANDING_PAGE_URL: &str = "https://fwpt.cn/pinshot.html";
 pub const PRIVACY_POLICY_URL: &str = "https://fwpt.cn/pinshot-privacy.html";
-pub const PRIVACY_POLICY_VERSION: &str = "2.0.0";
+pub const PRIVACY_POLICY_VERSION: &str = "2.2.0";
 pub const DEFAULT_LICENSE_SERVER_URL: &str = "https://fwpt.cn/pinshot-api";
 pub const DEFAULT_FWPT_AUTH_ISSUER: &str = "https://fwpt.cn/auth";
 pub const DEFAULT_FWPT_CLIENT_ID: &str = "pinshot-desktop";
@@ -2404,7 +2404,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.12.2");
+        assert_eq!(APP_VERSION, "1.12.3");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

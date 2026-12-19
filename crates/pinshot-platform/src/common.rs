@@ -1392,7 +1392,7 @@ pub fn decode_image_bytes_pure_rust(
     max_dim: u32,
 ) -> PlatformResult<DecodedPhotoFrame> {
     let img = image::load_from_memory(bytes)
-        .map_err(|e| PlatformError::Image(format!("pure-Rust decode failed: {e}")))?;
+        .map_err(|e| PlatformError::Image(format!("built-in image decode failed: {e}")))?;
     let rgba = img.to_rgba8();
     let base = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())?;
     let orientation = read_exif_orientation(bytes);
