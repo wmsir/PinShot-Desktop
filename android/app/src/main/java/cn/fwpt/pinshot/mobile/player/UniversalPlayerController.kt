@@ -1,6 +1,8 @@
 package cn.fwpt.pinshot.mobile.player
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect
@@ -32,7 +34,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.fwpt.pinshot.mobile.core.MediaPosterItem
@@ -47,6 +50,7 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 enum class VideoEnhancePreset(val label: String, val contrast: Float, val saturation: Float, val brightnessOffset: Float) {
@@ -247,7 +251,8 @@ class UniversalPlayerController(context: Context) {
 
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var equalizer: Equalizer? = null
-    private var activeSession: MediaSession? = null
+    private var serviceControllerFuture: Future<MediaController>? = null
+    private var backgroundPlaybackEnabled: Boolean = true
 
     val exoPlayer: ExoPlayer
 
@@ -287,12 +292,31 @@ class UniversalPlayerController(context: Context) {
                 })
             }
 
-        // Attach Media3 MediaSession for lock-screen controls & Bluetooth headset buttons
-        activeSession = runCatching {
-            MediaSession.Builder(appContext, exoPlayer)
-                .setId("pinshot_active_session_${System.currentTimeMillis()}")
-                .build()
-        }.getOrNull()
+        // Share this ExoPlayer with foreground PinShotMediaPlaybackService for lock-screen & background audio
+        PinShotMediaPlaybackService.attachSharedPlayer(exoPlayer)
+    }
+
+    fun setBackgroundPlaybackEnabled(enabled: Boolean) {
+        backgroundPlaybackEnabled = enabled
+        if (enabled) {
+            if (serviceControllerFuture == null) {
+                runCatching {
+                    val token = SessionToken(
+                        appContext,
+                        ComponentName(appContext, PinShotMediaPlaybackService::class.java)
+                    )
+                    serviceControllerFuture = MediaController.Builder(appContext, token).buildAsync()
+                }
+            }
+        } else {
+            serviceControllerFuture?.let { future ->
+                runCatching { MediaController.releaseFuture(future) }
+            }
+            serviceControllerFuture = null
+            runCatching {
+                appContext.stopService(Intent(appContext, PinShotMediaPlaybackService::class.java))
+            }
+        }
     }
 
     private fun attachAudioEffects(sessionId: Int) {
@@ -337,6 +361,9 @@ class UniversalPlayerController(context: Context) {
             .setUri(parsedUri)
             .setMediaMetadata(meta)
             .build()
+        if (backgroundPlaybackEnabled) {
+            setBackgroundPlaybackEnabled(true)
+        }
         exoPlayer.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
         exoPlayer.prepare()
         exoPlayer.playWhenReady = true
@@ -513,8 +540,8 @@ class UniversalPlayerController(context: Context) {
     fun release() {
         clearCredentials()
         releaseAudioEffects()
-        runCatching { activeSession?.release() }
-        activeSession = null
+        setBackgroundPlaybackEnabled(false)
+        PinShotMediaPlaybackService.detachSharedPlayer(exoPlayer)
         exoPlayer.release()
         runCatching { httpClient.dispatcher.cancelAll() }
         runCatching { httpClient.connectionPool.evictAll() }

@@ -254,6 +254,8 @@
   let whisperAutoTranslate = $state(true);
   let whisperUseMirror = $state(true);
   let downloadingModelId = $state('');
+  let busyModelId = $state('');
+  let confirmDeleteModelId = $state<string | null>(null);
   let downloadProgress = $state<WhisperDownloadProgressPayload | null>(null);
   let translatingSubs = $state(false);
 
@@ -1441,7 +1443,7 @@
         autoTranslate: whisperAutoTranslate,
         targetLang: 'zh-CN',
       });
-      flashHud('已启动本地 Whisper 离线实时转录…');
+      flashHud('已启动本地离线 AI 语音实时转录…');
     } catch (e) {
       whisperRunning = false;
       notify(errMsg(e));
@@ -1773,7 +1775,7 @@
     if (!p) return;
     try {
       whisperStatus = await enableWhisperBinary(p);
-      notify('本地 Whisper 引擎已就绪');
+      notify('本地离线语音转录引擎已就绪');
     } catch (e) {
       notify(errMsg(e));
     }
@@ -1783,11 +1785,38 @@
     downloadingModelId = modelId;
     try {
       whisperStatus = await downloadWhisperModel(modelId, whisperUseMirror);
-      notify(`Whisper ${modelId} 离线模型已下载并激活`);
+      notify(`离线语音模型 ${modelId} 已下载并激活`);
     } catch (e) {
       notify(errMsg(e));
     } finally {
       downloadingModelId = '';
+    }
+  }
+
+  async function handleSetActiveWhisperModel(modelId: string): Promise<void> {
+    if (busyModelId) return;
+    busyModelId = modelId;
+    try {
+      whisperStatus = await setActiveWhisperModel(modelId);
+      notify(`已切换默认离线语音模型：${modelId}`);
+    } catch (e) {
+      notify(`切换离线语音模型失败：${errMsg(e)}`);
+    } finally {
+      busyModelId = '';
+    }
+  }
+
+  async function handleDeleteWhisperModel(modelId: string): Promise<void> {
+    if (busyModelId) return;
+    busyModelId = modelId;
+    confirmDeleteModelId = null;
+    try {
+      whisperStatus = await deleteWhisperModel(modelId);
+      notify(`已删除离线语音模型：${modelId}`);
+    } catch (e) {
+      notify(`删除离线语音模型失败：${errMsg(e)}`);
+    } finally {
+      busyModelId = '';
     }
   }
 
@@ -1999,7 +2028,7 @@
           }
           if (payload.finished) {
             whisperRunning = false;
-            flashHud(payload.message || '离线 Whisper 双语字幕完成');
+            flashHud(payload.message || '本地离线 AI 双语字幕完成');
           }
         }
       );
@@ -2173,11 +2202,11 @@
         type="button"
         class="hub-tab"
         class:active={hubView === 'engines'}
-        aria-label="切换到本地 Whisper 与 FFmpeg 扩展中心"
+        aria-label="切换到本地离线语音与音视频解码扩展中心"
         onclick={() => (hubView = 'engines')}
       >
         <Icon name="sparkles" size={15} />
-        <span>Whisper / 解码扩展</span>
+        <span>离线语音 / 解码扩展</span>
       </button>
     </div>
 
@@ -2246,7 +2275,7 @@
         {#if !session}
           <div class="empty-stage">
             <div class="empty-icon"><Icon name="film" size={40} /></div>
-            <h2>全格式影音播放 · 离线 Whisper AI 双语精听</h2>
+            <h2>全格式影音播放 · 本地离线 AI 语音双语精听</h2>
             <p>
               原生直出 + 混合 FFmpeg 流式引擎，通吃 MP4 / MKV / AVI / RMVB / FLV / TS / HEVC / FLAC / APE / WMA / DTS / DSD 等 60+ 音视频格式；支持 A-B 复读、划词查译、外挂字体渲染与 GPU 轻量画质增强。
             </p>
@@ -2947,7 +2976,7 @@
               type="button"
               class="side-tab"
               class:active={sidePanelTab === 'subtitles'}
-              aria-label="切换到字幕与 Whisper 转录"
+              aria-label="切换到字幕与离线语音转录"
               onclick={() => (sidePanelTab = 'subtitles')}
             >
               字幕 ({cues.length})
@@ -2977,7 +3006,7 @@
               <!-- Whisper Live AI Transcription Box -->
               <div class="whisper-box">
                 <div class="wb-head">
-                  <strong>离线 Whisper AI 双语字幕</strong>
+                  <strong>本地离线 AI 语音双语字幕</strong>
                   {#if !isPro}
                     <button type="button" class="pro-badge-btn" aria-label="升级 Pro 解锁离线 AI 双语字幕" onclick={() => onOpenProTab?.()}>
                       PRO
@@ -3002,7 +3031,7 @@
                     <button
                       type="button"
                       class="btn-danger-xs"
-                      aria-label="停止 Whisper 转录"
+                      aria-label="停止离线语音转录"
                       onclick={handleStopWhisper}
                     >
                       <Icon name="square" size={12} />
@@ -3013,7 +3042,7 @@
                       type="button"
                       class="btn-primary-xs"
                       disabled={!session}
-                      aria-label="启动本地 Whisper 实时转录"
+                      aria-label="启动本地离线 AI 语音实时转录"
                       onclick={handleStartWhisper}
                     >
                       <Icon name="sparkles" size={13} />
@@ -3066,7 +3095,7 @@
               <!-- Clickable Cue List -->
               <div class="cue-list">
                 {#if cues.length === 0}
-                  <p class="muted-empty">暂无字幕。点击上方「本地实时转录」由 Whisper 离线生成，或载入 SRT / ASS / VTT / LRC 字幕。</p>
+                  <p class="muted-empty">暂无字幕。点击上方「本地实时转录」由离线语音转录引擎自动生成，或载入 SRT / ASS / VTT / LRC 字幕。</p>
                 {:else}
                   {#each cues as cue (cue.id)}
                     <button
@@ -3771,24 +3800,42 @@
                     <button
                       type="button"
                       class="btn-ghost-xs"
+                      disabled={Boolean(busyModelId)}
                       aria-label={`切换到 ${m.id} 模型`}
-                      onclick={async () => {
-                        whisperStatus = await setActiveWhisperModel(m.id);
-                      }}
+                      onclick={() => void handleSetActiveWhisperModel(m.id)}
                     >
                       设为默认
                     </button>
                   {/if}
-                  <button
-                    type="button"
-                    class="btn-ghost-xs"
-                    aria-label={`删除 ${m.id} 模型文件`}
-                    onclick={async () => {
-                      whisperStatus = await deleteWhisperModel(m.id);
-                    }}
-                  >
-                    删除
-                  </button>
+                  {#if confirmDeleteModelId === m.id}
+                    <button
+                      type="button"
+                      class="btn-danger-xs"
+                      disabled={Boolean(busyModelId)}
+                      aria-label={`确认删除 ${m.id} 离线语音模型`}
+                      onclick={() => void handleDeleteWhisperModel(m.id)}
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-ghost-xs"
+                      aria-label="取消删除离线语音模型"
+                      onclick={() => (confirmDeleteModelId = null)}
+                    >
+                      取消
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn-ghost-xs"
+                      disabled={Boolean(busyModelId)}
+                      aria-label={`删除 ${m.id} 模型文件`}
+                      onclick={() => (confirmDeleteModelId = m.id)}
+                    >
+                      删除
+                    </button>
+                  {/if}
                 {:else}
                   <button
                     type="button"

@@ -36,7 +36,7 @@
     <key>UILaunchScreen</key>
     <dict>
         <key>UIColorName</key>
-        <string>AccentColor</string>
+        <string>LaunchBg</string>
     </dict>
     <key>UIBackgroundModes</key>
     <array>
@@ -56,7 +56,7 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PinShot 需要访问局域网以连接您的家庭 NAS（SMB / WebDAV / Emby / Jellyfin）及局域网 Whisper 离线字幕服务。</string>
+    <string>PinShot 需要访问局域网以连接您的家庭 NAS（SMB / WebDAV / Emby / Jellyfin）及局域网离线语音字幕服务。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

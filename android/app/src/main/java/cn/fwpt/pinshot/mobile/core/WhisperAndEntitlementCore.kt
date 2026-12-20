@@ -210,7 +210,7 @@ object WhisperAndEntitlementCore {
                         }
                     }
                     if (!hasValidGgmlMagic(tmp)) {
-                        error("下载的模型文件校验失败（非有效 GGML/GGUF Whisper 权重）")
+                        error("下载的模型文件校验失败（非有效离线语音模型权重）")
                     }
                     if (dest.exists()) dest.delete()
                     if (!tmp.renameTo(dest)) {
@@ -235,11 +235,11 @@ object WhisperAndEntitlementCore {
     ): Result<List<BilingualSubtitleCue>> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanUrl = bridgeUrl.trim()
-            if (cleanUrl.isEmpty()) error("请先配置局域网 PinShot PC 或本机 Whisper 服务地址")
+            if (cleanUrl.isEmpty()) error("请先配置局域网 PinShot PC 或本机离线语音转录服务地址")
             val parsedUrl = cleanUrl.toHttpUrlOrNull()
-                ?: error("Whisper 服务地址无效，请输入合法的 http:// 或 https:// 地址")
+                ?: error("离线语音转录服务地址无效，请输入合法的 http:// 或 https:// 地址")
             if (parsedUrl.scheme !in setOf("http", "https")) {
-                error("Whisper 服务地址仅支持 http:// 或 https://")
+                error("离线语音转录服务地址仅支持 http:// 或 https://")
             }
             val safeMediaUri = stripUriCredentials(mediaUri)
             val payload = JSONObject().apply {
@@ -253,7 +253,7 @@ object WhisperAndEntitlementCore {
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("Whisper 服务返回 HTTP ${resp.code}")
+                if (!resp.isSuccessful) error("离线语音转录服务返回 HTTP ${resp.code}")
                 val body = readBoundedText(resp)
                 parseWhisperBridgeResponse(body)
             }

@@ -100,8 +100,8 @@
       value: '将多张操作截图编排为带步骤编号、说明与目录的高清操作指南，一键导出单文件 HTML、Markdown 或分页 PDF。',
     },
     ai_subtitle_study: {
-      title: '离线 Whisper AI 双语字幕与英语精听工作台',
-      value: '本地 Whisper 实时转录生肉视频/网课并生成双语字幕，支持 A-B 句级复读、盲听遮罩、划词秒查释义与 Anki 生词本导出。',
+      title: '本地离线 AI 语音双语字幕与英语精听工作台',
+      value: '离线语音转录引擎实时转录生肉视频/网课并生成双语字幕，支持 A-B 句级复读、盲听遮罩、划词秒查释义与 Anki 生词本导出。',
     },
     media_poster_wall: {
       title: '云盘 / NAS 刮削海报墙（WebDAV / SMB / Emby / Jellyfin / 网盘）',

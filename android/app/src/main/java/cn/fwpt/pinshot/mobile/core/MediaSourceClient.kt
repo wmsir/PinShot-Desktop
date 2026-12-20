@@ -111,7 +111,7 @@ object MediaSourceClient {
             kind = MediaSourceKind.SMB,
             endpointPlaceholder = "smb://192.168.1.10/Media/",
             rootPlaceholder = "/",
-            hint = "直连局域网 Windows / NAS 共享目录，内置 jcifs-ng 支持 MKV/4K 原盘随机拖动播放"
+            hint = "原生局域网共享直连 Windows / NAS 目录，支持 MKV/4K 原盘随机拖动播放"
         ),
         MediaSourcePreset(
             id = "preset_emby",

@@ -153,6 +153,58 @@ public enum MediaSourceScraper {
         return "smb://\(segments.joined(separator: "/"))/"
     }
 
+    public struct SmbTarget: Equatable, Sendable {
+        public let url: String
+        public let fileName: String
+        public let isDirectMedia: Bool
+
+        public init(url: String, fileName: String, isDirectMedia: Bool) {
+            self.url = url
+            self.fileName = fileName
+            self.isDirectMedia = isDirectMedia
+        }
+    }
+
+    public static func buildSmbTarget(endpoint: String, rootPath: String = "") -> SmbTarget? {
+        let baseNorm = normalizeSmbURL(endpoint)
+        guard !baseNorm.isEmpty else { return nil }
+        let cleanRoot = rootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanRoot.isEmpty && containsPathTraversal(cleanRoot) { return nil }
+
+        let baseBody = String(baseNorm.dropFirst(6)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        var segments = baseBody.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        let extra = cleanRoot
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        if extra.contains("..") || extra.contains(".") { return nil }
+        if !extra.isEmpty {
+            let tailLower = segments.dropFirst().map { $0.lowercased() }
+            let extraLower = extra.map { $0.lowercased() }
+            if !(tailLower.count >= extraLower.count && Array(tailLower.suffix(extraLower.count)) == extraLower) {
+                if let lastBase = segments.last?.lowercased(), let firstExtra = extra.first?.lowercased(), lastBase == firstExtra {
+                    segments.append(contentsOf: extra.dropFirst())
+                } else {
+                    segments.append(contentsOf: extra)
+                }
+            }
+        }
+        guard segments.count >= 2, let lastSeg = segments.last else { return nil }
+        if MediaFormatCatalog.isPlayableMedia(lastSeg) {
+            return SmbTarget(
+                url: "smb://\(segments.joined(separator: "/"))",
+                fileName: lastSeg,
+                isDirectMedia: true
+            )
+        }
+        return SmbTarget(
+            url: "smb://\(segments.joined(separator: "/"))/",
+            fileName: "",
+            isDirectMedia: false
+        )
+    }
+
     public static func buildWebDavURL(baseEndpoint: String, path: String, trailingSlash: Bool) -> URL? {
         let trimmed = baseEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !containsPathTraversal(path),

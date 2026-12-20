@@ -54,6 +54,7 @@ private enum PinShotTheme {
 }
 
 struct PinShotRootView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var storeKit: StoreKitManager
     @EnvironmentObject private var player: DualEnginePlayerController
     @AppStorage(FwptTelemetryService.optOutKey) private var telemetryOptOut: Bool = false
@@ -65,13 +66,13 @@ struct PinShotRootView: View {
     @State private var sources: [MediaSourceConfig] = Self.loadSources()
     @State private var vocabCards: [VocabCardItem] = Self.loadVocab()
     @State private var subtitles: [BilingualSubtitleCue] = []
-    @State private var activeCue: BilingualSubtitleCue?
-    @State private var activeCueTokens: [SubtitleWordToken] = []
     @State private var bannerMessage: String = ""
+    @State private var bannerDismissTask: Task<Void, Never>?
 
     @State private var showMediaImporter = false
     @State private var showSubtitleImporter = false
     @State private var showFontImporter = false
+    @State private var showClearAllAlert = false
 
     @State private var enhanceMode: IosVideoEnhanceMode = .original
     @State private var subtitleMode: String = "bilingual"
@@ -86,15 +87,15 @@ struct PinShotRootView: View {
     @State private var lookupSentence: String = ""
     @State private var lookupTranslation: String = ""
 
-    // Scrubbing & touch-gesture baseline states (prevents cumulative runaway)
-    @State private var isScrubbing: Bool = false
-    @State private var scrubPositionMs: Double = 0
+    // Touch-gesture baseline & delayed long-press boost states
     @State private var dragLockedIntent: TouchGestureIntent = .none
     @State private var dragStartMs: Int64 = 0
     @State private var dragStartBrightness: CGFloat = 0.75
     @State private var dragStartVolume: Int = 100
     @State private var dragActive: Bool = false
     @State private var preBoostSpeed: Double = 1.0
+    @State private var longPressTask: Task<Void, Never>?
+    @State private var isLongPressBoosting: Bool = false
     @State private var outroHandledItemId: String = ""
 
     // Source form state
@@ -106,51 +107,87 @@ struct PinShotRootView: View {
     @State private var srcSecret: String = ""
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            playerTab
-                .tabItem { Label("影院播放", systemImage: "play.rectangle.fill") }
-                .tag(0)
+        VStack(spacing: 0) {
+            if !bannerMessage.isEmpty {
+                HStack(spacing: 8) {
+                    Text(bannerMessage)
+                        .font(.caption)
+                        .foregroundStyle(PinShotTheme.brandText)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        bannerDismissTask?.cancel()
+                        bannerMessage = ""
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PinShotTheme.brandText)
+                            .frame(width: 26, height: 26)
+                    }
+                    .accessibilityLabel("关闭提示")
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6)
+                .background(PinShotTheme.brandSoft)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(PinShotTheme.brandRing, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(PinShotTheme.canvas)
+            }
 
-            posterWallTab
-                .tabItem { Label("海报墙", systemImage: "film.stack.fill") }
-                .tag(1)
+            TabView(selection: $selectedTab) {
+                playerTab
+                    .tabItem { Label("影院播放", systemImage: "play.rectangle.fill") }
+                    .tag(0)
 
-            sourcesTab
-                .tabItem { Label("云盘/NAS", systemImage: "externaldrive.connected.to.line.below.fill") }
-                .tag(2)
+                posterWallTab
+                    .tabItem { Label("海报墙", systemImage: "film.stack.fill") }
+                    .tag(1)
 
-            settingsAndProTab
-                .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
-                .tag(3)
+                sourcesTab
+                    .tabItem { Label("云盘/NAS", systemImage: "externaldrive.connected.to.line.below.fill") }
+                    .tag(2)
+
+                settingsAndProTab
+                    .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
+                    .tag(3)
+            }
+            .tint(PinShotTheme.brandPrimary)
         }
-        .tint(PinShotTheme.brandPrimary)
+        .background(PinShotTheme.canvas)
         .onAppear {
             player.onTrackEnded = { handleTrackEnded() }
             player.onRemoteNext = { playAdjacent(1) }
             player.onRemotePrev = { playAdjacent(-1) }
-        }
-        .onChange(of: player.currentMs) { curMs in
-            refreshActiveCue(atMs: curMs)
-            if abEnabled && abStartMs >= 0 && abEndMs > abStartMs && curMs >= abEndMs {
-                player.seek(toMs: abStartMs)
+            player.onPlaybackTick = { curMs, durMs in
+                handlePlaybackTick(curMs: curMs, durMs: durMs)
             }
-            if prefs.skipOutroSec > 0 && player.durationMs > Int64((prefs.skipOutroSec + 15) * 1000) {
-                let outroStart = player.durationMs - Int64(prefs.skipOutroSec * 1000)
-                let curId = player.activeItem?.id ?? ""
-                if curMs >= outroStart && player.isPlaying && !curId.isEmpty && outroHandledItemId != curId {
-                    outroHandledItemId = curId
-                    handleTrackEnded()
+        }
+        .onChange(of: bannerMessage) { msg in
+            bannerDismissTask?.cancel()
+            guard !msg.isEmpty else { return }
+            bannerDismissTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                guard !Task.isCancelled else { return }
+                if bannerMessage == msg {
+                    bannerMessage = ""
                 }
             }
-            if let deadline = sleepDeadline, Date() >= deadline {
-                sleepDeadline = nil
-                prefs.sleepTimerMinutes = 0
-                player.pause()
-                flashHud("睡眠定时已到，已自动暂停")
+        }
+        .onChange(of: player.isPlaying) { playing in
+            if !playing {
+                saveCurrentResumePosition()
             }
         }
-        .onChange(of: subtitles) { _ in
-            refreshActiveCue(atMs: player.currentMs)
+        .onChange(of: scenePhase) { phase in
+            if phase != .active {
+                saveCurrentResumePosition()
+            }
         }
         .onOpenURL { url in
             openLocalMediaURL(url)
@@ -188,43 +225,20 @@ struct PinShotRootView: View {
                 }
             }
         }
+        .alert("确认清除本机全部数据", isPresented: $showClearAllAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认清除", role: .destructive) {
+                clearAllLocalData()
+            }
+        } message: {
+            Text("此操作将永久删除已保存的云盘/NAS 凭据、海报墙索引、续播进度、生词本及播放偏好设置，且无法撤销。")
+        }
     }
 
     // MARK: - Tab 1: Cinema Player with Touch Gestures & iPad Keyboard Shortcuts
 
     private var playerTab: some View {
         VStack(spacing: 0) {
-            if !bannerMessage.isEmpty {
-                HStack(spacing: 8) {
-                    Text(bannerMessage)
-                        .font(.caption)
-                        .foregroundStyle(PinShotTheme.brandText)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        bannerMessage = ""
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(PinShotTheme.brandText)
-                            .frame(width: 26, height: 26)
-                    }
-                    .accessibilityLabel("关闭提示")
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 6)
-                .padding(.vertical, 6)
-                .background(PinShotTheme.brandSoft)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(PinShotTheme.brandRing, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(PinShotTheme.canvas)
-            }
-
             if !screenLocked {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -232,7 +246,7 @@ struct PinShotRootView: View {
                             .font(.subheadline.bold())
                             .foregroundStyle(PinShotTheme.textPrimary)
                             .lineLimit(1)
-                        Text("\(player.activeEngine.rawValue) · \(prefs.repeatMode.label) · \(prefs.eqPreset.label)")
+                        Text("\(player.activeEngine.rawValue) · \(prefs.repeatMode.label)")
                             .font(.caption2)
                             .foregroundStyle(PinShotTheme.textMuted)
                             .lineLimit(1)
@@ -281,7 +295,7 @@ struct PinShotRootView: View {
                             Text("全格式视频/音频 · 离线 AI 精听")
                                 .font(.headline)
                                 .foregroundStyle(PinShotTheme.textPrimary)
-                            Text("内置 VLCKit + AVPlayer 双引擎，通吃 MKV/AVI/RMVB/FLAC/APE/DTS 与 SMB/WebDAV/Emby")
+                            Text("内置双核硬软解播放引擎，通吃 MKV/AVI/RMVB/FLAC/APE/DTS 与 SMB/WebDAV/Emby")
                                 .font(.caption)
                                 .foregroundStyle(PinShotTheme.textMuted)
                                 .multilineTextAlignment(.center)
@@ -294,7 +308,13 @@ struct PinShotRootView: View {
                             }
                         }
                     } else if player.activeItem?.assetKind == .audio {
-                        audioLyricsOverlay
+                        AudioLyricsOverlayView(
+                            clock: player.clock,
+                            title: player.activeItem?.title ?? "",
+                            showSyncedLyrics: prefs.showSyncedLyricsInAudio,
+                            subtitles: subtitles,
+                            onSeek: { player.seek(toMs: $0) }
+                        )
                     }
 
                     // Screen lock button
@@ -340,37 +360,56 @@ struct PinShotRootView: View {
                         }
                     }
 
-                    // Clickable Bilingual Subtitle Overlay (cached cue & tokens)
-                    if let cue = activeCue,
-                       subtitleMode != "off",
-                       !(player.activeItem?.assetKind == .audio && prefs.showSyncedLyricsInAudio) {
-                        VStack {
-                            Spacer()
-                            VStack(spacing: 4) {
-                                if subtitleMode != "secondary" {
-                                    WrapWordFlowView(tokens: activeCueTokens, fontSize: CGFloat(prefs.subtitleFontSizePt), fontName: player.registeredFontName) { word in
-                                        guard !screenLocked else { return }
-                                        if prefs.pauseOnWordLookup { player.pause() }
-                                        if prefs.autoSpeakOnWordLookup { player.speakEnglishWord(word) }
-                                        lookupSentence = cue.primaryText
-                                        lookupTranslation = cue.secondaryText
-                                        lookupHit = SubtitleStudyEngine.lookupWordOffline(word)
-                                    }
+                    if let err = player.playbackError, !err.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("无法播放当前媒体")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(Color(red: 248.0 / 255.0, green: 113.0 / 255.0, blue: 113.0 / 255.0))
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(PinShotTheme.textPrimary)
+                            HStack(spacing: 10) {
+                                Button("重试播放") {
+                                    player.retryLastItem()
                                 }
-                                if (subtitleMode == "bilingual" || subtitleMode == "secondary") && !cue.secondaryText.isEmpty {
-                                    Text(cue.secondaryText)
-                                        .font(.system(size: CGFloat(max(12, prefs.subtitleFontSizePt - 3))))
-                                        .foregroundStyle(Color(red: 186.0 / 255.0, green: 230.0 / 255.0, blue: 253.0 / 255.0))
-                                        .multilineTextAlignment(.center)
+                                .buttonStyle(.borderedProminent)
+                                .frame(maxWidth: .infinity)
+                                Button("关闭") {
+                                    player.dismissError()
                                 }
+                                .buttonStyle(.bordered)
+                                .frame(maxWidth: .infinity)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(PinShotTheme.canvas.opacity(prefs.subtitleBgOpacity))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .padding(.horizontal, 12)
-                            .padding(.bottom, 12)
                         }
+                        .padding(16)
+                        .background(PinShotTheme.card.opacity(0.96))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14)
+                                .stroke(Color(red: 248.0 / 255.0, green: 113.0 / 255.0, blue: 113.0 / 255.0).opacity(0.65), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(20)
+                    }
+
+                    // Clickable Bilingual Subtitle Overlay (observes PlaybackClock independently)
+                    if subtitleMode != "off",
+                       !(player.activeItem?.assetKind == .audio && prefs.showSyncedLyricsInAudio) {
+                        ActiveSubtitleOverlayView(
+                            clock: player.clock,
+                            subtitles: subtitles,
+                            subtitleMode: subtitleMode,
+                            fontSizePt: prefs.subtitleFontSizePt,
+                            bgOpacity: prefs.subtitleBgOpacity,
+                            fontName: player.registeredFontName,
+                            screenLocked: screenLocked,
+                            onTapWord: { word, cue in
+                                if prefs.pauseOnWordLookup { player.pause() }
+                                if prefs.autoSpeakOnWordLookup { player.speakEnglishWord(word) }
+                                lookupSentence = cue.primaryText
+                                lookupTranslation = cue.secondaryText
+                                lookupHit = SubtitleStudyEngine.lookupWordOffline(word)
+                            }
+                        )
                     }
 
                     if let hit = lookupHit, !screenLocked {
@@ -419,6 +458,8 @@ struct PinShotRootView: View {
                         .onChanged { val in
                             guard !screenLocked else { return }
                             if !dragActive {
+                                longPressTask?.cancel()
+                                longPressTask = nil
                                 dragActive = true
                                 dragStartMs = player.currentMs
                                 dragStartBrightness = activeScreen()?.brightness ?? 0.75
@@ -465,12 +506,24 @@ struct PinShotRootView: View {
                 .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
                     guard !screenLocked else { return }
                     if pressing {
-                        preBoostSpeed = player.playbackSpeed
-                        player.setSpeed(prefs.longPressSpeed)
-                        flashHud("长按极速 \(String(format: "%.1f", prefs.longPressSpeed))×")
-                    } else if player.playbackSpeed == prefs.longPressSpeed {
-                        player.setSpeed(preBoostSpeed)
-                        flashHud("恢复 \(String(format: "%.2f", preBoostSpeed))×")
+                        longPressTask?.cancel()
+                        let boostTarget = prefs.longPressSpeed
+                        longPressTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                            guard !Task.isCancelled, !screenLocked, !dragActive else { return }
+                            preBoostSpeed = player.playbackSpeed
+                            isLongPressBoosting = true
+                            player.setSpeed(boostTarget)
+                            flashHud("长按极速 \(String(format: "%.1f", boostTarget))×")
+                        }
+                    } else {
+                        longPressTask?.cancel()
+                        longPressTask = nil
+                        if isLongPressBoosting {
+                            isLongPressBoosting = false
+                            player.setSpeed(preBoostSpeed)
+                            flashHud("恢复 \(String(format: "%.2f", preBoostSpeed))×")
+                        }
                     }
                 }, perform: {})
             }
@@ -570,121 +623,30 @@ struct PinShotRootView: View {
         }
     }
 
-    private var audioLyricsOverlay: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "music.note.list")
-                .font(.system(size: 40))
-                .foregroundStyle(PinShotTheme.brandText)
-            Text(player.activeItem?.title ?? "")
-                .font(.headline)
-                .foregroundStyle(PinShotTheme.textPrimary)
-            Text("Hi-Res 全格式无损精听 · EQ: \(prefs.eqPreset.label)")
-                .font(.caption)
-                .foregroundStyle(PinShotTheme.textMuted)
-            if prefs.showSyncedLyricsInAudio && !subtitles.isEmpty {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(subtitles) { cue in
-                            let isCur = activeCue?.id == cue.id
-                            Button {
-                                player.seek(toMs: cue.startMs)
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Text(cue.primaryText)
-                                        .font(isCur ? .subheadline.bold() : .caption)
-                                        .foregroundStyle(isCur ? PinShotTheme.textPrimary : PinShotTheme.textMuted)
-                                    if !cue.secondaryText.isEmpty {
-                                        Text(cue.secondaryText).font(.caption2).foregroundStyle(PinShotTheme.brandText)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(isCur ? PinShotTheme.brandSoft : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 180)
-            }
-        }
-        .padding(18)
-        .background(PinShotTheme.card.opacity(0.94))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(PinShotTheme.borderSubtle, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal, 16)
-    }
-
     private var bottomControlDeck: some View {
         VStack(spacing: 0) {
             Rectangle()
                 .fill(PinShotTheme.borderSubtle)
                 .frame(height: 1)
             VStack(spacing: 8) {
-                Slider(
-                    value: Binding(
-                        get: { isScrubbing ? scrubPositionMs : Double(player.currentMs) },
-                        set: { scrubPositionMs = $0 }
-                    ),
-                    in: 0...Double(max(1, player.durationMs)),
-                    onEditingChanged: { editing in
-                        if editing {
-                            isScrubbing = true
-                            scrubPositionMs = Double(player.currentMs)
-                        } else {
-                            isScrubbing = false
-                            player.seek(toMs: Int64(scrubPositionMs))
-                        }
-                    }
-                )
-                .tint(PinShotTheme.brandPrimary)
-
-                HStack(spacing: 8) {
-                    Button { playAdjacent(-1) } label: {
-                        Image(systemName: "backward.end.fill")
-                            .foregroundStyle(PinShotTheme.textPrimary)
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("上一曲或上一集")
-                    Button { player.togglePlayPause() } label: {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(PinShotTheme.brandPrimary)
-                            .clipShape(Circle())
-                    }
-                    .accessibilityLabel(player.isPlaying ? "暂停播放" : "开始播放")
-                    Button { playAdjacent(1) } label: {
-                        Image(systemName: "forward.end.fill")
-                            .foregroundStyle(PinShotTheme.textPrimary)
-                            .frame(width: 36, height: 36)
-                    }
-                    .accessibilityLabel("下一曲或下一集")
-                    Text("\(SubtitleStudyEngine.formatMsToClock(player.currentMs)) / \(SubtitleStudyEngine.formatMsToClock(player.durationMs))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PinShotTheme.textMuted)
-                    Spacer()
-                    Button("-1F") {
-                        let t = player.stepFrame(delta: -1)
-                        flashHud("逐帧 -1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
-                    }.buttonStyle(.bordered).controlSize(.mini)
-                    Button("+1F") {
-                        let t = player.stepFrame(delta: 1)
-                        flashHud("逐帧 +1F (\(SubtitleStudyEngine.formatMsToClock(t)))")
-                    }.buttonStyle(.bordered).controlSize(.mini)
-                    Button(String(format: "%.2f×", player.playbackSpeed)) {
+                PlaybackTimelineBar(
+                    clock: player.clock,
+                    isPlaying: player.isPlaying,
+                    playbackSpeed: player.playbackSpeed,
+                    onSeek: { player.seek(toMs: $0) },
+                    onPrev: { playAdjacent(-1) },
+                    onTogglePlayPause: { player.togglePlayPause() },
+                    onNext: { playAdjacent(1) },
+                    onStepFrame: { delta in
+                        let t = player.stepFrame(delta: delta)
+                        flashHud("逐帧 \(delta > 0 ? "+1F" : "-1F") (\(SubtitleStudyEngine.formatMsToClock(t)))")
+                    },
+                    onCycleSpeed: {
                         let next = player.playbackSpeed >= 2.5 ? 0.5 : player.playbackSpeed + 0.25
                         player.setSpeed(next)
                         flashHud("倍速 \(String(format: "%.2f", player.playbackSpeed))×")
                     }
-                    .font(.caption.monospacedDigit())
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
+                )
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -700,7 +662,7 @@ struct PinShotRootView: View {
                             flashHud("比例：\(prefs.aspectMode.label)")
                         }
                         Button("画中画") {
-                            flashHud(player.togglePiP() ? "画中画切换" : "VLC 引擎格式暂不支持系统 PiP")
+                            flashHud(player.togglePiP() ? "画中画切换" : "当前封装格式暂不支持系统画中画")
                         }
                         Button(abStartMs >= 0 ? "A已设" : "设A点") {
                             abStartMs = player.currentMs
@@ -743,11 +705,6 @@ struct PinShotRootView: View {
                             savePrefs()
                             sleepDeadline = nextMin > 0 ? Date().addingTimeInterval(TimeInterval(nextMin * 60)) : nil
                             flashHud(nextMin > 0 ? "睡眠定时：\(nextMin) 分钟后自动暂停" : "已关闭睡眠定时")
-                        }
-                        Button("EQ:\(prefs.eqPreset.label)") {
-                            prefs.eqPreset = prefs.eqPreset.next()
-                            savePrefs()
-                            flashHud("音效：\(prefs.eqPreset.label)")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -930,7 +887,7 @@ struct PinShotRootView: View {
                                 Text("\(src.kind.label) · \(src.endpoint)").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
-                            Button("刮削") {
+                            Button(src.kind == .smb ? "直连" : "刮削") {
                                 Task { await scrapeSource(src) }
                             }
                             .buttonStyle(.borderedProminent)
@@ -1118,15 +1075,15 @@ struct PinShotRootView: View {
                     }
                 }
 
-                Section("隐私安全、开源许可与法律条款 (fwpt.cn)") {
+                Section("隐私安全与法律条款 (fwpt.cn)") {
                     Toggle("退出匿名版本兼容与活跃度统计", isOn: $telemetryOptOut)
                     Link("隐私政策", destination: URL(string: "https://fwpt.cn/pinshot-privacy.html")!)
                     Link("用户服务协议", destination: URL(string: "https://fwpt.cn/pinshot-terms.html")!)
-                    Text("第三方开源组件声明：本应用集成 MobileVLCKit（LGPL-2.1 协议）提供全格式软硬件解码支持。所有 NAS 凭据均通过 iOS 钥匙串（Keychain）本地加密存储。")
+                    Text("隐私与安全说明：所有媒体索引与播放偏好均保存在本机，云盘与 NAS 登录凭据均通过系统安全钥匙串本地加密存储，不上传第三方服务器。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Button("清除本机全部缓存、片源与学习数据", role: .destructive) {
-                        clearAllLocalData()
+                        showClearAllAlert = true
                     }
                 }
             }
@@ -1156,11 +1113,23 @@ struct PinShotRootView: View {
         }
     }
 
-    private func refreshActiveCue(atMs ms: Int64) {
-        let next = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: ms)
-        if next?.id != activeCue?.id {
-            activeCue = next
-            activeCueTokens = next.map { SubtitleStudyEngine.tokenizeSentence($0.primaryText) } ?? []
+    private func handlePlaybackTick(curMs: Int64, durMs: Int64) {
+        if abEnabled && abStartMs >= 0 && abEndMs > abStartMs && curMs >= abEndMs {
+            player.seek(toMs: abStartMs)
+        }
+        if prefs.skipOutroSec > 0 && durMs > Int64((prefs.skipOutroSec + 15) * 1000) {
+            let outroStart = durMs - Int64(prefs.skipOutroSec * 1000)
+            let curId = player.activeItem?.id ?? ""
+            if curMs >= outroStart && player.isPlaying && !curId.isEmpty && outroHandledItemId != curId {
+                outroHandledItemId = curId
+                handleTrackEnded()
+            }
+        }
+        if let deadline = sleepDeadline, Date() >= deadline {
+            sleepDeadline = nil
+            prefs.sleepTimerMinutes = 0
+            player.pause()
+            flashHud("睡眠定时已到，已自动暂停")
         }
     }
 
@@ -1184,11 +1153,26 @@ struct PinShotRootView: View {
     }
 
     private func openPosterItem(_ item: MediaPosterItem, securityScopedURL: URL? = nil) {
+        saveCurrentResumePosition()
         subtitles = []
-        activeCue = nil
-        activeCueTokens = []
         outroHandledItemId = ""
-        player.playItem(item, securityScopedURL: securityScopedURL, startMs: Int64(prefs.skipIntroSec * 1000), aspect: prefs.aspectMode)
+        abEnabled = false
+        abStartMs = -1
+        abEndMs = -1
+        let savedResume = prefs.autoResume ? Self.loadResumePosition(for: item.id) : 0
+        let startMs = savedResume > 5_000 ? savedResume : Int64(prefs.skipIntroSec * 1000)
+        let matchedSource = sources.first(where: { $0.id == item.sourceId })
+        player.playItem(
+            item,
+            securityScopedURL: securityScopedURL,
+            startMs: startMs,
+            aspect: prefs.aspectMode,
+            smbUsername: matchedSource?.username ?? "",
+            smbPassword: matchedSource?.secret ?? ""
+        )
+        if savedResume > 5_000 {
+            flashHud("已从 \(SubtitleStudyEngine.formatMsToClock(savedResume)) 断点续播")
+        }
         selectedTab = 0
     }
 
@@ -1207,11 +1191,13 @@ struct PinShotRootView: View {
             return
         }
         subtitles = SubtitleStudyEngine.parseSubtitleText(text, formatHint: url.pathExtension)
-        refreshActiveCue(atMs: player.currentMs)
         flashHud("已挂载 \(subtitles.count) 条双语字幕")
     }
 
     private func handleTrackEnded() {
+        if let finished = player.activeItem {
+            Self.saveResumePosition(for: finished.id, positionMs: 0, durationMs: max(1, player.durationMs))
+        }
         if prefs.repeatMode == .one, let item = player.activeItem {
             openPosterItem(item)
         } else if prefs.autoPlayNext && posters.count > 1 {
@@ -1237,6 +1223,41 @@ struct PinShotRootView: View {
         }
         let maxBodyBytes = 8 * 1024 * 1024
         let cleanEndpoint = src.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if src.kind == .localFiles {
+            bannerMessage = "本机文件请点击「打开文件」直接选择播放"
+            return
+        }
+        if src.kind == .smb {
+            guard let target = MediaSourceScraper.buildSmbTarget(endpoint: src.endpoint, rootPath: src.rootPath) else {
+                bannerMessage = "SMB 局域网地址格式无效，请输入如 smb://192.168.1.10/Movies 或具体影片路径 smb://192.168.1.10/Movies/film.mkv"
+                return
+            }
+            if target.isDirectMedia {
+                let parsed = MediaFormatCatalog.parseMediaFilename(target.fileName)
+                let assetKind: MediaAssetKind = MediaFormatCatalog.classifyAssetKind(target.fileName) == .audio ? .audio : .video
+                let ext = MediaFormatCatalog.extractExtension(target.fileName)
+                let item = MediaPosterItem(
+                    id: "\(src.id)_smb_direct",
+                    sourceId: src.id,
+                    sourceKind: .smb,
+                    title: parsed.cleanTitle.isEmpty ? src.name : parsed.cleanTitle,
+                    mediaType: parsed.mediaType,
+                    assetKind: assetKind,
+                    year: parsed.year,
+                    playURL: target.url,
+                    fileName: target.fileName,
+                    extensionName: ext.isEmpty ? "mkv" : ext,
+                    resolution: parsed.resolution,
+                    hdrTag: parsed.hdrTag
+                )
+                posters = posters.filter { $0.sourceId != src.id } + [item]
+                bannerMessage = "已添加 SMB 直连片源「\(item.title)」，点击即可流式播放"
+                selectedTab = 1
+            } else {
+                bannerMessage = "SMB 局域网支持直连播放：请在地址或起始路径中填写具体音视频文件（如 /Movies/film.mkv）；如需整目录自动刮削海报墙，请在 NAS 开启 WebDAV、Emby 或 Jellyfin 服务。"
+            }
+            return
+        }
         if src.kind == .emby || src.kind == .jellyfin {
             let token = src.secret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !token.contains("\r"), !token.contains("\n"),
@@ -1395,15 +1416,49 @@ struct PinShotRootView: View {
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_prefs_v1")
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_sources_v1")
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_vocab_v1")
+        UserDefaults.standard.removeObject(forKey: Self.resumeMapKey)
         prefs = PlayerPreferences()
         sleepDeadline = nil
         sources = []
         posters = []
         vocabCards = []
         subtitles = []
-        activeCue = nil
-        activeCueTokens = []
         bannerMessage = "已安全清除本机全部缓存、钥匙串凭据与学习数据"
+    }
+
+    private static let resumeMapKey = "pinshot_ios_resume_map_v1"
+
+    private func saveCurrentResumePosition() {
+        guard prefs.autoResume, let item = player.activeItem else { return }
+        Self.saveResumePosition(for: item.id, positionMs: player.currentMs, durationMs: player.durationMs)
+    }
+
+    private static func loadResumeMap() -> [String: Int64] {
+        guard let d = UserDefaults.standard.data(forKey: resumeMapKey),
+              let map = try? JSONDecoder().decode([String: Int64].self, from: d) else { return [:] }
+        return map
+    }
+
+    private static func loadResumePosition(for itemId: String) -> Int64 {
+        guard !itemId.isEmpty else { return 0 }
+        return max(0, loadResumeMap()[itemId] ?? 0)
+    }
+
+    private static func saveResumePosition(for itemId: String, positionMs: Int64, durationMs: Int64) {
+        guard !itemId.isEmpty else { return }
+        var map = loadResumeMap()
+        if positionMs < 5_000 || (durationMs > 15_000 && positionMs >= durationMs - 3_000) {
+            map.removeValue(forKey: itemId)
+        } else {
+            map[itemId] = positionMs
+            if map.count > 200 {
+                let keysToDrop = Array(map.keys.sorted().prefix(map.count - 200))
+                for k in keysToDrop { map.removeValue(forKey: k) }
+            }
+        }
+        if let d = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(d, forKey: resumeMapKey)
+        }
     }
 
     private func savePrefs() {
@@ -1523,6 +1578,198 @@ private struct SubtitleFlowLayout: Layout {
             view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
             x += sz.width + spacing
             rowHeight = max(rowHeight, sz.height)
+        }
+    }
+}
+
+private struct PlaybackTimelineBar: View {
+    @ObservedObject var clock: PlaybackClock
+    let isPlaying: Bool
+    let playbackSpeed: Double
+    let onSeek: (Int64) -> Void
+    let onPrev: () -> Void
+    let onTogglePlayPause: () -> Void
+    let onNext: () -> Void
+    let onStepFrame: (Int) -> Void
+    let onCycleSpeed: () -> Void
+
+    @State private var isScrubbing: Bool = false
+    @State private var scrubPositionMs: Double = 0
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Slider(
+                value: Binding(
+                    get: { isScrubbing ? scrubPositionMs : Double(clock.currentMs) },
+                    set: { scrubPositionMs = $0 }
+                ),
+                in: 0...Double(max(1, clock.durationMs)),
+                onEditingChanged: { editing in
+                    if editing {
+                        isScrubbing = true
+                        scrubPositionMs = Double(clock.currentMs)
+                    } else {
+                        isScrubbing = false
+                        onSeek(Int64(scrubPositionMs))
+                    }
+                }
+            )
+            .tint(PinShotTheme.brandPrimary)
+
+            HStack(spacing: 8) {
+                Button(action: onPrev) {
+                    Image(systemName: "backward.end.fill")
+                        .foregroundStyle(PinShotTheme.textPrimary)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("上一曲或上一集")
+                Button(action: onTogglePlayPause) {
+                    Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(PinShotTheme.brandPrimary)
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel(isPlaying ? "暂停播放" : "开始播放")
+                Button(action: onNext) {
+                    Image(systemName: "forward.end.fill")
+                        .foregroundStyle(PinShotTheme.textPrimary)
+                        .frame(width: 36, height: 36)
+                }
+                .accessibilityLabel("下一曲或下一集")
+                Text("\(SubtitleStudyEngine.formatMsToClock(clock.currentMs)) / \(SubtitleStudyEngine.formatMsToClock(clock.durationMs))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(PinShotTheme.textMuted)
+                Spacer()
+                Button("-1F") { onStepFrame(-1) }.buttonStyle(.bordered).controlSize(.mini)
+                Button("+1F") { onStepFrame(1) }.buttonStyle(.bordered).controlSize(.mini)
+                Button(String(format: "%.2f×", playbackSpeed), action: onCycleSpeed)
+                    .font(.caption.monospacedDigit())
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
+        }
+    }
+}
+
+private struct ActiveSubtitleOverlayView: View {
+    @ObservedObject var clock: PlaybackClock
+    let subtitles: [BilingualSubtitleCue]
+    let subtitleMode: String
+    let fontSizePt: Int
+    let bgOpacity: Double
+    let fontName: String
+    let screenLocked: Bool
+    let onTapWord: (String, BilingualSubtitleCue) -> Void
+
+    @State private var activeCue: BilingualSubtitleCue?
+    @State private var activeTokens: [SubtitleWordToken] = []
+
+    var body: some View {
+        Group {
+            if let cue = activeCue {
+                VStack {
+                    Spacer()
+                    VStack(spacing: 4) {
+                        if subtitleMode != "secondary" {
+                            WrapWordFlowView(tokens: activeTokens, fontSize: CGFloat(fontSizePt), fontName: fontName) { word in
+                                guard !screenLocked else { return }
+                                onTapWord(word, cue)
+                            }
+                        }
+                        if (subtitleMode == "bilingual" || subtitleMode == "secondary") && !cue.secondaryText.isEmpty {
+                            Text(cue.secondaryText)
+                                .font(.system(size: CGFloat(max(12, fontSizePt - 3))))
+                                .foregroundStyle(Color(red: 186.0 / 255.0, green: 230.0 / 255.0, blue: 253.0 / 255.0))
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(PinShotTheme.canvas.opacity(bgOpacity))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+        .onAppear { syncCue(atMs: clock.currentMs) }
+        .onChange(of: clock.currentMs) { ms in syncCue(atMs: ms) }
+        .onChange(of: subtitles) { _ in syncCue(atMs: clock.currentMs) }
+    }
+
+    private func syncCue(atMs ms: Int64) {
+        let next = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: ms)
+        if next?.id != activeCue?.id {
+            activeCue = next
+            activeTokens = next.map { SubtitleStudyEngine.tokenizeSentence($0.primaryText) } ?? []
+        }
+    }
+}
+
+private struct AudioLyricsOverlayView: View {
+    @ObservedObject var clock: PlaybackClock
+    let title: String
+    let showSyncedLyrics: Bool
+    let subtitles: [BilingualSubtitleCue]
+    let onSeek: (Int64) -> Void
+
+    @State private var activeCueId: String?
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "music.note.list")
+                .font(.system(size: 40))
+                .foregroundStyle(PinShotTheme.brandText)
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(PinShotTheme.textPrimary)
+            Text("Hi-Res 全格式无损精听")
+                .font(.caption)
+                .foregroundStyle(PinShotTheme.textMuted)
+            if showSyncedLyrics && !subtitles.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(subtitles) { cue in
+                            let isCur = activeCueId == cue.id
+                            Button {
+                                onSeek(cue.startMs)
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text(cue.primaryText)
+                                        .font(isCur ? .subheadline.bold() : .caption)
+                                        .foregroundStyle(isCur ? PinShotTheme.textPrimary : PinShotTheme.textMuted)
+                                    if !cue.secondaryText.isEmpty {
+                                        Text(cue.secondaryText).font(.caption2).foregroundStyle(PinShotTheme.brandText)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(isCur ? PinShotTheme.brandSoft : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 180)
+            }
+        }
+        .padding(18)
+        .background(PinShotTheme.card.opacity(0.94))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(PinShotTheme.borderSubtle, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 16)
+        .onAppear { activeCueId = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: clock.currentMs)?.id }
+        .onChange(of: clock.currentMs) { ms in
+            let nextId = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: ms)?.id
+            if nextId != activeCueId { activeCueId = nextId }
+        }
+        .onChange(of: subtitles) { _ in
+            activeCueId = SubtitleStudyEngine.findActiveCue(in: subtitles, atMs: clock.currentMs)?.id
         }
     }
 }

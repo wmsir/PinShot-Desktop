@@ -1,12 +1,15 @@
 package cn.fwpt.pinshot.mobile.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -59,6 +62,7 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -78,6 +82,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -107,7 +112,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -212,38 +219,98 @@ fun PinShotMobileApp(
     val playerController = remember { UniversalPlayerController(appContext) }
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    var entitlement by remember { mutableStateOf(WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)) }
-    var playerPrefs by remember { mutableStateOf(PlayerPreferencesStore.load(prefs)) }
+    var entitlement by remember { mutableStateOf(EntitlementSnapshot()) }
+    var playerPrefs by remember { mutableStateOf(MobilePlayerPreferences()) }
     var activeItem by remember { mutableStateOf<MediaPosterItem?>(null) }
     var posters by remember { mutableStateOf<List<MediaPosterItem>>(emptyList()) }
-    var sources by remember { mutableStateOf(loadSavedSources(prefs, secretStore)) }
-    var vocabCards by remember { mutableStateOf(loadSavedVocab(prefs)) }
+    var sources by remember { mutableStateOf<List<MediaSourceConfig>>(emptyList()) }
+    var vocabCards by remember { mutableStateOf<List<VocabCardItem>>(emptyList()) }
     var subtitles by remember { mutableStateOf<List<BilingualSubtitleCue>>(emptyList()) }
     var statusBanner by remember { mutableStateOf("") }
     var storeOffers by remember { mutableStateOf<List<StoreProductOffer>>(emptyList()) }
 
-    var whisperBridgeUrl by remember { mutableStateOf(prefs.getString("whisper_bridge_url", "") ?: "") }
-    var telemetryOptOut by remember { mutableStateOf(FwptTelemetryService.isOptedOut(prefs)) }
-    var translateEndpoint by remember { mutableStateOf(prefs.getString("translate_endpoint", "") ?: "") }
-    var translateApiKey by remember {
-        mutableStateOf(
-            loadAndMigrateSecret(prefs, secretStore, "translate_api_key")
-        )
-    }
-    var translateModel by remember { mutableStateOf(prefs.getString("translate_model", "qwen2.5:7b") ?: "qwen2.5:7b") }
+    var whisperBridgeUrl by remember { mutableStateOf("") }
+    var telemetryOptOut by remember { mutableStateOf(false) }
+    var translateEndpoint by remember { mutableStateOf("") }
+    var translateApiKey by remember { mutableStateOf("") }
+    var translateModel by remember { mutableStateOf("qwen2.5:7b") }
     var installedWhisperModels by remember { mutableStateOf<Set<String>>(emptySet()) }
     var modelDownloadPct by remember { mutableStateOf<Pair<String, Int>?>(null) }
 
     var customSubtitleFont by remember { mutableStateOf<FontFamily?>(null) }
     var customSubtitleFontName by remember { mutableStateOf("") }
 
+    // Hoisted playback state so switching tabs never resets A-B loop, speed, sleep timer, or playback listener
+    var isPlaying by remember { mutableStateOf(playerController.exoPlayer.isPlaying) }
+    var currentMs by remember { mutableLongStateOf(0L) }
+    var durationMs by remember { mutableLongStateOf(0L) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var speed by remember { mutableFloatStateOf(1.0f) }
+    var preBoostSpeed by remember { mutableFloatStateOf(1.0f) }
+    var volumePercent by remember { mutableIntStateOf(100) }
+    var lastUnmutedVolume by remember { mutableIntStateOf(100) }
+    var enhancePreset by remember { mutableStateOf(VideoEnhancePreset.ORIGINAL) }
+    var subtitleMode by remember { mutableStateOf("bilingual") }
+    var abLoop by remember { mutableStateOf(AbLoopState()) }
+    var screenLocked by remember { mutableStateOf(false) }
+    var sleepTimerDeadlineMs by remember { mutableLongStateOf(0L) }
+    var sleepRemainingSec by remember { mutableIntStateOf(0) }
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    var hudText by remember { mutableStateOf("") }
+
     LaunchedEffect(selectedTab) {
         onActiveTabChanged(selectedTab)
     }
 
+    // Offload synchronous startup SharedPreferences / Android Keystore / disk reads off the first Compose frame
     LaunchedEffect(Unit) {
-        installedWhisperModels = withContext(Dispatchers.IO) {
-            WhisperAndEntitlementCore.getInstalledModels(appContext)
+        val loaded = withContext(Dispatchers.IO) {
+            StartupAppData(
+                entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore),
+                playerPrefs = PlayerPreferencesStore.load(prefs),
+                sources = loadSavedSources(prefs, secretStore),
+                vocabCards = loadSavedVocab(prefs),
+                whisperBridgeUrl = prefs.getString("whisper_bridge_url", "") ?: "",
+                telemetryOptOut = FwptTelemetryService.isOptedOut(prefs),
+                translateEndpoint = prefs.getString("translate_endpoint", "") ?: "",
+                translateApiKey = loadAndMigrateSecret(prefs, secretStore, "translate_api_key"),
+                translateModel = prefs.getString("translate_model", "qwen2.5:7b") ?: "qwen2.5:7b",
+                installedModels = WhisperAndEntitlementCore.getInstalledModels(appContext)
+            )
+        }
+        entitlement = loaded.entitlement
+        playerPrefs = loaded.playerPrefs
+        sources = loaded.sources
+        vocabCards = loaded.vocabCards
+        whisperBridgeUrl = loaded.whisperBridgeUrl
+        telemetryOptOut = loaded.telemetryOptOut
+        translateEndpoint = loaded.translateEndpoint
+        translateApiKey = loaded.translateApiKey
+        translateModel = loaded.translateModel
+        installedWhisperModels = loaded.installedModels
+        playerController.applyAudioEqPreset(loaded.playerPrefs.eqPreset)
+        playerController.setBackgroundPlaybackEnabled(loaded.playerPrefs.backgroundAudioEnabled)
+    }
+
+    // Auto-dismiss informational (non-error) status banners after 3.5s
+    LaunchedEffect(statusBanner) {
+        if (statusBanner.isNotBlank()) {
+            val isError = statusBanner.contains("失败") ||
+                statusBanner.contains("出错") ||
+                statusBanner.contains("错误") ||
+                statusBanner.contains("未授予") ||
+                statusBanner.contains("无效")
+            if (!isError) {
+                delay(3500L)
+                statusBanner = ""
+            }
+        }
+    }
+
+    LaunchedEffect(hudText) {
+        if (hudText.isNotEmpty()) {
+            delay(1800L)
+            hudText = ""
         }
     }
 
@@ -258,14 +325,34 @@ fun PinShotMobileApp(
         }
     }
 
-    val tts = remember {
-        var engine: TextToSpeech? = null
-        engine = TextToSpeech(appContext) { status ->
+    // Lazy TextToSpeech initialization only when pronunciation is actually tapped
+    var ttsEngine by remember { mutableStateOf<TextToSpeech?>(null) }
+    var ttsReady by remember { mutableStateOf(false) }
+    var pendingSpeakWord by remember { mutableStateOf<String?>(null) }
+
+    fun speakWordLazily(word: String) {
+        val existing = ttsEngine
+        if (existing != null) {
+            if (ttsReady) {
+                existing.speak(word, TextToSpeech.QUEUE_FLUSH, null, "pinshot_word")
+            } else {
+                pendingSpeakWord = word
+            }
+            return
+        }
+        pendingSpeakWord = word
+        var created: TextToSpeech? = null
+        created = TextToSpeech(appContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                engine?.language = Locale.US
+                created?.language = Locale.US
+                ttsReady = true
+                pendingSpeakWord?.let { pending ->
+                    pendingSpeakWord = null
+                    created?.speak(pending, TextToSpeech.QUEUE_FLUSH, null, "pinshot_word")
+                }
             }
         }
-        engine
+        ttsEngine = created
     }
 
     LaunchedEffect(billingManager) {
@@ -275,6 +362,8 @@ fun PinShotMobileApp(
     val latestInPip by rememberUpdatedState(isInPipMode)
     val latestPlayerPrefs by rememberUpdatedState(playerPrefs)
     val latestActiveItem by rememberUpdatedState(activeItem)
+    val latestPosters by rememberUpdatedState(posters)
+    val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -324,10 +413,43 @@ fun PinShotMobileApp(
         }
     }
 
+    LaunchedEffect(playerPrefs.backgroundAudioEnabled) {
+        playerController.setBackgroundPlaybackEnabled(playerPrefs.backgroundAudioEnabled)
+    }
+
     fun updatePrefs(next: MobilePlayerPreferences) {
         playerPrefs = next
         PlayerPreferencesStore.save(prefs, next)
         playerController.applyAudioEqPreset(next.eqPreset)
+        playerController.setBackgroundPlaybackEnabled(next.backgroundAudioEnabled)
+    }
+
+    fun setSleepTimerMinutes(minutes: Int) {
+        sleepTimerDeadlineMs = if (minutes > 0) System.currentTimeMillis() + minutes * 60_000L else 0L
+        if (minutes <= 0) sleepRemainingSec = 0
+        updatePrefs(playerPrefs.copy(sleepTimerMinutes = minutes))
+    }
+
+    // Hoisted sleep timer countdown survives tab switching
+    LaunchedEffect(sleepTimerDeadlineMs) {
+        if (sleepTimerDeadlineMs <= 0L) {
+            sleepRemainingSec = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            val remMs = sleepTimerDeadlineMs - System.currentTimeMillis()
+            if (remMs <= 0L) {
+                sleepRemainingSec = 0
+                sleepTimerDeadlineMs = 0L
+                playerController.exoPlayer.pause()
+                hudText = "睡眠定时已到，已自动暂停"
+                statusBanner = "睡眠定时已到，已自动暂停"
+                updatePrefs(latestPlayerPrefs.copy(sleepTimerMinutes = 0))
+                break
+            }
+            sleepRemainingSec = ((remMs + 999L) / 1000L).toInt()
+            delay(1000L)
+        }
     }
 
     DisposableEffect(Unit) {
@@ -346,13 +468,14 @@ fun PinShotMobileApp(
                 }
             }
             runCatching { billingManager?.endConnection() }
-            runCatching { tts.stop() }
-            runCatching { tts.shutdown() }
+            runCatching { ttsEngine?.stop() }
+            runCatching { ttsEngine?.shutdown() }
+            ttsEngine = null
             runCatching { playerController.release() }
         }
     }
 
-    fun openMedia(item: MediaPosterItem) {
+    fun openMedia(item: MediaPosterItem, switchToPlayerTab: Boolean = true) {
         activeItem?.let { prev ->
             val dur = playerController.exoPlayer.duration
             if (dur != C.TIME_UNSET && dur > 0L) {
@@ -365,39 +488,195 @@ fun PinShotMobileApp(
             }
         }
         activeItem = item
+        playbackError = null
         subtitles = emptyList()
+        abLoop = AbLoopState()
         val resumeMs = if (playerPrefs.autoResume) {
             PlayerPreferencesStore.getResumePosition(prefs, item.id)
         } else {
             0L
         }
         val startMs = if (resumeMs > 5_000L) resumeMs else playerPrefs.skipIntroSec * 1000L
+        currentMs = startMs
         playerController.playItem(item, startMs)
+        playerController.setPlaybackSpeed(speed, playerPrefs.preservePitch)
         playerController.applyAudioEqPreset(playerPrefs.eqPreset)
         if (resumeMs > 5_000L) {
             statusBanner = "已从 ${SubtitleStudyEngine.formatMsToClock(resumeMs)} 断点续播"
         } else if (playerPrefs.skipIntroSec > 0) {
             statusBanner = "已自动跳过片头 ${playerPrefs.skipIntroSec} 秒"
         }
-        selectedTab = 0
+        if (switchToPlayerTab) {
+            selectedTab = 0
+        }
     }
 
-    fun playAdjacentTrack(direction: Int) {
-        if (posters.isEmpty()) {
+    fun retryCurrentPlayback() {
+        val item = activeItem ?: return
+        playbackError = null
+        playerController.playItem(item, currentMs.coerceAtLeast(0L))
+        playerController.setPlaybackSpeed(speed, playerPrefs.preservePitch)
+        playerController.applyAudioEqPreset(playerPrefs.eqPreset)
+        hudText = "正在重试播放..."
+    }
+
+    fun playAdjacentTrack(direction: Int, switchToPlayerTab: Boolean = false) {
+        val queue = latestPosters
+        if (queue.isEmpty()) {
             statusBanner = "播放队列为空，请先在「海报墙」扫描本机或刮削片源"
             return
         }
-        val curIdx = posters.indexOfFirst { it.id == activeItem?.id }.takeIf { it >= 0 } ?: 0
+        val curIdx = queue.indexOfFirst { it.id == latestActiveItem?.id }.takeIf { it >= 0 } ?: 0
         val nextIdx = PlayerPreferencesStore.computeNextQueueIndex(
             currentIndex = curIdx,
-            queueSize = posters.size,
-            repeatMode = playerPrefs.repeatMode,
+            queueSize = queue.size,
+            repeatMode = latestPlayerPrefs.repeatMode,
             direction = direction
         )
         if (nextIdx == null) {
             statusBanner = "已到达播放列表末尾"
         } else {
-            openMedia(posters[nextIdx])
+            openMedia(queue[nextIdx], switchToPlayerTab = switchToPlayerTab)
+        }
+    }
+
+    // Hoisted Player.Listener: keeps auto-next, video size, and playback error handling active across all tabs
+    DisposableEffect(playerController) {
+        val player = playerController.exoPlayer
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (playing) playbackError = null
+                currentMs = player.currentPosition.coerceAtLeast(0L)
+                val rawDur = player.duration
+                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    latestOnVideoSizeChanged(videoSize.width, videoSize.height)
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (!isScrubbing) {
+                    currentMs = newPosition.positionMs.coerceAtLeast(0L)
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                val rawDur = player.duration
+                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+                if (!isScrubbing) currentMs = player.currentPosition.coerceAtLeast(0L)
+                if (playbackState == Player.STATE_READY) {
+                    playbackError = null
+                } else if (playbackState == Player.STATE_ENDED) {
+                    val curPrefs = latestPlayerPrefs
+                    if (curPrefs.sleepTimerMinutes == -1) {
+                        updatePrefs(curPrefs.copy(sleepTimerMinutes = 0))
+                        hudText = "本曲 / 本集已播完，已定时暂停"
+                        statusBanner = "本曲 / 本集已播完，已定时暂停"
+                    } else if (curPrefs.repeatMode == MobileRepeatMode.ONE) {
+                        player.seekTo(curPrefs.skipIntroSec * 1000L)
+                        player.play()
+                    } else if (curPrefs.autoPlayNext && latestPosters.size > 1) {
+                        playAdjacentTrack(1, switchToPlayerTab = false)
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isPlaying = false
+                val detail = error.localizedMessage?.takeIf { it.isNotBlank() } ?: error.errorCodeName
+                playbackError = "播放失败：$detail"
+                statusBanner = "播放出错：$detail"
+            }
+        }
+        player.addListener(listener)
+        onDispose { player.removeListener(listener) }
+    }
+
+    // Hoisted A-B loop & skip-outro polling: continues running even when user visits other tabs
+    LaunchedEffect(playerController, isPlaying, abLoop, playerPrefs.skipOutroSec) {
+        if (!isPlaying) return@LaunchedEffect
+        val player = playerController.exoPlayer
+        var outroSkippedForItemId: String? = null
+        while (isPlaying) {
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            if (!isScrubbing) currentMs = pos
+            val rawDur = player.duration
+            if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
+            val curPrefs = latestPlayerPrefs
+            val curItemId = latestActiveItem?.id
+            if (curPrefs.skipOutroSec > 0 && durationMs > (curPrefs.skipIntroSec + curPrefs.skipOutroSec + 10) * 1000L) {
+                if (pos >= durationMs - curPrefs.skipOutroSec * 1000L && outroSkippedForItemId != curItemId) {
+                    outroSkippedForItemId = curItemId
+                    if (latestPosters.size > 1) {
+                        hudText = "已自动跳过片尾 (${curPrefs.skipOutroSec}s)"
+                        playAdjacentTrack(1, switchToPlayerTab = false)
+                    } else {
+                        player.pause()
+                        hudText = "已到达片尾并暂停"
+                    }
+                }
+            }
+            if (abLoop.enabled && abLoop.startMs >= 0L && abLoop.endMs > abLoop.startMs) {
+                if (pos >= abLoop.endMs) {
+                    if (abLoop.shadowingPauseMs > 0L) {
+                        player.pause()
+                        delay(abLoop.shadowingPauseMs)
+                        player.seekTo(abLoop.startMs)
+                        player.play()
+                    } else {
+                        player.seekTo(abLoop.startMs)
+                    }
+                    abLoop = abLoop.copy(repeatCount = abLoop.repeatCount + 1)
+                }
+            }
+            delay(200L)
+        }
+    }
+
+    fun runLocalDeviceMediaScan() {
+        scope.launch {
+            statusBanner = "正在扫描本机视频与无损音乐..."
+            val localItems = MediaSourceClient.scanLocalDeviceMedia(appContext)
+            posters = (localItems + posters.filterNot { it.sourceId == "local" })
+            statusBanner = if (localItems.isEmpty()) {
+                "未扫描到本机媒体库文件，可点击「打开」直接选择文件"
+            } else {
+                "已索引本机 ${localItems.size} 个音视频文件"
+            }
+        }
+    }
+
+    val mediaPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            runLocalDeviceMediaScan()
+        } else {
+            statusBanner = "未授予本机音视频读取权限，请在系统设置中授权，或点击「打开」手动选择文件"
+        }
+    }
+
+    fun requestPermissionsAndScanLocalMedia() {
+        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
+        } else {
+            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        val hasAny = perms.any {
+            ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED
+        }
+        if (hasAny) {
+            runLocalDeviceMediaScan()
+        } else {
+            mediaPermissionLauncher.launch(perms)
         }
     }
 
@@ -603,10 +882,40 @@ fun PinShotMobileApp(
                         shortcutAction = shortcutAction,
                         percentJump = percentJump,
                         isInPipMode = isInPipMode,
-                        onVideoSizeChanged = onVideoSizeChanged,
+                        isPlaying = isPlaying,
+                        currentMs = currentMs,
+                        durationMs = durationMs,
+                        isScrubbing = isScrubbing,
+                        speed = speed,
+                        preBoostSpeed = preBoostSpeed,
+                        volumePercent = volumePercent,
+                        lastUnmutedVolume = lastUnmutedVolume,
+                        enhancePreset = enhancePreset,
+                        subtitleMode = subtitleMode,
+                        abLoop = abLoop,
+                        screenLocked = screenLocked,
+                        sleepRemainingSec = sleepRemainingSec,
+                        playbackError = playbackError,
+                        hudText = hudText,
+                        onCurrentMsChanged = { currentMs = it },
+                        onScrubbingChanged = { isScrubbing = it },
+                        onSpeedChanged = { speed = it },
+                        onPreBoostSpeedChanged = { preBoostSpeed = it },
+                        onVolumeChanged = { vol, lastUnmuted ->
+                            volumePercent = vol
+                            lastUnmutedVolume = lastUnmuted
+                        },
+                        onEnhancePresetChanged = { enhancePreset = it },
+                        onSubtitleModeChanged = { subtitleMode = it },
+                        onAbLoopChanged = { abLoop = it },
+                        onScreenLockedChanged = { screenLocked = it },
+                        onSetSleepTimerMinutes = { setSleepTimerMinutes(it) },
+                        onHudTextChanged = { hudText = it },
+                        onDismissPlaybackError = { playbackError = null },
+                        onRetryPlayback = { retryCurrentPlayback() },
                         onUpdatePrefs = { updatePrefs(it) },
                         onPlayQueueItem = { openMedia(it) },
-                        onPlayAdjacent = { playAdjacentTrack(it) },
+                        onPlayAdjacent = { playAdjacentTrack(it, switchToPlayerTab = true) },
                         onEnterPip = onEnterPip,
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
                         onPickSubtitle = { subtitlePicker.launch(arrayOf("*/*")) },
@@ -621,7 +930,7 @@ fun PinShotMobileApp(
                                     statusBanner = "请先打开任意视频或音频文件"
                                 } else {
                                     scope.launch {
-                                        statusBanner = "正在通过 Whisper 转录双语字幕..."
+                                        statusBanner = "正在通过本地离线语音转录生成双语字幕..."
                                         WhisperAndEntitlementCore.transcribeViaWhisperBridge(
                                             bridgeUrl = whisperBridgeUrl,
                                             mediaUri = item.playUri,
@@ -629,9 +938,9 @@ fun PinShotMobileApp(
                                             modelId = "small"
                                         ).onSuccess { cues ->
                                             subtitles = cues
-                                            statusBanner = "Whisper 转录完成，共 ${cues.size} 条字幕"
+                                            statusBanner = "本地离线语音转录完成，共 ${cues.size} 条字幕"
                                         }.onFailure { err ->
-                                            statusBanner = "Whisper 转录提示：${err.message}"
+                                            statusBanner = "离线语音转录提示：${err.message}"
                                         }
                                     }
                                 }
@@ -661,7 +970,7 @@ fun PinShotMobileApp(
                             }
                         },
                         onSpeakWord = { word ->
-                            tts.speak(word, TextToSpeech.QUEUE_FLUSH, null, "pinshot_word")
+                            speakWordLazily(word)
                         },
                         onSaveVocabCard = { card ->
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
@@ -683,14 +992,7 @@ fun PinShotMobileApp(
                     1 -> PosterWallTabScreen(
                         posters = posters,
                         onPlay = { openMedia(it) },
-                        onScanLocalDevice = {
-                            scope.launch {
-                                statusBanner = "正在扫描本机视频与无损音乐..."
-                                val localItems = MediaSourceClient.scanLocalDeviceMedia(context)
-                                posters = (localItems + posters.filterNot { it.sourceId == "local" })
-                                statusBanner = "已索引本机 ${localItems.size} 个音视频文件"
-                            }
-                        },
+                        onScanLocalDevice = { requestPermissionsAndScanLocalMedia() },
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
                         onOpenSources = { selectedTab = 2 }
                     )
@@ -863,6 +1165,10 @@ fun PinShotMobileApp(
                             customSubtitleFontName = ""
                             installedWhisperModels = emptySet()
                             playerPrefs = MobilePlayerPreferences()
+                            abLoop = AbLoopState()
+                            playbackError = null
+                            sleepTimerDeadlineMs = 0L
+                            sleepRemainingSec = 0
                             telemetryOptOut = false
                             entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)
                             scope.launch(Dispatchers.IO) {
@@ -894,7 +1200,34 @@ private fun PlayerTabScreen(
     shortcutAction: HardwareShortcutAction?,
     percentJump: Int?,
     isInPipMode: Boolean,
-    onVideoSizeChanged: (Int, Int) -> Unit,
+    isPlaying: Boolean,
+    currentMs: Long,
+    durationMs: Long,
+    isScrubbing: Boolean,
+    speed: Float,
+    preBoostSpeed: Float,
+    volumePercent: Int,
+    lastUnmutedVolume: Int,
+    enhancePreset: VideoEnhancePreset,
+    subtitleMode: String,
+    abLoop: AbLoopState,
+    screenLocked: Boolean,
+    sleepRemainingSec: Int,
+    playbackError: String?,
+    hudText: String,
+    onCurrentMsChanged: (Long) -> Unit,
+    onScrubbingChanged: (Boolean) -> Unit,
+    onSpeedChanged: (Float) -> Unit,
+    onPreBoostSpeedChanged: (Float) -> Unit,
+    onVolumeChanged: (Int, Int) -> Unit,
+    onEnhancePresetChanged: (VideoEnhancePreset) -> Unit,
+    onSubtitleModeChanged: (String) -> Unit,
+    onAbLoopChanged: (AbLoopState) -> Unit,
+    onScreenLockedChanged: (Boolean) -> Unit,
+    onSetSleepTimerMinutes: (Int) -> Unit,
+    onHudTextChanged: (String) -> Unit,
+    onDismissPlaybackError: () -> Unit,
+    onRetryPlayback: () -> Unit,
     onUpdatePrefs: (MobilePlayerPreferences) -> Unit,
     onPlayQueueItem: (MediaPosterItem) -> Unit,
     onPlayAdjacent: (Int) -> Unit,
@@ -912,27 +1245,13 @@ private fun PlayerTabScreen(
     val activity = context as? Activity
     val player = playerController.exoPlayer
 
-    var isPlaying by remember { mutableStateOf(player.isPlaying) }
-    var currentMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var isScrubbing by remember { mutableStateOf(false) }
     var scrubMs by remember { mutableLongStateOf(0L) }
-    var speed by remember { mutableFloatStateOf(1.0f) }
-    var preBoostSpeed by remember { mutableFloatStateOf(1.0f) }
-    var volumePercent by remember { mutableIntStateOf(100) }
-    var lastUnmutedVolume by remember { mutableIntStateOf(100) }
     var brightness by remember {
         mutableFloatStateOf(
             activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1.0f } ?: 0.75f
         )
     }
-    var enhancePreset by remember { mutableStateOf(VideoEnhancePreset.ORIGINAL) }
-    var subtitleMode by remember { mutableStateOf("bilingual") }
-    var abLoop by remember { mutableStateOf(AbLoopState()) }
-    var hudText by remember { mutableStateOf("") }
-    var screenLocked by remember { mutableStateOf(false) }
     var showQueueOverlay by remember { mutableStateOf(false) }
-    var sleepRemainingSec by remember { mutableIntStateOf(0) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     var viewportWidthPx by remember { mutableFloatStateOf(1080f) }
 
@@ -940,11 +1259,12 @@ private fun PlayerTabScreen(
     var lookupSentence by remember { mutableStateOf("") }
     var lookupTranslation by remember { mutableStateOf("") }
 
-    val latestPrefs by rememberUpdatedState(playerPrefs)
-    val latestQueue by rememberUpdatedState(queueItems)
-    val latestOnUpdatePrefs by rememberUpdatedState(onUpdatePrefs)
-    val latestOnPlayAdjacent by rememberUpdatedState(onPlayAdjacent)
-    val latestOnVideoSizeChanged by rememberUpdatedState(onVideoSizeChanged)
+    val latestSpeed by rememberUpdatedState(speed)
+    val latestPreBoostSpeed by rememberUpdatedState(preBoostSpeed)
+    val latestVolumePercent by rememberUpdatedState(volumePercent)
+    val latestLastUnmutedVolume by rememberUpdatedState(lastUnmutedVolume)
+    val latestDurationMs by rememberUpdatedState(durationMs)
+    val latestBrightness by rememberUpdatedState(brightness)
 
     // Apply aspect ratio & GPU render effect strictly when changed (never inside 5Hz Compose recompositions)
     LaunchedEffect(playerViewRef, playerPrefs.aspectMode) {
@@ -952,70 +1272,6 @@ private fun PlayerTabScreen(
     }
     LaunchedEffect(playerViewRef, enhancePreset) {
         playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, enhancePreset)
-    }
-
-    // Track sleep timer countdown
-    LaunchedEffect(playerPrefs.sleepTimerMinutes) {
-        if (playerPrefs.sleepTimerMinutes > 0) {
-            sleepRemainingSec = playerPrefs.sleepTimerMinutes * 60
-            while (sleepRemainingSec > 0) {
-                delay(1000L)
-                sleepRemainingSec--
-            }
-            player.pause()
-            hudText = "睡眠定时已到，已自动暂停"
-            latestOnUpdatePrefs(latestPrefs.copy(sleepTimerMinutes = 0))
-        } else {
-            sleepRemainingSec = 0
-        }
-    }
-
-    // Track playback state, video size, and completion with fresh references
-    DisposableEffect(player) {
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                currentMs = player.currentPosition.coerceAtLeast(0L)
-                val rawDur = player.duration
-                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
-            }
-
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    latestOnVideoSizeChanged(videoSize.width, videoSize.height)
-                }
-            }
-
-            override fun onPositionDiscontinuity(
-                oldPosition: Player.PositionInfo,
-                newPosition: Player.PositionInfo,
-                reason: Int
-            ) {
-                if (!isScrubbing) {
-                    currentMs = newPosition.positionMs.coerceAtLeast(0L)
-                }
-            }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                val rawDur = player.duration
-                if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
-                if (!isScrubbing) currentMs = player.currentPosition.coerceAtLeast(0L)
-                if (playbackState == Player.STATE_ENDED) {
-                    val curPrefs = latestPrefs
-                    if (curPrefs.sleepTimerMinutes == -1) {
-                        latestOnUpdatePrefs(curPrefs.copy(sleepTimerMinutes = 0))
-                        hudText = "本曲 / 本集已播完，已定时暂停"
-                    } else if (curPrefs.repeatMode == MobileRepeatMode.ONE) {
-                        player.seekTo(curPrefs.skipIntroSec * 1000L)
-                        player.play()
-                    } else if (curPrefs.autoPlayNext && latestQueue.size > 1) {
-                        latestOnPlayAdjacent(1)
-                    }
-                }
-            }
-        }
-        player.addListener(listener)
-        onDispose { player.removeListener(listener) }
     }
 
     // Hardware Keyboard Shortcuts (Bluetooth keyboards / Tablets / Chromebooks)
@@ -1026,177 +1282,137 @@ private fun PlayerTabScreen(
         if (pct != null && validDuration > 0L) {
             val target = (validDuration * pct) / 100L
             player.seekTo(target)
-            currentMs = target
-            hudText = "进度跳至 $pct%"
+            onCurrentMsChanged(target)
+            onHudTextChanged("进度跳至 $pct%")
             return@LaunchedEffect
         }
         when (shortcutAction) {
             HardwareShortcutAction.PLAY_PAUSE -> {
                 val willPlay = !player.isPlaying
                 if (willPlay) player.play() else player.pause()
-                hudText = if (willPlay) "播放" else "暂停"
+                onHudTextChanged(if (willPlay) "播放" else "暂停")
             }
             HardwareShortcutAction.SEEK_BACK_SHORT -> {
                 val sec = playerPrefs.doubleTapSeekSec
                 val target = (player.currentPosition - sec * 1000L).coerceAtLeast(0L)
                 player.seekTo(target)
-                currentMs = target
-                hudText = "快退 -${sec}s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("快退 -${sec}s")
             }
             HardwareShortcutAction.SEEK_FWD_SHORT -> {
                 val sec = playerPrefs.doubleTapSeekSec
                 val rawTarget = player.currentPosition + sec * 1000L
                 val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
                 player.seekTo(target)
-                currentMs = target
-                hudText = "快进 +${sec}s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("快进 +${sec}s")
             }
             HardwareShortcutAction.SEEK_BACK_FINE -> {
                 val target = (player.currentPosition - 1000L).coerceAtLeast(0L)
                 player.seekTo(target)
-                currentMs = target
-                hudText = "微退 -1s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("微退 -1s")
             }
             HardwareShortcutAction.SEEK_FWD_FINE -> {
                 val rawTarget = player.currentPosition + 1000L
                 val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
                 player.seekTo(target)
-                currentMs = target
-                hudText = "微进 +1s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("微进 +1s")
             }
             HardwareShortcutAction.SEEK_BACK_LONG -> {
                 val target = (player.currentPosition - 30_000L).coerceAtLeast(0L)
                 player.seekTo(target)
-                currentMs = target
-                hudText = "快退 -30s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("快退 -30s")
             }
             HardwareShortcutAction.SEEK_FWD_LONG -> {
                 val rawTarget = player.currentPosition + 30_000L
                 val target = if (validDuration > 0L) rawTarget.coerceAtMost(validDuration) else rawTarget
                 player.seekTo(target)
-                currentMs = target
-                hudText = "快进 +30s"
+                onCurrentMsChanged(target)
+                onHudTextChanged("快进 +30s")
             }
             HardwareShortcutAction.FRAME_PREV -> {
                 val t = playerController.stepFrame(-1)
-                currentMs = t
-                hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                onCurrentMsChanged(t)
+                onHudTextChanged("逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})")
             }
             HardwareShortcutAction.FRAME_NEXT -> {
                 val t = playerController.stepFrame(1)
-                currentMs = t
-                hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                onCurrentMsChanged(t)
+                onHudTextChanged("逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})")
             }
             HardwareShortcutAction.SPEED_RESET -> {
-                speed = playerController.setPlaybackSpeed(1.0f, playerPrefs.preservePitch)
-                hudText = "原速 1.00×"
+                val applied = playerController.setPlaybackSpeed(1.0f, playerPrefs.preservePitch)
+                onSpeedChanged(applied)
+                onHudTextChanged("原速 1.00×")
             }
             HardwareShortcutAction.SPEED_DOWN -> {
-                speed = playerController.setPlaybackSpeed(speed - 0.1f, playerPrefs.preservePitch)
-                hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                val applied = playerController.setPlaybackSpeed(speed - 0.1f, playerPrefs.preservePitch)
+                onSpeedChanged(applied)
+                onHudTextChanged("倍速 ${String.format(Locale.ROOT, "%.2f", applied)}×")
             }
             HardwareShortcutAction.SPEED_UP -> {
-                speed = playerController.setPlaybackSpeed(speed + 0.1f, playerPrefs.preservePitch)
-                hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                val applied = playerController.setPlaybackSpeed(speed + 0.1f, playerPrefs.preservePitch)
+                onSpeedChanged(applied)
+                onHudTextChanged("倍速 ${String.format(Locale.ROOT, "%.2f", applied)}×")
             }
             HardwareShortcutAction.VOL_UP -> {
-                volumePercent = (volumePercent + 5).coerceAtMost(playerPrefs.maxVolumePercent)
-                lastUnmutedVolume = volumePercent
-                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
-                hudText = "音量 $volumePercent%"
+                val nextVol = (volumePercent + 5).coerceAtMost(playerPrefs.maxVolumePercent)
+                onVolumeChanged(nextVol, nextVol)
+                playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
+                onHudTextChanged("音量 $nextVol%")
             }
             HardwareShortcutAction.VOL_DOWN -> {
-                volumePercent = (volumePercent - 5).coerceAtLeast(0)
-                if (volumePercent > 0) lastUnmutedVolume = volumePercent
-                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
-                hudText = "音量 $volumePercent%"
+                val nextVol = (volumePercent - 5).coerceAtLeast(0)
+                val nextLast = if (nextVol > 0) nextVol else lastUnmutedVolume
+                onVolumeChanged(nextVol, nextLast)
+                playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
+                onHudTextChanged("音量 $nextVol%")
             }
             HardwareShortcutAction.MUTE -> {
-                volumePercent = if (volumePercent > 0) 0 else lastUnmutedVolume.coerceAtLeast(50)
-                playerController.setSoftwareVolumePercent(volumePercent, playerPrefs.maxVolumePercent)
-                hudText = if (volumePercent == 0) "已静音" else "恢复音量 $volumePercent%"
+                val nextVol = if (volumePercent > 0) 0 else lastUnmutedVolume.coerceAtLeast(50)
+                onVolumeChanged(nextVol, lastUnmutedVolume)
+                playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
+                onHudTextChanged(if (nextVol == 0) "已静音" else "恢复音量 $nextVol%")
             }
             HardwareShortcutAction.TOGGLE_SUBTITLE -> {
-                subtitleMode = when (subtitleMode) {
+                val nextSub = when (subtitleMode) {
                     "bilingual" -> "primary"
                     "primary" -> "off"
                     else -> "bilingual"
                 }
-                hudText = "字幕：$subtitleMode"
+                onSubtitleModeChanged(nextSub)
+                onHudTextChanged("字幕：$nextSub")
             }
             HardwareShortcutAction.AB_MARK_A -> {
-                abLoop = abLoop.copy(startMs = player.currentPosition)
-                hudText = "已设 A 点"
+                onAbLoopChanged(abLoop.copy(startMs = player.currentPosition))
+                onHudTextChanged("已设 A 点")
             }
             HardwareShortcutAction.AB_MARK_B -> {
                 val a = if (abLoop.startMs >= 0) abLoop.startMs else (player.currentPosition - 4_000L).coerceAtLeast(0L)
                 val b = player.currentPosition.coerceAtLeast(a + 500L)
-                abLoop = abLoop.copy(enabled = !abLoop.enabled, startMs = a, endMs = b)
-                hudText = if (abLoop.enabled) "A-B 复读开启" else "A-B 复读关闭"
+                val nextEnabled = !abLoop.enabled
+                onAbLoopChanged(abLoop.copy(enabled = nextEnabled, startMs = a, endMs = b))
+                onHudTextChanged(if (nextEnabled) "A-B 复读开启" else "A-B 复读关闭")
             }
             HardwareShortcutAction.CYCLE_REPEAT -> {
                 val nextMode = playerPrefs.repeatMode.next()
                 onUpdatePrefs(playerPrefs.copy(repeatMode = nextMode))
-                hudText = "循环：${nextMode.label}"
+                onHudTextChanged("循环：${nextMode.label}")
             }
             HardwareShortcutAction.CYCLE_ASPECT -> {
                 val nextAspect = playerPrefs.aspectMode.next()
                 onUpdatePrefs(playerPrefs.copy(aspectMode = nextAspect))
-                hudText = "画面比例：${nextAspect.label}"
+                onHudTextChanged("画面比例：${nextAspect.label}")
             }
             HardwareShortcutAction.ENTER_PIP -> {
-                if (onEnterPip()) hudText = "画中画模式"
+                if (onEnterPip()) onHudTextChanged("画中画模式")
             }
             HardwareShortcutAction.PREV_TRACK -> onPlayAdjacent(-1)
             HardwareShortcutAction.NEXT_TRACK -> onPlayAdjacent(1)
             null -> Unit
-        }
-    }
-
-    // Only poll progress/A-B/outro-skip while actively playing (zero idle CPU wakeups when paused)
-    LaunchedEffect(player, isPlaying, abLoop, playerPrefs.skipOutroSec) {
-        if (!isPlaying) return@LaunchedEffect
-        var outroSkippedForItemId: String? = null
-        while (isPlaying) {
-            val pos = player.currentPosition.coerceAtLeast(0L)
-            if (!isScrubbing) currentMs = pos
-            val rawDur = player.duration
-            if (rawDur != C.TIME_UNSET && rawDur > 0L) durationMs = rawDur
-            val curPrefs = latestPrefs
-            val curItemId = activeItem?.id
-            if (curPrefs.skipOutroSec > 0 && durationMs > (curPrefs.skipIntroSec + curPrefs.skipOutroSec + 10) * 1000L) {
-                if (pos >= durationMs - curPrefs.skipOutroSec * 1000L && outroSkippedForItemId != curItemId) {
-                    outroSkippedForItemId = curItemId
-                    if (latestQueue.size > 1) {
-                        hudText = "已自动跳过片尾 (${curPrefs.skipOutroSec}s)"
-                        latestOnPlayAdjacent(1)
-                    } else {
-                        player.pause()
-                        hudText = "已到达片尾并暂停"
-                    }
-                }
-            }
-            if (abLoop.enabled && abLoop.startMs >= 0L && abLoop.endMs > abLoop.startMs) {
-                if (pos >= abLoop.endMs) {
-                    if (abLoop.shadowingPauseMs > 0L) {
-                        player.pause()
-                        delay(abLoop.shadowingPauseMs)
-                        player.seekTo(abLoop.startMs)
-                        player.play()
-                    } else {
-                        player.seekTo(abLoop.startMs)
-                    }
-                    abLoop = abLoop.copy(repeatCount = abLoop.repeatCount + 1)
-                }
-            }
-            delay(200L)
-        }
-    }
-
-    LaunchedEffect(hudText) {
-        if (hudText.isNotEmpty()) {
-            delay(1800L)
-            hudText = ""
         }
     }
 
@@ -1265,19 +1481,19 @@ private fun PlayerTabScreen(
                     detectTapGestures(
                         onDoubleTap = { offset ->
                             val stepMs = playerPrefs.doubleTapSeekSec * 1000L
-                            val cap = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                            val cap = latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                             when {
                                 offset.x < viewportWidthPx * 0.33f -> {
                                     val target = (player.currentPosition - stepMs).coerceAtLeast(0L)
                                     player.seekTo(target)
-                                    currentMs = target
-                                    hudText = "快退 ${playerPrefs.doubleTapSeekSec} 秒"
+                                    onCurrentMsChanged(target)
+                                    onHudTextChanged("快退 ${playerPrefs.doubleTapSeekSec} 秒")
                                 }
                                 offset.x > viewportWidthPx * 0.67f -> {
                                     val target = (player.currentPosition + stepMs).coerceAtMost(cap)
                                     player.seekTo(target)
-                                    currentMs = target
-                                    hudText = "快进 ${playerPrefs.doubleTapSeekSec} 秒"
+                                    onCurrentMsChanged(target)
+                                    onHudTextChanged("快进 ${playerPrefs.doubleTapSeekSec} 秒")
                                 }
                                 else -> {
                                     if (player.isPlaying) player.pause() else player.play()
@@ -1285,10 +1501,11 @@ private fun PlayerTabScreen(
                             }
                         },
                         onLongPress = {
-                            preBoostSpeed = speed
+                            onPreBoostSpeedChanged(latestSpeed)
                             longPressBoosting = true
-                            speed = playerController.setPlaybackSpeed(playerPrefs.longPressSpeed, playerPrefs.preservePitch)
-                            hudText = "长按极速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                            val applied = playerController.setPlaybackSpeed(playerPrefs.longPressSpeed, playerPrefs.preservePitch)
+                            onSpeedChanged(applied)
+                            onHudTextChanged("长按极速 ${String.format(Locale.ROOT, "%.2f", applied)}×")
                         },
                         onPress = {
                             try {
@@ -1296,8 +1513,9 @@ private fun PlayerTabScreen(
                             } finally {
                                 if (longPressBoosting) {
                                     longPressBoosting = false
-                                    speed = playerController.setPlaybackSpeed(preBoostSpeed, playerPrefs.preservePitch)
-                                    hudText = "恢复原速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                                    val applied = playerController.setPlaybackSpeed(latestPreBoostSpeed, playerPrefs.preservePitch)
+                                    onSpeedChanged(applied)
+                                    onHudTextChanged("恢复原速 ${String.format(Locale.ROOT, "%.2f", applied)}×")
                                 }
                             }
                         }
@@ -1319,8 +1537,8 @@ private fun PlayerTabScreen(
                             totalDx = 0f
                             totalDy = 0f
                             startPos = player.currentPosition.coerceAtLeast(0L)
-                            startVol = volumePercent
-                            startBright = activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1.0f } ?: brightness
+                            startVol = latestVolumePercent
+                            startBright = activity?.window?.attributes?.screenBrightness?.takeIf { it in 0.05f..1.0f } ?: latestBrightness
                             lockedIntent = TouchGestureIntent.NONE
                             pendingSeekMs = null
                         },
@@ -1328,7 +1546,7 @@ private fun PlayerTabScreen(
                             val target = pendingSeekMs
                             if (lockedIntent == TouchGestureIntent.SEEK && target != null) {
                                 player.seekTo(target)
-                                currentMs = target
+                                onCurrentMsChanged(target)
                             }
                             lockedIntent = TouchGestureIntent.NONE
                             pendingSeekMs = null
@@ -1346,11 +1564,11 @@ private fun PlayerTabScreen(
                             }
                             when (lockedIntent) {
                                 TouchGestureIntent.SEEK -> {
-                                    val cap = durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                    val cap = latestDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                                     val deltaMs = (totalDx * 85f * playerPrefs.seekSensitivity).toLong()
                                     val target = (startPos + deltaMs).coerceIn(0L, cap)
                                     pendingSeekMs = target
-                                    hudText = "手势定位 ${SubtitleStudyEngine.formatMsToClock(target)}"
+                                    onHudTextChanged("手势定位 ${SubtitleStudyEngine.formatMsToClock(target)}")
                                 }
                                 TouchGestureIntent.BRIGHTNESS -> {
                                     when (playerPrefs.leftSwipeAction) {
@@ -1362,13 +1580,14 @@ private fun PlayerTabScreen(
                                                 lp.screenBrightness = next
                                                 win.attributes = lp
                                             }
-                                            hudText = "屏幕亮度 ${(next * 100).toInt()}%"
+                                            onHudTextChanged("屏幕亮度 ${(next * 100).toInt()}%")
                                         }
                                         SwipeGestureAction.VOLUME -> {
                                             val nextVol = (startVol - (totalDy / 3.5f).toInt()).coerceIn(0, playerPrefs.maxVolumePercent)
-                                            volumePercent = nextVol
+                                            val nextLast = if (nextVol > 0) nextVol else latestLastUnmutedVolume
+                                            onVolumeChanged(nextVol, nextLast)
                                             playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
-                                            hudText = "音量 $nextVol%"
+                                            onHudTextChanged("音量 $nextVol%")
                                         }
                                         SwipeGestureAction.DISABLED -> Unit
                                     }
@@ -1377,9 +1596,10 @@ private fun PlayerTabScreen(
                                     when (playerPrefs.rightSwipeAction) {
                                         SwipeGestureAction.VOLUME -> {
                                             val nextVol = (startVol - (totalDy / 3.5f).toInt()).coerceIn(0, playerPrefs.maxVolumePercent)
-                                            volumePercent = nextVol
+                                            val nextLast = if (nextVol > 0) nextVol else latestLastUnmutedVolume
+                                            onVolumeChanged(nextVol, nextLast)
                                             playerController.setSoftwareVolumePercent(nextVol, playerPrefs.maxVolumePercent)
-                                            hudText = if (nextVol > 100) "音量增益 $nextVol%" else "音量 $nextVol%"
+                                            onHudTextChanged(if (nextVol > 100) "音量增益 $nextVol%" else "音量 $nextVol%")
                                         }
                                         SwipeGestureAction.BRIGHTNESS -> {
                                             val next = (startBright - totalDy / 600f).coerceIn(0.05f, 1.0f)
@@ -1389,7 +1609,7 @@ private fun PlayerTabScreen(
                                                 lp.screenBrightness = next
                                                 win.attributes = lp
                                             }
-                                            hudText = "屏幕亮度 ${(next * 100).toInt()}%"
+                                            onHudTextChanged("屏幕亮度 ${(next * 100).toInt()}%")
                                         }
                                         SwipeGestureAction.DISABLED -> Unit
                                     }
@@ -1419,8 +1639,9 @@ private fun PlayerTabScreen(
             if (!isInPipMode) {
                 IconButton(
                     onClick = {
-                        screenLocked = !screenLocked
-                        hudText = if (screenLocked) "屏幕已防误触锁定（点击锁图标解锁）" else "屏幕已解锁"
+                        val nextLocked = !screenLocked
+                        onScreenLockedChanged(nextLocked)
+                        onHudTextChanged(if (nextLocked) "屏幕已防误触锁定（点击锁图标解锁）" else "屏幕已解锁")
                     },
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -1554,6 +1775,54 @@ private fun PlayerTabScreen(
                         style = TextStyle(fontFeatureSettings = "tnum"),
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
+                }
+            }
+
+            // Actionable Playback Error Overlay with Retry CTA
+            if (!playbackError.isNullOrBlank() && !isInPipMode) {
+                Card(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth(0.88f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, PinShotColors.Danger.copy(alpha = 0.7f)),
+                    colors = CardDefaults.cardColors(containerColor = PinShotColors.Card.copy(alpha = 0.96f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "无法播放当前媒体",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = PinShotColors.Danger
+                        )
+                        Text(
+                            text = playbackError,
+                            fontSize = 12.5.sp,
+                            color = PinShotColors.TextSecondary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onRetryPlayback,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("重试播放", fontSize = 12.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = onDismissPlaybackError,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("关闭", fontSize = 12.5.sp)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1728,13 +1997,13 @@ private fun PlayerTabScreen(
                 Slider(
                     value = shownMs.toFloat().coerceIn(0f, sliderMax),
                     onValueChange = {
-                        isScrubbing = true
+                        onScrubbingChanged(true)
                         scrubMs = it.toLong()
                     },
                     onValueChangeFinished = {
                         val target = scrubMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
-                        isScrubbing = false
-                        currentMs = target
+                        onScrubbingChanged(false)
+                        onCurrentMsChanged(target)
                         if (durationMs > 0L) player.seekTo(target)
                     },
                     valueRange = 0f..sliderMax,
@@ -1777,16 +2046,19 @@ private fun PlayerTabScreen(
                     Spacer(Modifier.weight(1f))
                     SmallActionPill("-1F") {
                         val t = playerController.stepFrame(-1)
-                        hudText = "逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                        onCurrentMsChanged(t)
+                        onHudTextChanged("逐帧 -1F (${SubtitleStudyEngine.formatMsToClock(t)})")
                     }
                     SmallActionPill("+1F") {
                         val t = playerController.stepFrame(1)
-                        hudText = "逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})"
+                        onCurrentMsChanged(t)
+                        onHudTextChanged("逐帧 +1F (${SubtitleStudyEngine.formatMsToClock(t)})")
                     }
                     SmallActionPill("${String.format(Locale.ROOT, "%.2f", speed)}×", active = speed != 1.0f) {
                         val next = if (speed >= 2.5f) 0.5f else speed + 0.25f
-                        speed = playerController.setPlaybackSpeed(next, playerPrefs.preservePitch)
-                        hudText = "倍速 ${String.format(Locale.ROOT, "%.2f", speed)}×"
+                        val applied = playerController.setPlaybackSpeed(next, playerPrefs.preservePitch)
+                        onSpeedChanged(applied)
+                        onHudTextChanged("倍速 ${String.format(Locale.ROOT, "%.2f", applied)}×")
                     }
                 }
 
@@ -1800,21 +2072,21 @@ private fun PlayerTabScreen(
                     SmallActionPill(playerPrefs.repeatMode.label, active = playerPrefs.repeatMode != MobileRepeatMode.OFF) {
                         val next = playerPrefs.repeatMode.next()
                         onUpdatePrefs(playerPrefs.copy(repeatMode = next))
-                        hudText = "循环模式：${next.label}"
+                        onHudTextChanged("循环模式：${next.label}")
                     }
                     SmallActionPill(playerPrefs.aspectMode.label) {
                         val next = playerPrefs.aspectMode.next()
                         onUpdatePrefs(playerPrefs.copy(aspectMode = next))
                         playerController.applyAspectMode(playerViewRef, next)
-                        hudText = "画面比例：${next.label}"
+                        onHudTextChanged("画面比例：${next.label}")
                     }
                     SmallActionPill(playerPrefs.orientationMode.label) {
                         val next = playerPrefs.orientationMode.next()
                         onUpdatePrefs(playerPrefs.copy(orientationMode = next))
-                        hudText = "屏幕方向：${next.label}"
+                        onHudTextChanged("屏幕方向：${next.label}")
                     }
                     SmallActionPill("画中画") {
-                        if (onEnterPip()) hudText = "已进入画中画" else hudText = "当前设备不支持画中画"
+                        onHudTextChanged(if (onEnterPip()) "已进入画中画" else "当前设备不支持画中画")
                     }
                     SmallActionPill(
                         when {
@@ -1826,26 +2098,28 @@ private fun PlayerTabScreen(
                     ) {
                         val cycle = listOf(0, 15, 30, 60, -1)
                         val next = cycle[(cycle.indexOf(playerPrefs.sleepTimerMinutes) + 1) % cycle.size]
-                        onUpdatePrefs(playerPrefs.copy(sleepTimerMinutes = next))
-                        hudText = when (next) {
-                            0 -> "睡眠定时已关闭"
-                            -1 -> "定时：播完本曲 / 本集后暂停"
-                            else -> "定时：$next 分钟后暂停"
-                        }
+                        onSetSleepTimerMinutes(next)
+                        onHudTextChanged(
+                            when (next) {
+                                0 -> "睡眠定时已关闭"
+                                -1 -> "定时：播完本曲 / 本集后暂停"
+                                else -> "定时：$next 分钟后暂停"
+                            }
+                        )
                     }
                     SmallActionPill(if (abLoop.startMs >= 0) "A已设" else "设A点", accentGold = abLoop.startMs >= 0) {
-                        abLoop = abLoop.copy(startMs = currentMs)
-                        hudText = "已设 A 点 ${SubtitleStudyEngine.formatMsToClock(currentMs)}"
+                        onAbLoopChanged(abLoop.copy(startMs = currentMs))
+                        onHudTextChanged("已设 A 点 ${SubtitleStudyEngine.formatMsToClock(currentMs)}")
                     }
                     SmallActionPill(if (abLoop.enabled) "停复读(${abLoop.repeatCount})" else "设B复读", accentGold = abLoop.enabled) {
                         if (abLoop.enabled) {
-                            abLoop = AbLoopState()
-                            hudText = "已关闭 A-B 复读"
+                            onAbLoopChanged(AbLoopState())
+                            onHudTextChanged("已关闭 A-B 复读")
                         } else {
                             val a = if (abLoop.startMs >= 0) abLoop.startMs else (currentMs - 4_000L).coerceAtLeast(0L)
                             val b = currentMs.coerceAtLeast(a + 500L)
-                            abLoop = abLoop.copy(enabled = true, startMs = a, endMs = b, repeatCount = 0)
-                            hudText = "A-B 精听复读已开启"
+                            onAbLoopChanged(abLoop.copy(enabled = true, startMs = a, endMs = b, repeatCount = 0))
+                            onHudTextChanged("A-B 精听复读已开启")
                         }
                     }
                     SmallActionPill("AI双语字幕") { onRunWhisper() }
@@ -1857,15 +2131,16 @@ private fun PlayerTabScreen(
                             onRequirePro("轻量画质增强为 Pro 专业版功能，请先解锁")
                         } else {
                             val values = VideoEnhancePreset.entries
-                            enhancePreset = values[(enhancePreset.ordinal + 1) % values.size]
-                            playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, enhancePreset)
-                            hudText = "画质模式：${enhancePreset.label}"
+                            val nextPreset = values[(enhancePreset.ordinal + 1) % values.size]
+                            onEnhancePresetChanged(nextPreset)
+                            playerController.applyVideoEnhanceEffect(playerViewRef?.videoSurfaceView, nextPreset)
+                            onHudTextChanged("画质模式：${nextPreset.label}")
                         }
                     }
                     SmallActionPill("EQ:${playerPrefs.eqPreset.label}") {
                         val next = playerPrefs.eqPreset.next()
                         onUpdatePrefs(playerPrefs.copy(eqPreset = next))
-                        hudText = "音效模式：${next.label}"
+                        onHudTextChanged("音效模式：${next.label}")
                     }
                     SmallActionPill(
                         when (subtitleMode) {
@@ -1875,11 +2150,12 @@ private fun PlayerTabScreen(
                         },
                         active = subtitleMode != "off"
                     ) {
-                        subtitleMode = when (subtitleMode) {
+                        val nextSub = when (subtitleMode) {
                             "bilingual" -> "primary"
                             "primary" -> "off"
                             else -> "bilingual"
                         }
+                        onSubtitleModeChanged(nextSub)
                     }
                 }
             }
@@ -2092,6 +2368,7 @@ private fun MediaSourcesTabScreen(
     var secret by remember { mutableStateOf("") }
     var tmdbApiKey by remember { mutableStateOf("") }
     var presetHint by remember { mutableStateOf(MediaSourceClient.PRESETS.first().hint) }
+    var pendingDeleteSource by remember { mutableStateOf<MediaSourceConfig?>(null) }
     val chipColors = FilterChipDefaults.filterChipColors(
         selectedContainerColor = PinShotColors.BrandSoft,
         selectedLabelColor = PinShotColors.BrandText,
@@ -2201,13 +2478,35 @@ private fun MediaSourcesTabScreen(
                             Text("刮削", fontSize = 12.sp)
                         }
                         Spacer(Modifier.width(6.dp))
-                        OutlinedButton(onClick = { onDeleteSource(src.id) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                        OutlinedButton(onClick = { pendingDeleteSource = src }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                             Text("删除", fontSize = 12.sp)
                         }
                     }
                 }
             }
         }
+    }
+
+    val sourceToDelete = pendingDeleteSource
+    if (sourceToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteSource = null },
+            title = { Text("确认删除媒体源") },
+            text = { Text("确定删除「${sourceToDelete.name}」吗？该媒体源的加密凭据及已刮削海报索引将被一并移除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteSource = null
+                    onDeleteSource(sourceToDelete.id)
+                }) {
+                    Text("确认删除", color = PinShotColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteSource = null }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 
@@ -2244,6 +2543,8 @@ private fun StudySettingsAndProTabScreen(
     var trModel by remember(translateModel) { mutableStateOf(translateModel) }
     var licenseInput by remember { mutableStateOf("") }
     var showShortcutGuide by remember { mutableStateOf(false) }
+    var pendingDeleteVocab by remember { mutableStateOf<VocabCardItem?>(null) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -2431,6 +2732,7 @@ private fun StudySettingsAndProTabScreen(
 
                 SettingSwitchRow("自动断点续播", playerPrefs.autoResume) { onUpdatePrefs(playerPrefs.copy(autoResume = it)) }
                 SettingSwitchRow("播完自动连播下一集/下一曲", playerPrefs.autoPlayNext) { onUpdatePrefs(playerPrefs.copy(autoPlayNext = it)) }
+                SettingSwitchRow("后台继续播放音频（切后台 / 锁屏不中断）", playerPrefs.backgroundAudioEnabled) { onUpdatePrefs(playerPrefs.copy(backgroundAudioEnabled = it)) }
                 SettingSwitchRow("变速不变调（精听人声自然）", playerPrefs.preservePitch) { onUpdatePrefs(playerPrefs.copy(preservePitch = it)) }
                 SettingSwitchRow("播放时保持屏幕常亮", playerPrefs.keepScreenOn) { onUpdatePrefs(playerPrefs.copy(keepScreenOn = it)) }
                 SettingSwitchRow("音频模式显示同步滚动歌词", playerPrefs.showSyncedLyricsInAudio) { onUpdatePrefs(playerPrefs.copy(showSyncedLyricsInAudio = it)) }
@@ -2475,7 +2777,7 @@ private fun StudySettingsAndProTabScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Subtitles, contentDescription = null, tint = PinShotColors.BrandText)
                     Spacer(Modifier.width(6.dp))
-                    Text("离线 Whisper 模型库 & 双语翻译配置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
+                    Text("本地离线语音转录模型 & 双语翻译配置", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = PinShotColors.TextPrimary)
                 }
 
                 WhisperAndEntitlementCore.WHISPER_MODELS.forEach { spec ->
@@ -2506,7 +2808,7 @@ private fun StudySettingsAndProTabScreen(
                     }
                 }
 
-                OutlinedTextField(value = whUrl, onValueChange = { whUrl = it }, label = { Text("局域网 PinShot PC / 本机 Whisper 服务地址") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                OutlinedTextField(value = whUrl, onValueChange = { whUrl = it }, label = { Text("局域网 PinShot PC / 本机离线语音转录服务地址") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(value = trUrl, onValueChange = { trUrl = it }, label = { Text("双语翻译 API (Ollama / OpenAI / DeepSeek)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(value = trModel, onValueChange = { trModel = it }, label = { Text("翻译模型名 (如 qwen2.5:7b)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(
@@ -2562,7 +2864,7 @@ private fun StudySettingsAndProTabScreen(
                                 }
                             }
                             Spacer(Modifier.width(8.dp))
-                            OutlinedButton(onClick = { onDeleteVocab(card.id) }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                            OutlinedButton(onClick = { pendingDeleteVocab = card }, shape = RoundedCornerShape(8.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
                                 Text("删除", fontSize = 11.sp)
                             }
                         }
@@ -2599,7 +2901,7 @@ private fun StudySettingsAndProTabScreen(
                     }
                 }
                 OutlinedButton(
-                    onClick = onClearAllLocalData,
+                    onClick = { showClearAllDialog = true },
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -2607,6 +2909,49 @@ private fun StudySettingsAndProTabScreen(
                 }
             }
         }
+    }
+
+    val vocabToDelete = pendingDeleteVocab
+    if (vocabToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteVocab = null },
+            title = { Text("确认删除生词卡片") },
+            text = { Text("确定从精听生词本中删除「${vocabToDelete.word}」吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteVocab = null
+                    onDeleteVocab(vocabToDelete.id)
+                }) {
+                    Text("确认删除", color = PinShotColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteVocab = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text("确认清除本机全部数据") },
+            text = { Text("此操作将永久删除已保存的云盘/NAS 凭据、海报墙索引、离线语音模型、生词本及播放偏好设置，且无法撤销。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showClearAllDialog = false
+                    onClearAllLocalData()
+                }) {
+                    Text("确认清除", color = PinShotColors.Danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 
@@ -2747,6 +3092,19 @@ private fun persistVocab(prefs: android.content.SharedPreferences, list: List<Vo
     }
     prefs.edit().putString("vocab_cards_json", arr.toString()).apply()
 }
+
+private data class StartupAppData(
+    val entitlement: EntitlementSnapshot,
+    val playerPrefs: MobilePlayerPreferences,
+    val sources: List<MediaSourceConfig>,
+    val vocabCards: List<VocabCardItem>,
+    val whisperBridgeUrl: String,
+    val telemetryOptOut: Boolean,
+    val translateEndpoint: String,
+    val translateApiKey: String,
+    val translateModel: String,
+    val installedModels: Set<String>
+)
 
 private fun loadSavedVocab(prefs: android.content.SharedPreferences): List<VocabCardItem> {
     val raw = prefs.getString("vocab_cards_json", "") ?: ""

@@ -1101,7 +1101,7 @@ export const FEATURE_TIER_MATRIX: FeatureTierSpec[] = [
   },
   {
     featureId: 'ai_subtitle_study',
-    label: '离线 Whisper 实时双语字幕、A-B 精听复读与划词查译生词本',
+    label: '本地离线 AI 语音实时双语字幕、A-B 精听复读与划词查译生词本',
     freeText: '—',
     proText: '完整支持（含 Anki 导出）',
     isFree: false,

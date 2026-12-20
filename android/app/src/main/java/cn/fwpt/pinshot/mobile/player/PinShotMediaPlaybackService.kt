@@ -18,7 +18,23 @@ import androidx.media3.session.MediaSessionService
  */
 @OptIn(UnstableApi::class)
 class PinShotMediaPlaybackService : MediaSessionService() {
+    companion object {
+        @Volatile
+        private var sharedPlayer: ExoPlayer? = null
+
+        fun attachSharedPlayer(player: ExoPlayer) {
+            sharedPlayer = player
+        }
+
+        fun detachSharedPlayer(player: ExoPlayer) {
+            if (sharedPlayer === player) {
+                sharedPlayer = null
+            }
+        }
+    }
+
     private var mediaSession: MediaSession? = null
+    private var ownsPlayer: Boolean = false
 
     private val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(
@@ -50,21 +66,29 @@ class PinShotMediaPlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        val renderersFactory = DefaultRenderersFactory(this)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-            .setEnableDecoderFallback(true)
+        val existing = sharedPlayer
+        val player = if (existing != null) {
+            ownsPlayer = false
+            existing
+        } else {
+            ownsPlayer = true
+            val renderersFactory = DefaultRenderersFactory(this)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                .setEnableDecoderFallback(true)
 
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-            .build()
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .build()
 
-        val player = ExoPlayer.Builder(this, renderersFactory)
-            .setAudioAttributes(audioAttrs, /* handleAudioFocus= */ true)
-            .setHandleAudioBecomingNoisy(true)
-            .build()
+            ExoPlayer.Builder(this, renderersFactory)
+                .setAudioAttributes(audioAttrs, /* handleAudioFocus= */ true)
+                .setHandleAudioBecomingNoisy(true)
+                .build()
+        }
 
         mediaSession = MediaSession.Builder(this, player)
+            .setId("pinshot_media_playback_service")
             .setCallback(sessionCallback)
             .build()
     }
@@ -75,7 +99,9 @@ class PinShotMediaPlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         mediaSession?.run {
-            player.release()
+            if (ownsPlayer) {
+                player.release()
+            }
             release()
             mediaSession = null
         }

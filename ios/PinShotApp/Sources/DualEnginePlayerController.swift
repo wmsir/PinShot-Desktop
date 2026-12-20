@@ -12,8 +12,14 @@ import MobileVLCKit
 #endif
 
 enum ActivePlaybackEngine: String {
-    case avPlayer = "AVPlayer 硬件解码"
-    case vlcKit = "VLCKit 全格式解码"
+    case avPlayer = "系统硬件解码"
+    case vlcKit = "全格式增强解码"
+}
+
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var currentMs: Int64 = 0
+    @Published var durationMs: Int64 = 1
 }
 
 enum IosVideoEnhanceMode: String, CaseIterable {
@@ -31,27 +37,37 @@ enum IosVideoEnhanceMode: String, CaseIterable {
 @MainActor
 final class DualEnginePlayerController: NSObject, ObservableObject {
     @Published var isPlaying: Bool = false
-    @Published var currentMs: Int64 = 0
-    @Published var durationMs: Int64 = 1
     @Published var playbackSpeed: Double = 1.0
     @Published var volumePercent: Int = 100
     @Published var activeEngine: ActivePlaybackEngine = .avPlayer
     @Published var activeItem: MediaPosterItem?
     @Published var registeredFontName: String = ""
+    @Published var playbackError: String? = nil
+
+    // High-frequency timeline clock separated so VideoSurfaceRepresentable does not re-run updateUIView at 4Hz
+    let clock = PlaybackClock()
+    var currentMs: Int64 { clock.currentMs }
+    var durationMs: Int64 { clock.durationMs }
 
     let avPlayer = AVPlayer()
     let avPlayerLayer = AVPlayerLayer()
     private var pipController: AVPictureInPictureController?
     private let speechSynthesizer = AVSpeechSynthesizer()
     private var avTimeObserver: Any?
+    private var avItemStatusObserver: NSKeyValueObservation?
     private var vlcTimer: Timer?
     private var activeSecurityScopedURL: URL?
+    private var lastSecurityScopedURL: URL?
+    private var lastAspect: VideoAspectMode = .fit
+    private var lastSmbUsername: String = ""
+    private var lastSmbPassword: String = ""
     private var audioSessionConfigured = false
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
     private var lastPublishedDurationMs: Int64 = 0
     var onTrackEnded: (() -> Void)?
     var onRemoteNext: (() -> Void)?
     var onRemotePrev: (() -> Void)?
+    var onPlaybackTick: ((Int64, Int64) -> Void)?
 
     #if canImport(MobileVLCKit)
     let vlcPlayer = VLCMediaPlayer()
@@ -73,6 +89,12 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(handleAvItemFailed(_:)),
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(handleAudioInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
             object: nil
@@ -87,6 +109,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     }
 
     deinit {
+        avItemStatusObserver?.invalidate()
         vlcTimer?.invalidate()
         if let obs = avTimeObserver {
             avPlayer.removeTimeObserver(obs)
@@ -158,6 +181,20 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         }
     }
 
+    @objc private func handleAvItemFailed(_ note: Notification) {
+        let failedId = (note.object as? AnyObject).map(ObjectIdentifier.init)
+        let errMsg = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            ?? "媒体播放中断，请检查网络连接或片源地址"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let currentId = self.avPlayer.currentItem.map(ObjectIdentifier.init)
+            guard failedId == nil || failedId == currentId else { return }
+            self.isPlaying = false
+            self.playbackError = "播放失败：\(errMsg)"
+            self.updateNowPlayingInfo()
+        }
+    }
+
     @objc private func handleAudioInterruption(_ note: Notification) {
         guard let info = note.userInfo,
               let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -188,13 +225,13 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
                 let cur = CMTimeGetSeconds(time)
                 if cur.isFinite && cur >= 0 {
                     let ms = Int64(cur * 1000.0)
-                    if self.currentMs != ms { self.currentMs = ms }
+                    if self.clock.currentMs != ms { self.clock.currentMs = ms }
                 }
                 let dur = CMTimeGetSeconds(self.avPlayer.currentItem?.duration ?? .zero)
                 if dur.isFinite && dur > 0 {
                     let durMs = Int64(dur * 1000.0)
-                    if self.durationMs != durMs {
-                        self.durationMs = durMs
+                    if self.clock.durationMs != durMs {
+                        self.clock.durationMs = durMs
                         if self.lastPublishedDurationMs != durMs {
                             self.lastPublishedDurationMs = durMs
                             self.updateNowPlayingInfo()
@@ -204,8 +241,12 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
                 let playing = self.avPlayer.rate > 0
                 if self.isPlaying != playing {
                     self.isPlaying = playing
+                    if playing && self.playbackError != nil {
+                        self.playbackError = nil
+                    }
                     self.updateNowPlayingInfo()
                 }
+                self.onPlaybackTick?(self.clock.currentMs, self.clock.durationMs)
             }
         }
     }
@@ -231,11 +272,18 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             return
         }
         #if canImport(MobileVLCKit)
+        if vlcPlayer.state == .error {
+            isPlaying = false
+            playbackError = "播放失败：无法解码或连接当前媒体流，请检查地址、网络或认证凭据"
+            stopVlcTimer()
+            updateNowPlayingInfo()
+            return
+        }
         let cur = Int64(vlcPlayer.time.intValue)
         let dur = Int64(vlcPlayer.media?.length.intValue ?? 0)
-        if cur >= 0 && currentMs != cur { currentMs = cur }
-        if dur > 0 && durationMs != dur {
-            durationMs = dur
+        if cur >= 0 && clock.currentMs != cur { clock.currentMs = cur }
+        if dur > 0 && clock.durationMs != dur {
+            clock.durationMs = dur
             if lastPublishedDurationMs != dur {
                 lastPublishedDurationMs = dur
                 updateNowPlayingInfo()
@@ -244,12 +292,16 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         let playing = vlcPlayer.isPlaying
         if isPlaying != playing {
             isPlaying = playing
+            if playing && playbackError != nil {
+                playbackError = nil
+            }
             updateNowPlayingInfo()
             if !playing && cur > 0 && dur > 0 && cur >= dur - 600 {
                 stopVlcTimer()
                 onTrackEnded?()
             }
         }
+        onPlaybackTick?(clock.currentMs, clock.durationMs)
         #endif
     }
 
@@ -260,29 +312,72 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         }
         let info: [String: Any] = [
             MPMediaItemPropertyTitle: item.title,
-            MPMediaItemPropertyArtist: "瞬贴 PinShot",
+            MPMediaItemPropertyArtist: "品图 PinShot",
             MPMediaItemPropertyAlbumTitle: item.extensionName.uppercased(),
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(currentMs) / 1000.0,
-            MPMediaItemPropertyPlaybackDuration: Double(max(1, durationMs)) / 1000.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(clock.currentMs) / 1000.0,
+            MPMediaItemPropertyPlaybackDuration: Double(max(1, clock.durationMs)) / 1000.0,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? playbackSpeed : 0.0
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    func playItem(_ item: MediaPosterItem, securityScopedURL: URL? = nil, startMs: Int64 = 0, aspect: VideoAspectMode = .fit) {
+    private static func sanitizeHeaderToken(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func dismissError() {
+        playbackError = nil
+    }
+
+    func retryLastItem() {
+        guard let item = activeItem else { return }
+        let resumeAt = clock.currentMs
+        let scoped = lastSecurityScopedURL
+        let aspect = lastAspect
+        let user = lastSmbUsername
+        let pass = lastSmbPassword
+        playItem(
+            item,
+            securityScopedURL: scoped,
+            startMs: resumeAt,
+            aspect: aspect,
+            smbUsername: user,
+            smbPassword: pass
+        )
+    }
+
+    func playItem(
+        _ item: MediaPosterItem,
+        securityScopedURL: URL? = nil,
+        startMs: Int64 = 0,
+        aspect: VideoAspectMode = .fit,
+        smbUsername: String = "",
+        smbPassword: String = ""
+    ) {
         stopAll()
         if let scoped = securityScopedURL, scoped.startAccessingSecurityScopedResource() {
             activeSecurityScopedURL = scoped
         }
+        lastSecurityScopedURL = securityScopedURL
+        lastAspect = aspect
+        lastSmbUsername = smbUsername
+        lastSmbPassword = smbPassword
         ensureAudioSessionActive()
         activeItem = item
-        currentMs = max(0, startMs)
-        durationMs = 1
+        playbackError = nil
+        clock.currentMs = max(0, startMs)
+        clock.durationMs = 1
         lastPublishedDurationMs = 0
         applyAspect(aspect)
 
         let url: URL? = item.playURL.hasPrefix("/") ? URL(fileURLWithPath: item.playURL) : URL(string: item.playURL)
-        guard let mediaURL = url else { return }
+        guard let mediaURL = url else {
+            playbackError = "播放失败：媒体地址格式无效"
+            isPlaying = false
+            return
+        }
 
         #if canImport(MobileVLCKit)
         let shouldUseVlc = MediaFormatCatalog.prefersVlcEngine(item.fileName) || MediaFormatCatalog.prefersVlcEngine(item.playURL)
@@ -290,12 +385,48 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         let shouldUseVlc = false
         #endif
 
+        let cleanAuth = Self.sanitizeHeaderToken(item.authHeader)
+        let cleanSmbUser = Self.sanitizeHeaderToken(smbUsername)
+        let cleanSmbPass = Self.sanitizeHeaderToken(smbPassword)
+
         if shouldUseVlc {
             #if canImport(MobileVLCKit)
             activeEngine = .vlcKit
             let media = VLCMedia(url: mediaURL)
-            if !item.authHeader.isEmpty {
-                media.addOption(":http-user-agent=PinShot-iOS/1.12.4")
+            media.addOption(":http-user-agent=PinShot-iOS/1.12.4")
+            let scheme = mediaURL.scheme?.lowercased() ?? ""
+            if scheme == "smb" || item.sourceKind == .smb {
+                if !cleanSmbUser.isEmpty {
+                    media.addOption(":smb-user=\(cleanSmbUser)")
+                }
+                if !cleanSmbPass.isEmpty {
+                    media.addOption(":smb-pwd=\(cleanSmbPass)")
+                }
+            }
+            if !cleanAuth.isEmpty {
+                if cleanAuth.lowercased().hasPrefix("x-emby-token:") {
+                    let token = String(cleanAuth.dropFirst("x-emby-token:".count)).trimmingCharacters(in: .whitespaces)
+                    if !token.isEmpty {
+                        media.addOption(":http-header=X-Emby-Token: \(token)")
+                    }
+                } else {
+                    media.addOption(":http-header=Authorization: \(cleanAuth)")
+                    if cleanAuth.lowercased().hasPrefix("basic ") {
+                        let b64 = String(cleanAuth.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                        if let rawData = Data(base64Encoded: b64),
+                           let decoded = String(data: rawData, encoding: .utf8),
+                           let sep = decoded.firstIndex(of: ":") {
+                            let httpUser = Self.sanitizeHeaderToken(String(decoded[..<sep]))
+                            let httpPwd = Self.sanitizeHeaderToken(String(decoded[decoded.index(after: sep)...]))
+                            if !httpUser.isEmpty {
+                                media.addOption(":http-user=\(httpUser)")
+                            }
+                            if !httpPwd.isEmpty {
+                                media.addOption(":http-pwd=\(httpPwd)")
+                            }
+                        }
+                    }
+                }
             }
             vlcPlayer.media = media
             vlcPlayer.play()
@@ -309,10 +440,6 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         } else {
             activeEngine = .avPlayer
             var headers: [String: String] = [:]
-            let cleanAuth = item.authHeader
-                .replacingOccurrences(of: "\r", with: "")
-                .replacingOccurrences(of: "\n", with: "")
-                .trimmingCharacters(in: .whitespaces)
             if !cleanAuth.isEmpty {
                 if cleanAuth.lowercased().hasPrefix("x-emby-token:") {
                     let token = String(cleanAuth.dropFirst("x-emby-token:".count)).trimmingCharacters(in: .whitespaces)
@@ -323,6 +450,18 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
             }
             let asset = AVURLAsset(url: mediaURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let playerItem = AVPlayerItem(asset: asset)
+            avItemStatusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+                guard observedItem.status == .failed else { return }
+                let failedId = ObjectIdentifier(observedItem)
+                let message = observedItem.error?.localizedDescription ?? "媒体加载失败，请检查文件格式或网络连接"
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.avPlayer.currentItem.map(ObjectIdentifier.init) == failedId else { return }
+                    self.isPlaying = false
+                    self.playbackError = "播放失败：\(message)"
+                    self.updateNowPlayingInfo()
+                }
+            }
             avPlayer.replaceCurrentItem(with: playerItem)
             if startMs > 0 {
                 avPlayer.seek(to: CMTime(value: startMs, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -334,6 +473,8 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     }
 
     func stopAll() {
+        avItemStatusObserver?.invalidate()
+        avItemStatusObserver = nil
         stopVlcTimer()
         avPlayer.pause()
         avPlayer.replaceCurrentItem(with: nil)
@@ -342,10 +483,12 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
         #endif
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
         activeSecurityScopedURL = nil
+        lastSecurityScopedURL = nil
         activeItem = nil
+        playbackError = nil
         isPlaying = false
-        currentMs = 0
-        durationMs = 1
+        clock.currentMs = 0
+        clock.durationMs = 1
         lastPublishedDurationMs = 0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
@@ -385,9 +528,9 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
     }
 
     func seek(toMs targetMs: Int64) {
-        let upper = max(0, durationMs)
+        let upper = max(0, clock.durationMs)
         let clamped = upper > 1 ? max(0, min(upper, targetMs)) : max(0, targetMs)
-        currentMs = clamped
+        clock.currentMs = clamped
         switch activeEngine {
         case .avPlayer:
             avPlayer.seek(to: CMTime(value: clamped, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
@@ -401,7 +544,7 @@ final class DualEnginePlayerController: NSObject, ObservableObject {
 
     func stepFrame(delta: Int) -> Int64 {
         pause()
-        let next = SubtitleStudyEngine.stepFrameMs(currentMs: currentMs, durationMs: max(1, durationMs), fps: 24.0, deltaFrames: delta)
+        let next = SubtitleStudyEngine.stepFrameMs(currentMs: clock.currentMs, durationMs: max(1, clock.durationMs), fps: 24.0, deltaFrames: delta)
         seek(toMs: next)
         return next
     }

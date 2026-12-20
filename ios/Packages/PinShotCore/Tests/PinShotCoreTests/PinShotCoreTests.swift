@@ -51,6 +51,13 @@ final class PinShotCoreTests: XCTestCase {
 
         XCTAssertEqual(MediaSourceScraper.normalizeSmbURL("\\\\192.168.1.10\\Media"), "smb://192.168.1.10/Media/")
         XCTAssertEqual(MediaSourceScraper.normalizeSmbURL("smb://host/share/../../etc"), "")
+        let smbDirect = MediaSourceScraper.buildSmbTarget(endpoint: "smb://192.168.1.10/Media", rootPath: "/Movies/Arrival.2016.mkv")
+        XCTAssertEqual(smbDirect?.isDirectMedia, true)
+        XCTAssertEqual(smbDirect?.url, "smb://192.168.1.10/Media/Movies/Arrival.2016.mkv")
+        XCTAssertEqual(smbDirect?.fileName, "Arrival.2016.mkv")
+        let smbDir = MediaSourceScraper.buildSmbTarget(endpoint: "smb://192.168.1.10/Media", rootPath: "/Movies")
+        XCTAssertEqual(smbDir?.isDirectMedia, false)
+        XCTAssertNil(MediaSourceScraper.buildSmbTarget(endpoint: "smb://192.168.1.10/Media", rootPath: "../secret.mkv"))
 
         let xml = """
         <?xml version="1.0"?><D:multistatus xmlns:D="DAV:">

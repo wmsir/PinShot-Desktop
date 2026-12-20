@@ -109,6 +109,8 @@
   let deviceRequestCode = $state('');
   let loadingDeviceCode = $state(false);
   let copyFeedback = $state('');
+  let confirmUnbindKey = $state<string | null>(null);
+  let confirmDeactivateSelf = $state(false);
   let showDoubleBillingModal = $state(false);
   let pendingPlanForUpgrade = $state<CommercialPlanSpec | null>(null);
   let loginModalOpen = $state(false);
@@ -167,6 +169,13 @@
   );
   const yearlyPlan = $derived(
     COMMERCIAL_PLANS.find((p) => p.id === 'pro_yearly') ?? COMMERCIAL_PLANS[1] ?? COMMERCIAL_PLANS[0]
+  );
+  const yearlyPriceShort = $derived(yearlyPlan.priceLabel.replace(/\s*\/\s*年$/, '').trim());
+  const lifetimeSavingsYuan = $derived(
+    Math.max(
+      0,
+      Math.round((yearlyPlan.priceFen * AUTO_UPGRADE_LIFETIME_YEARS - lifetimePlan.priceFen) / 100)
+    )
   );
   const upgradeThreshold = $derived(
     Math.max(1, entitlement.autoUpgradeThresholdYears || AUTO_UPGRADE_LIFETIME_YEARS)
@@ -451,6 +460,11 @@
         return;
       }
       closeCheckoutModal();
+      return;
+    }
+    if (confirmUnbindKey !== null || confirmDeactivateSelf) {
+      confirmUnbindKey = null;
+      confirmDeactivateSelf = false;
     }
   }
 </script>
@@ -763,18 +777,44 @@
                         </div>
                       </div>
                       {#if onUnbindDevice}
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-secondary"
-                          disabled={syncingAccount || lic.remainingUnbinds30d <= 0}
-                          title={lic.remainingUnbinds30d <= 0
-                            ? '30 天内换机解绑次数已达上限（2 次），请稍后再试或联系客服'
-                            : '远程解绑此电脑并释放名额'}
-                          aria-label={`远程解绑设备 ${dev.deviceLabel || dev.deviceIdMasked}`}
-                          onclick={() => onUnbindDevice(lic.licenseId, dev.deviceIdHash)}
-                        >
-                          远程解绑
-                        </button>
+                        {@const unbindKey = `${lic.licenseId}:${dev.deviceIdHash}`}
+                        {#if confirmUnbindKey === unbindKey}
+                          <div class="inline-confirm-group">
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-danger"
+                              disabled={syncingAccount || lic.remainingUnbinds30d <= 0}
+                              aria-label={`确认远程解绑设备 ${dev.deviceLabel || dev.deviceIdMasked}`}
+                              onclick={() => {
+                                confirmUnbindKey = null;
+                                onUnbindDevice(lic.licenseId, dev.deviceIdHash);
+                              }}
+                            >
+                              确认解绑
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm btn-secondary"
+                              aria-label="取消远程解绑"
+                              onclick={() => (confirmUnbindKey = null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        {:else}
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-secondary"
+                            disabled={syncingAccount || lic.remainingUnbinds30d <= 0}
+                            title={lic.remainingUnbinds30d <= 0
+                              ? '30 天内换机解绑次数已达上限（2 次），请稍后再试或联系客服'
+                              : '远程解绑此电脑并释放名额'}
+                            aria-label={`远程解绑设备 ${dev.deviceLabel || dev.deviceIdMasked}`}
+                            onclick={() => (confirmUnbindKey = unbindKey)}
+                          >
+                            远程解绑
+                          </button>
+                        {/if}
                       {/if}
                     </div>
                   {/each}
@@ -797,7 +837,9 @@
             <Icon name="crown" size={11} />
             推荐 · 最划算
           </span>
-          <span class="plan-tag">比连买 3 年立省 ¥3</span>
+          {#if lifetimeSavingsYuan > 0}
+            <span class="plan-tag">比连买 {AUTO_UPGRADE_LIFETIME_YEARS} 年立省 ¥{lifetimeSavingsYuan}</span>
+          {/if}
         </div>
         <h3>{lifetimePlan.name}</h3>
         <p class="plan-desc">{lifetimePlan.desc}</p>
@@ -827,11 +869,11 @@
         <button
           type="button"
           class="btn btn-primary plan-cta"
-          aria-label="免登录立即买断永久版 30 元并自动解锁"
+          aria-label={`免登录立即买断永久版 ${lifetimePlan.priceLabel} 并自动解锁`}
           onclick={() => triggerBuyPlan(lifetimePlan)}
         >
           <Icon name="zap" size={14} />
-          立即买断 ¥30（免登录扫码解锁）
+          立即买断 {lifetimePlan.priceLabel}（免登录扫码解锁）
         </button>
         <button
           type="button"
@@ -865,11 +907,11 @@
       </div>
 
       <div class="yearly-ladder">
-        <span>第 1 年 ¥11</span>
+        <span>第 1 年 {yearlyPriceShort}</span>
         <Icon name="chevron-right" size={12} />
-        <span>第 2 年 ¥11</span>
+        <span>第 2 年 {yearlyPriceShort}</span>
         <Icon name="chevron-right" size={12} />
-        <strong class="ladder-goal">第 3 年即刻自动永久</strong>
+        <strong class="ladder-goal">第 {AUTO_UPGRADE_LIFETIME_YEARS} 年即刻自动永久</strong>
       </div>
 
       <ul class="plan-features">
@@ -891,10 +933,10 @@
         <button
           type="button"
           class="btn btn-soft plan-cta"
-          aria-label="免登录立即购买按年订阅版 11 元每年"
+          aria-label={`免登录立即购买按年订阅版 ${yearlyPlan.priceLabel}`}
           onclick={() => triggerBuyPlan(yearlyPlan)}
         >
-          立即购买 ¥11 / 年（免登录）
+          立即购买 {yearlyPlan.priceLabel}（免登录）
         </button>
         <button
           type="button"
@@ -945,15 +987,39 @@
           {activating ? '激活中…' : '立即激活'}
         </button>
         {#if entitlement.isPro && entitlement.tier !== 'pro_trial'}
-          <button
-            type="button"
-            class="btn btn-danger"
-            disabled={activating}
-            aria-label="解绑当前电脑授权以便转移到新电脑"
-            onclick={onDeactivateLicense}
-          >
-            解绑当前电脑
-          </button>
+          {#if confirmDeactivateSelf}
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={activating}
+              aria-label="确认解绑当前电脑授权"
+              onclick={() => {
+                confirmDeactivateSelf = false;
+                onDeactivateLicense();
+              }}
+            >
+              确认解绑本机
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={activating}
+              aria-label="取消解绑当前电脑"
+              onclick={() => (confirmDeactivateSelf = false)}
+            >
+              取消
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn btn-danger"
+              disabled={activating}
+              aria-label="解绑当前电脑授权以便转移到新电脑"
+              onclick={() => (confirmDeactivateSelf = true)}
+            >
+              解绑当前电脑
+            </button>
+          {/if}
         {/if}
       </div>
 
@@ -1813,6 +1879,13 @@
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
     flex-wrap: wrap;
+  }
+
+  .inline-confirm-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .dev-main {
