@@ -46,8 +46,10 @@ import {
   type CornerToastPayload,
   type DisplayTargetInfo,
   type EntitlementStatus,
+  createDefaultFfmpegDownloadGuide,
   type FeatureTierSpec,
   type FfmpegDetectedCandidate,
+  type FfmpegDownloadGuide,
   type FfmpegPluginStatus,
   type FwptAccountProfile,
   type FwptFeedbackInput,
@@ -1001,9 +1003,27 @@ export async function getFfmpegPluginStatus(): Promise<FfmpegPluginStatus> {
       capabilities: [],
       detectedSystemCandidates: [],
       sourceKind: 'none',
+      meetsMinVersion: true,
+      minVersionRequired: '5.0',
     };
   }
   return invoke<FfmpegPluginStatus>('get_ffmpeg_plugin_status');
+}
+
+export async function getFfmpegDownloadGuide(): Promise<FfmpegDownloadGuide> {
+  if (!isTauriRuntime()) {
+    return createDefaultFfmpegDownloadGuide();
+  }
+  return invoke<FfmpegDownloadGuide>('get_ffmpeg_download_guide');
+}
+
+export async function downloadOfficialFfmpeg(): Promise<FfmpegPluginStatus> {
+  return invoke<FfmpegPluginStatus>('download_official_ffmpeg');
+}
+
+export async function cancelFfmpegDownload(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('cancel_ffmpeg_download');
 }
 
 export async function installFfmpegPlugin(

@@ -712,6 +712,8 @@ pub struct FfmpegPluginStatus {
     pub capabilities: Vec<String>,
     pub detected_system_candidates: Vec<FfmpegDetectedCandidate>,
     pub source_kind: String, // "none" | "plugin" | "system"
+    pub meets_min_version: bool,
+    pub min_version_required: String,
 }
 
 impl Default for FfmpegPluginStatus {
@@ -725,6 +727,58 @@ impl Default for FfmpegPluginStatus {
             capabilities: Vec::new(),
             detected_system_candidates: Vec::new(),
             source_kind: "none".to_string(),
+            meets_min_version: true,
+            min_version_required: "5.0".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FfmpegDownloadGuide {
+    pub official_site_url: String,
+    pub platform_builds_url: String,
+    pub platform_label: String,
+    pub min_version: String,
+    pub recommended_version: String,
+    pub auto_download_supported: bool,
+    pub estimated_size_label: String,
+    pub manual_hint: String,
+}
+
+impl Default for FfmpegDownloadGuide {
+    fn default() -> Self {
+        Self {
+            official_site_url: "https://ffmpeg.org/download.html".to_string(),
+            platform_builds_url: "https://ffmpeg.org/download.html".to_string(),
+            platform_label: String::new(),
+            min_version: "5.0".to_string(),
+            recommended_version: "7.0+".to_string(),
+            auto_download_supported: true,
+            estimated_size_label: String::new(),
+            manual_hint: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FfmpegDownloadProgress {
+    pub stage: String, // "checksum" | "downloading" | "verifying" | "extracting" | "done"
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub message: String,
+}
+
+impl Default for FfmpegDownloadProgress {
+    fn default() -> Self {
+        Self {
+            stage: "downloading".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percent: 0.0,
+            message: String::new(),
         }
     }
 }

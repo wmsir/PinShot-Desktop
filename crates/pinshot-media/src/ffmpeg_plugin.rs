@@ -1,16 +1,193 @@
 use crate::native_engine::{MediaError, MediaResult};
-use pinshot_core::types::{FfmpegDetectedCandidate, FfmpegPluginStatus, VideoTranscodeProfile};
+use pinshot_core::types::{
+    FfmpegDetectedCandidate, FfmpegDownloadGuide, FfmpegPluginStatus, VideoTranscodeProfile,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+pub const FFMPEG_MIN_MAJOR_VERSION: u32 = 5;
+pub const FFMPEG_MIN_VERSION_LABEL: &str = "5.0";
+pub const FFMPEG_RECOMMENDED_VERSION_LABEL: &str = "7.0+";
+pub const FFMPEG_OFFICIAL_SITE_URL: &str = "https://ffmpeg.org/download.html";
+const MAX_FFMPEG_EXTRACTED_BINARY_BYTES: u64 = 260 * 1024 * 1024;
+const MAX_FFMPEG_ARCHIVE_BYTES: u64 = 220 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfficialFfmpegDownloadPlan {
+    pub guide: FfmpegDownloadGuide,
+    pub primary_zip_url: String,
+    pub primary_sha256_url: Option<String>,
+    pub ffprobe_zip_url: Option<String>,
+    pub max_archive_bytes: u64,
+}
+
+/// Returns the official FFmpeg download metadata & verified static-build archive URL(s)
+/// for the current operating system and CPU architecture.
+pub fn current_official_ffmpeg_download_plan() -> OfficialFfmpegDownloadPlan {
+    #[cfg(target_os = "windows")]
+    {
+        OfficialFfmpegDownloadPlan {
+            guide: FfmpegDownloadGuide {
+                official_site_url: FFMPEG_OFFICIAL_SITE_URL.to_string(),
+                platform_builds_url: "https://www.gyan.dev/ffmpeg/builds/".to_string(),
+                platform_label: "Windows 64 位（ffmpeg.org 官方推荐发布包 · 含 ffmpeg 与 ffprobe）"
+                    .to_string(),
+                min_version: FFMPEG_MIN_VERSION_LABEL.to_string(),
+                recommended_version: FFMPEG_RECOMMENDED_VERSION_LABEL.to_string(),
+                auto_download_supported: true,
+                estimated_size_label: "约 100–120 MB".to_string(),
+                manual_hint: "访问官网或 Windows 推荐发布页下载 ffmpeg-release-essentials.zip 并解压，再点击「指定 ffmpeg 路径」选择 bin/ffmpeg.exe（同目录 ffprobe.exe 自动联动）。".to_string(),
+            },
+            primary_zip_url: "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+                .to_string(),
+            primary_sha256_url: Some(
+                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip.sha256"
+                    .to_string(),
+            ),
+            ffprobe_zip_url: None,
+            max_archive_bytes: MAX_FFMPEG_ARCHIVE_BYTES,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let arch_slug = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let arch_label = if cfg!(target_arch = "aarch64") {
+            "macOS Apple Silicon (arm64)"
+        } else {
+            "macOS Intel (x64)"
+        };
+        OfficialFfmpegDownloadPlan {
+            guide: FfmpegDownloadGuide {
+                official_site_url: FFMPEG_OFFICIAL_SITE_URL.to_string(),
+                platform_builds_url: "https://ffmpeg.martin-riedl.de/".to_string(),
+                platform_label: format!("{arch_label}（官方正式版静态包 · 含 ffmpeg 与 ffprobe）"),
+                min_version: FFMPEG_MIN_VERSION_LABEL.to_string(),
+                recommended_version: FFMPEG_RECOMMENDED_VERSION_LABEL.to_string(),
+                auto_download_supported: true,
+                estimated_size_label: "约 55–65 MB".to_string(),
+                manual_hint: "可一键下载安装，或在终端运行 brew install ffmpeg 后点击「自动检测本机 FFmpeg」。".to_string(),
+            },
+            primary_zip_url: format!(
+                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/{arch_slug}/release/ffmpeg.zip"
+            ),
+            primary_sha256_url: None,
+            ffprobe_zip_url: Some(format!(
+                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/{arch_slug}/release/ffprobe.zip"
+            )),
+            max_archive_bytes: MAX_FFMPEG_ARCHIVE_BYTES,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let arch_slug = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        OfficialFfmpegDownloadPlan {
+            guide: FfmpegDownloadGuide {
+                official_site_url: FFMPEG_OFFICIAL_SITE_URL.to_string(),
+                platform_builds_url: "https://ffmpeg.martin-riedl.de/".to_string(),
+                platform_label: format!("Linux ({arch_slug} · 官方正式版静态包 · 含 ffmpeg 与 ffprobe)"),
+                min_version: FFMPEG_MIN_VERSION_LABEL.to_string(),
+                recommended_version: FFMPEG_RECOMMENDED_VERSION_LABEL.to_string(),
+                auto_download_supported: true,
+                estimated_size_label: "约 55–65 MB".to_string(),
+                manual_hint: "可一键下载安装，或通过系统包管理器安装（如 sudo apt install ffmpeg）后点击「自动检测本机 FFmpeg」。".to_string(),
+            },
+            primary_zip_url: format!(
+                "https://ffmpeg.martin-riedl.de/redirect/latest/linux/{arch_slug}/release/ffmpeg.zip"
+            ),
+            primary_sha256_url: None,
+            ffprobe_zip_url: Some(format!(
+                "https://ffmpeg.martin-riedl.de/redirect/latest/linux/{arch_slug}/release/ffprobe.zip"
+            )),
+            max_archive_bytes: MAX_FFMPEG_ARCHIVE_BYTES,
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        OfficialFfmpegDownloadPlan {
+            guide: FfmpegDownloadGuide {
+                official_site_url: FFMPEG_OFFICIAL_SITE_URL.to_string(),
+                platform_builds_url: FFMPEG_OFFICIAL_SITE_URL.to_string(),
+                platform_label: std::env::consts::OS.to_string(),
+                min_version: FFMPEG_MIN_VERSION_LABEL.to_string(),
+                recommended_version: FFMPEG_RECOMMENDED_VERSION_LABEL.to_string(),
+                auto_download_supported: false,
+                estimated_size_label: String::new(),
+                manual_hint: "请前往 ffmpeg.org 官网下载对应平台的 FFmpeg 5.0 及以上正式版后手动指定路径。".to_string(),
+            },
+            primary_zip_url: String::new(),
+            primary_sha256_url: None,
+            ffprobe_zip_url: None,
+            max_archive_bytes: MAX_FFMPEG_ARCHIVE_BYTES,
+        }
+    }
+}
+
+/// Parses a 64-character hex SHA-256 digest from checksum files (e.g. `<hex>` or `<hex>  file.zip`).
+pub fn parse_sha256_text(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        let cleaned = token.trim().to_ascii_lowercase();
+        if cleaned.len() == 64 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+/// Parses `(major, minor)` from an `ffmpeg -version` banner line (e.g. `ffmpeg version 7.1`,
+/// `ffmpeg version n6.1.1-3ubuntu5`, `ffmpeg version 9.1-essentials_build-www.gyan.dev`).
+pub fn parse_ffmpeg_semver(version_line: &str) -> Option<(u32, u32)> {
+    let trimmed = version_line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower.strip_prefix("ffmpeg version")?.trim_start();
+    let token = rest.split_whitespace().next()?;
+    let stripped = token.strip_prefix('n').or_else(|| token.strip_prefix('v')).unwrap_or(token);
+    // Ignore git master snapshots like `N-117234-g...` or date snapshots `2025-10-01-...`
+    if stripped.contains('-') {
+        let before_dash = stripped.split('-').next().unwrap_or("");
+        if !before_dash.contains('.') {
+            return None;
+        }
+    }
+    let mut parts = stripped.split('.');
+    let major_str: String = parts.next()?.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let minor_str: String = parts.next()?.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if major_str.is_empty() || minor_str.is_empty() {
+        return None;
+    }
+    let major = major_str.parse::<u32>().ok()?;
+    let minor = minor_str.parse::<u32>().ok()?;
+    // Guard against date-like 4-digit years mistakenly parsed as major
+    if major >= 2000 {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// Returns `true` when the FFmpeg version meets or exceeds `FFMPEG_MIN_MAJOR_VERSION` (5.0),
+/// or is a modern git/date snapshot build where no older semver is indicated.
+pub fn is_ffmpeg_version_sufficient(version_line: &str) -> bool {
+    match parse_ffmpeg_semver(version_line) {
+        Some((major, _minor)) => major >= FFMPEG_MIN_MAJOR_VERSION,
+        None => true,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedSha256Entry {
@@ -299,6 +476,17 @@ impl FfmpegPluginManager {
         }
     }
 
+    pub fn ffprobe_binary_path(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            self.plugin_dir.join("ffprobe.exe")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.plugin_dir.join("ffprobe")
+        }
+    }
+
     fn manifest_path(&self) -> PathBuf {
         self.plugin_dir.join("manifest.json")
     }
@@ -323,6 +511,8 @@ impl FfmpegPluginManager {
                     return FfmpegPluginStatus {
                         installed: verified,
                         binary_path: m.system_path.clone(),
+                        meets_min_version: is_ffmpeg_version_sufficient(&version),
+                        min_version_required: FFMPEG_MIN_VERSION_LABEL.to_string(),
                         version,
                         sha256: actual_hash,
                         verified,
@@ -350,6 +540,8 @@ impl FfmpegPluginManager {
                 capabilities: Vec::new(),
                 detected_system_candidates: detected,
                 source_kind: "none".to_string(),
+                meets_min_version: true,
+                min_version_required: FFMPEG_MIN_VERSION_LABEL.to_string(),
             };
         }
 
@@ -366,6 +558,8 @@ impl FfmpegPluginManager {
         FfmpegPluginStatus {
             installed: true,
             binary_path: bin.to_string_lossy().into_owned(),
+            meets_min_version: is_ffmpeg_version_sufficient(&version),
+            min_version_required: FFMPEG_MIN_VERSION_LABEL.to_string(),
             version,
             sha256: actual_hash,
             verified,
@@ -491,6 +685,146 @@ impl FfmpegPluginManager {
             .map_err(|e| MediaError::Plugin(e.to_string()))?;
         fs::write(self.manifest_path(), json)
             .map_err(|e| MediaError::Plugin(format!("write manifest failed: {e}")))?;
+
+        Ok(self.get_status())
+    }
+
+    /// Verifies and unpacks official FFmpeg (and sibling `ffprobe` when present) from downloaded
+    /// ZIP archive(s) into `<app_data>/plugins/ffmpeg/`, rejecting zip-slip/symlinks/oversized
+    /// entries and verifying `ffmpeg -version` before atomically activating the binary.
+    pub fn install_from_archive_files(
+        &self,
+        primary_zip_path: &Path,
+        expected_zip_sha256: Option<&str>,
+        ffprobe_zip_path: Option<&Path>,
+    ) -> MediaResult<FfmpegPluginStatus> {
+        self.install_from_archive_files_with_probe(
+            primary_zip_path,
+            expected_zip_sha256,
+            ffprobe_zip_path,
+            true,
+        )
+    }
+
+    fn install_from_archive_files_with_probe(
+        &self,
+        primary_zip_path: &Path,
+        expected_zip_sha256: Option<&str>,
+        ffprobe_zip_path: Option<&Path>,
+        require_version_probe: bool,
+    ) -> MediaResult<FfmpegPluginStatus> {
+        if !primary_zip_path.is_file() {
+            return Err(MediaError::Plugin(
+                "已下载的 FFmpeg 压缩包不存在或已被清理".to_string(),
+            ));
+        }
+
+        if let Some(expected_raw) = expected_zip_sha256 {
+            let expected = parse_sha256_text(expected_raw).ok_or_else(|| {
+                MediaError::Plugin("官方 SHA-256 校验值格式无效，已中止安装".to_string())
+            })?;
+            let actual = compute_file_sha256(primary_zip_path)?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                return Err(MediaError::Plugin(format!(
+                    "FFmpeg 压缩包 SHA-256 完整性校验失败（期望 {expected}，实际 {actual}），已拒绝安装"
+                )));
+            }
+        }
+
+        fs::create_dir_all(&self.plugin_dir)
+            .map_err(|e| MediaError::Plugin(format!("创建 FFmpeg 插件目录失败: {e}")))?;
+
+        let ffmpeg_leaf = if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let ffprobe_leaf = if cfg!(target_os = "windows") {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+
+        let tmp_ffmpeg = self.plugin_dir.join(format!("{ffmpeg_leaf}.tmp"));
+        let tmp_ffprobe = self.plugin_dir.join(format!("{ffprobe_leaf}.tmp"));
+        let _ = fs::remove_file(&tmp_ffmpeg);
+        let _ = fs::remove_file(&tmp_ffprobe);
+
+        let extracted_ffmpeg =
+            extract_named_binary_from_zip(primary_zip_path, ffmpeg_leaf, &tmp_ffmpeg)?;
+        if !extracted_ffmpeg {
+            let _ = fs::remove_file(&tmp_ffmpeg);
+            return Err(MediaError::Plugin(format!(
+                "压缩包中未找到可执行的 {ffmpeg_leaf} 文件"
+            )));
+        }
+
+        let mut extracted_ffprobe =
+            extract_named_binary_from_zip(primary_zip_path, ffprobe_leaf, &tmp_ffprobe)?;
+        if !extracted_ffprobe {
+            if let Some(probe_zip) = ffprobe_zip_path {
+                if probe_zip.is_file() {
+                    extracted_ffprobe =
+                        extract_named_binary_from_zip(probe_zip, ffprobe_leaf, &tmp_ffprobe)?;
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = fs::Permissions::from_mode(0o755);
+            if let Err(e) = fs::set_permissions(&tmp_ffmpeg, perms.clone()) {
+                let _ = fs::remove_file(&tmp_ffmpeg);
+                let _ = fs::remove_file(&tmp_ffprobe);
+                return Err(MediaError::Plugin(format!("设置 ffmpeg 可执行权限失败: {e}")));
+            }
+            if extracted_ffprobe {
+                let _ = fs::set_permissions(&tmp_ffprobe, perms);
+            }
+        }
+
+        let probed_version = probe_ffmpeg_version_with_timeout(&tmp_ffmpeg, Duration::from_secs(5));
+        let version = match probed_version {
+            Some(v) => v,
+            None if !require_version_probe => "verified-archive".to_string(),
+            None => {
+                let _ = fs::remove_file(&tmp_ffmpeg);
+                let _ = fs::remove_file(&tmp_ffprobe);
+                return Err(MediaError::Plugin(
+                    "解压后的 FFmpeg 无法通过 -version 自检（可能与当前系统架构不匹配或被安全软件拦截）".to_string(),
+                ));
+            }
+        };
+
+        let target_ffmpeg = self.binary_path();
+        if let Err(e) = replace_file_atomically(&tmp_ffmpeg, &target_ffmpeg) {
+            let _ = fs::remove_file(&tmp_ffmpeg);
+            let _ = fs::remove_file(&tmp_ffprobe);
+            return Err(MediaError::Plugin(format!("激活 ffmpeg 可执行文件失败: {e}")));
+        }
+
+        if extracted_ffprobe {
+            let target_ffprobe = self.ffprobe_binary_path();
+            if replace_file_atomically(&tmp_ffprobe, &target_ffprobe).is_err() {
+                let _ = fs::remove_file(&tmp_ffprobe);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_ffprobe);
+        }
+
+        let actual_sha256 = compute_file_sha256(&target_ffmpeg)?;
+        let manifest = FfmpegPluginManifest {
+            sha256: actual_sha256,
+            version,
+            verified: true,
+            source_kind: "plugin".to_string(),
+            system_path: String::new(),
+        };
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| MediaError::Plugin(e.to_string()))?;
+        fs::write(self.manifest_path(), json)
+            .map_err(|e| MediaError::Plugin(format!("写入 FFmpeg 插件清单失败: {e}")))?;
 
         Ok(self.get_status())
     }
@@ -716,6 +1050,101 @@ impl FfmpegPluginManager {
     }
 }
 
+fn replace_file_atomically(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    if dst_path.exists() {
+        let _ = fs::remove_file(dst_path);
+    }
+    fs::rename(tmp_path, dst_path)
+}
+
+fn is_safe_zip_entry_path(raw_name: &str) -> bool {
+    if raw_name.is_empty() || raw_name.contains('\0') {
+        return false;
+    }
+    let normalized = raw_name.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return false;
+    }
+    let path = Path::new(&normalized);
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+fn extract_named_binary_from_zip(
+    zip_path: &Path,
+    target_leaf: &str,
+    dst_tmp_path: &Path,
+) -> MediaResult<bool> {
+    let file = fs::File::open(zip_path)
+        .map_err(|e| MediaError::Plugin(format!("打开 FFmpeg 压缩包失败: {e}")))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| MediaError::Plugin(format!("解析 FFmpeg ZIP 压缩包失败: {e}")))?;
+
+    let mut chosen_index: Option<usize> = None;
+    let mut chosen_is_bin_dir = false;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| MediaError::Plugin(format!("读取压缩包条目失败: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        // Reject symbolic links inside ZIP archives
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                continue;
+            }
+        }
+        let name = entry.name();
+        if !is_safe_zip_entry_path(name) {
+            continue;
+        }
+        let normalized = name.replace('\\', "/");
+        let leaf = normalized.rsplit('/').next().unwrap_or("");
+        if !leaf.eq_ignore_ascii_case(target_leaf) {
+            continue;
+        }
+        if entry.size() > MAX_FFMPEG_EXTRACTED_BINARY_BYTES {
+            return Err(MediaError::Plugin(format!(
+                "压缩包中的 {target_leaf} 解压体积超过安全上限"
+            )));
+        }
+        let in_bin = normalized.to_ascii_lowercase().contains("/bin/")
+            || normalized.eq_ignore_ascii_case(target_leaf);
+        if chosen_index.is_none() || (in_bin && !chosen_is_bin_dir) {
+            chosen_index = Some(idx);
+            chosen_is_bin_dir = in_bin;
+        }
+    }
+
+    let Some(idx) = chosen_index else {
+        return Ok(false);
+    };
+
+    let entry = archive
+        .by_index(idx)
+        .map_err(|e| MediaError::Plugin(format!("读取 {target_leaf} 条目失败: {e}")))?;
+    let mut out = fs::File::create(dst_tmp_path)
+        .map_err(|e| MediaError::Plugin(format!("创建解压目标文件失败: {e}")))?;
+    let mut limited = entry.take(MAX_FFMPEG_EXTRACTED_BINARY_BYTES + 1);
+    let copied = io::copy(&mut limited, &mut out)
+        .map_err(|e| MediaError::Plugin(format!("解压 {target_leaf} 失败: {e}")))?;
+    if copied == 0 || copied > MAX_FFMPEG_EXTRACTED_BINARY_BYTES {
+        let _ = fs::remove_file(dst_tmp_path);
+        return Err(MediaError::Plugin(format!(
+            "解压后的 {target_leaf} 体积异常（{copied} 字节），已拒绝"
+        )));
+    }
+    Ok(true)
+}
+
 pub fn compute_file_sha256(path: &Path) -> MediaResult<String> {
     let mut file = fs::File::open(path)
         .map_err(|e| MediaError::Plugin(format!("open '{}' failed: {e}", path.display())))?;
@@ -873,5 +1302,104 @@ mod tests {
         );
         assert!(args_silent.contains(&"-an".to_string()));
         assert!(!args_silent.contains(&"-af".to_string()));
+    }
+
+    #[test]
+    fn ffmpeg_semver_and_official_download_plan_work() {
+        assert_eq!(parse_ffmpeg_semver("ffmpeg version 7.1 Copyright"), Some((7, 1)));
+        assert_eq!(
+            parse_ffmpeg_semver("ffmpeg version 9.1-essentials_build-www.gyan.dev"),
+            Some((9, 1))
+        );
+        assert_eq!(parse_ffmpeg_semver("ffmpeg version n6.1.1-3ubuntu5"), Some((6, 1)));
+        assert_eq!(parse_ffmpeg_semver("ffmpeg version 4.4.2-0ubuntu0.22.04.1"), Some((4, 4)));
+        assert_eq!(parse_ffmpeg_semver("ffmpeg version N-117234-g12345678"), None);
+        assert!(is_ffmpeg_version_sufficient("ffmpeg version 5.0 Copyright"));
+        assert!(is_ffmpeg_version_sufficient("ffmpeg version 9.1-essentials_build"));
+        assert!(is_ffmpeg_version_sufficient("ffmpeg version N-117234-g12345678"));
+        assert!(!is_ffmpeg_version_sufficient("ffmpeg version 4.4.2 Copyright"));
+        assert!(!is_ffmpeg_version_sufficient("ffmpeg version 3.4 Copyright"));
+
+        assert_eq!(
+            parse_sha256_text("B9BBBB3ACECE000CBEEC994F856649354E52C773807841E78908374B24D658FD  ffmpeg.zip"),
+            Some("b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd".to_string())
+        );
+        assert_eq!(parse_sha256_text("not-a-hash"), None);
+
+        let plan = current_official_ffmpeg_download_plan();
+        assert_eq!(plan.guide.official_site_url, "https://ffmpeg.org/download.html");
+        assert_eq!(plan.guide.min_version, "5.0");
+        assert!(plan.guide.platform_builds_url.starts_with("https://"));
+        assert!(!plan.guide.platform_builds_url.contains("github.com"));
+        assert!(!plan.primary_zip_url.contains("github.com"));
+        if plan.guide.auto_download_supported {
+            assert!(plan.primary_zip_url.starts_with("https://"));
+        }
+    }
+
+    #[test]
+    fn ffmpeg_archive_installer_verifies_sha256_extracts_binaries_and_blocks_zip_slip() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "pinshot_ff_zip_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&base).expect("mkdir");
+        let zip_path = base.join("ffmpeg-release.zip");
+        let ffmpeg_name = if cfg!(target_os = "windows") {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let ffprobe_name = if cfg!(target_os = "windows") {
+            "ffprobe.exe"
+        } else {
+            "ffprobe"
+        };
+
+        {
+            let f = fs::File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../../escape.txt", opts).expect("zip slip entry");
+            zw.write_all(b"evil").expect("write evil");
+            zw.start_file(format!("ffmpeg-9.1-essentials/bin/{ffmpeg_name}"), opts)
+                .expect("ffmpeg entry");
+            zw.write_all(b"FAKE_FFMPEG_BINARY_BYTES").expect("write ffmpeg");
+            zw.start_file(format!("ffmpeg-9.1-essentials/bin/{ffprobe_name}"), opts)
+                .expect("ffprobe entry");
+            zw.write_all(b"FAKE_FFPROBE_BINARY_BYTES").expect("write ffprobe");
+            zw.finish().expect("finish zip");
+        }
+
+        let real_zip_sha = compute_file_sha256(&zip_path).expect("zip sha");
+        let mgr = FfmpegPluginManager::new(&base);
+
+        // Bad SHA-256 MUST be rejected before extraction
+        let bad = mgr.install_from_archive_files_with_probe(
+            &zip_path,
+            Some(&"0".repeat(64)),
+            None,
+            false,
+        );
+        assert!(bad.is_err());
+        assert!(!mgr.binary_path().exists());
+
+        // Valid SHA-256 extracts both ffmpeg and ffprobe safely and ignores traversal entries
+        let st = mgr
+            .install_from_archive_files_with_probe(&zip_path, Some(&real_zip_sha), None, false)
+            .expect("valid archive install");
+        assert!(st.installed);
+        assert!(st.verified);
+        assert_eq!(st.source_kind, "plugin");
+        assert_eq!(fs::read(mgr.binary_path()).expect("read ffmpeg"), b"FAKE_FFMPEG_BINARY_BYTES");
+        assert_eq!(
+            fs::read(mgr.ffprobe_binary_path()).expect("read ffprobe"),
+            b"FAKE_FFPROBE_BINARY_BYTES"
+        );
+        assert!(!base.join("escape.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

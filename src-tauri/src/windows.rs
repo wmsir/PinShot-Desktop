@@ -44,6 +44,8 @@ pub const STUDIO_DARK_BG: Color = Color(17, 19, 28, 255);
 
 static MAIN_WINDOW_START_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_REVEALED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static MAIN_WINDOW_CLOAKED: AtomicBool = AtomicBool::new(false);
 static PENDING_REVEAL_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn pending_reveal_set() -> &'static Mutex<HashSet<String>> {
@@ -95,12 +97,15 @@ pub fn is_dark_studio_window(label: &str) -> bool {
 
 /// Configures `main` during `.setup()` while still hidden (`visible: false` in `tauri.conf.json`):
 /// disables DWM ghosting, aligns native HWND background & titlebar theme with `settings.theme_mode`,
+/// cloaks and activates WebView2 offscreen compositing on Windows (`DWMWA_CLOAK`),
 /// and arms a safety fallback reveal unless launched with `--minimized`.
 pub fn configure_main_window_startup(app: &AppHandle, start_minimized: bool) {
     configure_main_window_dwm(app);
     sync_main_window_theme(app);
     MAIN_WINDOW_START_MINIMIZED.store(start_minimized, Ordering::SeqCst);
     MAIN_WINDOW_REVEALED.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    MAIN_WINDOW_CLOAKED.store(false, Ordering::SeqCst);
     if start_minimized {
         if let Ok(mut pending) = pending_reveal_set().lock() {
             pending.remove(WINDOW_MAIN);
@@ -110,10 +115,28 @@ pub fn configure_main_window_startup(app: &AppHandle, start_minimized: bool) {
     if let Ok(mut pending) = pending_reveal_set().lock() {
         pending.insert(WINDOW_MAIN.to_string());
     }
-    // Safety net: reveal main after 1400ms even if a degraded WebView delays its ready handshake.
+
+    // On Windows 10/11, a `visible: false` HWND leaves WebView2's ICoreWebView2Controller with
+    // IsVisible=FALSE & document.hidden=true, which pauses requestAnimationFrame and prevents
+    // Chromium from compositing its first GPU frame until `win.show()` — causing a solid white
+    // screen right before the tabs appear. Cloaking via DWMWA_CLOAK keeps the window 100% invisible
+    // while allowing WebView2 to rasterize & commit the real sidebar/tabs frame BEFORE reveal.
+    #[cfg(target_os = "windows")]
+    if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
+        if let Ok(hwnd) = win.hwnd() {
+            let hwnd_raw = hwnd.0 as isize;
+            if pinshot_platform::set_window_cloaked(hwnd_raw, true) {
+                MAIN_WINDOW_CLOAKED.store(true, Ordering::SeqCst);
+                let _ = pinshot_platform::show_window_no_activate(hwnd_raw);
+                wake_webview_compositor(&win, false);
+            }
+        }
+    }
+
+    // Safety net: reveal main after 2600ms even if a degraded WebView delays its ready handshake.
     let app_fallback = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1400)).await;
+        tokio::time::sleep(Duration::from_millis(2600)).await;
         if !MAIN_WINDOW_START_MINIMIZED.load(Ordering::SeqCst)
             && !MAIN_WINDOW_REVEALED.load(Ordering::SeqCst)
         {
@@ -136,7 +159,7 @@ pub fn notify_window_ready(app: &AppHandle, label: &str) {
             pending.remove(WINDOW_MAIN);
         }
         if !MAIN_WINDOW_REVEALED.swap(true, Ordering::SeqCst) {
-            show_main_window(app);
+            show_main_window_impl(app, false);
         }
         return;
     }
@@ -154,7 +177,7 @@ pub fn notify_window_ready(app: &AppHandle, label: &str) {
         if should_focus {
             let _ = win.set_focus();
         }
-        wake_webview_compositor(&win, true);
+        wake_webview_compositor(&win, false);
     }
 }
 pub const SCROLL_HUD_LOGICAL_WIDTH: f64 = 360.0;
@@ -1107,6 +1130,10 @@ pub fn hide_overlay_window(app: &AppHandle) {
 }
 
 pub fn show_main_window(app: &AppHandle) {
+    show_main_window_impl(app, true);
+}
+
+fn show_main_window_impl(app: &AppHandle, force_compositor_cycle: bool) {
     MAIN_WINDOW_START_MINIMIZED.store(false, Ordering::SeqCst);
     MAIN_WINDOW_REVEALED.store(true, Ordering::SeqCst);
     if let Ok(mut pending) = pending_reveal_set().lock() {
@@ -1118,11 +1145,31 @@ pub fn show_main_window(app: &AppHandle) {
         let should_exclude = app
             .try_state::<AppState>()
             .is_some_and(|s| s.should_exclude_self_during_recording());
+        #[cfg(target_os = "windows")]
+        let was_cloaked = MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst);
+        #[cfg(not(target_os = "windows"))]
+        let was_cloaked = false;
+
         let _ = win.unminimize();
-        let _ = win.show();
+        if !was_cloaked {
+            let _ = win.show();
+        }
         apply_window_capture_exclusion(&win, should_exclude);
+
+        #[cfg(target_os = "windows")]
+        if was_cloaked {
+            if let Ok(hwnd) = win.hwnd() {
+                // Ensure the offscreen-painted frame is already latched before uncloaking.
+                wake_webview_compositor(&win, false);
+                let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+            }
+        }
+
         let _ = win.set_focus();
-        wake_webview_compositor(&win, true);
+        // Initial cold-start reveal (`force_compositor_cycle == false` or uncloak) MUST NOT call
+        // `SetIsVisible(false) -> SetIsVisible(true)`, which detaches the freshly painted frame
+        // and flashes the blank HWND background right after reveal.
+        wake_webview_compositor(&win, force_compositor_cycle && !was_cloaked);
         // Second-pass settle check after Windows finishes unminimize/DWM transition frames.
         #[cfg(target_os = "windows")]
         {
@@ -1138,6 +1185,12 @@ pub fn show_main_window(app: &AppHandle) {
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
         disable_dwm_transitions(&win);
+        #[cfg(target_os = "windows")]
+        if MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst) {
+            if let Ok(hwnd) = win.hwnd() {
+                let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+            }
+        }
         let _ = win.hide();
     }
 }
@@ -1157,6 +1210,14 @@ pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
     ] {
         if let Some(win) = app.get_webview_window(label) {
             disable_dwm_transitions(&win);
+            #[cfg(target_os = "windows")]
+            if label == WINDOW_MAIN && MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst) {
+                if let Ok(hwnd) = win.hwnd() {
+                    let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+                }
+                let _ = win.hide();
+                continue;
+            }
             let was_vis = win.is_visible().unwrap_or(false);
             if was_vis {
                 any_visible = true;

@@ -5,12 +5,14 @@
   import MediaPlayerSettingsModal from './MediaPlayerSettingsModal.svelte';
   import {
     browseMediaSourceDir,
+    cancelFfmpegDownload,
     cancelWhisperTranscribe,
     checkMediaProFeature,
     deleteMediaSource,
     deleteVocabCard,
     deleteWhisperModel,
     detectSystemFfmpeg,
+    downloadOfficialFfmpeg,
     downloadWhisperModel,
     enableSystemFfmpeg,
     enableWhisperBinary,
@@ -18,6 +20,7 @@
     exportVocabCards,
     extractEmbeddedMediaSubtitle,
     getActiveMediaPlayerSession,
+    getFfmpegDownloadGuide,
     getFfmpegPluginStatus,
     getMediaSourcePresets,
     getWhisperEngineStatus,
@@ -26,6 +29,7 @@
     listVocabCards,
     loadSubtitleFile,
     lookupStudyWord,
+    openExternalUrl,
     openMediaFileInPlayer,
     openMediaPlayerPopout,
     openPosterItemInPlayer,
@@ -89,9 +93,12 @@
     type MediaPlayerPreferences,
   } from '../lib/mediaPlayerSettings';
   import {
+    createDefaultFfmpegDownloadGuide,
     formatDurationMmSs,
     formatFileSize,
     type BilingualSubtitleCue,
+    type FfmpegDownloadGuide,
+    type FfmpegDownloadProgress,
     type FfmpegPluginStatus,
     type MediaPlayerSession,
     type MediaPosterItem,
@@ -276,7 +283,7 @@
   let browsingPath = $state('/');
   let browseEntries = $state<RemoteDirEntry[]>([]);
 
-  // FFmpeg plugin status
+  // FFmpeg plugin status & official auto-downloader
   let ffmpegStatus = $state<FfmpegPluginStatus>({
     installed: false,
     binaryPath: '',
@@ -286,7 +293,14 @@
     capabilities: [],
     detectedSystemCandidates: [],
     sourceKind: 'none',
+    meetsMinVersion: true,
+    minVersionRequired: '5.0',
   });
+  let ffmpegGuide = $state<FfmpegDownloadGuide>(createDefaultFfmpegDownloadGuide());
+  let detectingFfmpeg = $state(false);
+  let downloadingFfmpeg = $state(false);
+  let ffmpegDownloadProgress = $state<FfmpegDownloadProgress | null>(null);
+  let ffmpegDetectMessage = $state('');
 
   const isAudioMode = $derived(session?.assetKind === 'audio');
   const effectiveDurationMs = $derived(Math.max(durationMs, session?.durationMs ?? 0));
@@ -553,6 +567,11 @@
       void getFfmpegPluginStatus()
         .then((ff) => {
           ffmpegStatus = ff;
+        })
+        .catch(() => {});
+      void getFfmpegDownloadGuide()
+        .then((g) => {
+          ffmpegGuide = g;
         })
         .catch(() => {});
     } catch (e) {
@@ -1655,17 +1674,65 @@
 
   // Whisper / FFmpeg Engine Actions
   async function handleDetectFfmpeg(): Promise<void> {
+    if (detectingFfmpeg) return;
+    detectingFfmpeg = true;
+    ffmpegDetectMessage = '';
     try {
       const cands = await detectSystemFfmpeg();
       ffmpegStatus = await getFfmpegPluginStatus();
       if (cands.length > 0 && !ffmpegStatus.installed) {
         ffmpegStatus = await enableSystemFfmpeg(cands[0].path);
-        notify(`已自动启用本机 FFmpeg：${cands[0].versionLine}`);
+        const lowVerWarn =
+          ffmpegStatus.meetsMinVersion === false
+            ? `（当前版本低于推荐最低要求 ${ffmpegGuide.minVersion}，建议一键升级官网正式版）`
+            : '';
+        ffmpegDetectMessage = `已自动启用本机 FFmpeg：${cands[0].versionLine}${lowVerWarn}`;
+        notify(ffmpegDetectMessage);
       } else if (cands.length === 0) {
-        notify('未在系统 PATH 中检测到 FFmpeg，请点击手动指定 ffmpeg.exe / ffmpeg 路径');
+        ffmpegDetectMessage = `本机暂未检测到 FFmpeg：可直接点击「一键从官网下载安装 FFmpeg」自动下载，或前往官网下载 ${ffmpegGuide.minVersion}+ 版本后手动指定路径。`;
+        notify('未在系统环境检测到 FFmpeg，支持一键从官网自动下载安装');
+      } else {
+        ffmpegDetectMessage = `当前 FFmpeg 已就绪：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
+        notify('当前 FFmpeg 已就绪');
       }
     } catch (e) {
+      ffmpegDetectMessage = `检测失败：${errMsg(e)}`;
       notify(errMsg(e));
+    } finally {
+      detectingFfmpeg = false;
+    }
+  }
+
+  async function handleDownloadOfficialFfmpeg(): Promise<void> {
+    if (downloadingFfmpeg) return;
+    downloadingFfmpeg = true;
+    ffmpegDetectMessage = '';
+    ffmpegDownloadProgress = {
+      stage: 'checksum',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 2,
+      message: '正在连接官方发布源获取 FFmpeg 正式版…',
+    };
+    try {
+      ffmpegStatus = await downloadOfficialFfmpeg();
+      ffmpegDetectMessage = `已从官网自动校验并安装就绪：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
+      notify('FFmpeg 已从官网自动下载并启用就绪');
+    } catch (e) {
+      const msg = errMsg(e);
+      ffmpegDetectMessage = msg;
+      notify(`FFmpeg 下载未完成：${msg}`);
+    } finally {
+      downloadingFfmpeg = false;
+      ffmpegDownloadProgress = null;
+    }
+  }
+
+  async function handleCancelFfmpegDownload(): Promise<void> {
+    try {
+      await cancelFfmpegDownload();
+    } catch {
+      // Ignore cancel race
     }
   }
 
@@ -1674,8 +1741,13 @@
     if (!p) return;
     try {
       ffmpegStatus = await enableSystemFfmpeg(p);
+      ffmpegDetectMessage =
+        ffmpegStatus.meetsMinVersion === false
+          ? `已启用，但当前版本低于最低建议要求 ${ffmpegGuide.minVersion}，建议升级官网正式版`
+          : `已启用自定义 FFmpeg：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
       notify('已启用自定义 FFmpeg，全格式音视频解封装/转流已就绪');
     } catch (e) {
+      ffmpegDetectMessage = errMsg(e);
       notify(errMsg(e));
     }
   }
@@ -1861,6 +1933,8 @@
     let unlistenSession: (() => void) | null = null;
     let unlistenWhisper: (() => void) | null = null;
     let unlistenDl: (() => void) | null = null;
+    let unlistenFfmpegDl: (() => void) | null = null;
+    let unlistenFfmpegSt: (() => void) | null = null;
 
     void (async () => {
       const fn1 = await subscribeEvent<MediaPlayerSession>(
@@ -1908,6 +1982,34 @@
         return;
       }
       unlistenDl = fn3;
+
+      const fn4 = await subscribeEvent<FfmpegDownloadProgress>(
+        'ffmpeg-download-progress',
+        (payload) => {
+          if (!disposed && payload) {
+            ffmpegDownloadProgress = payload;
+          }
+        }
+      );
+      if (disposed) {
+        fn4();
+        return;
+      }
+      unlistenFfmpegDl = fn4;
+
+      const fn5 = await subscribeEvent<FfmpegPluginStatus>(
+        'ffmpeg-status-updated',
+        (payload) => {
+          if (!disposed && payload && typeof payload === 'object' && 'installed' in payload) {
+            ffmpegStatus = payload;
+          }
+        }
+      );
+      if (disposed) {
+        fn5();
+        return;
+      }
+      unlistenFfmpegSt = fn5;
     })();
 
     const onKey = (ev: KeyboardEvent) => handleKeydown(ev);
@@ -1937,6 +2039,8 @@
       unlistenSession?.();
       unlistenWhisper?.();
       unlistenDl?.();
+      unlistenFfmpegDl?.();
+      unlistenFfmpegSt?.();
     };
   });
 
@@ -3458,20 +3562,116 @@
             <h3>FFmpeg 全格式解封装与实时流扩展</h3>
             <p>保持 PinShot 桌面安装包仅 ~15MB；按需启用后即可秒播 MKV / RMVB / AVI / FLV / TS / HEVC 10-bit / AC3 / DTS / APE / WMA / DSD 并支持逐帧悬停缩略图。</p>
           </div>
-          <span class="engine-pill" class:ready={ffmpegStatus.installed}>
-            {ffmpegStatus.installed ? '已就绪' : '未启用'}
+          <span
+            class="engine-pill"
+            class:ready={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion !== false}
+            class:warn={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
+          >
+            {#if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
+              版本偏低（建议 {ffmpegGuide.minVersion}+）
+            {:else if ffmpegStatus.installed}
+              已就绪
+            {:else}
+              未启用
+            {/if}
           </span>
         </div>
         {#if ffmpegStatus.installed}
           <div class="ec-path mono">{ffmpegStatus.version || ffmpegStatus.binaryPath}</div>
         {/if}
         <div class="ec-actions">
-          <button type="button" class="btn-primary-sm" aria-label="自动检测本机已安装的 FFmpeg" onclick={handleDetectFfmpeg}>
-            自动检测本机 FFmpeg
+          {#if ffmpegGuide.autoDownloadSupported}
+            <button
+              type="button"
+              class="btn-primary-sm"
+              disabled={downloadingFfmpeg || detectingFfmpeg}
+              aria-label="从 FFmpeg 官方推荐发布源一键自动下载并安装"
+              onclick={handleDownloadOfficialFfmpeg}
+            >
+              <Icon name={downloadingFfmpeg ? 'loader' : 'download'} size={13} />
+              <span>
+                {downloadingFfmpeg
+                  ? '正在从官网下载安装…'
+                  : ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false
+                    ? '一键升级官网正式版 FFmpeg'
+                    : '一键从官网下载安装 FFmpeg'}
+              </span>
+            </button>
+          {/if}
+          {#if downloadingFfmpeg}
+            <button
+              type="button"
+              class="btn-ghost-sm"
+              aria-label="取消正在进行的 FFmpeg 官方下载"
+              onclick={handleCancelFfmpegDownload}
+            >
+              取消下载
+            </button>
+          {/if}
+          <button
+            type="button"
+            class={ffmpegGuide.autoDownloadSupported ? 'btn-ghost-sm' : 'btn-primary-sm'}
+            disabled={detectingFfmpeg || downloadingFfmpeg}
+            aria-label="自动检测本机已安装的 FFmpeg"
+            onclick={handleDetectFfmpeg}
+          >
+            {detectingFfmpeg ? '检测中…' : '自动检测本机 FFmpeg'}
           </button>
-          <button type="button" class="btn-ghost-sm" aria-label="手动选择 FFmpeg 可执行文件" onclick={handlePickFfmpegBinary}>
+          <button
+            type="button"
+            class="btn-ghost-sm"
+            disabled={downloadingFfmpeg}
+            aria-label="手动选择 FFmpeg 可执行文件"
+            onclick={handlePickFfmpegBinary}
+          >
             指定 ffmpeg 路径
           </button>
+        </div>
+
+        {#if downloadingFfmpeg && ffmpegDownloadProgress}
+          <div class="dl-bar" role="status" aria-live="polite">
+            <div class="dl-bar-fill" style={`width: ${Math.max(2, Math.min(100, ffmpegDownloadProgress.percent))}%;`}></div>
+            <span class="mono">
+              {ffmpegDownloadProgress.message || '正在下载 FFmpeg…'} ({Math.round(ffmpegDownloadProgress.percent)}%)
+            </span>
+          </div>
+        {/if}
+
+        {#if ffmpegDetectMessage}
+          <div class="ffmpeg-feedback" role="status">{ffmpegDetectMessage}</div>
+        {/if}
+
+        <div class="ffmpeg-guide-box">
+          <div class="fg-row">
+            <strong>最低版本要求：</strong>
+            <span>
+              FFmpeg <strong>{ffmpegGuide.minVersion}</strong> 及以上（推荐 <strong>{ffmpegGuide.recommendedVersion}</strong> 正式版，需包含 <code>ffmpeg</code> 与 <code>ffprobe</code>{#if ffmpegGuide.estimatedSizeLabel} · {ffmpegGuide.estimatedSizeLabel}{/if}）
+            </span>
+          </div>
+          <div class="fg-row fg-links">
+            <strong>官方下载地址：</strong>
+            <button
+              type="button"
+              class="fg-link-btn"
+              aria-label="打开 FFmpeg 官方网站下载页"
+              onclick={() => void openExternalUrl(ffmpegGuide.officialSiteUrl)}
+            >
+              FFmpeg 官网 (ffmpeg.org) ↗
+            </button>
+            {#if ffmpegGuide.platformBuildsUrl && ffmpegGuide.platformBuildsUrl !== ffmpegGuide.officialSiteUrl}
+              <button
+                type="button"
+                class="fg-link-btn"
+                aria-label="打开当前系统的官方推荐 FFmpeg 发布页"
+                onclick={() => void openExternalUrl(ffmpegGuide.platformBuildsUrl)}
+              >
+                {ffmpegGuide.platformLabel || '系统官方推荐发布页'} ↗
+              </button>
+            {/if}
+          </div>
+          {#if ffmpegGuide.manualHint}
+            <p class="fg-hint">{ffmpegGuide.manualHint}</p>
+          {/if}
         </div>
       </div>
 
@@ -4978,6 +5178,69 @@
   .dl-bar span {
     position: relative;
     z-index: 1;
+  }
+
+  .engine-pill.warn {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .ffmpeg-feedback {
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .ffmpeg-guide-box {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .fg-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    line-height: 1.5;
+  }
+
+  .fg-row strong {
+    color: var(--text-primary);
+  }
+
+  .fg-link-btn {
+    border: none;
+    background: transparent;
+    padding: 0 2px;
+    color: var(--brand-text);
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .fg-link-btn:hover {
+    opacity: 0.82;
+  }
+
+  .fg-hint {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
   }
 
   .model-list {

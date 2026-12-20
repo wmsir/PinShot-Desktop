@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, type Component } from 'svelte';
+  import { onMount, tick, type Component } from 'svelte';
   import { getAppSettings, notifyWindowReady, subscribeEvent } from './lib/api';
   import { initLocaleFromHost, setLocale } from './lib/i18n';
   import { applyThemePreference, getSavedThemePreference } from './lib/theme';
@@ -53,9 +53,22 @@
   function signalWindowReadyAfterPaint(): void {
     if (readySignaled) return;
     readySignaled = true;
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    void tick().then(() => {
+      let sent = false;
+      const finish = (): void => {
+        if (sent) return;
+        sent = true;
         void notifyWindowReady();
+      };
+      // Wait for 2 real compositor frames so WebView2 commits the rendered sidebar & tabs
+      // into DirectComposition before uncloaking, while capping at 120ms in case
+      // `document.hidden` throttles rAF on non-DWM environments.
+      const rAFTimeout = window.setTimeout(finish, 120);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          window.clearTimeout(rAFTimeout);
+          finish();
+        });
       });
     });
   }
@@ -64,6 +77,7 @@
     let disposed = false;
     let unlisten: (() => void) | null = null;
     let unlistenLocale: (() => void) | null = null;
+    let postMountCapTimer: number | null = null;
 
     // Apply cached theme synchronously on mount before IPC completes to avoid any light/dark flash.
     if (!DARK_ONLY_VIEWS.has(activeView)) {
@@ -71,21 +85,26 @@
     }
 
     const loader = VIEW_LOADERS[activeView] ?? VIEW_LOADERS.main;
-    const readyCapTimer = window.setTimeout(() => {
-      if (!disposed) signalWindowReadyAfterPaint();
-    }, activeView === 'main' ? 380 : 220);
-
     const localeInitPromise = initLocaleFromHost().catch(() => undefined);
 
     void loader()
       .then((mod) => {
         if (disposed) return;
         ActiveViewComponent = mod.default;
-        // For non-main windows, reveal immediately after the view mounts & commits a painted frame.
-        // For `main`, DashboardView calls `onInitialReady` once Tier-1 settings/consent hydrate
-        // (capped at 380ms above so cold startup is always instantaneous and zero-white-flash).
-        if (activeView !== 'main') {
+        // NEVER reveal while `ActiveViewComponent` is null. Only after the real view mounts:
+        // - For `main`, DashboardView calls `onInitialReady` once critical settings/consent hydrate
+        //   (guarded by a 350ms post-mount cap so sidebar + tabs are already in the DOM).
+        // - For secondary views, reveal right after locale hydration (capped at 180ms).
+        if (activeView === 'main') {
+          postMountCapTimer = window.setTimeout(() => {
+            if (!disposed) signalWindowReadyAfterPaint();
+          }, 350);
+        } else {
+          const cap = window.setTimeout(() => {
+            if (!disposed) signalWindowReadyAfterPaint();
+          }, 180);
           void localeInitPromise.finally(() => {
+            window.clearTimeout(cap);
             if (!disposed) signalWindowReadyAfterPaint();
           });
         }
@@ -95,7 +114,7 @@
       });
 
     void (async () => {
-      if (!DARK_ONLY_VIEWS.has(activeView)) {
+      if (!DARK_ONLY_VIEWS.has(activeView) && activeView !== 'main') {
         try {
           const settings = await getAppSettings();
           if (!disposed) applyThemePreference(settings.themeMode);
@@ -136,7 +155,7 @@
 
     return () => {
       disposed = true;
-      window.clearTimeout(readyCapTimer);
+      if (postMountCapTimer !== null) window.clearTimeout(postMountCapTimer);
       if (unlisten) unlisten();
       if (unlistenLocale) unlistenLocale();
     };
@@ -151,4 +170,27 @@
   {:else}
     <ActiveViewComponent />
   {/if}
+{:else if activeView === 'main'}
+  <div class="ps-boot-shell" aria-hidden="true">
+    <div class="ps-boot-aside">
+      <div class="ps-boot-brand">
+        <div class="ps-boot-mark">瞬</div>
+        <div class="ps-boot-bar" style="width: 96px"></div>
+      </div>
+      <div class="ps-boot-nav-row active"></div>
+      <div class="ps-boot-nav-row"></div>
+      <div class="ps-boot-nav-row"></div>
+      <div class="ps-boot-nav-row"></div>
+      <div class="ps-boot-nav-row"></div>
+      <div class="ps-boot-nav-row"></div>
+    </div>
+    <div class="ps-boot-main">
+      <div class="ps-boot-hero"></div>
+      <div class="ps-boot-grid">
+        <div class="ps-boot-card"></div>
+        <div class="ps-boot-card"></div>
+        <div class="ps-boot-card"></div>
+      </div>
+    </div>
+  </div>
 {/if}

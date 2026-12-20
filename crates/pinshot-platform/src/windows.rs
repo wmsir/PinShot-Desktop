@@ -228,6 +228,27 @@ pub fn disable_window_dwm_transitions(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Cloaks or uncloaks a Win32 window via `DWMWA_CLOAK` (`13`).
+/// A cloaked visible window is 100% invisible on screen while Chromium WebView2 still treats it
+/// as visible (`IsVisible = TRUE`, `document.hidden = false`, full-rate `requestAnimationFrame`),
+/// allowing the first GPU-composited frame (sidebar + tabs) to finish painting offscreen before
+/// atomic uncloak presentation with zero white-screen flash.
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    let value: u32 = if cloaked { 1 } else { 0 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd_raw,
+            DWMWA_CLOAK,
+            (&value as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+    }
+}
+
 /// Waits for two DWM composition frames (`DwmFlush`) so recently hidden or capture-excluded
 /// windows are guaranteed to be evicted from the desktop backbuffer before screen pixels are read.
 pub fn flush_dwm_composition() -> bool {

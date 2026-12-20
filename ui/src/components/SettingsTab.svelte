@@ -13,6 +13,7 @@
     DEVELOPER_ENTITY_ICP,
     LANDING_PAGE_URL,
     SUPPORT_EMAIL,
+    createDefaultFfmpegDownloadGuide,
     createDefaultImageUploadConfig,
     createDefaultOcrEngineStatus,
     createDefaultSplitDockConfig,
@@ -26,6 +27,8 @@
     type CloudNasPreset,
     type ColorCopyFormat,
     type DetectedStorageTarget,
+    type FfmpegDownloadGuide,
+    type FfmpegDownloadProgress,
     type FfmpegPluginStatus,
     type HotkeyAction,
     type HotkeyBinding,
@@ -55,6 +58,9 @@
     settings: AppSettings;
     isPro?: boolean;
     ffmpegStatus: FfmpegPluginStatus;
+    ffmpegGuide?: FfmpegDownloadGuide;
+    downloadingFfmpeg?: boolean;
+    ffmpegDownloadProgress?: FfmpegDownloadProgress | null;
     ocrEngineStatus?: OcrEngineStatus;
     downloadingPpocr?: boolean;
     ocrDownloadProgress?: OcrEngineDownloadProgress | null;
@@ -80,6 +86,8 @@
     onResetHotkeys: () => void;
     onRefreshAudioDevices?: () => void;
     onInstallFfmpeg: (source: string, expectedSha256: string) => void;
+    onDownloadOfficialFfmpeg?: () => void;
+    onCancelFfmpegDownload?: () => void;
     onDetectSystemFfmpeg?: () => void;
     onEnableSystemFfmpeg?: (path: string) => void;
     onPickFfmpegBinary?: () => Promise<string | null>;
@@ -127,6 +135,9 @@
     settings,
     isPro = false,
     ffmpegStatus,
+    ffmpegGuide = createDefaultFfmpegDownloadGuide(),
+    downloadingFfmpeg = false,
+    ffmpegDownloadProgress = null,
     ocrEngineStatus = createDefaultOcrEngineStatus(),
     downloadingPpocr = false,
     ocrDownloadProgress = null,
@@ -152,6 +163,8 @@
     onResetHotkeys,
     onRefreshAudioDevices,
     onInstallFfmpeg,
+    onDownloadOfficialFfmpeg,
+    onCancelFfmpegDownload,
     onDetectSystemFfmpeg,
     onEnableSystemFfmpeg,
     onPickFfmpegBinary,
@@ -2533,27 +2546,112 @@
       <div>
         <div class="title-with-badge">
           <h3>按需扩展：独立 FFmpeg 专业转码插件</h3>
-          <span class={ffmpegStatus.installed ? 'badge-free' : 'tag-optional'}>
-            {ffmpegStatus.installed
-              ? `${ffmpegStatus.sourceKind === 'system' ? '本机已启用' : '插件已安装'} · ${ffmpegStatus.version || '已校验'}`
-              : '未安装（非必需）'}
+          <span
+            class={ffmpegStatus.installed
+              ? ffmpegStatus.meetsMinVersion === false
+                ? 'tag-warn'
+                : 'badge-free'
+              : 'tag-optional'}
+          >
+            {#if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
+              版本偏低（需 {ffmpegGuide.minVersion}+） · {ffmpegStatus.version || '请升级'}
+            {:else if ffmpegStatus.installed}
+              {ffmpegStatus.sourceKind === 'system' ? '本机已启用' : '插件已安装'} · {ffmpegStatus.version || '已校验'}
+            {:else}
+              未安装（非必需）
+            {/if}
           </span>
         </div>
         <p>
           <strong>核心功能无需 FFmpeg</strong>（原生 H.264/H.265 MP4 录屏、720p 压缩、封面提取与区域/片段 GIF 开箱即用）。
-          仅当您需要 <strong>WebM (VP9) / MP3 音频提取 / 精准剪辑与 1.5×/2.0× 倍速</strong> 时可一键检测启用本机 FFmpeg 或导入经 SHA-256 校验的独立插件。
+          仅当您需要 <strong>WebM (VP9) / MP3 音频提取 / 精准剪辑与倍速 / 全格式影音解码</strong> 时可一键从官网下载安装，或检测启用本机已有 FFmpeg。
         </p>
       </div>
-      {#if onDetectSystemFfmpeg}
+      <div class="ffmpeg-head-actions">
+        {#if onDownloadOfficialFfmpeg && ffmpegGuide.autoDownloadSupported}
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={downloadingFfmpeg || detectingFfmpeg || installingFfmpeg}
+            aria-label="从 FFmpeg 官方推荐发布源一键自动下载安装"
+            onclick={onDownloadOfficialFfmpeg}
+          >
+            {downloadingFfmpeg
+              ? '下载安装中…'
+              : ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false
+                ? '一键升级官网正式版'
+                : '一键从官网下载安装'}
+          </button>
+        {/if}
+        {#if downloadingFfmpeg && onCancelFfmpegDownload}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-label="取消正在进行的 FFmpeg 官方下载"
+            onclick={onCancelFfmpegDownload}
+          >
+            取消下载
+          </button>
+        {/if}
+        {#if onDetectSystemFfmpeg}
+          <button
+            type="button"
+            class="btn btn-soft"
+            disabled={detectingFfmpeg || downloadingFfmpeg}
+            aria-label="自动检测系统 PATH、Homebrew 或 Winget 中的 FFmpeg"
+            onclick={onDetectSystemFfmpeg}
+          >
+            {detectingFfmpeg ? '检测中…' : '🔍 自动检测本机 FFmpeg'}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if downloadingFfmpeg && ffmpegDownloadProgress}
+      <div class="ffmpeg-dl-progress" role="status" aria-live="polite">
+        <div class="ffmpeg-dl-track">
+          <div
+            class="ffmpeg-dl-fill"
+            style={`width: ${Math.max(2, Math.min(100, ffmpegDownloadProgress.percent))}%;`}
+          ></div>
+        </div>
+        <div class="ffmpeg-dl-meta mono">
+          <span>{ffmpegDownloadProgress.message || '正在从官方源下载 FFmpeg…'}</span>
+          <span>{Math.round(ffmpegDownloadProgress.percent)}%</span>
+        </div>
+      </div>
+    {/if}
+
+    <div class="ffmpeg-guide-card">
+      <div class="ffmpeg-guide-row">
+        <strong>最低版本要求：</strong>
+        <span>
+          FFmpeg <strong>{ffmpegGuide.minVersion}</strong> 及以上（推荐 <strong>{ffmpegGuide.recommendedVersion}</strong> 正式版，需包含 <code>ffmpeg</code> 与 <code>ffprobe</code>{#if ffmpegGuide.estimatedSizeLabel} · {ffmpegGuide.estimatedSizeLabel}{/if}）
+        </span>
+      </div>
+      <div class="ffmpeg-guide-row">
+        <strong>官方下载地址：</strong>
         <button
           type="button"
-          class="btn btn-soft"
-          disabled={detectingFfmpeg}
-          aria-label="自动检测系统 PATH、Homebrew 或 Winget 中的 FFmpeg"
-          onclick={onDetectSystemFfmpeg}
+          class="link-inline-btn"
+          aria-label="打开 FFmpeg 官方网站下载页"
+          onclick={() => onOpenUrl(ffmpegGuide.officialSiteUrl)}
         >
-          {detectingFfmpeg ? '检测中…' : '🔍 自动检测本机 FFmpeg'}
+          FFmpeg 官网 (ffmpeg.org) ↗
         </button>
+        {#if ffmpegGuide.platformBuildsUrl && ffmpegGuide.platformBuildsUrl !== ffmpegGuide.officialSiteUrl}
+          <button
+            type="button"
+            class="link-inline-btn"
+            aria-label="打开当前系统的官方推荐 FFmpeg 发布页"
+            onclick={() => onOpenUrl(ffmpegGuide.platformBuildsUrl)}
+          >
+            {ffmpegGuide.platformLabel || '系统官方推荐发布页'} ↗
+          </button>
+        {/if}
+      </div>
+      {#if ffmpegGuide.manualHint}
+        <p class="ffmpeg-guide-hint">{ffmpegGuide.manualHint}</p>
       {/if}
     </div>
 
@@ -3222,6 +3320,103 @@
 
   .plugin-card {
     border-color: var(--border-strong);
+  }
+
+  .ffmpeg-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .tag-warn {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .ffmpeg-dl-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ffmpeg-dl-track {
+    height: 7px;
+    border-radius: 99px;
+    background: var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .ffmpeg-dl-fill {
+    height: 100%;
+    border-radius: 99px;
+    background: var(--brand-primary);
+    transition: width 140ms ease;
+  }
+
+  .ffmpeg-dl-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .ffmpeg-guide-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .ffmpeg-guide-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    line-height: 1.5;
+  }
+
+  .ffmpeg-guide-row strong {
+    color: var(--text-primary);
+  }
+
+  .ffmpeg-guide-hint {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  .link-inline-btn {
+    border: none;
+    background: transparent;
+    padding: 0 2px;
+    color: var(--brand-text);
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+  }
+
+  .link-inline-btn:hover {
+    opacity: 0.82;
   }
 
   .title-with-badge {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
     acceptPrivacyConsent,
@@ -9,6 +9,7 @@
     addManualClipboardSnippet,
     addToStagingShelf,
     assignPinToGroup,
+    cancelFfmpegDownload,
     cancelFwptAccountLogin,
     checkForUpdates,
     claimLicenseCodeToAccount,
@@ -38,6 +39,7 @@
     deleteHistoryItemsBatch,
     detectSystemFfmpeg,
     dismissRatingPrompt,
+    downloadOfficialFfmpeg,
     downloadPpocrEngine,
     enableSystemFfmpeg,
     enqueueClipboardEntries,
@@ -52,6 +54,7 @@
     getColorSwatches,
     getDeviceRequestCode,
     getEntitlementStatus,
+    getFfmpegDownloadGuide,
     getFfmpegPluginStatus,
     getFwptAccountProfile,
     getHotkeyStatuses,
@@ -175,6 +178,7 @@
     TRIAL_DURATION_DAYS,
     createDefaultAppSettings,
     createDefaultEntitlementStatus,
+    createDefaultFfmpegDownloadGuide,
     createDefaultFwptAccountProfile,
     createDefaultOcrEngineStatus,
     createDefaultStorageOverviewStatus,
@@ -192,6 +196,8 @@
     type ColorSwatchItem,
     type DisplayTargetInfo,
     type EntitlementStatus,
+    type FfmpegDownloadGuide,
+    type FfmpegDownloadProgress,
     type FfmpegPluginStatus,
     type FwptAccountProfile,
     type HistorySearchHit,
@@ -296,7 +302,12 @@
     capabilities: [],
     detectedSystemCandidates: [],
     sourceKind: 'none',
+    meetsMinVersion: true,
+    minVersionRequired: '5.0',
   });
+  let ffmpegGuide = $state<FfmpegDownloadGuide>(createDefaultFfmpegDownloadGuide());
+  let downloadingFfmpeg = $state(false);
+  let ffmpegDownloadProgress = $state<FfmpegDownloadProgress | null>(null);
   let ocrEngineStatus = $state<OcrEngineStatus>(createDefaultOcrEngineStatus());
   let downloadingPpocr = $state(false);
   let ocrDownloadProgress = $state<OcrEngineDownloadProgress | null>(null);
@@ -451,13 +462,15 @@
   async function ensureSettingsDetailsLoaded(force = false): Promise<void> {
     if (settingsDetailsLoaded && !force) return;
     settingsDetailsLoaded = true;
-    const [ff, ocrStatus, storageOv, audioDevs] = await Promise.all([
+    const [ff, ffGuide, ocrStatus, storageOv, audioDevs] = await Promise.all([
       getFfmpegPluginStatus().catch(() => ffmpegStatus),
+      getFfmpegDownloadGuide().catch(() => ffmpegGuide),
       getOcrEngineStatus().catch(() => createDefaultOcrEngineStatus()),
       getStorageOverview().catch(() => createDefaultStorageOverviewStatus()),
       listAudioInputDevices().catch(() => [] as AudioInputDeviceInfo[]),
     ]);
     ffmpegStatus = ff;
+    ffmpegGuide = ffGuide;
     ocrEngineStatus = ocrStatus;
     storageOverview = storageOv;
     audioInputDevices = audioDevs;
@@ -580,12 +593,26 @@
     }
   });
 
-  /** Tier-1 fast in-memory IPC hydration (~10–25ms): zero child processes, zero recursive disk scans. */
-  async function refreshCore(): Promise<void> {
+  /** Phase-0 ultra-fast RAM-only hydration (<5ms): theme + consent only so sidebar & tabs paint immediately. */
+  async function refreshFirstPaintCritical(): Promise<void> {
+    const [st, pc] = await Promise.all([getAppSettings(), getPrivacyConsent()]);
+    settings = st;
+    swatchFormat = st.eyedropperDefaultFormat ?? 'hex';
+    applyThemePreference(st.themeMode);
+    consent = pc;
+    consentLoaded = true;
+    showOnboarding = pc.accepted && !st.onboardingCompleted;
+    if (!pc.accepted && !LoadedPrivacyConsentModal) {
+      await import('../components/PrivacyConsentModal.svelte')
+        .then((m) => (LoadedPrivacyConsentModal = m.default))
+        .catch(() => {});
+    }
+  }
+
+  /** Tier-1 secondary hydration (OS displays, keyring entitlement/account, pins, hotkeys) run right after first paint. */
+  async function refreshSecondaryCore(): Promise<void> {
     const [
-      st,
       ent,
-      pc,
       disp,
       pinList,
       grpList,
@@ -596,9 +623,7 @@
       cbStatus,
       shelfItems,
     ] = await Promise.all([
-      getAppSettings(),
       getEntitlementStatus(),
-      getPrivacyConsent(),
       listDisplays(),
       listPins(),
       listPinGroups(),
@@ -622,13 +647,7 @@
       listStagingShelf().catch(() => [] as StagingShelfItem[]),
     ]);
 
-    settings = st;
-    swatchFormat = st.eyedropperDefaultFormat ?? 'hex';
-    applyThemePreference(st.themeMode);
     entitlement = ent;
-    consent = pc;
-    consentLoaded = true;
-    showOnboarding = pc.accepted && !st.onboardingCompleted;
     displays = disp;
     pins = pinList;
     pinGroups = grpList;
@@ -664,17 +683,37 @@
 
     void (async () => {
       try {
-        await refreshCore();
+        await refreshFirstPaintCritical();
       } catch (err) {
         consentLoaded = true;
         if (!disposed) notify(`初始化状态失败：${errText(err)}`);
       }
       if (disposed) return;
 
-      // Signal native window ready immediately after Tier-1 state hydrates (zero white flash).
+      // Flush Svelte DOM updates (sidebar, tabs, launchpad, theme) BEFORE signaling native uncloak.
+      await tick();
+      if (disposed) return;
       onInitialReady?.();
 
-      // Defer non-blocking Launchpad badge/permission hydration after first paint.
+      // Hydrate displays, keyring entitlement/account, badges & permissions right after first paint.
+      void refreshSecondaryCore()
+        .then(() => {
+          if (disposed) return;
+          if (accountProfile.loggedIn || entitlement.accountLoggedIn) {
+            void syncFwptAccountLicense()
+              .then((snap) => {
+                if (disposed) return;
+                accountSnapshot = snap;
+                accountProfile = snap.profile;
+                entitlement = snap.entitlement;
+              })
+              .catch(() => {
+                // Offline startup falls back cleanly to local 30-day signed protection
+              });
+          }
+        })
+        .catch(() => {});
+
       void Promise.all([
         getPlatformPermissions()
           .then((p) => {
@@ -683,19 +722,6 @@
           .catch(() => {}),
         ensureHistoryLoaded(),
       ]);
-
-      if (accountProfile.loggedIn || entitlement.accountLoggedIn) {
-        void syncFwptAccountLicense()
-          .then((snap) => {
-            if (disposed) return;
-            accountSnapshot = snap;
-            accountProfile = snap.profile;
-            entitlement = snap.entitlement;
-          })
-          .catch(() => {
-            // Offline startup falls back cleanly to local 30-day signed protection
-          });
-      }
 
       if (consent.accepted && settings.autoCheckUpdates !== false) {
         scheduleStartupUpdateCheck(() => disposed);
@@ -762,6 +788,11 @@
         subscribeEvent('ffmpeg-status-updated', async () => {
           if (!disposed && settingsDetailsLoaded) {
             ffmpegStatus = await getFfmpegPluginStatus().catch(() => ffmpegStatus);
+          }
+        }),
+        subscribeEvent<FfmpegDownloadProgress>('ffmpeg-download-progress', (payload) => {
+          if (!disposed && payload) {
+            ffmpegDownloadProgress = payload;
           }
         }),
         subscribeEvent('hotkeys-updated', async () => {
@@ -1551,12 +1582,41 @@
       notify(
         candidates.length > 0
           ? `检测到 ${candidates.length} 个本机可用 FFmpeg`
-          : '未在 PATH / Homebrew / Winget 中检测到本机 FFmpeg，可手动导入插件'
+          : '未在本机检测到 FFmpeg，可直接点击「一键从官网下载安装」自动安装，或前往官网下载 5.0+ 版本'
       );
     } catch (err) {
       notify(`检测本机 FFmpeg 失败：${errText(err)}`);
     } finally {
       detectingFfmpeg = false;
+    }
+  }
+
+  async function handleDownloadOfficialFfmpeg(): Promise<void> {
+    if (downloadingFfmpeg) return;
+    downloadingFfmpeg = true;
+    ffmpegDownloadProgress = {
+      stage: 'checksum',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 2,
+      message: '正在连接官方发布源获取 FFmpeg 正式版…',
+    };
+    try {
+      ffmpegStatus = await downloadOfficialFfmpeg();
+      notify('FFmpeg 已从官网自动校验并安装完成');
+    } catch (err) {
+      notify(`下载安装 FFmpeg 未完成：${errText(err)}`);
+    } finally {
+      downloadingFfmpeg = false;
+      ffmpegDownloadProgress = null;
+    }
+  }
+
+  async function handleCancelFfmpegDownload(): Promise<void> {
+    try {
+      await cancelFfmpegDownload();
+    } catch {
+      // Ignore cancel race
     }
   }
 
@@ -3491,6 +3551,9 @@
         {settings}
         isPro={entitlement.isPro}
         {ffmpegStatus}
+        {ffmpegGuide}
+        {downloadingFfmpeg}
+        {ffmpegDownloadProgress}
         {ocrEngineStatus}
         {downloadingPpocr}
         {ocrDownloadProgress}
@@ -3516,6 +3579,8 @@
         onResetHotkeys={handleResetHotkeys}
         onRefreshAudioDevices={handleRefreshAudioDevices}
         onInstallFfmpeg={handleInstallFfmpeg}
+        onDownloadOfficialFfmpeg={handleDownloadOfficialFfmpeg}
+        onCancelFfmpegDownload={handleCancelFfmpegDownload}
         onDetectSystemFfmpeg={handleDetectSystemFfmpeg}
         onEnableSystemFfmpeg={handleEnableSystemFfmpeg}
         onPickFfmpegBinary={pickLocalExecutablePath}

@@ -620,6 +620,41 @@ export interface FfmpegPluginStatus {
   capabilities: string[];
   detectedSystemCandidates: FfmpegDetectedCandidate[];
   sourceKind: string;
+  meetsMinVersion?: boolean;
+  minVersionRequired?: string;
+}
+
+export interface FfmpegDownloadGuide {
+  officialSiteUrl: string;
+  platformBuildsUrl: string;
+  platformLabel: string;
+  minVersion: string;
+  recommendedVersion: string;
+  autoDownloadSupported: boolean;
+  estimatedSizeLabel: string;
+  manualHint: string;
+}
+
+export interface FfmpegDownloadProgress {
+  stage: 'checksum' | 'downloading' | 'verifying' | 'extracting' | 'done' | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
+export function createDefaultFfmpegDownloadGuide(): FfmpegDownloadGuide {
+  return {
+    officialSiteUrl: 'https://ffmpeg.org/download.html',
+    platformBuildsUrl: 'https://www.gyan.dev/ffmpeg/builds/',
+    platformLabel: '官方正式版静态发布包（含 ffmpeg 与 ffprobe）',
+    minVersion: '5.0',
+    recommendedVersion: '7.0+',
+    autoDownloadSupported: true,
+    estimatedSizeLabel: '约 100–120 MB',
+    manualHint:
+      '访问官网下载正式版压缩包并解压，再点击「指定 ffmpeg 路径」选择 bin/ffmpeg.exe（或 ffmpeg）即可。',
+  };
 }
 
 export type OcrEngineMode = 'auto' | 'ppocr_v5' | 'native';

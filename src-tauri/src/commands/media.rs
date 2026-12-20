@@ -9,15 +9,18 @@ use pinshot_core::{
     format_export_file_name, generate_auto_zoom_segments,
     parse_srt_captions as core_parse_srt_captions, AudioInputDeviceInfo, AudioLevelPayload,
     CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, DisplayTargetInfo,
-    FfmpegDetectedCandidate, FfmpegPluginStatus, GifRecordingConfig, GifRecordingState,
-    GifRecordingStatus, ImageUploadProvider, ProFeatureKey, RecordableWindowInfo, RecordingConfig,
-    RecordingMarker, RecordingState, RecordingStatus, RecordingTargetKind,
-    RecordingTelemetrySidecar, RecordingWorkflowMode, RectArea, ScrollStitchProgress,
-    StudioCaptionCue, StudioExportFormat, StudioExportRequest, StudioExportResult,
-    StudioZoomSegment, VideoExportSession, VideoSegmentRequest, VideoStudioProject,
-    VideoTranscodeProfile, VideoTrimSpeedRequest,
+    FfmpegDetectedCandidate, FfmpegDownloadGuide, FfmpegDownloadProgress, FfmpegPluginStatus,
+    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ImageUploadProvider, ProFeatureKey,
+    RecordableWindowInfo, RecordingConfig, RecordingMarker, RecordingState, RecordingStatus,
+    RecordingTargetKind, RecordingTelemetrySidecar, RecordingWorkflowMode, RectArea,
+    ScrollStitchProgress, StudioCaptionCue, StudioExportFormat, StudioExportRequest,
+    StudioExportResult, StudioZoomSegment, VideoExportSession, VideoSegmentRequest,
+    VideoStudioProject, VideoTranscodeProfile, VideoTrimSpeedRequest, APP_VERSION,
 };
-use pinshot_media::{studio_project_path, telemetry_sidecar_path};
+use pinshot_media::{
+    current_official_ffmpeg_download_plan, parse_sha256_text, studio_project_path,
+    telemetry_sidecar_path,
+};
 use pinshot_platform::{
     copy_file_to_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, encode_rgba_png_fast,
     get_cursor_position_physical, list_displays, list_recordable_windows as platform_list_windows,
@@ -2122,6 +2125,320 @@ fn resolve_target_video_path(
         .clone()
         .ok_or_else(|| "当前没有打开的视频导出会话".to_string())?;
     Ok(session.video_path)
+}
+
+#[tauri::command]
+pub fn get_ffmpeg_download_guide() -> FfmpegDownloadGuide {
+    current_official_ffmpeg_download_plan().guide
+}
+
+#[tauri::command]
+pub async fn cancel_ffmpeg_download(state: State<'_, AppState>) -> Result<(), String> {
+    state.ffmpeg_download_cancel.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+struct AtomicDownloadFlagGuard<'a>(&'a AtomicBool);
+impl Drop for AtomicDownloadFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn emit_ffmpeg_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    percent: f64,
+    message: impl Into<String>,
+) {
+    let _ = app.emit(
+        "ffmpeg-download-progress",
+        FfmpegDownloadProgress {
+            stage: stage.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            percent: percent.clamp(0.0, 100.0),
+            message: message.into(),
+        },
+    );
+}
+
+fn is_allowed_ffmpeg_download_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    !lower.is_empty()
+        && lower != "localhost"
+        && !lower.ends_with(".local")
+        && !lower.ends_with(".internal")
+        && lower.parse::<std::net::IpAddr>().is_err()
+}
+
+async fn download_url_to_temp_file(
+    client: &reqwest::Client,
+    url: &str,
+    dst_path: &Path,
+    max_bytes: u64,
+    cancel_flag: &AtomicBool,
+    app: &AppHandle,
+    label: &str,
+    pct_start: f64,
+    pct_span: f64,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("官方下载地址格式无效: {e}"))?;
+    if !is_allowed_ffmpeg_download_url(&parsed) {
+        return Err("下载地址不符合 HTTPS 安全校验要求，已拒绝".to_string());
+    }
+
+    let mut resp = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("连接官方服务器下载 {label} 失败，请检查网络或代理设置 ({e})"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "官方服务器返回 HTTP {}，暂时无法下载 {label}，请稍后重试或前往官网手动下载",
+            resp.status()
+        ));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    if total_bytes > max_bytes {
+        return Err(format!(
+            "{label} 文件体积（{} MB）超出安全上限，已中止下载",
+            total_bytes / (1024 * 1024)
+        ));
+    }
+
+    let mut file = tokio::fs::File::create(dst_path)
+        .await
+        .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut last_emitted_bytes: u64 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("下载 {label} 网络中断，请重试 ({e})"))?
+    {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("已取消 FFmpeg 下载".to_string());
+        }
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > max_bytes {
+            return Err(format!("{label} 下载体积超过安全上限，已安全中止"));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入下载缓存失败: {e}"))?;
+
+        if downloaded.saturating_sub(last_emitted_bytes) >= 128 * 1024
+            || last_emit.elapsed() >= Duration::from_millis(160)
+        {
+            let ratio = if total_bytes > 0 {
+                (downloaded as f64 / total_bytes as f64).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let pct = pct_start + ratio * pct_span;
+            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let msg = if total_bytes > 0 {
+                let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                format!("正在从官方源下载 {label}：{dl_mb:.1} / {tot_mb:.1} MB…")
+            } else {
+                format!("正在从官方源下载 {label}：已下载 {dl_mb:.1} MB…")
+            };
+            emit_ffmpeg_progress(app, "downloading", downloaded, total_bytes, pct, msg);
+            last_emitted_bytes = downloaded;
+            last_emit = std::time::Instant::now();
+        }
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("刷新临时下载文件失败: {e}"))?;
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("已取消 FFmpeg 下载".to_string());
+    }
+    Ok(downloaded)
+}
+
+#[tauri::command]
+pub async fn download_official_ffmpeg(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FfmpegPluginStatus, String> {
+    let plan = current_official_ffmpeg_download_plan();
+    if !plan.guide.auto_download_supported || plan.primary_zip_url.is_empty() {
+        return Err(format!(
+            "当前系统暂不支持一键下载，请前往官网 {} 下载 FFmpeg {} 及以上版本后手动指定路径",
+            plan.guide.official_site_url, plan.guide.min_version
+        ));
+    }
+
+    if state
+        .ffmpeg_downloading
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("FFmpeg 正在从官网下载中，请稍候…".to_string());
+    }
+    let _busy_guard = AtomicDownloadFlagGuard(&state.ffmpeg_downloading);
+    state.ffmpeg_download_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.ffmpeg_download_cancel);
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("重定向次数过多")
+        } else if !is_allowed_ffmpeg_download_url(attempt.url()) {
+            attempt.error("重定向目标不是安全的 HTTPS 地址")
+        } else {
+            attempt.follow()
+        }
+    });
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600))
+        .redirect(redirect_policy)
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+    let expected_zip_sha256 = if let Some(ref sha_url) = plan.primary_sha256_url {
+        emit_ffmpeg_progress(
+            &app,
+            "checksum",
+            0,
+            0,
+            2.0,
+            "正在获取官方 SHA-256 完整性校验值…",
+        );
+        let parsed = reqwest::Url::parse(sha_url)
+            .map_err(|e| format!("官方校验地址无效: {e}"))?;
+        if !is_allowed_ffmpeg_download_url(&parsed) {
+            return Err("官方校验地址不安全，已拒绝".to_string());
+        }
+        let resp = client
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| format!("获取官方 SHA-256 校验值失败，请检查网络连接 ({e})"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "获取官方 SHA-256 校验值失败 (HTTP {})，请稍后重试",
+                resp.status()
+            ));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取官方 SHA-256 校验值失败: {e}"))?;
+        let digest = parse_sha256_text(&text).ok_or_else(|| {
+            "官方校验文件格式异常，为保障安全已中止自动安装".to_string()
+        })?;
+        Some(digest)
+    } else {
+        None
+    };
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err("已取消 FFmpeg 下载".to_string());
+    }
+
+    let tmp_dir = state.app_data_dir.join("transcode_tmp");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let dl_id = uuid::Uuid::new_v4().simple().to_string();
+    let primary_zip_path = tmp_dir.join(format!("ffmpeg_official_{dl_id}.zip"));
+    let _primary_guard = TempFileGuard::new(Some(primary_zip_path.clone()));
+
+    let has_separate_ffprobe = plan.ffprobe_zip_url.is_some();
+    let primary_span = if has_separate_ffprobe { 50.0 } else { 82.0 };
+    emit_ffmpeg_progress(
+        &app,
+        "downloading",
+        0,
+        0,
+        4.0,
+        "正在连接官方发布源下载 FFmpeg 正式版…",
+    );
+    let primary_bytes = download_url_to_temp_file(
+        &client,
+        &plan.primary_zip_url,
+        &primary_zip_path,
+        plan.max_archive_bytes,
+        &cancel_flag,
+        &app,
+        "FFmpeg 正式版",
+        4.0,
+        primary_span,
+    )
+    .await?;
+
+    let mut ffprobe_zip_path_opt: Option<PathBuf> = None;
+    let mut _ffprobe_guard = TempFileGuard::new(None);
+    if let Some(ref probe_url) = plan.ffprobe_zip_url {
+        let p = tmp_dir.join(format!("ffprobe_official_{dl_id}.zip"));
+        _ffprobe_guard = TempFileGuard::new(Some(p.clone()));
+        let _ = download_url_to_temp_file(
+            &client,
+            probe_url,
+            &p,
+            plan.max_archive_bytes,
+            &cancel_flag,
+            &app,
+            "ffprobe 组件",
+            54.0,
+            32.0,
+        )
+        .await?;
+        ffprobe_zip_path_opt = Some(p);
+    }
+
+    emit_ffmpeg_progress(
+        &app,
+        "verifying",
+        primary_bytes,
+        primary_bytes,
+        90.0,
+        "正在校验 SHA-256 完整性并解压安装 ffmpeg / ffprobe…",
+    );
+
+    let app_bg = app.clone();
+    let p_zip = primary_zip_path.clone();
+    let f_zip = ffprobe_zip_path_opt.clone();
+    let sha_opt = expected_zip_sha256.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let out = st
+            .media_manager
+            .install_ffmpeg_from_archives(&p_zip, sha_opt.as_deref(), f_zip.as_deref())
+            .map_err(|e| e.to_string())?;
+        st.media_stream_server
+            .update_ffmpeg_binary(st.media_manager.verified_ffmpeg_binary());
+        Ok::<FfmpegPluginStatus, String>(out)
+    })
+    .await
+    .map_err(|e| format!("解压安装 FFmpeg 线程异常: {e}"))??;
+
+    emit_ffmpeg_progress(
+        &app,
+        "done",
+        primary_bytes,
+        primary_bytes,
+        100.0,
+        "FFmpeg 已自动校验并安装就绪",
+    );
+    let _ = app.emit("ffmpeg-status-updated", &status);
+    Ok(status)
 }
 
 #[tauri::command]

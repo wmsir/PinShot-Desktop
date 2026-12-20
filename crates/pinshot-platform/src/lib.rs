@@ -179,6 +179,20 @@ pub fn disable_window_dwm_transitions(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Cloaks or uncloaks a native window (`DWMWA_CLOAK` on Windows) so WebView2 can pre-composite its
+/// first frame while completely invisible to the user, eliminating cold-start white flashes.
+pub fn set_window_cloaked(hwnd_raw: isize, cloaked: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_window_cloaked(hwnd_raw, cloaked)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, cloaked);
+        false
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub use windows::Win32FastScreenCapturer;
 

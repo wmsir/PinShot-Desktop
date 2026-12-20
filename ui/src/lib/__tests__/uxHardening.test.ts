@@ -463,4 +463,42 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(mediaHubSrc).not.toMatch(/WebGL2|whisper\.cpp|whisper-cli/);
     expect(settingsTabSrc).not.toContain('AppBar');
   });
+
+  it('guards Windows DWM-cloaked zero-white-screen startup and official FFmpeg one-click download + version guide', () => {
+    const winPlatformRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-platform/src/windows.rs'),
+      'utf8'
+    );
+    const windowsRs = readFileSync(resolve(__dirname, '../../../../src-tauri/src/windows.rs'), 'utf8');
+    const appSvelte = readFileSync(resolve(__dirname, '../../App.svelte'), 'utf8');
+    const indexHtml = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
+    const dashboardSrc = readFileSync(resolve(__dirname, '../../views/DashboardView.svelte'), 'utf8');
+    const mediaHubSrc = readFileSync(resolve(__dirname, '../../components/MediaHubTab.svelte'), 'utf8');
+    const settingsTabSrc = readFileSync(resolve(__dirname, '../../components/SettingsTab.svelte'), 'utf8');
+
+    // 1. Windows startup cloaks HWND via DWMWA_CLOAK so WebView2 pre-paints tabs offscreen before reveal,
+    //    and first reveal avoids SetIsVisible(false) flash via show_main_window_impl(app, false).
+    expect(winPlatformRs).toContain('DWMWA_CLOAK');
+    expect(winPlatformRs).toContain('pub fn set_window_cloaked');
+    expect(windowsRs).toContain('MAIN_WINDOW_CLOAKED');
+    expect(windowsRs).toContain('show_main_window_impl(app, false)');
+
+    // 2. Frontend never reveals main while ActiveViewComponent is null, renders pure-CSS boot shell,
+    //    and splits fast RAM-only hydration before onInitialReady.
+    expect(indexHtml).toContain('ps-boot-shell');
+    expect(appSvelte).toContain('ps-boot-shell');
+    expect(appSvelte).toContain('postMountCapTimer');
+    expect(dashboardSrc).toContain('refreshFirstPaintCritical');
+    expect(dashboardSrc).toContain('refreshSecondaryCore');
+
+    // 3. Both MediaHubTab and SettingsTab expose official one-click FFmpeg download, cancel, official site & min version guide
+    expect(mediaHubSrc).toContain('downloadOfficialFfmpeg');
+    expect(mediaHubSrc).toContain('cancelFfmpegDownload');
+    expect(mediaHubSrc).toContain('ffmpegGuide.minVersion');
+    expect(mediaHubSrc).toContain('ffmpeg.org');
+    expect(settingsTabSrc).toContain('onDownloadOfficialFfmpeg');
+    expect(settingsTabSrc).toContain('onCancelFfmpegDownload');
+    expect(settingsTabSrc).toContain('ffmpegGuide.minVersion');
+    expect(settingsTabSrc).toContain('ffmpeg.org');
+  });
 });

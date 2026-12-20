@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 
 pub use ffmpeg_plugin::{
     build_atempo_filter_chain, build_trim_speed_args, compute_file_sha256,
-    detect_system_ffmpeg_candidates, parse_ffmpeg_version_output, FfmpegPluginManager,
+    current_official_ffmpeg_download_plan, detect_system_ffmpeg_candidates,
+    is_ffmpeg_version_sufficient, parse_ffmpeg_semver, parse_ffmpeg_version_output,
+    parse_sha256_text, FfmpegPluginManager, OfficialFfmpegDownloadPlan, FFMPEG_MIN_MAJOR_VERSION,
+    FFMPEG_MIN_VERSION_LABEL, FFMPEG_OFFICIAL_SITE_URL, FFMPEG_RECOMMENDED_VERSION_LABEL,
 };
 pub use media_probe::{
     build_live_stream_ffmpeg_args, extract_embedded_cover_jpeg_ffmpeg,
@@ -89,6 +92,19 @@ impl MediaEngineManager {
     ) -> MediaResult<FfmpegPluginStatus> {
         self.ffmpeg
             .install_from_local_path(source_binary, expected_sha256)
+    }
+
+    pub fn install_ffmpeg_from_archives(
+        &self,
+        primary_zip_path: &Path,
+        expected_zip_sha256: Option<&str>,
+        ffprobe_zip_path: Option<&Path>,
+    ) -> MediaResult<FfmpegPluginStatus> {
+        self.ffmpeg.install_from_archive_files(
+            primary_zip_path,
+            expected_zip_sha256,
+            ffprobe_zip_path,
+        )
     }
 
     pub fn uninstall_ffmpeg_plugin(&self) -> MediaResult<()> {

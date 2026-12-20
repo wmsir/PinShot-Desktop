@@ -44,11 +44,138 @@
           color: #e1e1ee;
         }
       }
+      /* Pure-CSS instant pre-mount shell shown only for main surface before Svelte mounts */
+      .ps-boot-shell {
+        display: none;
+        width: 100%;
+        height: 100%;
+        box-sizing: border-box;
+      }
+      html.ps-boot-surface .ps-boot-shell {
+        display: flex;
+      }
+      .ps-boot-aside {
+        width: 220px;
+        flex-shrink: 0;
+        padding: 18px 14px;
+        box-sizing: border-box;
+        background: #f3f1fb;
+        border-right: 1px solid rgba(25, 27, 36, 0.08);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .ps-boot-brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding-bottom: 6px;
+      }
+      .ps-boot-mark {
+        width: 30px;
+        height: 30px;
+        border-radius: 9px;
+        background: linear-gradient(145deg, #2563eb 0%, #1d4ed8 100%);
+        color: #ffffff;
+        font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
+        font-size: 14px;
+        font-weight: 800;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .ps-boot-bar {
+        height: 12px;
+        border-radius: 6px;
+        background: rgba(25, 27, 36, 0.08);
+      }
+      .ps-boot-nav-row {
+        height: 34px;
+        border-radius: 9px;
+        background: rgba(25, 27, 36, 0.05);
+      }
+      .ps-boot-nav-row.active {
+        background: rgba(37, 99, 235, 0.14);
+      }
+      .ps-boot-main {
+        flex: 1;
+        padding: 26px 28px;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      .ps-boot-hero {
+        height: 108px;
+        border-radius: 16px;
+        background: rgba(25, 27, 36, 0.045);
+      }
+      .ps-boot-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .ps-boot-card {
+        height: 92px;
+        border-radius: 14px;
+        background: rgba(25, 27, 36, 0.045);
+      }
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-aside {
+        background: #171923;
+        border-right-color: rgba(255, 255, 255, 0.08);
+      }
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-bar,
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-nav-row,
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-hero,
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-card {
+        background: rgba(255, 255, 255, 0.06);
+      }
+      html.ps-boot-surface[data-theme='dark'] .ps-boot-nav-row.active {
+        background: rgba(59, 130, 246, 0.22);
+      }
+      @media (prefers-color-scheme: dark) {
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-aside {
+          background: #171923;
+          border-right-color: rgba(255, 255, 255, 0.08);
+        }
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-bar,
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-nav-row,
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-hero,
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-card {
+          background: rgba(255, 255, 255, 0.06);
+        }
+        html.ps-boot-surface:not([data-theme='light']) .ps-boot-nav-row.active {
+          background: rgba(59, 130, 246, 0.22);
+        }
+      }
     </style>
     <script src="/boot.js"></script>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app">
+      <div class="ps-boot-shell" aria-hidden="true">
+        <div class="ps-boot-aside">
+          <div class="ps-boot-brand">
+            <div class="ps-boot-mark">瞬</div>
+            <div class="ps-boot-bar" style="width: 96px"></div>
+          </div>
+          <div class="ps-boot-nav-row active"></div>
+          <div class="ps-boot-nav-row"></div>
+          <div class="ps-boot-nav-row"></div>
+          <div class="ps-boot-nav-row"></div>
+          <div class="ps-boot-nav-row"></div>
+          <div class="ps-boot-nav-row"></div>
+        </div>
+        <div class="ps-boot-main">
+          <div class="ps-boot-hero"></div>
+          <div class="ps-boot-grid">
+            <div class="ps-boot-card"></div>
+            <div class="ps-boot-card"></div>
+            <div class="ps-boot-card"></div>
+          </div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
