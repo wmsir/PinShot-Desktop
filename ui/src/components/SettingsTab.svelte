@@ -520,6 +520,14 @@
     }
   }
 
+  async function handlePickAndEnableLocalFfmpeg(): Promise<void> {
+    if (!onPickFfmpegBinary || !onEnableSystemFfmpeg) return;
+    const picked = await onPickFfmpegBinary();
+    if (picked) {
+      onEnableSystemFfmpeg(picked);
+    }
+  }
+
   function patch<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
     onUpdateSettings({ ...settings, [key]: value });
   }
@@ -2604,6 +2612,17 @@
             {detectingFfmpeg ? '检测中…' : '🔍 自动检测本机 FFmpeg'}
           </button>
         {/if}
+        {#if onPickFfmpegBinary && onEnableSystemFfmpeg}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={installingFfmpeg || downloadingFfmpeg}
+            aria-label="手动指定本机自己下载的 ffmpeg 可执行文件路径"
+            onclick={handlePickAndEnableLocalFfmpeg}
+          >
+            📂 指定本地 ffmpeg 路径
+          </button>
+        {/if}
       </div>
     </div>
 
@@ -2699,51 +2718,54 @@
         </button>
       </div>
     {:else}
-      <div class="plugin-install-form">
-        <div class="plugin-path-row">
+      <details class="ffmpeg-adv-sha">
+        <summary>高级选项：导入自己下载的 FFmpeg 并按 64 位 SHA-256 校验复制到独立插件目录</summary>
+        <div class="plugin-install-form">
+          <div class="plugin-path-row">
+            <input
+              type="text"
+              class="text-input"
+              bind:value={ffmpegSourceInput}
+              placeholder="选择本机已下载的 ffmpeg / ffmpeg.exe 可执行文件路径"
+              aria-label="输入本机 FFmpeg 可执行文件路径"
+            />
+            {#if onPickFfmpegBinary}
+              <button
+                type="button"
+                class="btn btn-secondary"
+                aria-label="浏览选择本机 ffmpeg 可执行文件"
+                onclick={handleBrowseFfmpeg}
+              >
+                📂 浏览本地文件
+              </button>
+            {/if}
+          </div>
           <input
             type="text"
-            class="text-input"
-            bind:value={ffmpegSourceInput}
-            placeholder="选择本机已下载的 ffmpeg / ffmpeg.exe 可执行文件路径"
-            aria-label="输入本机 FFmpeg 可执行文件路径"
+            class="text-input mono"
+            bind:value={ffmpegSha256Input}
+            maxlength="64"
+            placeholder="必填：64 位十六进制 SHA-256 校验值（防篡改核验）"
+            aria-label="输入必填的 64 位 FFmpeg SHA-256 校验哈希"
           />
-          {#if onPickFfmpegBinary}
+          <div class="plugin-submit-row">
+            <span class="sha-hint" class:ok={isValidSha256}>
+              {isValidSha256
+                ? '✓ SHA-256 格式有效，可导入校验'
+                : `需提供完整 64 位 SHA-256 十六进制哈希（当前 ${ffmpegSha256Input.trim().length}/64 位）`}
+            </span>
             <button
               type="button"
-              class="btn btn-secondary"
-              aria-label="浏览选择本机 ffmpeg 可执行文件"
-              onclick={handleBrowseFfmpeg}
+              class="btn btn-primary"
+              disabled={installingFfmpeg || !ffmpegSourceInput.trim() || !isValidSha256}
+              aria-label="校验并安装可选 FFmpeg 插件"
+              onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim().toLowerCase())}
             >
-              📂 浏览本地文件
+              {installingFfmpeg ? '校验安装中…' : '导入并校验安装'}
             </button>
-          {/if}
+          </div>
         </div>
-        <input
-          type="text"
-          class="text-input mono"
-          bind:value={ffmpegSha256Input}
-          maxlength="64"
-          placeholder="必填：64 位十六进制 SHA-256 校验值（防篡改核验）"
-          aria-label="输入必填的 64 位 FFmpeg SHA-256 校验哈希"
-        />
-        <div class="plugin-submit-row">
-          <span class="sha-hint" class:ok={isValidSha256}>
-            {isValidSha256
-              ? '✓ SHA-256 格式有效，可导入校验'
-              : `需提供完整 64 位 SHA-256 十六进制哈希（当前 ${ffmpegSha256Input.trim().length}/64 位）`}
-          </span>
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={installingFfmpeg || !ffmpegSourceInput.trim() || !isValidSha256}
-            aria-label="校验并安装可选 FFmpeg 插件"
-            onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim().toLowerCase())}
-          >
-            {installingFfmpeg ? '校验安装中…' : '导入并校验安装'}
-          </button>
-        </div>
-      </div>
+      </details>
     {/if}
   </section>
 
@@ -3417,6 +3439,26 @@
 
   .link-inline-btn:hover {
     opacity: 0.82;
+  }
+
+  .ffmpeg-adv-sha {
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-surface-subtle);
+  }
+
+  .ffmpeg-adv-sha summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    list-style-position: inside;
+  }
+
+  .ffmpeg-adv-sha[open] summary {
+    margin-bottom: 10px;
+    color: var(--text-primary);
   }
 
   .title-with-badge {

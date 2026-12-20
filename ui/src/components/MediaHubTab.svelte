@@ -117,11 +117,20 @@
   interface Props {
     isPro: boolean;
     standalone?: boolean;
+    active?: boolean;
     onNotify?: (msg: string) => void;
     onOpenProTab?: () => void;
+    onPipStateChange?: (active: boolean) => void;
   }
 
-  let { isPro, standalone = false, onNotify, onOpenProTab }: Props = $props();
+  let {
+    isPro,
+    standalone = false,
+    active = true,
+    onNotify,
+    onOpenProTab,
+    onPipStateChange,
+  }: Props = $props();
 
   type HubView = 'player' | 'posters' | 'sources' | 'engines';
   type SidePanelTab = 'subtitles' | 'vocab' | 'enhance';
@@ -164,6 +173,7 @@
   let mirrorX = $state(false);
   let aspectMode = $state<AspectMode>('auto');
   let isFullscreen = $state(false);
+  let inPictureInPicture = $state(false);
   let hudOverlayText = $state('');
   let hudTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -466,12 +476,17 @@
       return;
     }
     try {
+      videoEl.disablePictureInPicture = false;
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
+        inPictureInPicture = false;
+        onPipStateChange?.(false);
         flashHud('已退出画中画');
       } else if (typeof videoEl.requestPictureInPicture === 'function') {
         await videoEl.requestPictureInPicture();
-        flashHud('已进入画中画 (PiP)');
+        inPictureInPicture = true;
+        onPipStateChange?.(true);
+        flashHud('已进入画中画 (PiP) · 切换其他页签不会暂停播放');
       } else {
         flashHud('当前内核暂不支持画中画，可使用「独立影院窗」+ T 键置顶');
       }
@@ -1042,6 +1057,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent): void {
+    if (!active) return;
     if (e.isComposing || e.keyCode === 229) return;
     if (jumpModalOpen && e.key === 'Escape') {
       e.preventDefault();
@@ -1844,13 +1860,14 @@
   }
 
   function syncRenderLoopState(): void {
+    const isPlayerVisible = active && hubView === 'player';
     const activeVideoGl =
-      hubView === 'player' && session !== null && enhance.enabled && !isAudioMode && isPlaying;
+      isPlayerVisible && session !== null && enhance.enabled && !isAudioMode && isPlaying;
     const activeSpectrum =
-      hubView === 'player' && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+      isPlayerVisible && session !== null && isAudioMode && isPlaying && analyserNode !== null;
     if (!activeVideoGl && !activeSpectrum) {
       stopRenderLoop();
-      if (hubView === 'player' && session !== null && enhance.enabled && !isAudioMode) {
+      if (isPlayerVisible && session !== null && enhance.enabled && !isAudioMode) {
         requestSingleGlFrame();
       }
       return;
@@ -1858,10 +1875,11 @@
     if (renderRafId) return;
 
     const tick = () => {
+      const stillVisible = active && hubView === 'player';
       const stillVideoGl =
-        hubView === 'player' && session !== null && enhance.enabled && !isAudioMode && isPlaying;
+        stillVisible && session !== null && enhance.enabled && !isAudioMode && isPlaying;
       const stillSpectrum =
-        hubView === 'player' && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+        stillVisible && session !== null && isAudioMode && isPlaying && analyserNode !== null;
       if (!stillVideoGl && !stillSpectrum) {
         renderRafId = 0;
         return;
@@ -1917,7 +1935,27 @@
   }
 
   $effect(() => {
+    const el = videoEl;
+    if (!el) return;
+    const onEnterPip = () => {
+      inPictureInPicture = true;
+      onPipStateChange?.(true);
+    };
+    const onLeavePip = () => {
+      inPictureInPicture = false;
+      onPipStateChange?.(false);
+    };
+    el.addEventListener('enterpictureinpicture', onEnterPip);
+    el.addEventListener('leavepictureinpicture', onLeavePip);
+    return () => {
+      el.removeEventListener('enterpictureinpicture', onEnterPip);
+      el.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  });
+
+  $effect(() => {
     // Re-evaluate on-demand render loop whenever playback state, tab visibility, or GPU enhance changes
+    void active;
     void hubView;
     void session;
     void isPlaying;
@@ -2159,6 +2197,9 @@
           class="btn-ghost-sm"
           aria-label="弹出独立影院播放窗口"
           onclick={() => {
+            if (typeof document !== 'undefined' && document.pictureInPictureElement === videoEl) {
+              void document.exitPictureInPicture().catch(() => {});
+            }
             if (videoEl && !videoEl.paused) {
               videoEl.pause();
             }
@@ -2185,7 +2226,13 @@
   <!-- VIEW 1: UNIVERSAL MEDIA PLAYER + AI BILINGUAL SUBTITLE STUDY STUDIO  -->
   <!-- Kept mounted across tab switches so audio & hardware video enhancement contexts never detach -->
   <!-- ==================================================================== -->
-  <div class="player-shell" class:with-side={showSidePanel} class:tab-hidden={hubView !== 'player'}>
+  <div
+    class="player-shell"
+    class:with-side={showSidePanel}
+    class:tab-hidden={hubView !== 'player'}
+    inert={hubView !== 'player'}
+    aria-hidden={hubView !== 'player'}
+  >
       <section
         class="stage-area"
         bind:this={stageEl}
@@ -2870,11 +2917,12 @@
                 <button
                   type="button"
                   class="t-btn"
+                  class:active={inPictureInPicture}
                   title="画中画 PiP (P)"
                   aria-label="切换画中画窗口"
                   onclick={() => void togglePictureInPicture()}
                 >
-                  <span>PiP</span>
+                  <span>{inPictureInPicture ? '画中画中' : 'PiP'}</span>
                 </button>
 
                 <button
@@ -3553,7 +3601,7 @@
   <!-- ==================================================================== -->
   <!-- VIEW 4: OFFLINE WHISPER & FFMPEG ENGINE EXTENSION MANAGER            -->
   <!-- ==================================================================== -->
-  {:else}
+  {:else if hubView === 'engines'}
     <div class="engines-view">
       <!-- FFmpeg Hybrid Decoder Card -->
       <div class="engine-card">
@@ -3881,7 +3929,16 @@
   }
 
   .player-shell.tab-hidden {
-    display: none;
+    position: fixed;
+    left: -99999px;
+    top: -99999px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    visibility: hidden;
+    z-index: -1;
   }
 
   .stage-area {
@@ -4347,6 +4404,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .t-btn,
@@ -5099,6 +5157,7 @@
   /* Engines View */
   .engines-view {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;

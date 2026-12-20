@@ -263,6 +263,7 @@
 
   let activeTab = $state<NavTab>('launchpad');
   let contentEl = $state<HTMLElement | null>(null);
+  let mediaPipActive = $state(false);
   let focusLicenseSignal = $state(0);
   let settings = $state<AppSettings>(createDefaultAppSettings());
   let entitlement = $state<EntitlementStatus>(createDefaultEntitlementStatus());
@@ -2379,7 +2380,9 @@
             <Icon name={nav.icon} size={16} />
           </span>
           <span class="nav-label">{nav.label}</span>
-          {#if nav.id === 'pins' && pins.length > 0}
+          {#if nav.id === 'media' && mediaPipActive}
+            <span class="nav-count pip-live">画中画</span>
+          {:else if nav.id === 'pins' && pins.length > 0}
             <span class="nav-count mono">{pins.length}</span>
           {:else if nav.id === 'clipboard' && (clipboardEntries.length > 0 || clipboardStatus.totalItems > 0)}
             <span class="nav-count mono">{clipboardEntries.length || clipboardStatus.totalItems}</span>
@@ -2525,6 +2528,22 @@
 
   <!-- Right Main Content -->
   <main class="content" bind:this={contentEl}>
+    {#if LoadedMediaHubTab}
+      <div
+        class="media-hub-host"
+        class:is-inactive={activeTab !== 'media'}
+        inert={activeTab !== 'media'}
+        aria-hidden={activeTab !== 'media'}
+      >
+        <LoadedMediaHubTab
+          isPro={entitlement.isPro}
+          active={activeTab === 'media'}
+          onNotify={notify}
+          onOpenProTab={() => (activeTab = 'pro')}
+          onPipStateChange={(inPip) => (mediaPipActive = inPip)}
+        />
+      </div>
+    {/if}
     {#if activeTab === 'launchpad'}
       <div class="launchpad">
         <header class="studio-header">
@@ -3081,14 +3100,6 @@
           </div>
         </section>
       </div>
-    {:else if activeTab === 'media'}
-      {#if LoadedMediaHubTab}
-        <LoadedMediaHubTab
-          isPro={entitlement.isPro}
-          onNotify={notify}
-          onOpenProTab={() => (activeTab = 'pro')}
-        />
-      {/if}
     {:else if activeTab === 'pins'}
       {#if LoadedPinManagerTab}
         <LoadedPinManagerTab
@@ -4299,6 +4310,34 @@
     height: 100%;
     overflow-y: auto;
     padding: 22px 28px 32px;
+  }
+
+  .media-hub-host {
+    width: 100%;
+    height: 100%;
+    min-height: 540px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .media-hub-host.is-inactive {
+    position: fixed;
+    left: -99999px;
+    top: -99999px;
+    width: 1px;
+    height: 1px;
+    min-height: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+    visibility: hidden;
+    z-index: -1;
+  }
+
+  .nav-count.pip-live {
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-weight: 700;
   }
 
   .launchpad {

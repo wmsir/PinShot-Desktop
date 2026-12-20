@@ -500,5 +500,15 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(settingsTabSrc).toContain('onCancelFfmpegDownload');
     expect(settingsTabSrc).toContain('ffmpegGuide.minVersion');
     expect(settingsTabSrc).toContain('ffmpeg.org');
+    expect(settingsTabSrc).toContain('handlePickAndEnableLocalFfmpeg');
+
+    // 4. MediaHubTab never overlaps engines-view beneath player-shell, keeps PiP alive across tab switches
+    expect(mediaHubSrc).toContain("{:else if hubView === 'engines'}");
+    expect(mediaHubSrc).not.toMatch(/\{:else\}\s*<div class="engines-view">/);
+    expect(mediaHubSrc).toContain('if (!active) return;');
+    expect(mediaHubSrc).toContain('inert={hubView !== \'player\'}');
+    expect(dashboardSrc).toContain('class="media-hub-host"');
+    expect(dashboardSrc).toContain('inert={activeTab !== \'media\'}');
+    expect(dashboardSrc).toContain('active={activeTab === \'media\'}');
   });
 });
