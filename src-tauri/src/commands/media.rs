@@ -2180,18 +2180,31 @@ fn is_allowed_ffmpeg_download_url(url: &reqwest::Url) -> bool {
         && lower.parse::<std::net::IpAddr>().is_err()
 }
 
-async fn download_url_to_temp_file(
-    client: &reqwest::Client,
-    url: &str,
-    dst_path: &Path,
+struct FfmpegDownloadTarget<'a> {
+    url: &'a str,
+    dst_path: &'a Path,
     max_bytes: u64,
-    cancel_flag: &AtomicBool,
-    app: &AppHandle,
-    label: &str,
+    label: &'a str,
     pct_start: f64,
     pct_span: f64,
+}
+
+async fn download_url_to_temp_file(
+    client: &reqwest::Client,
+    cancel_flag: &AtomicBool,
+    app: &AppHandle,
+    target: FfmpegDownloadTarget<'_>,
 ) -> Result<u64, String> {
     use tokio::io::AsyncWriteExt;
+
+    let FfmpegDownloadTarget {
+        url,
+        dst_path,
+        max_bytes,
+        label,
+        pct_start,
+        pct_span,
+    } = target;
 
     let parsed = reqwest::Url::parse(url).map_err(|e| format!("官方下载地址格式无效: {e}"))?;
     if !is_allowed_ffmpeg_download_url(&parsed) {
@@ -2372,14 +2385,16 @@ pub async fn download_official_ffmpeg(
     );
     let primary_bytes = download_url_to_temp_file(
         &client,
-        &plan.primary_zip_url,
-        &primary_zip_path,
-        plan.max_archive_bytes,
         &cancel_flag,
         &app,
-        "FFmpeg 正式版",
-        4.0,
-        primary_span,
+        FfmpegDownloadTarget {
+            url: &plan.primary_zip_url,
+            dst_path: &primary_zip_path,
+            max_bytes: plan.max_archive_bytes,
+            label: "FFmpeg 正式版",
+            pct_start: 4.0,
+            pct_span: primary_span,
+        },
     )
     .await?;
 
@@ -2390,14 +2405,16 @@ pub async fn download_official_ffmpeg(
         _ffprobe_guard = TempFileGuard::new(Some(p.clone()));
         let _ = download_url_to_temp_file(
             &client,
-            probe_url,
-            &p,
-            plan.max_archive_bytes,
             &cancel_flag,
             &app,
-            "ffprobe 组件",
-            54.0,
-            32.0,
+            FfmpegDownloadTarget {
+                url: probe_url,
+                dst_path: &p,
+                max_bytes: plan.max_archive_bytes,
+                label: "ffprobe 组件",
+                pct_start: 54.0,
+                pct_span: 32.0,
+            },
         )
         .await?;
         ffprobe_zip_path_opt = Some(p);
