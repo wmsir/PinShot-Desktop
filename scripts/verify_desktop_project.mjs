@@ -875,25 +875,37 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
     }
   }
 
-  // 2. capabilities/default.json must include core:webview:default and opener:default
-  const capPath = path.join(ROOT, 'src-tauri/capabilities/default.json');
-  if (fs.existsSync(capPath)) {
-    try {
-      const cap = JSON.parse(readUtf8(capPath));
-      const perms = Array.isArray(cap.permissions) ? cap.permissions : [];
-      for (const reqPerm of ['core:webview:default', 'opener:default']) {
-        const hasPerm = perms.some((p) => (typeof p === 'string' ? p === reqPerm : p && p.identifier === reqPerm));
-        if (!hasPerm) {
-          addError(
-            capPath,
-            1,
-            'capability-permission-missing',
-            `capabilities/default.json permissions must include "${reqPerm}"`
-          );
+  // 2. capabilities/*.json covering "main" must grant core:webview:default and opener:default
+  //    (supports least-privilege capability splits such as workspace-windows.json).
+  const capDir = path.join(ROOT, 'src-tauri/capabilities');
+  const capPath = path.join(capDir, 'default.json');
+  if (fs.existsSync(capDir)) {
+    const mainPerms = new Set();
+    for (const entry of fs.readdirSync(capDir)) {
+      if (!entry.endsWith('.json')) continue;
+      const fullPath = path.join(capDir, entry);
+      try {
+        const cap = JSON.parse(readUtf8(fullPath));
+        const wins = Array.isArray(cap.windows) ? cap.windows : [];
+        if (wins.includes('main') || wins.includes('*')) {
+          for (const p of Array.isArray(cap.permissions) ? cap.permissions : []) {
+            const id = typeof p === 'string' ? p : p && typeof p.identifier === 'string' ? p.identifier : null;
+            if (id) mainPerms.add(id);
+          }
         }
+      } catch {
+        // JSON syntax error already reported in section (b)
       }
-    } catch {
-      // JSON syntax error already reported in section (b)
+    }
+    for (const reqPerm of ['core:webview:default', 'opener:default']) {
+      if (!mainPerms.has(reqPerm)) {
+        addError(
+          capPath,
+          1,
+          'capability-permission-missing',
+          `capabilities/*.json permissions covering "main" must include "${reqPerm}"`
+        );
+      }
     }
   }
 
