@@ -512,5 +512,16 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(dashboardSrc).toContain('class="media-hub-host"');
     expect(dashboardSrc).toContain('inert={activeTab !== \'media\'}');
     expect(dashboardSrc).toContain('active={activeTab === \'media\'}');
+
+    // 5. Popout cinema window (media-player) inherits & live-syncs the main window theme (never forced dark)
+    //    and exposes switchable commercial AV background skins synchronized across both windows.
+    const bootJs = readFileSync(resolve(__dirname, '../../../public/boot.js'), 'utf8');
+    expect(appSvelte).not.toMatch(/DARK_ONLY_VIEWS\s*=\s*new Set\(\[[\s\S]*?'media-player'[\s\S]*?\]\)/);
+    expect(bootJs).not.toContain("view === 'media-player'");
+    expect(windowsRs).not.toMatch(/fn is_dark_studio_window\([^)]*\)[^{]*\{[^}]*WINDOW_MEDIA_PLAYER/);
+    expect(windowsRs).toMatch(/fn sync_main_window_theme\([^)]*\)[^{]*\{[^}]*WINDOW_MEDIA_PLAYER/);
+    expect(mediaHubSrc).toContain('MEDIA_BG_THEMES');
+    expect(mediaHubSrc).toContain('bg-picker-popover');
+    expect(mediaHubSrc).toContain('broadcastMediaPlayerPrefsUpdated');
   });
 });

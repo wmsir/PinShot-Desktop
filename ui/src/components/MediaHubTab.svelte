@@ -4,6 +4,7 @@
   import Icon from './Icon.svelte';
   import MediaPlayerSettingsModal from './MediaPlayerSettingsModal.svelte';
   import {
+    broadcastMediaPlayerPrefsUpdated,
     browseMediaSourceDir,
     cancelFfmpegDownload,
     cancelWhisperTranscribe,
@@ -21,6 +22,7 @@
     exportVocabCards,
     extractEmbeddedMediaSubtitle,
     getActiveMediaPlayerSession,
+    getAppSettings,
     getFfmpegDownloadGuide,
     getFfmpegPluginStatus,
     getMediaSourcePresets,
@@ -40,6 +42,7 @@
     pickLocalSubtitleFile,
     pickSaveExportFilePath,
     registerExternalFontFile,
+    saveAppSettings,
     saveMediaPlaybackProgress,
     saveMediaSource,
     saveVocabCard,
@@ -77,25 +80,38 @@
   import {
     AUDIO_EQ_PRESETS,
     EQ_BAND_FREQUENCIES_HZ,
+    MEDIA_BG_THEMES,
     computeNextQueueIndex,
+    createDefaultMediaPlayerPreferences,
     cycleAspectMode,
     cycleRepeatMode,
     findAdjacentCueStartMs,
     formatRepeatModeLabel,
     getEqGainsForPreferences,
+    getMediaBgThemeDef,
+    isValidMediaBgTheme,
+    loadActiveHubView,
     loadMediaPlayerPreferences,
     normalizeKeyboardEventCombo,
     parseJumpTimestampToMs,
     resolveShortcutAction,
+    saveActiveHubView,
     saveMediaPlayerPreferences,
     type AspectMode,
     type AudioEqPresetId,
+    type MediaBgThemeId,
     type MediaPlayerPreferences,
   } from '../lib/mediaPlayerSettings';
+  import {
+    applyThemePreference,
+    getSavedThemePreference,
+    type ThemePreference,
+  } from '../lib/theme';
   import {
     createDefaultFfmpegDownloadGuide,
     formatDurationMmSs,
     formatFileSize,
+    type AppSettings,
     type BilingualSubtitleCue,
     type FfmpegDownloadGuide,
     type FfmpegDownloadProgress,
@@ -150,6 +166,10 @@
   let sidePanelTab = $state<SidePanelTab>('subtitles');
   let showSidePanel = $state(true);
   let statusBanner = $state('');
+  let bgPickerOpen = $state(false);
+  let bgPickerEl = $state<HTMLElement | null>(null);
+  let appThemeMode = $state<ThemePreference>(getSavedThemePreference() ?? 'system');
+  const activeBgThemeDef = $derived(getMediaBgThemeDef(playerPrefs.uiBgTheme));
 
   // Playback session & media element refs
   let session = $state<MediaPlayerSession | null>(null);
@@ -469,15 +489,25 @@
               : 'fit-auto'
   );
 
-  function updatePlayerPrefs(next: MediaPlayerPreferences): void {
+  function updatePlayerPrefs(next: MediaPlayerPreferences, broadcast = true): void {
     const prevSleep = playerPrefs.sleepTimerMinutes;
     const prevAspect = playerPrefs.defaultAspectMode;
+    const bgChanged = next.uiBgTheme !== playerPrefs.uiBgTheme;
     playerPrefs = next;
-    if (prefsSaveTimer) clearTimeout(prefsSaveTimer);
-    prefsSaveTimer = setTimeout(() => {
-      saveMediaPlayerPreferences(playerPrefs);
-      prefsSaveTimer = null;
-    }, 220);
+    if (broadcast) {
+      if (prefsSaveTimer) clearTimeout(prefsSaveTimer);
+      if (bgChanged) {
+        saveMediaPlayerPreferences(playerPrefs);
+        void broadcastMediaPlayerPrefsUpdated(playerPrefs);
+        prefsSaveTimer = null;
+      } else {
+        prefsSaveTimer = setTimeout(() => {
+          saveMediaPlayerPreferences(playerPrefs);
+          void broadcastMediaPlayerPrefsUpdated(playerPrefs);
+          prefsSaveTimer = null;
+        }, 220);
+      }
+    }
     subtitleFontSize = next.subtitleFontSizePx;
     if (next.defaultAspectMode !== prevAspect) {
       aspectMode = next.defaultAspectMode;
@@ -489,6 +519,32 @@
     if (next.sleepTimerMinutes !== prevSleep) {
       configureSleepTimer(next.sleepTimerMinutes);
     }
+  }
+
+  function selectBgTheme(skinId: MediaBgThemeId): void {
+    if (playerPrefs.uiBgTheme === skinId) {
+      bgPickerOpen = false;
+      return;
+    }
+    updatePlayerPrefs({ ...playerPrefs, uiBgTheme: skinId }, true);
+    const meta = getMediaBgThemeDef(skinId);
+    flashHud(`已切换背景：${meta.label}`);
+  }
+
+  async function handleSwitchAppTheme(mode: ThemePreference): Promise<void> {
+    appThemeMode = mode;
+    applyThemePreference(mode);
+    try {
+      const current = await getAppSettings();
+      if (current.themeMode !== mode) {
+        await saveAppSettings({ ...current, themeMode: mode });
+      }
+    } catch {
+      // Keep local theme applied even outside Tauri runtime
+    }
+    flashHud(
+      mode === 'light' ? '已切换晴空浅色外观' : mode === 'dark' ? '已切换静谧深色外观' : '外观已跟随系统'
+    );
   }
 
   function openPlayerModal(tab: 'playback' | 'eq' | 'subtitle' | 'shortcuts'): void {
@@ -2192,6 +2248,9 @@
   });
 
   onMount(() => {
+    if (standalone) {
+      hubView = loadActiveHubView();
+    }
     void refreshAllData();
 
     let disposed = false;
@@ -2201,6 +2260,17 @@
     let unlistenFfmpegDl: (() => void) | null = null;
     let unlistenFfmpegSt: (() => void) | null = null;
     let unlistenWhisperSt: (() => void) | null = null;
+    let unlistenPrefs: (() => void) | null = null;
+    let unlistenSettings: (() => void) | null = null;
+    let unlistenPopoutFocus: (() => void) | null = null;
+
+    void getAppSettings()
+      .then((st) => {
+        if (!disposed && st?.themeMode) {
+          appThemeMode = st.themeMode;
+        }
+      })
+      .catch(() => {});
 
     void (async () => {
       const fn1 = await subscribeEvent<MediaPlayerSession>(
@@ -2295,13 +2365,99 @@
         return;
       }
       unlistenWhisperSt = fn6;
+
+      const fn7 = await subscribeEvent<Partial<MediaPlayerPreferences>>(
+        'media-player-prefs-updated',
+        (payload) => {
+          if (disposed || !payload || typeof payload !== 'object') return;
+          const defaults = createDefaultMediaPlayerPreferences();
+          const merged: MediaPlayerPreferences = {
+            ...defaults,
+            ...playerPrefs,
+            ...payload,
+            uiBgTheme: isValidMediaBgTheme(payload.uiBgTheme)
+              ? payload.uiBgTheme
+              : playerPrefs.uiBgTheme,
+            keybindings: {
+              ...defaults.keybindings,
+              ...playerPrefs.keybindings,
+              ...(payload.keybindings ?? {}),
+            },
+          };
+          if (JSON.stringify(merged) !== JSON.stringify(playerPrefs)) {
+            updatePlayerPrefs(merged, false);
+          }
+        }
+      );
+      if (disposed) {
+        fn7();
+        return;
+      }
+      unlistenPrefs = fn7;
+
+      const fn8 = await subscribeEvent<AppSettings | boolean>(
+        'settings-updated',
+        (payload) => {
+          if (disposed) return;
+          if (payload && typeof payload === 'object' && 'themeMode' in payload) {
+            appThemeMode = payload.themeMode;
+          } else {
+            void getAppSettings()
+              .then((st) => {
+                if (!disposed && st?.themeMode) appThemeMode = st.themeMode;
+              })
+              .catch(() => {});
+          }
+        }
+      );
+      if (disposed) {
+        fn8();
+        return;
+      }
+      unlistenSettings = fn8;
+
+      if (standalone) {
+        const fn9 = await subscribeEvent<boolean>('media-player-updated', () => {
+          if (disposed) return;
+          hubView = loadActiveHubView();
+          playerPrefs = loadMediaPlayerPreferences();
+        });
+        if (disposed) {
+          fn9();
+          return;
+        }
+        unlistenPopoutFocus = fn9;
+      }
     })();
 
-    const onKey = (ev: KeyboardEvent) => handleKeydown(ev);
+    const onKey = (ev: KeyboardEvent) => {
+      if (bgPickerOpen && ev.key === 'Escape') {
+        bgPickerOpen = false;
+        return;
+      }
+      handleKeydown(ev);
+    };
     const onFsChange = () => {
       isFullscreen = Boolean(document.fullscreenElement);
     };
+    const onPointerDownOutside = (ev: PointerEvent) => {
+      if (!bgPickerOpen) return;
+      const target = ev.target as Node | null;
+      if (bgPickerEl && target && !bgPickerEl.contains(target)) {
+        bgPickerOpen = false;
+      }
+    };
+    const onStorageSync = (ev: StorageEvent) => {
+      if (ev.key === 'pinshot_media_player_prefs_v1') {
+        updatePlayerPrefs(loadMediaPlayerPreferences(), false);
+      } else if (ev.key === 'pinshot.theme.v1') {
+        const saved = getSavedThemePreference();
+        if (saved) appThemeMode = saved;
+      }
+    };
     window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onPointerDownOutside);
+    window.addEventListener('storage', onStorageSync);
     document.addEventListener('fullscreenchange', onFsChange);
 
     const progressTimer = setInterval(() => {
@@ -2319,6 +2475,8 @@
     return () => {
       disposed = true;
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onPointerDownOutside);
+      window.removeEventListener('storage', onStorageSync);
       document.removeEventListener('fullscreenchange', onFsChange);
       clearInterval(progressTimer);
       unlistenSession?.();
@@ -2327,6 +2485,9 @@
       unlistenFfmpegDl?.();
       unlistenFfmpegSt?.();
       unlistenWhisperSt?.();
+      unlistenPrefs?.();
+      unlistenSettings?.();
+      unlistenPopoutFocus?.();
     };
   });
 
@@ -2377,7 +2538,7 @@
   });
 </script>
 
-<div class="media-hub" class:standalone>
+<div class="media-hub" class:standalone data-bg-skin={playerPrefs.uiBgTheme}>
   <!-- Top Hub Header & Sub-View Navigation -->
   <header class="hub-header">
     <div class="hub-tabs" role="tablist" aria-label="全能影音与 AI 精听子模块">
@@ -2386,7 +2547,10 @@
         class="hub-tab"
         class:active={hubView === 'player'}
         aria-label="切换到沉浸影音与精听播放台"
-        onclick={() => (hubView = 'player')}
+        onclick={() => {
+          hubView = 'player';
+          saveActiveHubView('player');
+        }}
       >
         <Icon name="film" size={15} />
         <span>影院与精听</span>
@@ -2396,7 +2560,10 @@
         class="hub-tab"
         class:active={hubView === 'posters'}
         aria-label="切换到云盘 NAS 刮削海报墙"
-        onclick={() => (hubView = 'posters')}
+        onclick={() => {
+          hubView = 'posters';
+          saveActiveHubView('posters');
+        }}
       >
         <Icon name="grid" size={15} />
         <span>刮削海报墙</span>
@@ -2409,7 +2576,10 @@
         class="hub-tab"
         class:active={hubView === 'sources'}
         aria-label="切换到云盘 NAS 媒体源管理"
-        onclick={() => (hubView = 'sources')}
+        onclick={() => {
+          hubView = 'sources';
+          saveActiveHubView('sources');
+        }}
       >
         <Icon name="cloud" size={15} />
         <span>云盘 / NAS 源</span>
@@ -2422,7 +2592,10 @@
         class="hub-tab"
         class:active={hubView === 'engines'}
         aria-label="切换到扩展插件中心"
-        onclick={() => (hubView = 'engines')}
+        onclick={() => {
+          hubView = 'engines';
+          saveActiveHubView('engines');
+        }}
       >
         <Icon name="sparkles" size={15} />
         <span>扩展插件</span>
@@ -2433,6 +2606,85 @@
     </div>
 
     <div class="hub-actions">
+      <!-- Commercial Appearance & Background Skin Switcher -->
+      <div class="bg-picker-wrap" bind:this={bgPickerEl}>
+        <button
+          type="button"
+          class="btn-ghost-sm bg-picker-trigger"
+          class:open={bgPickerOpen}
+          aria-haspopup="dialog"
+          aria-expanded={bgPickerOpen}
+          aria-label="切换影音界面外观与背景皮肤"
+          onclick={() => (bgPickerOpen = !bgPickerOpen)}
+        >
+          <span class="bg-swatch-dot" style={`background: ${activeBgThemeDef.swatch};`} aria-hidden="true"></span>
+          <Icon name="palette" size={14} />
+          <span>背景</span>
+        </button>
+
+        {#if bgPickerOpen}
+          <div class="bg-picker-popover" role="dialog" aria-label="影音外观与背景皮肤切换">
+            <div class="bgp-section">
+              <div class="bgp-sec-head">
+                <strong>整体外观模式</strong>
+                <span>主窗口与独立影院窗同步</span>
+              </div>
+              <div class="bgp-mode-seg" role="radiogroup" aria-label="切换全局明暗模式">
+                {#each [
+                  ['system', '跟随系统'],
+                  ['light', '晴空浅色'],
+                  ['dark', '静谧深色'],
+                ] as [modeId, modeLabel]}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={appThemeMode === modeId}
+                    class="bgp-mode-btn"
+                    class:active={appThemeMode === modeId}
+                    aria-label={`切换界面外观为 ${modeLabel}`}
+                    onclick={() => void handleSwitchAppTheme(modeId as ThemePreference)}
+                  >
+                    {modeLabel}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="bgp-section">
+              <div class="bgp-sec-head">
+                <strong>影音背景皮肤</strong>
+                <span>{activeBgThemeDef.label}</span>
+              </div>
+              <div class="bgp-skin-grid" role="radiogroup" aria-label="选择影音背景皮肤">
+                {#each MEDIA_BG_THEMES as skin (skin.id)}
+                  {@const selected = playerPrefs.uiBgTheme === skin.id}
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    class="bgp-skin-card"
+                    class:active={selected}
+                    aria-label={`切换影音背景皮肤为 ${skin.label}`}
+                    onclick={() => selectBgTheme(skin.id)}
+                  >
+                    <div class="bgp-skin-preview" style={`background: ${skin.swatch};`}>
+                      <span class="bgp-mini-bar" aria-hidden="true"></span>
+                      {#if selected}
+                        <span class="bgp-check" aria-hidden="true"><Icon name="check" size={11} /></span>
+                      {/if}
+                    </div>
+                    <div class="bgp-skin-info">
+                      <strong>{skin.label}</strong>
+                      <span>{skin.tagline}</span>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </div>
+        {/if}
+      </div>
+
       <button
         type="button"
         class="btn-primary-sm"
@@ -2454,6 +2706,8 @@
             if (videoEl && !videoEl.paused) {
               videoEl.pause();
             }
+            saveActiveHubView(hubView);
+            saveMediaPlayerPreferences(playerPrefs);
             void openMediaPlayerPopout();
           }}
         >
@@ -2486,6 +2740,8 @@
   >
       <section
         class="stage-area"
+        class:stage-video-active={Boolean(session) && !isAudioMode}
+        data-bg-skin={playerPrefs.uiBgTheme}
         bind:this={stageEl}
         onpointerdown={handleStagePointerDown}
         onpointermove={handleStagePointerMove}
@@ -2494,6 +2750,15 @@
         onwheel={handleStageWheel}
         aria-label="音视频播放舞台"
       >
+        {#if playerPrefs.uiBgTheme === 'album_ambient'}
+          <div class="stage-cover-aura" aria-hidden="true">
+            {#if session?.coverArtUrl && !coverArtFailed}
+              <img class="stage-cover-aura-img" src={session.coverArtUrl} alt="" />
+            {:else}
+              <div class="stage-cover-aura-mesh" class:playing={isPlaying}></div>
+            {/if}
+          </div>
+        {/if}
         {#if !session}
           <div class="empty-stage">
             <div class="empty-icon"><Icon name="film" size={40} /></div>
@@ -4267,12 +4532,336 @@
     background: var(--bg-canvas);
     color: var(--text-primary);
     gap: 10px;
+    transition: background 0.28s ease, color 0.2s ease;
   }
 
   .media-hub.standalone {
     height: 100vh;
-    padding: 10px;
+    padding: 12px 14px;
     box-sizing: border-box;
+  }
+
+  .media-hub:not(.standalone):not([data-bg-skin='follow_app']) {
+    padding: 12px;
+    border-radius: 16px;
+    border: 1px solid var(--border-subtle);
+    box-sizing: border-box;
+  }
+
+  /* ====================================================================== */
+  /* Commercial AV UI Background Skins (synced Main <-> Popout Cinema)      */
+  /* ====================================================================== */
+  .media-hub[data-bg-skin='studio_frost'] {
+    --bg-canvas: linear-gradient(155deg, #f8faff 0%, #eef2ff 52%, #f4f7ff 100%);
+    --bg-card: rgba(255, 255, 255, 0.86);
+    --bg-card-hover: rgba(241, 245, 255, 0.94);
+    --bg-surface-subtle: rgba(238, 242, 255, 0.78);
+    --bg-input: rgba(255, 255, 255, 0.92);
+    --text-primary: #0f172a;
+    --text-secondary: #334155;
+    --text-muted: #64748b;
+    --border-subtle: rgba(148, 163, 184, 0.28);
+    --border-strong: rgba(100, 116, 139, 0.42);
+    --brand-primary: #2563eb;
+    --brand-hover: #1d4ed8;
+    --brand-text: #1d4ed8;
+    --brand-soft: rgba(37, 99, 235, 0.11);
+    --brand-ring: rgba(37, 99, 235, 0.28);
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='cinema_obsidian'] {
+    --bg-canvas: linear-gradient(160deg, #0b0c10 0%, #07080c 55%, #050608 100%);
+    --bg-card: rgba(20, 22, 30, 0.88);
+    --bg-card-hover: rgba(30, 34, 46, 0.94);
+    --bg-surface-subtle: rgba(26, 29, 39, 0.85);
+    --bg-input: rgba(14, 16, 22, 0.92);
+    --text-primary: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --border-subtle: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(148, 163, 184, 0.28);
+    --brand-soft: rgba(59, 130, 246, 0.18);
+    --brand-ring: rgba(96, 165, 250, 0.36);
+    --brand-text: #93c5fd;
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='album_ambient'] {
+    --bg-canvas: radial-gradient(circle at 18% 12%, rgba(79, 70, 229, 0.34), transparent 46%),
+      radial-gradient(circle at 84% 82%, rgba(219, 39, 119, 0.24), transparent 48%),
+      linear-gradient(160deg, #0d1022 0%, #090b16 65%, #0c0918 100%);
+    --bg-card: rgba(20, 22, 42, 0.78);
+    --bg-card-hover: rgba(33, 37, 68, 0.88);
+    --bg-surface-subtle: rgba(27, 31, 56, 0.72);
+    --bg-input: rgba(13, 16, 32, 0.84);
+    --text-primary: #f8fafc;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --border-subtle: rgba(165, 180, 252, 0.18);
+    --border-strong: rgba(165, 180, 252, 0.32);
+    --brand-soft: rgba(129, 140, 248, 0.22);
+    --brand-ring: rgba(165, 180, 252, 0.42);
+    --brand-text: #c7d2fe;
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='aurora_midnight'] {
+    --bg-canvas: radial-gradient(circle at 22% 8%, rgba(14, 116, 144, 0.34), transparent 48%),
+      radial-gradient(circle at 85% 90%, rgba(37, 99, 235, 0.26), transparent 52%),
+      linear-gradient(160deg, #091326 0%, #0b1930 52%, #07131e 100%);
+    --bg-card: rgba(13, 28, 52, 0.8);
+    --bg-card-hover: rgba(21, 42, 74, 0.88);
+    --bg-surface-subtle: rgba(18, 36, 64, 0.74);
+    --bg-input: rgba(9, 20, 38, 0.86);
+    --text-primary: #f0f9ff;
+    --text-secondary: #bae6fd;
+    --text-muted: #7dd3fc;
+    --border-subtle: rgba(56, 189, 248, 0.18);
+    --border-strong: rgba(56, 189, 248, 0.34);
+    --brand-soft: rgba(14, 165, 233, 0.2);
+    --brand-ring: rgba(56, 189, 248, 0.42);
+    --brand-text: #7dd3fc;
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='vinyl_warm'] {
+    --bg-canvas: radial-gradient(circle at 24% 12%, rgba(180, 83, 9, 0.28), transparent 46%),
+      linear-gradient(160deg, #1b120c 0%, #140d09 55%, #0e0906 100%);
+    --bg-card: rgba(34, 22, 15, 0.86);
+    --bg-card-hover: rgba(49, 32, 21, 0.92);
+    --bg-surface-subtle: rgba(42, 27, 18, 0.78);
+    --bg-input: rgba(24, 15, 10, 0.9);
+    --text-primary: #fef3c7;
+    --text-secondary: #e7d3b0;
+    --text-muted: #bfa37a;
+    --border-subtle: rgba(245, 158, 11, 0.18);
+    --border-strong: rgba(245, 158, 11, 0.34);
+    --brand-primary: #d97706;
+    --brand-hover: #b45309;
+    --brand-soft: rgba(245, 158, 11, 0.2);
+    --brand-ring: rgba(251, 191, 36, 0.4);
+    --brand-text: #fcd34d;
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='rose_velvet'] {
+    --bg-canvas: radial-gradient(circle at 20% 10%, rgba(190, 24, 93, 0.28), transparent 48%),
+      radial-gradient(circle at 85% 88%, rgba(126, 34, 206, 0.24), transparent 50%),
+      linear-gradient(160deg, #1b0d1b 0%, #150b18 58%, #100814 100%);
+    --bg-card: rgba(37, 18, 38, 0.84);
+    --bg-card-hover: rgba(54, 26, 56, 0.9);
+    --bg-surface-subtle: rgba(46, 22, 48, 0.76);
+    --bg-input: rgba(26, 12, 27, 0.88);
+    --text-primary: #fdf2f8;
+    --text-secondary: #f5d0fe;
+    --text-muted: #d8b4fe;
+    --border-subtle: rgba(244, 114, 182, 0.2);
+    --border-strong: rgba(244, 114, 182, 0.35);
+    --brand-primary: #db2777;
+    --brand-hover: #be185d;
+    --brand-soft: rgba(236, 72, 153, 0.22);
+    --brand-ring: rgba(244, 114, 182, 0.44);
+    --brand-text: #f9a8d4;
+    background: var(--bg-canvas);
+  }
+
+  .media-hub[data-bg-skin='emerald_mist'] {
+    --bg-canvas: radial-gradient(circle at 22% 10%, rgba(16, 185, 129, 0.24), transparent 48%),
+      linear-gradient(160deg, #071b16 0%, #061612 56%, #05110e 100%);
+    --bg-card: rgba(12, 36, 30, 0.84);
+    --bg-card-hover: rgba(18, 52, 43, 0.9);
+    --bg-surface-subtle: rgba(15, 44, 36, 0.76);
+    --bg-input: rgba(8, 25, 20, 0.88);
+    --text-primary: #ecfdf5;
+    --text-secondary: #a7f3d0;
+    --text-muted: #6ee7b7;
+    --border-subtle: rgba(52, 211, 153, 0.18);
+    --border-strong: rgba(52, 211, 153, 0.34);
+    --brand-primary: #059669;
+    --brand-hover: #047857;
+    --brand-soft: rgba(16, 185, 129, 0.2);
+    --brand-ring: rgba(52, 211, 153, 0.4);
+    --brand-text: #6ee7b7;
+    background: var(--bg-canvas);
+  }
+
+  /* Commercial Appearance Popover Trigger & Gallery */
+  .bg-picker-wrap {
+    position: relative;
+  }
+
+  .bg-picker-trigger {
+    gap: 6px;
+  }
+
+  .bg-picker-trigger.open {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .bg-swatch-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(148, 163, 184, 0.45);
+    flex-shrink: 0;
+  }
+
+  .bg-picker-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 344px;
+    z-index: 45;
+    padding: 14px;
+    border-radius: 14px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    backdrop-filter: blur(18px);
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+  }
+
+  .bgp-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bgp-sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .bgp-sec-head strong {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .bgp-sec-head span {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .bgp-mode-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .bgp-mode-btn {
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+  }
+
+  .bgp-mode-btn:hover:not(.active) {
+    color: var(--text-primary);
+  }
+
+  .bgp-mode-btn.active {
+    background: var(--bg-card);
+    color: var(--brand-text);
+    border-color: var(--brand-ring);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .bgp-skin-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .bgp-skin-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s, transform 0.12s, box-shadow 0.15s;
+  }
+
+  .bgp-skin-card:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+
+  .bgp-skin-card.active {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-ring);
+    background: var(--brand-soft);
+  }
+
+  .bgp-skin-preview {
+    position: relative;
+    height: 36px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    overflow: hidden;
+  }
+
+  .bgp-mini-bar {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 5px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.32);
+  }
+
+  .bgp-check {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    background: var(--brand-primary);
+    color: #ffffff;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  .bgp-skin-info {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 0 2px;
+  }
+
+  .bgp-skin-info strong {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .bgp-skin-info span {
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .hub-header {
@@ -4394,6 +4983,158 @@
     border: 1px solid rgba(148, 163, 184, 0.16);
     box-shadow: 0 12px 32px rgba(2, 6, 23, 0.22);
     user-select: none;
+    transition: background 0.32s ease, border-color 0.24s ease;
+  }
+
+  /* Dynamic blurred album cover backdrop for Apple Music / NetEase style */
+  .stage-cover-aura {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .stage-cover-aura-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scale(1.38);
+    filter: blur(52px) saturate(1.45) brightness(0.48);
+    opacity: 0.92;
+  }
+
+  .stage-cover-aura-mesh {
+    position: absolute;
+    inset: -20%;
+    background:
+      radial-gradient(circle at 26% 24%, rgba(59, 130, 246, 0.44), transparent 45%),
+      radial-gradient(circle at 76% 32%, rgba(168, 85, 247, 0.38), transparent 46%),
+      radial-gradient(circle at 52% 82%, rgba(236, 72, 153, 0.32), transparent 50%);
+    filter: blur(44px);
+    opacity: 0.85;
+  }
+
+  .stage-cover-aura-mesh.playing {
+    animation: auraDrift 14s ease-in-out infinite alternate;
+  }
+
+  @keyframes auraDrift {
+    from { transform: scale(1) translate3d(-2%, -1%, 0); }
+    to { transform: scale(1.08) translate3d(2%, 2%, 0); }
+  }
+
+  .stage-area[data-bg-skin='cinema_obsidian'] {
+    background: radial-gradient(circle at 50% 20%, #15171f 0%, #07080b 65%, #030406 100%);
+  }
+
+  .stage-area[data-bg-skin='aurora_midnight'] {
+    background: radial-gradient(circle at 50% 18%, #163a5f 0%, #0b1b34 55%, #060e1d 100%);
+  }
+
+  .stage-area[data-bg-skin='vinyl_warm'] {
+    background: radial-gradient(circle at 50% 22%, #4a2410 0%, #21120a 56%, #100905 100%);
+  }
+
+  .stage-area[data-bg-skin='vinyl_warm'] .audio-ambient-glow {
+    background: radial-gradient(circle, rgba(245, 158, 11, 0.28) 0%, rgba(217, 119, 6, 0.14) 48%, transparent 72%);
+  }
+
+  .stage-area[data-bg-skin='rose_velvet'] {
+    background: radial-gradient(circle at 50% 22%, #4e1746 0%, #240d23 56%, #120714 100%);
+  }
+
+  .stage-area[data-bg-skin='rose_velvet'] .audio-ambient-glow {
+    background: radial-gradient(circle, rgba(244, 114, 182, 0.26) 0%, rgba(168, 85, 247, 0.14) 48%, transparent 72%);
+  }
+
+  .stage-area[data-bg-skin='emerald_mist'] {
+    background: radial-gradient(circle at 50% 22%, #0c4435 0%, #07221b 58%, #04130f 100%);
+  }
+
+  .stage-area[data-bg-skin='emerald_mist'] .audio-ambient-glow {
+    background: radial-gradient(circle, rgba(52, 211, 153, 0.25) 0%, rgba(16, 185, 129, 0.12) 48%, transparent 72%);
+  }
+
+  /* Studio Frost: Apple Music Light Mode / Frosted Pearl-White Stage */
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) {
+    background: radial-gradient(circle at 50% 18%, #ffffff 0%, #eef3ff 56%, #e4ebfb 100%);
+    color: #0f172a;
+    border-color: rgba(148, 163, 184, 0.32);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .stage-topbar,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .transport-bar {
+    background: rgba(255, 255, 255, 0.8);
+    border-color: rgba(148, 163, 184, 0.24);
+    color: #0f172a;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .media-title-text,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-meta h3 {
+    color: #0f172a;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-subline,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .time-readout {
+    color: #475569;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .media-badge,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .hud-pill-btn,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn-xs,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .speed-select,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .shortcut-hints span,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .btn-ghost {
+    background: rgba(241, 245, 249, 0.9);
+    border-color: rgba(148, 163, 184, 0.34);
+    color: #1e293b;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .mini-chip:not(.active) {
+    background: rgba(255, 255, 255, 0.88);
+    border-color: rgba(148, 163, 184, 0.34);
+    color: #334155;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .eq-more-chip {
+    color: #1d4ed8;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-lyrics-scroll {
+    background: rgba(255, 255, 255, 0.72);
+    border-color: rgba(148, 163, 184, 0.28);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line {
+    color: rgba(51, 65, 85, 0.65);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line.active {
+    color: #0f172a;
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(99, 102, 241, 0.12));
+    border-color: rgba(37, 99, 235, 0.32);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-s {
+    color: #1d4ed8;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line:not(.active) .lyric-s {
+    color: rgba(37, 99, 235, 0.56);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vinyl-disc {
+    box-shadow:
+      0 14px 32px rgba(37, 99, 235, 0.16),
+      0 0 0 6px rgba(255, 255, 255, 0.85);
+    border-color: rgba(59, 130, 246, 0.34);
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .timeline-track {
+    background: rgba(148, 163, 184, 0.34);
   }
 
   .stage-area .btn-ghost {

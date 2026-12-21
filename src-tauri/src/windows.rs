@@ -83,16 +83,23 @@ pub fn apply_surface_theme_to_window(app: &AppHandle, win: &WebviewWindow) {
 }
 
 pub fn sync_main_window_theme(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
-        apply_surface_theme_to_window(app, &win);
+    for label in [
+        WINDOW_MAIN,
+        WINDOW_MEDIA_PLAYER,
+        WINDOW_OCR_RESULT,
+        WINDOW_PAYWALL,
+        WINDOW_CLIPBOARD_POPUP,
+        WINDOW_SPLIT_DOCK,
+        WINDOW_SPLIT_COMPARE,
+    ] {
+        if let Some(win) = app.get_webview_window(label) {
+            apply_surface_theme_to_window(app, &win);
+        }
     }
 }
 
 pub fn is_dark_studio_window(label: &str) -> bool {
-    matches!(
-        label,
-        WINDOW_VIDEO_PREVIEW | WINDOW_PHOTO_EDITOR | WINDOW_MEDIA_PLAYER
-    )
+    matches!(label, WINDOW_VIDEO_PREVIEW | WINDOW_PHOTO_EDITOR)
 }
 
 /// Configures `main` during `.setup()` while still hidden (`visible: false` in `tauri.conf.json`):
@@ -1681,6 +1688,9 @@ pub fn open_or_focus_tool_window(
                 .is_some_and(|s| s.should_exclude_self_during_recording())
     };
     if let Some(win) = app.get_webview_window(label) {
+        if !is_dark_studio_window(label) && decorations && !transparent {
+            apply_surface_theme_to_window(app, &win);
+        }
         let _ = win.unminimize();
         let _ = win.show();
         if should_exclude {
@@ -1716,6 +1726,9 @@ pub fn open_or_focus_tool_window(
             .theme(Some(Theme::Dark));
     } else if decorations && !transparent {
         builder = builder.background_color(surface_bg).theme(surface_theme);
+        if label == WINDOW_MEDIA_PLAYER {
+            builder = builder.min_inner_size(860.0, 560.0);
+        }
     }
     if !decorations {
         builder = builder
@@ -2325,7 +2338,7 @@ pub fn open_media_player_window(app: &AppHandle) -> Result<(), String> {
         app,
         WINDOW_MEDIA_PLAYER,
         "media-player",
-        "瞬贴 PinShot 全能影音与 AI 精听工作台",
+        "瞬贴 PinShot 全能影音",
         1320.0,
         840.0,
         true,

@@ -10,6 +10,100 @@ export type AspectMode = 'auto' | '16:9' | '4:3' | '21:9' | 'fill' | 'stretch';
 
 export type MouseWheelAction = 'volume' | 'seek' | 'speed' | 'zoom';
 
+export type MediaBgThemeId =
+  | 'follow_app'
+  | 'album_ambient'
+  | 'studio_frost'
+  | 'cinema_obsidian'
+  | 'aurora_midnight'
+  | 'vinyl_warm'
+  | 'rose_velvet'
+  | 'emerald_mist';
+
+export interface MediaBgThemeDef {
+  id: MediaBgThemeId;
+  label: string;
+  tagline: string;
+  tone: 'auto' | 'light' | 'dark';
+  swatch: string;
+  accent: string;
+}
+
+export const MEDIA_BG_THEMES: readonly MediaBgThemeDef[] = [
+  {
+    id: 'follow_app',
+    label: '随主界面',
+    tagline: '与主窗口明暗一致',
+    tone: 'auto',
+    swatch: 'linear-gradient(135deg, #f8faff 0%, #dbeafe 48%, #1e293b 52%, #0f172a 100%)',
+    accent: '#2563eb',
+  },
+  {
+    id: 'album_ambient',
+    label: '唱片流光',
+    tagline: '封面动态氛围光晕',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #1e3a8a 0%, #6d28d9 52%, #db2777 100%)',
+    accent: '#818cf8',
+  },
+  {
+    id: 'studio_frost',
+    label: '晨雾纯白',
+    tagline: '日间清透磨砂白',
+    tone: 'light',
+    swatch: 'linear-gradient(135deg, #ffffff 0%, #eef2ff 55%, #dbeafe 100%)',
+    accent: '#2563eb',
+  },
+  {
+    id: 'cinema_obsidian',
+    label: '影院暗夜',
+    tagline: '纯粹观影黑曜幕布',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #18181b 0%, #09090b 65%, #020617 100%)',
+    accent: '#60a5fa',
+  },
+  {
+    id: 'aurora_midnight',
+    label: '极光深海',
+    tagline: '深蓝星云影院质感',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #0f172a 0%, #172554 50%, #0e7490 100%)',
+    accent: '#38bdf8',
+  },
+  {
+    id: 'vinyl_warm',
+    label: '暖光黑胶',
+    tagline: '琥珀唱片听音室',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #29180d 0%, #451a03 52%, #92400e 100%)',
+    accent: '#f59e0b',
+  },
+  {
+    id: 'rose_velvet',
+    label: '暮光霞粉',
+    tagline: '柔雾绛紫微光厅',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #271024 0%, #4c1d4b 54%, #9d174d 100%)',
+    accent: '#f472b6',
+  },
+  {
+    id: 'emerald_mist',
+    label: '森林青岚',
+    tagline: '沉静松雾护眼绿',
+    tone: 'dark',
+    swatch: 'linear-gradient(135deg, #06211a 0%, #064e3b 52%, #0f766e 100%)',
+    accent: '#34d399',
+  },
+];
+
+export function isValidMediaBgTheme(raw: unknown): raw is MediaBgThemeId {
+  return typeof raw === 'string' && MEDIA_BG_THEMES.some((t) => t.id === raw);
+}
+
+export function getMediaBgThemeDef(id: MediaBgThemeId): MediaBgThemeDef {
+  return MEDIA_BG_THEMES.find((t) => t.id === id) ?? MEDIA_BG_THEMES[0];
+}
+
 export type AudioEqPresetId =
   | 'flat'
   | 'voice_study'
@@ -236,6 +330,7 @@ export interface MediaPlayerPreferences {
   mouseWheelAction: MouseWheelAction;
   doubleClickAction: 'fullscreen' | 'play_pause';
   alwaysOnTop: boolean;
+  uiBgTheme: MediaBgThemeId;
 
   // Subtitle & Study
   subtitleFontSizePx: number;
@@ -251,6 +346,31 @@ export interface MediaPlayerPreferences {
 }
 
 const STORAGE_KEY = 'pinshot_media_player_prefs_v1';
+const HUB_VIEW_STORAGE_KEY = 'pinshot_media_hub_active_view_v1';
+
+export type MediaHubViewId = 'player' | 'posters' | 'sources' | 'engines';
+
+export function saveActiveHubView(view: MediaHubViewId): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(HUB_VIEW_STORAGE_KEY, view);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadActiveHubView(): MediaHubViewId {
+  if (typeof window === 'undefined' || !window.localStorage) return 'player';
+  try {
+    const raw = window.localStorage.getItem(HUB_VIEW_STORAGE_KEY);
+    if (raw === 'player' || raw === 'posters' || raw === 'sources' || raw === 'engines') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'player';
+}
 
 export function buildDefaultKeybindings(): Record<PlayerShortcutAction, string> {
   const out = {} as Record<PlayerShortcutAction, string>;
@@ -285,6 +405,7 @@ export function createDefaultMediaPlayerPreferences(): MediaPlayerPreferences {
     mouseWheelAction: 'volume',
     doubleClickAction: 'fullscreen',
     alwaysOnTop: false,
+    uiBgTheme: 'follow_app',
 
     subtitleFontSizePx: 22,
     subtitleBottomMarginPx: 24,
@@ -332,6 +453,8 @@ export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
       sleepTimerMinutes: 0,
       volumeStep: clampFinite(parsed.volumeStep, 1, 25, defaults.volumeStep),
       maxVolumePercent: clampFinite(parsed.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
+      defaultAspectMode: parsed.defaultAspectMode ?? defaults.defaultAspectMode,
+      uiBgTheme: isValidMediaBgTheme(parsed.uiBgTheme) ? parsed.uiBgTheme : defaults.uiBgTheme,
       subtitleFontSizePx: clampFinite(parsed.subtitleFontSizePx, 12, 48, defaults.subtitleFontSizePx),
       subtitleBgOpacity: clampFinite(parsed.subtitleBgOpacity, 0, 1, defaults.subtitleBgOpacity),
       subtitleBottomMarginPx: clampFinite(parsed.subtitleBottomMarginPx, 0, 200, defaults.subtitleBottomMarginPx),

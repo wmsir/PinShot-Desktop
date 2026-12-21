@@ -39,7 +39,6 @@
     'camera-bubble',
     'toast',
     'photo-editor',
-    'media-player',
   ]);
 
   const params =

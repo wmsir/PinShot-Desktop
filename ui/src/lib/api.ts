@@ -2556,6 +2556,15 @@ export async function broadcastLocaleChanged(locale: string): Promise<void> {
   }
 }
 
+export async function broadcastMediaPlayerPrefsUpdated(prefs: unknown): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await emit('media-player-prefs-updated', prefs);
+  } catch {
+    // Ignore when running outside full Tauri event bus
+  }
+}
+
 export async function syncAppLocale(locale: string): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

@@ -37,8 +37,7 @@
     view === 'teleprompter' ||
     view === 'camera-bubble' ||
     view === 'toast' ||
-    view === 'photo-editor' ||
-    view === 'media-player'
+    view === 'photo-editor'
   ) {
     root.classList.add('ps-boot-dark');
     root.setAttribute('data-theme', 'dark');

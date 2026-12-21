@@ -3,6 +3,7 @@
   import {
     AUDIO_EQ_PRESETS,
     EQ_BAND_LABELS,
+    MEDIA_BG_THEMES,
     PLAYER_SHORTCUT_CATALOG,
     buildDefaultKeybindings,
     createDefaultMediaPlayerPreferences,
@@ -10,6 +11,7 @@
     normalizeKeyboardEventCombo,
     type AspectMode,
     type AudioEqPresetId,
+    type MediaBgThemeId,
     type MediaPlayerPreferences,
     type MouseWheelAction,
     type PlayerShortcutAction,
@@ -192,6 +194,32 @@
 
       <div class="mps-body">
         {#if activeTab === 'playback'}
+          <div class="mps-theme-section">
+            <div class="mps-theme-head">
+              <strong>影音界面背景皮肤</strong>
+              <span>切换后主窗口与独立影院窗实时同步</span>
+            </div>
+            <div class="mps-theme-grid" role="radiogroup" aria-label="选择影音界面背景皮肤">
+              {#each MEDIA_BG_THEMES as skin (skin.id)}
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={prefs.uiBgTheme === skin.id}
+                  class="mps-theme-card"
+                  class:active={prefs.uiBgTheme === skin.id}
+                  aria-label={`切换影音背景为 ${skin.label}`}
+                  onclick={() => patch({ uiBgTheme: skin.id as MediaBgThemeId })}
+                >
+                  <span class="mps-theme-swatch" style={`background: ${skin.swatch};`}></span>
+                  <span class="mps-theme-meta">
+                    <strong>{skin.label}</strong>
+                    <small>{skin.tagline}</small>
+                  </span>
+                </button>
+              {/each}
+            </div>
+          </div>
+
           <div class="mps-grid">
             <label class="mps-field">
               <span>方向键短跨步（← / →）</span>
@@ -937,6 +965,99 @@
     background: var(--bg-card-hover);
     border-color: var(--border-strong);
     color: var(--text-primary);
+  }
+
+  .mps-theme-section {
+    margin-bottom: 14px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mps-theme-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+
+  .mps-theme-head strong {
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .mps-theme-head span {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .mps-theme-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .mps-theme-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s, box-shadow 0.14s, transform 0.12s;
+  }
+
+  .mps-theme-card:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+  }
+
+  .mps-theme-card.active {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-ring);
+    background: var(--brand-soft);
+  }
+
+  .mps-theme-swatch {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    flex-shrink: 0;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+  }
+
+  .mps-theme-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .mps-theme-meta strong {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mps-theme-meta small {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  @media (max-width: 720px) {
+    .mps-theme-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   .mps-btn-primary {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   AUDIO_EQ_PRESETS,
+  MEDIA_BG_THEMES,
   PLAYER_SHORTCUT_CATALOG,
   buildDefaultKeybindings,
   computeNextQueueIndex,
@@ -9,6 +10,8 @@ import {
   cycleRepeatMode,
   findAdjacentCueStartMs,
   getEqGainsForPreferences,
+  getMediaBgThemeDef,
+  isValidMediaBgTheme,
   normalizeKeyboardEventCombo,
   parseJumpTimestampToMs,
   resolveShortcutAction,
@@ -70,5 +73,15 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     expect(findAdjacentCueStartMs(cues, 2000, 1)).toBe(5000);
     expect(findAdjacentCueStartMs(cues, 7500, -1)).toBe(5000); // >1.2s inside cue -> restart cue
     expect(findAdjacentCueStartMs(cues, 5500, -1)).toBe(1000); // <1.2s inside cue -> previous cue
+  });
+
+  it('provides curated commercial AV background skins defaulting to follow_app', () => {
+    const defaults = createDefaultMediaPlayerPreferences();
+    expect(defaults.uiBgTheme).toBe('follow_app');
+    expect(MEDIA_BG_THEMES.length).toBeGreaterThanOrEqual(8);
+    expect(isValidMediaBgTheme('album_ambient')).toBe(true);
+    expect(isValidMediaBgTheme('studio_frost')).toBe(true);
+    expect(isValidMediaBgTheme('unknown_skin')).toBe(false);
+    expect(getMediaBgThemeDef('vinyl_warm').label).toBe('暖光黑胶');
   });
 });
