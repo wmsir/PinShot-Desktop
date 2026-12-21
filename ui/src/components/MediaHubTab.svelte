@@ -30,7 +30,6 @@
     listVocabCards,
     loadSubtitleFile,
     lookupStudyWord,
-    openExternalUrl,
     openMediaFileInPlayer,
     openMediaPlayerPopout,
     openPosterItemInPlayer,
@@ -321,16 +320,115 @@
   let ffmpegDownloadProgress = $state<FfmpegDownloadProgress | null>(null);
   let ffmpegDetectMessage = $state('');
 
+  interface VoicePackDisplayMeta {
+    title: string;
+    shortTitle: string;
+    sizeLabel: string;
+    speedLabel: string;
+    accuracyLabel: string;
+    recommended?: boolean;
+    fallbackDesc: string;
+  }
+
+  function formatPackSizeMb(sizeMb: number, actualBytes = 0): string {
+    if (actualBytes > 0) {
+      return formatFileSize(actualBytes);
+    }
+    return sizeMb >= 1024 ? `${(sizeMb / 1024).toFixed(1)} GB` : `${sizeMb} MB`;
+  }
+
+  function getVoicePackDisplay(id: string, sizeMb: number, actualBytes = 0): VoicePackDisplayMeta {
+    const sizeLabel = formatPackSizeMb(sizeMb, actualBytes);
+    switch (id) {
+      case 'tiny':
+        return {
+          title: '极速轻量包',
+          shortTitle: '极速轻量',
+          sizeLabel,
+          speedLabel: '极快',
+          accuracyLabel: '基础',
+          fallbackDesc: '体积最小、响应极快，适合轻薄本实时预览与清晰网课',
+        };
+      case 'base':
+        return {
+          title: '标准均衡包',
+          shortTitle: '标准均衡',
+          sizeLabel,
+          speedLabel: '快',
+          accuracyLabel: '均衡',
+          recommended: true,
+          fallbackDesc: '速度与准确度均衡，日常实时歌词、播客与网课双语字幕首选',
+        };
+      case 'small':
+        return {
+          title: '高清精准包',
+          shortTitle: '高清精准',
+          sizeLabel,
+          speedLabel: '适中',
+          accuracyLabel: '高',
+          fallbackDesc: '准确度更高，适合中英混说、动漫剧集与专业术语课程',
+        };
+      case 'large-v3-turbo-q5_0':
+        return {
+          title: '旗舰高精包',
+          shortTitle: '旗舰高精',
+          sizeLabel,
+          speedLabel: '较快',
+          accuracyLabel: '旗舰',
+          fallbackDesc: '复杂口音、影视对白与高要求场景首选，准确度出众且流畅',
+        };
+      case 'medium':
+        return {
+          title: '专业精听包',
+          shortTitle: '专业精听',
+          sizeLabel,
+          speedLabel: '偏慢',
+          accuracyLabel: '专业',
+          fallbackDesc: '适合长片电影离线精听与最高准确度字幕制作',
+        };
+      default:
+        return {
+          title: '离线语音包',
+          shortTitle: '离线语音',
+          sizeLabel,
+          speedLabel: '适中',
+          accuracyLabel: '均衡',
+          fallbackDesc: '本机离线语音与双语字幕扩展包',
+        };
+    }
+  }
+
   const isAudioMode = $derived(session?.assetKind === 'audio');
   const activeWhisperModelShort = $derived.by(() => {
     const id = whisperStatus.activeModelId;
     if (!id) return '';
-    if (id === 'large-v3-turbo-q5_0') return 'Large-v3-Turbo';
-    if (id === 'tiny') return 'Tiny 极速';
-    if (id === 'base') return 'Base 实时';
-    if (id === 'small') return 'Small 高精';
-    if (id === 'medium') return 'Medium 精听';
-    return id;
+    return getVoicePackDisplay(id, 0).shortTitle;
+  });
+  const mediaPackSizeLabel = $derived(
+    (ffmpegGuide.estimatedSizeLabel || '约 100 MB').replace(/\s+/g, ' ').trim()
+  );
+  const installedVoiceModels = $derived(whisperStatus.models.filter((m) => m.installed));
+  const installedPluginCount = $derived(
+    (ffmpegStatus.installed ? 1 : 0) + installedVoiceModels.length
+  );
+  const installedPluginStorageLabel = $derived.by(() => {
+    const voiceBytes = installedVoiceModels.reduce(
+      (sum, m) => sum + (m.actualSizeBytes > 0 ? m.actualSizeBytes : m.sizeMb * 1024 * 1024),
+      0
+    );
+    const mediaBytes =
+      ffmpegStatus.installed && ffmpegStatus.sourceKind !== 'system' ? 105 * 1024 * 1024 : 0;
+    const total = voiceBytes + mediaBytes;
+    if (total <= 0) {
+      return ffmpegStatus.installed ? '复用本机组件' : '0 MB';
+    }
+    return formatFileSize(total);
+  });
+  const downloadingVoiceLabel = $derived.by(() => {
+    const targetId = downloadProgress?.modelId || downloadingModelId;
+    if (!targetId || targetId === '__engine__') return '离线语音组件';
+    const spec = whisperStatus.models.find((m) => m.id === targetId);
+    return getVoicePackDisplay(targetId, spec?.sizeMb ?? 0).title;
   });
   const effectiveDurationMs = $derived(Math.max(durationMs, session?.durationMs ?? 0));
   const effectivePositionMs = $derived(Math.round(transcodeOffsetSec * 1000 + currentMs));
@@ -693,7 +791,7 @@
     }
 
     if (seq === sessionLoadSeq && next.requiresFfmpegPlugin) {
-      notify('该冷门音视频编码需要启用 FFmpeg 扩展进行实时解封装播放，请前往「AI 字幕与扩展」一键检测启用。');
+      notify('当前音视频格式需要安装「全格式影音扩展包」，请前往「扩展插件」一键安装。');
     }
   }
 
@@ -871,7 +969,7 @@
   function switchAudioTrack(ordinal: number): void {
     if (!session || !videoEl) return;
     if (!ffmpegStatus.installed) {
-      notify('切换多音轨需要先在「AI 字幕与扩展」启用 FFmpeg 扩展');
+      notify('切换多音轨需要先在「扩展插件」一键安装全格式影音扩展包');
       return;
     }
     usingTranscodeStream = true;
@@ -1615,7 +1713,7 @@
   async function handleSelectEnhancePreset(presetId: string): Promise<void> {
     if (presetId !== 'original') {
       try {
-        await checkMediaProFeature('pro_video_enhance', '轻量 GPU 画质增强');
+        await checkMediaProFeature('pro_video_enhance', '实时画质增强');
       } catch (e) {
         notify(errMsg(e));
         return;
@@ -1717,7 +1815,7 @@
     }
   }
 
-  // Whisper / FFmpeg Engine Actions
+  // Plugin Manager Actions
   async function handleDetectFfmpeg(): Promise<void> {
     if (detectingFfmpeg) return;
     detectingFfmpeg = true;
@@ -1729,16 +1827,16 @@
         ffmpegStatus = await enableSystemFfmpeg(cands[0].path);
         const lowVerWarn =
           ffmpegStatus.meetsMinVersion === false
-            ? `（当前版本低于推荐最低要求 ${ffmpegGuide.minVersion}，建议一键升级官网正式版）`
+            ? '（本机组件版本偏低，建议点击一键更新以获得更佳兼容性）'
             : '';
-        ffmpegDetectMessage = `已自动启用本机 FFmpeg：${cands[0].versionLine}${lowVerWarn}`;
+        ffmpegDetectMessage = `已自动启用本机影音扩展组件${lowVerWarn}`;
         notify(ffmpegDetectMessage);
       } else if (cands.length === 0) {
-        ffmpegDetectMessage = `本机暂未检测到 FFmpeg：可直接点击「一键从官网下载安装 FFmpeg」自动下载，或前往官网下载 ${ffmpegGuide.minVersion}+ 版本后手动指定路径。`;
-        notify('未在系统环境检测到 FFmpeg，支持一键从官网自动下载安装');
+        ffmpegDetectMessage = '本机暂未检测到已有组件，直接点击上方「一键安装」即可自动完成。';
+        notify('未检测到本机已有组件，可直接点击一键安装');
       } else {
-        ffmpegDetectMessage = `当前 FFmpeg 已就绪：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
-        notify('当前 FFmpeg 已就绪');
+        ffmpegDetectMessage = '全格式影音扩展包已安装并处于正常状态。';
+        notify('全格式影音扩展包已就绪');
       }
     } catch (e) {
       ffmpegDetectMessage = `检测失败：${errMsg(e)}`;
@@ -1757,16 +1855,16 @@
       downloadedBytes: 0,
       totalBytes: 0,
       percent: 2,
-      message: '正在连接官方发布源获取 FFmpeg 正式版…',
+      message: '正在准备下载全格式影音扩展包…',
     };
     try {
       ffmpegStatus = await downloadOfficialFfmpeg();
-      ffmpegDetectMessage = `已从官网自动校验并安装就绪：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
-      notify('FFmpeg 已从官网自动下载并启用就绪');
+      ffmpegDetectMessage = '全格式影音扩展包已安装完成，更多格式播放与导出已解锁。';
+      notify('全格式影音扩展包已安装就绪');
     } catch (e) {
       const msg = errMsg(e);
       ffmpegDetectMessage = msg;
-      notify(`FFmpeg 下载未完成：${msg}`);
+      notify(`安装未完成：${msg}`);
     } finally {
       downloadingFfmpeg = false;
       ffmpegDownloadProgress = null;
@@ -1788,9 +1886,9 @@
       ffmpegStatus = await enableSystemFfmpeg(p);
       ffmpegDetectMessage =
         ffmpegStatus.meetsMinVersion === false
-          ? `已启用，但当前版本低于最低建议要求 ${ffmpegGuide.minVersion}，建议升级官网正式版`
-          : `已启用自定义 FFmpeg：${ffmpegStatus.version || ffmpegStatus.binaryPath}`;
-      notify('已启用自定义 FFmpeg，全格式音视频解封装/转流已就绪');
+          ? '已导入本地组件，但版本偏低，建议点击一键更新'
+          : '已导入并启用本地影音扩展组件。';
+      notify('本地影音扩展组件已启用就绪');
     } catch (e) {
       ffmpegDetectMessage = errMsg(e);
       notify(errMsg(e));
@@ -1803,9 +1901,9 @@
     try {
       whisperStatus = await ensureWhisperEngineReady(whisperUseMirror);
       if (!silent) {
-        notify('本地离线语音引擎已自动配置完成，可直接使用');
+        notify('离线语音扩展已自动配置完成，可直接使用');
       } else if (whisperStatus.binaryInstalled) {
-        notify('检测到已下载离线语音模型，已自动为您完成语音引擎配置');
+        notify('检测到已安装离线语音包，已自动为您完成后台配置');
       }
     } catch (e) {
       if (!silent) {
@@ -1821,7 +1919,7 @@
     if (!p) return;
     try {
       whisperStatus = await enableWhisperBinary(p);
-      notify('本地离线语音转录引擎已就绪');
+      notify('本地离线语音扩展组件已就绪');
     } catch (e) {
       notify(errMsg(e));
     }
@@ -1829,9 +1927,10 @@
 
   async function handleDownloadWhisperModel(modelId: string): Promise<void> {
     downloadingModelId = modelId;
+    const packTitle = getVoicePackDisplay(modelId, 0).title;
     try {
       whisperStatus = await downloadWhisperModel(modelId, whisperUseMirror);
-      notify(`离线语音模型 ${modelId} 已下载并自动配置就绪，可直接使用`);
+      notify(`「${packTitle}」已下载并自动启用，可直接开始识别`);
     } catch (e) {
       notify(errMsg(e));
       try {
@@ -1847,14 +1946,15 @@
   async function handleSetActiveWhisperModel(modelId: string): Promise<void> {
     if (busyModelId) return;
     busyModelId = modelId;
+    const packTitle = getVoicePackDisplay(modelId, 0).title;
     try {
       whisperStatus = await setActiveWhisperModel(modelId);
       if (!whisperStatus.binaryInstalled) {
         void handleAutoConfigureWhisperEngine(true);
       }
-      notify(`已切换默认离线语音模型：${modelId}`);
+      notify(`已切换为「${packTitle}」`);
     } catch (e) {
-      notify(`切换离线语音模型失败：${errMsg(e)}`);
+      notify(`切换语音包失败：${errMsg(e)}`);
     } finally {
       busyModelId = '';
     }
@@ -1864,11 +1964,12 @@
     if (busyModelId) return;
     busyModelId = modelId;
     confirmDeleteModelId = null;
+    const packTitle = getVoicePackDisplay(modelId, 0).title;
     try {
       whisperStatus = await deleteWhisperModel(modelId);
-      notify(`已删除离线语音模型：${modelId}`);
+      notify(`已删除「${packTitle}」并释放磁盘空间`);
     } catch (e) {
-      notify(`删除离线语音模型失败：${errMsg(e)}`);
+      notify(`删除语音包失败：${errMsg(e)}`);
     } finally {
       busyModelId = '';
     }
@@ -2320,11 +2421,14 @@
         type="button"
         class="hub-tab"
         class:active={hubView === 'engines'}
-        aria-label="切换到本地离线语音与音视频解码扩展中心"
+        aria-label="切换到扩展插件中心"
         onclick={() => (hubView = 'engines')}
       >
         <Icon name="sparkles" size={15} />
-        <span>离线语音 / 解码扩展</span>
+        <span>扩展插件</span>
+        {#if installedPluginCount > 0}
+          <span class="pill-count mono">{installedPluginCount}</span>
+        {/if}
       </button>
     </div>
 
@@ -2393,9 +2497,9 @@
         {#if !session}
           <div class="empty-stage">
             <div class="empty-icon"><Icon name="film" size={40} /></div>
-            <h2>全格式影音播放 · 本地离线 AI 语音双语精听</h2>
+            <h2>全格式影音播放 · 实时双语歌词与精听</h2>
             <p>
-              原生直出 + 混合 FFmpeg 流式引擎，通吃 MP4 / MKV / AVI / RMVB / FLV / TS / HEVC / FLAC / APE / WMA / DTS / DSD 等 60+ 音视频格式；支持 A-B 复读、划词查译、外挂字体渲染与 GPU 轻量画质增强。
+              通吃主流高清视频与无损音乐格式，支持实时歌词字幕与双语翻译、A-B 句级复读、划词秒查释义、外挂字体渲染与实时画质增强。
             </p>
             <div class="empty-cta-row">
               <button
@@ -2434,7 +2538,7 @@
                 <span class="media-badge mono">{session.width}×{session.height} · {session.fps.toFixed(1)}fps</span>
               {/if}
               {#if session.playbackStrategy !== 'direct_native'}
-                <span class="media-badge accent">FFmpeg 实时流</span>
+                <span class="media-badge accent">增强播放</span>
               {/if}
               <strong class="media-title-text" title={session.fileName}>{session.title}</strong>
             </div>
@@ -3155,7 +3259,15 @@
                   <div class="wb-title-row">
                     <strong>{isAudioMode ? '实时歌词与双语翻译' : '本地离线 AI 语音双语字幕'}</strong>
                     {#if activeWhisperModelShort}
-                      <span class="wb-model-tag mono">{activeWhisperModelShort}</span>
+                      <button
+                        type="button"
+                        class="wb-model-tag"
+                        title="点击切换或管理离线语音扩展包"
+                        aria-label="切换离线语音扩展包"
+                        onclick={() => (hubView = 'engines')}
+                      >
+                        {activeWhisperModelShort}
+                      </button>
                     {/if}
                   </div>
                   {#if !isPro}
@@ -3375,7 +3487,7 @@
             <!-- GPU Video Enhancement + External Font + Geometry Panel -->
             <div class="side-body enhance-panel">
               <div class="panel-section">
-                <h4>轻量硬件画质增强</h4>
+                <h4>实时画质增强</h4>
                 <div class="preset-chips">
                   {#each VIDEO_ENHANCE_PRESETS as preset}
                     <button
@@ -3391,7 +3503,7 @@
                 </div>
 
                 <label class="slider-row">
-                  <span>CAS 锐化 ({enhance.sharpen.toFixed(2)})</span>
+                  <span>画面清晰度 ({enhance.sharpen.toFixed(2)})</span>
                   <input type="range" min="0" max="1.5" step="0.05" bind:value={enhance.sharpen} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
@@ -3407,13 +3519,13 @@
                   <input type="range" min="0" max="2.0" step="0.02" bind:value={enhance.saturation} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <label class="slider-row">
-                  <span>暗部提亮 Gamma ({enhance.gamma.toFixed(2)})</span>
+                  <span>暗部提亮 ({enhance.gamma.toFixed(2)})</span>
                   <input type="range" min="0.6" max="1.8" step="0.02" bind:value={enhance.gamma} oninput={() => void enableEnhanceManualPro()} />
                 </label>
                 <div class="chk-row">
                   <label class="chk-inline">
                     <input type="checkbox" bind:checked={enhance.hdrToneMap} onchange={() => void enableEnhanceManualPro()} />
-                    <span>HDR→SDR 色调映射</span>
+                    <span>高动态画质优化</span>
                   </label>
                   <label class="chk-inline">
                     <input type="checkbox" bind:checked={enhance.splitCompare} onchange={() => void enableEnhanceManualPro()} />
@@ -3798,221 +3910,253 @@
     </div>
 
   <!-- ==================================================================== -->
-  <!-- VIEW 4: OFFLINE WHISPER & FFMPEG ENGINE EXTENSION MANAGER            -->
+  <!-- VIEW 4: CONSUMER-FRIENDLY PLUGIN & PACKAGE STORE                     -->
   <!-- ==================================================================== -->
   {:else if hubView === 'engines'}
     <div class="engines-view">
-      <!-- FFmpeg Hybrid Decoder Card -->
-      <div class="engine-card">
-        <div class="ec-head">
-          <div>
-            <h3>FFmpeg 全格式解封装与实时流扩展</h3>
-            <p>保持 PinShot 桌面安装包仅 ~15MB；按需启用后即可秒播 MKV / RMVB / AVI / FLV / TS / HEVC 10-bit / AC3 / DTS / APE / WMA / DSD 并支持逐帧悬停缩略图。</p>
-          </div>
-          <span
-            class="engine-pill"
-            class:ready={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion !== false}
-            class:warn={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
-          >
-            {#if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
-              版本偏低（建议 {ffmpegGuide.minVersion}+）
-            {:else if ffmpegStatus.installed}
-              已就绪
-            {:else}
-              未启用
-            {/if}
-          </span>
+      <!-- Clean Overview Banner -->
+      <section class="ext-hero" aria-label="扩展插件概览">
+        <div class="ext-hero-copy">
+          <h2>扩展插件中心</h2>
+          <p>按需选择扩展包体积并一键安装，所有能力均在本机离线运行，随时可删除释放空间。</p>
         </div>
-        {#if ffmpegStatus.installed}
-          <div class="ec-path mono">{ffmpegStatus.version || ffmpegStatus.binaryPath}</div>
-        {/if}
-        <div class="ec-actions">
-          {#if ffmpegGuide.autoDownloadSupported}
-            <button
-              type="button"
-              class="btn-primary-sm"
-              disabled={downloadingFfmpeg || detectingFfmpeg}
-              aria-label="从 FFmpeg 官方推荐发布源一键自动下载并安装"
-              onclick={handleDownloadOfficialFfmpeg}
-            >
-              <Icon name={downloadingFfmpeg ? 'loader' : 'download'} size={13} />
-              <span>
-                {downloadingFfmpeg
-                  ? '正在从官网下载安装…'
-                  : ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false
-                    ? '一键升级官网正式版 FFmpeg'
-                    : '一键从官网下载安装 FFmpeg'}
+        <div class="ext-hero-stats">
+          <div class="ext-stat">
+            <span class="ext-stat-label">已安装</span>
+            <strong class="ext-stat-val mono">{installedPluginCount} 项</strong>
+          </div>
+          <div class="ext-stat-divider" aria-hidden="true"></div>
+          <div class="ext-stat">
+            <span class="ext-stat-label">已占空间</span>
+            <strong class="ext-stat-val mono">{installedPluginStorageLabel}</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 1: All-Format Media Extension Package -->
+      <section class="engine-card ext-card">
+        <div class="ext-card-top">
+          <div class="ext-card-lead">
+            <div class="ext-icon-badge media-tone" aria-hidden="true">
+              <Icon name="film" size={20} />
+            </div>
+            <div class="ext-card-titles">
+              <div class="ext-title-line">
+                <h3>全格式影音扩展包</h3>
+                <span class="pkg-size-pill mono">{mediaPackSizeLabel}</span>
+                <span
+                  class="engine-pill"
+                  class:ready={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion !== false}
+                  class:warn={ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
+                >
+                  {#if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
+                    建议更新
+                  {:else if ffmpegStatus.installed}
+                    已安装
+                  {:else}
+                    未安装
+                  {/if}
+                </span>
+              </div>
+              <p>安装后即可畅播更多高清视频与无损音乐格式，并解锁多音轨切换、进度条缩略图预览与更多导出格式。</p>
+            </div>
+          </div>
+
+          <div class="ext-card-cta">
+            {#if downloadingFfmpeg}
+              <button
+                type="button"
+                class="btn-ghost-sm"
+                aria-label="取消正在进行的扩展包下载"
+                onclick={handleCancelFfmpegDownload}
+              >
+                取消下载
+              </button>
+            {:else if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion !== false}
+              <span class="ext-ready-chip">
+                <Icon name="check" size={14} />
+                <span>已就绪</span>
               </span>
-            </button>
-          {/if}
-          {#if downloadingFfmpeg}
-            <button
-              type="button"
-              class="btn-ghost-sm"
-              aria-label="取消正在进行的 FFmpeg 官方下载"
-              onclick={handleCancelFfmpegDownload}
-            >
-              取消下载
-            </button>
-          {/if}
-          <button
-            type="button"
-            class={ffmpegGuide.autoDownloadSupported ? 'btn-ghost-sm' : 'btn-primary-sm'}
-            disabled={detectingFfmpeg || downloadingFfmpeg}
-            aria-label="自动检测本机已安装的 FFmpeg"
-            onclick={handleDetectFfmpeg}
-          >
-            {detectingFfmpeg ? '检测中…' : '自动检测本机 FFmpeg'}
-          </button>
-          <button
-            type="button"
-            class="btn-ghost-sm"
-            disabled={downloadingFfmpeg}
-            aria-label="手动选择 FFmpeg 可执行文件"
-            onclick={handlePickFfmpegBinary}
-          >
-            指定 ffmpeg 路径
-          </button>
+            {:else if ffmpegGuide.autoDownloadSupported}
+              <button
+                type="button"
+                class="btn-primary-sm ext-install-btn"
+                disabled={downloadingFfmpeg || detectingFfmpeg}
+                aria-label="一键下载并安装全格式影音扩展包"
+                onclick={handleDownloadOfficialFfmpeg}
+              >
+                <Icon name="download" size={14} />
+                <span>
+                  {ffmpegStatus.installed
+                    ? `一键更新 · ${mediaPackSizeLabel}`
+                    : `一键安装 · ${mediaPackSizeLabel}`}
+                </span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn-primary-sm ext-install-btn"
+                disabled={detectingFfmpeg}
+                aria-label="自动检测并启用本机影音扩展组件"
+                onclick={handleDetectFfmpeg}
+              >
+                <span>{detectingFfmpeg ? '检测中…' : '自动检测启用'}</span>
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="ext-feature-chips" aria-label="扩展包解锁功能">
+          <span class="ext-chip">更多视频格式</span>
+          <span class="ext-chip">无损音乐播放</span>
+          <span class="ext-chip">进度条悬停预览</span>
+          <span class="ext-chip">多音轨切换</span>
         </div>
 
         {#if downloadingFfmpeg && ffmpegDownloadProgress}
-          <div class="dl-bar" role="status" aria-live="polite">
-            <div class="dl-bar-fill" style={`width: ${Math.max(2, Math.min(100, ffmpegDownloadProgress.percent))}%;`}></div>
-            <span class="mono">
-              {ffmpegDownloadProgress.message || '正在下载 FFmpeg…'} ({Math.round(ffmpegDownloadProgress.percent)}%)
-            </span>
+          <div class="ext-progress-box" role="status" aria-live="polite">
+            <div class="ext-progress-meta">
+              <span>{ffmpegDownloadProgress.message || '正在下载全格式影音扩展包…'}</span>
+              <strong class="mono">{Math.round(ffmpegDownloadProgress.percent)}%</strong>
+            </div>
+            <div class="ext-progress-track">
+              <div
+                class="ext-progress-fill"
+                style={`width: ${Math.max(3, Math.min(100, ffmpegDownloadProgress.percent))}%;`}
+              ></div>
+            </div>
           </div>
         {/if}
 
         {#if ffmpegDetectMessage}
-          <div class="ffmpeg-feedback" role="status">{ffmpegDetectMessage}</div>
-        {/if}
-
-        <div class="ffmpeg-guide-box">
-          <div class="fg-row">
-            <strong>最低版本要求：</strong>
-            <span>
-              FFmpeg <strong>{ffmpegGuide.minVersion}</strong> 及以上（推荐 <strong>{ffmpegGuide.recommendedVersion}</strong> 正式版，需包含 <code>ffmpeg</code> 与 <code>ffprobe</code>{#if ffmpegGuide.estimatedSizeLabel} · {ffmpegGuide.estimatedSizeLabel}{/if}）
-            </span>
-          </div>
-          <div class="fg-row fg-links">
-            <strong>官方下载地址：</strong>
+          <div class="ffmpeg-feedback" role="status">
+            <span>{ffmpegDetectMessage}</span>
             <button
               type="button"
-              class="fg-link-btn"
-              aria-label="打开 FFmpeg 官方网站下载页"
-              onclick={() => void openExternalUrl(ffmpegGuide.officialSiteUrl)}
+              class="mini-icon-btn"
+              aria-label="关闭提示"
+              onclick={() => (ffmpegDetectMessage = '')}
             >
-              FFmpeg 官网 (ffmpeg.org) ↗
+              <Icon name="x" size={13} />
             </button>
-            {#if ffmpegGuide.platformBuildsUrl && ffmpegGuide.platformBuildsUrl !== ffmpegGuide.officialSiteUrl}
+          </div>
+        {/if}
+      </section>
+
+      <!-- Card 2: Offline Voice & Bilingual Subtitle Packages -->
+      <section class="engine-card ext-card">
+        <div class="ext-card-top">
+          <div class="ext-card-lead">
+            <div class="ext-icon-badge voice-tone" aria-hidden="true">
+              <Icon name="sparkles" size={20} />
+            </div>
+            <div class="ext-card-titles">
+              <div class="ext-title-line">
+                <h3>离线语音与双语字幕包</h3>
+                <span
+                  class="engine-pill"
+                  class:ready={whisperStatus.binaryInstalled && installedVoiceModels.length > 0}
+                >
+                  {#if configuringWhisperEngine || downloadingModelId}
+                    安装配置中…
+                  {:else if whisperStatus.binaryInstalled && installedVoiceModels.length > 0}
+                    已就绪 · 当前：{activeWhisperModelShort}
+                  {:else if installedVoiceModels.length > 0}
+                    正在自动启用
+                  {:else}
+                    按体积任选下载
+                  {/if}
+                </span>
+              </div>
+              <p>全部识别均在本机离线完成，声音绝不上传云端。按磁盘空间与识别要求任选一个体积下载，安装完成后自动生效。</p>
+            </div>
+          </div>
+
+          {#if !whisperStatus.binaryInstalled && installedVoiceModels.length > 0 && !configuringWhisperEngine && !downloadingModelId}
+            <div class="ext-card-cta">
               <button
                 type="button"
-                class="fg-link-btn"
-                aria-label="打开当前系统的官方推荐 FFmpeg 发布页"
-                onclick={() => void openExternalUrl(ffmpegGuide.platformBuildsUrl)}
+                class="btn-primary-sm"
+                aria-label="自动完成离线语音扩展配置"
+                onclick={() => void handleAutoConfigureWhisperEngine(false)}
               >
-                {ffmpegGuide.platformLabel || '系统官方推荐发布页'} ↗
+                <Icon name="download" size={14} />
+                <span>一键完成配置</span>
               </button>
-            {/if}
-          </div>
-          {#if ffmpegGuide.manualHint}
-            <p class="fg-hint">{ffmpegGuide.manualHint}</p>
+            </div>
           {/if}
-        </div>
-      </div>
-
-      <!-- Local Whisper Engine & GGML Model Store -->
-      <div class="engine-card">
-        <div class="ec-head">
-          <div>
-            <h3>本地离线语音转录引擎</h3>
-            <p>100% 在本机 CPU / GPU 离线运行，视频声音绝不上传第三方云端；点击下载任意语音模型即可自动完成语音引擎配置，无需手动干预。</p>
-          </div>
-          <span class="engine-pill" class:ready={whisperStatus.binaryInstalled}>
-            {#if whisperStatus.binaryInstalled}
-              已就绪 · 可直接使用
-            {:else if configuringWhisperEngine || downloadingModelId}
-              正在自动配置引擎…
-            {:else}
-              下载模型时自动配置
-            {/if}
-          </span>
-        </div>
-        {#if whisperStatus.binaryPath}
-          <div class="ec-path mono">{whisperStatus.binaryPath}</div>
-        {/if}
-        <div class="ec-actions">
-          {#if !whisperStatus.binaryInstalled}
-            <button
-              type="button"
-              class="btn-primary-sm"
-              disabled={configuringWhisperEngine || Boolean(downloadingModelId)}
-              aria-label="自动下载并配置本地离线语音转录引擎"
-              onclick={() => void handleAutoConfigureWhisperEngine(false)}
-            >
-              <Icon name={configuringWhisperEngine ? 'loader' : 'download'} size={13} />
-              <span>{configuringWhisperEngine ? '正在自动配置引擎…' : '立即自动配置引擎'}</span>
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="btn-ghost-sm"
-            disabled={configuringWhisperEngine}
-            aria-label="高级选项：手动选择本机离线语音转录引擎程序"
-            onclick={handlePickWhisperBinary}
-          >
-            手动指定引擎路径
-          </button>
-          <label class="chk-inline">
-            <input type="checkbox" bind:checked={whisperUseMirror} />
-            <span>优先国内镜像源加速下载 (hf-mirror.com)</span>
-          </label>
         </div>
 
         {#if downloadProgress && (downloadingModelId || configuringWhisperEngine)}
-          <div class="dl-bar" role="status" aria-live="polite">
-            <div class="dl-bar-fill" style={`width: ${Math.max(2, Math.min(100, downloadProgress.percent))}%;`}></div>
-            <span class="mono">
-              {#if downloadProgress.modelId === '__engine__' || downloadProgress.status === 'downloading_engine' || downloadProgress.status === 'installing_engine'}
-                {downloadProgress.status === 'installing_engine'
-                  ? '正在校验并自动配置离线语音引擎…'
-                  : `正在自动下载离线语音引擎：${downloadProgress.percent}% (${formatFileSize(downloadProgress.downloadedBytes)} / ${formatFileSize(downloadProgress.totalBytes)})`}
-              {:else}
-                正在下载 {downloadProgress.modelId}：{downloadProgress.percent}% ({formatFileSize(downloadProgress.downloadedBytes)} / {formatFileSize(downloadProgress.totalBytes)})
-              {/if}
-            </span>
+          <div class="ext-progress-box" role="status" aria-live="polite">
+            <div class="ext-progress-meta">
+              <span>
+                {#if downloadProgress.modelId === '__engine__' || downloadProgress.status === 'downloading_engine' || downloadProgress.status === 'installing_engine'}
+                  {downloadProgress.status === 'installing_engine'
+                    ? '正在完成最后一步自动配置…'
+                    : `正在自动准备基础组件（${formatFileSize(downloadProgress.downloadedBytes)} / ${formatFileSize(downloadProgress.totalBytes)}）`}
+                {:else}
+                  正在下载「{downloadingVoiceLabel}」（{formatFileSize(downloadProgress.downloadedBytes)} / {formatFileSize(downloadProgress.totalBytes)}）
+                {/if}
+              </span>
+              <strong class="mono">{downloadProgress.percent}%</strong>
+            </div>
+            <div class="ext-progress-track">
+              <div
+                class="ext-progress-fill"
+                style={`width: ${Math.max(3, Math.min(100, downloadProgress.percent))}%;`}
+              ></div>
+            </div>
           </div>
         {/if}
 
-        <div class="model-list">
+        <div class="pkg-list" role="list" aria-label="可下载的离线语音扩展包列表">
           {#each whisperStatus.models as m (m.id)}
-            <div class="model-row" class:active={whisperStatus.activeModelId === m.id && m.installed}>
-              <div class="mr-info">
-                <strong>{m.label}</strong>
-                <span>{m.recommendedFor}</span>
+            {@const meta = getVoicePackDisplay(m.id, m.sizeMb, m.actualSizeBytes)}
+            {@const isActive = whisperStatus.activeModelId === m.id && m.installed}
+            {@const isThisDownloading = downloadingModelId === m.id}
+            <div class="pkg-card" class:active={isActive} class:installed={m.installed} role="listitem">
+              <div class="pkg-main">
+                <div class="pkg-head-row">
+                  <strong class="pkg-name">{meta.title}</strong>
+                  {#if meta.recommended}
+                    <span class="pkg-rec-badge">推荐</span>
+                  {/if}
+                  <span class="pkg-size-pill mono">{meta.sizeLabel}</span>
+                </div>
+                <p class="pkg-desc">{meta.fallbackDesc}</p>
+                <div class="pkg-metrics">
+                  <span class="pkg-metric">速度：<strong>{meta.speedLabel}</strong></span>
+                  <span class="pkg-metric-dot" aria-hidden="true">·</span>
+                  <span class="pkg-metric">准确度：<strong>{meta.accuracyLabel}</strong></span>
+                </div>
               </div>
-              <div class="mr-ops">
+
+              <div class="pkg-ops">
                 {#if m.installed}
-                  {#if whisperStatus.activeModelId === m.id}
-                    <span class="active-tag">当前使用中</span>
+                  {#if isActive}
+                    <span class="active-tag">
+                      <Icon name="check" size={13} />
+                      <span>当前使用</span>
+                    </span>
                   {:else}
                     <button
                       type="button"
-                      class="btn-ghost-xs"
+                      class="btn-ghost-sm"
                       disabled={Boolean(busyModelId)}
-                      aria-label={`切换到 ${m.id} 模型`}
+                      aria-label={`切换到 ${meta.title}`}
                       onclick={() => void handleSetActiveWhisperModel(m.id)}
                     >
-                      设为默认
+                      切换使用
                     </button>
                   {/if}
+
                   {#if confirmDeleteModelId === m.id}
                     <button
                       type="button"
                       class="btn-danger-xs"
                       disabled={Boolean(busyModelId)}
-                      aria-label={`确认删除 ${m.id} 离线语音模型`}
+                      aria-label={`确认删除 ${meta.title}`}
                       onclick={() => void handleDeleteWhisperModel(m.id)}
                     >
                       确认删除
@@ -4020,7 +4164,7 @@
                     <button
                       type="button"
                       class="btn-ghost-xs"
-                      aria-label="取消删除离线语音模型"
+                      aria-label="取消删除"
                       onclick={() => (confirmDeleteModelId = null)}
                     >
                       取消
@@ -4028,31 +4172,80 @@
                   {:else}
                     <button
                       type="button"
-                      class="btn-ghost-xs"
+                      class="pkg-del-btn"
                       disabled={Boolean(busyModelId)}
-                      aria-label={`删除 ${m.id} 模型文件`}
+                      title={`删除 ${meta.title} 并释放 ${meta.sizeLabel}`}
+                      aria-label={`删除 ${meta.title}`}
                       onclick={() => (confirmDeleteModelId = m.id)}
                     >
-                      删除
+                      <Icon name="trash" size={13} />
+                      <span>删除</span>
                     </button>
                   {/if}
                 {:else}
                   <button
                     type="button"
-                    class="btn-primary-xs"
-                    disabled={Boolean(downloadingModelId)}
-                    aria-label={`下载 ${m.label}`}
+                    class={meta.recommended ? 'btn-primary-sm pkg-dl-btn' : 'btn-soft-sm pkg-dl-btn'}
+                    disabled={Boolean(downloadingModelId) || configuringWhisperEngine}
+                    aria-label={`下载并安装 ${meta.title}（${meta.sizeLabel}）`}
                     onclick={() => void handleDownloadWhisperModel(m.id)}
                   >
-                    <Icon name="download" size={12} />
-                    <span>{downloadingModelId === m.id ? '下载中…' : `下载 (${m.sizeMb}MB)`}</span>
+                    <Icon name={isThisDownloading ? 'loader' : 'download'} size={13} />
+                    <span>
+                      {isThisDownloading
+                        ? `下载中 ${downloadProgress?.percent ?? 0}%`
+                        : `下载 · ${meta.sizeLabel}`}
+                    </span>
                   </button>
                 {/if}
               </div>
             </div>
           {/each}
         </div>
-      </div>
+      </section>
+
+      <!-- Subtle Collapsed Advanced Options -->
+      <details class="ext-advanced">
+        <summary>
+          <Icon name="sliders" size={13} />
+          <span>下载线路与本机组件选项</span>
+        </summary>
+        <div class="ext-adv-body">
+          <label class="chk-inline">
+            <input type="checkbox" bind:checked={whisperUseMirror} />
+            <span>优先使用国内高速线路下载语音包（推荐）</span>
+          </label>
+          <div class="ext-adv-btns">
+            <button
+              type="button"
+              class="btn-ghost-xs"
+              disabled={detectingFfmpeg || downloadingFfmpeg}
+              aria-label="重新检测本机已有影音扩展组件"
+              onclick={handleDetectFfmpeg}
+            >
+              {detectingFfmpeg ? '检测中…' : '重新检测本机影音组件'}
+            </button>
+            <button
+              type="button"
+              class="btn-ghost-xs"
+              disabled={downloadingFfmpeg}
+              aria-label="手动导入本地影音扩展组件"
+              onclick={handlePickFfmpegBinary}
+            >
+              导入本地影音组件
+            </button>
+            <button
+              type="button"
+              class="btn-ghost-xs"
+              disabled={configuringWhisperEngine}
+              aria-label="手动导入本地语音扩展组件"
+              onclick={handlePickWhisperBinary}
+            >
+              导入本地语音组件
+            </button>
+          </div>
+        </div>
+      </details>
     </div>
   {/if}
 
@@ -4971,13 +5164,20 @@
   }
 
   .wb-model-tag {
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 600;
-    padding: 1.5px 6px;
+    padding: 2px 7px;
     border-radius: 999px;
     background: var(--brand-soft);
     color: var(--brand-text);
     border: 1px solid var(--brand-ring);
+    cursor: pointer;
+    transition: background-color 0.14s, color 0.14s;
+  }
+
+  .wb-model-tag:hover {
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
   }
 
   .wb-controls {
@@ -5672,7 +5872,7 @@
     color: var(--text-muted);
   }
 
-  /* Engines View */
+  /* Plugin Center View */
   .engines-view {
     flex: 1;
     min-height: 0;
@@ -5680,32 +5880,178 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    padding: 2px 2px 14px;
   }
 
-  .ec-head {
+  .ext-hero {
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px 18px;
+    border-radius: 14px;
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--brand-soft) 72%, var(--bg-card)),
+      var(--bg-card) 68%
+    );
+    border: 1px solid var(--border-subtle);
   }
 
-  .ec-head h3 {
+  .ext-hero-copy h2 {
     margin: 0 0 4px;
-    font-size: 15px;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
   }
 
-  .ec-head p {
+  .ext-hero-copy p {
     margin: 0;
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--text-secondary);
     line-height: 1.5;
   }
 
+  .ext-hero-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    padding: 8px 14px;
+    border-radius: 11px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .ext-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ext-stat-label {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ext-stat-val {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .ext-stat-divider {
+    width: 1px;
+    height: 22px;
+    background: var(--border-subtle);
+  }
+
+  .ext-card {
+    padding: 16px 18px;
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+  }
+
+  .ext-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .ext-card-lead {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    flex: 1;
+    min-width: 240px;
+  }
+
+  .ext-icon-badge {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .ext-icon-badge.media-tone {
+    background: color-mix(in srgb, var(--brand-soft) 90%, transparent);
+    color: var(--brand-primary);
+    border: 1px solid var(--brand-ring);
+  }
+
+  .ext-icon-badge.voice-tone {
+    background: rgba(99, 102, 241, 0.12);
+    color: #6366f1;
+    border: 1px solid rgba(99, 102, 241, 0.24);
+  }
+
+  .ext-card-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .ext-title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ext-title-line h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .ext-card-titles p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+  }
+
+  .ext-card-cta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .ext-install-btn {
+    padding: 7px 14px;
+    border-radius: 9px;
+  }
+
+  .ext-ready-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    font-size: 12px;
+    font-weight: 700;
+  }
+
   .engine-pill {
-    padding: 4px 10px;
+    padding: 3px 9px;
     border-radius: 999px;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 600;
     background: var(--bg-surface-subtle);
     color: var(--text-secondary);
     flex-shrink: 0;
@@ -5716,157 +6062,269 @@
     color: var(--status-success);
   }
 
-  .ec-path {
-    margin: 8px 0;
-    padding: 6px 10px;
-    border-radius: 7px;
-    background: var(--bg-surface-subtle);
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .ec-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-top: 10px;
-  }
-
-  .dl-bar {
-    position: relative;
-    margin-top: 10px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    background: var(--bg-surface-subtle);
-    overflow: hidden;
-    font-size: 11px;
-  }
-
-  .dl-bar-fill {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    background: var(--brand-soft);
-    pointer-events: none;
-  }
-
-  .dl-bar span {
-    position: relative;
-    z-index: 1;
-  }
-
   .engine-pill.warn {
     background: var(--status-warning-bg);
     color: var(--status-warning);
   }
 
+  .ext-feature-chips {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    padding-left: 52px;
+  }
+
+  .ext-chip {
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .ext-progress-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--brand-ring);
+  }
+
+  .ext-progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .ext-progress-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .ext-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--brand-primary), #6366f1);
+    transition: width 160ms ease;
+  }
+
   .ffmpeg-feedback {
-    margin-top: 8px;
-    padding: 7px 10px;
-    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 9px;
     background: var(--brand-soft);
     color: var(--brand-text);
     font-size: 12px;
     line-height: 1.5;
   }
 
-  .ffmpeg-guide-box {
-    margin-top: 10px;
-    padding: 9px 12px;
-    border-radius: 9px;
-    background: var(--bg-surface-subtle);
-    border: 1px solid var(--border-subtle);
+  .pkg-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
+    gap: 9px;
   }
 
-  .fg-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    line-height: 1.5;
-  }
-
-  .fg-row strong {
-    color: var(--text-primary);
-  }
-
-  .fg-link-btn {
-    border: none;
-    background: transparent;
-    padding: 0 2px;
-    color: var(--brand-text);
-    font-size: 12px;
-    font-weight: 600;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    cursor: pointer;
-  }
-
-  .fg-link-btn:hover {
-    opacity: 0.82;
-  }
-
-  .fg-hint {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.5;
-  }
-
-  .model-list {
-    margin-top: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .model-row {
+  .pkg-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 9px 11px;
-    border-radius: 10px;
+    gap: 14px;
+    padding: 12px 14px;
+    border-radius: 12px;
     background: var(--bg-surface-subtle);
-    border: 1px solid transparent;
+    border: 1px solid var(--border-subtle);
+    transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
   }
 
-  .model-row.active {
+  .pkg-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+
+  .pkg-card.active {
     border-color: var(--brand-primary);
+    background: color-mix(in srgb, var(--brand-soft) 52%, var(--bg-card));
+    box-shadow: 0 0 0 1px var(--brand-ring);
   }
 
-  .mr-info {
+  .pkg-main {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
+    min-width: 0;
   }
 
-  .mr-info strong {
-    font-size: 13px;
+  .pkg-head-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
   }
 
-  .mr-info span {
+  .pkg-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .pkg-rec-badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .pkg-size-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     font-size: 11px;
+    font-weight: 600;
     color: var(--text-secondary);
   }
 
-  .mr-ops {
-    display: flex;
+  .pkg-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .pkg-metrics {
+    display: inline-flex;
     align-items: center;
     gap: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+
+  .pkg-metric strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .pkg-metric-dot {
+    opacity: 0.5;
+  }
+
+  .pkg-ops {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .pkg-dl-btn {
+    min-width: 118px;
+    border-radius: 9px;
+  }
+
+  .btn-soft-sm {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 6px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--brand-ring);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s, border-color 0.14s;
+  }
+
+  .btn-soft-sm:hover:not(:disabled) {
+    background: var(--brand-primary);
+    color: var(--text-on-brand);
+    border-color: var(--brand-primary);
+  }
+
+  .pkg-del-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background-color 0.14s, color 0.14s, border-color 0.14s;
+  }
+
+  .pkg-del-btn:hover:not(:disabled) {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    border-color: rgba(248, 113, 113, 0.28);
   }
 
   .active-tag {
-    font-size: 11px;
-    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--status-success-bg);
     color: var(--status-success);
+    font-size: 11.5px;
+    font-weight: 700;
+  }
+
+  .ext-advanced {
+    padding: 10px 14px;
+    border-radius: 12px;
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-card);
+  }
+
+  .ext-advanced summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    list-style: none;
+  }
+
+  .ext-advanced summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .ext-adv-body {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ext-adv-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   /* Shared Buttons */
@@ -6148,6 +6606,21 @@
     .player-shell.with-side,
     .sources-view {
       grid-template-columns: 1fr;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .ext-feature-chips {
+      padding-left: 0;
+    }
+
+    .pkg-card {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .pkg-ops {
+      justify-content: flex-end;
     }
   }
 </style>

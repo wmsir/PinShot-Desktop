@@ -1590,11 +1590,11 @@
       ffmpegStatus = { ...ffmpegStatus, detectedSystemCandidates: candidates };
       notify(
         candidates.length > 0
-          ? `检测到 ${candidates.length} 个本机可用 FFmpeg`
-          : '未在本机检测到 FFmpeg，可直接点击「一键从官网下载安装」自动安装，或前往官网下载 5.0+ 版本'
+          ? `检测到 ${candidates.length} 个本机可用影音扩展组件`
+          : '未在本机检测到已有组件，直接点击「一键安装」即可自动完成'
       );
     } catch (err) {
-      notify(`检测本机 FFmpeg 失败：${errText(err)}`);
+      notify(`检测本机组件失败：${errText(err)}`);
     } finally {
       detectingFfmpeg = false;
     }
@@ -1608,13 +1608,13 @@
       downloadedBytes: 0,
       totalBytes: 0,
       percent: 2,
-      message: '正在连接官方发布源获取 FFmpeg 正式版…',
+      message: '正在准备下载全格式影音扩展包…',
     };
     try {
       ffmpegStatus = await downloadOfficialFfmpeg();
-      notify('FFmpeg 已从官网自动校验并安装完成');
+      notify('全格式影音扩展包已安装完成，即刻可用');
     } catch (err) {
-      notify(`下载安装 FFmpeg 未完成：${errText(err)}`);
+      notify(`全格式影音扩展包安装未完成：${errText(err)}`);
     } finally {
       downloadingFfmpeg = false;
       ffmpegDownloadProgress = null;
@@ -1633,9 +1633,9 @@
     installingFfmpeg = true;
     try {
       ffmpegStatus = await enableSystemFfmpeg(binaryPath);
-      notify('已启用本机 FFmpeg，专业裁剪/倍速与 WebM/MP3 已解锁');
+      notify('全格式影音扩展包已启用，更多格式播放与导出已解锁');
     } catch (err) {
-      notify(`启用本机 FFmpeg 失败：${errText(err)}`);
+      notify(`启用本地组件失败：${errText(err)}`);
     } finally {
       installingFfmpeg = false;
     }
@@ -1645,9 +1645,9 @@
     installingFfmpeg = true;
     try {
       ffmpegStatus = await installFfmpegPlugin(source, sha256);
-      notify('可选 FFmpeg 插件校验并安装成功');
+      notify('全格式影音扩展包校验并安装成功');
     } catch (err) {
-      notify(`安装 FFmpeg 插件失败：${errText(err)}`);
+      notify(`安装扩展包失败：${errText(err)}`);
     } finally {
       installingFfmpeg = false;
     }
@@ -1656,7 +1656,7 @@
   async function handleUninstallFfmpeg(): Promise<void> {
     try {
       ffmpegStatus = await uninstallFfmpegPlugin();
-      notify('已卸载可选 FFmpeg 插件');
+      notify('已卸载全格式影音扩展包并释放空间');
     } catch (err) {
       notify(errText(err));
     }

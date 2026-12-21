@@ -459,12 +459,13 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(feedbackModalSrc).toContain('e.isComposing');
     expect(studioModalSrc).toContain('e.isComposing');
 
-    // 5. User-facing UI copy must not expose implementation tech-stack terms
-    expect(mediaHubSrc).not.toMatch(/WebGL2|whisper\.cpp|whisper-cli/);
+    // 5. User-facing UI copy must not expose implementation tech-stack or plugin jargon
+    expect(mediaHubSrc).not.toMatch(/WebGL2|whisper\.cpp|whisper-cli|ffmpeg\.org|ffprobe|gyan\.dev|hf-mirror\.com|Large-v3-Turbo|Whisper Tiny|Whisper Base|CPU \/ GPU/);
     expect(settingsTabSrc).not.toContain('AppBar');
+    expect(settingsTabSrc).not.toMatch(/ffmpeg\.org|ffprobe|gyan\.dev/);
   });
 
-  it('guards Windows DWM-cloaked zero-white-screen startup and official FFmpeg one-click download + version guide', () => {
+  it('guards Windows DWM-cloaked zero-white-screen startup and consumer-friendly one-click plugin store', () => {
     const winPlatformRs = readFileSync(
       resolve(__dirname, '../../../../crates/pinshot-platform/src/windows.rs'),
       'utf8'
@@ -491,15 +492,16 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(dashboardSrc).toContain('refreshFirstPaintCritical');
     expect(dashboardSrc).toContain('refreshSecondaryCore');
 
-    // 3. Both MediaHubTab and SettingsTab expose official one-click FFmpeg download, cancel, official site & min version guide
+    // 3. Both MediaHubTab and SettingsTab expose consumer-friendly one-click download, cancel, package size labels, and hide raw tech jargon
     expect(mediaHubSrc).toContain('downloadOfficialFfmpeg');
     expect(mediaHubSrc).toContain('cancelFfmpegDownload');
-    expect(mediaHubSrc).toContain('ffmpegGuide.minVersion');
-    expect(mediaHubSrc).toContain('ffmpeg.org');
+    expect(mediaHubSrc).toContain('扩展插件中心');
+    expect(mediaHubSrc).toContain('全格式影音扩展包');
+    expect(mediaHubSrc).toContain('离线语音与双语字幕包');
+    expect(mediaHubSrc).toContain('pkg-size-pill');
     expect(settingsTabSrc).toContain('onDownloadOfficialFfmpeg');
     expect(settingsTabSrc).toContain('onCancelFfmpegDownload');
-    expect(settingsTabSrc).toContain('ffmpegGuide.minVersion');
-    expect(settingsTabSrc).toContain('ffmpeg.org');
+    expect(settingsTabSrc).toContain('全格式影音与导出扩展包');
     expect(settingsTabSrc).toContain('handlePickAndEnableLocalFfmpeg');
 
     // 4. MediaHubTab never overlaps engines-view beneath player-shell, keeps PiP alive across tab switches

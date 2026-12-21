@@ -2548,12 +2548,13 @@
     </div>
   </section>
 
-  <!-- Optional On-Demand FFmpeg Plugin Manager -->
+  <!-- Optional On-Demand All-Format Media Extension Package -->
   <section class="card block plugin-card">
     <div class="setting-row">
       <div>
         <div class="title-with-badge">
-          <h3>按需扩展：独立 FFmpeg 专业转码插件</h3>
+          <h3>全格式影音与导出扩展包</h3>
+          <span class="tag-optional mono">{ffmpegGuide.estimatedSizeLabel || '约 100 MB'}</span>
           <span
             class={ffmpegStatus.installed
               ? ffmpegStatus.meetsMinVersion === false
@@ -2562,65 +2563,49 @@
               : 'tag-optional'}
           >
             {#if ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false}
-              版本偏低（需 {ffmpegGuide.minVersion}+） · {ffmpegStatus.version || '请升级'}
+              建议更新
             {:else if ffmpegStatus.installed}
-              {ffmpegStatus.sourceKind === 'system' ? '本机已启用' : '插件已安装'} · {ffmpegStatus.version || '已校验'}
+              已安装
             {:else}
-              未安装（非必需）
+              未安装 · 按需启用
             {/if}
           </span>
         </div>
         <p>
-          <strong>核心功能无需 FFmpeg</strong>（原生 H.264/H.265 MP4 录屏、720p 压缩、封面提取与区域/片段 GIF 开箱即用）。
-          仅当您需要 <strong>WebM (VP9) / MP3 音频提取 / 精准剪辑与倍速 / 全格式影音解码</strong> 时可一键从官网下载安装，或检测启用本机已有 FFmpeg。
+          <strong>基础功能开箱即用</strong>（高清录屏、压缩、封面提取与区域动图无需安装插件）。
+          按需安装本扩展包后，可解锁更多视频与无损音乐格式播放、音频提取及更多视频导出格式。
         </p>
       </div>
       <div class="ffmpeg-head-actions">
-        {#if onDownloadOfficialFfmpeg && ffmpegGuide.autoDownloadSupported}
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={downloadingFfmpeg || detectingFfmpeg || installingFfmpeg}
-            aria-label="从 FFmpeg 官方推荐发布源一键自动下载安装"
-            onclick={onDownloadOfficialFfmpeg}
-          >
-            {downloadingFfmpeg
-              ? '下载安装中…'
-              : ffmpegStatus.installed && ffmpegStatus.meetsMinVersion === false
-                ? '一键升级官网正式版'
-                : '一键从官网下载安装'}
-          </button>
-        {/if}
         {#if downloadingFfmpeg && onCancelFfmpegDownload}
           <button
             type="button"
             class="btn btn-secondary"
-            aria-label="取消正在进行的 FFmpeg 官方下载"
+            aria-label="取消正在进行的扩展包下载"
             onclick={onCancelFfmpegDownload}
           >
             取消下载
           </button>
-        {/if}
-        {#if onDetectSystemFfmpeg}
+        {:else if (!ffmpegStatus.installed || ffmpegStatus.meetsMinVersion === false) && onDownloadOfficialFfmpeg && ffmpegGuide.autoDownloadSupported}
           <button
             type="button"
-            class="btn btn-soft"
-            disabled={detectingFfmpeg || downloadingFfmpeg}
-            aria-label="自动检测系统 PATH、Homebrew 或 Winget 中的 FFmpeg"
-            onclick={onDetectSystemFfmpeg}
+            class="btn btn-primary"
+            disabled={downloadingFfmpeg || detectingFfmpeg || installingFfmpeg}
+            aria-label="一键下载并安装全格式影音扩展包"
+            onclick={onDownloadOfficialFfmpeg}
           >
-            {detectingFfmpeg ? '检测中…' : '🔍 自动检测本机 FFmpeg'}
+            {ffmpegStatus.installed
+              ? `一键更新 (${ffmpegGuide.estimatedSizeLabel || '约 100 MB'})`
+              : `一键安装 (${ffmpegGuide.estimatedSizeLabel || '约 100 MB'})`}
           </button>
-        {/if}
-        {#if onPickFfmpegBinary && onEnableSystemFfmpeg}
+        {:else if ffmpegStatus.installed}
           <button
             type="button"
-            class="btn btn-secondary"
-            disabled={installingFfmpeg || downloadingFfmpeg}
-            aria-label="手动指定本机自己下载的 ffmpeg 可执行文件路径"
-            onclick={handlePickAndEnableLocalFfmpeg}
+            class="btn btn-danger"
+            aria-label="卸载全格式影音扩展包释放空间"
+            onclick={onUninstallFfmpeg}
           >
-            📂 指定本地 ffmpeg 路径
+            {ffmpegStatus.sourceKind === 'system' ? '停用扩展' : '卸载释放空间'}
           </button>
         {/if}
       </div>
@@ -2635,108 +2620,91 @@
           ></div>
         </div>
         <div class="ffmpeg-dl-meta mono">
-          <span>{ffmpegDownloadProgress.message || '正在从官方源下载 FFmpeg…'}</span>
+          <span>{ffmpegDownloadProgress.message || '正在下载全格式影音扩展包…'}</span>
           <span>{Math.round(ffmpegDownloadProgress.percent)}%</span>
         </div>
       </div>
     {/if}
 
-    <div class="ffmpeg-guide-card">
-      <div class="ffmpeg-guide-row">
-        <strong>最低版本要求：</strong>
-        <span>
-          FFmpeg <strong>{ffmpegGuide.minVersion}</strong> 及以上（推荐 <strong>{ffmpegGuide.recommendedVersion}</strong> 正式版，需包含 <code>ffmpeg</code> 与 <code>ffprobe</code>{#if ffmpegGuide.estimatedSizeLabel} · {ffmpegGuide.estimatedSizeLabel}{/if}）
-        </span>
-      </div>
-      <div class="ffmpeg-guide-row">
-        <strong>官方下载地址：</strong>
-        <button
-          type="button"
-          class="link-inline-btn"
-          aria-label="打开 FFmpeg 官方网站下载页"
-          onclick={() => onOpenUrl(ffmpegGuide.officialSiteUrl)}
-        >
-          FFmpeg 官网 (ffmpeg.org) ↗
-        </button>
-        {#if ffmpegGuide.platformBuildsUrl && ffmpegGuide.platformBuildsUrl !== ffmpegGuide.officialSiteUrl}
-          <button
-            type="button"
-            class="link-inline-btn"
-            aria-label="打开当前系统的官方推荐 FFmpeg 发布页"
-            onclick={() => onOpenUrl(ffmpegGuide.platformBuildsUrl)}
-          >
-            {ffmpegGuide.platformLabel || '系统官方推荐发布页'} ↗
-          </button>
-        {/if}
-      </div>
-      {#if ffmpegGuide.manualHint}
-        <p class="ffmpeg-guide-hint">{ffmpegGuide.manualHint}</p>
-      {/if}
-    </div>
-
-    {#if ffmpegStatus.detectedSystemCandidates && ffmpegStatus.detectedSystemCandidates.length > 0}
-      <div class="detected-list">
-        <div class="detected-title">检测到以下本机可用 FFmpeg（点击一键启用，零额外体积）：</div>
-        {#each ffmpegStatus.detectedSystemCandidates as cand (cand.path)}
-          <div class="detected-row">
-            <div class="detected-meta">
-              <strong class="mono">{cand.path}</strong>
-              <span class="muted">{cand.source.toUpperCase()} · {cand.versionLine}</span>
-            </div>
-            {#if onEnableSystemFfmpeg}
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                disabled={installingFfmpeg || (ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path)}
-                aria-label={`启用本机 FFmpeg：${cand.path}`}
-                onclick={() => onEnableSystemFfmpeg(cand.path)}
-              >
-                {ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path ? '已启用' : '启用本机 FFmpeg'}
-              </button>
-            {/if}
+    {#if ffmpegStatus.installed}
+      <div class="plugin-installed">
+        <div class="plugin-meta">
+          <div>
+            <strong>状态正常：</strong>已解锁全格式音视频播放、多音轨切换、进度条缩略图预览及更多音频/视频导出能力。
           </div>
-        {/each}
+        </div>
       </div>
     {/if}
 
-    {#if ffmpegStatus.installed}
-      <div class="plugin-installed">
-        <div class="mono plugin-meta">
-          <div>来源：{ffmpegStatus.sourceKind === 'system' ? '本机系统 FFmpeg' : '独立 SHA-256 插件'} · 路径：{ffmpegStatus.binaryPath}</div>
-          {#if ffmpegStatus.sha256}
-            <div>SHA-256：{ffmpegStatus.sha256}</div>
+    <details class="ffmpeg-adv-sha">
+      <summary>高级选项：本机组件检测或手动导入扩展文件</summary>
+      <div class="plugin-install-form">
+        <div class="ffmpeg-head-actions">
+          {#if onDetectSystemFfmpeg}
+            <button
+              type="button"
+              class="btn btn-soft"
+              disabled={detectingFfmpeg || downloadingFfmpeg}
+              aria-label="自动检测本机已有的影音扩展组件"
+              onclick={onDetectSystemFfmpeg}
+            >
+              {detectingFfmpeg ? '检测中…' : '自动检测本机组件'}
+            </button>
           {/if}
-          <div>已解锁能力：{ffmpegStatus.capabilities.join(' · ') || 'WebM / MP3 / 裁剪倍速'}</div>
+          {#if onPickFfmpegBinary && onEnableSystemFfmpeg}
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={installingFfmpeg || downloadingFfmpeg}
+              aria-label="手动导入本地影音扩展组件文件"
+              onclick={handlePickAndEnableLocalFfmpeg}
+            >
+              导入本地扩展文件
+            </button>
+          {/if}
         </div>
-        <button
-          type="button"
-          class="btn btn-danger"
-          aria-label="停用并卸载可选 FFmpeg 专业转码插件"
-          onclick={onUninstallFfmpeg}
-        >
-          {ffmpegStatus.sourceKind === 'system' ? '停用本机联动' : '卸载插件释放空间'}
-        </button>
-      </div>
-    {:else}
-      <details class="ffmpeg-adv-sha">
-        <summary>高级选项：导入自己下载的 FFmpeg 并按 64 位 SHA-256 校验复制到独立插件目录</summary>
-        <div class="plugin-install-form">
+
+        {#if ffmpegStatus.detectedSystemCandidates && ffmpegStatus.detectedSystemCandidates.length > 0}
+          <div class="detected-list">
+            <div class="detected-title">检测到本机可用扩展组件（点击启用，不额外占用磁盘空间）：</div>
+            {#each ffmpegStatus.detectedSystemCandidates as cand (cand.path)}
+              <div class="detected-row">
+                <div class="detected-meta">
+                  <strong class="mono">{cand.path}</strong>
+                </div>
+                {#if onEnableSystemFfmpeg}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={installingFfmpeg || (ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path)}
+                    aria-label="启用本机影音扩展组件"
+                    onclick={() => onEnableSystemFfmpeg(cand.path)}
+                  >
+                    {ffmpegStatus.installed && ffmpegStatus.binaryPath === cand.path ? '已启用' : '启用'}
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if !ffmpegStatus.installed}
           <div class="plugin-path-row">
             <input
               type="text"
               class="text-input"
               bind:value={ffmpegSourceInput}
-              placeholder="选择本机已下载的 ffmpeg / ffmpeg.exe 可执行文件路径"
-              aria-label="输入本机 FFmpeg 可执行文件路径"
+              placeholder="选择本地扩展组件文件路径"
+              aria-label="输入本地扩展组件文件路径"
             />
             {#if onPickFfmpegBinary}
               <button
                 type="button"
                 class="btn btn-secondary"
-                aria-label="浏览选择本机 ffmpeg 可执行文件"
+                aria-label="浏览选择本地扩展组件文件"
                 onclick={handleBrowseFfmpeg}
               >
-                📂 浏览本地文件
+                浏览文件
               </button>
             {/if}
           </div>
@@ -2745,28 +2713,28 @@
             class="text-input mono"
             bind:value={ffmpegSha256Input}
             maxlength="64"
-            placeholder="必填：64 位十六进制 SHA-256 校验值（防篡改核验）"
-            aria-label="输入必填的 64 位 FFmpeg SHA-256 校验哈希"
+            placeholder="校验码（64 位防篡改摘要，可选高级导入）"
+            aria-label="输入 64 位扩展包完整性校验码"
           />
           <div class="plugin-submit-row">
             <span class="sha-hint" class:ok={isValidSha256}>
               {isValidSha256
-                ? '✓ SHA-256 格式有效，可导入校验'
-                : `需提供完整 64 位 SHA-256 十六进制哈希（当前 ${ffmpegSha256Input.trim().length}/64 位）`}
+                ? '✓ 校验码格式有效，可导入安装'
+                : `需填写完整 64 位校验码（当前 ${ffmpegSha256Input.trim().length}/64 位）`}
             </span>
             <button
               type="button"
               class="btn btn-primary"
               disabled={installingFfmpeg || !ffmpegSourceInput.trim() || !isValidSha256}
-              aria-label="校验并安装可选 FFmpeg 插件"
+              aria-label="校验并导入影音扩展包"
               onclick={() => onInstallFfmpeg(ffmpegSourceInput.trim(), ffmpegSha256Input.trim().toLowerCase())}
             >
               {installingFfmpeg ? '校验安装中…' : '导入并校验安装'}
             </button>
           </div>
-        </div>
-      </details>
-    {/if}
+        {/if}
+      </div>
+    </details>
   </section>
 
   <!-- Global Hotkeys -->
@@ -3392,53 +3360,6 @@
     gap: 8px;
     font-size: 11.5px;
     color: var(--text-secondary);
-  }
-
-  .ffmpeg-guide-card {
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .ffmpeg-guide-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    line-height: 1.5;
-  }
-
-  .ffmpeg-guide-row strong {
-    color: var(--text-primary);
-  }
-
-  .ffmpeg-guide-hint {
-    margin: 0;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.5;
-  }
-
-  .link-inline-btn {
-    border: none;
-    background: transparent;
-    padding: 0 2px;
-    color: var(--brand-text);
-    font-size: 12px;
-    font-weight: 600;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    cursor: pointer;
-  }
-
-  .link-inline-btn:hover {
-    opacity: 0.82;
   }
 
   .ffmpeg-adv-sha {

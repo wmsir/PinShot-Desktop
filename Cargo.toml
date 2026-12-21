@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.12.7"
+version = "1.12.8"
 edition = "2021"
 authors = ["fwpt.cn <admin@fwpt.cn>"]
 license = "Proprietary"

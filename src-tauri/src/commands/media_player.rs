@@ -1159,7 +1159,7 @@ pub async fn enable_whisper_binary(
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("启用 Whisper 引擎失败: {e}"))?
+    .map_err(|e| format!("启用离线语音组件失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1177,7 +1177,7 @@ pub async fn set_active_whisper_model(
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("切换 Whisper 模型线程异常: {e}"))?
+    .map_err(|e| format!("切换离线语音包异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1195,7 +1195,7 @@ pub async fn delete_whisper_model(
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("删除 Whisper 模型线程异常: {e}"))?
+    .map_err(|e| format!("删除离线语音包异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1208,7 +1208,7 @@ pub async fn download_whisper_model(
     let spec = canonical_whisper_models()
         .into_iter()
         .find(|m| m.id == model_id.trim())
-        .ok_or_else(|| format!("未知的 Whisper 模型: {model_id}"))?;
+        .ok_or_else(|| format!("未找到对应的离线语音包: {model_id}"))?;
 
     let models_dir = state.media_manager.whisper_manager().models_dir().to_path_buf();
     tokio::fs::create_dir_all(&models_dir)
@@ -1221,7 +1221,7 @@ pub async fn download_whisper_model(
             .lock()
             .map_err(|_| "download lock poisoned".to_string())?;
         if !flights.insert(spec.id.clone()) {
-            return Err("该模型正在下载中，请等待当前任务完成".to_string());
+            return Err("该语音包正在下载中，请等待当前任务完成".to_string());
         }
     }
     let _flight_guard = DownloadFlightGuard(spec.id.clone());
@@ -1256,9 +1256,9 @@ pub async fn download_whisper_model(
             .get(url)
             .send()
             .await
-            .map_err(|e| format!("连接模型下载源失败（可切换镜像源重试）: {e}"))?;
+            .map_err(|e| format!("连接下载服务器失败，请稍后重试或切换下载线路: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("模型下载源返回 HTTP {}", resp.status()));
+            return Err(format!("下载服务器返回异常 (HTTP {})", resp.status()));
         }
 
         let expected_len = resp.content_length();
@@ -1280,7 +1280,7 @@ pub async fn download_whisper_model(
                 let need = 4 - header_prefix.len();
                 header_prefix.extend_from_slice(&chunk[..chunk.len().min(need)]);
                 if header_prefix.len() == 4 && !is_valid_ggml_or_gguf_header(&header_prefix) {
-                    return Err("下载的模型文件头校验失败（非有效 GGML/GGUF 模型），请切换官方源重试".to_string());
+                    return Err("下载的语音包校验未通过，请稍后重试".to_string());
                 }
             }
             file.write_all(&chunk)
@@ -1316,7 +1316,7 @@ pub async fn download_whisper_model(
             }
         }
         if downloaded < 1024 * 1024 || !is_valid_ggml_or_gguf_header(&header_prefix) {
-            return Err("下载的模型体积异常或格式无效，已清理临时文件".to_string());
+            return Err("下载的语音包体积异常或损坏，已自动清理".to_string());
         }
 
         tokio::fs::rename(&tmp_path, &target_path)
@@ -1468,7 +1468,7 @@ pub async fn start_whisper_realtime_transcribe(
     auto_translate: Option<bool>,
     target_lang: Option<String>,
 ) -> Result<(), String> {
-    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕")
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线语音双语字幕")
         .await?;
 
     let target = state
@@ -1737,7 +1737,7 @@ pub async fn start_whisper_realtime_transcribe(
                         progress_pct: 100,
                         finished: true,
                         cues: Vec::new(),
-                        message: format!("探测离线语音引擎异常: {e}"),
+                        message: format!("检测离线语音插件异常: {e}"),
                     },
                 );
                 return;
@@ -1754,7 +1754,7 @@ pub async fn start_whisper_realtime_transcribe(
                     progress_pct: 100,
                     finished: true,
                     cues: Vec::new(),
-                    message: "请先在「离线语音 / 解码扩展」点击下载任意离线语音模型（下载后自动配置引擎）".to_string(),
+                    message: "请先在「扩展插件」任选一个离线语音包下载，安装后自动可用".to_string(),
                 },
             );
             return;
@@ -1790,7 +1790,7 @@ pub async fn start_whisper_realtime_transcribe(
                     progress_pct: 100,
                     finished: true,
                     cues: Vec::new(),
-                    message: "离线语音转录引擎尚未配置完成，请前往「离线语音 / 解码扩展」重试".to_string(),
+                    message: "离线语音插件尚未准备就绪，请前往「扩展插件」重试".to_string(),
                 },
             );
             return;
@@ -1821,7 +1821,7 @@ pub async fn start_whisper_realtime_transcribe(
                     progress_pct: 100,
                     finished: true,
                     cues: Vec::new(),
-                    message: "实时转录需要音频提取组件，请在「离线语音 / 解码扩展」一键启用".to_string(),
+                    message: "实时识别需要先在「扩展插件」一键安装「全格式影音扩展包」".to_string(),
                 },
             );
             return;
@@ -2032,9 +2032,9 @@ pub async fn start_whisper_realtime_transcribe(
                     finished: false,
                     cues: Vec::new(),
                     message: if seg_idx == 0 {
-                        format!("正在流式加载模型并优先提取当前进度歌词（{threads} 线程极速模式）…")
+                        "正在准备离线语音包并优先识别当前进度…".to_string()
                     } else {
-                        format!("正在连续流式识别第 {} 段（已提取 {emitted_lines} 句）…", seg_idx + 1)
+                        format!("正在连续识别后续片段（已提取 {emitted_lines} 句）…")
                     },
                 },
             );
@@ -2117,7 +2117,7 @@ pub async fn start_whisper_realtime_transcribe(
                                     progress_pct: live_pct,
                                     finished: false,
                                     cues: vec![cue.clone()],
-                                    message: format!("实时流式识别中（已提取 {} 句）…", emitted_lines + local_count),
+                                    message: format!("正在实时识别并生成字幕（已提取 {} 句）…", emitted_lines + local_count),
                                 },
                             );
                             if let Some(tx) = &tr_tx_seg {
@@ -2163,7 +2163,7 @@ pub async fn start_whisper_realtime_transcribe(
                     cues: Vec::new(),
                     message: fatal_err.unwrap_or_else(|| {
                         if emitted_lines > 0 {
-                            format!("离线流式识别与双语翻译已完成（共 {emitted_lines} 句）")
+                            format!("实时识别与双语翻译已完成（共 {emitted_lines} 句）")
                         } else {
                             "离线语音识别已完成（当前片段未检测到清晰人声）".to_string()
                         }

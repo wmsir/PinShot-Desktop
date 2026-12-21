@@ -2289,7 +2289,7 @@
             <!-- TAB 5: Studio Export & Legacy Quick Tools -->
             {:else}
               <div class="ctrl-group export-hero">
-                <span class="ctrl-title">演播室高清成片导出（零 FFmpeg 硬件直出）</span>
+                <span class="ctrl-title">演播室高清成片导出（极速硬件直出）</span>
                 <div class="ratio-grid">
                   {#each [
                     ['mp4_h264', 'MP4 H.264'],

@@ -41,7 +41,7 @@ pub fn official_whisper_binary_download_plan() -> WhisperBinaryDownloadPlan {
                 .to_string(),
             estimated_size_bytes: 9_168_428,
             auto_download_supported: true,
-            manual_hint: "下载任意语音模型时将自动完成本地语音引擎配置，无需手动干预。".to_string(),
+            manual_hint: "下载任意离线语音包时将自动完成后台配置，无需手动操作。".to_string(),
         }
     }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
@@ -55,7 +55,7 @@ pub fn official_whisper_binary_download_plan() -> WhisperBinaryDownloadPlan {
                 .to_string(),
             estimated_size_bytes: 4_379_517,
             auto_download_supported: true,
-            manual_hint: "下载任意语音模型时将自动完成本地语音引擎配置，无需手动干预。".to_string(),
+            manual_hint: "下载任意离线语音包时将自动完成后台配置，无需手动操作。".to_string(),
         }
     }
     #[cfg(not(all(
@@ -70,13 +70,7 @@ pub fn official_whisper_binary_download_plan() -> WhisperBinaryDownloadPlan {
             expected_sha256: String::new(),
             estimated_size_bytes: 0,
             auto_download_supported: false,
-            manual_hint: if cfg!(target_os = "macos") {
-                "macOS 可执行 `brew install whisper-cpp` 后自动识别，或手动指定本机 whisper-cli 路径。"
-                    .to_string()
-            } else {
-                "请通过系统包管理器安装 whisper-cli 后自动识别，或手动指定可执行文件路径。"
-                    .to_string()
-            },
+            manual_hint: "如自动配置未完成，可在高级选项中重新检测或导入本地离线语音组件。".to_string(),
         }
     }
 }
@@ -144,50 +138,50 @@ pub fn canonical_whisper_models() -> Vec<WhisperModelSpec> {
     vec![
         WhisperModelSpec {
             id: "tiny".into(),
-            label: "Whisper Tiny（极速 · ~75 MB）".into(),
+            label: "极速轻量包".into(),
             filename: "ggml-tiny.bin".into(),
             size_mb: 75,
-            recommended_for: "低配笔记本实时预览 / 英文清晰网课".into(),
+            recommended_for: "体积小巧、响应极快，适合轻薄本实时预览与清晰网课".into(),
             download_url: format!("{HF_BASE}/ggml-tiny.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-tiny.bin"),
             ..Default::default()
         },
         WhisperModelSpec {
             id: "base".into(),
-            label: "Whisper Base（均衡实时 · ~142 MB · 推荐）".into(),
+            label: "标准均衡包".into(),
             filename: "ggml-base.bin".into(),
             size_mb: 142,
-            recommended_for: "CPU 实时流式歌词、网课与播客双语字幕首选（比旗舰模型快 4–6 倍）".into(),
+            recommended_for: "速度与准确度均衡，日常实时歌词、播客与网课双语字幕首选".into(),
             download_url: format!("{HF_BASE}/ggml-base.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-base.bin"),
             ..Default::default()
         },
         WhisperModelSpec {
             id: "small".into(),
-            label: "Whisper Small（高精度 · ~466 MB）".into(),
+            label: "高清精准包".into(),
             filename: "ggml-small.bin".into(),
             size_mb: 466,
-            recommended_for: "中英混合 / 日语动漫 / 专业术语网课".into(),
+            recommended_for: "准确度更高，适合中英混说、动漫剧集与专业术语课程".into(),
             download_url: format!("{HF_BASE}/ggml-small.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-small.bin"),
             ..Default::default()
         },
         WhisperModelSpec {
             id: "large-v3-turbo-q5_0".into(),
-            label: "Whisper Large-v3-Turbo Q5（旗舰精度 · ~547 MB）".into(),
+            label: "旗舰高精包".into(),
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
             size_mb: 547,
-            recommended_for: "复杂口音 / 影视对白 / 多核高配电脑推荐（单次加载流式加速）".into(),
+            recommended_for: "复杂口音、影视对白与高要求场景首选，准确度出众且流畅".into(),
             download_url: format!("{HF_BASE}/ggml-large-v3-turbo-q5_0.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-large-v3-turbo-q5_0.bin"),
             ..Default::default()
         },
         WhisperModelSpec {
             id: "medium".into(),
-            label: "Whisper Medium（专业精听 · ~1.5 GB）".into(),
+            label: "专业精听包".into(),
             filename: "ggml-medium.bin".into(),
             size_mb: 1530,
-            recommended_for: "电影长片离线精听与高准确率转录".into(),
+            recommended_for: "适合长片电影离线精听与最高准确度字幕制作".into(),
             download_url: format!("{HF_BASE}/ggml-medium.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-medium.bin"),
             ..Default::default()
@@ -567,7 +561,7 @@ impl Default for WhisperTranscribeOptions {
 /// Parses `whisper-cli -oj` JSON transcription payloads into normalized subtitle cues.
 pub fn parse_whisper_json_output(raw_json: &str) -> Result<Vec<BilingualSubtitleCue>, String> {
     let parsed: serde_json::Value =
-        serde_json::from_str(raw_json).map_err(|e| format!("解析 Whisper JSON 输出失败: {e}"))?;
+        serde_json::from_str(raw_json).map_err(|e| format!("解析离线语音识别结果失败: {e}"))?;
     let Some(list) = parsed.get("transcription").and_then(|v| v.as_array()) else {
         return Ok(Vec::new());
     };
@@ -661,11 +655,11 @@ impl WhisperPluginManager {
 
     fn write_manifest(&self, manifest: &WhisperManifest) -> MediaResult<()> {
         fs::create_dir_all(&self.plugin_dir)
-            .map_err(|e| MediaError::Plugin(format!("创建 Whisper 插件目录失败: {e}")))?;
+            .map_err(|e| MediaError::Plugin(format!("创建离线语音插件目录失败: {e}")))?;
         let json = serde_json::to_string_pretty(manifest)
             .map_err(|e| MediaError::Plugin(e.to_string()))?;
         fs::write(self.manifest_path(), json)
-            .map_err(|e| MediaError::Plugin(format!("保存 Whisper 清单失败: {e}")))?;
+            .map_err(|e| MediaError::Plugin(format!("保存离线语音插件清单失败: {e}")))?;
         Ok(())
     }
 
@@ -790,14 +784,14 @@ impl WhisperPluginManager {
         }
         if !binary_path.is_file() {
             return Err(MediaError::Plugin(format!(
-                "指定的 Whisper 可执行文件不存在: {}",
+                "所选离线语音组件文件不存在: {}",
                 binary_path.display()
             )));
         }
         let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
         if !probe_whisper_help(&canonical, Duration::from_secs(5)) {
             return Err(MediaError::Plugin(
-                "未能验证有效的 whisper-cli 可执行文件（--help 执行失败）".to_string(),
+                "所选文件未能通过离线语音组件校验".to_string(),
             ));
         }
         let sha256 = compute_file_sha256(&canonical)?;
@@ -1411,7 +1405,7 @@ impl WhisperPluginManager {
         if streamed_count == 0 {
             if json_out.is_file() {
                 let txt = fs::read_to_string(&json_out)
-                    .map_err(|e| MediaError::Plugin(format!("读取 Whisper JSON 失败: {e}")))?;
+                    .map_err(|e| MediaError::Plugin(format!("读取离线语音识别结果失败: {e}")))?;
                 let fallback = parse_whisper_json_output(&txt).map_err(MediaError::Plugin)?;
                 for cue in fallback {
                     streamed_count += 1;
@@ -1419,7 +1413,7 @@ impl WhisperPluginManager {
                 }
             } else if srt_out.is_file() {
                 let txt = fs::read_to_string(&srt_out)
-                    .map_err(|e| MediaError::Plugin(format!("读取 Whisper SRT 失败: {e}")))?;
+                    .map_err(|e| MediaError::Plugin(format!("读取离线语音字幕结果失败: {e}")))?;
                 for cue in parse_subtitle_text(&txt, "srt").cues {
                     streamed_count += 1;
                     on_segment(cue);

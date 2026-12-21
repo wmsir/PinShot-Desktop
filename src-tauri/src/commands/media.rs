@@ -2266,9 +2266,9 @@ async fn download_url_to_temp_file(
             let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
             let msg = if total_bytes > 0 {
                 let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
-                format!("正在从官方源下载 {label}：{dl_mb:.1} / {tot_mb:.1} MB…")
+                format!("正在下载{label}：{dl_mb:.1} / {tot_mb:.1} MB…")
             } else {
-                format!("正在从官方源下载 {label}：已下载 {dl_mb:.1} MB…")
+                format!("正在下载{label}：已下载 {dl_mb:.1} MB…")
             };
             emit_ffmpeg_progress(app, "downloading", downloaded, total_bytes, pct, msg);
             last_emitted_bytes = downloaded;
@@ -2280,7 +2280,7 @@ async fn download_url_to_temp_file(
         .await
         .map_err(|e| format!("刷新临时下载文件失败: {e}"))?;
     if cancel_flag.load(Ordering::SeqCst) {
-        return Err("已取消 FFmpeg 下载".to_string());
+        return Err("已取消扩展包下载".to_string());
     }
     Ok(downloaded)
 }
@@ -2292,10 +2292,7 @@ pub async fn download_official_ffmpeg(
 ) -> Result<FfmpegPluginStatus, String> {
     let plan = current_official_ffmpeg_download_plan();
     if !plan.guide.auto_download_supported || plan.primary_zip_url.is_empty() {
-        return Err(format!(
-            "当前系统暂不支持一键下载，请前往官网 {} 下载 FFmpeg {} 及以上版本后手动指定路径",
-            plan.guide.official_site_url, plan.guide.min_version
-        ));
+        return Err("当前系统暂不支持一键下载，请展开高级选项手动导入本地扩展组件".to_string());
     }
 
     if state
@@ -2303,7 +2300,7 @@ pub async fn download_official_ffmpeg(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("FFmpeg 正在从官网下载中，请稍候…".to_string());
+        return Err("全格式影音扩展包正在下载中，请稍候…".to_string());
     }
     let _busy_guard = AtomicDownloadFlagGuard(&state.ffmpeg_downloading);
     state.ffmpeg_download_cancel.store(false, Ordering::SeqCst);
@@ -2333,30 +2330,30 @@ pub async fn download_official_ffmpeg(
             0,
             0,
             2.0,
-            "正在获取官方 SHA-256 完整性校验值…",
+            "正在准备安装包安全校验…",
         );
         let parsed = reqwest::Url::parse(sha_url)
-            .map_err(|e| format!("官方校验地址无效: {e}"))?;
+            .map_err(|e| format!("校验地址无效: {e}"))?;
         if !is_allowed_ffmpeg_download_url(&parsed) {
-            return Err("官方校验地址不安全，已拒绝".to_string());
+            return Err("校验地址不安全，已拒绝".to_string());
         }
         let resp = client
             .get(parsed)
             .send()
             .await
-            .map_err(|e| format!("获取官方 SHA-256 校验值失败，请检查网络连接 ({e})"))?;
+            .map_err(|e| format!("获取安装包校验信息失败，请检查网络连接 ({e})"))?;
         if !resp.status().is_success() {
             return Err(format!(
-                "获取官方 SHA-256 校验值失败 (HTTP {})，请稍后重试",
+                "获取安装包校验信息失败 (HTTP {})，请稍后重试",
                 resp.status()
             ));
         }
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("读取官方 SHA-256 校验值失败: {e}"))?;
+            .map_err(|e| format!("读取安装包校验信息失败: {e}"))?;
         let digest = parse_sha256_text(&text).ok_or_else(|| {
-            "官方校验文件格式异常，为保障安全已中止自动安装".to_string()
+            "安装包校验信息异常，为保障安全已中止自动安装".to_string()
         })?;
         Some(digest)
     } else {
@@ -2364,7 +2361,7 @@ pub async fn download_official_ffmpeg(
     };
 
     if cancel_flag.load(Ordering::SeqCst) {
-        return Err("已取消 FFmpeg 下载".to_string());
+        return Err("已取消扩展包下载".to_string());
     }
 
     let tmp_dir = state.app_data_dir.join("transcode_tmp");
@@ -2381,7 +2378,7 @@ pub async fn download_official_ffmpeg(
         0,
         0,
         4.0,
-        "正在连接官方发布源下载 FFmpeg 正式版…",
+        "正在连接下载全格式影音扩展包…",
     );
     let primary_bytes = download_url_to_temp_file(
         &client,
@@ -2391,7 +2388,7 @@ pub async fn download_official_ffmpeg(
             url: &plan.primary_zip_url,
             dst_path: &primary_zip_path,
             max_bytes: plan.max_archive_bytes,
-            label: "FFmpeg 正式版",
+            label: "全格式影音扩展包",
             pct_start: 4.0,
             pct_span: primary_span,
         },
@@ -2411,7 +2408,7 @@ pub async fn download_official_ffmpeg(
                 url: probe_url,
                 dst_path: &p,
                 max_bytes: plan.max_archive_bytes,
-                label: "ffprobe 组件",
+                label: "影音信息解析组件",
                 pct_start: 54.0,
                 pct_span: 32.0,
             },
@@ -2426,7 +2423,7 @@ pub async fn download_official_ffmpeg(
         primary_bytes,
         primary_bytes,
         90.0,
-        "正在校验 SHA-256 完整性并解压安装 ffmpeg / ffprobe…",
+        "正在进行安全校验并完成自动安装…",
     );
 
     let app_bg = app.clone();
@@ -2444,7 +2441,7 @@ pub async fn download_official_ffmpeg(
         Ok::<FfmpegPluginStatus, String>(out)
     })
     .await
-    .map_err(|e| format!("解压安装 FFmpeg 线程异常: {e}"))??;
+    .map_err(|e| format!("安装全格式影音扩展包异常: {e}"))??;
 
     emit_ffmpeg_progress(
         &app,
@@ -2452,7 +2449,7 @@ pub async fn download_official_ffmpeg(
         primary_bytes,
         primary_bytes,
         100.0,
-        "FFmpeg 已自动校验并安装就绪",
+        "全格式影音扩展包已安装就绪",
     );
     let _ = app.emit("ffmpeg-status-updated", &status);
     Ok(status)
