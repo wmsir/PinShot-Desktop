@@ -9,7 +9,6 @@ import cn.fwpt.pinshot.mobile.core.CloudUploadCore
 import cn.fwpt.pinshot.mobile.core.ColorCopyFormat
 import cn.fwpt.pinshot.mobile.core.ColorToolkit
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
-import cn.fwpt.pinshot.mobile.core.EntitlementTier
 import cn.fwpt.pinshot.mobile.core.FilenameTemplateEngine
 import cn.fwpt.pinshot.mobile.core.Gif89aEncoder
 import cn.fwpt.pinshot.mobile.core.HistoryItemKind
@@ -213,9 +212,9 @@ class AndroidStudioCoreUnitTest {
 
     @Test
     fun unifiedEntitlementKeepsFreeCoreUnlockedAndProGated() {
-        val free = EntitlementSnapshot(tier = EntitlementTier.FREE)
+        val free = EntitlementSnapshot(isPro = false)
         assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.BASIC_CAPTURE_ANNOTATE, free))
-        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_LOCAL_PLAYBACK, free))
+        assertTrue(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.UNIVERSAL_MEDIA_PLAYBACK, free))
         assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.OFFLINE_OCR, free))
         assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.SCREEN_RECORD, free))
         assertFalse(WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.CLOUD_UPLOAD, free))

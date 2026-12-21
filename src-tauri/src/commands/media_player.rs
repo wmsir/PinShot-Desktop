@@ -877,7 +877,8 @@ pub async fn get_whisper_engine_status(
 ) -> Result<WhisperEngineStatus, String> {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let wh = app_bg.state::<AppState>().media_manager.whisper_manager();
+        let state = app_bg.state::<AppState>();
+        let wh = state.media_manager.whisper_manager();
         wh.auto_bind_detected_if_missing()
             .unwrap_or_else(|| wh.get_status())
     })
@@ -896,11 +897,10 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
 ) -> Result<WhisperEngineStatus, String> {
     let app_probe = app.clone();
     let existing = tauri::async_runtime::spawn_blocking(move || {
-        let wh = app_probe.state::<AppState>().media_manager.whisper_manager();
-        let st = wh
-            .auto_bind_detected_if_missing()
-            .unwrap_or_else(|| wh.get_status());
-        st
+        let state = app_probe.state::<AppState>();
+        let wh = state.media_manager.whisper_manager();
+        wh.auto_bind_detected_if_missing()
+            .unwrap_or_else(|| wh.get_status())
     })
     .await
     .map_err(|e| format!("检测离线语音引擎线程异常: {e}"))?;

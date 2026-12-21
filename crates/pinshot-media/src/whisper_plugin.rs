@@ -781,7 +781,7 @@ impl WhisperPluginManager {
             let mut extracted_exe: Option<PathBuf> = None;
 
             for i in 0..archive.len() {
-                let mut entry = archive
+                let entry = archive
                     .by_index(i)
                     .map_err(|e| MediaError::Plugin(format!("读取压缩包文件失败: {e}")))?;
                 if entry.is_dir() {
