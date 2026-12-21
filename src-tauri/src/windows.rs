@@ -1189,14 +1189,20 @@ fn show_main_window_impl(app: &AppHandle, force_compositor_cycle: bool) {
 /// Returns `true` if Tauri reports `win` visible OR (on Windows) the underlying HWND still has
 /// `WS_VISIBLE` (`IsWindowVisible != 0`).
 pub fn is_window_actually_visible(win: &WebviewWindow) -> bool {
-    if win.is_visible().unwrap_or(false) {
-        return true;
-    }
+    let tauri_visible = win.is_visible().unwrap_or(false);
     #[cfg(target_os = "windows")]
-    if let Ok(hwnd) = win.hwnd() {
-        return pinshot_platform::is_window_visible_raw(hwnd.0 as isize);
+    {
+        if tauri_visible {
+            return true;
+        }
+        win.hwnd()
+            .map(|hwnd| pinshot_platform::is_window_visible_raw(hwnd.0 as isize))
+            .unwrap_or(false)
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        tauri_visible
+    }
 }
 
 /// Hides `win` reliably across both Tauri/Tao and raw Win32 state: disables DWM fade transitions,
@@ -3063,7 +3069,11 @@ mod tests {
         let start = src
             .find("fn show_main_window_impl(")
             .expect("show_main_window_impl must exist");
-        let body = &src[start..(start + 1800).min(src.len())];
+        let tail = &src[start..];
+        let end = tail
+            .find("pub fn is_window_actually_visible(")
+            .expect("is_window_actually_visible must follow show_main_window_impl");
+        let body = &tail[..end];
         assert!(
             !body.contains("if !was_cloaked"),
             "show_main_window_impl must NEVER skip win.show() when was_cloaked is true (causes Windows close button no-op)"
