@@ -13,8 +13,9 @@ use pinshot_core::{
     canonical_media_source_presets, classify_media_asset_kind, export_bilingual_ass,
     export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown, is_font_extension,
     is_playable_media_path, lookup_word_offline, lowercase_extension, match_sidecar_assets,
-    normalize_smb_unc_path, parse_emby_items_json, parse_media_filename, parse_nfo_xml,
-    parse_subtitle_text, parse_webdav_propfind_xml, BilingualSubtitleCue, MediaAssetKind,
+    normalize_chinese_script_for_target, normalize_smb_unc_path, parse_chinese_script_target,
+    parse_emby_items_json, parse_media_filename, parse_nfo_xml, parse_subtitle_text,
+    parse_webdav_propfind_xml, BilingualSubtitleCue, ChineseScriptTarget, MediaAssetKind,
     MediaPosterItem, MediaSidecarTrack, MediaSourceConfig, MediaSourceKind, MediaSourcePreset,
     ParsedSubtitleDocument, PlaybackStrategy, ProFeatureKey, RemoteDirEntry, ScrapedMediaType,
     VocabCardItem, WordLookupResult, APP_VERSION,
@@ -1467,6 +1468,7 @@ pub async fn start_whisper_realtime_transcribe(
     chunk_sec: Option<f64>,
     auto_translate: Option<bool>,
     target_lang: Option<String>,
+    chinese_script: Option<String>,
 ) -> Result<(), String> {
     ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线语音双语字幕")
         .await?;
@@ -1540,7 +1542,18 @@ pub async fn start_whisper_realtime_transcribe(
         })
         .unwrap_or(1800.0);
     let do_translate = auto_translate.unwrap_or(true);
-    let tgt_lang = target_lang.unwrap_or_else(|| "zh-CN".to_string());
+    let tgt_lang = target_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let script_mode = chinese_script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if parse_chinese_script_target(&tgt_lang) == ChineseScriptTarget::Traditional {
+                "zh-TW".to_string()
+            } else {
+                "zh-CN".to_string()
+            }
+        });
     let app_bg = app.clone();
 
     tauri::async_runtime::spawn(async move {
@@ -1609,9 +1622,13 @@ pub async fn start_whisper_realtime_transcribe(
                 }
             }
 
-            if let Some((all_cues, source_label)) = instant_cues {
+            if let Some((mut all_cues, source_label)) = instant_cues {
                 if cancel_flag.load(Ordering::SeqCst) {
                     return;
+                }
+                for c in &mut all_cues {
+                    c.primary_text =
+                        normalize_chinese_script_for_target(&c.primary_text, &script_mode);
                 }
                 let total_lines = all_cues.len();
                 let _ = app_bg.emit(
@@ -2063,11 +2080,26 @@ pub async fn start_whisper_realtime_transcribe(
                 None
             };
             let seg_offset_ms = (seg_start * 1000.0).round() as u64;
+            let script_mode_seg = script_mode.clone();
+            let whisper_prompt = if lang_clone == "auto" || lang_clone == "zh" {
+                match parse_chinese_script_target(&script_mode_seg) {
+                    ChineseScriptTarget::Simplified => {
+                        Some("以下是普通话简体中文字幕。".to_string())
+                    }
+                    ChineseScriptTarget::Traditional => {
+                        Some("以下是繁體中文字幕。".to_string())
+                    }
+                    ChineseScriptTarget::Preserve => None,
+                }
+            } else {
+                None
+            };
             let opts = WhisperTranscribeOptions {
                 is_music: is_audio_track,
                 audio_ctx_override: compute_whisper_audio_ctx(seg_dur),
                 threads,
                 max_line_chars: 72,
+                initial_prompt: whisper_prompt,
             };
 
             let seg_res = tauri::async_runtime::spawn_blocking(move || {
@@ -2102,6 +2134,10 @@ pub async fn start_whisper_realtime_transcribe(
                             cue.start_ms = cue.start_ms.saturating_add(seg_offset_ms);
                             cue.end_ms = cue.end_ms.saturating_add(seg_offset_ms);
                             cue.id = format!("wh_{}", cue.start_ms);
+                            cue.primary_text = normalize_chinese_script_for_target(
+                                &cue.primary_text,
+                                &script_mode_seg,
+                            );
                             local_count += 1;
                             let live_pct = (((completed_s + rel_end_s.min(seg_dur))
                                 / total_planned_s)
@@ -2191,6 +2227,7 @@ pub async fn translate_subtitle_cues(
     app: AppHandle,
     cues: Vec<BilingualSubtitleCue>,
     target_lang: Option<String>,
+    chinese_script: Option<String>,
 ) -> Result<Vec<BilingualSubtitleCue>, String> {
     ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "双语字幕批量翻译").await?;
     if cues.is_empty() {
@@ -2221,7 +2258,20 @@ pub async fn translate_subtitle_cues(
             }
         });
 
+    let script_mode = chinese_script
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if parse_chinese_script_target(&lang) == ChineseScriptTarget::Traditional {
+                "zh-TW".to_string()
+            } else {
+                "zh-CN".to_string()
+            }
+        });
+
     let mut result = cues;
+    for cue in &mut result {
+        cue.primary_text = normalize_chinese_script_for_target(&cue.primary_text, &script_mode);
+    }
     const BATCH_SIZE: usize = 30;
     for chunk in result.chunks_mut(BATCH_SIZE) {
         let inputs: Vec<(String, String)> = chunk

@@ -104,6 +104,73 @@ export function getMediaBgThemeDef(id: MediaBgThemeId): MediaBgThemeDef {
   return MEDIA_BG_THEMES.find((t) => t.id === id) ?? MEDIA_BG_THEMES[0];
 }
 
+export type SubtitleTargetLang = 'zh-CN' | 'zh-TW' | 'en' | 'ja' | 'ko';
+export type ChineseScriptMode = 'zh-CN' | 'zh-TW' | 'original';
+
+export interface LanguageChoiceDef<T extends string> {
+  id: T;
+  label: string;
+  shortLabel: string;
+}
+
+export const SUBTITLE_TARGET_LANG_OPTIONS: readonly LanguageChoiceDef<SubtitleTargetLang>[] = [
+  { id: 'zh-CN', label: '简体中文（默认）', shortLabel: '译为简体中文' },
+  { id: 'zh-TW', label: '繁體中文', shortLabel: '译为繁體中文' },
+  { id: 'en', label: 'English（英语）', shortLabel: '译为 English' },
+  { id: 'ja', label: '日本語（日语）', shortLabel: '译为日本語' },
+  { id: 'ko', label: '한국어（韩语）', shortLabel: '译为한국어' },
+];
+
+export const CHINESE_SCRIPT_OPTIONS: readonly LanguageChoiceDef<ChineseScriptMode>[] = [
+  { id: 'zh-CN', label: '统一简体中文（默认）', shortLabel: '简体中文' },
+  { id: 'zh-TW', label: '统一繁體中文', shortLabel: '繁體中文' },
+  { id: 'original', label: '保持原文不转换', shortLabel: '保持原文' },
+];
+
+export function isValidSubtitleTargetLang(raw: unknown): raw is SubtitleTargetLang {
+  return typeof raw === 'string' && SUBTITLE_TARGET_LANG_OPTIONS.some((o) => o.id === raw);
+}
+
+export function isValidChineseScriptMode(raw: unknown): raw is ChineseScriptMode {
+  return typeof raw === 'string' && CHINESE_SCRIPT_OPTIONS.some((o) => o.id === raw);
+}
+
+export interface ClampedPopoverPos {
+  left: number;
+  top: number;
+  maxHeight: number;
+}
+
+/**
+ * Computes viewport-safe fixed coordinates for a floating popover anchored to a trigger button.
+ * Opens rightward when the trigger sits on the left half (e.g. wrapped header beside a sidebar)
+ * and leftward when on the right half, always clamped strictly within viewport bounds.
+ */
+export function computeClampedPopoverPosition(
+  triggerRect: { left: number; right: number; top: number; bottom: number },
+  viewport: { width: number; height: number },
+  popoverWidth = 344,
+  preferredHeight = 420,
+  margin = 12
+): ClampedPopoverPos {
+  const safeW = Math.min(popoverWidth, Math.max(220, viewport.width - margin * 2));
+  const preferAlignRight =
+    triggerRect.right > viewport.width * 0.5 && triggerRect.right - safeW >= margin;
+  const rawLeft = preferAlignRight ? triggerRect.right - safeW : triggerRect.left;
+  const left = Math.round(Math.max(margin, Math.min(rawLeft, viewport.width - safeW - margin)));
+
+  const spaceBelow = viewport.height - triggerRect.bottom - 8 - margin;
+  const spaceAbove = triggerRect.top - 8 - margin;
+  if (spaceBelow >= Math.min(preferredHeight, 260) || spaceBelow >= spaceAbove) {
+    const top = Math.round(Math.max(margin, triggerRect.bottom + 8));
+    const maxHeight = Math.round(Math.max(180, viewport.height - top - margin));
+    return { left, top, maxHeight };
+  }
+  const maxHeight = Math.round(Math.max(180, Math.min(preferredHeight, spaceAbove)));
+  const top = Math.round(Math.max(margin, triggerRect.top - 8 - maxHeight));
+  return { left, top, maxHeight };
+}
+
 export type AudioEqPresetId =
   | 'flat'
   | 'voice_study'
@@ -333,6 +400,8 @@ export interface MediaPlayerPreferences {
   uiBgTheme: MediaBgThemeId;
 
   // Subtitle & Study
+  translationTargetLang: SubtitleTargetLang;
+  chineseScriptMode: ChineseScriptMode;
   subtitleFontSizePx: number;
   subtitleBottomMarginPx: number;
   subtitleBgOpacity: number;
@@ -407,6 +476,8 @@ export function createDefaultMediaPlayerPreferences(): MediaPlayerPreferences {
     alwaysOnTop: false,
     uiBgTheme: 'follow_app',
 
+    translationTargetLang: 'zh-CN',
+    chineseScriptMode: 'zh-CN',
     subtitleFontSizePx: 22,
     subtitleBottomMarginPx: 24,
     subtitleBgOpacity: 0.72,
@@ -455,6 +526,12 @@ export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
       maxVolumePercent: clampFinite(parsed.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
       defaultAspectMode: parsed.defaultAspectMode ?? defaults.defaultAspectMode,
       uiBgTheme: isValidMediaBgTheme(parsed.uiBgTheme) ? parsed.uiBgTheme : defaults.uiBgTheme,
+      translationTargetLang: isValidSubtitleTargetLang(parsed.translationTargetLang)
+        ? parsed.translationTargetLang
+        : defaults.translationTargetLang,
+      chineseScriptMode: isValidChineseScriptMode(parsed.chineseScriptMode)
+        ? parsed.chineseScriptMode
+        : defaults.chineseScriptMode,
       subtitleFontSizePx: clampFinite(parsed.subtitleFontSizePx, 12, 48, defaults.subtitleFontSizePx),
       subtitleBgOpacity: clampFinite(parsed.subtitleBgOpacity, 0, 1, defaults.subtitleBgOpacity),
       subtitleBottomMarginPx: clampFinite(parsed.subtitleBottomMarginPx, 0, 200, defaults.subtitleBottomMarginPx),

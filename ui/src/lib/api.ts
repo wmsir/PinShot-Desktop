@@ -2748,6 +2748,7 @@ export async function startWhisperRealtimeTranscribe(params: {
   chunkSec?: number;
   autoTranslate?: boolean;
   targetLang?: string;
+  chineseScript?: string;
 }): Promise<void> {
   await invoke<void>('start_whisper_realtime_transcribe', params);
 }
@@ -2759,9 +2760,14 @@ export async function cancelWhisperTranscribe(): Promise<void> {
 
 export async function translateSubtitleCues(
   cues: BilingualSubtitleCue[],
-  targetLang = 'zh-CN'
+  targetLang = 'zh-CN',
+  chineseScript?: string
 ): Promise<BilingualSubtitleCue[]> {
-  return invoke<BilingualSubtitleCue[]>('translate_subtitle_cues', { cues, targetLang });
+  return invoke<BilingualSubtitleCue[]>('translate_subtitle_cues', {
+    cues,
+    targetLang,
+    chineseScript: chineseScript ?? null,
+  });
 }
 
 export async function lookupStudyWord(

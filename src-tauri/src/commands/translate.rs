@@ -7,6 +7,7 @@ use crate::commands::capture::{
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
+    normalize_chinese_script_for_target, parse_chinese_script_target, ChineseScriptTarget,
     OcrTextBlock, ProFeatureKey, ScreenTranslationResult, TranslatedBlockItem, TranslationConfig,
     TranslationProvider, APP_VERSION,
 };
@@ -279,9 +280,18 @@ pub(crate) async fn call_translation_provider(
             let user_json = serde_json::to_string(&json!({ "items": payload_items }))
                 .unwrap_or_else(|_| "{}".to_string());
 
+            let script_rule = match parse_chinese_script_target(target_lang) {
+                ChineseScriptTarget::Simplified => {
+                    " Strictly output Mainland Simplified Chinese (简体中文) characters ONLY; never output Traditional Chinese characters."
+                }
+                ChineseScriptTarget::Traditional => {
+                    " Strictly output Traditional Chinese (繁體中文) characters ONLY."
+                }
+                ChineseScriptTarget::Preserve => "",
+            };
             let sys_prompt = format!(
-                "You are a concise, accurate UI and technical document translator. \
-                 Translate each item's `text` into {target_label}. \
+                "You are a concise, accurate UI and subtitle translator. \
+                 Translate each item's `text` into {target_label}.{script_rule} \
                  Keep technical identifiers, shortcuts, numbers, and code tokens intact. \
                  Keep translations compact so they fit cleanly over the original UI layout. \
                  Return ONLY valid JSON with the exact schema {{\"items\":[{{\"id\":\"...\",\"translation\":\"...\"}}]}} and no extra commentary."
@@ -317,7 +327,14 @@ pub(crate) async fn call_translation_provider(
                 .pointer("/choices/0/message/content")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "翻译接口响应缺少 choices[0].message.content 字段".to_string())?;
-            let items = parse_openai_translation_payload(content, inputs);
+            let items: Vec<TranslatedBlockItem> = parse_openai_translation_payload(content, inputs)
+                .into_iter()
+                .map(|mut item| {
+                    item.translated_text =
+                        normalize_chinese_script_for_target(&item.translated_text, target_lang);
+                    item
+                })
+                .collect();
             let provider_label = if is_loopback_http(endpoint) {
                 format!("本地接口 · {model}")
             } else {
@@ -372,7 +389,7 @@ pub(crate) async fn call_translation_provider(
                     TranslatedBlockItem {
                         id: id.clone(),
                         source_text: src.clone(),
-                        translated_text: tr.to_string(),
+                        translated_text: normalize_chinese_script_for_target(tr, target_lang),
                     }
                 })
                 .collect();
@@ -539,8 +556,9 @@ pub(crate) async fn call_builtin_fast_translator(
         let batch_texts: Vec<String> = batch.iter().map(|&i| inputs[i].1.clone()).collect();
         if let Some(trs) = translate_batch_via_gtx(&client, &batch_texts, tl).await {
             for (&orig_idx, tr) in batch.iter().zip(trs) {
-                if !tr.trim().is_empty() && !tr.trim().eq_ignore_ascii_case(inputs[orig_idx].1.trim()) {
-                    results[orig_idx].translated_text = tr;
+                let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
+                if !normalized.is_empty() && !normalized.eq_ignore_ascii_case(inputs[orig_idx].1.trim()) {
+                    results[orig_idx].translated_text = normalized;
                     translated_any = true;
                 }
             }
@@ -551,16 +569,20 @@ pub(crate) async fn call_builtin_fast_translator(
             let mini_texts: Vec<String> = mini.iter().map(|&i| inputs[i].1.clone()).collect();
             if let Some(trs) = translate_batch_via_gtx(&client, &mini_texts, tl).await {
                 for (&orig_idx, tr) in mini.iter().zip(trs) {
-                    if !tr.trim().is_empty() {
-                        results[orig_idx].translated_text = tr;
+                    let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
+                    if !normalized.is_empty() {
+                        results[orig_idx].translated_text = normalized;
                         translated_any = true;
                     }
                 }
             } else {
                 for &orig_idx in mini {
                     if let Some(tr) = translate_single_via_mymemory(&client, &inputs[orig_idx].1, tl).await {
-                        results[orig_idx].translated_text = tr;
-                        translated_any = true;
+                        let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
+                        if !normalized.is_empty() {
+                            results[orig_idx].translated_text = normalized;
+                            translated_any = true;
+                        }
                     }
                 }
             }

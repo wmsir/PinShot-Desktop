@@ -545,6 +545,7 @@ pub struct WhisperTranscribeOptions {
     pub audio_ctx_override: Option<u32>,
     pub threads: usize,
     pub max_line_chars: u32,
+    pub initial_prompt: Option<String>,
 }
 
 impl Default for WhisperTranscribeOptions {
@@ -554,6 +555,7 @@ impl Default for WhisperTranscribeOptions {
             audio_ctx_override: None,
             threads: optimal_whisper_threads(),
             max_line_chars: 72,
+            initial_prompt: None,
         }
     }
 }
@@ -1249,8 +1251,7 @@ impl WhisperPluginManager {
             .or(default_model)
             .ok_or_else(|| {
                 MediaError::Plugin(
-                    "尚未下载 Whisper 离线语音模型，请先在「离线语音 / 解码扩展」一键下载模型"
-                        .to_string(),
+                    "尚未下载离线语音包，请先在「扩展插件」任选一个体积下载".to_string(),
                 )
             })?;
 
@@ -1286,6 +1287,12 @@ impl WhisperPluginManager {
         }
         if let Some(ac) = opts.audio_ctx_override {
             cmd.arg("-ac").arg(ac.clamp(256, 1500).to_string());
+        }
+        if let Some(ref prompt) = opts.initial_prompt {
+            let trimmed = prompt.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--prompt").arg(trimmed);
+            }
         }
         if opts.is_music {
             // Music accompaniment inflates Whisper's default no-speech probability (0.60) and

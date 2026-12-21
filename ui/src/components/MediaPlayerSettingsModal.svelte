@@ -2,20 +2,24 @@
   import Icon from './Icon.svelte';
   import {
     AUDIO_EQ_PRESETS,
+    CHINESE_SCRIPT_OPTIONS,
     EQ_BAND_LABELS,
     MEDIA_BG_THEMES,
     PLAYER_SHORTCUT_CATALOG,
+    SUBTITLE_TARGET_LANG_OPTIONS,
     buildDefaultKeybindings,
     createDefaultMediaPlayerPreferences,
     getEqGainsForPreferences,
     normalizeKeyboardEventCombo,
     type AspectMode,
     type AudioEqPresetId,
+    type ChineseScriptMode,
     type MediaBgThemeId,
     type MediaPlayerPreferences,
     type MouseWheelAction,
     type PlayerShortcutAction,
     type RepeatMode,
+    type SubtitleTargetLang,
   } from '../lib/mediaPlayerSettings';
 
   interface Props {
@@ -480,6 +484,36 @@
           </div>
         {:else if activeTab === 'subtitle'}
           <div class="mps-grid">
+            <label class="mps-field">
+              <span>默认翻译目标语言</span>
+              <select
+                aria-label="选择默认字幕与歌词翻译目标语言"
+                value={prefs.translationTargetLang}
+                onchange={(e) => {
+                  const nextLang = (e.target as HTMLSelectElement).value as SubtitleTargetLang;
+                  const nextScript: ChineseScriptMode =
+                    nextLang === 'zh-CN' || nextLang === 'zh-TW' ? nextLang : prefs.chineseScriptMode;
+                  patch({ translationTargetLang: nextLang, chineseScriptMode: nextScript });
+                }}
+              >
+                {#each SUBTITLE_TARGET_LANG_OPTIONS as opt (opt.id)}
+                  <option value={opt.id}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="mps-field">
+              <span>中文歌词 / 字幕简繁统一</span>
+              <select
+                aria-label="选择中文歌词与字幕简繁显示偏好"
+                value={prefs.chineseScriptMode}
+                onchange={(e) =>
+                  patch({ chineseScriptMode: (e.target as HTMLSelectElement).value as ChineseScriptMode })}
+              >
+                {#each CHINESE_SCRIPT_OPTIONS as opt (opt.id)}
+                  <option value={opt.id}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
             <label class="mps-field">
               <span>字幕主字号（{prefs.subtitleFontSizePx}px）</span>
               <input

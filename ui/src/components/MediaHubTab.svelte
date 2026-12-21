@@ -81,6 +81,8 @@
     AUDIO_EQ_PRESETS,
     EQ_BAND_FREQUENCIES_HZ,
     MEDIA_BG_THEMES,
+    SUBTITLE_TARGET_LANG_OPTIONS,
+    computeClampedPopoverPosition,
     computeNextQueueIndex,
     createDefaultMediaPlayerPreferences,
     cycleAspectMode,
@@ -89,7 +91,9 @@
     formatRepeatModeLabel,
     getEqGainsForPreferences,
     getMediaBgThemeDef,
+    isValidChineseScriptMode,
     isValidMediaBgTheme,
+    isValidSubtitleTargetLang,
     loadActiveHubView,
     loadMediaPlayerPreferences,
     normalizeKeyboardEventCombo,
@@ -99,8 +103,11 @@
     saveMediaPlayerPreferences,
     type AspectMode,
     type AudioEqPresetId,
+    type ChineseScriptMode,
+    type ClampedPopoverPos,
     type MediaBgThemeId,
     type MediaPlayerPreferences,
+    type SubtitleTargetLang,
   } from '../lib/mediaPlayerSettings';
   import {
     applyThemePreference,
@@ -168,7 +175,11 @@
   let statusBanner = $state('');
   let bgPickerOpen = $state(false);
   let bgPickerEl = $state<HTMLElement | null>(null);
+  let bgPickerTriggerEl = $state<HTMLButtonElement | null>(null);
+  let bgPickerPopoverEl = $state<HTMLElement | null>(null);
+  let bgPickerPos = $state<ClampedPopoverPos>({ left: 16, top: 64, maxHeight: 460 });
   let appThemeMode = $state<ThemePreference>(getSavedThemePreference() ?? 'system');
+  let editingSubtitles = $state(false);
   const activeBgThemeDef = $derived(getMediaBgThemeDef(playerPrefs.uiBgTheme));
 
   // Playback session & media element refs
@@ -521,6 +532,27 @@
     }
   }
 
+  function updateBgPickerPosition(): void {
+    if (!bgPickerTriggerEl || typeof window === 'undefined') return;
+    const rect = bgPickerTriggerEl.getBoundingClientRect();
+    bgPickerPos = computeClampedPopoverPosition(
+      rect,
+      { width: window.innerWidth, height: window.innerHeight },
+      344,
+      430,
+      12
+    );
+  }
+
+  function toggleBgPicker(): void {
+    if (bgPickerOpen) {
+      bgPickerOpen = false;
+      return;
+    }
+    updateBgPickerPosition();
+    bgPickerOpen = true;
+  }
+
   function selectBgTheme(skinId: MediaBgThemeId): void {
     if (playerPrefs.uiBgTheme === skinId) {
       bgPickerOpen = false;
@@ -529,6 +561,33 @@
     updatePlayerPrefs({ ...playerPrefs, uiBgTheme: skinId }, true);
     const meta = getMediaBgThemeDef(skinId);
     flashHud(`已切换背景：${meta.label}`);
+  }
+
+  function handleChangeSubtitleTargetLang(nextLang: SubtitleTargetLang): void {
+    const nextScript: ChineseScriptMode =
+      nextLang === 'zh-CN' || nextLang === 'zh-TW' ? nextLang : playerPrefs.chineseScriptMode;
+    updatePlayerPrefs(
+      { ...playerPrefs, translationTargetLang: nextLang, chineseScriptMode: nextScript },
+      true
+    );
+    const label =
+      SUBTITLE_TARGET_LANG_OPTIONS.find((o) => o.id === nextLang)?.label ?? nextLang;
+    flashHud(`翻译目标已设为：${label}`);
+  }
+
+  function updateCueField(
+    cueId: string,
+    field: 'primaryText' | 'secondaryText',
+    value: string
+  ): void {
+    cues = cues.map((c) => (c.id === cueId ? { ...c, [field]: value } : c));
+  }
+
+  function deleteCueById(cueId: string): void {
+    cues = cues.filter((c) => c.id !== cueId);
+    if (cues.length === 0) {
+      editingSubtitles = false;
+    }
   }
 
   async function handleSwitchAppTheme(mode: ThemePreference): Promise<void> {
@@ -805,6 +864,7 @@
     currentMs = 0;
     durationMs = next.durationMs;
     cues = [];
+    editingSubtitles = false;
     lookupResult = null;
     registeredFonts = [...next.registeredFonts];
     abLoop = {
@@ -1620,7 +1680,8 @@
         durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
         chunkSec: 14,
         autoTranslate: whisperAutoTranslate,
-        targetLang: 'zh-CN',
+        targetLang: playerPrefs.translationTargetLang,
+        chineseScript: playerPrefs.chineseScriptMode,
       });
       flashHud(isAudioMode ? '正在实时提取歌词并同步翻译…' : '已启动本地流式实时字幕…');
     } catch (e) {
@@ -1649,7 +1710,11 @@
     const snapshot = [...cues];
     translatingSubs = true;
     try {
-      const translated = await translateSubtitleCues(snapshot, 'zh-CN');
+      const translated = await translateSubtitleCues(
+        snapshot,
+        playerPrefs.translationTargetLang,
+        playerPrefs.chineseScriptMode
+      );
       if (seq !== translateSeq || (session?.sessionId ?? '') !== targetSessionId) return;
       cues = translated;
       subtitleMode = 'bilingual';
@@ -2239,7 +2304,7 @@
         el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       }
     }
-    if (sidebarCueListEl && sidePanelTab === 'subtitles') {
+    if (sidebarCueListEl && sidePanelTab === 'subtitles' && !editingSubtitles) {
       const el = sidebarCueListEl.querySelector('.cue-row.active') as HTMLElement | null;
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
@@ -2378,6 +2443,12 @@
             uiBgTheme: isValidMediaBgTheme(payload.uiBgTheme)
               ? payload.uiBgTheme
               : playerPrefs.uiBgTheme,
+            translationTargetLang: isValidSubtitleTargetLang(payload.translationTargetLang)
+              ? payload.translationTargetLang
+              : playerPrefs.translationTargetLang,
+            chineseScriptMode: isValidChineseScriptMode(payload.chineseScriptMode)
+              ? payload.chineseScriptMode
+              : playerPrefs.chineseScriptMode,
             keybindings: {
               ...defaults.keybindings,
               ...playerPrefs.keybindings,
@@ -2443,8 +2514,15 @@
     const onPointerDownOutside = (ev: PointerEvent) => {
       if (!bgPickerOpen) return;
       const target = ev.target as Node | null;
-      if (bgPickerEl && target && !bgPickerEl.contains(target)) {
+      const inTrigger = Boolean(bgPickerEl && target && bgPickerEl.contains(target));
+      const inPopover = Boolean(bgPickerPopoverEl && target && bgPickerPopoverEl.contains(target));
+      if (!inTrigger && !inPopover) {
         bgPickerOpen = false;
+      }
+    };
+    const onViewportResize = () => {
+      if (bgPickerOpen) {
+        updateBgPickerPosition();
       }
     };
     const onStorageSync = (ev: StorageEvent) => {
@@ -2457,6 +2535,7 @@
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('pointerdown', onPointerDownOutside);
+    window.addEventListener('resize', onViewportResize);
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('fullscreenchange', onFsChange);
 
@@ -2476,6 +2555,7 @@
       disposed = true;
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onPointerDownOutside);
+      window.removeEventListener('resize', onViewportResize);
       window.removeEventListener('storage', onStorageSync);
       document.removeEventListener('fullscreenchange', onFsChange);
       clearInterval(progressTimer);
@@ -2610,12 +2690,13 @@
       <div class="bg-picker-wrap" bind:this={bgPickerEl}>
         <button
           type="button"
+          bind:this={bgPickerTriggerEl}
           class="btn-ghost-sm bg-picker-trigger"
           class:open={bgPickerOpen}
           aria-haspopup="dialog"
           aria-expanded={bgPickerOpen}
           aria-label="切换影音界面外观与背景皮肤"
-          onclick={() => (bgPickerOpen = !bgPickerOpen)}
+          onclick={toggleBgPicker}
         >
           <span class="bg-swatch-dot" style={`background: ${activeBgThemeDef.swatch};`} aria-hidden="true"></span>
           <Icon name="palette" size={14} />
@@ -2623,7 +2704,13 @@
         </button>
 
         {#if bgPickerOpen}
-          <div class="bg-picker-popover" role="dialog" aria-label="影音外观与背景皮肤切换">
+          <div
+            bind:this={bgPickerPopoverEl}
+            class="bg-picker-popover"
+            role="dialog"
+            aria-label="影音外观与背景皮肤切换"
+            style={`left: ${bgPickerPos.left}px; top: ${bgPickerPos.top}px; max-height: ${bgPickerPos.maxHeight}px;`}
+          >
             <div class="bgp-section">
               <div class="bgp-sec-head">
                 <strong>整体外观模式</strong>
@@ -3549,6 +3636,18 @@
                     <option value="ko">韩语 (한국어)</option>
                     <option value="zh">中文 (Chinese)</option>
                   </select>
+                  <select
+                    aria-label="选择字幕与歌词翻译目标语言"
+                    value={playerPrefs.translationTargetLang}
+                    onchange={(e) =>
+                      handleChangeSubtitleTargetLang(
+                        (e.currentTarget as HTMLSelectElement).value as SubtitleTargetLang
+                      )}
+                  >
+                    {#each SUBTITLE_TARGET_LANG_OPTIONS as opt (opt.id)}
+                      <option value={opt.id}>{opt.shortLabel}</option>
+                    {/each}
+                  </select>
                   <label class="chk-inline">
                     <input type="checkbox" bind:checked={whisperAutoTranslate} />
                     <span>实时双语翻译</span>
@@ -3607,6 +3706,23 @@
                   + 加载 SRT/ASS/LRC
                 </button>
                 {#if cues.length > 0}
+                  <button
+                    type="button"
+                    class={editingSubtitles ? 'btn-primary-xs' : 'btn-ghost-xs'}
+                    aria-pressed={editingSubtitles}
+                    aria-label={editingSubtitles ? '完成字幕与译文编辑' : '开启字幕与译文编辑模式'}
+                    onclick={() => {
+                      editingSubtitles = !editingSubtitles;
+                      flashHud(
+                        editingSubtitles
+                          ? '已开启字幕与译文编辑，修改将实时同步'
+                          : '已完成编辑并锁定只读模式'
+                      );
+                    }}
+                  >
+                    <Icon name={editingSubtitles ? 'check' : 'edit'} size={12} />
+                    <span>{editingSubtitles ? '完成编辑' : '编辑字幕'}</span>
+                  </button>
                   <button type="button" class="btn-ghost-xs" aria-label="导出双语 SRT 字幕" onclick={() => void handleExportSubtitles('srt')}>
                     导出 SRT
                   </button>
@@ -3615,6 +3731,13 @@
                   </button>
                 {/if}
               </div>
+
+              {#if editingSubtitles && cues.length > 0}
+                <div class="cue-edit-banner" role="status">
+                  <Icon name="edit" size={12} />
+                  <span>编辑模式：可直接修改原文或译文，修改实时同步画面与导出；点击时间戳可试听定位</span>
+                </div>
+              {/if}
 
               {#if session && session.embeddedSubtitles.length > 0}
                 <div class="embedded-tracks">
@@ -3643,6 +3766,49 @@
                         : '暂无字幕。点击上方「本地实时转录」由离线语音转录引擎实时流式生成，或载入 SRT / ASS / VTT / LRC 字幕。'}
                     </p>
                   </div>
+                {:else if editingSubtitles}
+                  {#each cues as cue (cue.id)}
+                    <div class="cue-edit-row" class:active={activeCue?.id === cue.id}>
+                      <div class="cue-edit-top">
+                        <button
+                          type="button"
+                          class="cue-time cue-time-btn mono"
+                          title="点击跳转到该句位置试听"
+                          aria-label={`跳转试听 ${formatDurationMmSs(cue.startMs / 1000)}`}
+                          onclick={() => seekToMs(cue.startMs)}
+                        >
+                          {formatDurationMmSs(cue.startMs / 1000)}
+                        </button>
+                        <button
+                          type="button"
+                          class="mini-icon-btn cue-del-btn"
+                          title="删除这一句"
+                          aria-label={`删除 ${formatDurationMmSs(cue.startMs / 1000)} 字幕行`}
+                          onclick={() => deleteCueById(cue.id)}
+                        >
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        class="cue-edit-input primary"
+                        value={cue.primaryText}
+                        placeholder="原文歌词 / 字幕"
+                        aria-label={`编辑 ${formatDurationMmSs(cue.startMs / 1000)} 原文`}
+                        oninput={(e) =>
+                          updateCueField(cue.id, 'primaryText', (e.currentTarget as HTMLInputElement).value)}
+                      />
+                      <input
+                        type="text"
+                        class="cue-edit-input secondary"
+                        value={cue.secondaryText}
+                        placeholder="输入或修改双语译文…"
+                        aria-label={`编辑 ${formatDurationMmSs(cue.startMs / 1000)} 译文`}
+                        oninput={(e) =>
+                          updateCueField(cue.id, 'secondaryText', (e.currentTarget as HTMLInputElement).value)}
+                      />
+                    </div>
+                  {/each}
                 {:else}
                   {#each cues as cue (cue.id)}
                     <button
@@ -4710,11 +4876,10 @@
   }
 
   .bg-picker-popover {
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
+    position: fixed;
     width: 344px;
-    z-index: 45;
+    max-width: calc(100vw - 24px);
+    z-index: 1200;
     padding: 14px;
     border-radius: 14px;
     background: var(--bg-card);
@@ -4724,6 +4889,9 @@
     display: flex;
     flex-direction: column;
     gap: 13px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
   }
 
   .bgp-section {
@@ -6073,6 +6241,90 @@
 
   .cue-row.active .cue-time {
     color: var(--brand-text);
+  }
+
+  .cue-edit-banner {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: var(--brand-soft);
+    border: 1px solid var(--brand-ring);
+    color: var(--brand-text);
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  .cue-edit-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: 10px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .cue-edit-row.active {
+    border-color: var(--brand-ring);
+    background: var(--brand-soft);
+    box-shadow: inset 3px 0 0 var(--brand-primary);
+  }
+
+  .cue-edit-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .cue-time-btn {
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+  }
+
+  .cue-time-btn:hover {
+    border-color: var(--brand-primary);
+    color: var(--brand-text);
+  }
+
+  .cue-del-btn {
+    color: var(--text-muted);
+  }
+
+  .cue-del-btn:hover {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+  }
+
+  .cue-edit-input {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.4;
+    box-sizing: border-box;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .cue-edit-input.primary {
+    font-weight: 600;
+  }
+
+  .cue-edit-input.secondary {
+    color: var(--brand-text);
+    font-size: 11.5px;
+  }
+
+  .cue-edit-input:focus {
+    outline: none;
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 2px var(--brand-soft);
   }
 
   .cue-texts {

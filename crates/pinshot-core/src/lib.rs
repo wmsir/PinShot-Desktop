@@ -24,6 +24,7 @@ pub mod subtitle_study;
 pub mod types;
 pub mod upload;
 pub mod video_studio;
+pub mod zh_script;
 
 pub use beautifier::{
     compute_beautify_layout, compute_multi_stitch_layout, extract_edge_dominant_gradient,
@@ -116,3 +117,8 @@ pub use upload::{
     sha256_hex, sign_s3_put_request, S3SigV4Input, S3SignedRequest,
 };
 pub use video_studio::*;
+pub use zh_script::{
+    needs_chinese_script_conversion, normalize_chinese_script_for_target,
+    parse_chinese_script_target, simplified_to_traditional, traditional_to_simplified,
+    ChineseScriptTarget,
+};

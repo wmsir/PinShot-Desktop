@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   AUDIO_EQ_PRESETS,
+  CHINESE_SCRIPT_OPTIONS,
   MEDIA_BG_THEMES,
   PLAYER_SHORTCUT_CATALOG,
+  SUBTITLE_TARGET_LANG_OPTIONS,
   buildDefaultKeybindings,
+  computeClampedPopoverPosition,
   computeNextQueueIndex,
   createDefaultMediaPlayerPreferences,
   cycleAspectMode,
@@ -11,7 +14,9 @@ import {
   findAdjacentCueStartMs,
   getEqGainsForPreferences,
   getMediaBgThemeDef,
+  isValidChineseScriptMode,
   isValidMediaBgTheme,
+  isValidSubtitleTargetLang,
   normalizeKeyboardEventCombo,
   parseJumpTimestampToMs,
   resolveShortcutAction,
@@ -83,5 +88,38 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     expect(isValidMediaBgTheme('studio_frost')).toBe(true);
     expect(isValidMediaBgTheme('unknown_skin')).toBe(false);
     expect(getMediaBgThemeDef('vinyl_warm').label).toBe('暖光黑胶');
+  });
+
+  it('defaults subtitle translation & Chinese script to Simplified Chinese and clamps popover cleanly inside viewport', () => {
+    const defaults = createDefaultMediaPlayerPreferences();
+    expect(defaults.translationTargetLang).toBe('zh-CN');
+    expect(defaults.chineseScriptMode).toBe('zh-CN');
+    expect(SUBTITLE_TARGET_LANG_OPTIONS[0].id).toBe('zh-CN');
+    expect(CHINESE_SCRIPT_OPTIONS[0].id).toBe('zh-CN');
+    expect(isValidSubtitleTargetLang('zh-TW')).toBe(true);
+    expect(isValidSubtitleTargetLang('invalid')).toBe(false);
+    expect(isValidChineseScriptMode('original')).toBe(true);
+    expect(isValidChineseScriptMode('invalid')).toBe(false);
+
+    // Trigger wrapped onto left side beside sidebar (e.g. left=250, right=330 in 1100px window)
+    // Must open rightward at left=250 so sidebar never clips it!
+    const leftSidePos = computeClampedPopoverPosition(
+      { left: 250, right: 330, top: 82, bottom: 112 },
+      { width: 1100, height: 800 },
+      344,
+      430
+    );
+    expect(leftSidePos.left).toBe(250);
+    expect(leftSidePos.top).toBe(120);
+
+    // Trigger on right side of wide window aligns right edge without overflowing viewport
+    const rightSidePos = computeClampedPopoverPosition(
+      { left: 980, right: 1060, top: 20, bottom: 52 },
+      { width: 1200, height: 800 },
+      344,
+      430
+    );
+    expect(rightSidePos.left).toBe(1060 - 344);
+    expect(rightSidePos.left + 344).toBeLessThanOrEqual(1200 - 12);
   });
 });
