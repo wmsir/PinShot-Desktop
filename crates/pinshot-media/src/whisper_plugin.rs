@@ -13,6 +13,74 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperBinaryDownloadPlan {
+    pub version_tag: String,
+    pub primary_url: String,
+    pub mirror_url: String,
+    pub expected_sha256: String,
+    pub estimated_size_bytes: u64,
+    pub auto_download_supported: bool,
+    pub manual_hint: String,
+}
+
+/// Official pinned prebuilt `whisper.cpp` CLI runtime archives (includes `whisper-cli.exe` + all
+/// required companion DLLs) with SHA-256 integrity digests.
+pub fn official_whisper_binary_download_plan() -> WhisperBinaryDownloadPlan {
+    const TAG: &str = "b5907";
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        const UPSTREAM: &str =
+            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
+        WhisperBinaryDownloadPlan {
+            version_tag: TAG.to_string(),
+            primary_url: UPSTREAM.to_string(),
+            mirror_url: format!("https://ghfast.top/{UPSTREAM}"),
+            expected_sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b"
+                .to_string(),
+            estimated_size_bytes: 9_168_428,
+            auto_download_supported: true,
+            manual_hint: "下载任意语音模型时将自动完成本地语音引擎配置，无需手动干预。".to_string(),
+        }
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        const UPSTREAM: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cpu-arm64.zip";
+        WhisperBinaryDownloadPlan {
+            version_tag: TAG.to_string(),
+            primary_url: UPSTREAM.to_string(),
+            mirror_url: format!("https://ghfast.top/{UPSTREAM}"),
+            expected_sha256: "4e522946827dcbc517d3cd7ee8d6cfe760e8143076924ac8513622694aa3ccfd"
+                .to_string(),
+            estimated_size_bytes: 4_379_517,
+            auto_download_supported: true,
+            manual_hint: "下载任意语音模型时将自动完成本地语音引擎配置，无需手动干预。".to_string(),
+        }
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        WhisperBinaryDownloadPlan {
+            version_tag: TAG.to_string(),
+            primary_url: String::new(),
+            mirror_url: String::new(),
+            expected_sha256: String::new(),
+            estimated_size_bytes: 0,
+            auto_download_supported: false,
+            manual_hint: if cfg!(target_os = "macos") {
+                "macOS 可执行 `brew install whisper-cpp` 后自动识别，或手动指定本机 whisper-cli 路径。"
+                    .to_string()
+            } else {
+                "请通过系统包管理器安装 whisper-cli 后自动识别，或手动指定可执行文件路径。"
+                    .to_string()
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WhisperModelSpec {
@@ -414,15 +482,29 @@ impl WhisperPluginManager {
         &self.models_dir
     }
 
+    pub fn plugin_dir(&self) -> &Path {
+        &self.plugin_dir
+    }
+
+    pub fn plugin_bin_dir(&self) -> PathBuf {
+        self.plugin_dir.join("bin")
+    }
+
     pub fn plugin_binary_path(&self) -> PathBuf {
         #[cfg(target_os = "windows")]
-        {
-            self.plugin_dir.join("whisper-cli.exe")
-        }
+        let exe_name = "whisper-cli.exe";
         #[cfg(not(target_os = "windows"))]
-        {
-            self.plugin_dir.join("whisper-cli")
+        let exe_name = "whisper-cli";
+
+        let preferred = self.plugin_bin_dir().join(exe_name);
+        if preferred.is_file() {
+            return preferred;
         }
+        let legacy = self.plugin_dir.join(exe_name);
+        if legacy.is_file() {
+            return legacy;
+        }
+        preferred
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -531,6 +613,14 @@ impl WhisperPluginManager {
     }
 
     pub fn enable_binary(&self, binary_path: &Path) -> MediaResult<WhisperEngineStatus> {
+        self.enable_binary_with_source(binary_path, "system")
+    }
+
+    fn enable_binary_with_source(
+        &self,
+        binary_path: &Path,
+        source_kind: &str,
+    ) -> MediaResult<WhisperEngineStatus> {
         let raw_str = binary_path.to_string_lossy();
         if raw_str.starts_with("\\\\") || raw_str.starts_with("//") {
             return Err(MediaError::Plugin(
@@ -564,14 +654,229 @@ impl WhisperPluginManager {
             )));
         }
         let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
-        if !probe_whisper_help(&canonical, Duration::from_secs(3)) {
+        if !probe_whisper_help(&canonical, Duration::from_secs(5)) {
             return Err(MediaError::Plugin(
                 "未能验证有效的 whisper-cli 可执行文件（--help 执行失败）".to_string(),
             ));
         }
         let sha256 = compute_file_sha256(&canonical)?;
         let mut manifest = self.read_manifest();
-        manifest.source_kind = "system".to_string();
+        manifest.source_kind = source_kind.to_string();
+        manifest.binary_path = canonical.to_string_lossy().into_owned();
+        manifest.sha256 = sha256;
+        self.write_manifest(&manifest)?;
+        Ok(self.get_status())
+    }
+
+    /// Automatically binds an already-installed plugin binary or a verified system `whisper-cli`
+    /// candidate into `manifest.json` when no valid engine is currently configured.
+    pub fn auto_bind_detected_if_missing(&self) -> Option<WhisperEngineStatus> {
+        if self.resolve_configured_binary().is_ok() {
+            return None;
+        }
+        let plugin_bin = self.plugin_binary_path();
+        if plugin_bin.is_file() {
+            if let Ok(status) = self.enable_binary_with_source(&plugin_bin, "plugin") {
+                if status.binary_installed {
+                    return Some(status);
+                }
+            }
+        }
+        for cand in detect_system_whisper_candidates() {
+            if let Ok(status) = self.enable_binary_with_source(Path::new(&cand.path), "system") {
+                if status.binary_installed {
+                    return Some(status);
+                }
+            }
+        }
+        None
+    }
+
+    /// Extracts `whisper-cli` and all sibling shared libraries (`*.dll` / `*.dylib` / `*.so*`)
+    /// from an official prebuilt zip archive into `<app_data>/plugins/whisper/bin/`, verifies
+    /// `--help`, records SHA-256 in `manifest.json`, and returns the live ready status.
+    pub fn install_runtime_from_zip(
+        &self,
+        zip_path: &Path,
+        expected_zip_sha256: Option<&str>,
+    ) -> MediaResult<WhisperEngineStatus> {
+        self.install_runtime_from_zip_inner(zip_path, expected_zip_sha256, true)
+    }
+
+    fn install_runtime_from_zip_inner(
+        &self,
+        zip_path: &Path,
+        expected_zip_sha256: Option<&str>,
+        verify_executable: bool,
+    ) -> MediaResult<WhisperEngineStatus> {
+        if !zip_path.is_file() {
+            return Err(MediaError::Plugin(format!(
+                "离线语音引擎压缩包不存在: {}",
+                zip_path.display()
+            )));
+        }
+        if let Some(exp) = expected_zip_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            let actual = compute_file_sha256(zip_path)?;
+            if !actual.eq_ignore_ascii_case(exp) {
+                return Err(MediaError::Plugin(format!(
+                    "离线语音引擎压缩包 SHA-256 校验未通过（预期 {exp}，实际 {actual}）"
+                )));
+            }
+        }
+
+        let file = fs::File::open(zip_path)
+            .map_err(|e| MediaError::Plugin(format!("打开离线语音引擎压缩包失败: {e}")))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| MediaError::Plugin(format!("解析离线语音引擎压缩包失败: {e}")))?;
+
+        #[cfg(target_os = "windows")]
+        let target_exe_name = "whisper-cli.exe";
+        #[cfg(not(target_os = "windows"))]
+        let target_exe_name = "whisper-cli";
+
+        let mut exe_index: Option<(usize, String)> = None;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| MediaError::Plugin(format!("读取压缩包条目失败: {e}")))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(fname) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.eq_ignore_ascii_case(target_exe_name) {
+                let parent = enclosed
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                exe_index = Some((i, parent));
+                break;
+            }
+        }
+
+        let Some((main_idx, main_parent)) = exe_index else {
+            return Err(MediaError::Plugin(format!(
+                "压缩包中未找到 {target_exe_name} 可执行文件"
+            )));
+        };
+
+        fs::create_dir_all(&self.plugin_dir)
+            .map_err(|e| MediaError::Plugin(format!("创建 Whisper 插件目录失败: {e}")))?;
+        let staging_dir = self.plugin_dir.join(format!(
+            "bin_staging_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&staging_dir)
+            .map_err(|e| MediaError::Plugin(format!("创建临时解压目录失败: {e}")))?;
+
+        let extract_res: MediaResult<PathBuf> = (|| {
+            const MAX_ENTRY_BYTES: u64 = 160 * 1024 * 1024;
+            let mut extracted_exe: Option<PathBuf> = None;
+
+            for i in 0..archive.len() {
+                let mut entry = archive
+                    .by_index(i)
+                    .map_err(|e| MediaError::Plugin(format!("读取压缩包文件失败: {e}")))?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let Some(enclosed) = entry.enclosed_name() else {
+                    continue;
+                };
+                let Some(fname) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                let parent = enclosed
+                    .parent()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+
+                let is_main_exe = i == main_idx;
+                let is_companion_lib = parent.eq_ignore_ascii_case(&main_parent)
+                    && (lower.ends_with(".dll")
+                        || lower.ends_with(".dylib")
+                        || lower.ends_with(".so")
+                        || lower.contains(".so."));
+
+                if !is_main_exe && !is_companion_lib {
+                    continue;
+                }
+                if entry.size() > MAX_ENTRY_BYTES {
+                    return Err(MediaError::Plugin(format!(
+                        "压缩包文件 {fname} 体积超出安全限制"
+                    )));
+                }
+
+                let dst_name = if is_main_exe {
+                    target_exe_name
+                } else {
+                    fname
+                };
+                let dst_path = staging_dir.join(dst_name);
+                let mut out_file = fs::File::create(&dst_path).map_err(|e| {
+                    MediaError::Plugin(format!("写入引擎文件 {dst_name} 失败: {e}"))
+                })?;
+                std::io::copy(&mut entry.take(MAX_ENTRY_BYTES + 1), &mut out_file).map_err(
+                    |e| MediaError::Plugin(format!("解压引擎文件 {dst_name} 失败: {e}")),
+                )?;
+                #[cfg(unix)]
+                if is_main_exe {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o755));
+                }
+                if is_main_exe {
+                    extracted_exe = Some(dst_path);
+                }
+            }
+
+            let exe_path = extracted_exe.ok_or_else(|| {
+                MediaError::Plugin(format!("未能解压 {target_exe_name} 可执行文件"))
+            })?;
+            if verify_executable && !probe_whisper_help(&exe_path, Duration::from_secs(6)) {
+                return Err(MediaError::Plugin(
+                    "自动下载的离线语音引擎自检未通过（--help 验证失败）".to_string(),
+                ));
+            }
+            Ok(exe_path)
+        })();
+
+        if let Err(err) = extract_res {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        let final_bin_dir = self.plugin_bin_dir();
+        let backup_bin_dir = self.plugin_dir.join("bin_old");
+        let _ = fs::remove_dir_all(&backup_bin_dir);
+        if final_bin_dir.exists() {
+            fs::rename(&final_bin_dir, &backup_bin_dir).map_err(|e| {
+                let _ = fs::remove_dir_all(&staging_dir);
+                MediaError::Plugin(format!("替换旧版离线语音引擎目录失败: {e}"))
+            })?;
+        }
+        if let Err(e) = fs::rename(&staging_dir, &final_bin_dir) {
+            if backup_bin_dir.exists() {
+                let _ = fs::rename(&backup_bin_dir, &final_bin_dir);
+            }
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(MediaError::Plugin(format!("激活离线语音引擎目录失败: {e}")));
+        }
+        let _ = fs::remove_dir_all(&backup_bin_dir);
+
+        let installed_exe = final_bin_dir.join(target_exe_name);
+        let canonical =
+            fs::canonicalize(&installed_exe).unwrap_or_else(|_| installed_exe.clone());
+        let sha256 = compute_file_sha256(&canonical)?;
+        let mut manifest = self.read_manifest();
+        manifest.source_kind = "plugin".to_string();
         manifest.binary_path = canonical.to_string_lossy().into_owned();
         manifest.sha256 = sha256;
         self.write_manifest(&manifest)?;
@@ -823,5 +1128,57 @@ mod tests {
         assert_eq!(cues[0].start_ms, 420);
         assert_eq!(cues[0].primary_text, "Hello everyone, welcome back.");
         assert_eq!(cues[1].start_ms, 3600);
+    }
+
+    #[test]
+    fn whisper_runtime_zip_install_extracts_binary_and_companion_libs() {
+        use std::io::Write as _;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "pinshot_whisper_zip_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp_root).expect("create temp root");
+
+        let zip_path = tmp_root.join("whisper-bin.zip");
+        {
+            let f = fs::File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            #[cfg(target_os = "windows")]
+            let exe_entry = "Release/whisper-cli.exe";
+            #[cfg(not(target_os = "windows"))]
+            let exe_entry = "Release/whisper-cli";
+
+            zw.start_file(exe_entry, opts).expect("start exe");
+            zw.write_all(b"fake-whisper-cli-binary-payload").expect("write exe");
+            zw.start_file("Release/whisper.dll", opts).expect("start dll 1");
+            zw.write_all(b"fake-whisper-dll").expect("write dll 1");
+            zw.start_file("Release/ggml-base.dll", opts).expect("start dll 2");
+            zw.write_all(b"fake-ggml-base-dll").expect("write dll 2");
+            zw.start_file("Release/README.txt", opts).expect("start txt");
+            zw.write_all(b"should-not-extract").expect("write txt");
+            zw.finish().expect("finish zip");
+        }
+
+        let sha = compute_file_sha256(&zip_path).expect("zip sha256");
+        let mgr = WhisperPluginManager::new(&tmp_root);
+
+        // Wrong SHA-256 must be rejected
+        assert!(mgr
+            .install_runtime_from_zip_inner(&zip_path, Some("0000000000000000000000000000000000000000000000000000000000000000"), false)
+            .is_err());
+
+        // Valid SHA-256 installs binary + companion DLLs and updates manifest
+        let status = mgr
+            .install_runtime_from_zip_inner(&zip_path, Some(&sha), false)
+            .expect("install runtime zip");
+        assert!(status.binary_installed);
+        assert_eq!(status.source_kind, "plugin");
+        assert!(mgr.plugin_bin_dir().join("whisper.dll").is_file());
+        assert!(mgr.plugin_bin_dir().join("ggml-base.dll").is_file());
+        assert!(!mgr.plugin_bin_dir().join("README.txt").exists());
+        assert!(mgr.resolve_configured_binary().is_ok());
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

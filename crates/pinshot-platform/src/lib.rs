@@ -209,6 +209,32 @@ pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Queries the underlying OS visibility of a native window (`IsWindowVisible` on Windows).
+pub fn is_window_visible_raw(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::is_window_visible_raw(hwnd_raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Forces a native window hidden at the OS level (`ShowWindow(SW_HIDE)` on Windows).
+pub fn hide_window_raw(hwnd_raw: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hide_window_raw(hwnd_raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
 /// Returns the active OS foreground window handle (Windows HWND as `isize`, `0` on other OSes).
 pub fn get_foreground_window_raw() -> isize {
     #[cfg(target_os = "windows")]

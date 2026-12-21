@@ -1,4 +1,4 @@
-# PinShot 上架 Google Play Store 与 Apple App Store 完整审核与提交手册 (`v1.12.1`)
+# PinShot 上架 Google Play Store 与 Apple App Store 完整审核与提交手册 (`v1.12.6`)
 
 本文档涵盖 **瞬贴 PinShot** 移动端（Android `play` 渠道包与 iOS / iPadOS 原生客户端）上架 **Google Play Console** 与 **Apple App Store Connect** 所需的全部技术配置、商品 ID、隐私合规声明与审核注意事项。
 
@@ -8,10 +8,10 @@
 
 | 商品 ID | 类型 | 建议定价（CNY / USD） | 权益范围 |
 | :--- | :--- | :--- | :--- |
-| `cn.fwpt.pinshot.pro.yearly` | 自动续期按年订阅（含 7 天免费试用） | ¥11 / 年（`$1.99/yr`） | 解锁离线 AI 双语字幕精听、云盘/NAS 刮削海报墙、外挂字体渲染与画质增强 |
+| `cn.fwpt.pinshot.pro.yearly` | 自动续期按年订阅（含 7 天免费试用） | ¥11 / 年（`$1.99/yr`） | 解锁无限贴图分组、高清录屏与视频转 GIF、滚动长图拼接、端侧离线 OCR 与智能脱敏、美化水印、SOP 手册、个人图床云同步、离线双语字幕精听、云盘/NAS 刮削海报墙、外挂字体渲染与画质增强 |
 | `cn.fwpt.pinshot.pro.lifetime` | 非消耗型一次性买断 | ¥30（`$4.99`） | 一次买断永久解锁 v1.x 全部专业功能 |
 
-- **免费核心功能（永久免费，无需付费墙前置拦截）**：全格式本地音视频播放、基础外挂 SRT/VTT/ASS/LRC 字幕、触控手势与倍速/逐帧控制、播放队列与循环模式、音效均衡器预设、后台音频播放与蓝牙耳机/外接键盘快捷键。
+- **免费核心功能（永久免费，无需付费墙前置拦截）**：图片导入与 15 项标注（含手动马赛克与模糊打码）、5 张置顶贴图、16× 像素取色、离线扫码、多图转 PDF、双图对比、智能剪贴板（10 项转换与队列）、提词器、全格式本地音视频播放、基础外挂 SRT/VTT/ASS/LRC 字幕、触控手势与倍速/逐帧控制、播放队列与循环模式、音效均衡器预设、后台音频播放与蓝牙耳机/外接键盘快捷键。
 - **商店支付合规铁律**：
   - **Android `play` 渠道（`.aab`）**：仅使用官方 `Google Play Billing Library 7.1.1`，通过 `BuildConfig.ALLOW_EXTERNAL_ACTIVATION_CODE = false` 彻底移除官网购买链接、第三方支付与激活码输入入口。
   - **iOS / iPadOS 客户端**：仅使用苹果原生 `StoreKit 2`（`Product.products` / `purchase()` / `Transaction.currentEntitlements` / `AppStore.sync()` 恢复购买），完整展示自动续期取消说明与隐私/服务条款链接，无任何外部购买引导。

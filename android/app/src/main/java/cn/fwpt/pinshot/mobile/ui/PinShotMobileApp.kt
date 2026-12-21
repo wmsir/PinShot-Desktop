@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -53,11 +55,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
@@ -87,6 +93,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -123,11 +130,25 @@ import cn.fwpt.pinshot.mobile.BuildConfig
 import cn.fwpt.pinshot.mobile.R
 import cn.fwpt.pinshot.mobile.billing.PlayBillingManager
 import cn.fwpt.pinshot.mobile.billing.StoreProductOffer
+import cn.fwpt.pinshot.mobile.capture.ScreenCaptureBridge
+import cn.fwpt.pinshot.mobile.capture.ScreenCaptureEvent
+import cn.fwpt.pinshot.mobile.capture.ScreenCaptureService
 import cn.fwpt.pinshot.mobile.core.AbLoopState
+import cn.fwpt.pinshot.mobile.core.AnnotationItem
 import cn.fwpt.pinshot.mobile.core.BilingualSubtitleCue
+import cn.fwpt.pinshot.mobile.core.ClipboardEntryItem
+import cn.fwpt.pinshot.mobile.core.ClipboardStudioEngine
+import cn.fwpt.pinshot.mobile.core.ClipboardTextTransform
+import cn.fwpt.pinshot.mobile.core.CloudUploadAndTranslateClient
+import cn.fwpt.pinshot.mobile.core.CloudUploadConfig
+import cn.fwpt.pinshot.mobile.core.ColorSwatchItem
 import cn.fwpt.pinshot.mobile.core.EntitlementSnapshot
+import cn.fwpt.pinshot.mobile.core.FREE_PIN_LIMIT
+import cn.fwpt.pinshot.mobile.core.FilenameTemplateEngine
 import cn.fwpt.pinshot.mobile.core.FwptTelemetryService
 import cn.fwpt.pinshot.mobile.core.HardwareShortcutAction
+import cn.fwpt.pinshot.mobile.core.HistoryItemKind
+import cn.fwpt.pinshot.mobile.core.HistoryRecordItem
 import cn.fwpt.pinshot.mobile.core.MediaAssetKind
 import cn.fwpt.pinshot.mobile.core.MediaFormatCatalog
 import cn.fwpt.pinshot.mobile.core.MediaPosterItem
@@ -137,10 +158,16 @@ import cn.fwpt.pinshot.mobile.core.MediaSourceKind
 import cn.fwpt.pinshot.mobile.core.MobileOrientationMode
 import cn.fwpt.pinshot.mobile.core.MobilePlayerPreferences
 import cn.fwpt.pinshot.mobile.core.MobileRepeatMode
+import cn.fwpt.pinshot.mobile.core.PinCardItem
+import cn.fwpt.pinshot.mobile.core.PinGroupItem
 import cn.fwpt.pinshot.mobile.core.PlayerPreferencesStore
 import cn.fwpt.pinshot.mobile.core.ProFeatureKey
 import cn.fwpt.pinshot.mobile.core.ScrapedMediaType
 import cn.fwpt.pinshot.mobile.core.SecureSecretStore
+import cn.fwpt.pinshot.mobile.core.StagingShelfItem
+import cn.fwpt.pinshot.mobile.core.StudioAppPreferences
+import cn.fwpt.pinshot.mobile.core.StudioBitmapEngine
+import cn.fwpt.pinshot.mobile.core.StudioRepository
 import cn.fwpt.pinshot.mobile.core.SubtitleStudyEngine
 import cn.fwpt.pinshot.mobile.core.SwipeGestureAction
 import cn.fwpt.pinshot.mobile.core.TouchGestureIntent
@@ -150,6 +177,7 @@ import cn.fwpt.pinshot.mobile.core.WhisperModelSpec
 import cn.fwpt.pinshot.mobile.core.WordLookupResult
 import cn.fwpt.pinshot.mobile.player.UniversalPlayerController
 import cn.fwpt.pinshot.mobile.player.VideoEnhancePreset
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -201,11 +229,12 @@ private val PinShotDarkPalette = darkColorScheme(
 @Composable
 fun PinShotMobileApp(
     initialMediaUri: Uri? = null,
+    initialImageUri: Uri? = null,
     shortcutTick: Int = 0,
     shortcutAction: HardwareShortcutAction? = null,
     percentJump: Int? = null,
     isInPipMode: Boolean = false,
-    onActiveTabChanged: (Int) -> Unit = {},
+    onPlayerScreenActiveChanged: (Boolean) -> Unit = {},
     onVideoSizeChanged: (Int, Int) -> Unit = { _, _ -> },
     onEnterPip: () -> Boolean = { false }
 ) {
@@ -216,9 +245,42 @@ fun PinShotMobileApp(
     val scope = rememberCoroutineScope()
     val prefs = remember { appContext.getSharedPreferences("pinshot_mobile_v1", Context.MODE_PRIVATE) }
     val secretStore = remember { SecureSecretStore(appContext) }
+    val studioRepo = remember { StudioRepository(appContext, prefs, secretStore) }
     val playerController = remember { UniversalPlayerController(appContext) }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) } // 0=Studio, 1=Pins/Clip, 2=History/Shelf, 3=MediaHub, 4=Settings/Pro
+    var mediaSubTab by remember { mutableIntStateOf(0) } // 0=Player, 1=Posters, 2=Sources
+
+    // Full Desktop-Parity Studio State
+    var studioHistory by remember { mutableStateOf<List<HistoryRecordItem>>(emptyList()) }
+    var stagingShelf by remember { mutableStateOf<List<StagingShelfItem>>(emptyList()) }
+    var pins by remember { mutableStateOf<List<PinCardItem>>(emptyList()) }
+    var pinGroups by remember { mutableStateOf<List<PinGroupItem>>(listOf(PinGroupItem("default", "默认分组", true))) }
+    var clipboardEntries by remember { mutableStateOf<List<ClipboardEntryItem>>(emptyList()) }
+    var pasteQueue by remember { mutableStateOf<List<ClipboardEntryItem>>(emptyList()) }
+    var pasteQueueLifo by remember { mutableStateOf(false) }
+    var swatches by remember { mutableStateOf<List<ColorSwatchItem>>(emptyList()) }
+    var cloudUploadConfig by remember { mutableStateOf(CloudUploadConfig()) }
+    var studioPrefs by remember { mutableStateOf(StudioAppPreferences()) }
+
+    // Active Studio Editor Sheets
+    var activeStudioSheet by remember { mutableStateOf(StudioToolSheet.NONE) }
+    var pendingSingleImageTarget by remember { mutableStateOf(StudioToolSheet.ANNOTATE) }
+    var pendingMultiImageTarget by remember { mutableStateOf(StudioToolSheet.MULTI_STITCH) }
+    var studioBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var studioInitialAnnotations by remember { mutableStateOf<List<AnnotationItem>>(emptyList()) }
+    var studioBaseImagePath by remember { mutableStateOf("") }
+    var studioMultiFiles by remember { mutableStateOf<List<File>>(emptyList()) }
+    var studioVideoUri by remember { mutableStateOf<Uri?>(null) }
+
+    // Screen Capture / Screen Record State
+    val isRecordingScreen by ScreenCaptureBridge.isRecording.collectAsState()
+    val recordingStartMs by ScreenCaptureBridge.recordingStartMs.collectAsState()
+    val captureEvent by ScreenCaptureBridge.lastEvent.collectAsState()
+    var recordingElapsedSec by remember { mutableLongStateOf(0L) }
+    var pendingCaptureMode by remember { mutableStateOf("screenshot") }
+    var pendingCaptureDelayMs by remember { mutableLongStateOf(350L) }
+    var pendingRecordAudio by remember { mutableStateOf(true) }
     var entitlement by remember { mutableStateOf(EntitlementSnapshot()) }
     var playerPrefs by remember { mutableStateOf(MobilePlayerPreferences()) }
     var activeItem by remember { mutableStateOf<MediaPosterItem?>(null) }
@@ -258,8 +320,60 @@ fun PinShotMobileApp(
     var playbackError by remember { mutableStateOf<String?>(null) }
     var hudText by remember { mutableStateOf("") }
 
-    LaunchedEffect(selectedTab) {
-        onActiveTabChanged(selectedTab)
+    LaunchedEffect(selectedTab, mediaSubTab) {
+        onPlayerScreenActiveChanged(selectedTab == 3 && mediaSubTab == 0)
+    }
+
+    LaunchedEffect(isRecordingScreen, recordingStartMs) {
+        if (!isRecordingScreen || recordingStartMs <= 0L) {
+            recordingElapsedSec = 0L
+            return@LaunchedEffect
+        }
+        while (isRecordingScreen) {
+            recordingElapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).coerceAtLeast(0L)
+            delay(500L)
+        }
+    }
+
+    fun captureSystemClipboardText(silent: Boolean = false) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip ?: return
+        if (clip.itemCount <= 0) return
+        val raw = clip.getItemAt(0).coerceToText(appContext)?.toString()?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            if (!silent) statusBanner = "当前系统剪贴板没有可记录的文本内容"
+            return
+        }
+        val entry = ClipboardStudioEngine.createTextEntry(raw, studioPrefs.clipboardAutoBurnSec)
+        val existingIdx = clipboardEntries.indexOfFirst { it.contentHash == entry.contentHash }
+        val next = if (existingIdx >= 0) {
+            val prev = clipboardEntries[existingIdx]
+            listOf(prev.copy(copyCount = prev.copyCount + 1, createdAt = System.currentTimeMillis())) +
+                clipboardEntries.filterIndexed { i, _ -> i != existingIdx }
+        } else {
+            listOf(entry) + clipboardEntries
+        }.take(studioPrefs.clipboardMaxItems)
+        clipboardEntries = next
+        studioRepo.saveClipboardEntries(next)
+        if (!silent) statusBanner = "已抓取剪贴板条目${if (entry.isSensitive) "（敏感内容将自动阅后即焚）" else ""}"
+    }
+
+    fun addHistoryRecord(item: HistoryRecordItem) {
+        val next = listOf(item) + studioHistory.filterNot { it.id == item.id }
+        studioHistory = next
+        studioRepo.saveHistory(next)
+    }
+
+    fun addPinCard(pin: PinCardItem) {
+        if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.UNLIMITED_PIN, entitlement) && pins.size >= FREE_PIN_LIMIT) {
+            statusBanner = "免费版最多置顶 $FREE_PIN_LIMIT 张贴图，升级 Pro 解锁无限贴图与高级分组"
+            selectedTab = 4
+            return
+        }
+        val next = listOf(pin) + pins
+        pins = next
+        studioRepo.savePins(next)
+        statusBanner = "已置顶贴图「${pin.title}」（可在「贴图·剪贴」中弹出跨应用悬浮窗）"
     }
 
     // Offload synchronous startup SharedPreferences / Android Keystore / disk reads off the first Compose frame
@@ -275,7 +389,15 @@ fun PinShotMobileApp(
                 translateEndpoint = prefs.getString("translate_endpoint", "") ?: "",
                 translateApiKey = loadAndMigrateSecret(prefs, secretStore, "translate_api_key"),
                 translateModel = prefs.getString("translate_model", "qwen2.5:7b") ?: "qwen2.5:7b",
-                installedModels = WhisperAndEntitlementCore.getInstalledModels(appContext)
+                installedModels = WhisperAndEntitlementCore.getInstalledModels(appContext),
+                studioHistory = studioRepo.loadHistory(),
+                stagingShelf = studioRepo.loadStagingShelf(),
+                pins = studioRepo.loadPins(),
+                pinGroups = studioRepo.loadPinGroups(),
+                clipboardEntries = studioRepo.loadClipboardEntries(),
+                swatches = studioRepo.loadSwatches(),
+                cloudUploadConfig = studioRepo.loadCloudUploadConfig(),
+                studioPrefs = studioRepo.loadStudioPrefs()
             )
         }
         entitlement = loaded.entitlement
@@ -288,8 +410,63 @@ fun PinShotMobileApp(
         translateApiKey = loaded.translateApiKey
         translateModel = loaded.translateModel
         installedWhisperModels = loaded.installedModels
+        studioHistory = loaded.studioHistory
+        stagingShelf = loaded.stagingShelf
+        pins = loaded.pins
+        pinGroups = loaded.pinGroups
+        clipboardEntries = loaded.clipboardEntries
+        swatches = loaded.swatches
+        cloudUploadConfig = loaded.cloudUploadConfig
+        studioPrefs = loaded.studioPrefs
         playerController.applyAudioEqPreset(loaded.playerPrefs.eqPreset)
         playerController.setBackgroundPlaybackEnabled(loaded.playerPrefs.backgroundAudioEnabled)
+    }
+
+    // Handle system screenshot / recording completion events from ScreenCaptureService
+    LaunchedEffect(captureEvent) {
+        val ev = captureEvent ?: return@LaunchedEffect
+        ScreenCaptureBridge.consumeEvent()
+        when (ev) {
+            is ScreenCaptureEvent.ScreenshotReady -> {
+                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(ev.filePath) }
+                if (bmp != null) {
+                    val f = File(ev.filePath)
+                    addHistoryRecord(
+                        HistoryRecordItem(
+                            id = "h_${UUID.randomUUID().toString().take(8)}",
+                            kind = HistoryItemKind.SCREENSHOT,
+                            title = FilenameTemplateEngine.formatExportFileName(studioPrefs.filenameTemplate, "Screen", seq = studioPrefs.filenameSeq),
+                            filePath = ev.filePath,
+                            baseImagePath = ev.filePath,
+                            width = ev.width,
+                            height = ev.height,
+                            fileSizeBytes = f.length()
+                        )
+                    )
+                    studioBitmap = bmp
+                    studioBaseImagePath = ev.filePath
+                    studioInitialAnnotations = emptyList()
+                    activeStudioSheet = StudioToolSheet.ANNOTATE
+                    statusBanner = "截屏完成 (${ev.width}×${ev.height})，已进入 15 项标注与打码工作台"
+                }
+            }
+            is ScreenCaptureEvent.RecordingFinished -> {
+                val f = File(ev.filePath)
+                addHistoryRecord(
+                    HistoryRecordItem(
+                        id = "h_${UUID.randomUUID().toString().take(8)}",
+                        kind = HistoryItemKind.VIDEO,
+                        title = f.name,
+                        filePath = ev.filePath,
+                        fileSizeBytes = f.length()
+                    )
+                )
+                statusBanner = "高清录屏已保存（${ev.durationMs / 1000}s），可在「历史·中转」分享或转为循环 GIF"
+            }
+            is ScreenCaptureEvent.Error -> {
+                statusBanner = ev.message
+            }
+        }
     }
 
     // Auto-dismiss informational (non-error) status banners after 3.5s
@@ -387,6 +564,9 @@ fun PinShotMobileApp(
                 Lifecycle.Event.ON_RESUME -> {
                     if (BuildConfig.IS_PLAY_STORE) {
                         billingManager?.restorePurchases(silent = true)
+                    }
+                    if (studioPrefs.autoCaptureClipboardOnResume) {
+                        captureSystemClipboardText(silent = true)
                     }
                 }
                 else -> Unit
@@ -507,7 +687,8 @@ fun PinShotMobileApp(
             statusBanner = "已自动跳过片头 ${playerPrefs.skipIntroSec} 秒"
         }
         if (switchToPlayerTab) {
-            selectedTab = 0
+            selectedTab = 3
+            mediaSubTab = 0
         }
     }
 
@@ -756,11 +937,91 @@ fun PinShotMobileApp(
         }
     }
 
+    LaunchedEffect(initialImageUri) {
+        if (initialImageUri != null) {
+            val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromUri(appContext, initialImageUri) }
+            if (bmp != null) {
+                val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(bmp, "import") }
+                studioBitmap = bmp
+                studioBaseImagePath = saved.absolutePath
+                studioInitialAnnotations = emptyList()
+                activeStudioSheet = StudioToolSheet.ANNOTATE
+                statusBanner = "已载入分享图片，可直接标注、马赛克或精修"
+            }
+        }
+    }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val data = res.data
+        if (res.resultCode == Activity.RESULT_OK && data != null) {
+            if (pendingCaptureMode == "record") {
+                ScreenCaptureService.startRecording(appContext, res.resultCode, data, pendingRecordAudio)
+                statusBanner = "已启动全屏高清录屏，可切到任意应用并在通知栏或工作台一键停止"
+            } else {
+                ScreenCaptureService.startScreenshot(appContext, res.resultCode, data, pendingCaptureDelayMs)
+                statusBanner = if (pendingCaptureDelayMs > 1000L) "延时截屏倒计时中，请切换到目标画面…" else "正在捕获屏幕…"
+            }
+        } else {
+            statusBanner = "已取消系统屏幕捕获授权"
+        }
+    }
+
+    val recordAudioPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        pendingRecordAudio = granted
+        val mgr = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    val studioSingleImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromUri(appContext, uri) }
+                if (bmp == null) {
+                    statusBanner = "读取所选图片失败，请选择标准图片格式"
+                } else {
+                    val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(bmp, "import") }
+                    studioBitmap = bmp
+                    studioBaseImagePath = saved.absolutePath
+                    studioInitialAnnotations = emptyList()
+                    activeStudioSheet = pendingSingleImageTarget
+                }
+            }
+        }
+    }
+
+    val studioMultiImagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                val files = withContext(Dispatchers.IO) {
+                    uris.take(30).mapNotNull { u ->
+                        val b = StudioBitmapEngine.loadBitmapFromUri(appContext, u, 2000) ?: return@mapNotNull null
+                        val f = studioRepo.writeBitmapFile(b, "multi")
+                        b.recycle()
+                        f
+                    }
+                }
+                if (files.isEmpty()) {
+                    statusBanner = "未能载入所选图片"
+                } else {
+                    studioMultiFiles = files
+                    activeStudioSheet = pendingMultiImageTarget
+                }
+            }
+        }
+    }
+
+    val studioVideoForGifPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            studioVideoUri = uri
+            activeStudioSheet = StudioToolSheet.VIDEO_TO_GIF
+        }
+    }
+
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.PRO_VIDEO_ENHANCE, entitlement)) {
-                statusBanner = "外挂字体渲染为 Pro 专业版功能，请前往「设置与 Pro」开启体验或升级"
-                selectedTab = 3
+                statusBanner = "外挂字体渲染为 Pro 专业版功能，请前往「设置·Pro」开启体验或升级"
+                selectedTab = 4
                 return@rememberLauncherForActivityResult
             }
             scope.launch {
@@ -797,29 +1058,36 @@ fun PinShotMobileApp(
                             selected = selectedTab == 0,
                             onClick = { selectedTab = 0 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.PlayArrow, contentDescription = "影院播放") },
-                            label = { Text("影院播放", fontSize = 11.sp) }
+                            icon = { Icon(Icons.Default.Edit, contentDescription = "工作台") },
+                            label = { Text("工作台", fontSize = 10.5.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.Movie, contentDescription = "海报墙") },
-                            label = { Text("海报墙", fontSize = 11.sp) }
+                            icon = { Icon(Icons.Default.PushPin, contentDescription = "贴图剪贴") },
+                            label = { Text("贴图剪贴", fontSize = 10.5.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.Cloud, contentDescription = "云盘 NAS") },
-                            label = { Text("云盘/NAS", fontSize = 11.sp) }
+                            icon = { Icon(Icons.Default.History, contentDescription = "历史中转") },
+                            label = { Text("历史中转", fontSize = 10.5.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 3,
                             onClick = { selectedTab = 3 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.Bookmark, contentDescription = "设置与 Pro") },
-                            label = { Text("设置/Pro", fontSize = 11.sp) }
+                            icon = { Icon(Icons.Default.PlayArrow, contentDescription = "全能影音") },
+                            label = { Text("全能影音", fontSize = 10.5.sp) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == 4,
+                            onClick = { selectedTab = 4 },
+                            colors = navItemColors,
+                            icon = { Icon(Icons.Default.Settings, contentDescription = "设置 Pro") },
+                            label = { Text("设置/Pro", fontSize = 10.5.sp) }
                         )
                     }
                 }
@@ -869,7 +1137,342 @@ fun PinShotMobileApp(
                 }
 
                 when (selectedTab) {
-                    0 -> PlayerTabScreen(
+                    0 -> StudioLaunchpadTabScreen(
+                        entitlement = entitlement,
+                        isRecordingScreen = isRecordingScreen,
+                        recordingElapsedSec = recordingElapsedSec,
+                        recentHistory = studioHistory,
+                        swatches = swatches,
+                        pinCount = pins.size,
+                        clipboardCount = clipboardEntries.size,
+                        shelfCount = stagingShelf.size,
+                        onRequestScreenCapture = { delayMs ->
+                            pendingCaptureMode = "screenshot"
+                            pendingCaptureDelayMs = delayMs
+                            val mgr = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                        },
+                        onToggleScreenRecord = { withAudio ->
+                            if (isRecordingScreen) {
+                                ScreenCaptureService.stopRecording(appContext)
+                            } else if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.SCREEN_RECORD, entitlement)) {
+                                statusBanner = "高清系统录屏为 Pro 专业版功能"
+                                selectedTab = 4
+                            } else {
+                                pendingCaptureMode = "record"
+                                pendingRecordAudio = withAudio
+                                if (withAudio && ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                                    recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                } else {
+                                    val mgr = appContext.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                    mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                                }
+                            }
+                        },
+                        onPickImageForTool = { tool ->
+                            if (tool == StudioToolSheet.OCR_TRANSLATE && !WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.OFFLINE_OCR, entitlement)) {
+                                statusBanner = "端侧离线识字与智能脱敏为 Pro 专业版功能（手动马赛克与模糊永久免费）"
+                                selectedTab = 4
+                            } else {
+                                pendingSingleImageTarget = tool
+                                studioSingleImagePicker.launch("image/*")
+                            }
+                        },
+                        onOpenMultiImageTool = { tool ->
+                            if (tool == StudioToolSheet.SCROLL_STITCH && !WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.LONG_SCREENSHOT, entitlement)) {
+                                statusBanner = "滚动长图智能拼接为 Pro 专业版功能"
+                                selectedTab = 4
+                            } else if (tool == StudioToolSheet.SOP_BUILDER && !WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.GUIDE_EXPORT, entitlement)) {
+                                statusBanner = "图文 SOP 操作手册导出为 Pro 专业版功能"
+                                selectedTab = 4
+                            } else {
+                                pendingMultiImageTarget = tool
+                                studioMultiImagePicker.launch("image/*")
+                            }
+                        },
+                        onOpenTeleprompter = { activeStudioSheet = StudioToolSheet.TELEPROMPTER },
+                        onOpenVideoToGif = {
+                            if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.SCREEN_RECORD, entitlement)) {
+                                statusBanner = "视频转循环 GIF89a 为 Pro 专业版功能"
+                                selectedTab = 4
+                            } else {
+                                studioVideoForGifPicker.launch("video/*")
+                            }
+                        },
+                        onOpenHistoryItemInEditor = { item, photoMode ->
+                            scope.launch {
+                                val srcPath = item.baseImagePath.ifBlank { item.filePath }
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(srcPath) }
+                                if (bmp != null) {
+                                    studioBitmap = bmp
+                                    studioBaseImagePath = srcPath
+                                    studioInitialAnnotations = AnnotationItem.listFromJson(item.annotationsJson)
+                                    activeStudioSheet = if (photoMode) StudioToolSheet.PHOTO_EDITOR else StudioToolSheet.ANNOTATE
+                                } else {
+                                    statusBanner = "无法打开该历史作品文件"
+                                }
+                            }
+                        },
+                        onCopyText = { label, text ->
+                            copyTextToClipboard(context, label, text)
+                            statusBanner = "已复制 $label"
+                        },
+                        onClearSwatches = {
+                            swatches = emptyList()
+                            studioRepo.saveSwatches(emptyList())
+                            statusBanner = "已清空取色板"
+                        },
+                        onJumpTab = { selectedTab = it }
+                    )
+
+                    1 -> PinsAndClipboardTabScreen(
+                        entitlement = entitlement,
+                        pins = pins,
+                        pinGroups = pinGroups,
+                        clipboardEntries = clipboardEntries,
+                        pasteQueue = pasteQueue,
+                        pasteQueueLifo = pasteQueueLifo,
+                        cloudConfig = cloudUploadConfig,
+                        onCreatePinFromClipboard = {
+                            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val raw = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()?.trim().orEmpty()
+                            if (raw.isBlank()) {
+                                statusBanner = "系统剪贴板暂无文字内容，可先复制文本或点「+ 文字贴图」"
+                            } else {
+                                addPinCard(PinCardItem("pin_${UUID.randomUUID().toString().take(8)}", raw.take(18), isTextCard = true, cardText = raw))
+                            }
+                        },
+                        onCreateTextPin = { title, body ->
+                            addPinCard(PinCardItem("pin_${UUID.randomUUID().toString().take(8)}", title, isTextCard = true, cardText = body))
+                        },
+                        onUpdatePin = { updated ->
+                            val next = pins.map { if (it.id == updated.id) updated else it }
+                            pins = next
+                            studioRepo.savePins(next)
+                        },
+                        onDeletePin = { id ->
+                            val next = pins.filterNot { it.id == id }
+                            pins = next
+                            studioRepo.savePins(next)
+                        },
+                        onCreateGroup = { name ->
+                            val g = PinGroupItem("grp_${UUID.randomUUID().toString().take(6)}", name, true)
+                            val next = pinGroups + g
+                            pinGroups = next
+                            studioRepo.savePinGroups(next)
+                            statusBanner = "已新建贴图分组「$name」"
+                        },
+                        onToggleGroupVisible = { gid ->
+                            val next = pinGroups.map { if (it.id == gid) it.copy(visible = !it.visible) else it }
+                            pinGroups = next
+                            studioRepo.savePinGroups(next)
+                        },
+                        onReAnnotatePin = { pin ->
+                            scope.launch {
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(pin.imagePath) }
+                                if (bmp != null) {
+                                    studioBitmap = bmp; studioBaseImagePath = pin.imagePath; studioInitialAnnotations = emptyList()
+                                    activeStudioSheet = StudioToolSheet.ANNOTATE
+                                }
+                            }
+                        },
+                        onOcrPin = { pin ->
+                            if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.OFFLINE_OCR, entitlement)) {
+                                statusBanner = "贴图离线识字为 Pro 专业版功能"; selectedTab = 4
+                            } else {
+                                scope.launch {
+                                    val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(pin.imagePath) }
+                                    if (bmp != null) { studioBitmap = bmp; activeStudioSheet = StudioToolSheet.OCR_TRANSLATE }
+                                }
+                            }
+                        },
+                        onQrPin = { pin ->
+                            scope.launch {
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(pin.imagePath) }
+                                if (bmp != null) { studioBitmap = bmp; activeStudioSheet = StudioToolSheet.QR_SCANNER }
+                            }
+                        },
+                        onAddManualSnippet = { raw ->
+                            val expanded = ClipboardStudioEngine.expandSnippetVariables(raw)
+                            val entry = ClipboardStudioEngine.createTextEntry(expanded, studioPrefs.clipboardAutoBurnSec).copy(pinned = true)
+                            val next = listOf(entry) + clipboardEntries
+                            clipboardEntries = next
+                            studioRepo.saveClipboardEntries(next)
+                            statusBanner = "已保存常用片段并展开变量"
+                        },
+                        onSyncSystemClipboard = { captureSystemClipboardText(silent = false) },
+                        onCopyClipboardEntry = { e ->
+                            copyTextToClipboard(context, "PinShot 剪贴板", e.textContent)
+                            statusBanner = "已复制到系统剪贴板"
+                        },
+                        onTransformAndCopy = { e, mode ->
+                            ClipboardStudioEngine.transformText(e.textContent, mode)
+                                .onSuccess { res ->
+                                    copyTextToClipboard(context, mode.label, res)
+                                    statusBanner = "已完成「${mode.label}」并复制到剪贴板"
+                                }
+                                .onFailure { err -> statusBanner = "转换失败：${err.message}" }
+                        },
+                        onToggleClipboardPinned = { id ->
+                            val next = clipboardEntries.map { if (it.id == id) it.copy(pinned = !it.pinned) else it }
+                                .sortedByDescending { it.pinned }
+                            clipboardEntries = next
+                            studioRepo.saveClipboardEntries(next)
+                        },
+                        onDeleteClipboardEntry = { id ->
+                            val next = clipboardEntries.filterNot { it.id == id }
+                            clipboardEntries = next
+                            studioRepo.saveClipboardEntries(next)
+                        },
+                        onClearClipboard = {
+                            clipboardEntries = emptyList()
+                            studioRepo.saveClipboardEntries(emptyList())
+                            statusBanner = "已清空剪贴板历史"
+                        },
+                        onEnqueueClipboard = { e ->
+                            pasteQueue = pasteQueue + e
+                            statusBanner = "已加入粘贴队列（当前 ${pasteQueue.size} 条）"
+                        },
+                        onPopPasteQueue = {
+                            if (pasteQueue.isNotEmpty()) {
+                                val popped = if (pasteQueueLifo) pasteQueue.last() else pasteQueue.first()
+                                pasteQueue = if (pasteQueueLifo) pasteQueue.dropLast(1) else pasteQueue.drop(1)
+                                copyTextToClipboard(context, "粘贴队列", popped.textContent)
+                                statusBanner = "已弹出下一条到剪贴板（剩余 ${pasteQueue.size} 条）"
+                            }
+                        },
+                        onToggleQueueLifo = { pasteQueueLifo = !pasteQueueLifo },
+                        onClearPasteQueue = { pasteQueue = emptyList() },
+                        onMergeCopySelected = { items ->
+                            val merged = items.joinToString("\n") { it.textContent }
+                            copyTextToClipboard(context, "合并文本", merged)
+                            statusBanner = "已合并复制 ${items.size} 条剪贴板内容"
+                        },
+                        onMergedPulledEntries = { pulled ->
+                            val existingHashes = clipboardEntries.map { it.contentHash }.toSet()
+                            val added = pulled.filterNot { it.contentHash in existingHashes }
+                            val next = (added + clipboardEntries).take(studioPrefs.clipboardMaxItems)
+                            clipboardEntries = next
+                            studioRepo.saveClipboardEntries(next)
+                        },
+                        onOpenTeleprompter = { activeStudioSheet = StudioToolSheet.TELEPROMPTER },
+                        onRequirePro = { msg -> statusBanner = msg; selectedTab = 4 },
+                        onNotify = { statusBanner = it }
+                    )
+
+                    2 -> HistoryAndShelfTabScreen(
+                        entitlement = entitlement,
+                        history = studioHistory,
+                        stagingShelf = stagingShelf,
+                        onReEditHistory = { item ->
+                            scope.launch {
+                                val srcPath = item.baseImagePath.ifBlank { item.filePath }
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(srcPath) }
+                                if (bmp != null) {
+                                    studioBitmap = bmp; studioBaseImagePath = srcPath
+                                    studioInitialAnnotations = AnnotationItem.listFromJson(item.annotationsJson)
+                                    activeStudioSheet = StudioToolSheet.ANNOTATE
+                                }
+                            }
+                        },
+                        onOpenPhotoEditorHistory = { item ->
+                            scope.launch {
+                                val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(item.filePath) }
+                                if (bmp != null) { studioBitmap = bmp; activeStudioSheet = StudioToolSheet.PHOTO_EDITOR }
+                            }
+                        },
+                        onToggleStarred = { id ->
+                            val next = studioHistory.map { if (it.id == id) it.copy(starred = !it.starred) else it }
+                            studioHistory = next; studioRepo.saveHistory(next)
+                        },
+                        onRenameHistory = { id, newTitle ->
+                            val next = studioHistory.map { if (it.id == id) it.copy(title = newTitle) else it }
+                            studioHistory = next; studioRepo.saveHistory(next)
+                        },
+                        onDeleteHistoryBatch = { ids ->
+                            val next = studioHistory.filterNot { it.id in ids }
+                            studioHistory = next; studioRepo.saveHistory(next)
+                            statusBanner = "已删除 ${ids.size} 条历史记录"
+                        },
+                        onPinHistoryItem = { item ->
+                            addPinCard(PinCardItem("pin_${UUID.randomUUID().toString().take(8)}", item.title, imagePath = item.filePath))
+                        },
+                        onAddToShelf = { item ->
+                            val s = StagingShelfItem("sh_${UUID.randomUUID().toString().take(8)}", if (item.kind == HistoryItemKind.VIDEO) "video" else "image", item.title, item.ocrText.take(40), item.filePath, "", item.id)
+                            val next = listOf(s) + stagingShelf.filterNot { it.historyId == item.id }
+                            stagingShelf = next; studioRepo.saveStagingShelf(next)
+                            statusBanner = "已加入跨模块中转暂存篮"
+                        },
+                        onRemoveShelfItem = { id ->
+                            val next = stagingShelf.filterNot { it.id == id }
+                            stagingShelf = next; studioRepo.saveStagingShelf(next)
+                        },
+                        onClearShelf = {
+                            stagingShelf = emptyList(); studioRepo.saveStagingShelf(emptyList())
+                        },
+                        onBatchIndexOcr = {
+                            scope.launch {
+                                statusBanner = "正在离线批量为未索引图片建立图内文字索引…"
+                                var indexed = 0
+                                val updated = studioHistory.map { h ->
+                                    if (h.ocrText.isBlank() && indexed < 12 && h.kind in setOf(HistoryItemKind.SCREENSHOT, HistoryItemKind.ANNOTATED, HistoryItemKind.PHOTO_EDIT, HistoryItemKind.STITCH)) {
+                                        val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromFile(h.filePath, 1600) }
+                                        if (bmp != null) {
+                                            val txt = StudioBitmapEngine.recognizeOcrOffline(bmp).getOrNull()?.fullText.orEmpty()
+                                            bmp.recycle()
+                                            if (txt.isNotBlank()) { indexed++; return@map h.copy(ocrText = txt) }
+                                        }
+                                    }
+                                    h
+                                }
+                                studioHistory = updated; studioRepo.saveHistory(updated)
+                                statusBanner = "离线索引完成：新增 $indexed 张可搜索图内文字"
+                            }
+                        },
+                        onOpenBatchTool = { sheet, files ->
+                            studioMultiFiles = files
+                            activeStudioSheet = sheet
+                        },
+                        onUploadHistoryItem = { item ->
+                            if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.CLOUD_UPLOAD, entitlement)) {
+                                statusBanner = "个人图床上传为 Pro 专业版功能"; selectedTab = 4
+                            } else {
+                                scope.launch {
+                                    val f = File(item.filePath)
+                                    if (!f.isFile) { statusBanner = "源文件不存在"; return@launch }
+                                    statusBanner = "正在上传「${item.title}」到个人图床…"
+                                    val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+                                    CloudUploadAndTranslateClient.uploadImageBytes(cloudUploadConfig, bytes, f.name, "image/png", item.title)
+                                        .onSuccess { res ->
+                                            copyTextToClipboard(context, "图床链接", res.formattedLink)
+                                            val next = studioHistory.map { if (it.id == item.id) it.copy(uploadedUrl = res.url) else it }
+                                            studioHistory = next; studioRepo.saveHistory(next)
+                                            statusBanner = "上传成功并已复制链接：${res.formattedLink}"
+                                        }
+                                        .onFailure { err -> statusBanner = "上传失败：${err.message}" }
+                                }
+                            }
+                        },
+                        onRequirePro = { msg -> statusBanner = msg; selectedTab = 4 }
+                    )
+
+                    3 -> Column(modifier = Modifier.fillMaxSize()) {
+                        if (!isInPipMode) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(PinShotColors.NavBar)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                StudioChipButton("影院播放", selected = mediaSubTab == 0) { mediaSubTab = 0 }
+                                StudioChipButton("海报墙 (${posters.size})", selected = mediaSubTab == 1) { mediaSubTab = 1 }
+                                StudioChipButton("云盘 / NAS (${sources.size})", selected = mediaSubTab == 2) { mediaSubTab = 2 }
+                            }
+                        }
+                        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                            when (mediaSubTab) {
+                                0 -> PlayerTabScreen(
                         playerController = playerController,
                         activeItem = activeItem,
                         queueItems = posters,
@@ -923,7 +1526,7 @@ fun PinShotMobileApp(
                         onRunWhisper = {
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
                                 statusBanner = "离线 AI 双语字幕为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             } else {
                                 val item = activeItem
                                 if (item == null) {
@@ -949,7 +1552,7 @@ fun PinShotMobileApp(
                         onTranslateSubtitles = {
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
                                 statusBanner = "AI 双语翻译为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             } else if (subtitles.isEmpty()) {
                                 statusBanner = "当前尚未加载字幕"
                             } else {
@@ -975,7 +1578,7 @@ fun PinShotMobileApp(
                         onSaveVocabCard = { card ->
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.AI_SUBTITLE_STUDY, entitlement)) {
                                 statusBanner = "精听生词本为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             } else {
                                 val next = listOf(card) + vocabCards.filterNot { it.lemma.equals(card.lemma, ignoreCase = true) }
                                 vocabCards = next
@@ -985,19 +1588,19 @@ fun PinShotMobileApp(
                         },
                         onRequirePro = { msg ->
                             statusBanner = msg
-                            selectedTab = 3
+                            selectedTab = 4
                         }
                     )
 
-                    1 -> PosterWallTabScreen(
+                                1 -> PosterWallTabScreen(
                         posters = posters,
                         onPlay = { openMedia(it) },
                         onScanLocalDevice = { requestPermissionsAndScanLocalMedia() },
                         onPickLocalMedia = { mediaPicker.launch(arrayOf("video/*", "audio/*", "*/*")) },
-                        onOpenSources = { selectedTab = 2 }
+                        onOpenSources = { mediaSubTab = 2 }
                     )
 
-                    2 -> MediaSourcesTabScreen(
+                                else -> MediaSourcesTabScreen(
                         sources = sources,
                         entitlement = entitlement,
                         onSaveSource = { cfg ->
@@ -1005,7 +1608,7 @@ fun PinShotMobileApp(
                                 cfg.kind != MediaSourceKind.LOCAL_DEVICE
                             ) {
                                 statusBanner = "云盘 / NAS 刮削海报墙为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             } else {
                                 val next = sources + cfg
                                 sources = next
@@ -1025,7 +1628,7 @@ fun PinShotMobileApp(
                         onScrapeSource = { cfg ->
                             if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.MEDIA_POSTER_WALL, entitlement)) {
                                 statusBanner = "请升级 Pro 解锁云盘 / NAS 刮削海报墙"
-                                selectedTab = 3
+                                selectedTab = 4
                             } else {
                                 scope.launch {
                                     statusBanner = "正在连接 ${cfg.name} 刮削海报与外挂字幕..."
@@ -1035,7 +1638,7 @@ fun PinShotMobileApp(
                                         sources = updatedSources
                                         persistSources(prefs, secretStore, updatedSources)
                                         statusBanner = "刮削完成：共发现 ${discovered.size} 部片源"
-                                        selectedTab = 1
+                                        mediaSubTab = 1
                                     }.onFailure { err ->
                                         statusBanner = "刮削失败：${err.message}"
                                     }
@@ -1043,10 +1646,15 @@ fun PinShotMobileApp(
                             }
                         }
                     )
+                            }
+                        }
+                    }
 
-                    3 -> StudySettingsAndProTabScreen(
+                    4 -> StudySettingsAndProTabScreen(
                         entitlement = entitlement,
                         playerPrefs = playerPrefs,
+                        studioPrefs = studioPrefs,
+                        cloudConfig = cloudUploadConfig,
                         storeOffers = storeOffers,
                         vocabCards = vocabCards,
                         whisperBridgeUrl = whisperBridgeUrl,
@@ -1056,6 +1664,26 @@ fun PinShotMobileApp(
                         installedWhisperModels = installedWhisperModels,
                         modelDownloadPct = modelDownloadPct,
                         onUpdatePrefs = { updatePrefs(it) },
+                        onUpdateStudioPrefs = { next ->
+                            studioPrefs = next
+                            studioRepo.saveStudioPrefs(next)
+                        },
+                        onSaveCloudConfig = { next ->
+                            cloudUploadConfig = next
+                            studioRepo.saveCloudUploadConfig(next)
+                        },
+                        onExportBackup = { studioRepo.exportBackupJson(studioPrefs, swatches, pinGroups) },
+                        onImportBackup = { json ->
+                            studioRepo.importBackupJson(json).also {
+                                if (it.isSuccess) {
+                                    studioPrefs = studioRepo.loadStudioPrefs()
+                                    swatches = studioRepo.loadSwatches()
+                                    pinGroups = studioRepo.loadPinGroups()
+                                }
+                            }
+                        },
+                        onCopyText = { lbl, txt -> copyTextToClipboard(context, lbl, txt) },
+                        onNotify = { statusBanner = it },
                         onPurchaseStoreProduct = { productId ->
                             if (activity != null && billingManager != null) {
                                 billingManager.launchPurchase(activity, productId) { err ->
@@ -1170,16 +1798,176 @@ fun PinShotMobileApp(
                             sleepTimerDeadlineMs = 0L
                             sleepRemainingSec = 0
                             telemetryOptOut = false
+                            studioHistory = emptyList()
+                            stagingShelf = emptyList()
+                            pins = emptyList()
+                            pinGroups = listOf(PinGroupItem("default", "默认分组", true))
+                            clipboardEntries = emptyList()
+                            pasteQueue = emptyList()
+                            swatches = emptyList()
+                            cloudUploadConfig = CloudUploadConfig()
+                            studioPrefs = StudioAppPreferences()
                             entitlement = WhisperAndEntitlementCore.loadEntitlement(prefs, secretStore)
                             scope.launch(Dispatchers.IO) {
+                                studioRepo.clearStudioFiles()
                                 runCatching { File(appContext.filesDir, "whisper-models").deleteRecursively() }
                                 runCatching { File(appContext.filesDir, "subtitle-fonts").deleteRecursively() }
                             }
-                            statusBanner = "已安全清除本机全部缓存、加密凭据、离线模型与学习数据"
+                            statusBanner = "已安全清除本机全部缓存、加密凭据、历史作品、离线模型与学习数据"
                         }
                     )
                 }
             }
+        }
+
+        // Full-Screen Studio Modals (Annotation, Photo Editor, OCR/Translate, Color Picker, QR, Stitch/PDF/SOP/Compare/GIF/Teleprompter)
+        val bmpForSheet = studioBitmap
+        when (activeStudioSheet) {
+            StudioToolSheet.ANNOTATE -> if (bmpForSheet != null) {
+                AnnotationStudioDialog(
+                    baseBitmap = bmpForSheet,
+                    initialAnnotations = studioInitialAnnotations,
+                    entitlement = entitlement,
+                    studioPrefs = studioPrefs,
+                    cloudConfig = cloudUploadConfig,
+                    repository = studioRepo,
+                    onSaveResult = { rendered, anns, kind, title, uploadedUrl ->
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                studioRepo.writeBitmapFile(rendered, "ann", studioPrefs.exportFormat, studioPrefs.jpegQuality)
+                            }
+                            studioPrefs = studioPrefs.copy(filenameSeq = studioPrefs.filenameSeq + 1)
+                            studioRepo.saveStudioPrefs(studioPrefs)
+                            addHistoryRecord(
+                                HistoryRecordItem(
+                                    id = "h_${UUID.randomUUID().toString().take(8)}",
+                                    kind = kind,
+                                    title = title,
+                                    filePath = saved.absolutePath,
+                                    baseImagePath = studioBaseImagePath.ifBlank { saved.absolutePath },
+                                    annotationsJson = AnnotationItem.listToJson(anns),
+                                    width = rendered.width,
+                                    height = rendered.height,
+                                    fileSizeBytes = saved.length(),
+                                    uploadedUrl = uploadedUrl
+                                )
+                            )
+                            if (uploadedUrl.isNotBlank()) {
+                                copyTextToClipboard(context, "图床链接", uploadedUrl)
+                            }
+                            statusBanner = "已保存标注作品「$title」（支持无损二次编辑）"
+                        }
+                    },
+                    onPinResult = { rendered, title ->
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(rendered, "pin") }
+                            addPinCard(PinCardItem("pin_${UUID.randomUUID().toString().take(8)}", title, imagePath = saved.absolutePath))
+                        }
+                    },
+                    onOpenPhotoEditor = { bmp ->
+                        studioBitmap = bmp
+                        activeStudioSheet = StudioToolSheet.PHOTO_EDITOR
+                    },
+                    onOpenOcr = { bmp ->
+                        if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.OFFLINE_OCR, entitlement)) {
+                            statusBanner = "端侧离线识字为 Pro 专业版功能"; selectedTab = 4
+                        } else {
+                            studioBitmap = bmp
+                            activeStudioSheet = StudioToolSheet.OCR_TRANSLATE
+                        }
+                    },
+                    onRequirePro = { msg -> statusBanner = msg; activeStudioSheet = StudioToolSheet.NONE; selectedTab = 4 },
+                    onNotify = { statusBanner = it },
+                    onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+                )
+            }
+            StudioToolSheet.PHOTO_EDITOR -> if (bmpForSheet != null) {
+                PhotoEditorStudioDialog(
+                    sourceBitmap = bmpForSheet,
+                    studioPrefs = studioPrefs,
+                    onSavePhoto = { finalBmp, fmt, quality ->
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(finalBmp, "photo", fmt, quality) }
+                            val bytes = withContext(Dispatchers.Default) { StudioBitmapEngine.encodeBitmapBytes(finalBmp, fmt, quality) }
+                            val name = "${FilenameTemplateEngine.formatExportFileName(studioPrefs.filenameTemplate, "Photo", seq = studioPrefs.filenameSeq)}.${fmt.ext}"
+                            StudioBitmapEngine.saveImageToGallery(context, bytes, name, fmt.mime)
+                            studioPrefs = studioPrefs.copy(filenameSeq = studioPrefs.filenameSeq + 1)
+                            studioRepo.saveStudioPrefs(studioPrefs)
+                            addHistoryRecord(
+                                HistoryRecordItem(
+                                    id = "h_${UUID.randomUUID().toString().take(8)}",
+                                    kind = HistoryItemKind.PHOTO_EDIT,
+                                    title = name,
+                                    filePath = saved.absolutePath,
+                                    width = finalBmp.width,
+                                    height = finalBmp.height,
+                                    fileSizeBytes = saved.length()
+                                )
+                            )
+                            statusBanner = "照片精修完成并已存至相册：$name"
+                        }
+                    },
+                    onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+                )
+            }
+            StudioToolSheet.OCR_TRANSLATE -> if (bmpForSheet != null) {
+                OcrAndTranslateStudioDialog(
+                    bitmap = bmpForSheet,
+                    translateEndpoint = translateEndpoint,
+                    translateApiKey = translateApiKey,
+                    translateModel = translateModel,
+                    onCopyText = { lbl, txt -> copyTextToClipboard(context, lbl, txt); statusBanner = "已复制 $lbl" },
+                    onOpenAnnotatedWithRedactions = { bmp, redactions ->
+                        studioBitmap = bmp
+                        studioInitialAnnotations = redactions
+                        activeStudioSheet = StudioToolSheet.ANNOTATE
+                    },
+                    onSaveOcrToClipboard = { txt ->
+                        val entry = ClipboardStudioEngine.createTextEntry(txt, studioPrefs.clipboardAutoBurnSec)
+                        val next = (listOf(entry) + clipboardEntries).take(studioPrefs.clipboardMaxItems)
+                        clipboardEntries = next; studioRepo.saveClipboardEntries(next)
+                    },
+                    onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+                )
+            }
+            StudioToolSheet.COLOR_PICKER -> if (bmpForSheet != null) {
+                ColorPickerStudioDialog(
+                    bitmap = bmpForSheet,
+                    onSaveSwatch = { sw ->
+                        val next = (listOf(sw) + swatches.filterNot { it.hex == sw.hex }).take(64)
+                        swatches = next; studioRepo.saveSwatches(next)
+                        statusBanner = "已将 ${sw.hex} 加入色板"
+                    },
+                    onCopyText = { lbl, txt -> copyTextToClipboard(context, lbl, txt); statusBanner = "已复制 $lbl：$txt" },
+                    onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+                )
+            }
+            StudioToolSheet.QR_SCANNER -> if (bmpForSheet != null) {
+                QrScannerStudioDialog(
+                    bitmap = bmpForSheet,
+                    onCopyText = { lbl, txt -> copyTextToClipboard(context, lbl, txt); statusBanner = "已复制 $lbl" },
+                    onOpenUrl = { url -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+                    onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+                )
+            }
+            StudioToolSheet.MULTI_STITCH,
+            StudioToolSheet.SCROLL_STITCH,
+            StudioToolSheet.PDF_EXPORT,
+            StudioToolSheet.SOP_BUILDER,
+            StudioToolSheet.SPLIT_COMPARE,
+            StudioToolSheet.VIDEO_TO_GIF,
+            StudioToolSheet.TELEPROMPTER -> MultiToolStudioDialog(
+                sheet = activeStudioSheet,
+                selectedFiles = studioMultiFiles,
+                selectedVideoUri = studioVideoUri,
+                studioPrefs = studioPrefs,
+                repository = studioRepo,
+                onSaveHistoryRecord = { addHistoryRecord(it) },
+                onCopyText = { lbl, txt -> copyTextToClipboard(context, lbl, txt) },
+                onNotify = { statusBanner = it },
+                onDismiss = { activeStudioSheet = StudioToolSheet.NONE }
+            )
+            StudioToolSheet.NONE -> {}
         }
     }
 }
@@ -2514,6 +3302,8 @@ private fun MediaSourcesTabScreen(
 private fun StudySettingsAndProTabScreen(
     entitlement: EntitlementSnapshot,
     playerPrefs: MobilePlayerPreferences,
+    studioPrefs: StudioAppPreferences,
+    cloudConfig: CloudUploadConfig,
     storeOffers: List<StoreProductOffer>,
     vocabCards: List<VocabCardItem>,
     whisperBridgeUrl: String,
@@ -2523,6 +3313,12 @@ private fun StudySettingsAndProTabScreen(
     installedWhisperModels: Set<String>,
     modelDownloadPct: Pair<String, Int>?,
     onUpdatePrefs: (MobilePlayerPreferences) -> Unit,
+    onUpdateStudioPrefs: (StudioAppPreferences) -> Unit,
+    onSaveCloudConfig: (CloudUploadConfig) -> Unit,
+    onExportBackup: () -> String,
+    onImportBackup: (String) -> Result<String>,
+    onCopyText: (String, String) -> Unit,
+    onNotify: (String) -> Unit,
     onPurchaseStoreProduct: (String) -> Unit,
     onRestorePurchases: () -> Unit,
     onSaveAiConfig: (String, String, String, String) -> Unit,
@@ -2652,6 +3448,18 @@ private fun StudySettingsAndProTabScreen(
                 }
             }
         }
+
+        // 1b. Studio Desktop-Parity Settings: Unified Tier Matrix, Export/Naming, BYO Cloud Host, Backup & Offline Legal Reader
+        StudioSettingsExtensionCards(
+            studioPrefs = studioPrefs,
+            cloudConfig = cloudConfig,
+            onUpdateStudioPrefs = onUpdateStudioPrefs,
+            onSaveCloudConfig = onSaveCloudConfig,
+            onExportBackup = onExportBackup,
+            onImportBackup = onImportBackup,
+            onCopyText = onCopyText,
+            onNotify = onNotify
+        )
 
         // 2. Comprehensive Playback & Touch Gesture Settings (PotPlayer / Infuse / Poweramp style)
         Card(
@@ -3103,7 +3911,15 @@ private data class StartupAppData(
     val translateEndpoint: String,
     val translateApiKey: String,
     val translateModel: String,
-    val installedModels: Set<String>
+    val installedModels: Set<String>,
+    val studioHistory: List<HistoryRecordItem>,
+    val stagingShelf: List<StagingShelfItem>,
+    val pins: List<PinCardItem>,
+    val pinGroups: List<PinGroupItem>,
+    val clipboardEntries: List<ClipboardEntryItem>,
+    val swatches: List<ColorSwatchItem>,
+    val cloudUploadConfig: CloudUploadConfig,
+    val studioPrefs: StudioAppPreferences
 )
 
 private fun loadSavedVocab(prefs: android.content.SharedPreferences): List<VocabCardItem> {

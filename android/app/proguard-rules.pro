@@ -21,3 +21,10 @@
 -dontwarn javax.naming.**
 -dontwarn javax.xml.**
 -dontwarn java.lang.management.**
+
+# Keep ML Kit on-device Chinese OCR & ZXing offline QR/barcode decoders
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.mlkit.vision.text.chinese.** { *; }
+-keep class com.google.zxing.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**

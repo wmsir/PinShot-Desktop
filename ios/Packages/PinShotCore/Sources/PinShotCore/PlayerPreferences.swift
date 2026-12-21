@@ -77,12 +77,20 @@ public enum AudioEqPreset: String, Codable, CaseIterable, Sendable {
 
 public enum ProFeatureKey: String, Codable, Sendable {
     case universalMediaPlayback = "universal_media_playback"
+    case basicCaptureAnnotate = "basic_capture_annotate"
+    case unlimitedPin = "unlimited_pin"
+    case longScreenshot = "long_screenshot"
+    case advancedAnnotation = "advanced_annotation"
+    case offlineOcr = "offline_ocr"
+    case screenRecord = "screen_record"
+    case cloudUpload = "cloud_upload"
+    case guideExport = "guide_export"
     case aiSubtitleStudy = "ai_subtitle_study"
     case mediaPosterWall = "media_poster_wall"
     case proVideoEnhance = "pro_video_enhance"
 
     public var requiresPro: Bool {
-        self != .universalMediaPlayback
+        self != .universalMediaPlayback && self != .basicCaptureAnnotate
     }
 }
 

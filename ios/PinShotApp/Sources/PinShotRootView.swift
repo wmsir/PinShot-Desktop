@@ -57,9 +57,11 @@ struct PinShotRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var storeKit: StoreKitManager
     @EnvironmentObject private var player: DualEnginePlayerController
+    @EnvironmentObject private var studio: StudioStore
     @AppStorage(FwptTelemetryService.optOutKey) private var telemetryOptOut: Bool = false
 
     @State private var selectedTab: Int = 0
+    @State private var mediaSubTab: Int = 0
     @State private var posterFilter: String = "ALL"
     @State private var prefs: PlayerPreferences = Self.loadPrefs()
     @State private var posters: [MediaPosterItem] = []
@@ -107,59 +109,71 @@ struct PinShotRootView: View {
     @State private var srcSecret: String = ""
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !bannerMessage.isEmpty {
-                HStack(spacing: 8) {
-                    Text(bannerMessage)
-                        .font(.caption)
-                        .foregroundStyle(PinShotTheme.brandText)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        bannerDismissTask?.cancel()
-                        bannerMessage = ""
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
+        ZStack {
+            VStack(spacing: 0) {
+                if !bannerMessage.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(bannerMessage)
+                            .font(.caption)
                             .foregroundStyle(PinShotTheme.brandText)
-                            .frame(width: 26, height: 26)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            bannerDismissTask?.cancel()
+                            bannerMessage = ""
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(PinShotTheme.brandText)
+                                .frame(width: 26, height: 26)
+                        }
+                        .accessibilityLabel("关闭提示")
                     }
-                    .accessibilityLabel("关闭提示")
+                    .padding(.leading, 12)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 6)
+                    .background(PinShotTheme.brandSoft)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(PinShotTheme.brandRing, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(PinShotTheme.canvas)
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 6)
-                .padding(.vertical, 6)
-                .background(PinShotTheme.brandSoft)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(PinShotTheme.brandRing, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(PinShotTheme.canvas)
+
+                TabView(selection: $selectedTab) {
+                    StudioLaunchpadView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
+                        .tabItem { Label("工作台", systemImage: "camera.viewfinder") }
+                        .tag(0)
+
+                    PinsAndClipboardView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
+                        .tabItem { Label("贴图剪贴", systemImage: "pin.fill") }
+                        .tag(1)
+
+                    HistoryAndShelfView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
+                        .tabItem { Label("历史中转", systemImage: "photo.stack.fill") }
+                        .tag(2)
+
+                    mediaHubTab
+                        .tabItem { Label("全能影音", systemImage: "play.rectangle.fill") }
+                        .tag(3)
+
+                    settingsAndProTab
+                        .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
+                        .tag(4)
+                }
+                .tint(PinShotTheme.brandPrimary)
             }
+            .background(PinShotTheme.canvas)
 
-            TabView(selection: $selectedTab) {
-                playerTab
-                    .tabItem { Label("影院播放", systemImage: "play.rectangle.fill") }
-                    .tag(0)
-
-                posterWallTab
-                    .tabItem { Label("海报墙", systemImage: "film.stack.fill") }
-                    .tag(1)
-
-                sourcesTab
-                    .tabItem { Label("云盘/NAS", systemImage: "externaldrive.connected.to.line.below.fill") }
-                    .tag(2)
-
-                settingsAndProTab
-                    .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
-                    .tag(3)
+            if let fp = studio.floatingPin {
+                FloatingPinOverlayHUD(pin: fp) {
+                    studio.floatingPin = nil
+                }
             }
-            .tint(PinShotTheme.brandPrimary)
         }
-        .background(PinShotTheme.canvas)
         .onAppear {
             player.onTrackEnded = { handleTrackEnded() }
             player.onRemoteNext = { playAdjacent(1) }
@@ -190,7 +204,7 @@ struct PinShotRootView: View {
             }
         }
         .onOpenURL { url in
-            openLocalMediaURL(url)
+            handleIncomingURL(url)
         }
         .fileImporter(
             isPresented: $showMediaImporter,
@@ -231,11 +245,38 @@ struct PinShotRootView: View {
                 clearAllLocalData()
             }
         } message: {
-            Text("此操作将永久删除已保存的云盘/NAS 凭据、海报墙索引、续播进度、生词本及播放偏好设置，且无法撤销。")
+            Text("此操作将永久删除已保存的历史作品、贴图与剪贴板记录、图床与云盘/NAS 凭据、海报墙索引、续播进度、生词本及偏好设置，且无法撤销。")
         }
     }
 
-    // MARK: - Tab 1: Cinema Player with Touch Gestures & iPad Keyboard Shortcuts
+    // MARK: - Tab 3: Unified Media Hub (Cinema Player + Poster Wall + Cloud/NAS)
+
+    private var mediaHubTab: some View {
+        VStack(spacing: 0) {
+            if !screenLocked || mediaSubTab != 0 {
+                Picker("全能影音", selection: $mediaSubTab) {
+                    Text("影院播放").tag(0)
+                    Text("海报墙").tag(1)
+                    Text("云盘/NAS").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(PinShotTheme.canvas)
+            }
+
+            if mediaSubTab == 0 {
+                playerTab
+            } else if mediaSubTab == 1 {
+                posterWallTab
+            } else {
+                sourcesTab
+            }
+        }
+        .background(PinShotTheme.canvas)
+    }
+
+    // MARK: - Media SubTab 0: Cinema Player with Touch Gestures & iPad Keyboard Shortcuts
 
     private var playerTab: some View {
         VStack(spacing: 0) {
@@ -303,7 +344,7 @@ struct PinShotRootView: View {
                             HStack(spacing: 10) {
                                 Button("打开本地视频 / 音频") { showMediaImporter = true }
                                     .buttonStyle(.borderedProminent)
-                                Button("海报墙") { selectedTab = 1 }
+                                Button("海报墙") { selectedTab = 3; mediaSubTab = 1 }
                                     .buttonStyle(.bordered)
                             }
                         }
@@ -536,38 +577,38 @@ struct PinShotRootView: View {
         .background(
             ZStack {
                 Group {
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut("k", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs - Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.leftArrow, modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs + Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.rightArrow, modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs - 30_000) }.keyboardShortcut("j", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.seek(toMs: player.currentMs + 30_000) }.keyboardShortcut("l", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.stepFrame(delta: -1) }.keyboardShortcut(",", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.stepFrame(delta: 1) }.keyboardShortcut(".", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.togglePlayPause() }.keyboardShortcut("k", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.seek(toMs: player.currentMs - Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.leftArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.seek(toMs: player.currentMs + Int64(prefs.doubleTapSeekSec * 1000)) }.keyboardShortcut(.rightArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.seek(toMs: player.currentMs - 30_000) }.keyboardShortcut("j", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.seek(toMs: player.currentMs + 30_000) }.keyboardShortcut("l", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; _ = player.stepFrame(delta: -1) }.keyboardShortcut(",", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; _ = player.stepFrame(delta: 1) }.keyboardShortcut(".", modifiers: [])
                 }
                 Group {
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(1.0) }.keyboardShortcut("z", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("x", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("[", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("c", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("]", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent + 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.upArrow, modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent - 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.downArrow, modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; player.setVolumePercent(player.volumePercent > 0 ? 0 : 100, maxPct: prefs.maxVolumePercent) }.keyboardShortcut("m", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setSpeed(1.0) }.keyboardShortcut("z", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("x", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setSpeed(player.playbackSpeed - 0.1) }.keyboardShortcut("[", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("c", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setSpeed(player.playbackSpeed + 0.1) }.keyboardShortcut("]", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setVolumePercent(player.volumePercent + 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setVolumePercent(player.volumePercent - 5, maxPct: prefs.maxVolumePercent) }.keyboardShortcut(.downArrow, modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; player.setVolumePercent(player.volumePercent > 0 ? 0 : 100, maxPct: prefs.maxVolumePercent) }.keyboardShortcut("m", modifiers: [])
                 }
                 Group {
                     Button("") {
-                        guard !screenLocked, selectedTab == 0 else { return }
+                        guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }
                         subtitleMode = subtitleMode == "bilingual" ? "primary" : subtitleMode == "primary" ? "secondary" : subtitleMode == "secondary" ? "off" : "bilingual"
                         flashHud("字幕模式：\(subtitleMode)")
                     }.keyboardShortcut("s", modifiers: [])
                     Button("") {
-                        guard !screenLocked, selectedTab == 0 else { return }
+                        guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }
                         abStartMs = player.currentMs
                         flashHud("已设 A 点")
                     }.keyboardShortcut("a", modifiers: [])
                     Button("") {
-                        guard !screenLocked, selectedTab == 0 else { return }
+                        guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }
                         if abEnabled {
                             abEnabled = false; abStartMs = -1; abEndMs = -1
                             flashHud("已关闭 A-B 复读")
@@ -579,21 +620,21 @@ struct PinShotRootView: View {
                         }
                     }.keyboardShortcut("b", modifiers: [])
                     Button("") {
-                        guard !screenLocked, selectedTab == 0 else { return }
+                        guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }
                         prefs.repeatMode = prefs.repeatMode.next()
                         savePrefs()
                         flashHud("循环：\(prefs.repeatMode.label)")
                     }.keyboardShortcut("r", modifiers: [])
                     Button("") {
-                        guard !screenLocked, selectedTab == 0 else { return }
+                        guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }
                         prefs.aspectMode = prefs.aspectMode.next()
                         player.applyAspect(prefs.aspectMode)
                         savePrefs()
                         flashHud("比例：\(prefs.aspectMode.label)")
                     }.keyboardShortcut("v", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; _ = player.togglePiP() }.keyboardShortcut("p", modifiers: [])
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; playAdjacent(-1) }.keyboardShortcut("[", modifiers: .command)
-                    Button("") { guard !screenLocked, selectedTab == 0 else { return }; playAdjacent(1) }.keyboardShortcut("]", modifiers: .command)
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; _ = player.togglePiP() }.keyboardShortcut("p", modifiers: [])
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; playAdjacent(-1) }.keyboardShortcut("[", modifiers: .command)
+                    Button("") { guard !screenLocked, selectedTab == 3, mediaSubTab == 0 else { return }; playAdjacent(1) }.keyboardShortcut("]", modifiers: .command)
                 }
             }
             .opacity(0)
@@ -687,7 +728,7 @@ struct PinShotRootView: View {
                                 showFontImporter = true
                             } else {
                                 bannerMessage = "外挂字体渲染为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             }
                         }
                         Button("画质:\(enhanceMode.rawValue)") {
@@ -696,7 +737,7 @@ struct PinShotRootView: View {
                                 flashHud("画质：\(enhanceMode.rawValue)")
                             } else {
                                 bannerMessage = "轻量画质增强为 Pro 专业版功能"
-                                selectedTab = 3
+                                selectedTab = 4
                             }
                         }
                         Button(sleepDeadline == nil ? "睡眠定时" : "定时中") {
@@ -776,7 +817,7 @@ struct PinShotRootView: View {
                                 Button("打开本地文件") { showMediaImporter = true }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)
-                                Button("配置云盘 / NAS") { selectedTab = 2 }
+                                Button("配置云盘 / NAS") { selectedTab = 3; mediaSubTab = 2 }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
@@ -859,7 +900,7 @@ struct PinShotRootView: View {
                     Button("保存媒体源") {
                         if !storeKit.isFeatureUnlocked(.mediaPosterWall) && srcKind != .localFiles {
                             bannerMessage = "云盘 / NAS 刮削海报墙为 Pro 专业版功能"
-                            selectedTab = 3
+                            selectedTab = 4
                             return
                         }
                         let endpoint = srcKind == .smb ? MediaSourceScraper.normalizeSmbURL(srcEndpoint) : srcEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -933,7 +974,7 @@ struct PinShotRootView: View {
                             )
                             .clipShape(Capsule())
                     }
-                    Text("免费版永久支持全格式音视频播放、基础字幕、手势调速与逐帧步进；Pro 解锁离线 AI 双语精听、云盘/NAS 刮削海报墙、外挂字体与画质增强。")
+                    Text("免费版永久支持 15 项标注（含手动马赛克/模糊）、5 张贴图、取色/扫码/PDF/双图对比、智能剪贴板、提词器及全格式影音播放；Pro 解锁无限贴图分组、录屏与视频转 GIF、滚动长图、端侧离线识字与智能脱敏、美化水印、SOP、个人图床、离线双语精听与云盘海报墙。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -985,6 +1026,8 @@ struct PinShotRootView: View {
                             .font(.caption)
                     }
                 }
+
+                StudioSettingsSectionsView(bannerMessage: $bannerMessage)
 
                 // Comprehensive Playback & Gesture Settings
                 Section("播放操控与手势偏好") {
@@ -1087,7 +1130,7 @@ struct PinShotRootView: View {
                     }
                 }
             }
-            .navigationTitle("播放设置与 Pro")
+            .navigationTitle("设置与 Pro 会员")
         }
     }
 
@@ -1133,6 +1176,23 @@ struct PinShotRootView: View {
         }
     }
 
+    private func handleIncomingURL(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff"]
+        if imageExts.contains(ext) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            if let data = try? Data(contentsOf: url), let img = UIImage(data: data),
+               let saved = studio.writeImageFile(img, prefix: "open") {
+                studio.pendingIncomingImagePath = saved.path
+                selectedTab = 0
+                bannerMessage = "已导入外部图片，进入标注工作台"
+                return
+            }
+        }
+        openLocalMediaURL(url)
+    }
+
     private func openLocalMediaURL(_ url: URL) {
         let fname = url.lastPathComponent
         let parsed = MediaFormatCatalog.parseMediaFilename(fname)
@@ -1173,7 +1233,8 @@ struct PinShotRootView: View {
         if savedResume > 5_000 {
             flashHud("已从 \(SubtitleStudyEngine.formatMsToClock(savedResume)) 断点续播")
         }
-        selectedTab = 0
+        selectedTab = 3
+        mediaSubTab = 0
     }
 
     private func loadSubtitleURL(_ url: URL) {
@@ -1218,7 +1279,7 @@ struct PinShotRootView: View {
     private func scrapeSource(_ src: MediaSourceConfig) async {
         guard storeKit.isFeatureUnlocked(.mediaPosterWall) else {
             bannerMessage = "请升级 Pro 解锁云盘 / NAS 刮削海报墙"
-            selectedTab = 3
+            selectedTab = 4
             return
         }
         let maxBodyBytes = 8 * 1024 * 1024
@@ -1252,7 +1313,8 @@ struct PinShotRootView: View {
                 )
                 posters = posters.filter { $0.sourceId != src.id } + [item]
                 bannerMessage = "已添加 SMB 直连片源「\(item.title)」，点击即可流式播放"
-                selectedTab = 1
+                selectedTab = 3
+                mediaSubTab = 1
             } else {
                 bannerMessage = "SMB 局域网支持直连播放：请在地址或起始路径中填写具体音视频文件（如 /Movies/film.mkv）；如需整目录自动刮削海报墙，请在 NAS 开启 WebDAV、Emby 或 Jellyfin 服务。"
             }
@@ -1294,7 +1356,8 @@ struct PinShotRootView: View {
                 let items = MediaSourceScraper.parseEmbyItemsJSON(iData, source: src)
                 posters = posters.filter { $0.sourceId != src.id } + items
                 bannerMessage = "刮削完成，共同步 \(items.count) 部片源"
-                selectedTab = 1
+                selectedTab = 3
+                mediaSubTab = 1
             } catch {
                 bannerMessage = "连接 Emby / Jellyfin 失败：\(error.localizedDescription)"
             }
@@ -1373,7 +1436,8 @@ struct PinShotRootView: View {
             }
             posters = posters.filter { $0.sourceId != src.id } + items
             bannerMessage = "刮削完成，共同步 \(items.count) 部片源"
-            selectedTab = 1
+            selectedTab = 3
+            mediaSubTab = 1
         } catch {
             bannerMessage = "连接片源失败：\(error.localizedDescription)"
         }
@@ -1382,7 +1446,7 @@ struct PinShotRootView: View {
     private func saveVocabHit(_ hit: WordLookupResult) {
         if !storeKit.isFeatureUnlocked(.aiSubtitleStudy) {
             bannerMessage = "精听生词本为 Pro 专业版功能"
-            selectedTab = 3
+            selectedTab = 4
             return
         }
         let card = VocabCardItem(
@@ -1412,6 +1476,7 @@ struct PinShotRootView: View {
 
     private func clearAllLocalData() {
         player.stopAll()
+        studio.clearAll()
         KeychainSecretStore.clearAll()
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_prefs_v1")
         UserDefaults.standard.removeObject(forKey: "pinshot_ios_sources_v1")

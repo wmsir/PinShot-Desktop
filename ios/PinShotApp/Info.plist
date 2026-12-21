@@ -56,7 +56,15 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PinShot 需要访问局域网以连接您的家庭 NAS（SMB / WebDAV / Emby / Jellyfin）及局域网离线语音字幕服务。</string>
+    <string>PinShot 需要访问局域网以连接您的家庭 NAS（SMB / WebDAV / Emby / Jellyfin）、个人图床及局域网离线语音字幕服务。</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>PinShot 需要访问您的相册以导入照片进行标注重绘、照片精修、长图拼接、像素取色、离线扫码、离线文字识别及 PDF/SOP 导出。</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>PinShot 需要将您标注、精修、拼接或录制的成品图片与视频保存到系统相册。</string>
+    <key>NSCameraUsageDescription</key>
+    <string>PinShot 需要使用相机以直接拍摄素材进行标注、取色、扫码或离线文字识别。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>PinShot 在您开启带解说录屏时需要使用麦克风录制旁白音频。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
@@ -86,6 +94,19 @@
                 <string>public.audio</string>
                 <string>public.mp3</string>
                 <string>org.xiph.flac</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Image Media</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.image</string>
+                <string>public.png</string>
+                <string>public.jpeg</string>
+                <string>public.heic</string>
             </array>
         </dict>
     </array>

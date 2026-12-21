@@ -877,14 +877,268 @@ pub async fn get_whisper_engine_status(
 ) -> Result<WhisperEngineStatus, String> {
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app_bg
-            .state::<AppState>()
-            .media_manager
-            .whisper_manager()
-            .get_status()
+        let wh = app_bg.state::<AppState>().media_manager.whisper_manager();
+        wh.auto_bind_detected_if_missing()
+            .unwrap_or_else(|| wh.get_status())
     })
     .await
     .map_err(|e| format!("查询 Whisper 状态失败: {e}"))
+}
+
+const WHISPER_ENGINE_FLIGHT_KEY: &str = "__whisper_engine__";
+
+/// Ensures the local offline `whisper-cli` runtime binary (+ companion shared libraries) is
+/// installed, verified, and configured in `manifest.json` with zero manual user steps.
+pub(crate) async fn ensure_whisper_engine_ready_internal(
+    app: &AppHandle,
+    state: &AppState,
+    use_mirror: bool,
+) -> Result<WhisperEngineStatus, String> {
+    let app_probe = app.clone();
+    let existing = tauri::async_runtime::spawn_blocking(move || {
+        let wh = app_probe.state::<AppState>().media_manager.whisper_manager();
+        let st = wh
+            .auto_bind_detected_if_missing()
+            .unwrap_or_else(|| wh.get_status());
+        st
+    })
+    .await
+    .map_err(|e| format!("检测离线语音引擎线程异常: {e}"))?;
+    if existing.binary_installed {
+        return Ok(existing);
+    }
+
+    // Coalesce concurrent auto-config requests (e.g., on-mount self-heal + model download)
+    // so only one download executes while callers wait cleanly for completion.
+    let acquired = {
+        let mut flights = in_flight_whisper_downloads()
+            .lock()
+            .map_err(|_| "download lock poisoned".to_string())?;
+        flights.insert(WHISPER_ENGINE_FLIGHT_KEY.to_string())
+    };
+    if !acquired {
+        for _ in 0..180 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let still_running = in_flight_whisper_downloads()
+                .lock()
+                .map(|f| f.contains(WHISPER_ENGINE_FLIGHT_KEY))
+                .unwrap_or(false);
+            if !still_running {
+                break;
+            }
+        }
+        let app_after = app.clone();
+        let st_after = tauri::async_runtime::spawn_blocking(move || {
+            app_after
+                .state::<AppState>()
+                .media_manager
+                .whisper_manager()
+                .get_status()
+        })
+        .await
+        .map_err(|e| format!("查询离线语音引擎状态异常: {e}"))?;
+        if st_after.binary_installed {
+            return Ok(st_after);
+        }
+        return Err("离线语音引擎自动配置未能完成，请检查网络连接后重试".to_string());
+    }
+    let _engine_flight_guard = DownloadFlightGuard(WHISPER_ENGINE_FLIGHT_KEY.to_string());
+
+    let plan = pinshot_media::official_whisper_binary_download_plan();
+    if !plan.auto_download_supported || plan.primary_url.is_empty() {
+        return Err(if plan.manual_hint.is_empty() {
+            "当前系统暂不支持自动下载语音引擎，请手动指定本地 whisper-cli 路径".to_string()
+        } else {
+            plan.manual_hint
+        });
+    }
+
+    let plugin_dir = state.media_manager.whisper_manager().plugin_dir().to_path_buf();
+    tokio::fs::create_dir_all(&plugin_dir)
+        .await
+        .map_err(|e| format!("创建语音引擎目录失败: {e}"))?;
+
+    let candidate_urls: Vec<String> = if use_mirror && !plan.mirror_url.is_empty() {
+        vec![plan.mirror_url.clone(), plan.primary_url.clone()]
+    } else if !plan.mirror_url.is_empty() {
+        vec![plan.primary_url.clone(), plan.mirror_url.clone()]
+    } else {
+        vec![plan.primary_url.clone()]
+    };
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(18))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("初始化引擎下载客户端失败: {e}"))?;
+
+    let mut last_err = String::new();
+    for url in candidate_urls {
+        let tmp_zip = plugin_dir.join(format!(
+            "whisper-runtime-{}.zip.downloading",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _tmp_guard = TempPathGuard(Some(tmp_zip.clone()));
+
+        let _ = app.emit(
+            "whisper-download-progress",
+            WhisperDownloadProgressPayload {
+                model_id: "__engine__".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: plan.estimated_size_bytes,
+                percent: 2,
+                status: "downloading_engine".to_string(),
+            },
+        );
+
+        let resp_res = client.get(&url).send().await;
+        let mut resp = match resp_res {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                last_err = format!("语音引擎下载源返回 HTTP {}", r.status());
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("连接语音引擎下载源失败: {e}");
+                continue;
+            }
+        };
+
+        let expected_len = resp.content_length();
+        let total_bytes = expected_len.unwrap_or(plan.estimated_size_bytes).max(1);
+        let mut file = match tokio::fs::File::create(&tmp_zip).await {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("创建引擎临时文件失败: {e}");
+                continue;
+            }
+        };
+
+        let mut downloaded = 0u64;
+        let mut last_pct = 255u8;
+        let mut zip_header = Vec::with_capacity(4);
+        let mut stream_err: Option<String> = None;
+        use tokio::io::AsyncWriteExt as _;
+        while let Some(chunk_res) = resp.chunk().await.transpose() {
+            match chunk_res {
+                Ok(chunk) => {
+                    if zip_header.len() < 4 {
+                        let need = 4 - zip_header.len();
+                        zip_header.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                        if zip_header.len() == 4 && zip_header.as_slice() != b"PK\x03\x04" {
+                            stream_err =
+                                Some("下载的引擎文件并非有效 ZIP 压缩包，尝试切换备用源".to_string());
+                            break;
+                        }
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        stream_err = Some(format!("写入引擎临时文件失败: {e}"));
+                        break;
+                    }
+                    downloaded += chunk.len() as u64;
+                    let pct = downloaded
+                        .saturating_mul(92)
+                        .checked_div(total_bytes)
+                        .map_or(2, |v| v.clamp(2, 94) as u8);
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let _ = app.emit(
+                            "whisper-download-progress",
+                            WhisperDownloadProgressPayload {
+                                model_id: "__engine__".to_string(),
+                                downloaded_bytes: downloaded,
+                                total_bytes,
+                                percent: pct,
+                                status: "downloading_engine".to_string(),
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("下载离线语音引擎中断: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = stream_err {
+            last_err = err;
+            continue;
+        }
+        if let Err(e) = file.flush().await {
+            last_err = format!("落盘离线语音引擎失败: {e}");
+            continue;
+        }
+        drop(file);
+
+        if let Some(exp) = expected_len {
+            if downloaded != exp {
+                last_err = format!("引擎包下载不完整（预期 {exp} 字节，实际 {downloaded} 字节）");
+                continue;
+            }
+        }
+
+        let _ = app.emit(
+            "whisper-download-progress",
+            WhisperDownloadProgressPayload {
+                model_id: "__engine__".to_string(),
+                downloaded_bytes: downloaded,
+                total_bytes: downloaded,
+                percent: 96,
+                status: "installing_engine".to_string(),
+            },
+        );
+
+        let app_install = app.clone();
+        let zip_owned = tmp_zip.clone();
+        let expected_sha = plan.expected_sha256.clone();
+        let install_res = tauri::async_runtime::spawn_blocking(move || {
+            app_install
+                .state::<AppState>()
+                .media_manager
+                .whisper_manager()
+                .install_runtime_from_zip(&zip_owned, Some(&expected_sha))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("解压配置离线语音引擎线程异常: {e}"))?;
+
+        match install_res {
+            Ok(status) => {
+                let _ = app.emit(
+                    "whisper-download-progress",
+                    WhisperDownloadProgressPayload {
+                        model_id: "__engine__".to_string(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: downloaded,
+                        percent: 100,
+                        status: "completed".to_string(),
+                    },
+                );
+                let _ = app.emit("whisper-status-updated", &status);
+                return Ok(status);
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "自动下载配置离线语音引擎失败，请检查网络连接后重试".to_string()
+    } else {
+        format!("自动配置离线语音引擎失败：{last_err}")
+    })
+}
+
+#[tauri::command]
+pub async fn ensure_whisper_engine_ready(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    use_mirror: Option<bool>,
+) -> Result<WhisperEngineStatus, String> {
+    ensure_whisper_engine_ready_internal(&app, &state, use_mirror.unwrap_or(true)).await
 }
 
 #[tauri::command]
@@ -970,113 +1224,129 @@ pub async fn download_whisper_model(
     let _flight_guard = DownloadFlightGuard(spec.id.clone());
 
     let target_path = models_dir.join(&spec.filename);
-    let tmp_path = models_dir.join(format!(
-        "{}.{}.downloading",
-        spec.filename,
-        uuid::Uuid::new_v4().simple()
-    ));
-    let mut tmp_guard = TempPathGuard(Some(tmp_path.clone()));
-    let url = if use_mirror.unwrap_or(true) {
-        spec.mirror_url.clone()
-    } else {
-        spec.download_url.clone()
-    };
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
-
-    let mut resp = client
-        .get(url)
-        .send()
+    let already_downloaded = tokio::fs::metadata(&target_path)
         .await
-        .map_err(|e| format!("连接模型下载源失败（可切换镜像源重试）: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("模型下载源返回 HTTP {}", resp.status()));
-    }
+        .map(|m| m.is_file() && m.len() >= 1024 * 1024)
+        .unwrap_or(false);
 
-    let expected_len = resp.content_length();
-    let total_bytes = expected_len.unwrap_or((spec.size_mb as u64) * 1024 * 1024);
-    let mut file = tokio::fs::File::create(&tmp_path)
-        .await
-        .map_err(|e| format!("创建临时模型文件失败: {e}"))?;
+    if !already_downloaded {
+        let tmp_path = models_dir.join(format!(
+            "{}.{}.downloading",
+            spec.filename,
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut tmp_guard = TempPathGuard(Some(tmp_path.clone()));
+        let url = if use_mirror.unwrap_or(true) {
+            spec.mirror_url.clone()
+        } else {
+            spec.download_url.clone()
+        };
 
-    let mut downloaded = 0u64;
-    let mut last_pct = 255u8;
-    let mut header_prefix = Vec::with_capacity(8);
-    use tokio::io::AsyncWriteExt as _;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("下载模型数据中断: {e}"))?
-    {
-        if header_prefix.len() < 4 {
-            let need = 4 - header_prefix.len();
-            header_prefix.extend_from_slice(&chunk[..chunk.len().min(need)]);
-            if header_prefix.len() == 4 && !is_valid_ggml_or_gguf_header(&header_prefix) {
-                return Err("下载的模型文件头校验失败（非有效 GGML/GGUF 模型），请切换官方源重试".to_string());
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+
+        let mut resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("连接模型下载源失败（可切换镜像源重试）: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("模型下载源返回 HTTP {}", resp.status()));
+        }
+
+        let expected_len = resp.content_length();
+        let total_bytes = expected_len.unwrap_or((spec.size_mb as u64) * 1024 * 1024);
+        let mut file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("创建临时模型文件失败: {e}"))?;
+
+        let mut downloaded = 0u64;
+        let mut last_pct = 255u8;
+        let mut header_prefix = Vec::with_capacity(8);
+        use tokio::io::AsyncWriteExt as _;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("下载模型数据中断: {e}"))?
+        {
+            if header_prefix.len() < 4 {
+                let need = 4 - header_prefix.len();
+                header_prefix.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                if header_prefix.len() == 4 && !is_valid_ggml_or_gguf_header(&header_prefix) {
+                    return Err("下载的模型文件头校验失败（非有效 GGML/GGUF 模型），请切换官方源重试".to_string());
+                }
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("写入模型文件失败: {e}"))?;
+            downloaded += chunk.len() as u64;
+            let pct = downloaded
+                .saturating_mul(100)
+                .checked_div(total_bytes)
+                .map_or(0, |v| v.min(100) as u8);
+            if pct != last_pct {
+                last_pct = pct;
+                let _ = app.emit(
+                    "whisper-download-progress",
+                    WhisperDownloadProgressPayload {
+                        model_id: spec.id.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        percent: pct,
+                        status: "downloading".to_string(),
+                    },
+                );
             }
         }
-        file.write_all(&chunk)
+        file.flush().await.map_err(|e| e.to_string())?;
+        drop(file);
+
+        if let Some(exp) = expected_len {
+            if downloaded != exp {
+                return Err(format!(
+                    "模型下载不完整（预期 {exp} 字节，实际 {downloaded} 字节），已清理临时文件"
+                ));
+            }
+        }
+        if downloaded < 1024 * 1024 || !is_valid_ggml_or_gguf_header(&header_prefix) {
+            return Err("下载的模型体积异常或格式无效，已清理临时文件".to_string());
+        }
+
+        tokio::fs::rename(&tmp_path, &target_path)
             .await
-            .map_err(|e| format!("写入模型文件失败: {e}"))?;
-        downloaded += chunk.len() as u64;
-        let pct = downloaded
-            .saturating_mul(100)
-            .checked_div(total_bytes)
-            .map_or(0, |v| v.min(100) as u8);
-        if pct != last_pct {
-            last_pct = pct;
-            let _ = app.emit(
-                "whisper-download-progress",
-                WhisperDownloadProgressPayload {
-                    model_id: spec.id.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes,
-                    percent: pct,
-                    status: "downloading".to_string(),
-                },
-            );
-        }
-    }
-    file.flush().await.map_err(|e| e.to_string())?;
-    drop(file);
-
-    if let Some(exp) = expected_len {
-        if downloaded != exp {
-            return Err(format!(
-                "模型下载不完整（预期 {exp} 字节，实际 {downloaded} 字节），已清理临时文件"
-            ));
-        }
-    }
-    if downloaded < 1024 * 1024 || !is_valid_ggml_or_gguf_header(&header_prefix) {
-        return Err("下载的模型体积异常或格式无效，已清理临时文件".to_string());
+            .map_err(|e| format!("保存模型文件失败: {e}"))?;
+        tmp_guard.0 = None;
     }
 
-    tokio::fs::rename(&tmp_path, &target_path)
-        .await
-        .map_err(|e| format!("保存模型文件失败: {e}"))?;
-    tmp_guard.0 = None;
+    // Activate the downloaded model right away before auto-configuring the local Whisper runtime
+    // so even if network hiccups occur during runtime download, the user's downloaded model is preserved.
+    let mut status = state
+        .media_manager
+        .whisper_manager()
+        .set_active_model(&spec.id)
+        .map_err(|e| e.to_string())?;
+
+    if !status.binary_installed {
+        status = ensure_whisper_engine_ready_internal(&app, &state, use_mirror.unwrap_or(true))
+            .await?;
+    }
 
     let _ = app.emit(
         "whisper-download-progress",
         WhisperDownloadProgressPayload {
             model_id: spec.id.clone(),
-            downloaded_bytes: downloaded,
-            total_bytes: downloaded,
+            downloaded_bytes: 1,
+            total_bytes: 1,
             percent: 100,
             status: "completed".to_string(),
         },
     );
-
-    state
-        .media_manager
-        .whisper_manager()
-        .set_active_model(&spec.id)
-        .map_err(|e| e.to_string())
+    let _ = app.emit("whisper-status-updated", &status);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1096,18 +1366,43 @@ pub async fn start_whisper_realtime_transcribe(
     ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕").await?;
 
     let app_probe = app.clone();
-    let (ff, wh_status) = tauri::async_runtime::spawn_blocking(move || {
+    let (mut ff, mut wh_status) = tauri::async_runtime::spawn_blocking(move || {
         let st = app_probe.state::<AppState>();
-        let ff = st.media_manager.verified_ffmpeg_binary();
-        let wh = st.media_manager.whisper_manager().get_status();
+        let mut ff = st.media_manager.verified_ffmpeg_binary();
+        if ff.is_none() {
+            if let Some(cand) = st.media_manager.detect_system_ffmpeg().into_iter().next() {
+                let _ = st.media_manager.enable_system_ffmpeg(Path::new(&cand.path));
+                ff = st.media_manager.verified_ffmpeg_binary();
+            }
+        }
+        let wh_mgr = st.media_manager.whisper_manager();
+        let wh = wh_mgr
+            .auto_bind_detected_if_missing()
+            .unwrap_or_else(|| wh_mgr.get_status());
         (ff, wh)
     })
     .await
     .map_err(|e| format!("探测转录引擎线程异常: {e}"))?;
-    let ff = ff.ok_or_else(|| "实时转录需要先启用本机或插件版 FFmpeg".to_string())?;
-    if !wh_status.binary_installed || wh_status.active_model_path.is_empty() {
-        return Err("请先在「AI 字幕扩展中心」配置 whisper-cli 并下载至少一个离线语音模型".to_string());
+
+    if wh_status.active_model_path.is_empty() {
+        return Err("请先在「AI 字幕与扩展」点击下载任意一个离线语音模型（下载后将自动配置引擎）".to_string());
     }
+    if !wh_status.binary_installed {
+        wh_status = ensure_whisper_engine_ready_internal(&app, &state, true).await?;
+    }
+    if !wh_status.binary_installed {
+        return Err("离线语音转录引擎尚未配置完成，请前往「AI 字幕与扩展」重新尝试自动配置".to_string());
+    }
+    if ff.is_none() {
+        let _ = crate::commands::media::download_official_ffmpeg(app.clone(), app.state::<AppState>()).await;
+        let app_reprobe = app.clone();
+        ff = tauri::async_runtime::spawn_blocking(move || {
+            app_reprobe.state::<AppState>().media_manager.verified_ffmpeg_binary()
+        })
+        .await
+        .unwrap_or(None);
+    }
+    let ff = ff.ok_or_else(|| "实时转录需要 FFmpeg 音频提取组件，请在「AI 字幕与扩展」一键启用 FFmpeg".to_string())?;
     let target = state
         .media_stream_server
         .get_ticket(&ticket_id)

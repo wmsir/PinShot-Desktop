@@ -500,8 +500,7 @@ pub fn withdraw_privacy_consent(app: AppHandle, state: State<'_, AppState>) -> R
         *guard = reset;
         state.persist_privacy_consent(&guard);
     }
-    prepare_for_process_exit(&app);
-    app.exit(0);
+    request_graceful_app_exit(&app);
     Ok(())
 }
 
@@ -613,8 +612,7 @@ pub async fn notify_window_ready(
 
 #[tauri::command]
 pub fn exit_application(app: AppHandle) -> Result<(), String> {
-    prepare_for_process_exit(&app);
-    app.exit(0);
+    request_graceful_app_exit(&app);
     Ok(())
 }
 
@@ -741,18 +739,27 @@ pub async fn install_app_update(app: AppHandle) -> Result<String, String> {
         // so `RunEvent::Exit` never fires. Release the split-dock work area, restore fitted windows,
         // finalize media and flush debounced history/clipboard writes BEFORE installing.
         prepare_for_process_exit(&app);
-        update
-            .install(bytes)
-            .map_err(|e| format!("安装更新失败: {e}"))?;
+        if let Err(e) = update.install(bytes) {
+            EXIT_CLEANUP_DONE.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(format!("安装更新失败: {e}"));
+        }
         app.restart();
     }
     Ok(format!("当前已是最新版本 v{APP_VERSION}"))
 }
 
-/// Runs every shutdown side effect that must happen before the process goes away: restores the
-/// desktop work area reserved by the split dock, restores any fitted external window, removes the
-/// native recording border, finalizes active recordings and flushes pending persistence.
+static EXIT_CLEANUP_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EXIT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runs every shutdown side effect that must happen before the process goes away (idempotent):
+/// restores the desktop work area reserved by the split dock, restores any fitted external window,
+/// removes the native recording border, finalizes active recordings and flushes pending persistence.
 pub(crate) fn prepare_for_process_exit(app: &AppHandle) {
+    if EXIT_CLEANUP_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     pinshot_platform::destroy_native_recording_border();
     let _ = pinshot_platform::release_split_dock_work_area();
     let _ = pinshot_platform::restore_fitted_external_window();
@@ -760,6 +767,25 @@ pub(crate) fn prepare_for_process_exit(app: &AppHandle) {
         st.finalize_active_media_on_exit();
         st.flush_pending_persistence();
     }
+}
+
+/// Initiates a non-blocking, idempotent graceful shutdown from window close events, system tray,
+/// or frontend IPC commands. Hides `main` immediately, runs cleanup off the UI/IPC thread, invokes
+/// `app.exit(0)`, and arms a 2.5s failsafe watchdog so WebView2 teardown can never hang exit.
+pub(crate) fn request_graceful_app_exit(app: &AppHandle) {
+    windows::hide_main_window(app);
+    if EXIT_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let app_exit = app.clone();
+    std::thread::spawn(move || {
+        prepare_for_process_exit(&app_exit);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(2500));
+            std::process::exit(0);
+        });
+        app_exit.exit(0);
+    });
 }
 
 fn format_diagnostics_report(state: &AppState) -> String {

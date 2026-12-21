@@ -26,7 +26,8 @@ pub use media_probe::{
     UniversalMediaProbe,
 };
 pub use whisper_plugin::{
-    canonical_whisper_models, detect_system_whisper_candidates, parse_whisper_json_output,
+    canonical_whisper_models, detect_system_whisper_candidates,
+    official_whisper_binary_download_plan, parse_whisper_json_output, WhisperBinaryDownloadPlan,
     WhisperDetectedCandidate, WhisperEngineStatus, WhisperModelSpec, WhisperPluginManager,
 };
 pub use native_engine::{

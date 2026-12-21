@@ -24,6 +24,7 @@ const required = [
   'app/proguard-rules.pro',
   'app/src/main/AndroidManifest.xml',
   'app/src/main/res/xml/data_extraction_rules.xml',
+  'app/src/main/res/xml/file_paths.xml',
   'app/src/play/res/xml/network_security_config.xml',
   'app/src/direct/res/xml/network_security_config.xml',
   'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
@@ -40,10 +41,23 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/SubtitleStudyEngine.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/MediaSourceClient.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/WhisperAndEntitlementCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioModels.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/PinShotCoreEngines.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioBitmapEngine.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/CloudUploadAndTranslateClient.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioRepository.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/capture/ScreenCaptureService.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/capture/FloatingPinOverlayService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/PinShotMediaPlaybackService.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/UniversalPlayerController.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioTheme.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioWorkspaceScreens.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinsAndClipboardScreen.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/HistoryAndShelfScreen.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioSettingsExtensions.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinShotMobileApp.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/MediaSuiteUnitTest.kt',
+  'app/src/test/java/cn/fwpt/pinshot/mobile/AndroidStudioCoreUnitTest.kt',
 ];
 for (const rel of required) {
   assert(fs.existsSync(path.join(ANDROID, rel)), `Missing required Android file: android/${rel}`);
@@ -62,6 +76,8 @@ for (const dep of [
   'com.android.billingclient:billing-ktx:',
   'eu.agno3.jcifs:jcifs-ng:',
   'com.squareup.okhttp3:okhttp:',
+  'com.google.mlkit:text-recognition-chinese:',
+  'com.google.zxing:core:',
 ]) {
   assert(appGradle.includes(dep), `Missing required Android dependency: ${dep}`);
 }

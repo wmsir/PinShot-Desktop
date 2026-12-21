@@ -1274,6 +1274,30 @@ pub fn show_window_no_activate(hwnd_raw: isize) -> bool {
     }
 }
 
+/// Returns `true` when the underlying Win32 HWND currently has the `WS_VISIBLE` style bit set.
+pub fn is_window_visible_raw(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { IsWindow(hwnd_raw) != 0 && IsWindowVisible(hwnd_raw) != 0 }
+}
+
+/// Forces a Win32 window hidden via `ShowWindow(hwnd, SW_HIDE)` even if a wrapper framework's
+/// cached visibility flag was desynchronized from the OS HWND state.
+pub fn hide_window_raw(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    const SW_HIDE_RAW: i32 = 0;
+    unsafe {
+        if IsWindow(hwnd_raw) == 0 {
+            return false;
+        }
+        let _ = ShowWindow(hwnd_raw, SW_HIDE_RAW);
+        true
+    }
+}
+
 /// Returns the current Win32 foreground window HWND as raw `isize` (or `0` if none).
 pub fn get_foreground_window_raw() -> isize {
     unsafe { GetForegroundWindow().0 as isize }

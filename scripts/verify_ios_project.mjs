@@ -22,7 +22,10 @@ const required = [
   'Packages/PinShotCore/Sources/PinShotCore/SubtitleStudyEngine.swift',
   'Packages/PinShotCore/Sources/PinShotCore/PlayerPreferences.swift',
   'Packages/PinShotCore/Sources/PinShotCore/MediaSourceScraper.swift',
+  'Packages/PinShotCore/Sources/PinShotCore/PinShotStudioModels.swift',
+  'Packages/PinShotCore/Sources/PinShotCore/PinShotStudioEngines.swift',
   'Packages/PinShotCore/Tests/PinShotCoreTests/PinShotCoreTests.swift',
+  'Packages/PinShotCore/Tests/PinShotCoreTests/PinShotStudioCoreTests.swift',
   'PinShotApp/Info.plist',
   'PinShotApp/PrivacyInfo.xcprivacy',
   'PinShotApp/PinShot.storekit',
@@ -30,6 +33,10 @@ const required = [
   'PinShotApp/Sources/KeychainSecretStore.swift',
   'PinShotApp/Sources/StoreKitManager.swift',
   'PinShotApp/Sources/DualEnginePlayerController.swift',
+  'PinShotApp/Sources/StudioImageEngine.swift',
+  'PinShotApp/Sources/StudioStoreAndCloud.swift',
+  'PinShotApp/Sources/StudioWorkspaceViews.swift',
+  'PinShotApp/Sources/PinsClipboardHistoryViews.swift',
   'PinShotApp/Sources/PinShotRootView.swift',
 ];
 for (const rel of required) {
@@ -44,6 +51,9 @@ assert(projectYml.includes('MobileVLCKit'), 'iOS project.yml must declare Mobile
 const infoPlist = fs.readFileSync(path.join(IOS, 'PinShotApp/Info.plist'), 'utf8');
 assert(infoPlist.includes('ITSAppUsesNonExemptEncryption'), 'Info.plist must declare ITSAppUsesNonExemptEncryption');
 assert(infoPlist.includes('NSLocalNetworkUsageDescription'), 'Info.plist must declare NSLocalNetworkUsageDescription');
+assert(infoPlist.includes('NSPhotoLibraryUsageDescription'), 'Info.plist must declare NSPhotoLibraryUsageDescription');
+assert(infoPlist.includes('NSPhotoLibraryAddUsageDescription'), 'Info.plist must declare NSPhotoLibraryAddUsageDescription');
+assert(infoPlist.includes('NSMicrophoneUsageDescription'), 'Info.plist must declare NSMicrophoneUsageDescription');
 
 const privacy = fs.readFileSync(path.join(IOS, 'PinShotApp/PrivacyInfo.xcprivacy'), 'utf8');
 assert(privacy.includes('CA92.1'), 'PrivacyInfo.xcprivacy must declare UserDefaults reason CA92.1');

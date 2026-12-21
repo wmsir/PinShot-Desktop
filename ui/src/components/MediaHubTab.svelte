@@ -16,6 +16,7 @@
     downloadWhisperModel,
     enableSystemFfmpeg,
     enableWhisperBinary,
+    ensureWhisperEngineReady,
     exportBilingualSubtitleFile,
     exportVocabCards,
     extractEmbeddedMediaSubtitle,
@@ -254,6 +255,8 @@
   let whisperAutoTranslate = $state(true);
   let whisperUseMirror = $state(true);
   let downloadingModelId = $state('');
+  let configuringWhisperEngine = $state(false);
+  let autoWhisperEnsureTried = false;
   let busyModelId = $state('');
   let confirmDeleteModelId = $state<string | null>(null);
   let downloadProgress = $state<WhisperDownloadProgressPayload | null>(null);
@@ -579,6 +582,10 @@
       void getWhisperEngineStatus()
         .then((wh) => {
           whisperStatus = wh;
+          if (!wh.binaryInstalled && wh.models.some((m) => m.installed) && !autoWhisperEnsureTried) {
+            autoWhisperEnsureTried = true;
+            void handleAutoConfigureWhisperEngine(true);
+          }
         })
         .catch(() => {});
       void getFfmpegPluginStatus()
@@ -1770,6 +1777,25 @@
     }
   }
 
+  async function handleAutoConfigureWhisperEngine(silent = false): Promise<void> {
+    if (configuringWhisperEngine) return;
+    configuringWhisperEngine = true;
+    try {
+      whisperStatus = await ensureWhisperEngineReady(whisperUseMirror);
+      if (!silent) {
+        notify('本地离线语音引擎已自动配置完成，可直接使用');
+      } else if (whisperStatus.binaryInstalled) {
+        notify('检测到已下载离线语音模型，已自动为您完成语音引擎配置');
+      }
+    } catch (e) {
+      if (!silent) {
+        notify(errMsg(e));
+      }
+    } finally {
+      configuringWhisperEngine = false;
+    }
+  }
+
   async function handlePickWhisperBinary(): Promise<void> {
     const p = await pickLocalExecutablePath();
     if (!p) return;
@@ -1785,9 +1811,14 @@
     downloadingModelId = modelId;
     try {
       whisperStatus = await downloadWhisperModel(modelId, whisperUseMirror);
-      notify(`离线语音模型 ${modelId} 已下载并激活`);
+      notify(`离线语音模型 ${modelId} 已下载并自动配置就绪，可直接使用`);
     } catch (e) {
       notify(errMsg(e));
+      try {
+        whisperStatus = await getWhisperEngineStatus();
+      } catch {
+        // Ignore refresh race
+      }
     } finally {
       downloadingModelId = '';
     }
@@ -1798,6 +1829,9 @@
     busyModelId = modelId;
     try {
       whisperStatus = await setActiveWhisperModel(modelId);
+      if (!whisperStatus.binaryInstalled) {
+        void handleAutoConfigureWhisperEngine(true);
+      }
       notify(`已切换默认离线语音模型：${modelId}`);
     } catch (e) {
       notify(`切换离线语音模型失败：${errMsg(e)}`);
@@ -2002,6 +2036,7 @@
     let unlistenDl: (() => void) | null = null;
     let unlistenFfmpegDl: (() => void) | null = null;
     let unlistenFfmpegSt: (() => void) | null = null;
+    let unlistenWhisperSt: (() => void) | null = null;
 
     void (async () => {
       const fn1 = await subscribeEvent<MediaPlayerSession>(
@@ -2077,6 +2112,20 @@
         return;
       }
       unlistenFfmpegSt = fn5;
+
+      const fn6 = await subscribeEvent<WhisperEngineStatus>(
+        'whisper-status-updated',
+        (payload) => {
+          if (!disposed && payload && typeof payload === 'object' && 'binaryInstalled' in payload) {
+            whisperStatus = payload;
+          }
+        }
+      );
+      if (disposed) {
+        fn6();
+        return;
+      }
+      unlistenWhisperSt = fn6;
     })();
 
     const onKey = (ev: KeyboardEvent) => handleKeydown(ev);
@@ -2108,6 +2157,7 @@
       unlistenDl?.();
       unlistenFfmpegDl?.();
       unlistenFfmpegSt?.();
+      unlistenWhisperSt?.();
     };
   });
 
@@ -3757,30 +3807,60 @@
         <div class="ec-head">
           <div>
             <h3>本地离线语音转录引擎</h3>
-            <p>100% 在本机 CPU / GPU 离线运行，视频声音绝不上传第三方云端；配合 PinShot 现有本地 Ollama / 大模型配置自动生成双语字幕。</p>
+            <p>100% 在本机 CPU / GPU 离线运行，视频声音绝不上传第三方云端；点击下载任意语音模型即可自动完成语音引擎配置，无需手动干预。</p>
           </div>
           <span class="engine-pill" class:ready={whisperStatus.binaryInstalled}>
-            {whisperStatus.binaryInstalled ? '引擎已就绪' : '未配置引擎'}
+            {#if whisperStatus.binaryInstalled}
+              已就绪 · 可直接使用
+            {:else if configuringWhisperEngine || downloadingModelId}
+              正在自动配置引擎…
+            {:else}
+              下载模型时自动配置
+            {/if}
           </span>
         </div>
         {#if whisperStatus.binaryPath}
           <div class="ec-path mono">{whisperStatus.binaryPath}</div>
         {/if}
         <div class="ec-actions">
-          <button type="button" class="btn-primary-sm" aria-label="选择本机离线语音转录引擎程序" onclick={handlePickWhisperBinary}>
-            指定本地引擎路径
+          {#if !whisperStatus.binaryInstalled}
+            <button
+              type="button"
+              class="btn-primary-sm"
+              disabled={configuringWhisperEngine || Boolean(downloadingModelId)}
+              aria-label="自动下载并配置本地离线语音转录引擎"
+              onclick={() => void handleAutoConfigureWhisperEngine(false)}
+            >
+              <Icon name={configuringWhisperEngine ? 'loader' : 'download'} size={13} />
+              <span>{configuringWhisperEngine ? '正在自动配置引擎…' : '立即自动配置引擎'}</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="btn-ghost-sm"
+            disabled={configuringWhisperEngine}
+            aria-label="高级选项：手动选择本机离线语音转录引擎程序"
+            onclick={handlePickWhisperBinary}
+          >
+            手动指定引擎路径
           </button>
           <label class="chk-inline">
             <input type="checkbox" bind:checked={whisperUseMirror} />
-            <span>优先国内镜像源加速下载模型 (hf-mirror.com)</span>
+            <span>优先国内镜像源加速下载 (hf-mirror.com)</span>
           </label>
         </div>
 
-        {#if downloadProgress && downloadingModelId}
-          <div class="dl-bar">
-            <div class="dl-bar-fill" style={`width: ${downloadProgress.percent}%;`}></div>
+        {#if downloadProgress && (downloadingModelId || configuringWhisperEngine)}
+          <div class="dl-bar" role="status" aria-live="polite">
+            <div class="dl-bar-fill" style={`width: ${Math.max(2, Math.min(100, downloadProgress.percent))}%;`}></div>
             <span class="mono">
-              正在下载 {downloadProgress.modelId}: {downloadProgress.percent}% ({formatFileSize(downloadProgress.downloadedBytes)} / {formatFileSize(downloadProgress.totalBytes)})
+              {#if downloadProgress.modelId === '__engine__' || downloadProgress.status === 'downloading_engine' || downloadProgress.status === 'installing_engine'}
+                {downloadProgress.status === 'installing_engine'
+                  ? '正在校验并自动配置离线语音引擎…'
+                  : `正在自动下载离线语音引擎：${downloadProgress.percent}% (${formatFileSize(downloadProgress.downloadedBytes)} / ${formatFileSize(downloadProgress.totalBytes)})`}
+              {:else}
+                正在下载 {downloadProgress.modelId}：{downloadProgress.percent}% ({formatFileSize(downloadProgress.downloadedBytes)} / {formatFileSize(downloadProgress.totalBytes)})
+              {/if}
             </span>
           </div>
         {/if}

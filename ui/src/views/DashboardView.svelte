@@ -1006,6 +1006,14 @@
     }
   }
 
+  async function handleExitApplication(): Promise<void> {
+    try {
+      await exitApplication();
+    } catch (err) {
+      notify(`退出软件失败：${errText(err)}`);
+    }
+  }
+
   async function handlePickLocalImage(): Promise<void> {
     try {
       const path = await pickLocalImagePath('选择要打开编辑的照片或图片');
@@ -2478,6 +2486,16 @@
           {#if feedbackUnreadCount > 0}
             <span class="util-count mono">{feedbackUnreadCount}</span>
           {/if}
+        </button>
+
+        <button
+          type="button"
+          class="util-btn util-btn-exit"
+          aria-label="完全退出瞬贴 PinShot 软件"
+          onclick={handleExitApplication}
+        >
+          <Icon name="log-out" size={15} />
+          <span>退出软件</span>
         </button>
       </div>
 

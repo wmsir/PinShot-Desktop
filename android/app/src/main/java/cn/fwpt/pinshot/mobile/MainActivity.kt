@@ -23,24 +23,26 @@ import java.io.File
 
 class MainActivity : ComponentActivity() {
     private var incomingMediaUri by mutableStateOf<Uri?>(null)
+    private var incomingImageUri by mutableStateOf<Uri?>(null)
     private var shortcutEventCounter by mutableStateOf(0)
     private var latestShortcutAction by mutableStateOf<HardwareShortcutAction?>(null)
     private var latestPercentJump by mutableStateOf<Int?>(null)
     private var isInPipMode by mutableStateOf(false)
-    private var isPlayerTabActive by mutableStateOf(true)
+    private var isPlayerTabActive by mutableStateOf(false)
     private var currentVideoAspect = Rational(16, 9)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        incomingMediaUri = extractIncomingMediaUri(intent)
+        dispatchIncomingIntent(intent)
         setContent {
             PinShotMobileApp(
                 initialMediaUri = incomingMediaUri,
+                initialImageUri = incomingImageUri,
                 shortcutTick = shortcutEventCounter,
                 shortcutAction = latestShortcutAction,
                 percentJump = latestPercentJump,
                 isInPipMode = isInPipMode,
-                onActiveTabChanged = { tab -> isPlayerTabActive = (tab == 0) },
+                onPlayerScreenActiveChanged = { active -> isPlayerTabActive = active },
                 onVideoSizeChanged = { w, h ->
                     if (w > 0 && h > 0) {
                         val ratio = w.toFloat() / h.toFloat()
@@ -64,6 +66,15 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        dispatchIncomingIntent(intent)
+    }
+
+    private fun dispatchIncomingIntent(intent: Intent?) {
+        val imgUri = extractIncomingImageUri(intent)
+        if (imgUri != null) {
+            incomingImageUri = imgUri
+            return
+        }
         extractIncomingMediaUri(intent)?.let { incomingMediaUri = it }
     }
 
@@ -141,8 +152,25 @@ class MainActivity : ComponentActivity() {
         else -> null
     }
 
+    @Suppress("DEPRECATION")
+    private fun extractIncomingImageUri(intent: Intent?): Uri? {
+        if (intent == null) return null
+        val mime = intent.type.orEmpty()
+        if (!mime.startsWith("image/", ignoreCase = true)) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            else -> null
+        }
+    }
+
     private fun extractIncomingMediaUri(intent: Intent?): Uri? {
         if (intent == null || intent.action != Intent.ACTION_VIEW) return null
+        if (intent.type?.startsWith("image/", ignoreCase = true) == true) return null
         val uri = intent.data ?: return null
         if (uri.scheme.equals("file", ignoreCase = true)) {
             val path = uri.path ?: return null

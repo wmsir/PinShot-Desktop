@@ -158,6 +158,7 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('download_ppocr_engine');
     expect(invoked).toContain('install_ppocr_engine_from_zip');
     expect(invoked).toContain('uninstall_ppocr_engine');
+    expect(invoked).toContain('ensure_whisper_engine_ready');
     // v1.7.0 Smart Table Workbench, In-Place Screen Translation, Bidirectional Privacy Vault & Click-Driven SOP
     expect(invoked).toContain('get_privacy_vault_status');
     expect(invoked).toContain('set_privacy_vault_custom_terms');
@@ -361,7 +362,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.5');
+    expect(APP_VERSION).toBe('1.12.6');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

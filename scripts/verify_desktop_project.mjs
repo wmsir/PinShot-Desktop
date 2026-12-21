@@ -1181,6 +1181,38 @@ runSection('g', 'Real-runtime regression guards (version parity, v1.0.3 PDF/serv
         'apply_window_capture_exclusion() must guard set_window_excluded_from_capture with is_transparent_webview_window(...) on Windows'
       );
     }
+
+    // 11. v1.12.6 Windows close-button / DWMWA_CLOAK visibility desync regression guard
+    const showMainMatch = /\bfn\s+show_main_window_impl\b[\s\S]{0,1800}/.exec(winRsRaw);
+    if (!showMainMatch || /if\s*!\s*was_cloaked[\s\S]{0,80}win\.show\(\)/.test(showMainMatch[0]) || !showMainMatch[0].includes('win.show()')) {
+      addError(
+        tauriWindowsPath,
+        1,
+        'windows-cloak-show-sync-missing',
+        'show_main_window_impl() must unconditionally call win.show() before uncloaking so Tao WindowFlags::VISIBLE stays true and CloseRequested hide() never becomes a no-op'
+      );
+    }
+    if (!/\bpub\s+fn\s+hide_window_reliably\b/.test(winRsRaw)) {
+      addError(
+        tauriWindowsPath,
+        1,
+        'hide-window-reliably-missing',
+        'src-tauri/src/windows.rs must define pub fn hide_window_reliably(...) with Win32 IsWindowVisible + ShowWindow(SW_HIDE) fallback'
+      );
+    }
+  }
+  const closeLibPath = path.join(ROOT, 'src-tauri/src/lib.rs');
+  if (fs.existsSync(closeLibPath)) {
+    const libRsRaw = stripRustComments(readUtf8(closeLibPath));
+    const closeBlock = /WindowEvent::CloseRequested[\s\S]{0,2600}/.exec(libRsRaw);
+    if (!closeBlock || !closeBlock[0].includes('hide_main_window') || !closeBlock[0].includes('request_graceful_app_exit')) {
+      addError(
+        closeLibPath,
+        1,
+        'main-close-lifecycle-unguarded',
+        'WindowEvent::CloseRequested for main window must route hide through windows::hide_main_window(app) and exit through request_graceful_app_exit(app)'
+      );
+    }
   }
 
   // 4. Ban <a ... download> / .download = blob download anti-pattern (broken in macOS WKWebView)

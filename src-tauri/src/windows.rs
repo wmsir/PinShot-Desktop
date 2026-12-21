@@ -1151,9 +1151,13 @@ fn show_main_window_impl(app: &AppHandle, force_compositor_cycle: bool) {
         let was_cloaked = false;
 
         let _ = win.unminimize();
-        if !was_cloaked {
-            let _ = win.show();
-        }
+        // Always synchronize Tauri/Tao's internal `WindowFlags::VISIBLE` to `true` before
+        // uncloaking. Startup cloaking uses `show_window_no_activate` directly on the HWND, which
+        // bypasses Tao's visibility cache; skipping `win.show()` here would leave Tao believing
+        // the window is still hidden and turn subsequent `win.hide()` calls (such as clicking the
+        // Windows close `×` button) into silent no-ops. Calling `win.show()` while still cloaked
+        // keeps cold-start presentation completely flash-free.
+        let _ = win.show();
         apply_window_capture_exclusion(&win, should_exclude);
 
         #[cfg(target_os = "windows")]
@@ -1182,16 +1186,44 @@ fn show_main_window_impl(app: &AppHandle, force_compositor_cycle: bool) {
     }
 }
 
+/// Returns `true` if Tauri reports `win` visible OR (on Windows) the underlying HWND still has
+/// `WS_VISIBLE` (`IsWindowVisible != 0`).
+pub fn is_window_actually_visible(win: &WebviewWindow) -> bool {
+    if win.is_visible().unwrap_or(false) {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        return pinshot_platform::is_window_visible_raw(hwnd.0 as isize);
+    }
+    false
+}
+
+/// Hides `win` reliably across both Tauri/Tao and raw Win32 state: disables DWM fade transitions,
+/// clears any active startup cloak on `main`, invokes `win.hide()`, and on Windows enforces
+/// `ShowWindow(SW_HIDE)` if the OS HWND still reports visible.
+pub fn hide_window_reliably(win: &WebviewWindow) {
+    disable_dwm_transitions(win);
+    #[cfg(target_os = "windows")]
+    if win.label() == WINDOW_MAIN && MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst) {
+        if let Ok(hwnd) = win.hwnd() {
+            let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
+        }
+    }
+    let _ = win.hide();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = win.hwnd() {
+        let hwnd_raw = hwnd.0 as isize;
+        if pinshot_platform::is_window_visible_raw(hwnd_raw) {
+            let _ = pinshot_platform::hide_window_raw(hwnd_raw);
+            let _ = win.hide();
+        }
+    }
+}
+
 pub fn hide_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window(WINDOW_MAIN) {
-        disable_dwm_transitions(&win);
-        #[cfg(target_os = "windows")]
-        if MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst) {
-            if let Ok(hwnd) = win.hwnd() {
-                let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
-            }
-        }
-        let _ = win.hide();
+        hide_window_reliably(&win);
     }
 }
 
@@ -1211,17 +1243,14 @@ pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
         if let Some(win) = app.get_webview_window(label) {
             disable_dwm_transitions(&win);
             #[cfg(target_os = "windows")]
-            if label == WINDOW_MAIN && MAIN_WINDOW_CLOAKED.swap(false, Ordering::SeqCst) {
-                if let Ok(hwnd) = win.hwnd() {
-                    let _ = pinshot_platform::set_window_cloaked(hwnd.0 as isize, false);
-                }
-                let _ = win.hide();
+            if label == WINDOW_MAIN && MAIN_WINDOW_CLOAKED.load(Ordering::SeqCst) {
+                hide_window_reliably(&win);
                 continue;
             }
-            let was_vis = win.is_visible().unwrap_or(false);
+            let was_vis = is_window_actually_visible(&win);
             if was_vis {
                 any_visible = true;
-                let _ = win.hide();
+                hide_window_reliably(&win);
             }
         }
     }
@@ -3026,5 +3055,28 @@ mod tests {
         assert_eq!(recording_border_color_rgb("gif", false), 0x0EA5E9);
         assert_eq!(recording_border_color_rgb("scroll", false), 0x38BDF8);
         assert_eq!(recording_border_color_rgb("mp4", true), 0xF59E0B);
+    }
+
+    #[test]
+    fn windows_main_reveal_always_syncs_tao_visibility_before_uncloak() {
+        let src = include_str!("windows.rs");
+        let start = src
+            .find("fn show_main_window_impl(")
+            .expect("show_main_window_impl must exist");
+        let body = &src[start..(start + 1800).min(src.len())];
+        assert!(
+            !body.contains("if !was_cloaked"),
+            "show_main_window_impl must NEVER skip win.show() when was_cloaked is true (causes Windows close button no-op)"
+        );
+        let show_pos = body
+            .find("let _ = win.show();")
+            .expect("show_main_window_impl must unconditionally call win.show()");
+        let uncloak_pos = body
+            .find("set_window_cloaked(hwnd.0 as isize, false)")
+            .expect("show_main_window_impl must uncloak main window");
+        assert!(
+            show_pos < uncloak_pos,
+            "win.show() must execute before DWMWA_CLOAK uncloak so Tao visibility stays synced with zero flash"
+        );
     }
 }

@@ -988,11 +988,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
             "tray_clear_ct" => dispatch_hotkey_action(handle, HotkeyAction::ToggleClickThrough),
             "tray_show" => windows::show_main_window(handle),
             "tray_quit" => {
-                let app_exit = handle.clone();
-                std::thread::spawn(move || {
-                    commands::settings::prepare_for_process_exit(&app_exit);
-                    app_exit.exit(0);
-                });
+                commands::settings::request_graceful_app_exit(handle);
             }
             _ => {}
         })
@@ -1734,18 +1730,13 @@ pub fn run() {
                         .unwrap_or(false);
                     if should_hide {
                         api.prevent_close();
-                        let _ = window.hide();
+                        windows::hide_main_window(app);
                     } else {
                         // Hidden prewarmed tool windows (`overlay`, `recorder-bar`) would keep the
                         // process alive as an unrecoverable headless zombie if `main` were simply
                         // closed; perform graceful shutdown and terminate the app cleanly instead.
                         api.prevent_close();
-                        let _ = window.hide();
-                        let app_exit = app.clone();
-                        std::thread::spawn(move || {
-                            commands::settings::prepare_for_process_exit(&app_exit);
-                            app_exit.exit(0);
-                        });
+                        commands::settings::request_graceful_app_exit(app);
                     }
                 } else if label == windows::WINDOW_SPLIT_DOCK {
                     // Intercept Alt+F4 / OS close on the Split-Screen Reference Dock so the Win32
@@ -1937,11 +1928,7 @@ pub fn run() {
                         commands::sop::abort_sop_recorder_nonblocking(app, &state);
                     }
                 } else if label == windows::WINDOW_MAIN {
-                    let app_exit = app.clone();
-                    std::thread::spawn(move || {
-                        commands::settings::prepare_for_process_exit(&app_exit);
-                        app_exit.exit(0);
-                    });
+                    commands::settings::request_graceful_app_exit(app);
                 }
             }
             _ => {}
@@ -2097,6 +2084,7 @@ pub fn run() {
             commands::media_player::register_external_font_file,
             commands::media_player::save_media_playback_progress,
             commands::media_player::get_whisper_engine_status,
+            commands::media_player::ensure_whisper_engine_ready,
             commands::media_player::enable_whisper_binary,
             commands::media_player::set_active_whisper_model,
             commands::media_player::delete_whisper_model,
@@ -2306,13 +2294,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
-                pinshot_platform::destroy_native_recording_border();
-                let _ = pinshot_platform::release_split_dock_work_area();
-                let _ = pinshot_platform::restore_fitted_external_window();
-                if let Some(st) = app.try_state::<AppState>() {
-                    st.finalize_active_media_on_exit();
-                    st.flush_pending_persistence();
-                }
+                commands::settings::prepare_for_process_exit(app);
             }
             _ => {}
         });

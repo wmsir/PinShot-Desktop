@@ -24,6 +24,14 @@ import kotlin.coroutines.coroutineContext
 
 enum class ProFeatureKey(val wireName: String, val label: String, val isPro: Boolean) {
     UNIVERSAL_MEDIA_PLAYBACK("universal_media_playback", "全格式视频/音频播放与手势逐帧操控", false),
+    BASIC_CAPTURE_ANNOTATE("basic_capture_annotate", "截屏导入、常用标注、手动马赛克/模糊、取色扫码与 PDF", false),
+    UNLIMITED_PIN("unlimited_pin", "无限置顶贴图、分组管理与跨应用悬浮置顶", true),
+    LONG_SCREENSHOT("long_screenshot", "智能去重滚动长截图与多图拼图", true),
+    ADVANCED_ANNOTATION("advanced_annotation", "高级标注（荧光笔/步骤/聚光灯/放大镜）与渐变美化水印", true),
+    OFFLINE_OCR("offline_ocr", "离线文字识别、智能敏感信息脱敏、截图翻译与全文搜字", true),
+    SCREEN_RECORD("screen_record", "高清录屏、视频抽帧工坊与循环 GIF 导出", true),
+    CLOUD_UPLOAD("cloud_upload", "个人图床一键上传（WebDAV/S3/自定义接口）与云剪贴板同步", true),
+    GUIDE_EXPORT("guide_export", "多图一键生成图文 SOP 操作手册（HTML/Markdown/PDF/长图）", true),
     AI_SUBTITLE_STUDY("ai_subtitle_study", "离线 AI 双语字幕、A-B 精听复读与生词本", true),
     MEDIA_POSTER_WALL("media_poster_wall", "云盘 / NAS 刮削海报墙（WebDAV/SMB/Emby/网盘）", true),
     PRO_VIDEO_ENHANCE("pro_video_enhance", "轻量画质增强与外挂字体深度渲染", true)

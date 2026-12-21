@@ -2704,6 +2704,13 @@ export async function getWhisperEngineStatus(): Promise<WhisperEngineStatus> {
   return invoke<WhisperEngineStatus>('get_whisper_engine_status');
 }
 
+export async function ensureWhisperEngineReady(useMirror = true): Promise<WhisperEngineStatus> {
+  if (!isTauriRuntime()) {
+    return getWhisperEngineStatus();
+  }
+  return invoke<WhisperEngineStatus>('ensure_whisper_engine_ready', { useMirror });
+}
+
 export async function enableWhisperBinary(binaryPath: string): Promise<WhisperEngineStatus> {
   return invoke<WhisperEngineStatus>('enable_whisper_binary', { binaryPath });
 }
