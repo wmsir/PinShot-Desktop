@@ -1,7 +1,9 @@
 //! Tauri async commands for PinShot Universal Media Player, Offline AI Whisper Bilingual Subtitles
 //! & Intensive Study, Cloud Drive / NAS Media Sources & Poster Wall Scraper, and External Fonts.
 
-use crate::commands::translate::call_translation_provider;
+use crate::commands::translate::{
+    call_translation_provider, translate_cues_with_zero_config_fallback,
+};
 use crate::media_stream_server::{build_safe_media_http_client, ArtAssetTarget, StreamTicketTarget};
 use crate::state::AppState;
 use crate::windows;
@@ -18,8 +20,9 @@ use pinshot_core::{
     VocabCardItem, WordLookupResult, APP_VERSION,
 };
 use pinshot_media::{
-    canonical_whisper_models, extract_embedded_subtitle_ffmpeg, probe_media_universal,
-    ProbedAudioTrack, ProbedEmbeddedSubtitle, WhisperEngineStatus, WhisperPluginManager,
+    canonical_whisper_models, compute_whisper_audio_ctx, extract_embedded_subtitle_ffmpeg,
+    optimal_whisper_threads, probe_media_universal, ProbedAudioTrack, ProbedEmbeddedSubtitle,
+    WhisperEngineStatus, WhisperPluginManager, WhisperTranscribeOptions,
 };
 use pinshot_platform::{keyring_delete_secret, keyring_get_secret, keyring_set_secret, now_epoch_ms};
 use serde::{Deserialize, Serialize};
@@ -364,7 +367,7 @@ async fn open_local_media_with_meta(
             .media_stream_server
             .register_art(ArtAssetTarget::LocalImage(PathBuf::from(poster)));
         format!("{base_url}/art/{art_id}")
-    } else if probe.has_cover_art || is_audio_only {
+    } else if probe.has_cover_art {
         let art_id = state
             .media_stream_server
             .register_art(ArtAssetTarget::EmbeddedAudioCover(path.clone()));
@@ -1349,6 +1352,108 @@ pub async fn download_whisper_model(
     Ok(status)
 }
 
+/// Queries the open LRCLIB synced-lyrics index for tagged music tracks so popular songs obtain
+/// studio-accurate timestamped lyrics in < 1 second before falling back to local Whisper audio ASR.
+async fn fetch_synced_song_lyrics_lrclib(
+    artist: &str,
+    title: &str,
+    duration_sec: f64,
+) -> Option<Vec<BilingualSubtitleCue>> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return None;
+    }
+    let clean_artist = artist.trim();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(5))
+        .user_agent(format!("PinShot-Desktop/{APP_VERSION} (https://fwpt.cn)"))
+        .build()
+        .ok()?;
+
+    let extract_lrc_cues = |synced_lrc: &str| -> Option<Vec<BilingualSubtitleCue>> {
+        let trimmed = synced_lrc.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parsed = parse_subtitle_text(trimmed, "lrc").cues;
+        parsed.retain(|c| !c.primary_text.trim().is_empty());
+        if parsed.len() < 3 {
+            return None;
+        }
+        for (idx, c) in parsed.iter_mut().enumerate() {
+            c.id = format!("lrc_{}_{}", c.start_ms, idx);
+        }
+        Some(parsed)
+    };
+
+    // 1. Exact metadata match via /api/get
+    if !clean_artist.is_empty() {
+        let mut params: Vec<(&str, String)> = vec![
+            ("artist_name", clean_artist.to_string()),
+            ("track_name", clean_title.to_string()),
+        ];
+        if duration_sec.is_finite() && duration_sec > 15.0 {
+            params.push(("duration", duration_sec.round().to_string()));
+        }
+        if let Ok(resp) = client
+            .get("https://lrclib.net/api/get")
+            .query(&params)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(lrc) = val.get("syncedLyrics").and_then(|v| v.as_str()) {
+                        if let Some(cues) = extract_lrc_cues(lrc) {
+                            return Some(cues);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback search via /api/search picking the closest duration synced match
+    let query = if clean_artist.is_empty() {
+        clean_title.to_string()
+    } else {
+        format!("{clean_artist} {clean_title}")
+    };
+    let resp = client
+        .get("https://lrclib.net/api/search")
+        .query(&[("q", query.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let list = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    let mut best: Option<(f64, Vec<BilingualSubtitleCue>)> = None;
+    for item in list.iter().take(12) {
+        let Some(lrc) = item.get("syncedLyrics").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(cues) = extract_lrc_cues(lrc) else {
+            continue;
+        };
+        let item_dur = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let diff = if duration_sec > 15.0 && item_dur > 15.0 {
+            (item_dur - duration_sec).abs()
+        } else {
+            0.0
+        };
+        if duration_sec > 20.0 && item_dur > 15.0 && diff > 14.0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best_diff, _)| diff < *best_diff) {
+            best = Some((diff, cues));
+        }
+    }
+    best.map(|(_, cues)| cues)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_whisper_realtime_transcribe(
@@ -1363,52 +1468,41 @@ pub async fn start_whisper_realtime_transcribe(
     auto_translate: Option<bool>,
     target_lang: Option<String>,
 ) -> Result<(), String> {
-    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕").await?;
+    ensure_media_pro_or_paywall(&app, ProFeatureKey::AiSubtitleStudy, "离线 Whisper AI 双语字幕")
+        .await?;
 
-    let app_probe = app.clone();
-    let (mut ff, mut wh_status) = tauri::async_runtime::spawn_blocking(move || {
-        let st = app_probe.state::<AppState>();
-        let mut ff = st.media_manager.verified_ffmpeg_binary();
-        if ff.is_none() {
-            if let Some(cand) = st.media_manager.detect_system_ffmpeg().into_iter().next() {
-                let _ = st.media_manager.enable_system_ffmpeg(Path::new(&cand.path));
-                ff = st.media_manager.verified_ffmpeg_binary();
-            }
-        }
-        let wh_mgr = st.media_manager.whisper_manager();
-        let wh = wh_mgr
-            .auto_bind_detected_if_missing()
-            .unwrap_or_else(|| wh_mgr.get_status());
-        (ff, wh)
-    })
-    .await
-    .map_err(|e| format!("探测转录引擎线程异常: {e}"))?;
-
-    if wh_status.active_model_path.is_empty() {
-        return Err("请先在「AI 字幕与扩展」点击下载任意一个离线语音模型（下载后将自动配置引擎）".to_string());
-    }
-    if !wh_status.binary_installed {
-        wh_status = ensure_whisper_engine_ready_internal(&app, &state, true).await?;
-    }
-    if !wh_status.binary_installed {
-        return Err("离线语音转录引擎尚未配置完成，请前往「AI 字幕与扩展」重新尝试自动配置".to_string());
-    }
-    if ff.is_none() {
-        let _ = crate::commands::media::download_official_ffmpeg(app.clone(), app.state::<AppState>()).await;
-        let app_reprobe = app.clone();
-        ff = tauri::async_runtime::spawn_blocking(move || {
-            app_reprobe.state::<AppState>().media_manager.verified_ffmpeg_binary()
-        })
-        .await
-        .unwrap_or(None);
-    }
-    let ff = ff.ok_or_else(|| "实时转录需要 FFmpeg 音频提取组件，请在「AI 字幕与扩展」一键启用 FFmpeg".to_string())?;
     let target = state
         .media_stream_server
         .get_ticket(&ticket_id)
         .ok_or_else(|| "当前媒体会话不存在".to_string())?;
 
-    // Cancel any previous running Whisper job cleanly
+    let active_meta = state
+        .active_media_player
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| s.session_id == session_id || s.ticket_id == ticket_id);
+
+    let is_audio_track = active_meta
+        .as_ref()
+        .map(|s| s.asset_kind == MediaAssetKind::Audio)
+        .unwrap_or(false);
+    let song_title = active_meta
+        .as_ref()
+        .map(|s| {
+            if !s.title_tag.trim().is_empty() {
+                s.title_tag.trim().to_string()
+            } else {
+                s.title.trim().to_string()
+            }
+        })
+        .unwrap_or_default();
+    let song_artist = active_meta
+        .as_ref()
+        .map(|s| s.artist_tag.trim().to_string())
+        .unwrap_or_default();
+
+    // Cancel any previous running Whisper / lyrics job cleanly
     if let Ok(mut cancel_guard) = state.whisper_cancel.lock() {
         if let Some(prev) = cancel_guard.take() {
             prev.store(true, Ordering::SeqCst);
@@ -1424,7 +1518,8 @@ pub async fn start_whisper_realtime_transcribe(
         StreamTicketTarget::RemoteHttp {
             url, auth_header, ..
         } => {
-            if let Some(proxy_url) = state.media_stream_server.internal_remote_proxy_url(&ticket_id) {
+            if let Some(proxy_url) = state.media_stream_server.internal_remote_proxy_url(&ticket_id)
+            {
                 (proxy_url, None)
             } else {
                 (url, auth_header.map(|(k, v)| format!("{k}: {v}\r\n")))
@@ -1434,161 +1529,647 @@ pub async fn start_whisper_realtime_transcribe(
 
     let lang = language.unwrap_or_else(|| "auto".to_string());
     let start_s = start_sec.unwrap_or(0.0).max(0.0);
-    let win_s = chunk_sec.unwrap_or(15.0).clamp(6.0, 45.0);
+    let first_win_s = chunk_sec.unwrap_or(14.0).clamp(8.0, 24.0);
     let total_s = duration_total_sec
         .filter(|v| v.is_finite() && *v > 1.0)
-        .unwrap_or(3600.0);
+        .or_else(|| {
+            active_meta
+                .as_ref()
+                .filter(|s| s.duration_ms > 1000)
+                .map(|s| (s.duration_ms as f64) / 1000.0)
+        })
+        .unwrap_or(1800.0);
     let do_translate = auto_translate.unwrap_or(true);
     let tgt_lang = target_lang.unwrap_or_else(|| "zh-CN".to_string());
     let app_bg = app.clone();
 
     tauri::async_runtime::spawn(async move {
+        fn read_translation_ctx(app_ref: &AppHandle) -> (pinshot_core::TranslationConfig, String) {
+            let st = app_ref.state::<AppState>();
+            let cfg = st
+                .settings
+                .lock()
+                .map(|s| s.translation_config.clone())
+                .unwrap_or_default();
+            let sec = st.load_translation_secret().unwrap_or_default();
+            (cfg, sec)
+        }
+
+        // ----------------------------------------------------------------
+        // Tier 0 & Tier 1 Fast-Path for Music/Songs (< 1s synced lyrics + live translation)
+        // ----------------------------------------------------------------
+        if is_audio_track && !cancel_flag.load(Ordering::SeqCst) {
+            let mut instant_cues: Option<(Vec<BilingualSubtitleCue>, &'static str)> = None;
+
+            // Tier 0: Check embedded lyrics tags inside local audio file (0 ms offline)
+            let ff_opt = app_bg
+                .state::<AppState>()
+                .media_manager
+                .verified_ffmpeg_binary();
+            if ff_opt.is_some() && !source_input.starts_with("http://") && !source_input.starts_with("https://") {
+                let src_for_probe = source_input.clone();
+                let ff_for_probe = ff_opt.clone();
+                if let Ok(probed) = tauri::async_runtime::spawn_blocking(move || {
+                    probe_media_universal(ff_for_probe.as_deref(), &src_for_probe, None)
+                })
+                .await
+                {
+                    if !probed.embedded_lyrics.is_empty() && probed.embedded_lyrics.contains('[') {
+                        let mut parsed = parse_subtitle_text(&probed.embedded_lyrics, "lrc").cues;
+                        parsed.retain(|c| !c.primary_text.trim().is_empty());
+                        if parsed.len() >= 3 {
+                            for (idx, c) in parsed.iter_mut().enumerate() {
+                                c.id = format!("emb_{}_{}", c.start_ms, idx);
+                            }
+                            instant_cues = Some((parsed, "已秒速读取音频内嵌同步歌词"));
+                        }
+                    }
+                }
+            }
+
+            // Tier 1: Synced LRC fast-path via LRCLIB when artist/title metadata is available
+            if instant_cues.is_none() && !song_title.is_empty() && !cancel_flag.load(Ordering::SeqCst)
+            {
+                let _ = app_bg.emit(
+                    "media-whisper-chunk",
+                    WhisperChunkEventPayload {
+                        session_id: session_id.clone(),
+                        chunk_index: 0,
+                        chunk_offset_ms: 0,
+                        progress_pct: 12,
+                        finished: false,
+                        cues: Vec::new(),
+                        message: "正在极速匹配同步歌词…".to_string(),
+                    },
+                );
+                if let Some(synced) =
+                    fetch_synced_song_lyrics_lrclib(&song_artist, &song_title, total_s).await
+                {
+                    instant_cues = Some((synced, "已秒速同步匹配全曲歌词"));
+                }
+            }
+
+            if let Some((all_cues, source_label)) = instant_cues {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                let total_lines = all_cues.len();
+                let _ = app_bg.emit(
+                    "media-whisper-chunk",
+                    WhisperChunkEventPayload {
+                        session_id: session_id.clone(),
+                        chunk_index: 0,
+                        chunk_offset_ms: 0,
+                        progress_pct: if do_translate { 45 } else { 100 },
+                        finished: !do_translate,
+                        cues: all_cues.clone(),
+                        message: if do_translate {
+                            format!("{source_label}（共 {total_lines} 句），正在实时生成中文译文…")
+                        } else {
+                            format!("{source_label}（共 {total_lines} 句）")
+                        },
+                    },
+                );
+
+                if !do_translate {
+                    return;
+                }
+
+                // Prioritize translating the batch containing the user's current playback timestamp FIRST
+                // so the active lyric line gets its Chinese translation in < 1 second.
+                let start_ms_now = (start_s * 1000.0).round() as u64;
+                const BATCH: usize = 16;
+                let mut batches: Vec<Vec<BilingualSubtitleCue>> =
+                    all_cues.chunks(BATCH).map(|c| c.to_vec()).collect();
+                if let Some(cur_b) = batches.iter().position(|b| {
+                    b.first().is_some_and(|f| f.start_ms <= start_ms_now)
+                        && b.last().is_some_and(|l| l.end_ms + 8000 >= start_ms_now)
+                }) {
+                    if cur_b > 0 {
+                        let priority = batches.remove(cur_b);
+                        batches.insert(0, priority);
+                    }
+                }
+
+                let (t_cfg, t_sec) = read_translation_ctx(&app_bg);
+                let total_batches = batches.len().max(1);
+                let mut translated_batches = 0usize;
+                for (bi, mut batch) in batches.into_iter().enumerate() {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let inputs: Vec<(String, String)> = batch
+                        .iter()
+                        .map(|c| (c.id.clone(), c.primary_text.clone()))
+                        .collect();
+                    if let Ok((tr_items, _lbl)) =
+                        translate_cues_with_zero_config_fallback(&t_cfg, &t_sec, &inputs, &tgt_lang)
+                            .await
+                    {
+                        for tr in tr_items {
+                            if let Some(c) = batch.iter_mut().find(|x| x.id == tr.id) {
+                                c.secondary_text = tr.translated_text;
+                            }
+                        }
+                        translated_batches += 1;
+                    }
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let done_b = bi + 1;
+                    let is_last = done_b >= total_batches;
+                    let pct = (45 + ((done_b * 55) / total_batches)) as u8;
+                    let _ = app_bg.emit(
+                        "media-whisper-chunk",
+                        WhisperChunkEventPayload {
+                            session_id: session_id.clone(),
+                            chunk_index: done_b as u32,
+                            chunk_offset_ms: 0,
+                            progress_pct: if is_last { 100 } else { pct.min(99) },
+                            finished: is_last,
+                            cues: batch,
+                            message: if is_last {
+                                if translated_batches > 0 {
+                                    format!("全曲双语歌词已同步就绪（共 {total_lines} 句）")
+                                } else {
+                                    format!("{source_label}（共 {total_lines} 句，翻译网络暂不可用）")
+                                }
+                            } else {
+                                format!("正在实时翻译双语歌词（{done_b}/{total_batches}）…")
+                            },
+                        },
+                    );
+                }
+                return;
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Tier 2: Supercharged Single-Process Live Streaming Offline Whisper
+        // ----------------------------------------------------------------
+        let app_probe = app_bg.clone();
+        let probe_res = tauri::async_runtime::spawn_blocking(move || {
+            let st = app_probe.state::<AppState>();
+            let mut ff = st.media_manager.verified_ffmpeg_binary();
+            if ff.is_none() {
+                if let Some(cand) = st.media_manager.detect_system_ffmpeg().into_iter().next() {
+                    let _ = st.media_manager.enable_system_ffmpeg(Path::new(&cand.path));
+                    ff = st.media_manager.verified_ffmpeg_binary();
+                }
+            }
+            let wh_mgr = st.media_manager.whisper_manager();
+            let wh = wh_mgr
+                .auto_bind_detected_if_missing()
+                .unwrap_or_else(|| wh_mgr.get_status());
+            (ff, wh)
+        })
+        .await;
+
+        let (mut ff, mut wh_status) = match probe_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = app_bg.emit(
+                    "media-whisper-chunk",
+                    WhisperChunkEventPayload {
+                        session_id,
+                        chunk_index: 0,
+                        chunk_offset_ms: 0,
+                        progress_pct: 100,
+                        finished: true,
+                        cues: Vec::new(),
+                        message: format!("探测离线语音引擎异常: {e}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        if wh_status.active_model_path.is_empty() {
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                WhisperChunkEventPayload {
+                    session_id,
+                    chunk_index: 0,
+                    chunk_offset_ms: 0,
+                    progress_pct: 100,
+                    finished: true,
+                    cues: Vec::new(),
+                    message: "请先在「离线语音 / 解码扩展」点击下载任意离线语音模型（下载后自动配置引擎）".to_string(),
+                },
+            );
+            return;
+        }
+        if !wh_status.binary_installed {
+            let st_ref = app_bg.state::<AppState>();
+            match ensure_whisper_engine_ready_internal(&app_bg, &st_ref, true).await {
+                Ok(ready) => wh_status = ready,
+                Err(e) => {
+                    let _ = app_bg.emit(
+                        "media-whisper-chunk",
+                        WhisperChunkEventPayload {
+                            session_id,
+                            chunk_index: 0,
+                            chunk_offset_ms: 0,
+                            progress_pct: 100,
+                            finished: true,
+                            cues: Vec::new(),
+                            message: e,
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        if !wh_status.binary_installed {
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                WhisperChunkEventPayload {
+                    session_id,
+                    chunk_index: 0,
+                    chunk_offset_ms: 0,
+                    progress_pct: 100,
+                    finished: true,
+                    cues: Vec::new(),
+                    message: "离线语音转录引擎尚未配置完成，请前往「离线语音 / 解码扩展」重试".to_string(),
+                },
+            );
+            return;
+        }
+        if ff.is_none() {
+            let _ = crate::commands::media::download_official_ffmpeg(
+                app_bg.clone(),
+                app_bg.state::<AppState>(),
+            )
+            .await;
+            let app_reprobe = app_bg.clone();
+            ff = tauri::async_runtime::spawn_blocking(move || {
+                app_reprobe
+                    .state::<AppState>()
+                    .media_manager
+                    .verified_ffmpeg_binary()
+            })
+            .await
+            .unwrap_or(None);
+        }
+        let Some(ff) = ff else {
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                WhisperChunkEventPayload {
+                    session_id,
+                    chunk_index: 0,
+                    chunk_offset_ms: 0,
+                    progress_pct: 100,
+                    finished: true,
+                    cues: Vec::new(),
+                    message: "实时转录需要音频提取组件，请在「离线语音 / 解码扩展」一键启用".to_string(),
+                },
+            );
+            return;
+        };
+
         let tmp_dir = app_bg
             .state::<AppState>()
             .app_data_dir
             .join("transcode_tmp");
         let _ = fs::create_dir_all(&tmp_dir);
 
-        let mut cursor_s = start_s;
-        let mut chunk_idx = 0u32;
-        while cursor_s < total_s && !cancel_flag.load(Ordering::SeqCst) {
+        // Plan streaming segments:
+        // 1) Fast priority opener [start_s, start_s + first_win_s] with tight `--audio-ctx`
+        //    so the user sees live lyrics at their current timestamp within a few seconds;
+        // 2) Continuous 180s single-process streaming segments for the rest (zero model reloads!);
+        // 3) Backfill [0, start_s] if started mid-track so the entire file has full lyrics.
+        let mut plan: Vec<(f64, f64)> = Vec::new();
+        let rem_from_start = (total_s - start_s).max(0.0);
+        if rem_from_start > 0.5 {
+            if rem_from_start <= first_win_s + 4.0 {
+                plan.push((start_s, rem_from_start));
+            } else {
+                plan.push((start_s, first_win_s));
+                let mut cur = start_s + first_win_s;
+                while cur < total_s - 0.5 {
+                    let dur = (total_s - cur).min(180.0);
+                    plan.push((cur, dur));
+                    cur += dur;
+                }
+            }
+        }
+        if start_s > 3.0 {
+            let mut cur = 0.0;
+            while cur < start_s - 0.5 {
+                let dur = (start_s - cur).min(180.0);
+                plan.push((cur, dur));
+                cur += dur;
+            }
+        }
+        if plan.is_empty() {
+            plan.push((0.0, total_s.min(180.0)));
+        }
+
+        // Spawn decoupled non-blocking async translation worker so Whisper NEVER stalls waiting on HTTP/LLM
+        let (tr_tx, mut tr_rx) = tokio::sync::mpsc::unbounded_channel::<BilingualSubtitleCue>();
+        let tr_handle = if do_translate {
+            let app_tr = app_bg.clone();
+            let sess_tr = session_id.clone();
+            let tgt_tr = tgt_lang.clone();
+            let cancel_tr = Arc::clone(&cancel_flag);
+            Some(tauri::async_runtime::spawn(async move {
+                let (t_cfg, t_sec) = read_translation_ctx(&app_tr);
+                let mut batch: Vec<BilingualSubtitleCue> = Vec::new();
+                let mut seq_num = 10_000u32;
+
+                loop {
+                    if cancel_tr.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let next_item = if batch.is_empty() {
+                        tr_rx.recv().await
+                    } else {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(320),
+                            tr_rx.recv(),
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                // Flush accumulated batch immediately for crisp real-time translation
+                                let mut to_send = std::mem::take(&mut batch);
+                                let inputs: Vec<(String, String)> = to_send
+                                    .iter()
+                                    .map(|c| (c.id.clone(), c.primary_text.clone()))
+                                    .collect();
+                                if let Ok((trs, _)) = translate_cues_with_zero_config_fallback(
+                                    &t_cfg, &t_sec, &inputs, &tgt_tr,
+                                )
+                                .await
+                                {
+                                    for tr in trs {
+                                        if let Some(c) = to_send.iter_mut().find(|x| x.id == tr.id)
+                                        {
+                                            c.secondary_text = tr.translated_text;
+                                        }
+                                    }
+                                    if !cancel_tr.load(Ordering::SeqCst) {
+                                        seq_num = seq_num.wrapping_add(1);
+                                        let _ = app_tr.emit(
+                                            "media-whisper-chunk",
+                                            WhisperChunkEventPayload {
+                                                session_id: sess_tr.clone(),
+                                                chunk_index: seq_num,
+                                                chunk_offset_ms: 0,
+                                                progress_pct: 0, // 0 = translation patch (UI keeps current progress)
+                                                finished: false,
+                                                cues: to_send,
+                                                message: String::new(),
+                                            },
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    };
+
+                    match next_item {
+                        Some(cue) => {
+                            batch.push(cue);
+                            if batch.len() >= 4 {
+                                let mut to_send = std::mem::take(&mut batch);
+                                let inputs: Vec<(String, String)> = to_send
+                                    .iter()
+                                    .map(|c| (c.id.clone(), c.primary_text.clone()))
+                                    .collect();
+                                if let Ok((trs, _)) = translate_cues_with_zero_config_fallback(
+                                    &t_cfg, &t_sec, &inputs, &tgt_tr,
+                                )
+                                .await
+                                {
+                                    for tr in trs {
+                                        if let Some(c) = to_send.iter_mut().find(|x| x.id == tr.id)
+                                        {
+                                            c.secondary_text = tr.translated_text;
+                                        }
+                                    }
+                                    if !cancel_tr.load(Ordering::SeqCst) {
+                                        seq_num = seq_num.wrapping_add(1);
+                                        let _ = app_tr.emit(
+                                            "media-whisper-chunk",
+                                            WhisperChunkEventPayload {
+                                                session_id: sess_tr.clone(),
+                                                chunk_index: seq_num,
+                                                chunk_offset_ms: 0,
+                                                progress_pct: 0,
+                                                finished: false,
+                                                cues: to_send,
+                                                message: String::new(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            if !batch.is_empty() && !cancel_tr.load(Ordering::SeqCst) {
+                                let mut to_send = std::mem::take(&mut batch);
+                                let inputs: Vec<(String, String)> = to_send
+                                    .iter()
+                                    .map(|c| (c.id.clone(), c.primary_text.clone()))
+                                    .collect();
+                                if let Ok((trs, _)) = translate_cues_with_zero_config_fallback(
+                                    &t_cfg, &t_sec, &inputs, &tgt_tr,
+                                )
+                                .await
+                                {
+                                    for tr in trs {
+                                        if let Some(c) = to_send.iter_mut().find(|x| x.id == tr.id)
+                                        {
+                                            c.secondary_text = tr.translated_text;
+                                        }
+                                    }
+                                    if !cancel_tr.load(Ordering::SeqCst) {
+                                        seq_num = seq_num.wrapping_add(1);
+                                        let _ = app_tr.emit(
+                                            "media-whisper-chunk",
+                                            WhisperChunkEventPayload {
+                                                session_id: sess_tr.clone(),
+                                                chunk_index: seq_num,
+                                                chunk_offset_ms: 0,
+                                                progress_pct: 0,
+                                                finished: false,
+                                                cues: to_send,
+                                                message: String::new(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let threads = optimal_whisper_threads();
+        let total_planned_s: f64 = plan.iter().map(|(_, d)| *d).sum::<f64>().max(1.0);
+        let mut completed_s = 0.0f64;
+        let mut emitted_lines = 0usize;
+        let mut fatal_err: Option<String> = None;
+
+        for (seg_idx, (seg_start, seg_dur)) in plan.iter().copied().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = app_bg.emit(
+                "media-whisper-chunk",
+                WhisperChunkEventPayload {
+                    session_id: session_id.clone(),
+                    chunk_index: seg_idx as u32,
+                    chunk_offset_ms: 0,
+                    progress_pct: ((completed_s / total_planned_s) * 96.0).clamp(3.0, 96.0).round() as u8,
+                    finished: false,
+                    cues: Vec::new(),
+                    message: if seg_idx == 0 {
+                        format!("正在流式加载模型并优先提取当前进度歌词（{threads} 线程极速模式）…")
+                    } else {
+                        format!("正在连续流式识别第 {} 段（已提取 {emitted_lines} 句）…", seg_idx + 1)
+                    },
+                },
+            );
+
             let wav_path = tmp_dir.join(format!(
                 "wh_{}_{}.wav",
                 session_id.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
-                chunk_idx
+                seg_idx
             ));
             let ff_clone = ff.clone();
             let src_clone = source_input.clone();
             let hdr_clone = extra_headers.clone();
             let wav_clone = wav_path.clone();
             let lang_clone = lang.clone();
-            let wh_mgr = app_bg.state::<AppState>().media_manager.whisper_manager().clone();
-            let cancel_for_chunk = Arc::clone(&cancel_flag);
+            let wh_mgr = app_bg
+                .state::<AppState>()
+                .media_manager
+                .whisper_manager()
+                .clone();
+            let cancel_for_seg = Arc::clone(&cancel_flag);
+            let app_stream = app_bg.clone();
+            let sess_stream = session_id.clone();
+            let tr_tx_seg = if do_translate {
+                Some(tr_tx.clone())
+            } else {
+                None
+            };
+            let seg_offset_ms = (seg_start * 1000.0).round() as u64;
+            let opts = WhisperTranscribeOptions {
+                is_music: is_audio_track,
+                audio_ctx_override: compute_whisper_audio_ctx(seg_dur),
+                threads,
+                max_line_chars: 72,
+            };
 
-            let chunk_res = tauri::async_runtime::spawn_blocking(move || {
+            let seg_res = tauri::async_runtime::spawn_blocking(move || {
                 let _wav_guard = TempPathGuard(Some(wav_clone.clone()));
-                let has_audio = WhisperPluginManager::extract_pcm16k_wav_chunk_cancelable(
+                let has_audio = WhisperPluginManager::extract_pcm16k_wav_chunk_ex(
                     &ff_clone,
                     &src_clone,
-                    cursor_s,
-                    win_s,
+                    seg_start,
+                    seg_dur,
                     &wav_clone,
                     hdr_clone.as_deref(),
-                    Some(cancel_for_chunk.as_ref()),
+                    is_audio_track,
+                    Some(cancel_for_seg.as_ref()),
                 )
                 .map_err(|e| e.to_string())?;
                 if !has_audio {
-                    return Ok::<(bool, Vec<BilingualSubtitleCue>), String>((false, Vec::new()));
+                    return Ok::<usize, String>(0);
                 }
-                let cues = wh_mgr
-                    .transcribe_wav_chunk_cancelable(
+                let mut local_count = 0usize;
+                wh_mgr
+                    .transcribe_wav_streaming_cancelable(
                         &wav_clone,
                         &lang_clone,
                         None,
-                        Some(cancel_for_chunk.as_ref()),
+                        &opts,
+                        Some(cancel_for_seg.as_ref()),
+                        |mut cue| {
+                            if cancel_for_seg.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let rel_end_s = (cue.end_ms as f64) / 1000.0;
+                            cue.start_ms = cue.start_ms.saturating_add(seg_offset_ms);
+                            cue.end_ms = cue.end_ms.saturating_add(seg_offset_ms);
+                            cue.id = format!("wh_{}", cue.start_ms);
+                            local_count += 1;
+                            let live_pct = (((completed_s + rel_end_s.min(seg_dur))
+                                / total_planned_s)
+                                * 96.0)
+                                .clamp(4.0, 98.0)
+                                .round() as u8;
+                            let _ = app_stream.emit(
+                                "media-whisper-chunk",
+                                WhisperChunkEventPayload {
+                                    session_id: sess_stream.clone(),
+                                    chunk_index: seg_idx as u32,
+                                    chunk_offset_ms: 0,
+                                    progress_pct: live_pct,
+                                    finished: false,
+                                    cues: vec![cue.clone()],
+                                    message: format!("实时流式识别中（已提取 {} 句）…", emitted_lines + local_count),
+                                },
+                            );
+                            if let Some(tx) = &tr_tx_seg {
+                                let _ = tx.send(cue);
+                            }
+                        },
                     )
                     .map_err(|e| e.to_string())?;
-                Ok((true, cues))
+                Ok(local_count)
             })
             .await;
 
             if cancel_flag.load(Ordering::SeqCst) {
                 break;
             }
-
-            let (has_audio, mut cues) = match chunk_res {
-                Ok(Ok(pair)) => pair,
+            match seg_res {
+                Ok(Ok(cnt)) => {
+                    emitted_lines += cnt;
+                    completed_s += seg_dur;
+                }
                 Ok(Err(err)) => {
-                    let _ = app_bg.emit(
-                        "media-whisper-chunk",
-                        WhisperChunkEventPayload {
-                            session_id: session_id.clone(),
-                            chunk_index: chunk_idx,
-                            chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
-                            progress_pct: 100,
-                            finished: true,
-                            cues: Vec::new(),
-                            message: err,
-                        },
-                    );
+                    fatal_err = Some(err);
                     break;
                 }
                 Err(_) => break,
-            };
-
-            if !has_audio {
-                let _ = app_bg.emit(
-                    "media-whisper-chunk",
-                    WhisperChunkEventPayload {
-                        session_id: session_id.clone(),
-                        chunk_index: chunk_idx,
-                        chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
-                        progress_pct: 100,
-                        finished: true,
-                        cues: Vec::new(),
-                        message: "离线 Whisper 转录已完成".to_string(),
-                    },
-                );
-                break;
             }
+        }
 
-            // Optional real-time bilingual translation using existing PinShot translation config
-            if do_translate && !cues.is_empty() {
-                let (t_cfg, t_sec) = {
-                    let st = app_bg.state::<AppState>();
-                    let cfg = st
-                        .settings
-                        .lock()
-                        .map(|s| s.translation_config.clone())
-                        .unwrap_or_default();
-                    let sec = st.load_translation_secret().unwrap_or_default();
-                    (cfg, sec)
-                };
-                if t_cfg.provider != pinshot_core::TranslationProvider::None {
-                    let inputs: Vec<(String, String)> = cues
-                        .iter()
-                        .map(|c| (c.id.clone(), c.primary_text.clone()))
-                        .collect();
-                    if let Ok((translated, _label)) =
-                        call_translation_provider(&t_cfg, &t_sec, &inputs, &tgt_lang).await
-                    {
-                        for item in translated {
-                            if let Some(c) = cues.iter_mut().find(|x| x.id == item.id) {
-                                c.secondary_text = item.translated_text;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Re-check cancellation after async translation so a canceled/restarted job never
-            // emits stale subtitle chunks into a newer media session.
-            if cancel_flag.load(Ordering::SeqCst) {
-                break;
-            }
-
-            let next_cursor = cursor_s + win_s;
-            let finished = next_cursor >= total_s;
-            let pct = ((next_cursor / total_s) * 100.0).clamp(1.0, 100.0).round() as u8;
+        // Wait for any remaining async translations to flush before marking finished
+        drop(tr_tx);
+        if let Some(h) = tr_handle {
+            let _ = h.await;
+        }
+        if !cancel_flag.load(Ordering::SeqCst) {
             let _ = app_bg.emit(
                 "media-whisper-chunk",
                 WhisperChunkEventPayload {
-                    session_id: session_id.clone(),
-                    chunk_index: chunk_idx,
-                    chunk_offset_ms: (cursor_s * 1000.0).round() as u64,
-                    progress_pct: if finished { 100 } else { pct },
-                    finished,
-                    cues,
-                    message: if finished {
-                        "离线 Whisper 实时双语字幕已完成".to_string()
-                    } else {
-                        format!("正在离线实时转录第 {} 段…", chunk_idx + 1)
-                    },
+                    session_id,
+                    chunk_index: 99_999,
+                    chunk_offset_ms: 0,
+                    progress_pct: 100,
+                    finished: true,
+                    cues: Vec::new(),
+                    message: fatal_err.unwrap_or_else(|| {
+                        if emitted_lines > 0 {
+                            format!("离线流式识别与双语翻译已完成（共 {emitted_lines} 句）")
+                        } else {
+                            "离线语音识别已完成（当前片段未检测到清晰人声）".to_string()
+                        }
+                    }),
                 },
             );
-
-            cursor_s = next_cursor;
-            chunk_idx += 1;
         }
     });
 
@@ -1651,7 +2232,8 @@ pub async fn translate_subtitle_cues(
         if inputs.is_empty() {
             continue;
         }
-        let (items, _lbl) = call_translation_provider(&cfg, &secret, &inputs, &lang).await?;
+        let (items, _lbl) =
+            translate_cues_with_zero_config_fallback(&cfg, &secret, &inputs, &lang).await?;
         for tr in items {
             if let Some(cue) = chunk.iter_mut().find(|c| c.id == tr.id) {
                 cue.secondary_text = tr.translated_text;

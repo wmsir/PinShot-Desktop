@@ -251,9 +251,13 @@
   });
   let whisperRunning = $state(false);
   let whisperProgress = $state(0);
+  let whisperStatusText = $state('');
   let whisperLanguage = $state('auto');
   let whisperAutoTranslate = $state(true);
   let whisperUseMirror = $state(true);
+  let coverArtFailed = $state(false);
+  let audioLyricsContainerEl = $state<HTMLElement | null>(null);
+  let sidebarCueListEl = $state<HTMLElement | null>(null);
   let downloadingModelId = $state('');
   let configuringWhisperEngine = $state(false);
   let autoWhisperEnsureTried = false;
@@ -318,6 +322,16 @@
   let ffmpegDetectMessage = $state('');
 
   const isAudioMode = $derived(session?.assetKind === 'audio');
+  const activeWhisperModelShort = $derived.by(() => {
+    const id = whisperStatus.activeModelId;
+    if (!id) return '';
+    if (id === 'large-v3-turbo-q5_0') return 'Large-v3-Turbo';
+    if (id === 'tiny') return 'Tiny 极速';
+    if (id === 'base') return 'Base 实时';
+    if (id === 'small') return 'Small 高精';
+    if (id === 'medium') return 'Medium 精听';
+    return id;
+  });
   const effectiveDurationMs = $derived(Math.max(durationMs, session?.durationMs ?? 0));
   const effectivePositionMs = $derived(Math.round(transcodeOffsetSec * 1000 + currentMs));
   const activeCue = $derived(findActiveCueAtMs(cues, effectivePositionMs, subtitleOffsetMs));
@@ -626,6 +640,9 @@
       void cancelWhisperTranscribe().catch(() => {});
     }
     session = next;
+    coverArtFailed = false;
+    whisperStatusText = '';
+    whisperProgress = 0;
     usingTranscodeStream = next.playbackStrategy !== 'direct_native';
     initialAutoSeekSessionId = '';
     lastSavedProgressMs = -1;
@@ -1439,20 +1456,22 @@
     if (!session) return;
     try {
       whisperRunning = true;
-      whisperProgress = 2;
+      whisperProgress = 4;
+      whisperStatusText = isAudioMode ? '正在极速提取实时歌词与双语翻译…' : '正在启动流式语音识别…';
       await startWhisperRealtimeTranscribe({
         ticketId: session.ticketId,
         sessionId: session.sessionId,
         language: whisperLanguage,
         startSec: Math.floor(effectivePositionMs / 1000),
         durationTotalSec: effectiveDurationMs > 0 ? effectiveDurationMs / 1000 : 1800,
-        chunkSec: 15,
+        chunkSec: 14,
         autoTranslate: whisperAutoTranslate,
         targetLang: 'zh-CN',
       });
-      flashHud('已启动本地离线 AI 语音实时转录…');
+      flashHud(isAudioMode ? '正在实时提取歌词并同步翻译…' : '已启动本地流式实时字幕…');
     } catch (e) {
       whisperRunning = false;
+      whisperStatusText = '';
       notify(errMsg(e));
     }
   }
@@ -1464,6 +1483,7 @@
       // Ignore transient cancel failure and reset UI flag
     } finally {
       whisperRunning = false;
+      whisperStatusText = '';
       flashHud('已停止实时转录');
     }
   }
@@ -1965,12 +1985,38 @@
           const w = spectrumCanvasEl.width;
           const h = spectrumCanvasEl.height;
           spectrumCtx.clearRect(0, 0, w, h);
-          const barW = Math.max(3, Math.floor(w / spectrumBins.length) - 2);
-          for (let i = 0; i < spectrumBins.length; i++) {
-            const ratio = spectrumBins[i] / 255;
-            const barH = Math.max(3, ratio * (h - 8));
-            spectrumCtx.fillStyle = `hsl(${205 + i * 1.6}, 88%, ${52 + ratio * 18}%)`;
-            spectrumCtx.fillRect(i * (barW + 2), h - barH, barW, barH);
+          const barCount = Math.min(36, spectrumBins.length);
+          const gap = 4;
+          const totalGap = gap * (barCount - 1);
+          const barW = Math.max(4, Math.floor((w - 24 - totalGap) / barCount));
+          const usedW = barCount * barW + totalGap;
+          const offsetX = Math.floor((w - usedW) / 2);
+          const grad = spectrumCtx.createLinearGradient(0, h, 0, 4);
+          grad.addColorStop(0, 'rgba(56, 189, 248, 0.85)');
+          grad.addColorStop(0.55, 'rgba(99, 102, 241, 0.92)');
+          grad.addColorStop(1, 'rgba(192, 132, 252, 0.96)');
+          for (let i = 0; i < barCount; i++) {
+            const binIdx = Math.min(spectrumBins.length - 1, Math.floor((i * spectrumBins.length * 0.78) / barCount));
+            const ratio = spectrumBins[binIdx] / 255;
+            const barH = Math.max(4, Math.round(ratio * (h - 10)));
+            const x = offsetX + i * (barW + gap);
+            const y = h - barH - 2;
+            const r = Math.min(barW / 2, barH / 2, 4);
+            spectrumCtx.fillStyle = grad;
+            spectrumCtx.beginPath();
+            spectrumCtx.moveTo(x, y + barH);
+            spectrumCtx.lineTo(x, y + r);
+            spectrumCtx.quadraticCurveTo(x, y, x + r, y);
+            spectrumCtx.lineTo(x + barW - r, y);
+            spectrumCtx.quadraticCurveTo(x + barW, y, x + barW, y + r);
+            spectrumCtx.lineTo(x + barW, y + barH);
+            spectrumCtx.closePath();
+            spectrumCtx.fill();
+            // Bright specular cap on active frequencies
+            if (ratio > 0.14) {
+              spectrumCtx.fillStyle = 'rgba(224, 242, 254, 0.85)';
+              spectrumCtx.fillRect(x + 1, Math.max(1, y - 2), Math.max(2, barW - 2), 2);
+            }
           }
         }
       }
@@ -2027,6 +2073,23 @@
     syncRenderLoopState();
   });
 
+  $effect(() => {
+    const activeId = activeCue?.id;
+    if (!activeId || !active || hubView !== 'player') return;
+    if (audioLyricsContainerEl) {
+      const el = audioLyricsContainerEl.querySelector('.lyric-line.active') as HTMLElement | null;
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      }
+    }
+    if (sidebarCueListEl && sidePanelTab === 'subtitles') {
+      const el = sidebarCueListEl.querySelector('.cue-row.active') as HTMLElement | null;
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+      }
+    }
+  });
+
   onMount(() => {
     void refreshAllData();
 
@@ -2057,13 +2120,18 @@
         'media-whisper-chunk',
         (payload) => {
           if (disposed || !payload || payload.sessionId !== session?.sessionId) return;
-          whisperProgress = payload.progressPct;
+          if (payload.progressPct > 0 || payload.finished) {
+            whisperProgress = payload.progressPct;
+          }
+          if (payload.message) {
+            whisperStatusText = payload.message;
+          }
           if (payload.cues.length > 0) {
             cues = mergeWhisperChunkCuesClient(cues, payload.cues, payload.chunkOffsetMs);
           }
           if (payload.finished) {
             whisperRunning = false;
-            flashHud(payload.message || '本地离线 AI 双语字幕完成');
+            flashHud(payload.message || '实时双语歌词与字幕已完成');
           }
         }
       );
@@ -2488,18 +2556,34 @@
 
             {#if isAudioMode}
               <div class="audio-studio">
-                <div class="vinyl-disc" class:spinning={isPlaying}>
-                  {#if session.coverArtUrl}
-                    <img src={session.coverArtUrl} alt={session.title} />
-                  {:else}
-                    <div class="vinyl-placeholder">
-                      <Icon name="music" size={44} />
-                    </div>
-                  {/if}
+                <div class="audio-ambient-glow" class:playing={isPlaying} aria-hidden="true"></div>
+
+                <div class="audio-hero-row">
+                  <div class="vinyl-disc" class:spinning={isPlaying}>
+                    {#if session.coverArtUrl && !coverArtFailed}
+                      <img
+                        src={session.coverArtUrl}
+                        alt={session.title}
+                        onerror={() => (coverArtFailed = true)}
+                      />
+                    {:else}
+                      <div class="vinyl-grooves" aria-hidden="true"></div>
+                      <div class="vinyl-center-hub">
+                        <Icon name="music" size={28} />
+                      </div>
+                    {/if}
+                  </div>
                 </div>
+
                 <div class="audio-meta">
-                  <h3>{session.title}</h3>
-                  <p>{session.artistTag || '无损音频播放'} {session.albumTag ? `· ${session.albumTag}` : ''}</p>
+                  <h3 title={session.title}>{session.title}</h3>
+                  <p class="audio-subline">
+                    <span>{session.artistTag || '高清无损音频'}</span>
+                    {#if session.albumTag && session.albumTag !== session.title}
+                      <span class="meta-dot">·</span>
+                      <span>{session.albumTag}</span>
+                    {/if}
+                  </p>
                   <div class="eq-pills">
                     {#each AUDIO_EQ_PRESETS.slice(0, 6) as p}
                       <button
@@ -2514,18 +2598,24 @@
                     {/each}
                     <button
                       type="button"
-                      class="mini-chip"
+                      class="mini-chip eq-more-chip"
                       aria-label="打开完整 10 段图形均衡器"
                       onclick={() => openPlayerModal('eq')}
                     >
-                      10段精调…
+                      10段精调
                     </button>
                   </div>
                 </div>
-                <canvas bind:this={spectrumCanvasEl} class="spectrum-canvas" width="460" height="72"></canvas>
+
+                <canvas bind:this={spectrumCanvasEl} class="spectrum-canvas" width="520" height="58"></canvas>
+
                 {#if playerPrefs.showSyncedLyricsInAudio && cues.length > 0}
-                  <div class="audio-lyrics-scroll" aria-label="音频同步滚动歌词">
-                    {#each cues as lyric}
+                  <div
+                    bind:this={audioLyricsContainerEl}
+                    class="audio-lyrics-scroll"
+                    aria-label="音频同步滚动歌词"
+                  >
+                    {#each cues as lyric (lyric.id)}
                       <button
                         type="button"
                         class="lyric-line"
@@ -2533,9 +2623,9 @@
                         aria-label={`跳转到歌词 ${lyric.primaryText}`}
                         onclick={() => seekToMs(lyric.startMs)}
                       >
-                        <span>{lyric.primaryText}</span>
+                        <span class="lyric-p">{lyric.primaryText}</span>
                         {#if lyric.secondaryText}
-                          <small>{lyric.secondaryText}</small>
+                          <small class="lyric-s">{lyric.secondaryText}</small>
                         {/if}
                       </button>
                     {/each}
@@ -2640,7 +2730,7 @@
             {/if}
 
             <!-- Interactive Bilingual Subtitle Overlay (External Font + Click-to-Lookup) -->
-            {#if activeCue && subtitleMode !== 'off'}
+            {#if activeCue && subtitleMode !== 'off' && !(isAudioMode && playerPrefs.showSyncedLyricsInAudio && cues.length > 0)}
               <div
                 class="subtitle-overlay"
                 class:blind-masked={subtitleMode === 'blind_mask' && !blindRevealed}
@@ -2771,7 +2861,9 @@
               <div
                 class="timeline-fill"
                 style={`width: ${effectiveDurationMs > 0 ? Math.min(100, (effectivePositionMs / effectiveDurationMs) * 100) : 0}%;`}
-              ></div>
+              >
+                <span class="timeline-thumb" aria-hidden="true"></span>
+              </div>
             </div>
 
             <div class="transport-row">
@@ -2802,24 +2894,26 @@
                 >
                   <Icon name="skip-forward" size={14} />
                 </button>
-                <button
-                  type="button"
-                  class="t-btn"
-                  title="上一帧 (F / ,)"
-                  aria-label="逐帧后退一帧"
-                  onclick={() => stepFrames(-1)}
-                >
-                  <span>-1F</span>
-                </button>
-                <button
-                  type="button"
-                  class="t-btn"
-                  title="下一帧 (D / .)"
-                  aria-label="逐帧前进一帧"
-                  onclick={() => stepFrames(1)}
-                >
-                  <span>+1F</span>
-                </button>
+                {#if !isAudioMode}
+                  <button
+                    type="button"
+                    class="t-btn"
+                    title="上一帧 (F / ,)"
+                    aria-label="逐帧后退一帧"
+                    onclick={() => stepFrames(-1)}
+                  >
+                    <span>-1F</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="t-btn"
+                    title="下一帧 (D / .)"
+                    aria-label="逐帧前进一帧"
+                    onclick={() => stepFrames(1)}
+                  >
+                    <span>+1F</span>
+                  </button>
+                {/if}
                 <span class="time-readout mono">
                   {formatDurationMmSs(effectivePositionMs / 1000)} / {formatDurationMmSs(effectiveDurationMs / 1000)}
                 </span>
@@ -2993,16 +3087,18 @@
                   </button>
                 {/if}
 
-                <button
-                  type="button"
-                  class="t-btn"
-                  class:active={inPictureInPicture}
-                  title="画中画 PiP (P)"
-                  aria-label="切换画中画窗口"
-                  onclick={() => void togglePictureInPicture()}
-                >
-                  <span>{inPictureInPicture ? '画中画中' : 'PiP'}</span>
-                </button>
+                {#if !isAudioMode}
+                  <button
+                    type="button"
+                    class="t-btn"
+                    class:active={inPictureInPicture}
+                    title="画中画 PiP (P)"
+                    aria-label="切换画中画窗口"
+                    onclick={() => void togglePictureInPicture()}
+                  >
+                    <span>{inPictureInPicture ? '画中画中' : 'PiP'}</span>
+                  </button>
+                {/if}
 
                 <button
                   type="button"
@@ -3053,10 +3149,15 @@
 
           {#if sidePanelTab === 'subtitles'}
             <div class="side-body">
-              <!-- Whisper Live AI Transcription Box -->
+              <!-- Whisper & Synced Lyrics Live AI Box -->
               <div class="whisper-box">
                 <div class="wb-head">
-                  <strong>本地离线 AI 语音双语字幕</strong>
+                  <div class="wb-title-row">
+                    <strong>{isAudioMode ? '实时歌词与双语翻译' : '本地离线 AI 语音双语字幕'}</strong>
+                    {#if activeWhisperModelShort}
+                      <span class="wb-model-tag mono">{activeWhisperModelShort}</span>
+                    {/if}
+                  </div>
                   {#if !isPro}
                     <button type="button" class="pro-badge-btn" aria-label="升级 Pro 解锁离线 AI 双语字幕" onclick={() => onOpenProTab?.()}>
                       PRO
@@ -3080,7 +3181,7 @@
                   {#if whisperRunning}
                     <button
                       type="button"
-                      class="btn-danger-xs"
+                      class="btn-danger-xs wb-main-btn"
                       aria-label="停止离线语音转录"
                       onclick={handleStopWhisper}
                     >
@@ -3090,13 +3191,13 @@
                   {:else}
                     <button
                       type="button"
-                      class="btn-primary-xs"
+                      class="btn-primary-xs wb-main-btn"
                       disabled={!session}
-                      aria-label="启动本地离线 AI 语音实时转录"
+                      aria-label="启动实时歌词提取与本地语音转录"
                       onclick={handleStartWhisper}
                     >
                       <Icon name="sparkles" size={13} />
-                      <span>本地实时转录</span>
+                      <span>{isAudioMode ? '实时提取歌词' : '本地实时转录'}</span>
                     </button>
                   {/if}
                   <button
@@ -3109,12 +3210,24 @@
                     <span>{translatingSubs ? '翻译中…' : '译成双语'}</span>
                   </button>
                 </div>
+                {#if whisperRunning || whisperStatusText}
+                  <div class="wb-progress-wrap">
+                    {#if whisperRunning}
+                      <div class="wb-progress-track">
+                        <div class="wb-progress-bar" style={`width: ${Math.max(4, Math.min(100, whisperProgress))}%;`}></div>
+                      </div>
+                    {/if}
+                    {#if whisperStatusText}
+                      <div class="wb-status-line">{whisperStatusText}</div>
+                    {/if}
+                  </div>
+                {/if}
               </div>
 
               <!-- External / Embedded Subtitle Actions -->
               <div class="sub-toolbar">
                 <button type="button" class="btn-ghost-xs" aria-label="加载本地字幕文件" onclick={handleLoadLocalSubtitle}>
-                  + 加载 SRT/ASS
+                  + 加载 SRT/ASS/LRC
                 </button>
                 {#if cues.length > 0}
                   <button type="button" class="btn-ghost-xs" aria-label="导出双语 SRT 字幕" onclick={() => void handleExportSubtitles('srt')}>
@@ -3143,9 +3256,16 @@
               {/if}
 
               <!-- Clickable Cue List -->
-              <div class="cue-list">
+              <div class="cue-list" bind:this={sidebarCueListEl}>
                 {#if cues.length === 0}
-                  <p class="muted-empty">暂无字幕。点击上方「本地实时转录」由离线语音转录引擎自动生成，或载入 SRT / ASS / VTT / LRC 字幕。</p>
+                  <div class="empty-cues-card">
+                    <Icon name={isAudioMode ? 'music' : 'sparkles'} size={22} />
+                    <p class="muted-empty">
+                      {isAudioMode
+                        ? '点击上方「实时提取歌词」即可秒配全曲同步双语歌词（自动适配歌曲标签与流式语音识别），或加载本地 LRC/SRT 歌词。'
+                        : '暂无字幕。点击上方「本地实时转录」由离线语音转录引擎实时流式生成，或载入 SRT / ASS / VTT / LRC 字幕。'}
+                    </p>
+                  </div>
                 {:else}
                   {#each cues as cue (cue.id)}
                     <button
@@ -3968,10 +4088,11 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    padding: 6px 8px;
-    border-radius: 12px;
+    padding: 7px 10px;
+    border-radius: 14px;
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
   }
 
   .hub-tabs {
@@ -4052,7 +4173,7 @@
   }
 
   .player-shell.with-side {
-    grid-template-columns: minmax(0, 1fr) 330px;
+    grid-template-columns: minmax(0, 1fr) 348px;
   }
 
   .player-shell.tab-hidden {
@@ -4073,11 +4194,12 @@
     display: flex;
     flex-direction: column;
     min-height: 460px;
-    border-radius: var(--radius-lg);
+    border-radius: 16px;
     overflow: hidden;
-    background: #0b0e14;
+    background: radial-gradient(circle at 50% 24%, #131c31 0%, #090d16 62%, #060910 100%);
     color: #f1f5f9;
-    border: 1px solid var(--border-subtle);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    box-shadow: 0 12px 32px rgba(2, 6, 23, 0.22);
     user-select: none;
   }
 
@@ -4156,13 +4278,16 @@
   }
 
   .stage-topbar {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
-    padding: 8px 12px;
-    background: linear-gradient(180deg, rgba(11, 14, 20, 0.9), rgba(11, 14, 20, 0));
+    padding: 10px 14px;
+    background: rgba(10, 15, 26, 0.86);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(12px);
     z-index: 4;
   }
 
@@ -4176,12 +4301,16 @@
   .media-title-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
+    flex: 1;
   }
 
   .media-title-text {
-    font-size: 13px;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #f8fafc;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4189,15 +4318,19 @@
 
   .media-badge {
     font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: rgba(148, 163, 184, 0.2);
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: rgba(148, 163, 184, 0.16);
+    border: 1px solid rgba(148, 163, 184, 0.18);
     color: #cbd5e1;
-    font-weight: 600;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    flex-shrink: 0;
   }
 
   .media-badge.accent {
-    background: rgba(37, 99, 235, 0.28);
+    background: rgba(37, 99, 235, 0.25);
+    border-color: rgba(96, 165, 250, 0.35);
     color: #93c5fd;
   }
 
@@ -4205,19 +4338,20 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    background: rgba(20, 26, 38, 0.8);
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.06);
     color: #e2e8f0;
-    font-size: 12px;
+    font-size: 11.5px;
+    font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s, transform 0.12s;
   }
 
   .hud-pill-btn:hover {
-    background: rgba(37, 99, 235, 0.24);
-    border-color: rgba(96, 165, 250, 0.5);
+    background: rgba(59, 130, 246, 0.24);
+    border-color: rgba(96, 165, 250, 0.48);
     color: #ffffff;
   }
 
@@ -4271,30 +4405,103 @@
     pointer-events: none;
   }
 
-  /* Audio Vinyl Studio */
+  /* Audio Vinyl Studio — Refined Dark Glass Showcase */
   .audio-studio {
+    position: relative;
+    width: 100%;
+    height: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 14px;
-    padding: 20px;
+    justify-content: center;
+    gap: 12px;
+    padding: 16px 20px 12px;
+    box-sizing: border-box;
+    overflow: hidden;
     z-index: 2;
   }
 
+  .audio-ambient-glow {
+    position: absolute;
+    width: 300px;
+    height: 300px;
+    top: 10%;
+    left: 50%;
+    transform: translateX(-50%);
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(59, 130, 246, 0.22) 0%, rgba(139, 92, 246, 0.12) 45%, transparent 72%);
+    filter: blur(22px);
+    pointer-events: none;
+    transition: opacity 0.4s ease;
+    opacity: 0.65;
+  }
+
+  .audio-ambient-glow.playing {
+    opacity: 1;
+    animation: ambientPulse 5s ease-in-out infinite alternate;
+  }
+
+  @keyframes ambientPulse {
+    from { transform: translateX(-50%) scale(0.95); opacity: 0.72; }
+    to { transform: translateX(-50%) scale(1.08); opacity: 1; }
+  }
+
+  .audio-hero-row {
+    position: relative;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
   .vinyl-disc {
-    width: 168px;
-    height: 168px;
+    position: relative;
+    width: clamp(108px, 19vh, 146px);
+    height: clamp(108px, 19vh, 146px);
     border-radius: 50%;
     overflow: hidden;
-    border: 6px solid rgba(56, 189, 248, 0.25);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    border: 3px solid rgba(147, 197, 253, 0.26);
+    box-shadow:
+      0 14px 36px rgba(0, 0, 0, 0.62),
+      0 0 0 6px rgba(15, 23, 42, 0.65),
+      inset 0 0 24px rgba(56, 189, 248, 0.14);
     display: grid;
     place-items: center;
-    background: radial-gradient(circle at center, #1e293b 25%, #020617 75%);
+    background:
+      radial-gradient(circle at 30% 25%, rgba(96, 165, 250, 0.18), transparent 52%),
+      radial-gradient(circle at center, #1e293b 0%, #0f172a 42%, #050811 100%);
+  }
+
+  .vinyl-grooves {
+    position: absolute;
+    inset: 6px;
+    border-radius: 50%;
+    background: repeating-radial-gradient(
+      circle at center,
+      rgba(255, 255, 255, 0.03) 0px,
+      rgba(255, 255, 255, 0.03) 1px,
+      transparent 1px,
+      transparent 5px
+    );
+    pointer-events: none;
+  }
+
+  .vinyl-center-hub {
+    position: relative;
+    z-index: 1;
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.42), rgba(124, 58, 237, 0.42));
+    border: 1.5px solid rgba(147, 197, 253, 0.45);
+    box-shadow: 0 0 18px rgba(59, 130, 246, 0.35);
+    color: #e0f2fe;
   }
 
   .vinyl-disc.spinning {
-    animation: spinVinyl 16s linear infinite;
+    animation: spinVinyl 18s linear infinite;
   }
 
   @keyframes spinVinyl {
@@ -4308,23 +4515,37 @@
     object-fit: cover;
   }
 
-  .vinyl-placeholder {
-    color: #38bdf8;
-  }
-
   .audio-meta {
+    position: relative;
+    z-index: 1;
     text-align: center;
+    max-width: min(560px, 94%);
+    flex-shrink: 0;
   }
 
   .audio-meta h3 {
     margin: 0 0 4px;
-    font-size: 16px;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: #f8fafc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .audio-meta p {
-    margin: 0 0 10px;
-    font-size: 12px;
-    color: #94a3b8;
+  .audio-subline {
+    margin: 0 0 12px;
+    font-size: 12.5px;
+    color: rgba(148, 163, 184, 0.9);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .meta-dot {
+    opacity: 0.5;
   }
 
   .eq-pills {
@@ -4334,9 +4555,43 @@
     justify-content: center;
   }
 
+  .audio-studio .mini-chip {
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(226, 232, 240, 0.86);
+    font-size: 11.5px;
+    font-weight: 500;
+    backdrop-filter: blur(8px);
+    transition: background-color 0.16s, border-color 0.16s, color 0.16s, box-shadow 0.16s;
+  }
+
+  .audio-studio .mini-chip:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(147, 197, 253, 0.36);
+    color: #ffffff;
+  }
+
+  .audio-studio .mini-chip.active {
+    background: linear-gradient(135deg, #2563eb, #4f46e5);
+    border-color: rgba(147, 197, 253, 0.55);
+    color: #ffffff;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.38);
+  }
+
+  .audio-studio .eq-more-chip {
+    border-style: dashed;
+    border-color: rgba(148, 163, 184, 0.28);
+    color: #93c5fd;
+  }
+
   .spectrum-canvas {
-    width: min(460px, 90%);
-    height: 72px;
+    position: relative;
+    z-index: 1;
+    width: min(500px, 92%);
+    height: 54px;
+    flex-shrink: 0;
   }
 
   .center-hud {
@@ -4457,26 +4712,52 @@
 
   /* Transport Bar */
   .transport-bar {
-    padding: 8px 12px 10px;
-    background: linear-gradient(0deg, rgba(2, 6, 23, 0.94), rgba(2, 6, 23, 0.72));
+    flex-shrink: 0;
+    padding: 10px 14px 12px;
+    background: rgba(7, 11, 20, 0.92);
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(12px);
     z-index: 6;
   }
 
   .timeline-track {
     position: relative;
     direction: ltr;
-    height: 8px;
+    height: 6px;
     border-radius: 999px;
-    background: rgba(148, 163, 184, 0.28);
+    background: rgba(148, 163, 184, 0.22);
     cursor: pointer;
-    margin-bottom: 8px;
+    margin-bottom: 10px;
+    transition: height 0.14s ease;
+  }
+
+  .timeline-track:hover {
+    height: 8px;
   }
 
   .timeline-fill {
+    position: relative;
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--brand-primary), var(--hud-accent));
+    background: linear-gradient(90deg, #3b82f6, #60a5fa, #a78bfa);
     pointer-events: none;
+  }
+
+  .timeline-thumb {
+    position: absolute;
+    right: -5px;
+    top: 50%;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    transform: translateY(-50%) scale(0.85);
+    background: #ffffff;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.45), 0 2px 6px rgba(0, 0, 0, 0.5);
+    transition: transform 0.14s ease;
+  }
+
+  .timeline-track:hover .timeline-thumb {
+    transform: translateY(-50%) scale(1.08);
   }
 
   .ab-range-highlight {
@@ -4541,34 +4822,36 @@
     align-items: center;
     justify-content: center;
     gap: 4px;
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    background: rgba(27, 36, 54, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.06);
     color: #f1f5f9;
-    border-radius: var(--radius-sm);
-    padding: 4px 8px;
-    min-height: 28px;
+    border-radius: 8px;
+    padding: 4px 9px;
+    min-height: 30px;
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+    transition: background-color 0.14s, border-color 0.14s, color 0.14s, box-shadow 0.14s;
   }
 
   .t-btn:hover,
   .t-btn-xs:hover,
   .ab-btn:hover {
-    background: rgba(51, 67, 94, 0.92);
-    border-color: rgba(148, 163, 184, 0.44);
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(147, 197, 253, 0.36);
   }
 
   .play-btn {
-    background: var(--brand-primary);
-    border-color: var(--brand-hover);
-    color: var(--text-on-brand);
-    padding: 4px 10px;
+    background: linear-gradient(135deg, #2563eb, #3b82f6);
+    border-color: rgba(147, 197, 253, 0.45);
+    color: #ffffff;
+    padding: 4px 12px;
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.42);
   }
 
   .play-btn:hover {
-    background: var(--brand-hover);
-    border-color: var(--brand-hover);
+    background: linear-gradient(135deg, #1d4ed8, #2563eb);
+    border-color: rgba(147, 197, 253, 0.65);
   }
 
   .ab-btn.active {
@@ -4579,7 +4862,8 @@
 
   .time-readout {
     font-size: 12px;
-    color: #cbd5e1;
+    color: rgba(203, 213, 225, 0.88);
+    padding: 0 4px;
   }
 
   .speed-group {
@@ -4589,22 +4873,24 @@
   }
 
   .speed-select {
-    background: rgba(30, 41, 59, 0.85);
+    background: rgba(255, 255, 255, 0.07);
     color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    border-radius: 6px;
-    padding: 3px 5px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 4px 6px;
+    min-height: 30px;
     font-size: 12px;
   }
 
   .vol-group {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
   }
 
   .vol-group input {
-    width: 68px;
+    width: 66px;
+    accent-color: #3b82f6;
   }
 
   /* Right Study Sidebar */
@@ -4612,9 +4898,10 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    border-radius: 14px;
+    border-radius: 16px;
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
+    box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
     overflow: hidden;
   }
 
@@ -4622,14 +4909,15 @@
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
   }
 
   .side-tab {
-    padding: 9px 6px;
+    padding: 10px 6px;
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     transition: color 0.14s, background-color 0.14s;
@@ -4642,6 +4930,7 @@
 
   .side-tab.active {
     color: var(--brand-text);
+    background: var(--bg-card);
     box-shadow: inset 0 -2px 0 var(--brand-primary);
   }
 
@@ -4649,30 +4938,56 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 10px;
+    padding: 12px;
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
 
   .whisper-box {
-    padding: 10px;
-    border-radius: 10px;
-    background: var(--bg-surface-subtle);
+    padding: 12px;
+    border-radius: 12px;
+    background: linear-gradient(180deg, var(--bg-surface-subtle), var(--bg-card));
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
 
   .wb-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 12px;
+    gap: 8px;
+    font-size: 12.5px;
   }
 
-  .wb-controls,
+  .wb-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .wb-model-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1.5px 6px;
+    border-radius: 999px;
+    background: var(--brand-soft);
+    color: var(--brand-text);
+    border: 1px solid var(--brand-ring);
+  }
+
+  .wb-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .wb-btns,
   .sub-toolbar {
     display: flex;
@@ -4681,10 +4996,44 @@
     flex-wrap: wrap;
   }
 
+  .wb-main-btn {
+    flex: 1;
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .wb-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .wb-progress-track {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .wb-progress-bar {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #2563eb, #6366f1, #38bdf8);
+    transition: width 0.25s ease;
+  }
+
+  .wb-status-line {
+    font-size: 11px;
+    color: var(--brand-text);
+    line-height: 1.45;
+  }
+
   .wb-controls select,
   .enhance-panel select {
-    padding: 4px 6px;
-    border-radius: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
     color: var(--text-primary);
@@ -4694,9 +5043,10 @@
   .chk-inline {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     font-size: 12px;
     color: var(--text-secondary);
+    cursor: pointer;
   }
 
   .pro-badge-btn {
@@ -4720,19 +5070,42 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .empty-cues-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 24px 14px;
+    border-radius: 12px;
+    border: 1px dashed var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-muted);
+  }
+
+  .empty-cues-card .muted-empty {
+    padding: 4px 0 0;
   }
 
   .cue-row {
+    position: relative;
     display: flex;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 9px;
     text-align: left;
-    padding: 7px 8px;
-    border-radius: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
     border: 1px solid transparent;
     background: var(--bg-surface-subtle);
     color: var(--text-primary);
     cursor: pointer;
-    transition: background-color 0.14s, border-color 0.14s;
+    transition: background-color 0.14s, border-color 0.14s, transform 0.12s;
   }
 
   .cue-row:hover {
@@ -4741,26 +5114,44 @@
   }
 
   .cue-row.active {
-    border-color: var(--brand-primary);
+    border-color: var(--brand-ring);
     background: var(--brand-soft);
+    box-shadow: inset 3px 0 0 var(--brand-primary);
   }
 
   .cue-time {
-    font-size: 11px;
+    font-size: 10.5px;
+    font-weight: 600;
     color: var(--text-muted);
+    padding: 2px 5px;
+    border-radius: 5px;
+    background: var(--bg-card);
     flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .cue-row.active .cue-time {
+    color: var(--brand-text);
+  }
+
+  .cue-texts {
+    min-width: 0;
+    flex: 1;
   }
 
   .cue-p {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
-    line-height: 1.4;
+    line-height: 1.45;
+    word-break: break-word;
   }
 
   .cue-s {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-secondary);
-    margin-top: 2px;
+    line-height: 1.4;
+    margin-top: 3px;
+    word-break: break-word;
   }
 
   .vocab-card {
@@ -5576,41 +5967,65 @@
   }
 
   .audio-lyrics-scroll {
-    width: min(520px, 92%);
-    max-height: 180px;
+    position: relative;
+    z-index: 1;
+    width: min(540px, 94%);
+    flex: 1 1 88px;
+    min-height: 76px;
+    max-height: 156px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: rgba(15, 23, 42, 0.7);
-    border: 1px solid rgba(148, 163, 184, 0.2);
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: rgba(15, 23, 42, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    backdrop-filter: blur(10px);
+    scrollbar-width: thin;
   }
 
   .lyric-line {
-    border: none;
+    border: 1px solid transparent;
     background: transparent;
-    color: rgba(226, 232, 240, 0.72);
+    color: rgba(203, 213, 225, 0.56);
     font-size: 13px;
     text-align: center;
-    padding: 4px 8px;
-    border-radius: 6px;
+    padding: 6px 10px;
+    border-radius: 10px;
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
+    transition: color 0.18s ease, background-color 0.18s ease, transform 0.18s ease, border-color 0.18s ease;
+  }
+
+  .lyric-line:hover:not(.active) {
+    color: rgba(241, 245, 249, 0.85);
+    background: rgba(255, 255, 255, 0.05);
   }
 
   .lyric-line.active {
     color: #ffffff;
+    font-size: 14.5px;
     font-weight: 700;
-    background: rgba(56, 189, 248, 0.18);
+    background: linear-gradient(135deg, rgba(37, 99, 235, 0.24), rgba(99, 102, 241, 0.2));
+    border-color: rgba(96, 165, 250, 0.34);
   }
 
-  .lyric-line small {
-    font-size: 11.5px;
-    color: #bae6fd;
+  .lyric-p {
+    line-height: 1.4;
+  }
+
+  .lyric-s {
+    font-size: 12px;
+    font-weight: 500;
+    color: #7dd3fc;
+    line-height: 1.35;
+  }
+
+  .lyric-line:not(.active) .lyric-s {
+    color: rgba(125, 211, 252, 0.58);
   }
 
   .queue-drawer {

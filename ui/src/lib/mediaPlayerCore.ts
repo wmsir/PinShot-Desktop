@@ -290,33 +290,55 @@ export function findActiveCueAtMs(
   return null;
 }
 
-/** Merges streaming Whisper chunk cues into existing cue array with overlap boundary dedup. */
+/**
+ * Merges streaming Whisper / synced-lyrics cues into existing cue array with overlap boundary
+ * dedup AND in-place async translation patching (when a translation arrives for an already
+ * emitted cue ID or timestamp).
+ */
 export function mergeWhisperChunkCuesClient(
   existing: readonly BilingualSubtitleCue[],
   incoming: readonly BilingualSubtitleCue[],
   chunkOffsetMs: number
 ): BilingualSubtitleCue[] {
-  const out = [...existing];
+  const out = existing.map((c) => ({ ...c }));
   for (const cue of incoming) {
     const text = cue.primaryText.trim();
     if (!text) continue;
+    const secondary = cue.secondaryText.trim();
     const startMs = cue.startMs + chunkOffsetMs;
     const endMs = Math.max(startMs + 250, cue.endMs + chunkOffsetMs);
-    const dup = out
-      .slice(-5)
-      .some(
-        (prev) =>
-          Math.abs(prev.startMs - startMs) <= 1200 &&
-          prev.primaryText.trim().toLowerCase() === text.toLowerCase()
-      );
-    if (dup) continue;
+
+    // 1. Exact ID match (streaming async translation patch or re-emitted cue)
+    const byId = cue.id ? out.findIndex((prev) => prev.id === cue.id) : -1;
+    if (byId >= 0) {
+      if (secondary) {
+        out[byId] = { ...out[byId], secondaryText: secondary };
+      }
+      continue;
+    }
+
+    // 2. Overlap / near-timestamp text match (patch translation in place instead of duplicating)
+    const dupIdx = out.findIndex(
+      (prev) =>
+        Math.abs(prev.startMs - startMs) <= 1200 &&
+        prev.primaryText.trim().toLowerCase() === text.toLowerCase()
+    );
+    if (dupIdx >= 0) {
+      if (secondary && !out[dupIdx].secondaryText.trim()) {
+        out[dupIdx] = { ...out[dupIdx], secondaryText: secondary };
+      }
+      continue;
+    }
+
+    const stableId =
+      chunkOffsetMs === 0 && cue.id ? cue.id : `wh_${startMs}_${out.length + 1}`;
     out.push({
       ...cue,
-      id: `wh_${startMs}_${out.length + 1}`,
+      id: stableId,
       startMs,
       endMs,
       primaryText: text,
-      secondaryText: cue.secondaryText.trim(),
+      secondaryText: secondary,
     });
   }
   out.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);

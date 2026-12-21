@@ -84,6 +84,19 @@ describe('mediaPlayerCore (v1.12.0 universal playback, AI subtitles, A-B study, 
     expect(merged).toHaveLength(2);
     expect(merged[1].startMs).toBe(3000);
 
+    // Async real-time translation patch updates secondaryText in place without creating duplicates
+    const patched = mergeWhisperChunkCuesClient(
+      [
+        { id: 'lrc_1200_0', startMs: 1200, endMs: 4200, primaryText: 'Catch my breath', secondaryText: '', styleName: 'LRC', alignment: 2, speaker: '' },
+      ],
+      [
+        { id: 'lrc_1200_0', startMs: 1200, endMs: 4200, primaryText: 'Catch my breath', secondaryText: '屏住呼吸', styleName: 'LRC', alignment: 2, speaker: '' },
+      ],
+      0
+    );
+    expect(patched).toHaveLength(1);
+    expect(patched[0].secondaryText).toBe('屏住呼吸');
+
     const loop = {
       enabled: true,
       startMs: 5000,

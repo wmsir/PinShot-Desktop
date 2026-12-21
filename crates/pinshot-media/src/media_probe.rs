@@ -54,6 +54,7 @@ pub struct UniversalMediaProbe {
     pub title_tag: String,
     pub artist_tag: String,
     pub album_tag: String,
+    pub embedded_lyrics: String,
     pub audio_tracks: Vec<ProbedAudioTrack>,
     pub embedded_subtitles: Vec<ProbedEmbeddedSubtitle>,
     pub playback_strategy: PlaybackStrategy,
@@ -184,6 +185,22 @@ pub fn parse_ffprobe_json(
             info.title_tag = pick_tag("title");
             info.artist_tag = pick_tag("artist");
             info.album_tag = pick_tag("album");
+            if let Some(obj) = tags.as_object() {
+                for (k, v) in obj {
+                    let kl = k.to_ascii_lowercase();
+                    if kl == "lyrics"
+                        || kl.starts_with("lyrics-")
+                        || kl == "unsyncedlyrics"
+                        || kl == "uslt"
+                        || kl == "sylt"
+                    {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            info.embedded_lyrics = s.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 

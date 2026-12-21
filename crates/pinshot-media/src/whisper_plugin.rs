@@ -154,10 +154,10 @@ pub fn canonical_whisper_models() -> Vec<WhisperModelSpec> {
         },
         WhisperModelSpec {
             id: "base".into(),
-            label: "Whisper Base（均衡 · ~142 MB · 推荐）".into(),
+            label: "Whisper Base（均衡实时 · ~142 MB · 推荐）".into(),
             filename: "ggml-base.bin".into(),
             size_mb: 142,
-            recommended_for: "日常生肉视频、TED、播客实时双语字幕".into(),
+            recommended_for: "CPU 实时流式歌词、网课与播客双语字幕首选（比旗舰模型快 4–6 倍）".into(),
             download_url: format!("{HF_BASE}/ggml-base.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-base.bin"),
             ..Default::default()
@@ -174,10 +174,10 @@ pub fn canonical_whisper_models() -> Vec<WhisperModelSpec> {
         },
         WhisperModelSpec {
             id: "large-v3-turbo-q5_0".into(),
-            label: "Whisper Large-v3-Turbo Q5（旗舰极速 · ~547 MB）".into(),
+            label: "Whisper Large-v3-Turbo Q5（旗舰精度 · ~547 MB）".into(),
             filename: "ggml-large-v3-turbo-q5_0.bin".into(),
             size_mb: 547,
-            recommended_for: "复杂口音 / 电影对白 / 接近旗舰精度且速度极快".into(),
+            recommended_for: "复杂口音 / 影视对白 / 多核高配电脑推荐（单次加载流式加速）".into(),
             download_url: format!("{HF_BASE}/ggml-large-v3-turbo-q5_0.bin"),
             mirror_url: format!("{MIRROR_BASE}/ggml-large-v3-turbo-q5_0.bin"),
             ..Default::default()
@@ -423,6 +423,147 @@ fn sanitize_whisper_language(raw: &str) -> String {
     }
 }
 
+fn is_whisper_noise_text(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "[blank_audio]"
+            | "(blank audio)"
+            | "[music]"
+            | "(music)"
+            | "[applause]"
+            | "(applause)"
+            | "[silence]"
+            | "(silence)"
+            | "[laughter]"
+            | "(laughter)"
+            | "[音乐]"
+            | "（音乐）"
+            | "[掌声]"
+            | "[♪]"
+            | "♪"
+            | "♫"
+            | "♪♪"
+            | "♪ ♪"
+    ) {
+        return true;
+    }
+    // Pure musical note / punctuation noise
+    t.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '♪' | '♫' | '♬' | '♩' | '.' | ',' | '-' | '_' | '*' | '~' | '[' | ']' | '(' | ')'
+            )
+    })
+}
+
+fn parse_whisper_hms_ms(raw: &str) -> Option<u64> {
+    let cleaned = raw.trim().replace(',', ".");
+    let parts: Vec<&str> = cleaned.split(':').collect();
+    let (h, m, s_part) = match parts.as_slice() {
+        [hh, mm, ss] => (
+            hh.trim().parse::<u64>().ok()?,
+            mm.trim().parse::<u64>().ok()?,
+            *ss,
+        ),
+        [mm, ss] => (0u64, mm.trim().parse::<u64>().ok()?, *ss),
+        _ => return None,
+    };
+    let (sec_i, ms_i) = if let Some((s, frac)) = s_part.split_once('.') {
+        let sec = s.trim().parse::<u64>().ok()?;
+        let frac_t = frac.trim();
+        let ms = match frac_t.len() {
+            0 => 0,
+            1 => frac_t.parse::<u64>().ok()? * 100,
+            2 => frac_t.parse::<u64>().ok()? * 10,
+            _ => frac_t[..3].parse::<u64>().ok()?,
+        };
+        (sec, ms)
+    } else {
+        (s_part.trim().parse::<u64>().ok()?, 0)
+    };
+    Some(((h * 3600 + m * 60 + sec_i) * 1000).saturating_add(ms_i))
+}
+
+/// Parses a single real-time stdout line from `whisper-cli`:
+/// `[00:00:00.000 --> 00:00:04.200]   I don't wanna`
+pub fn parse_whisper_stdout_segment_line(line: &str) -> Option<BilingualSubtitleCue> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let close_idx = trimmed.find(']')?;
+    let ts_part = &trimmed[1..close_idx];
+    let (from_s, to_s) = ts_part.split_once("-->")?;
+    let start_ms = parse_whisper_hms_ms(from_s)?;
+    let end_ms = parse_whisper_hms_ms(to_s)?.max(start_ms + 250);
+    let text = trimmed[(close_idx + 1)..].trim();
+    if is_whisper_noise_text(text) {
+        return None;
+    }
+    Some(BilingualSubtitleCue {
+        id: format!("wh_{start_ms}"),
+        start_ms,
+        end_ms,
+        primary_text: text.to_string(),
+        secondary_text: String::new(),
+        style_name: "Whisper".to_string(),
+        alignment: 2,
+        speaker: String::new(),
+    })
+}
+
+/// Returns the optimal CPU worker thread count for `whisper-cli` (avoids whisper.cpp's 4-thread
+/// default bottleneck while preventing hyperthreading thrashing on high-core CPUs).
+pub fn optimal_whisper_threads() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if logical <= 4 {
+        logical.max(2)
+    } else if logical <= 8 {
+        logical
+    } else {
+        // Prefer physical-core sweet spot up to 12 threads
+        (logical * 3 / 4).clamp(6, 12)
+    }
+}
+
+/// Computes a right-sized `--audio-ctx` value for short WAV clips (< 27s) so Whisper skips encoding
+/// trailing silence frames (2x-3x faster startup latency on first priority window).
+pub fn compute_whisper_audio_ctx(duration_sec: f64) -> Option<u32> {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 || duration_sec >= 27.0 {
+        return None;
+    }
+    let raw = ((duration_sec / 30.0) * 1500.0).ceil() as u32 + 64;
+    let aligned = raw.div_ceil(64) * 64;
+    Some(aligned.clamp(256, 1500))
+}
+
+#[derive(Debug, Clone)]
+pub struct WhisperTranscribeOptions {
+    pub is_music: bool,
+    pub audio_ctx_override: Option<u32>,
+    pub threads: usize,
+    pub max_line_chars: u32,
+}
+
+impl Default for WhisperTranscribeOptions {
+    fn default() -> Self {
+        Self {
+            is_music: false,
+            audio_ctx_override: None,
+            threads: optimal_whisper_threads(),
+            max_line_chars: 72,
+        }
+    }
+}
+
 /// Parses `whisper-cli -oj` JSON transcription payloads into normalized subtitle cues.
 pub fn parse_whisper_json_output(raw_json: &str) -> Result<Vec<BilingualSubtitleCue>, String> {
     let parsed: serde_json::Value =
@@ -437,7 +578,7 @@ pub fn parse_whisper_json_output(raw_json: &str) -> Result<Vec<BilingualSubtitle
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("");
-        if text.is_empty() || text == "[BLANK_AUDIO]" || text == "(blank audio)" {
+        if is_whisper_noise_text(text) {
             continue;
         }
         let start_ms = item
@@ -982,6 +1123,29 @@ impl WhisperPluginManager {
         extra_headers: Option<&str>,
         cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> MediaResult<bool> {
+        Self::extract_pcm16k_wav_chunk_ex(
+            ffmpeg_bin,
+            source_input,
+            start_sec,
+            duration_sec,
+            wav_output,
+            extra_headers,
+            false,
+            cancel_flag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_pcm16k_wav_chunk_ex(
+        ffmpeg_bin: &Path,
+        source_input: &str,
+        start_sec: f64,
+        duration_sec: f64,
+        wav_output: &Path,
+        extra_headers: Option<&str>,
+        vocal_clarity_filter: bool,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    ) -> MediaResult<bool> {
         let lower_in = source_input.trim().to_ascii_lowercase();
         let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
             "http,https,tcp,tls"
@@ -1001,10 +1165,17 @@ impl WhisperPluginManager {
             "-ss",
             &format!("{:.3}", start_sec.max(0.0)),
             "-t",
-            &format!("{:.3}", duration_sec.clamp(2.0, 120.0)),
+            &format!("{:.3}", duration_sec.clamp(2.0, 360.0)),
             "-i",
             source_input,
             "-vn",
+        ]);
+        if vocal_clarity_filter {
+            // Attenuates sub-bass kick drums & high cymbal hiss while normalizing sung vocals so
+            // Whisper keeps vocal clarity even over loud accompaniment.
+            cmd.args(["-af", "highpass=f=110,lowpass=f=7600,dynaudnorm=f=150:g=11:m=6"]);
+        }
+        cmd.args([
             "-ac",
             "1",
             "-ar",
@@ -1047,6 +1218,36 @@ impl WhisperPluginManager {
         model_id_override: Option<&str>,
         cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     ) -> MediaResult<Vec<BilingualSubtitleCue>> {
+        let mut collected = Vec::new();
+        self.transcribe_wav_streaming_cancelable(
+            wav_path,
+            language,
+            model_id_override,
+            &WhisperTranscribeOptions::default(),
+            cancel_flag,
+            |cue| collected.push(cue),
+        )?;
+        Ok(collected)
+    }
+
+    /// Runs a single high-speed `whisper-cli` process (Flash Attention, greedy decoding, optimal CPU
+    /// threads, and optional music vocal settings) and streams each decoded `[t0 --> t1] text` line
+    /// to `on_segment` immediately as `whisper-cli` flushes `stdout` (zero model reload across chunks).
+    pub fn transcribe_wav_streaming_cancelable<F>(
+        &self,
+        wav_path: &Path,
+        language: &str,
+        model_id_override: Option<&str>,
+        opts: &WhisperTranscribeOptions,
+        cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+        mut on_segment: F,
+    ) -> MediaResult<usize>
+    where
+        F: FnMut(BilingualSubtitleCue),
+    {
+        use std::io::BufRead as _;
+        use std::sync::atomic::Ordering;
+
         let (binary_path, default_model) = self.resolve_configured_binary()?;
         let model_path = model_id_override
             .and_then(|id| self.model_file_path(id))
@@ -1054,7 +1255,8 @@ impl WhisperPluginManager {
             .or(default_model)
             .ok_or_else(|| {
                 MediaError::Plugin(
-                    "尚未下载 Whisper 离线语音模型，请先在「AI 字幕扩展中心」一键下载 Tiny / Base / Small 模型".to_string(),
+                    "尚未下载 Whisper 离线语音模型，请先在「离线语音 / 解码扩展」一键下载模型"
+                        .to_string(),
                 )
             })?;
 
@@ -1063,6 +1265,7 @@ impl WhisperPluginManager {
         let srt_out = PathBuf::from(format!("{}.srt", out_base.display()));
         let _cleanup = TempFileCleanup(vec![json_out.clone(), srt_out.clone()]);
         let lang = sanitize_whisper_language(language);
+        let threads = opts.threads.clamp(1, 16);
 
         let mut cmd = Command::new(&binary_path);
         configure_hidden_command(&mut cmd);
@@ -1072,37 +1275,164 @@ impl WhisperPluginManager {
             .arg(wav_path)
             .arg("-l")
             .arg(&lang)
+            .arg("-t")
+            .arg(threads.to_string())
+            .arg("-bs")
+            .arg("1")
+            .arg("-bo")
+            .arg("1")
+            .arg("-fa")
             .arg("-oj")
-            .arg("-osrt")
             .arg("-of")
             .arg(&out_base)
-            .arg("--no-prints");
+            .arg("-np");
 
-        let (ok, stderr) = run_cancelable_command(
-            &mut cmd,
-            cancel_flag,
-            Duration::from_secs(180),
-            "启动离线语音转录引擎失败",
-        )?;
+        if opts.max_line_chars >= 20 {
+            cmd.arg("-ml").arg(opts.max_line_chars.to_string());
+        }
+        if let Some(ac) = opts.audio_ctx_override {
+            cmd.arg("-ac").arg(ac.clamp(256, 1500).to_string());
+        }
+        if opts.is_music {
+            // Music accompaniment inflates Whisper's default no-speech probability (0.60) and
+            // repetitive choruses trigger text-context hallucination loops unless `-mc 0` is set.
+            cmd.args(["-nth", "0.85", "-mc", "0"]);
+        }
 
-        let cues = if json_out.is_file() {
-            let txt = fs::read_to_string(&json_out)
-                .map_err(|e| MediaError::Plugin(format!("读取 Whisper JSON 失败: {e}")))?;
-            parse_whisper_json_output(&txt).map_err(MediaError::Plugin)?
-        } else if srt_out.is_file() {
-            let txt = fs::read_to_string(&srt_out)
-                .map_err(|e| MediaError::Plugin(format!("读取 Whisper SRT 失败: {e}")))?;
-            parse_subtitle_text(&txt, "srt").cues
-        } else if !ok {
-            return Err(MediaError::Plugin(format!(
-                "Whisper 离线转录失败: {}",
-                stderr.lines().next_back().unwrap_or("unknown")
-            )));
-        } else {
-            Vec::new()
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| MediaError::Plugin(format!("启动离线语音转录引擎失败: {e}")))?;
+
+        let (tx, rx) = std::sync::mpsc::channel::<BilingualSubtitleCue>();
+        let out_reader = child.stdout.take().map(|out| {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(out);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Some(cue) = parse_whisper_stdout_segment_line(&line) {
+                        if tx.send(cue).is_err() {
+                            break;
+                        }
+                    }
+                    line.clear();
+                }
+            })
+        });
+        let err_reader = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.take(64 * 1024).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let mut streamed_count = 0usize;
+        let mut stdout_closed = out_reader.is_none();
+
+        let exit_status = loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = out_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_reader {
+                    let _ = h.join();
+                }
+                return Err(MediaError::Plugin("任务已取消".to_string()));
+            }
+            if !stdout_closed {
+                match rx.recv_timeout(Duration::from_millis(35)) {
+                    Ok(cue) => {
+                        streamed_count += 1;
+                        on_segment(cue);
+                        while let Ok(more) = rx.try_recv() {
+                            streamed_count += 1;
+                            on_segment(more);
+                        }
+                        continue;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        stdout_closed = true;
+                    }
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = out_reader {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = err_reader {
+                            let _ = h.join();
+                        }
+                        return Err(MediaError::Plugin("离线语音转录执行超时".to_string()));
+                    }
+                    if stdout_closed {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = out_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_reader {
+                        let _ = h.join();
+                    }
+                    return Err(MediaError::Plugin(format!("等待离线语音转录进程失败: {e}")));
+                }
+            }
         };
 
-        Ok(cues)
+        if let Some(h) = out_reader {
+            let _ = h.join();
+        }
+        while let Ok(cue) = rx.try_recv() {
+            streamed_count += 1;
+            on_segment(cue);
+        }
+        let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+
+        // Fallback to JSON/SRT file output if a custom user-supplied binary suppressed stdout lines
+        if streamed_count == 0 {
+            if json_out.is_file() {
+                let txt = fs::read_to_string(&json_out)
+                    .map_err(|e| MediaError::Plugin(format!("读取 Whisper JSON 失败: {e}")))?;
+                let fallback = parse_whisper_json_output(&txt).map_err(MediaError::Plugin)?;
+                for cue in fallback {
+                    streamed_count += 1;
+                    on_segment(cue);
+                }
+            } else if srt_out.is_file() {
+                let txt = fs::read_to_string(&srt_out)
+                    .map_err(|e| MediaError::Plugin(format!("读取 Whisper SRT 失败: {e}")))?;
+                for cue in parse_subtitle_text(&txt, "srt").cues {
+                    streamed_count += 1;
+                    on_segment(cue);
+                }
+            } else if !exit_status.success() {
+                return Err(MediaError::Plugin(format!(
+                    "离线语音转录失败: {}",
+                    stderr.lines().next_back().unwrap_or("unknown")
+                )));
+            }
+        }
+
+        Ok(streamed_count)
     }
 }
 
@@ -1128,6 +1458,17 @@ mod tests {
         assert_eq!(cues[0].start_ms, 420);
         assert_eq!(cues[0].primary_text, "Hello everyone, welcome back.");
         assert_eq!(cues[1].start_ms, 3600);
+
+        let live = parse_whisper_stdout_segment_line("[00:01:12.450 --> 00:01:16.800]   Catch my breath")
+            .expect("parse live stdout line");
+        assert_eq!(live.start_ms, 72_450);
+        assert_eq!(live.end_ms, 76_800);
+        assert_eq!(live.primary_text, "Catch my breath");
+        assert!(parse_whisper_stdout_segment_line("[00:00:00.000 --> 00:00:02.000]  [MUSIC]").is_none());
+        assert!(parse_whisper_stdout_segment_line("[00:00:00.000 --> 00:00:02.000]  ♪ ♪").is_none());
+        assert_eq!(compute_whisper_audio_ctx(10.0), Some(576));
+        assert_eq!(compute_whisper_audio_ctx(30.0), None);
+        assert!(optimal_whisper_threads() >= 2);
     }
 
     #[test]

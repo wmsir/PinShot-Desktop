@@ -26,9 +26,10 @@ pub use media_probe::{
     UniversalMediaProbe,
 };
 pub use whisper_plugin::{
-    canonical_whisper_models, detect_system_whisper_candidates,
-    official_whisper_binary_download_plan, parse_whisper_json_output, WhisperBinaryDownloadPlan,
-    WhisperDetectedCandidate, WhisperEngineStatus, WhisperModelSpec, WhisperPluginManager,
+    canonical_whisper_models, compute_whisper_audio_ctx, detect_system_whisper_candidates,
+    official_whisper_binary_download_plan, optimal_whisper_threads, parse_whisper_json_output,
+    parse_whisper_stdout_segment_line, WhisperBinaryDownloadPlan, WhisperDetectedCandidate,
+    WhisperEngineStatus, WhisperModelSpec, WhisperPluginManager, WhisperTranscribeOptions,
 };
 pub use native_engine::{
     compute_effective_gif_fps, compute_pcm16_bytes_rms_level, compute_pcm16_rms_level,

@@ -381,6 +381,215 @@ pub(crate) async fn call_translation_provider(
     }
 }
 
+fn is_already_target_language(text: &str, target_lang: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let tl = target_lang.trim().to_ascii_lowercase();
+    if tl.starts_with("zh") {
+        let mut cjk = 0usize;
+        let mut latin = 0usize;
+        for ch in trimmed.chars() {
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                cjk += 1;
+            } else if ch.is_ascii_alphabetic() {
+                latin += 1;
+            }
+        }
+        return cjk >= 2 && cjk >= latin;
+    }
+    false
+}
+
+fn map_gtx_target_lang(lang: &str) -> &'static str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-hans" => "zh-CN",
+        "zh-tw" | "zh-hk" | "zh-hant" => "zh-TW",
+        "en" | "en-us" | "en-gb" => "en",
+        "ja" | "jp" => "ja",
+        "ko" | "kr" => "ko",
+        "de" => "de",
+        "fr" => "fr",
+        "es" => "es",
+        _ => "zh-CN",
+    }
+}
+
+pub(crate) fn parse_google_gtx_response(raw_json: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw_json).ok()?;
+    let outer = val.as_array()?.first()?.as_array()?;
+    let mut joined = String::new();
+    for seg in outer {
+        if let Some(piece) = seg.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+            joined.push_str(piece);
+        }
+    }
+    let out = joined.trim();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.to_string())
+    }
+}
+
+async fn translate_batch_via_gtx(
+    client: &reqwest::Client,
+    lines: &[String],
+    tl: &str,
+) -> Option<Vec<String>> {
+    if lines.is_empty() {
+        return Some(Vec::new());
+    }
+    let sanitized: Vec<String> = lines
+        .iter()
+        .map(|s| s.replace(['\r', '\n'], " ").trim().to_string())
+        .collect();
+    let payload = sanitized.join("\n");
+    let resp = client
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[
+            ("client", "gtx"),
+            ("sl", "auto"),
+            ("tl", tl),
+            ("dt", "t"),
+            ("q", payload.as_str()),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_bounded_response_text(resp, 512 * 1024).await.ok()?;
+    let translated = parse_google_gtx_response(&body)?;
+    let split: Vec<String> = translated
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if split.len() == lines.len() {
+        Some(split)
+    } else if lines.len() == 1 {
+        Some(vec![translated.trim().to_string()])
+    } else {
+        None
+    }
+}
+
+async fn translate_single_via_mymemory(
+    client: &reqwest::Client,
+    text: &str,
+    tl: &str,
+) -> Option<String> {
+    let langpair = format!("en|{tl}");
+    let resp = client
+        .get("https://api.mymemory.translated.net/get")
+        .query(&[("q", text), ("langpair", langpair.as_str())])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = read_bounded_response_text(resp, 256 * 1024).await.ok()?;
+    let val: Value = serde_json::from_str(&body).ok()?;
+    val.pointer("/responseData/translatedText")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Zero-config fast subtitle/lyrics translator used automatically whenever the user has not
+/// configured a custom LLM/DeepL endpoint (or as a graceful fallback if the custom endpoint fails).
+pub(crate) async fn call_builtin_fast_translator(
+    inputs: &[(String, String)],
+    target_lang: &str,
+) -> Result<(Vec<TranslatedBlockItem>, String), String> {
+    if inputs.is_empty() {
+        return Ok((Vec::new(), "内置实时翻译".to_string()));
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("初始化内置翻译客户端失败: {e}"))?;
+
+    let tl = map_gtx_target_lang(target_lang);
+    let mut results: Vec<TranslatedBlockItem> = inputs
+        .iter()
+        .map(|(id, src)| TranslatedBlockItem {
+            id: id.clone(),
+            source_text: src.clone(),
+            translated_text: String::new(),
+        })
+        .collect();
+
+    let need_indices: Vec<usize> = inputs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, src))| !is_already_target_language(src, tl))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let mut translated_any = false;
+    for batch in need_indices.chunks(16) {
+        let batch_texts: Vec<String> = batch.iter().map(|&i| inputs[i].1.clone()).collect();
+        if let Some(trs) = translate_batch_via_gtx(&client, &batch_texts, tl).await {
+            for (&orig_idx, tr) in batch.iter().zip(trs.into_iter()) {
+                if !tr.trim().is_empty() && !tr.trim().eq_ignore_ascii_case(inputs[orig_idx].1.trim()) {
+                    results[orig_idx].translated_text = tr;
+                    translated_any = true;
+                }
+            }
+            continue;
+        }
+        // Fallback: smaller 4-line batches, then per-line MyMemory
+        for mini in batch.chunks(4) {
+            let mini_texts: Vec<String> = mini.iter().map(|&i| inputs[i].1.clone()).collect();
+            if let Some(trs) = translate_batch_via_gtx(&client, &mini_texts, tl).await {
+                for (&orig_idx, tr) in mini.iter().zip(trs.into_iter()) {
+                    if !tr.trim().is_empty() {
+                        results[orig_idx].translated_text = tr;
+                        translated_any = true;
+                    }
+                }
+            } else {
+                for &orig_idx in mini {
+                    if let Some(tr) = translate_single_via_mymemory(&client, &inputs[orig_idx].1, tl).await {
+                        results[orig_idx].translated_text = tr;
+                        translated_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !need_indices.is_empty() && !translated_any {
+        return Err("实时翻译连接超时，请检查网络或在设置中配置本地 Ollama 离线翻译".to_string());
+    }
+    Ok((results, "内置快速双语翻译".to_string()))
+}
+
+/// Translates subtitle/lyric cues using the user's configured LLM/Ollama/DeepL provider when set,
+/// or seamlessly falls back to the zero-config fast bilingual translator so real-time lyrics
+/// translation works out of the box with zero API key setup.
+pub(crate) async fn translate_cues_with_zero_config_fallback(
+    cfg: &TranslationConfig,
+    secret: &str,
+    inputs: &[(String, String)],
+    target_lang: &str,
+) -> Result<(Vec<TranslatedBlockItem>, String), String> {
+    if cfg.provider != TranslationProvider::None {
+        if let Ok(res) = call_translation_provider(cfg, secret, inputs, target_lang).await {
+            return Ok(res);
+        }
+    }
+    call_builtin_fast_translator(inputs, target_lang).await
+}
+
 #[tauri::command]
 pub async fn save_translation_config(
     app: AppHandle,
@@ -679,5 +888,12 @@ mod tests {
         );
         assert_eq!(map_deepl_target_lang("zh-CN"), "ZH-HANS");
         assert_eq!(map_deepl_target_lang("ja"), "JA");
+        assert!(is_already_target_language("这是一句中文歌词", "zh-CN"));
+        assert!(!is_already_target_language("Catch my breath", "zh-CN"));
+        let gtx = r#"[[["屏住呼吸\n","Catch my breath\n",null,null,3],["我不想落后","I don't wanna fall behind",null,null,3]],null,"en"]"#;
+        assert_eq!(
+            parse_google_gtx_response(gtx).as_deref(),
+            Some("屏住呼吸\n我不想落后")
+        );
     }
 }
