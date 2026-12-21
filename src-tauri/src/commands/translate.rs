@@ -538,7 +538,7 @@ pub(crate) async fn call_builtin_fast_translator(
     for batch in need_indices.chunks(16) {
         let batch_texts: Vec<String> = batch.iter().map(|&i| inputs[i].1.clone()).collect();
         if let Some(trs) = translate_batch_via_gtx(&client, &batch_texts, tl).await {
-            for (&orig_idx, tr) in batch.iter().zip(trs.into_iter()) {
+            for (&orig_idx, tr) in batch.iter().zip(trs) {
                 if !tr.trim().is_empty() && !tr.trim().eq_ignore_ascii_case(inputs[orig_idx].1.trim()) {
                     results[orig_idx].translated_text = tr;
                     translated_any = true;
@@ -550,7 +550,7 @@ pub(crate) async fn call_builtin_fast_translator(
         for mini in batch.chunks(4) {
             let mini_texts: Vec<String> = mini.iter().map(|&i| inputs[i].1.clone()).collect();
             if let Some(trs) = translate_batch_via_gtx(&client, &mini_texts, tl).await {
-                for (&orig_idx, tr) in mini.iter().zip(trs.into_iter()) {
+                for (&orig_idx, tr) in mini.iter().zip(trs) {
                     if !tr.trim().is_empty() {
                         results[orig_idx].translated_text = tr;
                         translated_any = true;
