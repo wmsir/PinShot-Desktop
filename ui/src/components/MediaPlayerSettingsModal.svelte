@@ -22,15 +22,32 @@
     type SubtitleTargetLang,
   } from '../lib/mediaPlayerSettings';
 
+  import {
+    createDefaultMediaCustomBgInfo,
+    type MediaCustomBgInfo,
+  } from '../lib/types';
+
   interface Props {
     open: boolean;
     initialTab?: 'playback' | 'eq' | 'subtitle' | 'shortcuts';
     prefs: MediaPlayerPreferences;
+    customBgInfo?: MediaCustomBgInfo;
+    onPickCustomBg?: () => void;
+    onClearCustomBg?: () => void;
     onUpdate: (next: MediaPlayerPreferences) => void;
     onClose: () => void;
   }
 
-  let { open, initialTab = 'playback', prefs, onUpdate, onClose }: Props = $props();
+  let {
+    open,
+    initialTab = 'playback',
+    prefs,
+    customBgInfo = createDefaultMediaCustomBgInfo(),
+    onPickCustomBg,
+    onClearCustomBg,
+    onUpdate,
+    onClose,
+  }: Props = $props();
   let activeTab = $state<'playback' | 'eq' | 'subtitle' | 'shortcuts'>('playback');
   let recordingAction = $state<PlayerShortcutAction | null>(null);
   let shortcutSearch = $state('');
@@ -222,6 +239,87 @@
                 </button>
               {/each}
             </div>
+
+            {#if onPickCustomBg}
+              <div class="mps-custom-bg-row">
+                <div class="mps-custom-bg-lead">
+                  {#if customBgInfo.installed && customBgInfo.imageUrl}
+                    <img class="mps-custom-bg-thumb" src={customBgInfo.imageUrl} alt="" />
+                  {:else}
+                    <span class="mps-custom-bg-placeholder" aria-hidden="true">
+                      <Icon name="image" size={16} />
+                    </span>
+                  {/if}
+                  <div class="mps-theme-meta">
+                    <strong>自定义背景图片</strong>
+                    <small>
+                      {customBgInfo.installed
+                        ? customBgInfo.fileName || '已设置本地壁纸'
+                        : '支持 PNG / JPG / WebP / GIF 本地图片'}
+                    </small>
+                  </div>
+                </div>
+                <div class="mps-custom-bg-ops">
+                  {#if customBgInfo.installed && prefs.uiBgTheme !== 'custom_image'}
+                    <button
+                      type="button"
+                      class="mps-btn-ghost"
+                      aria-label="应用已保存的自定义背景图片"
+                      onclick={() => patch({ uiBgTheme: 'custom_image' })}
+                    >
+                      使用图片
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="mps-btn-ghost"
+                    aria-label="选择本地自定义背景图片"
+                    onclick={onPickCustomBg}
+                  >
+                    {customBgInfo.installed ? '更换图片' : '选择图片'}
+                  </button>
+                  {#if customBgInfo.installed && onClearCustomBg}
+                    <button
+                      type="button"
+                      class="mps-btn-ghost"
+                      aria-label="清除自定义背景图片"
+                      onclick={onClearCustomBg}
+                    >
+                      清除
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if customBgInfo.installed && prefs.uiBgTheme === 'custom_image'}
+                <div class="mps-custom-bg-sliders">
+                  <label class="mps-field">
+                    <span>背景模糊度（{prefs.customBgBlurPx}px）</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="28"
+                      step="1"
+                      aria-label="调整自定义背景模糊度"
+                      value={prefs.customBgBlurPx}
+                      oninput={(e) => patch({ customBgBlurPx: Number((e.target as HTMLInputElement).value) })}
+                    />
+                  </label>
+                  <label class="mps-field">
+                    <span>文字可读遮罩暗度（{prefs.customBgDimPct}%）</span>
+                    <input
+                      type="range"
+                      min="10"
+                      max="85"
+                      step="1"
+                      aria-label="调整自定义背景遮罩暗度"
+                      value={prefs.customBgDimPct}
+                      oninput={(e) => patch({ customBgDimPct: Number((e.target as HTMLInputElement).value) })}
+                    />
+                  </label>
+                </div>
+              {/if}
+            {/if}
           </div>
 
           <div class="mps-grid">
@@ -1086,6 +1184,57 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .mps-custom-bg-row {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .mps-custom-bg-lead {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .mps-custom-bg-thumb,
+  .mps-custom-bg-placeholder {
+    width: 44px;
+    height: 30px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .mps-custom-bg-thumb {
+    object-fit: cover;
+  }
+
+  .mps-custom-bg-placeholder {
+    display: grid;
+    place-items: center;
+    background: var(--bg-card);
+    color: var(--text-muted);
+  }
+
+  .mps-custom-bg-ops {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mps-custom-bg-sliders {
+    margin-top: 10px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 
   @media (max-width: 720px) {

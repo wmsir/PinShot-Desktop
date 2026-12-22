@@ -526,6 +526,8 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(mediaHubSrc).toContain('editingSubtitles = $state(false)');
     expect(mediaHubSrc).toContain('编辑字幕');
     expect(mediaHubSrc).toContain('SUBTITLE_TARGET_LANG_OPTIONS');
+    expect(mediaHubSrc).toContain('setMediaCustomBackground');
+    expect(mediaHubSrc).toContain('hub-custom-bg-layer');
     expect(mediaHubSrc).toContain('broadcastMediaPlayerPrefsUpdated');
   });
 });

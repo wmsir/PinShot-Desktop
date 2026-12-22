@@ -255,6 +255,9 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('load_subtitle_file');
     expect(invoked).toContain('extract_embedded_media_subtitle');
     expect(invoked).toContain('register_external_font_file');
+    expect(invoked).toContain('get_media_custom_background');
+    expect(invoked).toContain('set_media_custom_background');
+    expect(invoked).toContain('clear_media_custom_background');
     expect(invoked).toContain('get_whisper_engine_status');
     expect(invoked).toContain('download_whisper_model');
     expect(invoked).toContain('start_whisper_realtime_transcribe');
@@ -362,7 +365,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.10');
+    expect(APP_VERSION).toBe('1.12.11');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.10';
+export const APP_VERSION = '1.12.11';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -2472,4 +2472,20 @@ export interface WhisperDownloadProgressPayload {
   totalBytes: number;
   percent: number;
   status: string;
+}
+
+export interface MediaCustomBgInfo {
+  installed: boolean;
+  fileName: string;
+  imageUrl: string;
+  sizeBytes: number;
+}
+
+export function createDefaultMediaCustomBgInfo(): MediaCustomBgInfo {
+  return {
+    installed: false,
+    fileName: '',
+    imageUrl: '',
+    sizeBytes: 0,
+  };
 }

@@ -9,6 +9,7 @@
     cancelFfmpegDownload,
     cancelWhisperTranscribe,
     checkMediaProFeature,
+    clearMediaCustomBackground,
     deleteMediaSource,
     deleteVocabCard,
     deleteWhisperModel,
@@ -25,6 +26,7 @@
     getAppSettings,
     getFfmpegDownloadGuide,
     getFfmpegPluginStatus,
+    getMediaCustomBackground,
     getMediaSourcePresets,
     getWhisperEngineStatus,
     listMediaSources,
@@ -36,6 +38,7 @@
     openMediaPlayerPopout,
     openPosterItemInPlayer,
     pickDirectoryPath,
+    pickLocalBackgroundImage,
     pickLocalExecutablePath,
     pickLocalFontFile,
     pickLocalMediaFile,
@@ -48,6 +51,7 @@
     saveVocabCard,
     scrapeMediaSourceLibrary,
     setActiveWhisperModel,
+    setMediaCustomBackground,
     startWhisperRealtimeTranscribe,
     subscribeEvent,
     testMediaSourceConnection,
@@ -116,6 +120,7 @@
   } from '../lib/theme';
   import {
     createDefaultFfmpegDownloadGuide,
+    createDefaultMediaCustomBgInfo,
     formatDurationMmSs,
     formatFileSize,
     type AppSettings,
@@ -123,6 +128,7 @@
     type FfmpegDownloadGuide,
     type FfmpegDownloadProgress,
     type FfmpegPluginStatus,
+    type MediaCustomBgInfo,
     type MediaPlayerSession,
     type MediaPosterItem,
     type MediaSourceConfig,
@@ -180,7 +186,14 @@
   let bgPickerPos = $state<ClampedPopoverPos>({ left: 16, top: 64, maxHeight: 460 });
   let appThemeMode = $state<ThemePreference>(getSavedThemePreference() ?? 'system');
   let editingSubtitles = $state(false);
+  let customBgInfo = $state<MediaCustomBgInfo>(createDefaultMediaCustomBgInfo());
+  let pickingCustomBg = $state(false);
   const activeBgThemeDef = $derived(getMediaBgThemeDef(playerPrefs.uiBgTheme));
+  const hasActiveCustomBgImage = $derived(
+    playerPrefs.uiBgTheme === 'custom_image' &&
+      customBgInfo.installed &&
+      Boolean(customBgInfo.imageUrl)
+  );
 
   // Playback session & media element refs
   let session = $state<MediaPlayerSession | null>(null);
@@ -554,6 +567,10 @@
   }
 
   function selectBgTheme(skinId: MediaBgThemeId): void {
+    if (skinId === 'custom_image' && !customBgInfo.installed) {
+      void handlePickCustomBackground();
+      return;
+    }
     if (playerPrefs.uiBgTheme === skinId) {
       bgPickerOpen = false;
       return;
@@ -561,6 +578,35 @@
     updatePlayerPrefs({ ...playerPrefs, uiBgTheme: skinId }, true);
     const meta = getMediaBgThemeDef(skinId);
     flashHud(`已切换背景：${meta.label}`);
+  }
+
+  async function handlePickCustomBackground(): Promise<void> {
+    if (pickingCustomBg) return;
+    pickingCustomBg = true;
+    try {
+      const picked = await pickLocalBackgroundImage();
+      if (!picked) return;
+      const saved = await setMediaCustomBackground(picked);
+      customBgInfo = saved;
+      updatePlayerPrefs({ ...playerPrefs, uiBgTheme: 'custom_image' }, true);
+      flashHud(`已应用自定义背景图片：${saved.fileName}`);
+    } catch (e) {
+      notify(errMsg(e));
+    } finally {
+      pickingCustomBg = false;
+    }
+  }
+
+  async function handleClearCustomBackground(): Promise<void> {
+    try {
+      customBgInfo = await clearMediaCustomBackground();
+      if (playerPrefs.uiBgTheme === 'custom_image') {
+        updatePlayerPrefs({ ...playerPrefs, uiBgTheme: 'follow_app' }, true);
+      }
+      flashHud('已清除自定义背景图片');
+    } catch (e) {
+      notify(errMsg(e));
+    }
   }
 
   function handleChangeSubtitleTargetLang(nextLang: SubtitleTargetLang): void {
@@ -2328,6 +2374,15 @@
     let unlistenPrefs: (() => void) | null = null;
     let unlistenSettings: (() => void) | null = null;
     let unlistenPopoutFocus: (() => void) | null = null;
+    let unlistenCustomBg: (() => void) | null = null;
+
+    void getMediaCustomBackground()
+      .then((info) => {
+        if (!disposed && info) {
+          customBgInfo = info;
+        }
+      })
+      .catch(() => {});
 
     void getAppSettings()
       .then((st) => {
@@ -2492,6 +2547,11 @@
           if (disposed) return;
           hubView = loadActiveHubView();
           playerPrefs = loadMediaPlayerPreferences();
+          void getMediaCustomBackground()
+            .then((info) => {
+              if (!disposed && info) customBgInfo = info;
+            })
+            .catch(() => {});
         });
         if (disposed) {
           fn9();
@@ -2499,6 +2559,20 @@
         }
         unlistenPopoutFocus = fn9;
       }
+
+      const fn10 = await subscribeEvent<MediaCustomBgInfo>(
+        'media-custom-bg-updated',
+        (payload) => {
+          if (!disposed && payload && typeof payload === 'object') {
+            customBgInfo = payload;
+          }
+        }
+      );
+      if (disposed) {
+        fn10();
+        return;
+      }
+      unlistenCustomBg = fn10;
     })();
 
     const onKey = (ev: KeyboardEvent) => {
@@ -2568,6 +2642,7 @@
       unlistenPrefs?.();
       unlistenSettings?.();
       unlistenPopoutFocus?.();
+      unlistenCustomBg?.();
     };
   });
 
@@ -2618,7 +2693,26 @@
   });
 </script>
 
-<div class="media-hub" class:standalone data-bg-skin={playerPrefs.uiBgTheme}>
+<div
+  class="media-hub"
+  class:standalone
+  class:has-custom-bg-img={hasActiveCustomBgImage}
+  data-bg-skin={playerPrefs.uiBgTheme}
+>
+  {#if hasActiveCustomBgImage}
+    <div class="hub-custom-bg-layer" aria-hidden="true">
+      <img
+        class="hub-custom-bg-img"
+        src={customBgInfo.imageUrl}
+        alt=""
+        style={`filter: blur(${playerPrefs.customBgBlurPx}px); transform: scale(${playerPrefs.customBgBlurPx > 0 ? 1.07 : 1});`}
+      />
+      <div
+        class="hub-custom-bg-scrim"
+        style={`background: rgba(8, 12, 22, ${playerPrefs.customBgDimPct / 100});`}
+      ></div>
+    </div>
+  {/if}
   <!-- Top Hub Header & Sub-View Navigation -->
   <header class="hub-header">
     <div class="hub-tabs" role="tablist" aria-label="全能影音与 AI 精听子模块">
@@ -2698,78 +2792,14 @@
           aria-label="切换影音界面外观与背景皮肤"
           onclick={toggleBgPicker}
         >
-          <span class="bg-swatch-dot" style={`background: ${activeBgThemeDef.swatch};`} aria-hidden="true"></span>
+          {#if hasActiveCustomBgImage}
+            <img class="bg-swatch-thumb" src={customBgInfo.imageUrl} alt="" aria-hidden="true" />
+          {:else}
+            <span class="bg-swatch-dot" style={`background: ${activeBgThemeDef.swatch};`} aria-hidden="true"></span>
+          {/if}
           <Icon name="palette" size={14} />
           <span>背景</span>
         </button>
-
-        {#if bgPickerOpen}
-          <div
-            bind:this={bgPickerPopoverEl}
-            class="bg-picker-popover"
-            role="dialog"
-            aria-label="影音外观与背景皮肤切换"
-            style={`left: ${bgPickerPos.left}px; top: ${bgPickerPos.top}px; max-height: ${bgPickerPos.maxHeight}px;`}
-          >
-            <div class="bgp-section">
-              <div class="bgp-sec-head">
-                <strong>整体外观模式</strong>
-                <span>主窗口与独立影院窗同步</span>
-              </div>
-              <div class="bgp-mode-seg" role="radiogroup" aria-label="切换全局明暗模式">
-                {#each [
-                  ['system', '跟随系统'],
-                  ['light', '晴空浅色'],
-                  ['dark', '静谧深色'],
-                ] as [modeId, modeLabel]}
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={appThemeMode === modeId}
-                    class="bgp-mode-btn"
-                    class:active={appThemeMode === modeId}
-                    aria-label={`切换界面外观为 ${modeLabel}`}
-                    onclick={() => void handleSwitchAppTheme(modeId as ThemePreference)}
-                  >
-                    {modeLabel}
-                  </button>
-                {/each}
-              </div>
-            </div>
-
-            <div class="bgp-section">
-              <div class="bgp-sec-head">
-                <strong>影音背景皮肤</strong>
-                <span>{activeBgThemeDef.label}</span>
-              </div>
-              <div class="bgp-skin-grid" role="radiogroup" aria-label="选择影音背景皮肤">
-                {#each MEDIA_BG_THEMES as skin (skin.id)}
-                  {@const selected = playerPrefs.uiBgTheme === skin.id}
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    class="bgp-skin-card"
-                    class:active={selected}
-                    aria-label={`切换影音背景皮肤为 ${skin.label}`}
-                    onclick={() => selectBgTheme(skin.id)}
-                  >
-                    <div class="bgp-skin-preview" style={`background: ${skin.swatch};`}>
-                      <span class="bgp-mini-bar" aria-hidden="true"></span>
-                      {#if selected}
-                        <span class="bgp-check" aria-hidden="true"><Icon name="check" size={11} /></span>
-                      {/if}
-                    </div>
-                    <div class="bgp-skin-info">
-                      <strong>{skin.label}</strong>
-                      <span>{skin.tagline}</span>
-                    </div>
-                  </button>
-                {/each}
-              </div>
-            </div>
-          </div>
-        {/if}
       </div>
 
       <button
@@ -4680,10 +4710,185 @@
     </div>
   {/if}
 
+  {#if bgPickerOpen}
+    <div
+      bind:this={bgPickerPopoverEl}
+      class="bg-picker-popover"
+      role="dialog"
+      aria-label="影音外观与背景皮肤切换"
+      style={`left: ${bgPickerPos.left}px; top: ${bgPickerPos.top}px; max-height: ${bgPickerPos.maxHeight}px;`}
+    >
+      <div class="bgp-section">
+        <div class="bgp-sec-head">
+          <strong>整体外观模式</strong>
+          <span>主窗口与独立影院窗同步</span>
+        </div>
+        <div class="bgp-mode-seg" role="radiogroup" aria-label="切换全局明暗模式">
+          {#each [
+            ['system', '跟随系统'],
+            ['light', '晴空浅色'],
+            ['dark', '静谧深色'],
+          ] as [modeId, modeLabel]}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={appThemeMode === modeId}
+              class="bgp-mode-btn"
+              class:active={appThemeMode === modeId}
+              aria-label={`切换界面外观为 ${modeLabel}`}
+              onclick={() => void handleSwitchAppTheme(modeId as ThemePreference)}
+            >
+              {modeLabel}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="bgp-section">
+        <div class="bgp-sec-head">
+          <strong>影音背景皮肤</strong>
+          <span>{activeBgThemeDef.label}</span>
+        </div>
+        <div class="bgp-skin-grid" role="radiogroup" aria-label="选择影音背景皮肤">
+          {#each MEDIA_BG_THEMES as skin (skin.id)}
+            {@const selected = playerPrefs.uiBgTheme === skin.id}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              class="bgp-skin-card"
+              class:active={selected}
+              aria-label={`切换影音背景皮肤为 ${skin.label}`}
+              onclick={() => selectBgTheme(skin.id)}
+            >
+              <div class="bgp-skin-preview" style={`background: ${skin.swatch};`}>
+                <span class="bgp-mini-bar" aria-hidden="true"></span>
+                {#if selected}
+                  <span class="bgp-check" aria-hidden="true"><Icon name="check" size={11} /></span>
+                {/if}
+              </div>
+              <div class="bgp-skin-info">
+                <strong>{skin.label}</strong>
+                <span>{skin.tagline}</span>
+              </div>
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="bgp-section">
+        <div class="bgp-sec-head">
+          <strong>自定义图片背景</strong>
+          <span>{customBgInfo.installed ? customBgInfo.fileName : '本地图片壁纸'}</span>
+        </div>
+
+        {#if customBgInfo.installed && customBgInfo.imageUrl}
+          <div class="bgp-custom-card" class:active={playerPrefs.uiBgTheme === 'custom_image'}>
+            <button
+              type="button"
+              class="bgp-custom-preview-btn"
+              aria-label="应用自定义图片背景"
+              onclick={() => selectBgTheme('custom_image')}
+            >
+              <img class="bgp-custom-preview-img" src={customBgInfo.imageUrl} alt="" />
+              {#if playerPrefs.uiBgTheme === 'custom_image'}
+                <span class="bgp-check" aria-hidden="true"><Icon name="check" size={11} /></span>
+              {/if}
+              <span class="bgp-custom-preview-label">
+                {playerPrefs.uiBgTheme === 'custom_image' ? '当前使用中' : '点击应用此图片'}
+              </span>
+            </button>
+            <div class="bgp-custom-actions">
+              <button
+                type="button"
+                class="btn-ghost-xs"
+                disabled={pickingCustomBg}
+                aria-label="更换自定义背景图片"
+                onclick={() => void handlePickCustomBackground()}
+              >
+                <Icon name="image" size={12} />
+                <span>{pickingCustomBg ? '选择中…' : '更换图片'}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-ghost-xs"
+                aria-label="清除自定义背景图片"
+                onclick={() => void handleClearCustomBackground()}
+              >
+                <Icon name="trash" size={12} />
+                <span>清除</span>
+              </button>
+            </div>
+          </div>
+
+          {#if playerPrefs.uiBgTheme === 'custom_image'}
+            <div class="bgp-custom-sliders">
+              <label class="bgp-slider-row">
+                <span>背景模糊</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="28"
+                  step="1"
+                  aria-label="调节自定义背景模糊度"
+                  value={playerPrefs.customBgBlurPx}
+                  oninput={(e) =>
+                    updatePlayerPrefs(
+                      {
+                        ...playerPrefs,
+                        customBgBlurPx: Number((e.currentTarget as HTMLInputElement).value),
+                      },
+                      true
+                    )}
+                />
+                <span class="mono">{playerPrefs.customBgBlurPx}px</span>
+              </label>
+              <label class="bgp-slider-row">
+                <span>遮罩暗度</span>
+                <input
+                  type="range"
+                  min="10"
+                  max="85"
+                  step="1"
+                  aria-label="调节自定义背景遮罩暗度"
+                  value={playerPrefs.customBgDimPct}
+                  oninput={(e) =>
+                    updatePlayerPrefs(
+                      {
+                        ...playerPrefs,
+                        customBgDimPct: Number((e.currentTarget as HTMLInputElement).value),
+                      },
+                      true
+                    )}
+                />
+                <span class="mono">{playerPrefs.customBgDimPct}%</span>
+              </label>
+            </div>
+          {/if}
+        {:else}
+          <button
+            type="button"
+            class="bgp-upload-btn"
+            disabled={pickingCustomBg}
+            aria-label="从本地选择自定义背景图片"
+            onclick={() => void handlePickCustomBackground()}
+          >
+            <Icon name="image" size={15} />
+            <span>{pickingCustomBg ? '正在选择图片…' : '选择本地图片作为背景'}</span>
+            <small>支持 PNG / JPG / WebP / GIF（≤16 MB）</small>
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
   <MediaPlayerSettingsModal
     open={settingsModalOpen}
     initialTab={settingsModalTab}
     prefs={playerPrefs}
+    {customBgInfo}
+    onPickCustomBg={() => void handlePickCustomBackground()}
+    onClearCustomBg={() => void handleClearCustomBackground()}
     onUpdate={updatePlayerPrefs}
     onClose={() => (settingsModalOpen = false)}
   />
@@ -4691,6 +4896,7 @@
 
 <style>
   .media-hub {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -4699,6 +4905,77 @@
     color: var(--text-primary);
     gap: 10px;
     transition: background 0.28s ease, color 0.2s ease;
+  }
+
+  .media-hub.has-custom-bg-img {
+    overflow: hidden;
+    background: #080c16;
+    --bg-canvas: transparent;
+    --bg-card: rgba(15, 20, 34, 0.68);
+    --bg-card-hover: rgba(25, 33, 56, 0.78);
+    --bg-surface-subtle: rgba(18, 25, 42, 0.58);
+    --bg-input: rgba(12, 17, 30, 0.76);
+    --text-primary: #f8fafc;
+    --text-secondary: #e2e8f0;
+    --text-muted: #cbd5e1;
+    --border-subtle: rgba(255, 255, 255, 0.16);
+    --border-strong: rgba(255, 255, 255, 0.28);
+    --brand-soft: rgba(59, 130, 246, 0.28);
+    --brand-ring: rgba(147, 197, 253, 0.48);
+    --brand-text: #bfdbfe;
+  }
+
+  .hub-custom-bg-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .hub-custom-bg-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: filter 0.16s ease, transform 0.16s ease;
+  }
+
+  .hub-custom-bg-scrim {
+    position: absolute;
+    inset: 0;
+    transition: background-color 0.16s ease;
+  }
+
+  .media-hub.has-custom-bg-img > :not(.hub-custom-bg-layer):not(.bg-picker-popover) {
+    position: relative;
+    z-index: 1;
+  }
+
+  .media-hub.has-custom-bg-img > .bg-picker-popover {
+    background: rgba(15, 20, 34, 0.94);
+  }
+
+  .media-hub.has-custom-bg-img .hub-header,
+  .media-hub.has-custom-bg-img .study-sidebar,
+  .media-hub.has-custom-bg-img .engine-card,
+  .media-hub.has-custom-bg-img .ext-hero,
+  .media-hub.has-custom-bg-img .source-form,
+  .media-hub.has-custom-bg-img .saved-source-card,
+  .media-hub.has-custom-bg-img .browser-box,
+  .media-hub.has-custom-bg-img .ext-advanced {
+    backdrop-filter: blur(14px);
+  }
+
+  .media-hub.has-custom-bg-img .stage-area:not(.stage-video-active) {
+    background: rgba(8, 12, 22, 0.28);
+    backdrop-filter: blur(4px);
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  .media-hub.has-custom-bg-img .stage-topbar,
+  .media-hub.has-custom-bg-img .transport-bar {
+    background: rgba(8, 12, 22, 0.54);
   }
 
   .media-hub.standalone {
@@ -4867,12 +5144,18 @@
     color: var(--brand-text);
   }
 
-  .bg-swatch-dot {
-    width: 12px;
-    height: 12px;
+  .bg-swatch-dot,
+  .bg-swatch-thumb {
+    width: 13px;
+    height: 13px;
     border-radius: 999px;
     border: 1.5px solid rgba(148, 163, 184, 0.45);
     flex-shrink: 0;
+  }
+
+  .bg-swatch-thumb {
+    object-fit: cover;
+    display: block;
   }
 
   .bg-picker-popover {
@@ -5030,6 +5313,121 @@
   .bgp-skin-info span {
     font-size: 10.5px;
     color: var(--text-muted);
+  }
+
+  .bgp-custom-card {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 7px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+  }
+
+  .bgp-custom-card.active {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-ring);
+    background: var(--brand-soft);
+  }
+
+  .bgp-custom-preview-btn {
+    position: relative;
+    height: 64px;
+    width: 100%;
+    padding: 0;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    overflow: hidden;
+    cursor: pointer;
+    display: block;
+  }
+
+  .bgp-custom-preview-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .bgp-custom-preview-label {
+    position: absolute;
+    left: 6px;
+    bottom: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(8, 12, 22, 0.68);
+    color: #f8fafc;
+    font-size: 10.5px;
+    font-weight: 600;
+    backdrop-filter: blur(6px);
+  }
+
+  .bgp-custom-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    justify-content: flex-end;
+  }
+
+  .bgp-custom-sliders {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: 9px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .bgp-slider-row {
+    display: grid;
+    grid-template-columns: 54px minmax(0, 1fr) 36px;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .bgp-slider-row input[type='range'] {
+    width: 100%;
+    margin: 0;
+  }
+
+  .bgp-slider-row .mono {
+    text-align: right;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .bgp-upload-btn {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 12px 10px;
+    border-radius: 10px;
+    border: 1.5px dashed var(--border-strong);
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+
+  .bgp-upload-btn small {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .bgp-upload-btn:hover:not(:disabled) {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
   }
 
   .hub-header {

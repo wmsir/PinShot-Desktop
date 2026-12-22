@@ -113,6 +113,7 @@ import {
   type VideoTranscodeProfile,
   type VideoTrimSpeedRequest,
   type BilingualSubtitleCue,
+  type MediaCustomBgInfo,
   type MediaPlayerSession,
   type MediaPosterItem,
   type MediaSourceConfig,
@@ -2618,6 +2619,18 @@ export async function pickLocalFontFile(): Promise<string | null> {
   return typeof selected === 'string' && selected.trim() ? selected : null;
 }
 
+export async function pickLocalBackgroundImage(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openFileDialog({
+    multiple: false,
+    title: '选择影音自定义背景图片',
+    filters: [
+      { name: '图片文件', extensions: ['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'gif', 'bmp', 'avif'] },
+    ],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
 export async function pickSaveExportFilePath(
   title: string,
   defaultName: string,
@@ -2687,6 +2700,24 @@ export async function extractEmbeddedMediaSubtitle(
 
 export async function registerExternalFontFile(path: string): Promise<RegisteredFontAsset> {
   return invoke<RegisteredFontAsset>('register_external_font_file', { path });
+}
+
+export async function getMediaCustomBackground(): Promise<MediaCustomBgInfo> {
+  if (!isTauriRuntime()) {
+    return { installed: false, fileName: '', imageUrl: '', sizeBytes: 0 };
+  }
+  return invoke<MediaCustomBgInfo>('get_media_custom_background');
+}
+
+export async function setMediaCustomBackground(path: string): Promise<MediaCustomBgInfo> {
+  return invoke<MediaCustomBgInfo>('set_media_custom_background', { path });
+}
+
+export async function clearMediaCustomBackground(): Promise<MediaCustomBgInfo> {
+  if (!isTauriRuntime()) {
+    return { installed: false, fileName: '', imageUrl: '', sizeBytes: 0 };
+  }
+  return invoke<MediaCustomBgInfo>('clear_media_custom_background');
 }
 
 export async function saveMediaPlaybackProgress(

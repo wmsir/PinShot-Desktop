@@ -18,7 +18,8 @@ export type MediaBgThemeId =
   | 'aurora_midnight'
   | 'vinyl_warm'
   | 'rose_velvet'
-  | 'emerald_mist';
+  | 'emerald_mist'
+  | 'custom_image';
 
 export interface MediaBgThemeDef {
   id: MediaBgThemeId;
@@ -96,11 +97,24 @@ export const MEDIA_BG_THEMES: readonly MediaBgThemeDef[] = [
   },
 ];
 
+export const CUSTOM_IMAGE_BG_THEME: MediaBgThemeDef = {
+  id: 'custom_image',
+  label: '自定义图片',
+  tagline: '本地个性壁纸',
+  tone: 'dark',
+  swatch: 'linear-gradient(135deg, #2563eb 0%, #7c3aed 52%, #ec4899 100%)',
+  accent: '#60a5fa',
+};
+
 export function isValidMediaBgTheme(raw: unknown): raw is MediaBgThemeId {
-  return typeof raw === 'string' && MEDIA_BG_THEMES.some((t) => t.id === raw);
+  return (
+    raw === 'custom_image' ||
+    (typeof raw === 'string' && MEDIA_BG_THEMES.some((t) => t.id === raw))
+  );
 }
 
 export function getMediaBgThemeDef(id: MediaBgThemeId): MediaBgThemeDef {
+  if (id === 'custom_image') return CUSTOM_IMAGE_BG_THEME;
   return MEDIA_BG_THEMES.find((t) => t.id === id) ?? MEDIA_BG_THEMES[0];
 }
 
@@ -398,6 +412,8 @@ export interface MediaPlayerPreferences {
   doubleClickAction: 'fullscreen' | 'play_pause';
   alwaysOnTop: boolean;
   uiBgTheme: MediaBgThemeId;
+  customBgBlurPx: number;
+  customBgDimPct: number;
 
   // Subtitle & Study
   translationTargetLang: SubtitleTargetLang;
@@ -475,6 +491,8 @@ export function createDefaultMediaPlayerPreferences(): MediaPlayerPreferences {
     doubleClickAction: 'fullscreen',
     alwaysOnTop: false,
     uiBgTheme: 'follow_app',
+    customBgBlurPx: 8,
+    customBgDimPct: 48,
 
     translationTargetLang: 'zh-CN',
     chineseScriptMode: 'zh-CN',
@@ -526,6 +544,8 @@ export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
       maxVolumePercent: clampFinite(parsed.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
       defaultAspectMode: parsed.defaultAspectMode ?? defaults.defaultAspectMode,
       uiBgTheme: isValidMediaBgTheme(parsed.uiBgTheme) ? parsed.uiBgTheme : defaults.uiBgTheme,
+      customBgBlurPx: clampFinite(parsed.customBgBlurPx, 0, 28, defaults.customBgBlurPx),
+      customBgDimPct: clampFinite(parsed.customBgDimPct, 10, 85, defaults.customBgDimPct),
       translationTargetLang: isValidSubtitleTargetLang(parsed.translationTargetLang)
         ? parsed.translationTargetLang
         : defaults.translationTargetLang,

@@ -37,6 +37,30 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const MAX_SUBTITLE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CUSTOM_BG_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaCustomBgInfo {
+    pub installed: bool,
+    pub file_name: String,
+    pub image_url: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct MediaCustomBgMeta {
+    file_name: String,
+    stored_name: String,
+}
+
+fn is_supported_bg_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "webp" | "gif" | "bmp" | "avif"
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -824,6 +848,175 @@ pub async fn register_external_font_file(
         file_name,
         font_url: format!("{base_url}/font/{fid}"),
     })
+}
+
+fn find_stored_media_bg_file(bg_dir: &Path) -> Option<(PathBuf, String)> {
+    let meta_path = bg_dir.join("meta.json");
+    if let Ok(raw) = fs::read_to_string(&meta_path) {
+        if let Ok(meta) = serde_json::from_str::<MediaCustomBgMeta>(&raw) {
+            if !meta.stored_name.is_empty()
+                && !meta.stored_name.contains(['/', '\\'])
+                && is_supported_bg_image_ext(&lowercase_extension(&meta.stored_name))
+            {
+                let candidate = bg_dir.join(&meta.stored_name);
+                if candidate.is_file() {
+                    let display = if meta.file_name.trim().is_empty() {
+                        meta.stored_name
+                    } else {
+                        meta.file_name
+                    };
+                    return Some((candidate, display));
+                }
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(bg_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            if fname.starts_with("custom_bg.") && is_supported_bg_image_ext(&lowercase_extension(&fname)) {
+                return Some((p, fname));
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn get_media_custom_background(
+    state: State<'_, AppState>,
+) -> Result<MediaCustomBgInfo, String> {
+    let bg_dir = state.app_data_dir.join("media_bg");
+    let Some((img_path, file_name)) = find_stored_media_bg_file(&bg_dir) else {
+        return Ok(MediaCustomBgInfo::default());
+    };
+    let size_bytes = tokio::fs::metadata(&img_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if size_bytes == 0 || size_bytes > MAX_CUSTOM_BG_BYTES {
+        return Ok(MediaCustomBgInfo::default());
+    }
+    let _port = state.media_stream_server.ensure_started().await?;
+    let base_url = state
+        .media_stream_server
+        .base_url()
+        .ok_or_else(|| "媒体流服务未就绪".to_string())?;
+    let art_id = state
+        .media_stream_server
+        .register_art(ArtAssetTarget::LocalImage(img_path));
+    Ok(MediaCustomBgInfo {
+        installed: true,
+        file_name,
+        image_url: format!("{base_url}/art/{art_id}"),
+        size_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn set_media_custom_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<MediaCustomBgInfo, String> {
+    let src = PathBuf::from(path.trim());
+    let meta = tokio::fs::metadata(&src)
+        .await
+        .map_err(|_| "所选图片文件不存在或无法读取".to_string())?;
+    if !meta.is_file() {
+        return Err("请选择有效的本地图片文件".to_string());
+    }
+    let ext = lowercase_extension(&src.to_string_lossy());
+    if !is_supported_bg_image_ext(&ext) {
+        return Err("仅支持 PNG / JPG / WebP / GIF / BMP / AVIF 图片格式".to_string());
+    }
+    if meta.len() == 0 || meta.len() > MAX_CUSTOM_BG_BYTES {
+        return Err("背景图片大小需在 16 MB 以内".to_string());
+    }
+    let orig_name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper")
+        .to_string();
+
+    let bg_dir = state.app_data_dir.join("media_bg");
+    tokio::fs::create_dir_all(&bg_dir)
+        .await
+        .map_err(|e| format!("创建背景目录失败: {e}"))?;
+
+    // Clean up any previous custom background file before writing the new one
+    if let Ok(mut entries) = tokio::fs::read_dir(&bg_dir).await {
+        while let Ok(Some(ent)) = entries.next_entry().await {
+            let p = ent.path();
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("custom_bg."))
+            {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
+        }
+    }
+
+    let stored_name = format!("custom_bg.{ext}");
+    let dst = bg_dir.join(&stored_name);
+    tokio::fs::copy(&src, &dst)
+        .await
+        .map_err(|e| format!("保存背景图片失败: {e}"))?;
+
+    let saved_meta = MediaCustomBgMeta {
+        file_name: orig_name.clone(),
+        stored_name,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&saved_meta) {
+        let _ = tokio::fs::write(bg_dir.join("meta.json"), json).await;
+    }
+
+    let _port = state.media_stream_server.ensure_started().await?;
+    let base_url = state
+        .media_stream_server
+        .base_url()
+        .ok_or_else(|| "媒体流服务未就绪".to_string())?;
+    let art_id = state
+        .media_stream_server
+        .register_art(ArtAssetTarget::LocalImage(dst));
+
+    let info = MediaCustomBgInfo {
+        installed: true,
+        file_name: orig_name,
+        image_url: format!("{base_url}/art/{art_id}"),
+        size_bytes: meta.len(),
+    };
+    let _ = app.emit("media-custom-bg-updated", &info);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn clear_media_custom_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<MediaCustomBgInfo, String> {
+    let bg_dir = state.app_data_dir.join("media_bg");
+    if let Ok(mut entries) = tokio::fs::read_dir(&bg_dir).await {
+        while let Ok(Some(ent)) = entries.next_entry().await {
+            let p = ent.path();
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("custom_bg.") || n == "meta.json")
+            {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
+        }
+    }
+    let info = MediaCustomBgInfo::default();
+    let _ = app.emit("media-custom-bg-updated", &info);
+    Ok(info)
 }
 
 #[tauri::command]

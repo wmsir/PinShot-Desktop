@@ -86,8 +86,12 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     expect(MEDIA_BG_THEMES.length).toBeGreaterThanOrEqual(8);
     expect(isValidMediaBgTheme('album_ambient')).toBe(true);
     expect(isValidMediaBgTheme('studio_frost')).toBe(true);
+    expect(isValidMediaBgTheme('custom_image')).toBe(true);
     expect(isValidMediaBgTheme('unknown_skin')).toBe(false);
     expect(getMediaBgThemeDef('vinyl_warm').label).toBe('暖光黑胶');
+    expect(getMediaBgThemeDef('custom_image').label).toBe('自定义图片');
+    expect(defaults.customBgBlurPx).toBeGreaterThanOrEqual(0);
+    expect(defaults.customBgDimPct).toBeGreaterThanOrEqual(10);
   });
 
   it('defaults subtitle translation & Chinese script to Simplified Chinese and clamps popover cleanly inside viewport', () => {

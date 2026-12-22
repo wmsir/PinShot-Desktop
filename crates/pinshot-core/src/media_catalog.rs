@@ -201,9 +201,12 @@ pub fn mime_type_for_media_extension(ext: &str) -> &'static str {
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         // Artwork
-        "jpg" | "jpeg" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" => "image/jpeg",
         "png" => "image/png",
         "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
         _ => "application/octet-stream",
     }
 }
