@@ -35,6 +35,9 @@
       }
     ],
     "security": {
+      "dangerousDisableAssetCspModification": [
+        "style-src"
+      ],
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: pinshot: http://pinshot.localhost https://pinshot.localhost asset: http://asset.localhost https://asset.localhost http://127.0.0.1:* https://image.tmdb.org; font-src 'self' data: http://127.0.0.1:*; media-src 'self' pinshot: http://pinshot.localhost https://pinshot.localhost blob: data: asset: http://asset.localhost https://asset.localhost http://127.0.0.1:*; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost pinshot: http://pinshot.localhost https://pinshot.localhost http://127.0.0.1:* https://fwpt.cn; object-src 'none'; base-uri 'self'; form-action 'none'"
     }
   },
