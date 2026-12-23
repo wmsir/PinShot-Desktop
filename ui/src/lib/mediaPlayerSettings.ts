@@ -521,6 +521,115 @@ function clampFinite(raw: unknown, min: number, max: number, fallback: number): 
   return Math.max(min, Math.min(max, n));
 }
 
+export function sanitizeMediaPlayerPreferences(
+  raw: Partial<MediaPlayerPreferences> | null | undefined,
+  base: MediaPlayerPreferences = createDefaultMediaPlayerPreferences(),
+  preserveSleepTimer = true
+): MediaPlayerPreferences {
+  const defaults = createDefaultMediaPlayerPreferences();
+  if (!raw || typeof raw !== 'object') {
+    return { ...base, sleepTimerMinutes: preserveSleepTimer ? base.sleepTimerMinutes : 0 };
+  }
+  const mergedKeybindings = {
+    ...defaults.keybindings,
+    ...base.keybindings,
+  };
+  if (raw.keybindings && typeof raw.keybindings === 'object') {
+    for (const [k, v] of Object.entries(raw.keybindings)) {
+      if (typeof v === 'string' && v.length <= 48 && Object.prototype.hasOwnProperty.call(defaults.keybindings, k)) {
+        mergedKeybindings[k as PlayerShortcutAction] = v;
+      }
+    }
+  }
+  const validAspect = (val: unknown): val is AspectMode =>
+    val === 'auto' || val === '16:9' || val === '4:3' || val === '21:9' || val === 'fill' || val === 'stretch';
+  const validRepeat = (val: unknown): val is RepeatMode =>
+    val === 'off' || val === 'list' || val === 'one' || val === 'shuffle';
+  const validWheel = (val: unknown): val is MouseWheelAction =>
+    val === 'volume' || val === 'seek' || val === 'speed' || val === 'zoom';
+  const validEq = (val: unknown): val is AudioEqPresetId =>
+    val === 'custom' || (typeof val === 'string' && AUDIO_EQ_PRESETS.some((p) => p.id === val));
+
+  const sleepCandidate =
+    raw.sleepTimerMinutes !== undefined ? raw.sleepTimerMinutes : base.sleepTimerMinutes;
+  const safeSleep =
+    !preserveSleepTimer
+      ? 0
+      : sleepCandidate === -1
+        ? -1
+        : clampFinite(sleepCandidate, 0, 180, base.sleepTimerMinutes);
+
+  return {
+    ...base,
+    seekShortSec: clampFinite(raw.seekShortSec ?? base.seekShortSec, 1, 60, defaults.seekShortSec),
+    seekLongSec: clampFinite(raw.seekLongSec ?? base.seekLongSec, 5, 300, defaults.seekLongSec),
+    seekFineSec: clampFinite(raw.seekFineSec ?? base.seekFineSec, 0.25, 10, defaults.seekFineSec),
+    holdBoostSpeed: clampFinite(raw.holdBoostSpeed ?? base.holdBoostSpeed, 1.25, 4.0, defaults.holdBoostSpeed),
+    speedStep: clampFinite(raw.speedStep ?? base.speedStep, 0.05, 0.5, defaults.speedStep),
+    autoResume: typeof raw.autoResume === 'boolean' ? raw.autoResume : base.autoResume,
+    autoPlayNext: typeof raw.autoPlayNext === 'boolean' ? raw.autoPlayNext : base.autoPlayNext,
+    skipIntroSec: clampFinite(raw.skipIntroSec ?? base.skipIntroSec, 0, 600, defaults.skipIntroSec),
+    skipOutroSec: clampFinite(raw.skipOutroSec ?? base.skipOutroSec, 0, 600, defaults.skipOutroSec),
+    repeatMode: validRepeat(raw.repeatMode) ? raw.repeatMode : base.repeatMode,
+    sleepTimerMinutes: safeSleep,
+    volumeStep: clampFinite(raw.volumeStep ?? base.volumeStep, 1, 25, defaults.volumeStep),
+    maxVolumePercent: clampFinite(raw.maxVolumePercent ?? base.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
+    audioEqPreset: validEq(raw.audioEqPreset) ? raw.audioEqPreset : base.audioEqPreset,
+    preservePitch: typeof raw.preservePitch === 'boolean' ? raw.preservePitch : base.preservePitch,
+    showSyncedLyricsInAudio:
+      typeof raw.showSyncedLyricsInAudio === 'boolean'
+        ? raw.showSyncedLyricsInAudio
+        : base.showSyncedLyricsInAudio,
+    defaultAspectMode: validAspect(raw.defaultAspectMode) ? raw.defaultAspectMode : base.defaultAspectMode,
+    mouseWheelAction: validWheel(raw.mouseWheelAction) ? raw.mouseWheelAction : base.mouseWheelAction,
+    doubleClickAction:
+      raw.doubleClickAction === 'fullscreen' || raw.doubleClickAction === 'play_pause'
+        ? raw.doubleClickAction
+        : base.doubleClickAction,
+    alwaysOnTop: typeof raw.alwaysOnTop === 'boolean' ? raw.alwaysOnTop : base.alwaysOnTop,
+    uiBgTheme: isValidMediaBgTheme(raw.uiBgTheme) ? raw.uiBgTheme : base.uiBgTheme,
+    customBgBlurPx: clampFinite(raw.customBgBlurPx ?? base.customBgBlurPx, 0, 28, defaults.customBgBlurPx),
+    customBgDimPct: clampFinite(raw.customBgDimPct ?? base.customBgDimPct, 10, 85, defaults.customBgDimPct),
+    translationTargetLang: isValidSubtitleTargetLang(raw.translationTargetLang)
+      ? raw.translationTargetLang
+      : base.translationTargetLang,
+    chineseScriptMode: isValidChineseScriptMode(raw.chineseScriptMode)
+      ? raw.chineseScriptMode
+      : base.chineseScriptMode,
+    subtitleFontSizePx: clampFinite(
+      raw.subtitleFontSizePx ?? base.subtitleFontSizePx,
+      12,
+      48,
+      defaults.subtitleFontSizePx
+    ),
+    subtitleBgOpacity: clampFinite(
+      raw.subtitleBgOpacity ?? base.subtitleBgOpacity,
+      0,
+      1,
+      defaults.subtitleBgOpacity
+    ),
+    subtitleBottomMarginPx: clampFinite(
+      raw.subtitleBottomMarginPx ?? base.subtitleBottomMarginPx,
+      0,
+      200,
+      defaults.subtitleBottomMarginPx
+    ),
+    subtitlePrimaryColor: sanitizeHexColor(
+      raw.subtitlePrimaryColor ?? base.subtitlePrimaryColor,
+      defaults.subtitlePrimaryColor
+    ),
+    subtitleSecondaryColor: sanitizeHexColor(
+      raw.subtitleSecondaryColor ?? base.subtitleSecondaryColor,
+      defaults.subtitleSecondaryColor
+    ),
+    customEqBands:
+      Array.isArray(raw.customEqBands) && raw.customEqBands.length === 10
+        ? raw.customEqBands.map((n) => clampFinite(n, -12, 12, 0))
+        : base.customEqBands,
+    keybindings: mergedKeybindings,
+  };
+}
+
 export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
   const defaults = createDefaultMediaPlayerPreferences();
   if (typeof window === 'undefined' || !window.localStorage) return defaults;
@@ -528,44 +637,8 @@ export function loadMediaPlayerPreferences(): MediaPlayerPreferences {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<MediaPlayerPreferences>;
-    return {
-      ...defaults,
-      ...parsed,
-      seekShortSec: clampFinite(parsed.seekShortSec, 1, 60, defaults.seekShortSec),
-      seekLongSec: clampFinite(parsed.seekLongSec, 5, 300, defaults.seekLongSec),
-      seekFineSec: clampFinite(parsed.seekFineSec, 0.25, 10, defaults.seekFineSec),
-      holdBoostSpeed: clampFinite(parsed.holdBoostSpeed, 1.25, 4.0, defaults.holdBoostSpeed),
-      speedStep: clampFinite(parsed.speedStep, 0.05, 0.5, defaults.speedStep),
-      skipIntroSec: clampFinite(parsed.skipIntroSec, 0, 600, defaults.skipIntroSec),
-      skipOutroSec: clampFinite(parsed.skipOutroSec, 0, 600, defaults.skipOutroSec),
-      // Sleep timer is transient per session; never resume a ghost countdown on app restart.
-      sleepTimerMinutes: 0,
-      volumeStep: clampFinite(parsed.volumeStep, 1, 25, defaults.volumeStep),
-      maxVolumePercent: clampFinite(parsed.maxVolumePercent, 100, 200, defaults.maxVolumePercent),
-      defaultAspectMode: parsed.defaultAspectMode ?? defaults.defaultAspectMode,
-      uiBgTheme: isValidMediaBgTheme(parsed.uiBgTheme) ? parsed.uiBgTheme : defaults.uiBgTheme,
-      customBgBlurPx: clampFinite(parsed.customBgBlurPx, 0, 28, defaults.customBgBlurPx),
-      customBgDimPct: clampFinite(parsed.customBgDimPct, 10, 85, defaults.customBgDimPct),
-      translationTargetLang: isValidSubtitleTargetLang(parsed.translationTargetLang)
-        ? parsed.translationTargetLang
-        : defaults.translationTargetLang,
-      chineseScriptMode: isValidChineseScriptMode(parsed.chineseScriptMode)
-        ? parsed.chineseScriptMode
-        : defaults.chineseScriptMode,
-      subtitleFontSizePx: clampFinite(parsed.subtitleFontSizePx, 12, 48, defaults.subtitleFontSizePx),
-      subtitleBgOpacity: clampFinite(parsed.subtitleBgOpacity, 0, 1, defaults.subtitleBgOpacity),
-      subtitleBottomMarginPx: clampFinite(parsed.subtitleBottomMarginPx, 0, 200, defaults.subtitleBottomMarginPx),
-      subtitlePrimaryColor: sanitizeHexColor(parsed.subtitlePrimaryColor, defaults.subtitlePrimaryColor),
-      subtitleSecondaryColor: sanitizeHexColor(parsed.subtitleSecondaryColor, defaults.subtitleSecondaryColor),
-      customEqBands:
-        Array.isArray(parsed.customEqBands) && parsed.customEqBands.length === 10
-          ? parsed.customEqBands.map((n) => clampFinite(n, -12, 12, 0))
-          : defaults.customEqBands,
-      keybindings: {
-        ...defaults.keybindings,
-        ...(parsed.keybindings ?? {}),
-      },
-    };
+    // Sleep timer is transient per session; never resume a ghost countdown on app restart.
+    return sanitizeMediaPlayerPreferences(parsed, defaults, false);
   } catch {
     return defaults;
   }

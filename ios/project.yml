@@ -26,8 +26,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: cn.fwpt.pinshot.ios
         PRODUCT_NAME: PinShot
-        MARKETING_VERSION: "1.12.11"
-        CURRENT_PROJECT_VERSION: "11211"
+        MARKETING_VERSION: "1.12.12"
+        CURRENT_PROJECT_VERSION: "11212"
         INFOPLIST_FILE: PinShotApp/Info.plist
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.9"

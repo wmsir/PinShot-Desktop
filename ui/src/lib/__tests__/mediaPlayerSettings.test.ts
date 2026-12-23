@@ -20,6 +20,7 @@ import {
   normalizeKeyboardEventCombo,
   parseJumpTimestampToMs,
   resolveShortcutAction,
+  sanitizeMediaPlayerPreferences,
 } from '../mediaPlayerSettings';
 
 describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Navigation)', () => {
@@ -125,5 +126,29 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     );
     expect(rightSidePos.left).toBe(1060 - 344);
     expect(rightSidePos.left + 344).toBeLessThanOrEqual(1200 - 12);
+  });
+
+  it('sanitizes untrusted cross-window preference payloads before inline CSS style interpolation', () => {
+    const base = createDefaultMediaPlayerPreferences();
+    const sanitized = sanitizeMediaPlayerPreferences(
+      {
+        customBgBlurPx: 999,
+        customBgDimPct: -20,
+        subtitleFontSizePx: 200,
+        subtitleBgOpacity: 5,
+        subtitlePrimaryColor: 'red; background-image: url(evil)',
+        subtitleSecondaryColor: '#22c55e',
+        uiBgTheme: 'javascript:alert(1)' as never,
+      },
+      base,
+      true
+    );
+    expect(sanitized.customBgBlurPx).toBe(28);
+    expect(sanitized.customBgDimPct).toBe(10);
+    expect(sanitized.subtitleFontSizePx).toBe(48);
+    expect(sanitized.subtitleBgOpacity).toBe(1);
+    expect(sanitized.subtitlePrimaryColor).toBe(base.subtitlePrimaryColor);
+    expect(sanitized.subtitleSecondaryColor).toBe('#22c55e');
+    expect(sanitized.uiBgTheme).toBe(base.uiBgTheme);
   });
 });

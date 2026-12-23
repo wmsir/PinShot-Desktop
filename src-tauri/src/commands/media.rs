@@ -2173,11 +2173,13 @@ fn is_allowed_ffmpeg_download_url(url: &reqwest::Url) -> bool {
         return false;
     };
     let lower = host.to_ascii_lowercase();
-    !lower.is_empty()
-        && lower != "localhost"
-        && !lower.ends_with(".local")
-        && !lower.ends_with(".internal")
-        && lower.parse::<std::net::IpAddr>().is_err()
+    let unbracketed = lower.trim_matches(['[', ']']);
+    !unbracketed.is_empty()
+        && unbracketed != "localhost"
+        && !unbracketed.ends_with(".localhost")
+        && !unbracketed.ends_with(".local")
+        && !unbracketed.ends_with(".internal")
+        && unbracketed.parse::<std::net::IpAddr>().is_err()
 }
 
 struct FfmpegDownloadTarget<'a> {
@@ -2337,7 +2339,7 @@ pub async fn download_official_ffmpeg(
         if !is_allowed_ffmpeg_download_url(&parsed) {
             return Err("校验地址不安全，已拒绝".to_string());
         }
-        let resp = client
+        let mut resp = client
             .get(parsed)
             .send()
             .await
@@ -2348,10 +2350,22 @@ pub async fn download_official_ffmpeg(
                 resp.status()
             ));
         }
-        let text = resp
-            .text()
+        const MAX_CHECKSUM_BYTES: usize = 8 * 1024;
+        if resp.content_length().is_some_and(|cl| cl > MAX_CHECKSUM_BYTES as u64) {
+            return Err("安装包校验信息体积异常，已中止自动安装".to_string());
+        }
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("读取安装包校验信息失败: {e}"))?;
+            .map_err(|e| format!("读取安装包校验信息失败: {e}"))?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUM_BYTES {
+                return Err("安装包校验信息体积异常，已中止自动安装".to_string());
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&raw_bytes);
         let digest = parse_sha256_text(&text).ok_or_else(|| {
             "安装包校验信息异常，为保障安全已中止自动安装".to_string()
         })?;

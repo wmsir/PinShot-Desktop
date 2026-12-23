@@ -1,8 +1,13 @@
 //! Offline Traditional <-> Simplified Chinese script normalizer.
 //! Character & phrase mapping tables derived from OpenCC dictionaries (Apache-2.0 License).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+/// Lowest Unicode code point present in `TS_PHRASES` / `TS_CHARS` / `ST_CHARS` (CJK Unified
+/// Ideographs Extension A starts at U+3400; all ASCII/Latin/punctuation sit well below).
+const MIN_CJK_CODEPOINT: char = '\u{3400}';
 
 /// Normalized Chinese script preference for lyrics, subtitles, and translations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +29,11 @@ pub fn parse_chinese_script_target(raw: &str) -> ChineseScriptTarget {
     }
 }
 
+#[inline]
 fn lookup_sorted_char(table: &[(char, char)], ch: char) -> char {
+    if ch < MIN_CJK_CODEPOINT {
+        return ch;
+    }
     table
         .binary_search_by_key(&ch, |&(k, _)| k)
         .map(|idx| table[idx].1)
@@ -46,44 +55,99 @@ fn ts_phrase_index() -> &'static PhraseIndex {
     })
 }
 
-/// Converts Traditional Chinese text to standard Simplified Chinese offline (< 0.1ms/line).
-pub fn traditional_to_simplified(input: &str) -> String {
+/// Zero-allocation-when-unchanged Traditional -> Simplified core.
+pub fn traditional_to_simplified_cow(input: &str) -> Cow<'_, str> {
     if input.is_ascii() {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let phrases = ts_phrase_index();
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(ch) = rest.chars().next() {
+    let mut out: Option<String> = None;
+    let mut idx = 0usize;
+    let total = input.len();
+    while idx < total {
+        let rest = &input[idx..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch < MIN_CJK_CODEPOINT {
+            if let Some(buf) = out.as_mut() {
+                buf.push(ch);
+            }
+            idx += ch.len_utf8();
+            continue;
+        }
         let mut matched = false;
         if let Some(cands) = phrases.get(&ch) {
             for &(src, dst) in cands {
-                if let Some(after) = rest.strip_prefix(src) {
-                    out.push_str(dst);
-                    rest = after;
+                if rest.starts_with(src) {
+                    if src != dst || out.is_some() {
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(total);
+                            s.push_str(&input[..idx]);
+                            s
+                        });
+                        buf.push_str(dst);
+                    }
+                    idx += src.len();
                     matched = true;
                     break;
                 }
             }
         }
         if !matched {
-            out.push(lookup_sorted_char(TS_CHARS, ch));
-            rest = &rest[ch.len_utf8()..];
+            let mapped = lookup_sorted_char(TS_CHARS, ch);
+            if mapped != ch {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(total);
+                    s.push_str(&input[..idx]);
+                    s
+                });
+                buf.push(mapped);
+            } else if let Some(buf) = out.as_mut() {
+                buf.push(ch);
+            }
+            idx += ch.len_utf8();
         }
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(input),
+    }
+}
+
+/// Zero-allocation-when-unchanged Simplified -> Traditional core.
+pub fn simplified_to_traditional_cow(input: &str) -> Cow<'_, str> {
+    if input.is_ascii() {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    for (idx, ch) in input.char_indices() {
+        let mapped = lookup_sorted_char(ST_CHARS, ch);
+        if mapped != ch {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(input.len());
+                s.push_str(&input[..idx]);
+                s
+            });
+            buf.push(mapped);
+        } else if let Some(buf) = out.as_mut() {
+            buf.push(ch);
+        }
+    }
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(input),
+    }
+}
+
+/// Converts Traditional Chinese text to standard Simplified Chinese offline (< 0.1ms/line).
+pub fn traditional_to_simplified(input: &str) -> String {
+    traditional_to_simplified_cow(input).into_owned()
 }
 
 /// Converts Simplified Chinese text to Traditional Chinese offline.
 pub fn simplified_to_traditional(input: &str) -> String {
-    if input.is_ascii() {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        out.push(lookup_sorted_char(ST_CHARS, ch));
-    }
-    out
+    simplified_to_traditional_cow(input).into_owned()
 }
 
 /// Normalizes Chinese text according to target language/script (`zh-CN` -> Simplified,
@@ -96,11 +160,51 @@ pub fn normalize_chinese_script_for_target(input: &str, target_lang_or_mode: &st
     }
 }
 
-/// Returns true when converting to the target Chinese script changes at least one character.
+/// Returns true when converting to the target Chinese script changes at least one character
+/// (zero-allocation early-return scan).
 pub fn needs_chinese_script_conversion(input: &str, target_lang_or_mode: &str) -> bool {
+    if input.is_ascii() {
+        return false;
+    }
     match parse_chinese_script_target(target_lang_or_mode) {
         ChineseScriptTarget::Preserve => false,
-        _ => normalize_chinese_script_for_target(input, target_lang_or_mode) != input,
+        ChineseScriptTarget::Simplified => {
+            let phrases = ts_phrase_index();
+            let mut idx = 0usize;
+            while idx < input.len() {
+                let rest = &input[idx..];
+                let Some(ch) = rest.chars().next() else {
+                    break;
+                };
+                if ch < MIN_CJK_CODEPOINT {
+                    idx += ch.len_utf8();
+                    continue;
+                }
+                let mut matched_phrase = false;
+                if let Some(cands) = phrases.get(&ch) {
+                    for &(src, dst) in cands {
+                        if rest.starts_with(src) {
+                            if src != dst {
+                                return true;
+                            }
+                            idx += src.len();
+                            matched_phrase = true;
+                            break;
+                        }
+                    }
+                }
+                if !matched_phrase {
+                    if lookup_sorted_char(TS_CHARS, ch) != ch {
+                        return true;
+                    }
+                    idx += ch.len_utf8();
+                }
+            }
+            false
+        }
+        ChineseScriptTarget::Traditional => input
+            .chars()
+            .any(|ch| ch >= MIN_CJK_CODEPOINT && lookup_sorted_char(ST_CHARS, ch) != ch),
     }
 }
 

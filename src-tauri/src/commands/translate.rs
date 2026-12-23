@@ -15,13 +15,40 @@ use pinshot_platform::{copy_rgba_to_clipboard, decode_image_bytes};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_TRANSLATE_BLOCKS: usize = 80;
+const MAX_TRANSLATE_BLOCK_CHARS: usize = 2_000;
+const MAX_TRANSLATE_TOTAL_BYTES: usize = 64 * 1024;
 
-/// Allows HTTPS endpoints anywhere and plain HTTP strictly on local loopback
-/// (`127.0.0.1`, `localhost`, `[::1]`) for local Ollama / LM Studio / vLLM servers.
+fn is_disallowed_remote_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_remote_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Allows HTTPS endpoints (blocking link-local/metadata/loopback IP literals) and plain HTTP
+/// strictly on local loopback (`127.0.0.1`, `localhost`, `[::1]`) for local Ollama / LM Studio / vLLM.
 /// Uses strict URL parsing to reject prefix spoofing (`http://localhost.evil.com`, `http://localhost@evil.com`).
 pub fn is_safe_translation_endpoint(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -35,9 +62,43 @@ pub fn is_safe_translation_endpoint(raw: &str) -> bool {
         return false;
     }
     match parsed.scheme() {
-        "https" => parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false),
+        "https" => {
+            let Some(host) = parsed.host_str() else {
+                return false;
+            };
+            let lower = host.to_ascii_lowercase();
+            if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+                return false;
+            }
+            if let Ok(ip) = lower.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                return !is_disallowed_remote_ip(ip);
+            }
+            true
+        }
         "http" => matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
         _ => false,
+    }
+}
+
+fn urls_share_origin_strict(a_raw: &str, b_raw: &str) -> bool {
+    let (Ok(a), Ok(b)) = (
+        reqwest::Url::parse(a_raw.trim()),
+        reqwest::Url::parse(b_raw.trim()),
+    ) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn scrub_secret_snippet(raw: &str, secret: &str) -> String {
+    let snippet: String = raw.chars().take(180).collect();
+    let trimmed_secret = secret.trim();
+    if !trimmed_secret.is_empty() && trimmed_secret.len() >= 4 {
+        snippet.replace(trimmed_secret, "[REDACTED]")
+    } else {
+        snippet
     }
 }
 
@@ -211,31 +272,77 @@ async fn read_bounded_response_text(
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn build_translation_http_client() -> Result<reqwest::Client, String> {
-    let same_origin_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.stop();
-        }
-        let next = attempt.url();
-        if !matches!(next.scheme(), "http" | "https") {
-            return attempt.stop();
-        }
-        if let Some(prev) = attempt.previous().last() {
-            let same_origin = prev.scheme() == next.scheme()
-                && prev.host_str() == next.host_str()
-                && prev.port_or_known_default() == next.port_or_known_default();
-            if !same_origin {
-                return attempt.stop();
-            }
-        }
-        attempt.follow()
-    });
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(35))
-        .redirect(same_origin_policy)
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化翻译网络客户端失败: {e}"))
+fn translation_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let same_origin_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.stop();
+                }
+                let next = attempt.url();
+                if !matches!(next.scheme(), "http" | "https") {
+                    return attempt.stop();
+                }
+                if let Some(prev) = attempt.previous().last() {
+                    let same_origin = prev.scheme() == next.scheme()
+                        && prev.host_str() == next.host_str()
+                        && prev.port_or_known_default() == next.port_or_known_default();
+                    if !same_origin {
+                        return attempt.stop();
+                    }
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(35))
+                .redirect(same_origin_policy)
+                .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
+                .build()
+                .map_err(|e| format!("初始化翻译网络客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn builtin_fast_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let https_only_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 4 {
+                    return attempt.stop();
+                }
+                let next = attempt.url();
+                if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
+                    return attempt.stop();
+                }
+                let Some(host) = next.host_str() else {
+                    return attempt.stop();
+                };
+                let lower = host.to_ascii_lowercase();
+                if lower.is_empty()
+                    || lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal")
+                    || lower.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok()
+                {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(10))
+                .redirect(https_only_policy)
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+                .build()
+                .map_err(|e| format!("初始化内置翻译客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
 }
 
 pub(crate) async fn call_translation_provider(
@@ -257,8 +364,11 @@ pub(crate) async fn call_translation_provider(
                 .to_string(),
         );
     }
+    if cfg.provider == TranslationProvider::Deepl && !endpoint.starts_with("https://") {
+        return Err("DeepL 翻译服务地址必须使用 https:// 加密连接".to_string());
+    }
 
-    let client = build_translation_http_client()?;
+    let client = translation_http_client()?;
 
     match cfg.provider {
         TranslationProvider::None => unreachable!(),
@@ -318,7 +428,7 @@ pub(crate) async fn call_translation_provider(
             let text_body =
                 read_bounded_response_text(resp, MAX_TRANSLATE_RESPONSE_BYTES).await?;
             if !status.is_success() {
-                let snippet: String = text_body.chars().take(180).collect();
+                let snippet = scrub_secret_snippet(&text_body, secret);
                 return Err(format!("翻译接口返回 HTTP {status}: {snippet}"));
             }
             let parsed: Value = serde_json::from_str(&text_body)
@@ -366,7 +476,7 @@ pub(crate) async fn call_translation_provider(
             let text_body =
                 read_bounded_response_text(resp, MAX_TRANSLATE_RESPONSE_BYTES).await?;
             if !status.is_success() {
-                let snippet: String = text_body.chars().take(180).collect();
+                let snippet = scrub_secret_snippet(&text_body, secret);
                 return Err(format!("DeepL 返回 HTTP {status}: {snippet}"));
             }
             let parsed: Value = serde_json::from_str(&text_body)
@@ -450,20 +560,26 @@ pub(crate) fn parse_google_gtx_response(raw_json: &str) -> Option<String> {
     }
 }
 
+enum GtxBatchOutcome {
+    Translated(Vec<String>),
+    LineMismatch,
+    NetworkFailed,
+}
+
 async fn translate_batch_via_gtx(
     client: &reqwest::Client,
     lines: &[String],
     tl: &str,
-) -> Option<Vec<String>> {
+) -> GtxBatchOutcome {
     if lines.is_empty() {
-        return Some(Vec::new());
+        return GtxBatchOutcome::Translated(Vec::new());
     }
     let sanitized: Vec<String> = lines
         .iter()
         .map(|s| s.replace(['\r', '\n'], " ").trim().to_string())
         .collect();
     let payload = sanitized.join("\n");
-    let resp = client
+    let Ok(resp) = client
         .get("https://translate.googleapis.com/translate_a/single")
         .query(&[
             ("client", "gtx"),
@@ -474,23 +590,29 @@ async fn translate_batch_via_gtx(
         ])
         .send()
         .await
-        .ok()?;
+    else {
+        return GtxBatchOutcome::NetworkFailed;
+    };
     if !resp.status().is_success() {
-        return None;
+        return GtxBatchOutcome::NetworkFailed;
     }
-    let body = read_bounded_response_text(resp, 512 * 1024).await.ok()?;
-    let translated = parse_google_gtx_response(&body)?;
+    let Ok(body) = read_bounded_response_text(resp, 512 * 1024).await else {
+        return GtxBatchOutcome::NetworkFailed;
+    };
+    let Some(translated) = parse_google_gtx_response(&body) else {
+        return GtxBatchOutcome::LineMismatch;
+    };
     let split: Vec<String> = translated
         .lines()
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     if split.len() == lines.len() {
-        Some(split)
+        GtxBatchOutcome::Translated(split)
     } else if lines.len() == 1 {
-        Some(vec![translated.trim().to_string()])
+        GtxBatchOutcome::Translated(vec![translated.trim().to_string()])
     } else {
-        None
+        GtxBatchOutcome::LineMismatch
     }
 }
 
@@ -519,7 +641,7 @@ async fn translate_single_via_mymemory(
 }
 
 /// Zero-config fast subtitle/lyrics translator used automatically whenever the user has not
-/// configured a custom LLM/DeepL endpoint (or as a graceful fallback if the custom endpoint fails).
+/// configured a custom LLM/DeepL endpoint (or as a graceful fallback if a remote endpoint fails).
 pub(crate) async fn call_builtin_fast_translator(
     inputs: &[(String, String)],
     target_lang: &str,
@@ -527,12 +649,7 @@ pub(crate) async fn call_builtin_fast_translator(
     if inputs.is_empty() {
         return Ok((Vec::new(), "内置实时翻译".to_string()));
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
-        .build()
-        .map_err(|e| format!("初始化内置翻译客户端失败: {e}"))?;
+    let client = builtin_fast_http_client()?;
 
     let tl = map_gtx_target_lang(target_lang);
     let mut results: Vec<TranslatedBlockItem> = inputs
@@ -552,52 +669,102 @@ pub(crate) async fn call_builtin_fast_translator(
         .collect();
 
     let mut translated_any = false;
+    let mut gtx_unreachable = false;
+    let mut mymemory_failures = 0usize;
     for batch in need_indices.chunks(16) {
         let batch_texts: Vec<String> = batch.iter().map(|&i| inputs[i].1.clone()).collect();
-        if let Some(trs) = translate_batch_via_gtx(&client, &batch_texts, tl).await {
-            for (&orig_idx, tr) in batch.iter().zip(trs) {
-                let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
-                if !normalized.is_empty() && !normalized.eq_ignore_ascii_case(inputs[orig_idx].1.trim()) {
-                    results[orig_idx].translated_text = normalized;
-                    translated_any = true;
-                }
-            }
-            continue;
-        }
-        // Fallback: smaller 4-line batches, then per-line MyMemory
-        for mini in batch.chunks(4) {
-            let mini_texts: Vec<String> = mini.iter().map(|&i| inputs[i].1.clone()).collect();
-            if let Some(trs) = translate_batch_via_gtx(&client, &mini_texts, tl).await {
-                for (&orig_idx, tr) in mini.iter().zip(trs) {
-                    let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
-                    if !normalized.is_empty() {
-                        results[orig_idx].translated_text = normalized;
-                        translated_any = true;
-                    }
-                }
-            } else {
-                for &orig_idx in mini {
-                    if let Some(tr) = translate_single_via_mymemory(&client, &inputs[orig_idx].1, tl).await {
+        if !gtx_unreachable {
+            match translate_batch_via_gtx(client, &batch_texts, tl).await {
+                GtxBatchOutcome::Translated(trs) => {
+                    for (&orig_idx, tr) in batch.iter().zip(trs) {
                         let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
-                        if !normalized.is_empty() {
+                        if !normalized.is_empty()
+                            && !normalized.eq_ignore_ascii_case(inputs[orig_idx].1.trim())
+                        {
                             results[orig_idx].translated_text = normalized;
                             translated_any = true;
                         }
                     }
+                    continue;
+                }
+                GtxBatchOutcome::NetworkFailed => {
+                    // Avoid cascading 4-line retries against an unreachable host
+                    gtx_unreachable = true;
+                }
+                GtxBatchOutcome::LineMismatch => {
+                    // Only split into smaller 4-line batches on newline-alignment mismatch
+                    for mini in batch.chunks(4) {
+                        let mini_texts: Vec<String> =
+                            mini.iter().map(|&i| inputs[i].1.clone()).collect();
+                        if let GtxBatchOutcome::Translated(trs) =
+                            translate_batch_via_gtx(client, &mini_texts, tl).await
+                        {
+                            for (&orig_idx, tr) in mini.iter().zip(trs) {
+                                let normalized =
+                                    normalize_chinese_script_for_target(tr.trim(), tl);
+                                if !normalized.is_empty() {
+                                    results[orig_idx].translated_text = normalized;
+                                    translated_any = true;
+                                }
+                            }
+                        } else {
+                            for &orig_idx in mini {
+                                if mymemory_failures >= 3 {
+                                    break;
+                                }
+                                if let Some(tr) =
+                                    translate_single_via_mymemory(client, &inputs[orig_idx].1, tl)
+                                        .await
+                                {
+                                    let normalized =
+                                        normalize_chinese_script_for_target(tr.trim(), tl);
+                                    if !normalized.is_empty() {
+                                        results[orig_idx].translated_text = normalized;
+                                        translated_any = true;
+                                    }
+                                } else {
+                                    mymemory_failures += 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
             }
+        }
+
+        // Fallback to MyMemory with fast circuit-breaker (max 3 consecutive failures)
+        for &orig_idx in batch {
+            if mymemory_failures >= 3 {
+                break;
+            }
+            if let Some(tr) =
+                translate_single_via_mymemory(client, &inputs[orig_idx].1, tl).await
+            {
+                let normalized = normalize_chinese_script_for_target(tr.trim(), tl);
+                if !normalized.is_empty() {
+                    results[orig_idx].translated_text = normalized;
+                    translated_any = true;
+                    mymemory_failures = 0;
+                }
+            } else {
+                mymemory_failures += 1;
+            }
+        }
+        if mymemory_failures >= 3 {
+            break;
         }
     }
 
     if !need_indices.is_empty() && !translated_any {
-        return Err("实时翻译连接超时，请检查网络或在设置中配置本地 Ollama 离线翻译".to_string());
+        return Err("实时翻译连接超时，请检查网络或在设置中配置本地离线翻译".to_string());
     }
     Ok((results, "内置快速双语翻译".to_string()))
 }
 
-/// Translates subtitle/lyric cues using the user's configured LLM/Ollama/DeepL provider when set,
-/// or seamlessly falls back to the zero-config fast bilingual translator so real-time lyrics
-/// translation works out of the box with zero API key setup.
+/// Translates subtitle/lyric cues using the user's configured LLM/Ollama/DeepL provider when set.
+/// If the user explicitly configured a local loopback provider (strictly offline privacy intent),
+/// errors are propagated instead of silently leaking text to third-party cloud translators.
 pub(crate) async fn translate_cues_with_zero_config_fallback(
     cfg: &TranslationConfig,
     secret: &str,
@@ -605,8 +772,13 @@ pub(crate) async fn translate_cues_with_zero_config_fallback(
     target_lang: &str,
 ) -> Result<(Vec<TranslatedBlockItem>, String), String> {
     if cfg.provider != TranslationProvider::None {
-        if let Ok(res) = call_translation_provider(cfg, secret, inputs, target_lang).await {
-            return Ok(res);
+        match call_translation_provider(cfg, secret, inputs, target_lang).await {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                if is_loopback_http(&cfg.endpoint) {
+                    return Err(format!("本地离线翻译服务调用失败（已拦截外发以保护隐私）：{err}"));
+                }
+            }
         }
     }
     call_builtin_fast_translator(inputs, target_lang).await
@@ -668,20 +840,31 @@ pub async fn test_translation_config(
     secret_override: Option<String>,
 ) -> Result<String, String> {
     let app_bg = app.clone();
-    let stored_secret = tauri::async_runtime::spawn_blocking(move || {
-        app_bg
-            .state::<AppState>()
-            .load_translation_secret()
-            .unwrap_or_default()
+    let (saved_endpoint, stored_secret) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let saved_ep = st
+            .settings
+            .lock()
+            .map(|s| s.translation_config.endpoint.clone())
+            .unwrap_or_default();
+        let sec = st.load_translation_secret().unwrap_or_default();
+        (saved_ep, sec)
     })
     .await
     .map_err(|e| format!("读取翻译密钥线程异常: {e}"))?;
 
+    // Only reuse the stored keyring secret when the test endpoint matches the persisted origin
+    // so changing the URL (or an untrusted call) can never exfiltrate saved API keys.
+    let same_origin_secret = if urls_share_origin_strict(&config.endpoint, &saved_endpoint) {
+        stored_secret.as_str()
+    } else {
+        ""
+    };
     let effective_secret = secret_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(stored_secret.as_str())
+        .unwrap_or(same_origin_secret)
         .to_string();
 
     let started = Instant::now();
@@ -748,18 +931,19 @@ pub async fn translate_ocr_blocks(
     .await
     .map_err(|e| format!("读取翻译配置异常: {e}"))?;
 
-    let inputs: Vec<(String, String)> = blocks
-        .into_iter()
-        .filter_map(|b| {
-            let trimmed = b.text.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some((b.id, trimmed))
-            }
-        })
-        .take(MAX_TRANSLATE_BLOCKS)
-        .collect();
+    let mut total_bytes = 0usize;
+    let mut inputs: Vec<(String, String)> = Vec::new();
+    for b in blocks.into_iter().take(MAX_TRANSLATE_BLOCKS) {
+        let trimmed: String = b.text.trim().chars().take(MAX_TRANSLATE_BLOCK_CHARS).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if total_bytes.saturating_add(trimmed.len()) > MAX_TRANSLATE_TOTAL_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(trimmed.len());
+        inputs.push((b.id, trimmed));
+    }
 
     if inputs.is_empty() {
         return Err("当前画面没有可翻译的识别文本块".to_string());
@@ -884,8 +1068,23 @@ mod tests {
         assert!(is_safe_translation_endpoint("http://localhost:1234/v1"));
         assert!(is_safe_translation_endpoint("http://[::1]:11434/v1"));
         assert!(!is_safe_translation_endpoint("http://example.com/v1"));
+        assert!(!is_safe_translation_endpoint("https://169.254.169.254/latest"));
+        assert!(!is_safe_translation_endpoint("https://[::ffff:169.254.169.254]/v1"));
+        assert!(!is_safe_translation_endpoint("https://sub.localhost/v1"));
         assert!(!is_safe_translation_endpoint("file:///etc/passwd"));
         assert!(!is_safe_translation_endpoint(""));
+        assert_eq!(
+            scrub_secret_snippet("err Bearer sk-secret-12345 failed", "sk-secret-12345"),
+            "err Bearer [REDACTED] failed"
+        );
+        assert!(urls_share_origin_strict(
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(!urls_share_origin_strict(
+            "https://api.openai.com/v1",
+            "https://evil.example/v1"
+        ));
     }
 
     #[test]

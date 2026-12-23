@@ -38,6 +38,174 @@ const MAX_SUBTITLE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_METADATA_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CUSTOM_BG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CUSTOM_BG_DIM: u32 = 2560;
+const MAX_CUSTOM_BG_DECODE_DIM: u32 = 16_384;
+const MAX_CUSTOM_BG_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_WHISPER_RUNTIME_ZIP_BYTES: u64 = 96 * 1024 * 1024;
+const MAX_SUBTITLE_TRANSLATE_CUES: usize = 2_000;
+const MAX_SUBTITLE_CUE_CHARS: usize = 1_000;
+
+fn is_allowed_https_download_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    let unbracketed = lower.trim_matches(['[', ']']);
+    !unbracketed.is_empty()
+        && unbracketed != "localhost"
+        && !unbracketed.ends_with(".localhost")
+        && !unbracketed.ends_with(".local")
+        && !unbracketed.ends_with(".internal")
+        && unbracketed.parse::<std::net::IpAddr>().is_err()
+}
+
+fn shared_https_download_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("重定向次数过多");
+                }
+                if !is_allowed_https_download_url(attempt.url()) {
+                    return attempt.error("重定向目标不是安全的 HTTPS 地址");
+                }
+                attempt.follow()
+            });
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(18))
+                .read_timeout(std::time::Duration::from_secs(60))
+                .redirect(redirect_policy)
+                .user_agent(format!("PinShot-Desktop/{APP_VERSION} (https://fwpt.cn)"))
+                .build()
+                .map_err(|e| format!("初始化安全下载客户端失败: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn shared_media_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| build_safe_media_http_client(20))
+}
+
+fn is_unc_path_str(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || lower.starts_with("\\\\?\\unc\\")
+        || lower.starts_with("//?/unc/")
+}
+
+fn detect_bg_image_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("bmp");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand_window = &bytes[8..bytes.len().min(32)];
+        if brand_window
+            .windows(4)
+            .any(|w| matches!(w, b"avif" | b"avis" | b"mif1" | b"miaf"))
+        {
+            return Some("avif");
+        }
+    }
+    None
+}
+
+fn sanitize_bg_display_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "wallpaper".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn optimize_custom_bg_image(
+    raw_bytes: Vec<u8>,
+    detected_ext: &'static str,
+) -> Result<(Vec<u8>, &'static str), String> {
+    // Keep animated GIF and AVIF verbatim after magic-byte verification
+    if detected_ext == "gif" || detected_ext == "avif" {
+        return Ok((raw_bytes, detected_ext));
+    }
+    let fmt = match detected_ext {
+        "png" => image::ImageFormat::Png,
+        "jpg" => image::ImageFormat::Jpeg,
+        "webp" => image::ImageFormat::WebP,
+        "bmp" => image::ImageFormat::Bmp,
+        _ => return Err("不支持的图片格式".to_string()),
+    };
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(&raw_bytes), fmt);
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "所选图片文件已损坏或内容无效，请重新选择有效图片".to_string())?;
+    if w == 0
+        || h == 0
+        || w > MAX_CUSTOM_BG_DECODE_DIM
+        || h > MAX_CUSTOM_BG_DECODE_DIM
+        || (w as u64).saturating_mul(h as u64) > MAX_CUSTOM_BG_DECODE_PIXELS
+    {
+        return Err("图片分辨率超出安全上限（最大支持 16384×16384 / 6400 万像素）".to_string());
+    }
+
+    // Small, already-right-sized JPEG/PNG/WebP assets can be stored directly without re-encoding
+    let needs_downscale = w.max(h) > MAX_CUSTOM_BG_DIM;
+    let needs_recompress = detected_ext == "bmp" || raw_bytes.len() > 2 * 1024 * 1024;
+    if !needs_downscale && !needs_recompress {
+        return Ok((raw_bytes, detected_ext));
+    }
+
+    let img = image::load_from_memory_with_format(&raw_bytes, fmt)
+        .map_err(|_| "解码背景图片失败，请更换其他图片".to_string())?;
+    let resized = if needs_downscale {
+        img.resize(
+            MAX_CUSTOM_BG_DIM,
+            MAX_CUSTOM_BG_DIM,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+
+    if resized.color().has_alpha() {
+        let mut out = Vec::new();
+        resized
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .map_err(|e| format!("压缩背景图片失败: {e}"))?;
+        if out.len() as u64 <= MAX_CUSTOM_BG_BYTES {
+            return Ok((out, "png"));
+        }
+    }
+
+    let rgb = resized.to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88);
+    enc.encode_image(&rgb)
+        .map_err(|e| format!("编码优化背景图片失败: {e}"))?;
+    Ok((out, "jpg"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -294,18 +462,36 @@ fn collect_local_sibling_paths(media_path: &Path) -> Vec<String> {
     let Some(parent) = media_path.parent() else {
         return out;
     };
-    if let Ok(entries) = fs::read_dir(parent) {
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return out;
+    };
+    let push_if_safe = |p: PathBuf, dst: &mut Vec<String>| {
+        if let Ok(sm) = fs::symlink_metadata(&p) {
+            if sm.file_type().is_symlink() || !sm.is_file() {
+                return;
+            }
+            if let Ok(canon) = fs::canonicalize(&p) {
+                if canon.starts_with(&canon_parent) {
+                    dst.push(canon.to_string_lossy().into_owned());
+                }
+            }
+        }
+    };
+    if let Ok(entries) = fs::read_dir(&canon_parent) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                out.push(p.to_string_lossy().into_owned());
-            } else if p.is_dir() {
-                let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if dname == "fonts" || dname == "font" || dname == "subtitles" || dname == "subs" {
-                    if let Ok(sub_entries) = fs::read_dir(&p) {
-                        for se in sub_entries.flatten() {
-                            if se.path().is_file() {
-                                out.push(se.path().to_string_lossy().into_owned());
+            if let Ok(sm) = fs::symlink_metadata(&p) {
+                if sm.file_type().is_symlink() {
+                    continue;
+                }
+                if sm.is_file() {
+                    push_if_safe(p, &mut out);
+                } else if sm.is_dir() {
+                    let dname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if dname == "fonts" || dname == "font" || dname == "subtitles" || dname == "subs" {
+                        if let Ok(sub_entries) = fs::read_dir(&p) {
+                            for se in sub_entries.flatten() {
+                                push_if_safe(se.path(), &mut out);
                             }
                         }
                     }
@@ -850,39 +1036,62 @@ pub async fn register_external_font_file(
     })
 }
 
-fn find_stored_media_bg_file(bg_dir: &Path) -> Option<(PathBuf, String)> {
-    let meta_path = bg_dir.join("meta.json");
-    if let Ok(raw) = fs::read_to_string(&meta_path) {
-        if let Ok(meta) = serde_json::from_str::<MediaCustomBgMeta>(&raw) {
-            if !meta.stored_name.is_empty()
-                && !meta.stored_name.contains(['/', '\\'])
-                && is_supported_bg_image_ext(&lowercase_extension(&meta.stored_name))
-            {
-                let candidate = bg_dir.join(&meta.stored_name);
-                if candidate.is_file() {
-                    let display = if meta.file_name.trim().is_empty() {
-                        meta.stored_name
-                    } else {
-                        meta.file_name
-                    };
-                    return Some((candidate, display));
+fn find_stored_media_bg_file(bg_dir: &Path) -> Option<(PathBuf, String, u64)> {
+    let canon_dir = fs::canonicalize(bg_dir).ok()?;
+    let validate_candidate = |candidate: PathBuf| -> Option<(PathBuf, u64)> {
+        let sm = fs::symlink_metadata(&candidate).ok()?;
+        if sm.file_type().is_symlink() || !sm.is_file() {
+            return None;
+        }
+        let canon = fs::canonicalize(&candidate).ok()?;
+        if !canon.starts_with(&canon_dir) {
+            return None;
+        }
+        let len = sm.len();
+        if len == 0 || len > MAX_CUSTOM_BG_BYTES {
+            return None;
+        }
+        Some((canon, len))
+    };
+
+    let meta_path = canon_dir.join("meta.json");
+    if let Ok(sm) = fs::symlink_metadata(&meta_path) {
+        if !sm.file_type().is_symlink() && sm.is_file() && sm.len() <= 16 * 1024 {
+            if let Ok(raw) = fs::read_to_string(&meta_path) {
+                if let Ok(meta) = serde_json::from_str::<MediaCustomBgMeta>(&raw) {
+                    if meta.stored_name.starts_with("custom_bg.")
+                        && !meta.stored_name.contains(['/', '\\'])
+                        && is_supported_bg_image_ext(&lowercase_extension(&meta.stored_name))
+                    {
+                        if let Some((canon, len)) =
+                            validate_candidate(canon_dir.join(&meta.stored_name))
+                        {
+                            let display = if meta.file_name.trim().is_empty() {
+                                meta.stored_name
+                            } else {
+                                sanitize_bg_display_name(&meta.file_name)
+                            };
+                            return Some((canon, display, len));
+                        }
+                    }
                 }
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(bg_dir) {
+    if let Ok(entries) = fs::read_dir(&canon_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
             let fname = p
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            if fname.starts_with("custom_bg.") && is_supported_bg_image_ext(&lowercase_extension(&fname)) {
-                return Some((p, fname));
+            if fname.starts_with("custom_bg.")
+                && is_supported_bg_image_ext(&lowercase_extension(&fname))
+            {
+                if let Some((canon, len)) = validate_candidate(p) {
+                    return Some((canon, fname, len));
+                }
             }
         }
     }
@@ -894,16 +1103,12 @@ pub async fn get_media_custom_background(
     state: State<'_, AppState>,
 ) -> Result<MediaCustomBgInfo, String> {
     let bg_dir = state.app_data_dir.join("media_bg");
-    let Some((img_path, file_name)) = find_stored_media_bg_file(&bg_dir) else {
+    let found = tauri::async_runtime::spawn_blocking(move || find_stored_media_bg_file(&bg_dir))
+        .await
+        .map_err(|e| format!("读取背景配置失败: {e}"))?;
+    let Some((img_path, file_name, size_bytes)) = found else {
         return Ok(MediaCustomBgInfo::default());
     };
-    let size_bytes = tokio::fs::metadata(&img_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if size_bytes == 0 || size_bytes > MAX_CUSTOM_BG_BYTES {
-        return Ok(MediaCustomBgInfo::default());
-    }
     let _port = state.media_stream_server.ensure_started().await?;
     let base_url = state
         .media_stream_server
@@ -926,57 +1131,93 @@ pub async fn set_media_custom_background(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<MediaCustomBgInfo, String> {
-    let src = PathBuf::from(path.trim());
-    let meta = tokio::fs::metadata(&src)
+    let trimmed = path.trim();
+    if trimmed.is_empty() || is_unc_path_str(trimmed) {
+        return Err("请选择本机磁盘上的有效图片文件（不支持网络共享路径）".to_string());
+    }
+    let src = PathBuf::from(trimmed);
+    let sm = tokio::fs::symlink_metadata(&src)
         .await
         .map_err(|_| "所选图片文件不存在或无法读取".to_string())?;
-    if !meta.is_file() {
-        return Err("请选择有效的本地图片文件".to_string());
+    if sm.file_type().is_symlink() || !sm.is_file() {
+        return Err("请选择有效的本地图片文件（不支持符号链接）".to_string());
     }
-    let ext = lowercase_extension(&src.to_string_lossy());
-    if !is_supported_bg_image_ext(&ext) {
-        return Err("仅支持 PNG / JPG / WebP / GIF / BMP / AVIF 图片格式".to_string());
-    }
-    if meta.len() == 0 || meta.len() > MAX_CUSTOM_BG_BYTES {
+    if sm.len() == 0 || sm.len() > MAX_CUSTOM_BG_BYTES {
         return Err("背景图片大小需在 16 MB 以内".to_string());
     }
-    let orig_name = src
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("wallpaper")
-        .to_string();
+
+    // Open once and read strictly bounded bytes to eliminate TOCTOU swaps/growth
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(&src)
+        .await
+        .map_err(|_| "无法读取所选图片文件".to_string())?;
+    let mut raw_bytes = Vec::with_capacity((sm.len() as usize).min(2 * 1024 * 1024));
+    file.take(MAX_CUSTOM_BG_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .await
+        .map_err(|e| format!("读取图片内容失败: {e}"))?;
+    if raw_bytes.is_empty() || raw_bytes.len() as u64 > MAX_CUSTOM_BG_BYTES {
+        return Err("背景图片大小需在 16 MB 以内".to_string());
+    }
+
+    // Verify true raster image magic bytes rather than trusting the file extension
+    let detected_ext = detect_bg_image_format(&raw_bytes)
+        .ok_or_else(|| "所选文件内容并非有效的 PNG / JPG / WebP / GIF / BMP / AVIF 图片".to_string())?;
+
+    let orig_name = sanitize_bg_display_name(
+        src.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wallpaper"),
+    );
 
     let bg_dir = state.app_data_dir.join("media_bg");
-    tokio::fs::create_dir_all(&bg_dir)
-        .await
-        .map_err(|e| format!("创建背景目录失败: {e}"))?;
+    let orig_name_bg = orig_name.clone();
+    let (dst, final_size) = tauri::async_runtime::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
+        let (final_bytes, final_ext) = optimize_custom_bg_image(raw_bytes, detected_ext)?;
+        fs::create_dir_all(&bg_dir).map_err(|e| format!("创建背景目录失败: {e}"))?;
 
-    // Clean up any previous custom background file before writing the new one
-    if let Ok(mut entries) = tokio::fs::read_dir(&bg_dir).await {
-        while let Ok(Some(ent)) = entries.next_entry().await {
-            let p = ent.path();
-            if p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.starts_with("custom_bg."))
-            {
-                let _ = tokio::fs::remove_file(&p).await;
+        let stored_name = format!("custom_bg.{final_ext}");
+        let dst = bg_dir.join(&stored_name);
+        let tmp_img = bg_dir.join(format!("custom_bg.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut tmp_img_guard = TempPathGuard(Some(tmp_img.clone()));
+        fs::write(&tmp_img, &final_bytes).map_err(|e| format!("写入背景图片失败: {e}"))?;
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&tmp_img, &dst).map_err(|e| format!("保存背景图片失败: {e}"))?;
+        tmp_img_guard.0 = None;
+
+        let saved_meta = MediaCustomBgMeta {
+            file_name: orig_name_bg,
+            stored_name: stored_name.clone(),
+        };
+        let meta_json = serde_json::to_string_pretty(&saved_meta)
+            .map_err(|e| format!("序列化背景元数据失败: {e}"))?;
+        let tmp_meta = bg_dir.join(format!("meta.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut tmp_meta_guard = TempPathGuard(Some(tmp_meta.clone()));
+        fs::write(&tmp_meta, meta_json).map_err(|e| format!("写入背景元数据失败: {e}"))?;
+        let final_meta = bg_dir.join("meta.json");
+        if final_meta.exists() {
+            let _ = fs::remove_file(&final_meta);
+        }
+        fs::rename(&tmp_meta, &final_meta).map_err(|e| format!("保存背景元数据失败: {e}"))?;
+        tmp_meta_guard.0 = None;
+
+        // Clean up any stale `custom_bg.*` variants only AFTER the new wallpaper is atomically live
+        if let Ok(entries) = fs::read_dir(&bg_dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("custom_bg.") && name != stored_name {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
             }
         }
-    }
-
-    let stored_name = format!("custom_bg.{ext}");
-    let dst = bg_dir.join(&stored_name);
-    tokio::fs::copy(&src, &dst)
-        .await
-        .map_err(|e| format!("保存背景图片失败: {e}"))?;
-
-    let saved_meta = MediaCustomBgMeta {
-        file_name: orig_name.clone(),
-        stored_name,
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&saved_meta) {
-        let _ = tokio::fs::write(bg_dir.join("meta.json"), json).await;
-    }
+        Ok((dst, final_bytes.len() as u64))
+    })
+    .await
+    .map_err(|e| format!("处理背景图片任务异常: {e}"))??;
 
     let _port = state.media_stream_server.ensure_started().await?;
     let base_url = state
@@ -991,7 +1232,7 @@ pub async fn set_media_custom_background(
         installed: true,
         file_name: orig_name,
         image_url: format!("{base_url}/art/{art_id}"),
-        size_bytes: meta.len(),
+        size_bytes: final_size,
     };
     let _ = app.emit("media-custom-bg-updated", &info);
     Ok(info)
@@ -1163,15 +1404,18 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
         vec![plan.primary_url.clone()]
     };
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(18))
-        .read_timeout(std::time::Duration::from_secs(60))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("初始化引擎下载客户端失败: {e}"))?;
+    let client = shared_https_download_client()?;
 
     let mut last_err = String::new();
     for url in candidate_urls {
+        let Ok(parsed_url) = reqwest::Url::parse(&url) else {
+            last_err = "下载地址格式无效".to_string();
+            continue;
+        };
+        if !is_allowed_https_download_url(&parsed_url) {
+            last_err = "下载地址未通过 HTTPS 安全校验".to_string();
+            continue;
+        }
         let tmp_zip = plugin_dir.join(format!(
             "whisper-runtime-{}.zip.downloading",
             uuid::Uuid::new_v4().simple()
@@ -1189,7 +1433,7 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
             },
         );
 
-        let resp_res = client.get(&url).send().await;
+        let resp_res = client.get(parsed_url).send().await;
         let mut resp = match resp_res {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
@@ -1203,6 +1447,10 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
         };
 
         let expected_len = resp.content_length();
+        if expected_len.is_some_and(|cl| cl > MAX_WHISPER_RUNTIME_ZIP_BYTES) {
+            last_err = "基础组件包体积超出安全上限，已切换备用线路".to_string();
+            continue;
+        }
         let total_bytes = expected_len.unwrap_or(plan.estimated_size_bytes).max(1);
         let mut file = match tokio::fs::File::create(&tmp_zip).await {
             Ok(f) => f,
@@ -1229,11 +1477,15 @@ pub(crate) async fn ensure_whisper_engine_ready_internal(
                             break;
                         }
                     }
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if downloaded > MAX_WHISPER_RUNTIME_ZIP_BYTES {
+                        stream_err = Some("基础组件包下载体积超出安全上限，已中止".to_string());
+                        break;
+                    }
                     if let Err(e) = file.write_all(&chunk).await {
                         stream_err = Some(format!("写入引擎临时文件失败: {e}"));
                         break;
                     }
-                    downloaded += chunk.len() as u64;
                     let pct = downloaded
                         .saturating_mul(92)
                         .checked_div(total_bytes)
@@ -1439,15 +1691,15 @@ pub async fn download_whisper_model(
             spec.download_url.clone()
         };
 
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .read_timeout(std::time::Duration::from_secs(60))
-            .user_agent(format!("PinShot-Desktop/{APP_VERSION}"))
-            .build()
-            .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+        let client = shared_https_download_client()?;
+        let parsed_url =
+            reqwest::Url::parse(&url).map_err(|_| "语音包下载地址格式无效".to_string())?;
+        if !is_allowed_https_download_url(&parsed_url) {
+            return Err("语音包下载地址未通过 HTTPS 安全校验".to_string());
+        }
 
         let mut resp = client
-            .get(url)
+            .get(parsed_url)
             .send()
             .await
             .map_err(|e| format!("连接下载服务器失败，请稍后重试或切换下载线路: {e}"))?;
@@ -1455,7 +1707,23 @@ pub async fn download_whisper_model(
             return Err(format!("下载服务器返回异常 (HTTP {})", resp.status()));
         }
 
+        let max_model_bytes = (spec.size_mb as u64)
+            .saturating_mul(1024 * 1024)
+            .saturating_add(96 * 1024 * 1024)
+            .max(128 * 1024 * 1024);
         let expected_len = resp.content_length();
+        if expected_len.is_some_and(|cl| cl > max_model_bytes) {
+            return Err("语音包响应体积超出安全上限，已中止下载".to_string());
+        }
+        // HuggingFace LFS returns the exact 64-hex SHA-256 digest in `X-Linked-Etag` or `ETag`
+        let expected_lfs_sha256: Option<String> = resp
+            .headers()
+            .get("x-linked-etag")
+            .or_else(|| resp.headers().get(reqwest::header::ETAG))
+            .and_then(|v| v.to_str().ok())
+            .map(|raw| raw.trim().trim_start_matches("W/").trim_matches('"').to_string())
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
         let total_bytes = expected_len.unwrap_or((spec.size_mb as u64) * 1024 * 1024);
         let mut file = tokio::fs::File::create(&tmp_path)
             .await
@@ -1464,6 +1732,10 @@ pub async fn download_whisper_model(
         let mut downloaded = 0u64;
         let mut last_pct = 255u8;
         let mut header_prefix = Vec::with_capacity(8);
+        let mut hasher = {
+            use sha2::Digest as _;
+            sha2::Sha256::new()
+        };
         use tokio::io::AsyncWriteExt as _;
         while let Some(chunk) = resp
             .chunk()
@@ -1477,10 +1749,17 @@ pub async fn download_whisper_model(
                     return Err("下载的语音包校验未通过，请稍后重试".to_string());
                 }
             }
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > max_model_bytes {
+                return Err("下载的语音包体积超出安全上限，已安全中止".to_string());
+            }
+            {
+                use sha2::Digest as _;
+                hasher.update(&chunk);
+            }
             file.write_all(&chunk)
                 .await
                 .map_err(|e| format!("写入模型文件失败: {e}"))?;
-            downloaded += chunk.len() as u64;
             let pct = downloaded
                 .saturating_mul(100)
                 .checked_div(total_bytes)
@@ -1512,6 +1791,14 @@ pub async fn download_whisper_model(
         if downloaded < 1024 * 1024 || !is_valid_ggml_or_gguf_header(&header_prefix) {
             return Err("下载的语音包体积异常或损坏，已自动清理".to_string());
         }
+        if let Some(exp_sha) = expected_lfs_sha256 {
+            use sha2::Digest as _;
+            let digest = hasher.finalize();
+            let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if !actual_hex.eq_ignore_ascii_case(&exp_sha) {
+                return Err("下载的语音包完整性校验未通过，已自动清理，请重试".to_string());
+            }
+        }
 
         tokio::fs::rename(&tmp_path, &target_path)
             .await
@@ -1519,13 +1806,19 @@ pub async fn download_whisper_model(
         tmp_guard.0 = None;
     }
 
-    // Activate the downloaded model right away before auto-configuring the local Whisper runtime
-    // so even if network hiccups occur during runtime download, the user's downloaded model is preserved.
-    let mut status = state
-        .media_manager
-        .whisper_manager()
-        .set_active_model(&spec.id)
-        .map_err(|e| e.to_string())?;
+    // Activate the downloaded model inside spawn_blocking so Tokio workers never stall on file I/O
+    let app_activate = app.clone();
+    let spec_id_owned = spec.id.clone();
+    let mut status = tauri::async_runtime::spawn_blocking(move || {
+        app_activate
+            .state::<AppState>()
+            .media_manager
+            .whisper_manager()
+            .set_active_model(&spec_id_owned)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("启用语音包线程异常: {e}"))??;
 
     if !status.binary_installed {
         status = ensure_whisper_engine_ready_internal(&app, &state, use_mirror.unwrap_or(true))
@@ -1558,12 +1851,7 @@ async fn fetch_synced_song_lyrics_lrclib(
         return None;
     }
     let clean_artist = artist.trim();
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(4))
-        .timeout(std::time::Duration::from_secs(5))
-        .user_agent(format!("PinShot-Desktop/{APP_VERSION} (https://fwpt.cn)"))
-        .build()
-        .ok()?;
+    let client = shared_https_download_client().ok()?;
 
     let extract_lrc_cues = |synced_lrc: &str| -> Option<Vec<BilingualSubtitleCue>> {
         let trimmed = synced_lrc.trim();
@@ -1590,17 +1878,19 @@ async fn fetch_synced_song_lyrics_lrclib(
         if duration_sec.is_finite() && duration_sec > 15.0 {
             params.push(("duration", duration_sec.round().to_string()));
         }
-        if let Ok(resp) = client
-            .get("https://lrclib.net/api/get")
-            .query(&params)
-            .send()
-            .await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get("https://lrclib.net/api/get").query(&params).send(),
+        )
+        .await
         {
             if resp.status().is_success() {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    if let Some(lrc) = val.get("syncedLyrics").and_then(|v| v.as_str()) {
-                        if let Some(cues) = extract_lrc_cues(lrc) {
-                            return Some(cues);
+                if let Ok(raw) = read_bounded_response_text(resp, 2 * 1024 * 1024).await {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(lrc) = val.get("syncedLyrics").and_then(|v| v.as_str()) {
+                            if let Some(cues) = extract_lrc_cues(lrc) {
+                                return Some(cues);
+                            }
                         }
                     }
                 }
@@ -1614,16 +1904,21 @@ async fn fetch_synced_song_lyrics_lrclib(
     } else {
         format!("{clean_artist} {clean_title}")
     };
-    let resp = client
-        .get("https://lrclib.net/api/search")
-        .query(&[("q", query.as_str())])
-        .send()
-        .await
-        .ok()?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client
+            .get("https://lrclib.net/api/search")
+            .query(&[("q", query.as_str())])
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let list = resp.json::<Vec<serde_json::Value>>().await.ok()?;
+    let raw_list = read_bounded_response_text(resp, 2 * 1024 * 1024).await.ok()?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(&raw_list).ok()?;
     let mut best: Option<(f64, Vec<BilingualSubtitleCue>)> = None;
     for item in list.iter().take(12) {
         let Some(lrc) = item.get("syncedLyrics").and_then(|v| v.as_str()) else {
@@ -1794,7 +2089,12 @@ pub async fn start_whisper_realtime_transcribe(
             }
 
             // Tier 1: Synced LRC fast-path via LRCLIB when artist/title metadata is available
-            if instant_cues.is_none() && !song_title.is_empty() && !cancel_flag.load(Ordering::SeqCst)
+            // and the user has accepted online privacy consent.
+            let online_allowed = app_bg.state::<AppState>().is_privacy_consent_accepted();
+            if instant_cues.is_none()
+                && online_allowed
+                && !song_title.is_empty()
+                && !cancel_flag.load(Ordering::SeqCst)
             {
                 let _ = app_bg.emit(
                     "media-whisper-chunk",
@@ -2075,8 +2375,8 @@ pub async fn start_whisper_realtime_transcribe(
             plan.push((0.0, total_s.min(180.0)));
         }
 
-        // Spawn decoupled non-blocking async translation worker so Whisper NEVER stalls waiting on HTTP/LLM
-        let (tr_tx, mut tr_rx) = tokio::sync::mpsc::unbounded_channel::<BilingualSubtitleCue>();
+        // Spawn decoupled bounded async translation worker so Whisper NEVER stalls or OOMs
+        let (tr_tx, mut tr_rx) = tokio::sync::mpsc::channel::<BilingualSubtitleCue>(256);
         let tr_handle = if do_translate {
             let app_tr = app_bg.clone();
             let sess_tr = session_id.clone();
@@ -2312,6 +2612,9 @@ pub async fn start_whisper_realtime_transcribe(
                     return Ok::<usize, String>(0);
                 }
                 let mut local_count = 0usize;
+                let mut emit_buf: Vec<BilingualSubtitleCue> = Vec::with_capacity(4);
+                let mut last_emit_at = std::time::Instant::now();
+                let mut last_live_pct: u8 = 4;
                 wh_mgr
                     .transcribe_wav_streaming_cancelable(
                         &wav_clone,
@@ -2332,29 +2635,58 @@ pub async fn start_whisper_realtime_transcribe(
                                 &script_mode_seg,
                             );
                             local_count += 1;
-                            let live_pct = (((completed_s + rel_end_s.min(seg_dur))
+                            last_live_pct = (((completed_s + rel_end_s.min(seg_dur))
                                 / total_planned_s)
                                 * 96.0)
                                 .clamp(4.0, 98.0)
                                 .round() as u8;
-                            let _ = app_stream.emit(
-                                "media-whisper-chunk",
-                                WhisperChunkEventPayload {
-                                    session_id: sess_stream.clone(),
-                                    chunk_index: seg_idx as u32,
-                                    chunk_offset_ms: 0,
-                                    progress_pct: live_pct,
-                                    finished: false,
-                                    cues: vec![cue.clone()],
-                                    message: format!("正在实时识别并生成字幕（已提取 {} 句）…", emitted_lines + local_count),
-                                },
-                            );
                             if let Some(tx) = &tr_tx_seg {
-                                let _ = tx.send(cue);
+                                let _ = tx.try_send(cue.clone());
+                            }
+                            emit_buf.push(cue);
+                            // Emit immediately on first cue for instant responsiveness, then micro-batch
+                            if local_count == 1
+                                || emit_buf.len() >= 4
+                                || last_emit_at.elapsed() >= std::time::Duration::from_millis(220)
+                            {
+                                let batch_cues = std::mem::take(&mut emit_buf);
+                                last_emit_at = std::time::Instant::now();
+                                let _ = app_stream.emit(
+                                    "media-whisper-chunk",
+                                    WhisperChunkEventPayload {
+                                        session_id: sess_stream.clone(),
+                                        chunk_index: seg_idx as u32,
+                                        chunk_offset_ms: 0,
+                                        progress_pct: last_live_pct,
+                                        finished: false,
+                                        cues: batch_cues,
+                                        message: format!(
+                                            "正在实时识别并生成字幕（已提取 {} 句）…",
+                                            emitted_lines + local_count
+                                        ),
+                                    },
+                                );
                             }
                         },
                     )
                     .map_err(|e| e.to_string())?;
+                if !emit_buf.is_empty() && !cancel_for_seg.load(Ordering::SeqCst) {
+                    let _ = app_stream.emit(
+                        "media-whisper-chunk",
+                        WhisperChunkEventPayload {
+                            session_id: sess_stream.clone(),
+                            chunk_index: seg_idx as u32,
+                            chunk_offset_ms: 0,
+                            progress_pct: last_live_pct,
+                            finished: false,
+                            cues: emit_buf,
+                            message: format!(
+                                "正在实时识别并生成字幕（已提取 {} 句）…",
+                                emitted_lines + local_count
+                            ),
+                        },
+                    );
+                }
                 Ok(local_count)
             })
             .await;
@@ -2426,6 +2758,12 @@ pub async fn translate_subtitle_cues(
     if cues.is_empty() {
         return Ok(Vec::new());
     }
+    if cues.len() > MAX_SUBTITLE_TRANSLATE_CUES {
+        return Err(format!(
+            "单次批量翻译最多支持 {MAX_SUBTITLE_TRANSLATE_CUES} 条字幕（当前 {} 条）",
+            cues.len()
+        ));
+    }
 
     let app_ctx = app.clone();
     let (cfg, secret) = tauri::async_runtime::spawn_blocking(move || {
@@ -2463,10 +2801,16 @@ pub async fn translate_subtitle_cues(
 
     let mut result = cues;
     for cue in &mut result {
+        if cue.primary_text.chars().count() > MAX_SUBTITLE_CUE_CHARS {
+            cue.primary_text = cue.primary_text.chars().take(MAX_SUBTITLE_CUE_CHARS).collect();
+        }
         cue.primary_text = normalize_chinese_script_for_target(&cue.primary_text, &script_mode);
     }
-    const BATCH_SIZE: usize = 30;
-    for chunk in result.chunks_mut(BATCH_SIZE) {
+
+    const BATCH_SIZE: usize = 32;
+    let sem = Arc::new(tokio::sync::Semaphore::new(3));
+    let mut join_set = tokio::task::JoinSet::new();
+    for chunk in result.chunks(BATCH_SIZE) {
         let inputs: Vec<(String, String)> = chunk
             .iter()
             .filter(|c| !c.primary_text.trim().is_empty())
@@ -2475,12 +2819,32 @@ pub async fn translate_subtitle_cues(
         if inputs.is_empty() {
             continue;
         }
-        let (items, _lbl) =
-            translate_cues_with_zero_config_fallback(&cfg, &secret, &inputs, &lang).await?;
+        let sem_c = Arc::clone(&sem);
+        let cfg_c = cfg.clone();
+        let sec_c = secret.clone();
+        let lang_c = lang.clone();
+        join_set.spawn(async move {
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|_| "翻译并发控制异常".to_string())?;
+            let (items, _lbl) =
+                translate_cues_with_zero_config_fallback(&cfg_c, &sec_c, &inputs, &lang_c).await?;
+            Ok::<Vec<pinshot_core::TranslatedBlockItem>, String>(items)
+        });
+    }
+
+    let mut translated_by_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(result.len());
+    while let Some(joined) = join_set.join_next().await {
+        let items = joined.map_err(|e| format!("批量翻译任务异常: {e}"))??;
         for tr in items {
-            if let Some(cue) = chunk.iter_mut().find(|c| c.id == tr.id) {
-                cue.secondary_text = tr.translated_text;
-            }
+            translated_by_id.insert(tr.id, tr.translated_text);
+        }
+    }
+    for cue in &mut result {
+        if let Some(tr) = translated_by_id.remove(&cue.id) {
+            cue.secondary_text = tr;
         }
     }
     Ok(result)
@@ -2792,10 +3156,27 @@ pub async fn test_media_source_connection(
     config: MediaSourceConfig,
     secret_override: Option<String>,
 ) -> Result<String, String> {
-    let stored_secret = if config.id.is_empty() {
-        String::new()
+    // Only reuse the stored keyring secret when `config.id` matches a persisted source AND
+    // `config.endpoint` shares the exact same (scheme, host, port) origin, preventing exfiltration
+    // of saved NAS/Emby credentials to a modified or untrusted endpoint.
+    let saved_same_origin = if config.id.is_empty() {
+        false
     } else {
-        load_media_source_secret(&state.app_data_dir, &config.id)
+        state
+            .media_sources
+            .lock()
+            .ok()
+            .and_then(|list| list.iter().find(|s| s.id == config.id).cloned())
+            .is_some_and(|saved| urls_share_origin(&config.endpoint, &saved.endpoint))
+    };
+    let stored_secret = if saved_same_origin {
+        let app_dir = state.app_data_dir.clone();
+        let src_id = config.id.clone();
+        tauri::async_runtime::spawn_blocking(move || load_media_source_secret(&app_dir, &src_id))
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     let secret = secret_override
         .filter(|s| !s.trim().is_empty())
@@ -2838,7 +3219,12 @@ pub async fn test_media_source_connection(
         }
         MediaSourceKind::Emby | MediaSourceKind::Jellyfin => {
             let base = config.endpoint.trim().trim_end_matches('/');
-            let client = build_safe_media_http_client(12);
+            let parsed = reqwest::Url::parse(base)
+                .map_err(|_| "请填写有效的 http:// 或 https:// 媒体服务器地址".to_string())?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err("媒体服务器地址仅支持 http:// 或 https://".to_string());
+            }
+            let client = shared_media_http_client();
             let mut req = client.get(format!("{base}/System/Info/Public"));
             if let Some((k, v)) = build_emby_auth_header(&secret) {
                 req = req.header(k, v);
@@ -2870,13 +3256,16 @@ pub async fn test_media_source_connection(
             let ep = config.endpoint.trim();
             if !ep.starts_with("http://") && !ep.starts_with("https://") {
                 let p = PathBuf::from(ep);
-                if p.is_dir() {
-                    return Ok(format!("本地网盘挂载目录可用: {}", p.display()));
+                let is_dir = tauri::async_runtime::spawn_blocking(move || p.is_dir())
+                    .await
+                    .unwrap_or(false);
+                if is_dir {
+                    return Ok(format!("本地网盘挂载目录可用: {ep}"));
                 }
                 return Err("请填写 http(s):// WebDAV 网关地址或有效的本地网盘同步目录".to_string());
             }
             let url = join_webdav_url(ep, &config.root_path);
-            let client = build_safe_media_http_client(12);
+            let client = shared_media_http_client();
             let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
             let mut req = client.request(method, &url).header("Depth", "1");
             if let Some((k, v)) = build_basic_auth_header(&config.username, &secret) {
@@ -2897,10 +3286,32 @@ pub async fn test_media_source_connection(
     }
 }
 
+fn sanitize_webdav_subpath(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_query = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in without_query.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." || s.chars().any(char::is_control) {
+            continue;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
 fn join_webdav_url(endpoint: &str, sub_path: &str) -> String {
     let base = endpoint.trim().trim_end_matches('/');
-    let trimmed_sub = sub_path.trim();
-    if trimmed_sub.is_empty() || trimmed_sub == "/" {
+    let clean_sub = sanitize_webdav_subpath(sub_path);
+    if clean_sub == "/" {
         return format!("{base}/");
     }
     // If `sub_path` came from an absolute WebDAV `<D:href>` that already starts with
@@ -2909,13 +3320,13 @@ fn join_webdav_url(endpoint: &str, sub_path: &str) -> String {
     if let Ok(parsed) = reqwest::Url::parse(base) {
         let ep_path = parsed.path().trim_end_matches('/');
         if !ep_path.is_empty()
-            && (trimmed_sub == ep_path || trimmed_sub.starts_with(&format!("{ep_path}/")))
+            && (clean_sub == ep_path || clean_sub.starts_with(&format!("{ep_path}/")))
         {
             let origin = extract_origin(base);
-            return format!("{origin}{trimmed_sub}");
+            return format!("{origin}{clean_sub}");
         }
     }
-    let sub = trimmed_sub.trim_start_matches('/');
+    let sub = clean_sub.trim_start_matches('/');
     format!("{base}/{sub}")
 }
 
@@ -3011,7 +3422,7 @@ pub async fn browse_media_source_dir(
         | MediaSourceKind::AliyunDrive
         | MediaSourceKind::OneDrive => {
             let url = join_webdav_url(&source.endpoint, &rel_sub);
-            let client = build_safe_media_http_client(15);
+            let client = shared_media_http_client();
             let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
             let mut req = client.request(method, &url).header("Depth", "1");
             if let Some((k, v)) = build_basic_auth_header(&source.username, &secret) {
@@ -3066,7 +3477,10 @@ fn is_allowed_artwork_extension(path: &Path) -> bool {
     )
 }
 
-fn validate_local_artwork_path(candidate: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+fn validate_local_artwork_path_with_canon_roots(
+    candidate: &Path,
+    canon_roots: &[PathBuf],
+) -> Option<PathBuf> {
     if !is_allowed_artwork_extension(candidate) {
         return None;
     }
@@ -3074,42 +3488,65 @@ fn validate_local_artwork_path(candidate: &Path, allowed_roots: &[PathBuf]) -> O
     if !canon.is_file() {
         return None;
     }
-    for root in allowed_roots {
-        if let Ok(canon_root) = fs::canonicalize(root) {
-            if canon.starts_with(&canon_root) {
-                return Some(canon);
-            }
-        }
+    if canon_roots.iter().any(|root| canon.starts_with(root)) {
+        return Some(canon);
     }
     None
+}
+
+fn validate_local_artwork_path(candidate: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    let canon_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect();
+    validate_local_artwork_path_with_canon_roots(candidate, &canon_roots)
+}
+
+fn is_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+    !v4.is_loopback()
+        && !v4.is_private()
+        && !v4.is_link_local()
+        && !v4.is_unspecified()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && !is_cgnat
 }
 
 fn is_safe_public_remote_url(raw: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return false;
     }
     let Some(host_raw) = parsed.host_str() else {
         return false;
     };
     let s = host_raw.to_ascii_lowercase();
-    if s.is_empty() || s == "localhost" || s.ends_with(".local") {
+    let unbracketed = s.trim_matches(['[', ']']);
+    if unbracketed.is_empty()
+        || unbracketed == "localhost"
+        || unbracketed.ends_with(".localhost")
+        || unbracketed.ends_with(".local")
+        || unbracketed.ends_with(".internal")
+    {
         return false;
     }
-    if let Ok(ip) = s.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                !v4.is_loopback()
-                    && !v4.is_private()
-                    && !v4.is_link_local()
-                    && !v4.is_unspecified()
-                    && !v4.is_broadcast()
-            }
+            std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
             std::net::IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    return is_public_ipv4(mapped_v4);
+                }
                 !v6.is_loopback()
                     && !v6.is_unspecified()
+                    && !v6.is_multicast()
                     && (v6.segments()[0] & 0xfe00) != 0xfc00
                     && (v6.segments()[0] & 0xffc0) != 0xfe80
             }
@@ -3129,6 +3566,7 @@ fn is_safe_tmdb_image_path(raw: &str) -> bool {
 
 /// Projects canonical persisted `poster_url` values (local paths, Emby/Jellyfin/WebDAV URLs)
 /// into live loopback `/art/<art_id>` URLs for WebView rendering without persisting ephemeral tokens.
+/// Pre-canonicalizes local roots once and executes filesystem/keyring lookups inside `spawn_blocking`.
 async fn project_poster_items_for_ui(
     state: &AppState,
     raw_items: &[MediaPosterItem],
@@ -3142,67 +3580,73 @@ async fn project_poster_items_for_ui(
         .lock()
         .map(|g| g.iter().map(|s| (s.id.clone(), s.clone())).collect())
         .unwrap_or_default();
-    let local_roots: Vec<PathBuf> = sources_map
-        .values()
-        .filter(|s| matches!(s.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb))
-        .map(|s| PathBuf::from(&s.endpoint))
-        .collect();
-    let mut secret_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let app_data_dir = state.app_data_dir.clone();
+    let stream_server = Arc::clone(&state.media_stream_server);
+    let owned_items = raw_items.to_vec();
 
-    raw_items
-        .iter()
-        .map(|orig| {
-            let mut item = orig.clone();
-            if item.poster_url.is_empty() {
-                return item;
-            }
-            // Keep public TMDB CDN artwork directly (already allowed by CSP)
-            if item.poster_url.starts_with("https://image.tmdb.org/") {
-                return item;
-            }
-            // Strip legacy ephemeral 127.0.0.1 loopback URLs saved by older builds
-            if item.poster_url.starts_with("http://127.0.0.1:") {
-                item.poster_url.clear();
-                return item;
-            }
-            if item.poster_url.starts_with("http://") || item.poster_url.starts_with("https://") {
-                let mut same_origin = false;
-                let auth_header = sources_map.get(&item.source_id).and_then(|src| {
-                    if !urls_share_origin(&item.poster_url, &src.endpoint) {
-                        return None;
-                    }
-                    same_origin = true;
-                    let sec = secret_cache
-                        .entry(src.id.clone())
-                        .or_insert_with(|| load_media_source_secret(&state.app_data_dir, &src.id));
-                    if matches!(src.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
-                        build_emby_auth_header(sec)
-                    } else {
-                        build_basic_auth_header(&src.username, sec)
-                    }
-                });
-                if !same_origin && !is_safe_public_remote_url(&item.poster_url) {
+    tauri::async_runtime::spawn_blocking(move || {
+        // Canonicalize local roots ONCE instead of O(items * roots)
+        let canon_local_roots: Vec<PathBuf> = sources_map
+            .values()
+            .filter(|s| matches!(s.kind, MediaSourceKind::LocalFolder | MediaSourceKind::Smb))
+            .filter_map(|s| fs::canonicalize(Path::new(&s.endpoint)).ok())
+            .collect();
+        let mut secret_cache: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        owned_items
+            .into_iter()
+            .map(|mut item| {
+                if item.poster_url.is_empty() {
+                    return item;
+                }
+                if item.poster_url.starts_with("https://image.tmdb.org/") {
+                    return item;
+                }
+                if item.poster_url.starts_with("http://127.0.0.1:") {
                     item.poster_url.clear();
                     return item;
                 }
-                let art_id = state.media_stream_server.register_art(ArtAssetTarget::RemoteImage {
-                    url: item.poster_url.clone(),
-                    auth_header,
-                });
-                item.poster_url = format!("{base_stream}/art/{art_id}");
-            } else if let Some(safe_local) =
-                validate_local_artwork_path(Path::new(&item.poster_url), &local_roots)
-            {
-                let art_id = state
-                    .media_stream_server
-                    .register_art(ArtAssetTarget::LocalImage(safe_local));
-                item.poster_url = format!("{base_stream}/art/{art_id}");
-            } else {
-                item.poster_url.clear();
-            }
-            item
-        })
-        .collect()
+                if item.poster_url.starts_with("http://") || item.poster_url.starts_with("https://") {
+                    let mut same_origin = false;
+                    let auth_header = sources_map.get(&item.source_id).and_then(|src| {
+                        if !urls_share_origin(&item.poster_url, &src.endpoint) {
+                            return None;
+                        }
+                        same_origin = true;
+                        let sec = secret_cache
+                            .entry(src.id.clone())
+                            .or_insert_with(|| load_media_source_secret(&app_data_dir, &src.id));
+                        if matches!(src.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
+                            build_emby_auth_header(sec)
+                        } else {
+                            build_basic_auth_header(&src.username, sec)
+                        }
+                    });
+                    if !same_origin && !is_safe_public_remote_url(&item.poster_url) {
+                        item.poster_url.clear();
+                        return item;
+                    }
+                    let art_id = stream_server.register_art(ArtAssetTarget::RemoteImage {
+                        url: item.poster_url.clone(),
+                        auth_header,
+                    });
+                    item.poster_url = format!("{base_stream}/art/{art_id}");
+                } else if let Some(safe_local) = validate_local_artwork_path_with_canon_roots(
+                    Path::new(&item.poster_url),
+                    &canon_local_roots,
+                ) {
+                    let art_id = stream_server.register_art(ArtAssetTarget::LocalImage(safe_local));
+                    item.poster_url = format!("{base_stream}/art/{art_id}");
+                } else {
+                    item.poster_url.clear();
+                }
+                item
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| raw_items.to_vec())
 }
 
 #[tauri::command]
@@ -3244,7 +3688,10 @@ async fn enrich_item_with_tmdb(
     let Ok(resp) = client.get(url).send().await else {
         return;
     };
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
+    let Ok(raw) = read_bounded_response_text(resp, 2 * 1024 * 1024).await else {
+        return;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
     let Some(first) = json.pointer("/results/0") else {
@@ -3488,7 +3935,7 @@ pub async fn scrape_media_source_library(
         .cloned()
         .ok_or_else(|| "找不到指定的媒体源".to_string())?;
     let secret = load_media_source_secret(&state.app_data_dir, &source.id);
-    let client = build_safe_media_http_client(20);
+    let client = shared_media_http_client();
 
     let mut scraped: Vec<MediaPosterItem> = match source.kind {
         MediaSourceKind::LocalFolder | MediaSourceKind::Smb => {
@@ -3652,10 +4099,31 @@ pub async fn scrape_media_source_library(
         }
     };
 
-    // Enrich up to 40 newly discovered items with TMDB metadata when API key is provided
+    // Enrich up to 40 newly discovered items with TMDB metadata concurrently (max 4 in-flight)
     if let Some(tmdb_key) = tmdb_api_key.as_deref().filter(|k| !k.trim().is_empty()) {
-        for item in scraped.iter_mut().take(40) {
-            enrich_item_with_tmdb(&client, tmdb_key, item).await;
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, item) in scraped.iter().enumerate().take(40) {
+            if !item.poster_url.is_empty()
+                || matches!(item.media_type, ScrapedMediaType::Music | ScrapedMediaType::Course)
+            {
+                continue;
+            }
+            let mut item_clone = item.clone();
+            let key_owned = tmdb_key.to_string();
+            let sem_c = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let _permit = sem_c.acquire_owned().await.ok()?;
+                enrich_item_with_tmdb(shared_media_http_client(), &key_owned, &mut item_clone).await;
+                Some((idx, item_clone))
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some((idx, updated))) = res {
+                if let Some(slot) = scraped.get_mut(idx) {
+                    *slot = updated;
+                }
+            }
         }
     }
 
@@ -3726,4 +4194,43 @@ pub async fn check_media_pro_feature(
     let lbl = label.unwrap_or_else(|| "专业影音增强功能".to_string());
     ensure_media_pro_or_paywall(&app, feature, &lbl).await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_bg_magic_byte_validation_rejects_polyglots_and_non_images() {
+        assert_eq!(detect_bg_image_format(b"\x89PNG\r\n\x1a\n0000"), Some("png"));
+        assert_eq!(detect_bg_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(detect_bg_image_format(b"GIF89a......"), Some("gif"));
+        assert_eq!(detect_bg_image_format(b"RIFF1234WEBP...."), Some("webp"));
+        assert_eq!(detect_bg_image_format(b"BM\x00\x01"), Some("bmp"));
+        assert_eq!(detect_bg_image_format(b"\x00\x00\x00\x1cftypavif\x00\x00"), Some("avif"));
+        assert_eq!(detect_bg_image_format(b"<svg onload=alert(1)></svg>"), None);
+        assert_eq!(detect_bg_image_format(b"<!DOCTYPE html><script>x</script>"), None);
+        assert!(is_unc_path_str(r"\\192.168.1.5\share\a.png"));
+        assert!(is_unc_path_str(r"\\?\UNC\server\share\a.png"));
+        assert!(!is_unc_path_str(r"C:\Users\demo\wallpaper.png"));
+    }
+
+    #[test]
+    fn ssrf_and_webdav_path_guards_block_bypass_vectors() {
+        assert!(is_safe_public_remote_url("https://image.tmdb.org/t/p/w500/a.jpg"));
+        assert!(!is_safe_public_remote_url("http://[::ffff:127.0.0.1]:8080/x"));
+        assert!(!is_safe_public_remote_url("http://[::ffff:169.254.169.254]/latest"));
+        assert!(!is_safe_public_remote_url("http://sub.localhost/a.jpg"));
+        assert!(!is_safe_public_remote_url("http://100.64.0.1/a.jpg"));
+        assert!(!is_safe_public_remote_url("https://user:pass@example.com/a.jpg"));
+
+        assert_eq!(
+            join_webdav_url("https://nas.example/dav", "/Movies/../secret?x=1#top"),
+            "https://nas.example/dav/Movies/secret"
+        );
+        assert_eq!(
+            join_webdav_url("https://nas.example/dav", "/dav/Movies/A"),
+            "https://nas.example/dav/Movies/A"
+        );
+    }
 }

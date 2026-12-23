@@ -122,8 +122,11 @@ fn parse_ffprobe_rate(raw: &str) -> f64 {
 
 fn protocol_whitelist_for_input(source_input: &str) -> &'static str {
     let lower = source_input.trim().to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        "http,https,tcp,tls"
+    if lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://localhost:") {
+        // Loopback proxy streams are plain HTTP; forbid FFmpeg from opening outbound TLS/HTTPS sockets.
+        "http,tcp,pipe"
+    } else if lower.starts_with("http://") || lower.starts_with("https://") {
+        "http,https,tcp,tls,pipe"
     } else {
         "file,pipe"
     }

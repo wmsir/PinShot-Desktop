@@ -300,7 +300,16 @@ export function mergeWhisperChunkCuesClient(
   incoming: readonly BilingualSubtitleCue[],
   chunkOffsetMs: number
 ): BilingualSubtitleCue[] {
-  const out = existing.map((c) => ({ ...c }));
+  if (incoming.length === 0) return existing.slice();
+  // Shallow-copy array (preserving object references of untouched cues for O(1) Svelte keyed diff)
+  const out = existing.slice();
+  const idIndex = new Map<string, number>();
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].id) idIndex.set(out[i].id, i);
+  }
+  let needsSort = false;
+  let maxStartMs = out.length > 0 ? out[out.length - 1].startMs : -1;
+
   for (const cue of incoming) {
     const text = cue.primaryText.trim();
     if (!text) continue;
@@ -308,21 +317,29 @@ export function mergeWhisperChunkCuesClient(
     const startMs = cue.startMs + chunkOffsetMs;
     const endMs = Math.max(startMs + 250, cue.endMs + chunkOffsetMs);
 
-    // 1. Exact ID match (streaming async translation patch or re-emitted cue)
-    const byId = cue.id ? out.findIndex((prev) => prev.id === cue.id) : -1;
-    if (byId >= 0) {
-      if (secondary) {
+    // 1. O(1) exact ID match (streaming async translation patch or re-emitted cue)
+    const byId = cue.id ? idIndex.get(cue.id) : undefined;
+    if (byId !== undefined) {
+      if (secondary && out[byId].secondaryText !== secondary) {
         out[byId] = { ...out[byId], secondaryText: secondary };
       }
       continue;
     }
 
-    // 2. Overlap / near-timestamp text match (patch translation in place instead of duplicating)
-    const dupIdx = out.findIndex(
-      (prev) =>
-        Math.abs(prev.startMs - startMs) <= 1200 &&
-        prev.primaryText.trim().toLowerCase() === text.toLowerCase()
-    );
+    // 2. Overlap / near-timestamp text match (scan backward near startMs window)
+    const lowerText = text.toLowerCase();
+    let dupIdx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      const prev = out[i];
+      if (Math.abs(prev.startMs - startMs) <= 1200) {
+        if (prev.primaryText.trim().toLowerCase() === lowerText) {
+          dupIdx = i;
+          break;
+        }
+      } else if (!needsSort && prev.startMs < startMs - 1200) {
+        break;
+      }
+    }
     if (dupIdx >= 0) {
       if (secondary && !out[dupIdx].secondaryText.trim()) {
         out[dupIdx] = { ...out[dupIdx], secondaryText: secondary };
@@ -332,6 +349,12 @@ export function mergeWhisperChunkCuesClient(
 
     const stableId =
       chunkOffsetMs === 0 && cue.id ? cue.id : `wh_${startMs}_${out.length + 1}`;
+    if (startMs < maxStartMs) {
+      needsSort = true;
+    } else {
+      maxStartMs = startMs;
+    }
+    const nextIdx = out.length;
     out.push({
       ...cue,
       id: stableId,
@@ -340,8 +363,11 @@ export function mergeWhisperChunkCuesClient(
       primaryText: text,
       secondaryText: secondary,
     });
+    idIndex.set(stableId, nextIdx);
   }
-  out.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  if (needsSort) {
+    out.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  }
   return out;
 }
 
@@ -546,6 +572,10 @@ export class WebGlVideoEnhancer {
   private texture: WebGLTexture | null = null;
   private buffer: WebGLBuffer | null = null;
   private uniforms: Record<string, WebGLUniformLocation | null> = {};
+  private lastVideoTime = -1;
+  private lastParamsSig = '';
+  private lastVideoW = 0;
+  private lastVideoH = 0;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.init();
@@ -643,9 +673,25 @@ export class WebGlVideoEnhancer {
     }
   }
 
-  public renderFrame(video: HTMLVideoElement, params: VideoEnhanceParams): boolean {
+  public renderFrame(video: HTMLVideoElement, params: VideoEnhanceParams, force = false): boolean {
     if (!this.gl || !this.program || !this.texture) return false;
     if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+
+    const paramsSig = `${params.enabled ? 1 : 0}|${params.sharpen}|${params.denoise}|${params.brightness}|${params.contrast}|${params.saturation}|${params.gamma}|${params.temperature}|${params.hdrToneMap ? 1 : 0}|${params.splitCompare ? 1 : 0}|${params.splitRatio}`;
+    // Skip redundant 60fps GPU texture uploads when video frame timestamp & shader uniforms are unchanged
+    if (
+      !force &&
+      video.currentTime === this.lastVideoTime &&
+      paramsSig === this.lastParamsSig &&
+      video.videoWidth === this.lastVideoW &&
+      video.videoHeight === this.lastVideoH
+    ) {
+      return true;
+    }
+    this.lastVideoTime = video.currentTime;
+    this.lastParamsSig = paramsSig;
+    this.lastVideoW = video.videoWidth;
+    this.lastVideoH = video.videoHeight;
 
     const gl = this.gl;
     if (this.canvas.width !== video.videoWidth || this.canvas.height !== video.videoHeight) {

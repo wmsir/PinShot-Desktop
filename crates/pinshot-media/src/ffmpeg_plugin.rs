@@ -202,7 +202,7 @@ fn sha256_cache() -> &'static Mutex<HashMap<PathBuf, CachedSha256Entry>> {
     SHA256_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn compute_file_sha256_cached(path: &Path) -> MediaResult<String> {
+pub(crate) fn compute_file_sha256_cached(path: &Path) -> MediaResult<String> {
     const CACHE_MIN_BYTES: u64 = 1024 * 1024;
     let meta = fs::metadata(path)
         .map_err(|e| MediaError::Plugin(format!("stat '{}' failed: {e}", path.display())))?;
@@ -254,6 +254,24 @@ struct FfmpegPluginManifest {
 
 fn default_plugin_source_kind() -> String {
     "plugin".to_string()
+}
+
+fn safe_ffmpeg_local_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with('-') {
+        format!("./{raw}")
+    } else {
+        raw.into_owned()
+    }
+}
+
+pub(crate) fn is_unc_network_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    s.starts_with("\\\\")
+        || s.starts_with("//")
+        || lower.starts_with("\\\\?\\unc\\")
+        || lower.starts_with("//?/unc/")
 }
 
 fn ffmpeg_capabilities() -> Vec<String> {
@@ -328,7 +346,7 @@ pub fn build_trim_speed_args(
     args.push("-protocol_whitelist".to_string());
     args.push("file,pipe".to_string());
     args.push("-i".to_string());
-    args.push(input_path.to_string_lossy().into_owned());
+    args.push(safe_ffmpeg_local_path(input_path));
     args.push("-vf".to_string());
     args.push(pts_expr);
     args.push("-c:v".to_string());
@@ -353,7 +371,7 @@ pub fn build_trim_speed_args(
 
     args.push("-movflags".to_string());
     args.push("+faststart".to_string());
-    args.push(output_path.to_string_lossy().into_owned());
+    args.push(safe_ffmpeg_local_path(output_path));
     args
 }
 
@@ -579,8 +597,7 @@ impl FfmpegPluginManager {
 
     /// Enables a user-approved system FFmpeg installation (PATH / Homebrew / Winget) after strict basename & version verification.
     pub fn enable_system_binary(&self, binary_path: &Path) -> MediaResult<FfmpegPluginStatus> {
-        let raw_str = binary_path.to_string_lossy();
-        if raw_str.starts_with("\\\\") || raw_str.starts_with("//") {
+        if is_unc_network_path(binary_path) {
             return Err(MediaError::Plugin(
                 "出于安全考虑，不允许直接执行网络共享路径上的可执行文件".to_string(),
             ));
@@ -602,6 +619,11 @@ impl FfmpegPluginManager {
             )));
         }
         let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        if is_unc_network_path(&canonical) {
+            return Err(MediaError::Plugin(
+                "出于安全考虑，不允许直接执行指向网络共享路径的可执行文件".to_string(),
+            ));
+        }
         let version = probe_ffmpeg_version_with_timeout(&canonical, Duration::from_secs(2))
             .ok_or_else(|| {
                 MediaError::Plugin("未能验证有效的 FFmpeg 可执行文件（-version 校验未通过）".to_string())
@@ -892,7 +914,7 @@ impl FfmpegPluginManager {
         let mut cmd = Command::new(&bin);
         configure_hidden_command(&mut cmd);
         cmd.args(["-y", "-protocol_whitelist", "file,pipe", "-i"])
-            .arg(input_path);
+            .arg(safe_ffmpeg_local_path(input_path));
 
         match profile {
             VideoTranscodeProfile::FfmpegWebmVp9 => {
@@ -989,7 +1011,7 @@ impl FfmpegPluginManager {
             }
         }
 
-        cmd.arg(output_path);
+        cmd.arg(safe_ffmpeg_local_path(output_path));
         let output = cmd
             .output()
             .map_err(|e| MediaError::Plugin(format!("failed to launch ffmpeg: {e}")))?;

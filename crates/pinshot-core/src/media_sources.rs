@@ -572,13 +572,18 @@ pub fn parse_emby_items_json(
                                 .unwrap_or(&lang)
                                 .to_string();
                             let base = base_url.trim().trim_end_matches('/');
+                            let safe_item_id = sanitize_emby_path_segment(item_id);
+                            let safe_source_id = sanitize_emby_path_segment(media_source_id);
+                            if safe_item_id.is_empty() || safe_source_id.is_empty() {
+                                continue;
+                            }
                             subtitles.push(MediaSidecarTrack {
-                                id: format!("emby_sub_{item_id}_{st_idx}"),
+                                id: format!("emby_sub_{safe_item_id}_{st_idx}"),
                                 label,
                                 language: lang,
                                 format: "vtt".to_string(),
                                 path_or_url: format!(
-                                    "{base}/Videos/{item_id}/{media_source_id}/Subtitles/{st_idx}/Stream.vtt"
+                                    "{base}/Videos/{safe_item_id}/{safe_source_id}/Subtitles/{st_idx}/Stream.vtt"
                                 ),
                                 is_remote: true,
                                 source_id: source_id.to_string(),

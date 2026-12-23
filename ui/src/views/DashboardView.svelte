@@ -779,8 +779,13 @@
             accountProfile = await getFwptAccountProfile().catch(() => createDefaultFwptAccountProfile());
           }
         }),
-        subscribeEvent('settings-updated', async () => {
+        subscribeEvent<AppSettings | boolean>('settings-updated', async (payload) => {
           if (disposed) return;
+          if (payload && typeof payload === 'object' && 'themeMode' in payload) {
+            settings = mergeSettingsPreservingRefs(settings, payload);
+            applyThemePreference(settings.themeMode);
+            return;
+          }
           const nextSettings = await getAppSettings();
           if (disposed) return;
           settings = mergeSettingsPreservingRefs(settings, nextSettings);

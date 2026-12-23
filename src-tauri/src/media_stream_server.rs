@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command as TokioCommand;
@@ -31,6 +31,73 @@ const MAX_FONTS: usize = 256;
 const MAX_ARTS: usize = 4096;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 const MAX_CONCURRENT_TRANSCODES: usize = 3;
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_COVER_CACHE_ENTRIES: usize = 16;
+const MAX_COVER_CACHE_TOTAL_BYTES: usize = 6 * 1024 * 1024;
+const CSP_SANDBOX_HDR: &str = "Content-Security-Policy: default-src 'none'; sandbox\r\n";
+const CSP_MEDIA_HDR: &str = "Content-Security-Policy: default-src 'none'; media-src 'self'\r\n";
+
+fn fnv1a_64_pair(a: &[u8], b: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in a.iter().chain(std::iter::once(&0xff)).chain(b.iter()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn local_file_fingerprint(path: &std::path::Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let len = m.len();
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (len, mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn deterministic_font_id(path: &std::path::Path) -> String {
+    let (len, mtime) = local_file_fingerprint(path);
+    let stamp = format!("{len}:{mtime}");
+    let h = fnv1a_64_pair(path.to_string_lossy().as_bytes(), stamp.as_bytes());
+    format!("fnt_{h:016x}")
+}
+
+fn deterministic_art_id(target: &ArtAssetTarget) -> String {
+    match target {
+        ArtAssetTarget::LocalImage(p) => {
+            let (len, mtime) = local_file_fingerprint(p);
+            let stamp = format!("loc:{len}:{mtime}");
+            let h = fnv1a_64_pair(p.to_string_lossy().as_bytes(), stamp.as_bytes());
+            format!("art_{h:016x}")
+        }
+        ArtAssetTarget::EmbeddedAudioCover(p) => {
+            let (len, mtime) = local_file_fingerprint(p);
+            let stamp = format!("cov:{len}:{mtime}");
+            let h = fnv1a_64_pair(p.to_string_lossy().as_bytes(), stamp.as_bytes());
+            format!("art_{h:016x}")
+        }
+        ArtAssetTarget::RemoteImage { url, auth_header } => {
+            let auth_tag = auth_header.as_ref().map(|(k, _)| k.as_str()).unwrap_or("");
+            let h = fnv1a_64_pair(url.as_bytes(), auth_tag.as_bytes());
+            format!("art_{h:016x}")
+        }
+    }
+}
+
+async fn write_all_timeout(stream: &mut TcpStream, data: &[u8]) -> Result<(), String> {
+    match tokio::time::timeout(SOCKET_WRITE_TIMEOUT, stream.write_all(data)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("socket write timed out".to_string()),
+    }
+}
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -128,6 +195,9 @@ pub struct MediaStreamRegistry {
     font_order: VecDeque<String>,
     arts: HashMap<String, ArtAssetTarget>,
     art_order: VecDeque<String>,
+    cover_cache: HashMap<String, Vec<u8>>,
+    cover_cache_order: VecDeque<String>,
+    cover_cache_bytes: usize,
     ffmpeg_bin: Option<PathBuf>,
 }
 
@@ -140,8 +210,34 @@ impl MediaStreamRegistry {
             font_order: VecDeque::new(),
             arts: HashMap::new(),
             art_order: VecDeque::new(),
+            cover_cache: HashMap::new(),
+            cover_cache_order: VecDeque::new(),
+            cover_cache_bytes: 0,
             ffmpeg_bin: None,
         }
+    }
+
+    fn insert_cover_cache(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.len() > MAX_COVER_CACHE_TOTAL_BYTES / 2 {
+            return;
+        }
+        if let Some(prev) = self.cover_cache.remove(&key) {
+            self.cover_cache_bytes = self.cover_cache_bytes.saturating_sub(prev.len());
+            self.cover_cache_order.retain(|k| k != &key);
+        }
+        while self.cover_cache.len() >= MAX_COVER_CACHE_ENTRIES
+            || self.cover_cache_bytes.saturating_add(bytes.len()) > MAX_COVER_CACHE_TOTAL_BYTES
+        {
+            let Some(old_k) = self.cover_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(old_v) = self.cover_cache.remove(&old_k) {
+                self.cover_cache_bytes = self.cover_cache_bytes.saturating_sub(old_v.len());
+            }
+        }
+        self.cover_cache_bytes = self.cover_cache_bytes.saturating_add(bytes.len());
+        self.cover_cache.insert(key.clone(), bytes);
+        self.cover_cache_order.push_back(key);
     }
 }
 
@@ -287,12 +383,17 @@ impl MediaStreamServer {
             loop {
                 match listener.accept().await {
                     Ok((socket, _addr)) => {
-                        let Ok(permit) = server.conn_semaphore.clone().try_acquire_owned() else {
-                            drop(socket);
-                            continue;
-                        };
                         let srv = Arc::clone(&server);
                         tauri::async_runtime::spawn(async move {
+                            let Ok(Ok(permit)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                srv.conn_semaphore.clone().acquire_owned(),
+                            )
+                            .await
+                            else {
+                                drop(socket);
+                                return;
+                            };
                             let _guard = permit;
                             let _ = srv.handle_connection(socket).await;
                         });
@@ -341,8 +442,13 @@ impl MediaStreamServer {
     }
 
     pub fn register_font(&self, path: PathBuf) -> String {
-        let id = format!("fnt_{}", uuid::Uuid::new_v4().simple());
+        let id = deterministic_font_id(&path);
         if let Ok(mut reg) = self.registry.lock() {
+            if reg.fonts.contains_key(&id) {
+                reg.font_order.retain(|k| k != &id);
+                reg.font_order.push_back(id.clone());
+                return id;
+            }
             while reg.fonts.len() >= MAX_FONTS {
                 if let Some(old) = reg.font_order.pop_front() {
                     reg.fonts.remove(&old);
@@ -357,8 +463,14 @@ impl MediaStreamServer {
     }
 
     pub fn register_art(&self, target: ArtAssetTarget) -> String {
-        let id = format!("art_{}", uuid::Uuid::new_v4().simple());
+        let id = deterministic_art_id(&target);
         if let Ok(mut reg) = self.registry.lock() {
+            if reg.arts.contains_key(&id) {
+                reg.arts.insert(id.clone(), target);
+                reg.art_order.retain(|k| k != &id);
+                reg.art_order.push_back(id.clone());
+                return id;
+            }
             while reg.arts.len() >= MAX_ARTS {
                 if let Some(old) = reg.art_order.pop_front() {
                     reg.arts.remove(&old);
@@ -425,6 +537,7 @@ impl MediaStreamServer {
         let mut range_header: Option<String> = None;
         let mut origin_header: Option<String> = None;
         let mut host_header: Option<String> = None;
+        let mut if_none_match_header: Option<String> = None;
         for line in lines {
             if line.is_empty() {
                 break;
@@ -437,6 +550,8 @@ impl MediaStreamServer {
                     origin_header = Some(v.trim().to_string());
                 } else if kl.eq_ignore_ascii_case("host") {
                     host_header = Some(v.trim().to_string());
+                } else if kl.eq_ignore_ascii_case("if-none-match") {
+                    if_none_match_header = Some(v.trim().to_string());
                 }
             }
         }
@@ -499,8 +614,26 @@ impl MediaStreamServer {
                     .await
             }
             "frame" => self.serve_frame(&mut stream, id, &query, origin_ref).await,
-            "font" => self.serve_font(&mut stream, id, is_head, origin_ref).await,
-            "art" => self.serve_art(&mut stream, id, is_head, origin_ref).await,
+            "font" => {
+                self.serve_font(
+                    &mut stream,
+                    id,
+                    is_head,
+                    origin_ref,
+                    if_none_match_header.as_deref(),
+                )
+                .await
+            }
+            "art" => {
+                self.serve_art(
+                    &mut stream,
+                    id,
+                    is_head,
+                    origin_ref,
+                    if_none_match_header.as_deref(),
+                )
+                .await
+            }
             _ => {
                 write_simple_error(&mut stream, 404, "Unknown Route", origin_ref).await;
                 Ok(())
@@ -559,13 +692,13 @@ impl MediaStreamServer {
 
         let content_len = if total == 0 { 0 } else { end.saturating_sub(start) + 1 };
         let mut headers = format!(
-            "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n"
+            "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\n{cors}{CSP_MEDIA_HDR}Cache-Control: no-store\r\nConnection: close\r\n"
         );
         if let Some(cr) = content_range_hdr {
             headers.push_str(&cr);
         }
         headers.push_str("\r\n");
-        stream.write_all(headers.as_bytes()).await.map_err(|e| e.to_string())?;
+        write_all_timeout(stream, headers.as_bytes()).await?;
         if is_head || content_len == 0 {
             return Ok(());
         }
@@ -587,7 +720,7 @@ impl MediaStreamServer {
             if n == 0 {
                 break;
             }
-            if stream.write_all(&buf[..n]).await.is_err() {
+            if write_all_timeout(stream, &buf[..n]).await.is_err() {
                 break;
             }
             remaining -= n as u64;
@@ -714,9 +847,9 @@ impl MediaStreamServer {
         };
 
         let resp_hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nTransfer-Encoding: chunked\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nTransfer-Encoding: chunked\r\n{cors}{CSP_MEDIA_HDR}Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         );
-        if stream.write_all(resp_hdr.as_bytes()).await.is_err() {
+        if write_all_timeout(stream, resp_hdr.as_bytes()).await.is_err() {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Ok(());
@@ -730,14 +863,14 @@ impl MediaStreamServer {
                 res = read_future => {
                     match res {
                         Ok(Ok(0)) => {
-                            let _ = stream.write_all(b"0\r\n\r\n").await;
+                            let _ = write_all_timeout(stream, b"0\r\n\r\n").await;
                             break;
                         }
                         Ok(Ok(n)) => {
                             let chunk_hdr = format!("{n:x}\r\n");
-                            if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
-                                || stream.write_all(&buf[..n]).await.is_err()
-                                || stream.write_all(b"\r\n").await.is_err()
+                            if write_all_timeout(stream, chunk_hdr.as_bytes()).await.is_err()
+                                || write_all_timeout(stream, &buf[..n]).await.is_err()
+                                || write_all_timeout(stream, b"\r\n").await.is_err()
                             {
                                 let _ = child.kill().await;
                                 break;
@@ -849,7 +982,7 @@ impl MediaStreamServer {
         let cors = cors_headers_for_origin(origin);
 
         let mut hdr = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\n{cors}Connection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\n{cors}{CSP_MEDIA_HDR}Connection: close\r\n",
             code,
             status.canonical_reason().unwrap_or("OK")
         );
@@ -870,13 +1003,13 @@ impl MediaStreamServer {
             hdr.push_str(&format!("Content-Range: {}\r\n", cr.trim()));
         }
         hdr.push_str("\r\n");
-        stream.write_all(hdr.as_bytes()).await.map_err(|e| e.to_string())?;
+        write_all_timeout(stream, hdr.as_bytes()).await?;
         if is_head {
             return Ok(());
         }
 
         while let Ok(Some(chunk)) = resp.chunk().await {
-            if stream.write_all(&chunk).await.is_err() {
+            if write_all_timeout(stream, &chunk).await.is_err() {
                 break;
             }
         }
@@ -932,8 +1065,10 @@ impl MediaStreamServer {
         let sec = (ts_ms as f64) / 1000.0;
         let clamped_w = width.clamp(160, 1280);
         let lower_in = src.trim().to_ascii_lowercase();
-        let proto_wl = if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
-            "http,https,tcp,tls"
+        let proto_wl = if lower_in.starts_with("http://127.0.0.1:") {
+            "http,tcp,pipe"
+        } else if lower_in.starts_with("http://") || lower_in.starts_with("https://") {
+            "http,https,tcp,tls,pipe"
         } else {
             "file,pipe"
         };
@@ -975,11 +1110,11 @@ impl MediaStreamServer {
         match jpeg {
             Ok(bytes) if bytes.len() >= 128 => {
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n{cors}Cache-Control: public, max-age=120\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=120\r\nConnection: close\r\n\r\n",
                     bytes.len()
                 );
-                let _ = stream.write_all(hdr.as_bytes()).await;
-                let _ = stream.write_all(&bytes).await;
+                let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+                let _ = write_all_timeout(stream, &bytes).await;
             }
             _ => {
                 write_simple_error(stream, 404, "Frame Extraction Failed", origin).await;
@@ -994,6 +1129,7 @@ impl MediaStreamServer {
         font_id: &str,
         is_head: bool,
         origin: Option<&str>,
+        if_none_match: Option<&str>,
     ) -> Result<(), String> {
         let path = self
             .registry
@@ -1004,30 +1140,58 @@ impl MediaStreamServer {
             write_simple_error(stream, 404, "Font Not Found", origin).await;
             return Ok(());
         };
-        let meta = match tokio::fs::metadata(&path).await {
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(_) => {
+                write_simple_error(stream, 404, "Font Unreadable", origin).await;
+                return Ok(());
+            }
+        };
+        let meta = match file.metadata().await {
             Ok(m) if m.is_file() && m.len() <= MAX_FONT_BYTES => m,
             _ => {
                 write_simple_error(stream, 413, "Font Unreadable Or Too Large", origin).await;
                 return Ok(());
             }
         };
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(b) if b.len() as u64 <= meta.len().max(MAX_FONT_BYTES) => b,
-            _ => {
-                write_simple_error(stream, 404, "Font Unreadable", origin).await;
-                return Ok(());
-            }
-        };
+        let total = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let etag = format!("\"{total}-{mtime_ns}\"");
+        let cors = cors_headers_for_origin(origin);
+        if if_none_match.is_some_and(|v| v.trim() == etag) {
+            let hdr = format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
+            );
+            let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+            return Ok(());
+        }
         let ext = lowercase_extension(&path.to_string_lossy());
         let mime = mime_type_for_media_extension(&ext);
-        let cors = cors_headers_for_origin(origin);
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{cors}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
-            bytes.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {total}\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
         );
-        let _ = stream.write_all(hdr.as_bytes()).await;
-        if !is_head {
-            let _ = stream.write_all(&bytes).await;
+        if write_all_timeout(stream, hdr.as_bytes()).await.is_err() || is_head || total == 0 {
+            return Ok(());
+        }
+        let mut remaining = total;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let Ok(n) = file.read(&mut buf[..to_read]).await else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if write_all_timeout(stream, &buf[..n]).await.is_err() {
+                break;
+            }
+            remaining -= n as u64;
         }
         Ok(())
     }
@@ -1038,6 +1202,7 @@ impl MediaStreamServer {
         art_id: &str,
         is_head: bool,
         origin: Option<&str>,
+        if_none_match: Option<&str>,
     ) -> Result<(), String> {
         let (target, ffmpeg_bin) = {
             let Ok(reg) = self.registry.lock() else {
@@ -1050,25 +1215,94 @@ impl MediaStreamServer {
             write_simple_error(stream, 404, "Artwork Not Found", origin).await;
             return Ok(());
         };
+        let cors = cors_headers_for_origin(origin);
 
-        let (bytes, mime): (Vec<u8>, String) = match target {
-            ArtAssetTarget::LocalImage(p) => {
-                let Ok(meta) = tokio::fs::metadata(&p).await else {
+        // Stream local artwork directly from disk in 64 KB chunks with ETag / 304 support
+        // (avoids allocating 16 MB buffers in RAM on every WebView paint/refresh).
+        if let ArtAssetTarget::LocalImage(p) = target {
+            let mut file = match tokio::fs::File::open(&p).await {
+                Ok(f) => f,
+                Err(_) => {
                     write_simple_error(stream, 404, "Image Unreadable", origin).await;
                     return Ok(());
-                };
-                if !meta.is_file() || meta.len() > MAX_ART_BYTES as u64 {
+                }
+            };
+            let meta = match file.metadata().await {
+                Ok(m) if m.is_file() && m.len() <= MAX_ART_BYTES as u64 => m,
+                _ => {
                     write_simple_error(stream, 413, "Image Too Large", origin).await;
                     return Ok(());
                 }
-                let Ok(b) = tokio::fs::read(&p).await else {
-                    write_simple_error(stream, 404, "Image Unreadable", origin).await;
-                    return Ok(());
-                };
-                let ext = lowercase_extension(&p.to_string_lossy());
-                (b, sanitize_media_mime(None, &ext))
+            };
+            let total = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let etag = format!("\"{total}-{mtime_ns}\"");
+            if if_none_match.is_some_and(|v| v.trim() == etag) {
+                let hdr = format!(
+                    "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
+                );
+                let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+                return Ok(());
             }
+            let ext = lowercase_extension(&p.to_string_lossy());
+            let mime = sanitize_media_mime(None, &ext);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {total}\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
+            );
+            if write_all_timeout(stream, hdr.as_bytes()).await.is_err() || is_head || total == 0 {
+                return Ok(());
+            }
+            let mut remaining = total;
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(buf.len());
+                let Ok(n) = file.read(&mut buf[..to_read]).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                if write_all_timeout(stream, &buf[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+            return Ok(());
+        }
+
+        let (bytes, mime): (Vec<u8>, String) = match target {
+            ArtAssetTarget::LocalImage(_) => unreachable!(),
             ArtAssetTarget::EmbeddedAudioCover(p) => {
+                // Serve from bounded LRU cache first (lock dropped cleanly before any `.await`)
+                let cached_cover = self
+                    .registry
+                    .lock()
+                    .ok()
+                    .and_then(|reg| reg.cover_cache.get(art_id).cloned());
+                if let Some(data) = cached_cover {
+                    let etag = format!("\"{art_id}-{}\"", data.len());
+                    if if_none_match.is_some_and(|v| v.trim() == etag) {
+                        let hdr = format!(
+                            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+                        return Ok(());
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = write_all_timeout(stream, &data).await;
+                    }
+                    return Ok(());
+                }
                 let Some(ff) = ffmpeg_bin else {
                     write_simple_error(stream, 404, "FFmpeg Required For Cover", origin).await;
                     return Ok(());
@@ -1097,6 +1331,9 @@ impl MediaStreamServer {
                     run_ffmpeg_pipe_bytes(&ff, &args, Duration::from_secs(10), MAX_ART_BYTES).await;
                 match res {
                     Ok(b) if b.len() >= 128 && b.len() <= MAX_ART_BYTES => {
+                        if let Ok(mut reg) = self.registry.lock() {
+                            reg.insert_cover_cache(art_id.to_string(), b.clone());
+                        }
                         (b, "image/jpeg".to_string())
                     }
                     _ => {
@@ -1112,6 +1349,11 @@ impl MediaStreamServer {
                 }
                 match req.send().await {
                     Ok(mut r) if r.status().is_success() => {
+                        if r.content_length().is_some_and(|cl| cl > MAX_ART_BYTES as u64) {
+                            write_simple_error(stream, 413, "Remote Image Too Large", origin)
+                                .await;
+                            return Ok(());
+                        }
                         let ct = sanitize_media_mime(
                             r.headers()
                                 .get(reqwest::header::CONTENT_TYPE)
@@ -1120,7 +1362,7 @@ impl MediaStreamServer {
                         );
                         let mut buf = Vec::new();
                         while let Ok(Some(chunk)) = r.chunk().await {
-                            if buf.len() + chunk.len() > MAX_ART_BYTES {
+                            if buf.len().saturating_add(chunk.len()) > MAX_ART_BYTES {
                                 write_simple_error(stream, 413, "Remote Image Too Large", origin)
                                     .await;
                                 return Ok(());
@@ -1137,14 +1379,21 @@ impl MediaStreamServer {
             }
         };
 
-        let cors = cors_headers_for_origin(origin);
+        let etag = format!("\"{art_id}-{}\"", bytes.len());
+        if if_none_match.is_some_and(|v| v.trim() == etag) {
+            let hdr = format!(
+                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n"
+            );
+            let _ = write_all_timeout(stream, hdr.as_bytes()).await;
+            return Ok(());
+        }
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{cors}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nETag: {etag}\r\n{cors}{CSP_SANDBOX_HDR}Cache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
             bytes.len()
         );
-        let _ = stream.write_all(hdr.as_bytes()).await;
+        let _ = write_all_timeout(stream, hdr.as_bytes()).await;
         if !is_head {
-            let _ = stream.write_all(&bytes).await;
+            let _ = write_all_timeout(stream, &bytes).await;
         }
         Ok(())
     }
@@ -1220,11 +1469,11 @@ async fn write_simple_error(stream: &mut TcpStream, code: u16, msg: &str, origin
     let body = msg.as_bytes();
     let cors = cors_headers_for_origin(origin);
     let resp = format!(
-        "HTTP/1.1 {code} {msg}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{cors}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {msg}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n{cors}{CSP_SANDBOX_HDR}Connection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.write_all(body).await;
+    let _ = write_all_timeout(stream, resp.as_bytes()).await;
+    let _ = write_all_timeout(stream, body).await;
 }
 
 #[cfg(test)]
@@ -1257,5 +1506,19 @@ mod tests {
         );
         assert!(cors_headers_for_origin(Some("http://tauri.localhost"))
             .contains("Access-Control-Allow-Origin: http://tauri.localhost"));
+
+        // Deterministic art IDs deduplicate repeated registrations to preserve HTTP cache
+        let srv = MediaStreamServer::new();
+        let id1 = srv.register_art(ArtAssetTarget::RemoteImage {
+            url: "https://example.com/poster.jpg".to_string(),
+            auth_header: None,
+        });
+        let id2 = srv.register_art(ArtAssetTarget::RemoteImage {
+            url: "https://example.com/poster.jpg".to_string(),
+            auth_header: None,
+        });
+        assert_eq!(id1, id2);
+        assert!(CSP_SANDBOX_HDR.contains("sandbox"));
+        assert!(CSP_MEDIA_HDR.contains("media-src 'self'"));
     }
 }

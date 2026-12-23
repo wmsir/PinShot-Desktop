@@ -29,6 +29,7 @@
     getMediaCustomBackground,
     getMediaSourcePresets,
     getWhisperEngineStatus,
+    isTauriRuntime,
     listMediaSources,
     listPosterWallItems,
     listVocabCards,
@@ -88,21 +89,18 @@
     SUBTITLE_TARGET_LANG_OPTIONS,
     computeClampedPopoverPosition,
     computeNextQueueIndex,
-    createDefaultMediaPlayerPreferences,
     cycleAspectMode,
     cycleRepeatMode,
     findAdjacentCueStartMs,
     formatRepeatModeLabel,
     getEqGainsForPreferences,
     getMediaBgThemeDef,
-    isValidChineseScriptMode,
-    isValidMediaBgTheme,
-    isValidSubtitleTargetLang,
     loadActiveHubView,
     loadMediaPlayerPreferences,
     normalizeKeyboardEventCombo,
     parseJumpTimestampToMs,
     resolveShortcutAction,
+    sanitizeMediaPlayerPreferences,
     saveActiveHubView,
     saveMediaPlayerPreferences,
     type AspectMode,
@@ -188,12 +186,15 @@
   let editingSubtitles = $state(false);
   let customBgInfo = $state<MediaCustomBgInfo>(createDefaultMediaCustomBgInfo());
   let pickingCustomBg = $state(false);
+  let pageHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
+  let lastBroadcastPrefsJson = '';
   const activeBgThemeDef = $derived(getMediaBgThemeDef(playerPrefs.uiBgTheme));
   const hasActiveCustomBgImage = $derived(
     playerPrefs.uiBgTheme === 'custom_image' &&
       customBgInfo.installed &&
       Boolean(customBgInfo.imageUrl)
   );
+  const isPlayerVisible = $derived(active && hubView === 'player' && !pageHidden);
 
   // Playback session & media element refs
   let session = $state<MediaPlayerSession | null>(null);
@@ -255,6 +256,8 @@
   let eqFilters: BiquadFilterNode[] = [];
   let spectrumCtx: CanvasRenderingContext2D | null = null;
   let spectrumCanvasBound: HTMLCanvasElement | null = null;
+  let spectrumGrad: CanvasGradient | null = null;
+  let spectrumGradH = 0;
   let spectrumBins: Uint8Array<ArrayBuffer> | null = null;
   let usingTranscodeStream = $state(false);
   let initialAutoSeekSessionId = '';
@@ -514,34 +517,42 @@
   );
 
   function updatePlayerPrefs(next: MediaPlayerPreferences, broadcast = true): void {
-    const prevSleep = playerPrefs.sleepTimerMinutes;
-    const prevAspect = playerPrefs.defaultAspectMode;
-    const bgChanged = next.uiBgTheme !== playerPrefs.uiBgTheme;
-    playerPrefs = next;
+    const prev = playerPrefs;
+    const sanitized = sanitizeMediaPlayerPreferences(next, prev, true);
+    const prevSleep = prev.sleepTimerMinutes;
+    const prevAspect = prev.defaultAspectMode;
+    const bgChanged = sanitized.uiBgTheme !== prev.uiBgTheme;
+    const eqChanged =
+      sanitized.audioEqPreset !== prev.audioEqPreset ||
+      sanitized.customEqBands.some((v, idx) => v !== prev.customEqBands[idx]);
+    playerPrefs = sanitized;
     if (broadcast) {
       if (prefsSaveTimer) clearTimeout(prefsSaveTimer);
-      if (bgChanged) {
+      const commitBroadcast = () => {
         saveMediaPlayerPreferences(playerPrefs);
+        lastBroadcastPrefsJson = JSON.stringify(playerPrefs);
         void broadcastMediaPlayerPrefsUpdated(playerPrefs);
         prefsSaveTimer = null;
+      };
+      if (bgChanged) {
+        commitBroadcast();
       } else {
-        prefsSaveTimer = setTimeout(() => {
-          saveMediaPlayerPreferences(playerPrefs);
-          void broadcastMediaPlayerPrefsUpdated(playerPrefs);
-          prefsSaveTimer = null;
-        }, 220);
+        prefsSaveTimer = setTimeout(commitBroadcast, 220);
       }
     }
-    subtitleFontSize = next.subtitleFontSizePx;
-    if (next.defaultAspectMode !== prevAspect) {
-      aspectMode = next.defaultAspectMode;
+    subtitleFontSize = sanitized.subtitleFontSizePx;
+    if (sanitized.defaultAspectMode !== prevAspect) {
+      aspectMode = sanitized.defaultAspectMode;
     }
-    applyEqFiltersFromPrefs(next);
+    if (eqChanged) {
+      applyEqFiltersFromPrefs(sanitized);
+    }
     if (videoEl) {
-      (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch = next.preservePitch;
+      (videoEl as HTMLVideoElement & { preservesPitch?: boolean }).preservesPitch =
+        sanitized.preservePitch;
     }
-    if (next.sleepTimerMinutes !== prevSleep) {
-      configureSleepTimer(next.sleepTimerMinutes);
+    if (sanitized.sleepTimerMinutes !== prevSleep) {
+      configureSleepTimer(sanitized.sleepTimerMinutes);
     }
   }
 
@@ -626,7 +637,10 @@
     field: 'primaryText' | 'secondaryText',
     value: string
   ): void {
-    cues = cues.map((c) => (c.id === cueId ? { ...c, [field]: value } : c));
+    const idx = cues.findIndex((c) => c.id === cueId);
+    if (idx >= 0 && cues[idx][field] !== value) {
+      cues[idx] = { ...cues[idx], [field]: value };
+    }
   }
 
   function deleteCueById(cueId: string): void {
@@ -1200,7 +1214,8 @@
     hoverPreviewVisible = true;
     if (session.assetKind === 'video' && ffmpegStatus.installed) {
       if (hoverDebounce) clearTimeout(hoverDebounce);
-      const targetMs = hoverPreviewMs;
+      // Quantize hover timestamp to 500ms buckets so micro-jitter hits the 120s HTTP frame cache
+      const targetMs = Math.round(hoverPreviewMs / 500) * 500;
       const base = session.framePreviewBaseUrl;
       hoverDebounce = setTimeout(() => {
         hoverPreviewUrl = `${base}?ms=${targetMs}&w=260`;
@@ -2199,7 +2214,7 @@
 
   function requestSingleGlFrame(): void {
     if (ensureGlEnhancerBound() && glEnhancer && videoEl) {
-      glEnhancer.renderFrame(videoEl, enhance);
+      glEnhancer.renderFrame(videoEl, enhance, true);
     }
   }
 
@@ -2211,14 +2226,20 @@
   }
 
   function syncRenderLoopState(): void {
-    const isPlayerVisible = active && hubView === 'player';
+    const visible = isPlayerVisible;
     const activeVideoGl =
-      isPlayerVisible && session !== null && enhance.enabled && !isAudioMode && isPlaying;
+      visible && session !== null && enhance.enabled && !isAudioMode && isPlaying;
     const activeSpectrum =
-      isPlayerVisible && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+      visible && session !== null && isAudioMode && isPlaying && analyserNode !== null;
+    if (!isAudioMode && spectrumCanvasBound) {
+      spectrumCtx = null;
+      spectrumCanvasBound = null;
+      spectrumGrad = null;
+      spectrumGradH = 0;
+    }
     if (!activeVideoGl && !activeSpectrum) {
       stopRenderLoop();
-      if (isPlayerVisible && session !== null && enhance.enabled && !isAudioMode) {
+      if (visible && session !== null && enhance.enabled && !isAudioMode) {
         requestSingleGlFrame();
       }
       return;
@@ -2226,7 +2247,7 @@
     if (renderRafId) return;
 
     const tick = () => {
-      const stillVisible = active && hubView === 'player';
+      const stillVisible = isPlayerVisible;
       const stillVideoGl =
         stillVisible && session !== null && enhance.enabled && !isAudioMode && isPlaying;
       const stillSpectrum =
@@ -2237,13 +2258,15 @@
       }
 
       if (stillVideoGl && ensureGlEnhancerBound() && glEnhancer && videoEl) {
-        glEnhancer.renderFrame(videoEl, enhance);
+        glEnhancer.renderFrame(videoEl, enhance, false);
       }
 
       if (stillSpectrum && spectrumCanvasEl && analyserNode) {
         if (spectrumCanvasBound !== spectrumCanvasEl) {
           spectrumCtx = spectrumCanvasEl.getContext('2d');
           spectrumCanvasBound = spectrumCanvasEl;
+          spectrumGrad = null;
+          spectrumGradH = 0;
         }
         if (spectrumCtx) {
           if (!spectrumBins || spectrumBins.length !== analyserNode.frequencyBinCount) {
@@ -2252,6 +2275,13 @@
           analyserNode.getByteFrequencyData(spectrumBins);
           const w = spectrumCanvasEl.width;
           const h = spectrumCanvasEl.height;
+          if (!spectrumGrad || spectrumGradH !== h) {
+            spectrumGrad = spectrumCtx.createLinearGradient(0, h, 0, 4);
+            spectrumGrad.addColorStop(0, 'rgba(56, 189, 248, 0.85)');
+            spectrumGrad.addColorStop(0.55, 'rgba(99, 102, 241, 0.92)');
+            spectrumGrad.addColorStop(1, 'rgba(192, 132, 252, 0.96)');
+            spectrumGradH = h;
+          }
           spectrumCtx.clearRect(0, 0, w, h);
           const barCount = Math.min(36, spectrumBins.length);
           const gap = 4;
@@ -2259,19 +2289,21 @@
           const barW = Math.max(4, Math.floor((w - 24 - totalGap) / barCount));
           const usedW = barCount * barW + totalGap;
           const offsetX = Math.floor((w - usedW) / 2);
-          const grad = spectrumCtx.createLinearGradient(0, h, 0, 4);
-          grad.addColorStop(0, 'rgba(56, 189, 248, 0.85)');
-          grad.addColorStop(0.55, 'rgba(99, 102, 241, 0.92)');
-          grad.addColorStop(1, 'rgba(192, 132, 252, 0.96)');
+
+          // Single batched path for all bars + single batched path for specular caps
+          spectrumCtx.fillStyle = spectrumGrad;
+          spectrumCtx.beginPath();
+          const caps: Array<[number, number, number]> = [];
           for (let i = 0; i < barCount; i++) {
-            const binIdx = Math.min(spectrumBins.length - 1, Math.floor((i * spectrumBins.length * 0.78) / barCount));
+            const binIdx = Math.min(
+              spectrumBins.length - 1,
+              Math.floor((i * spectrumBins.length * 0.78) / barCount)
+            );
             const ratio = spectrumBins[binIdx] / 255;
             const barH = Math.max(4, Math.round(ratio * (h - 10)));
             const x = offsetX + i * (barW + gap);
             const y = h - barH - 2;
             const r = Math.min(barW / 2, barH / 2, 4);
-            spectrumCtx.fillStyle = grad;
-            spectrumCtx.beginPath();
             spectrumCtx.moveTo(x, y + barH);
             spectrumCtx.lineTo(x, y + r);
             spectrumCtx.quadraticCurveTo(x, y, x + r, y);
@@ -2279,12 +2311,18 @@
             spectrumCtx.quadraticCurveTo(x + barW, y, x + barW, y + r);
             spectrumCtx.lineTo(x + barW, y + barH);
             spectrumCtx.closePath();
-            spectrumCtx.fill();
-            // Bright specular cap on active frequencies
             if (ratio > 0.14) {
-              spectrumCtx.fillStyle = 'rgba(224, 242, 254, 0.85)';
-              spectrumCtx.fillRect(x + 1, Math.max(1, y - 2), Math.max(2, barW - 2), 2);
+              caps.push([x + 1, Math.max(1, y - 2), Math.max(2, barW - 2)]);
             }
+          }
+          spectrumCtx.fill();
+          if (caps.length > 0) {
+            spectrumCtx.fillStyle = 'rgba(224, 242, 254, 0.85)';
+            spectrumCtx.beginPath();
+            for (const [cx, cy, cw] of caps) {
+              spectrumCtx.rect(cx, cy, cw, 2);
+            }
+            spectrumCtx.fill();
           }
         }
       }
@@ -2331,9 +2369,14 @@
   });
 
   $effect(() => {
-    // Re-evaluate on-demand render loop whenever playback state, tab visibility, or GPU enhance changes
-    void active;
-    void hubView;
+    if (!active) {
+      bgPickerOpen = false;
+    }
+  });
+
+  $effect(() => {
+    // Re-evaluate on-demand render loop whenever playback state, tab/window visibility, or GPU enhance changes
+    void isPlayerVisible;
     void session;
     void isPlaying;
     void isAudioMode;
@@ -2342,8 +2385,24 @@
   });
 
   $effect(() => {
+    // Only run the 10s resume-progress saver while actively playing a poster-wall item (zero idle wakeups)
+    const posterId = session?.posterItemId;
+    if (!isPlaying || !posterId) return;
+    const timer = setInterval(() => {
+      if (
+        effectivePositionMs > 2000 &&
+        Math.abs(effectivePositionMs - lastSavedProgressMs) >= 3000
+      ) {
+        lastSavedProgressMs = effectivePositionMs;
+        void saveMediaPlaybackProgress(posterId, effectivePositionMs, effectiveDurationMs);
+      }
+    }, 10000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
     const activeId = activeCue?.id;
-    if (!activeId || !active || hubView !== 'player') return;
+    if (!activeId || !isPlayerVisible) return;
     if (audioLyricsContainerEl) {
       const el = audioLyricsContainerEl.querySelector('.lyric-line.active') as HTMLElement | null;
       if (el) {
@@ -2365,16 +2424,7 @@
     void refreshAllData();
 
     let disposed = false;
-    let unlistenSession: (() => void) | null = null;
-    let unlistenWhisper: (() => void) | null = null;
-    let unlistenDl: (() => void) | null = null;
-    let unlistenFfmpegDl: (() => void) | null = null;
-    let unlistenFfmpegSt: (() => void) | null = null;
-    let unlistenWhisperSt: (() => void) | null = null;
-    let unlistenPrefs: (() => void) | null = null;
-    let unlistenSettings: (() => void) | null = null;
-    let unlistenPopoutFocus: (() => void) | null = null;
-    let unlistenCustomBg: (() => void) | null = null;
+    let unlisteners: Array<() => void> = [];
 
     void getMediaCustomBackground()
       .then((info) => {
@@ -2392,158 +2442,80 @@
       })
       .catch(() => {});
 
-    void (async () => {
-      const fn1 = await subscribeEvent<MediaPlayerSession>(
-        'media-player-session-updated',
-        (payload) => {
-          if (!disposed && payload && payload.sessionId !== session?.sessionId) {
-            void applyLoadedSession(payload);
-          }
+    // Register all Tauri event listeners concurrently via Promise.all so late listeners never miss early events
+    const subPromises: Array<Promise<() => void>> = [
+      subscribeEvent<MediaPlayerSession>('media-player-session-updated', (payload) => {
+        if (!disposed && payload && payload.sessionId !== session?.sessionId) {
+          void applyLoadedSession(payload);
         }
-      );
-      if (disposed) {
-        fn1();
-        return;
-      }
-      unlistenSession = fn1;
-
-      const fn2 = await subscribeEvent<WhisperChunkEventPayload>(
-        'media-whisper-chunk',
-        (payload) => {
-          if (disposed || !payload || payload.sessionId !== session?.sessionId) return;
-          if (payload.progressPct > 0 || payload.finished) {
-            whisperProgress = payload.progressPct;
-          }
-          if (payload.message) {
-            whisperStatusText = payload.message;
-          }
-          if (payload.cues.length > 0) {
-            cues = mergeWhisperChunkCuesClient(cues, payload.cues, payload.chunkOffsetMs);
-          }
-          if (payload.finished) {
-            whisperRunning = false;
-            flashHud(payload.message || '实时双语歌词与字幕已完成');
-          }
+      }),
+      subscribeEvent<WhisperChunkEventPayload>('media-whisper-chunk', (payload) => {
+        if (disposed || !payload || payload.sessionId !== session?.sessionId) return;
+        if (payload.progressPct > 0 || payload.finished) {
+          whisperProgress = payload.progressPct;
         }
-      );
-      if (disposed) {
-        fn2();
-        return;
-      }
-      unlistenWhisper = fn2;
-
-      const fn3 = await subscribeEvent<WhisperDownloadProgressPayload>(
-        'whisper-download-progress',
-        (payload) => {
-          if (!disposed) downloadProgress = payload;
+        if (payload.message) {
+          whisperStatusText = payload.message;
         }
-      );
-      if (disposed) {
-        fn3();
-        return;
-      }
-      unlistenDl = fn3;
-
-      const fn4 = await subscribeEvent<FfmpegDownloadProgress>(
-        'ffmpeg-download-progress',
-        (payload) => {
-          if (!disposed && payload) {
-            ffmpegDownloadProgress = payload;
-          }
+        if (payload.cues.length > 0) {
+          cues = mergeWhisperChunkCuesClient(cues, payload.cues, payload.chunkOffsetMs);
         }
-      );
-      if (disposed) {
-        fn4();
-        return;
-      }
-      unlistenFfmpegDl = fn4;
-
-      const fn5 = await subscribeEvent<FfmpegPluginStatus>(
-        'ffmpeg-status-updated',
-        (payload) => {
-          if (!disposed && payload && typeof payload === 'object' && 'installed' in payload) {
-            ffmpegStatus = payload;
-          }
+        if (payload.finished) {
+          whisperRunning = false;
+          flashHud(payload.message || '实时双语歌词与字幕已完成');
         }
-      );
-      if (disposed) {
-        fn5();
-        return;
-      }
-      unlistenFfmpegSt = fn5;
-
-      const fn6 = await subscribeEvent<WhisperEngineStatus>(
-        'whisper-status-updated',
-        (payload) => {
-          if (!disposed && payload && typeof payload === 'object' && 'binaryInstalled' in payload) {
-            whisperStatus = payload;
-          }
+      }),
+      subscribeEvent<WhisperDownloadProgressPayload>('whisper-download-progress', (payload) => {
+        if (!disposed) downloadProgress = payload;
+      }),
+      subscribeEvent<FfmpegDownloadProgress>('ffmpeg-download-progress', (payload) => {
+        if (!disposed && payload) {
+          ffmpegDownloadProgress = payload;
         }
-      );
-      if (disposed) {
-        fn6();
-        return;
-      }
-      unlistenWhisperSt = fn6;
-
-      const fn7 = await subscribeEvent<Partial<MediaPlayerPreferences>>(
-        'media-player-prefs-updated',
-        (payload) => {
-          if (disposed || !payload || typeof payload !== 'object') return;
-          const defaults = createDefaultMediaPlayerPreferences();
-          const merged: MediaPlayerPreferences = {
-            ...defaults,
-            ...playerPrefs,
-            ...payload,
-            uiBgTheme: isValidMediaBgTheme(payload.uiBgTheme)
-              ? payload.uiBgTheme
-              : playerPrefs.uiBgTheme,
-            translationTargetLang: isValidSubtitleTargetLang(payload.translationTargetLang)
-              ? payload.translationTargetLang
-              : playerPrefs.translationTargetLang,
-            chineseScriptMode: isValidChineseScriptMode(payload.chineseScriptMode)
-              ? payload.chineseScriptMode
-              : playerPrefs.chineseScriptMode,
-            keybindings: {
-              ...defaults.keybindings,
-              ...playerPrefs.keybindings,
-              ...(payload.keybindings ?? {}),
-            },
-          };
-          if (JSON.stringify(merged) !== JSON.stringify(playerPrefs)) {
-            updatePlayerPrefs(merged, false);
-          }
+      }),
+      subscribeEvent<FfmpegPluginStatus>('ffmpeg-status-updated', (payload) => {
+        if (!disposed && payload && typeof payload === 'object' && 'installed' in payload) {
+          ffmpegStatus = payload;
         }
-      );
-      if (disposed) {
-        fn7();
-        return;
-      }
-      unlistenPrefs = fn7;
-
-      const fn8 = await subscribeEvent<AppSettings | boolean>(
-        'settings-updated',
-        (payload) => {
-          if (disposed) return;
-          if (payload && typeof payload === 'object' && 'themeMode' in payload) {
-            appThemeMode = payload.themeMode;
-          } else {
-            void getAppSettings()
-              .then((st) => {
-                if (!disposed && st?.themeMode) appThemeMode = st.themeMode;
-              })
-              .catch(() => {});
-          }
+      }),
+      subscribeEvent<WhisperEngineStatus>('whisper-status-updated', (payload) => {
+        if (!disposed && payload && typeof payload === 'object' && 'binaryInstalled' in payload) {
+          whisperStatus = payload;
         }
-      );
-      if (disposed) {
-        fn8();
-        return;
-      }
-      unlistenSettings = fn8;
-
-      if (standalone) {
-        const fn9 = await subscribeEvent<boolean>('media-player-updated', () => {
+      }),
+      subscribeEvent<Partial<MediaPlayerPreferences>>('media-player-prefs-updated', (payload) => {
+        if (disposed || !payload || typeof payload !== 'object') return;
+        const merged = sanitizeMediaPlayerPreferences(payload, playerPrefs, true);
+        const mergedJson = JSON.stringify(merged);
+        if (mergedJson === lastBroadcastPrefsJson) {
+          lastBroadcastPrefsJson = '';
+          return;
+        }
+        if (mergedJson !== JSON.stringify(playerPrefs)) {
+          updatePlayerPrefs(merged, false);
+        }
+      }),
+      subscribeEvent<AppSettings | boolean>('settings-updated', (payload) => {
+        if (disposed) return;
+        if (payload && typeof payload === 'object' && 'themeMode' in payload) {
+          appThemeMode = payload.themeMode;
+        } else {
+          void getAppSettings()
+            .then((st) => {
+              if (!disposed && st?.themeMode) appThemeMode = st.themeMode;
+            })
+            .catch(() => {});
+        }
+      }),
+      subscribeEvent<MediaCustomBgInfo>('media-custom-bg-updated', (payload) => {
+        if (!disposed && payload && typeof payload === 'object') {
+          customBgInfo = payload;
+        }
+      }),
+    ];
+    if (standalone) {
+      subPromises.push(
+        subscribeEvent<boolean>('media-player-updated', () => {
           if (disposed) return;
           hubView = loadActiveHubView();
           playerPrefs = loadMediaPlayerPreferences();
@@ -2552,28 +2524,19 @@
               if (!disposed && info) customBgInfo = info;
             })
             .catch(() => {});
-        });
-        if (disposed) {
-          fn9();
-          return;
-        }
-        unlistenPopoutFocus = fn9;
-      }
-
-      const fn10 = await subscribeEvent<MediaCustomBgInfo>(
-        'media-custom-bg-updated',
-        (payload) => {
-          if (!disposed && payload && typeof payload === 'object') {
-            customBgInfo = payload;
-          }
-        }
+        })
       );
-      if (disposed) {
-        fn10();
-        return;
-      }
-      unlistenCustomBg = fn10;
-    })();
+    }
+
+    void Promise.all(subPromises)
+      .then((fns) => {
+        if (disposed) {
+          fns.forEach((fn) => fn());
+        } else {
+          unlisteners = fns;
+        }
+      })
+      .catch(() => {});
 
     const onKey = (ev: KeyboardEvent) => {
       if (bgPickerOpen && ev.key === 'Escape') {
@@ -2584,6 +2547,9 @@
     };
     const onFsChange = () => {
       isFullscreen = Boolean(document.fullscreenElement);
+    };
+    const onVisibilityChange = () => {
+      pageHidden = document.hidden;
     };
     const onPointerDownOutside = (ev: PointerEvent) => {
       if (!bgPickerOpen) return;
@@ -2599,8 +2565,9 @@
         updateBgPickerPosition();
       }
     };
+    const inTauri = isTauriRuntime();
     const onStorageSync = (ev: StorageEvent) => {
-      if (ev.key === 'pinshot_media_player_prefs_v1') {
+      if (ev.key === 'pinshot_media_player_prefs_v1' && !inTauri) {
         updatePlayerPrefs(loadMediaPlayerPreferences(), false);
       } else if (ev.key === 'pinshot.theme.v1') {
         const saved = getSavedThemePreference();
@@ -2612,18 +2579,7 @@
     window.addEventListener('resize', onViewportResize);
     window.addEventListener('storage', onStorageSync);
     document.addEventListener('fullscreenchange', onFsChange);
-
-    const progressTimer = setInterval(() => {
-      if (
-        isPlaying &&
-        session?.posterItemId &&
-        effectivePositionMs > 2000 &&
-        Math.abs(effectivePositionMs - lastSavedProgressMs) >= 3000
-      ) {
-        lastSavedProgressMs = effectivePositionMs;
-        void saveMediaPlaybackProgress(session.posterItemId, effectivePositionMs, effectiveDurationMs);
-      }
-    }, 10000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       disposed = true;
@@ -2632,17 +2588,8 @@
       window.removeEventListener('resize', onViewportResize);
       window.removeEventListener('storage', onStorageSync);
       document.removeEventListener('fullscreenchange', onFsChange);
-      clearInterval(progressTimer);
-      unlistenSession?.();
-      unlistenWhisper?.();
-      unlistenDl?.();
-      unlistenFfmpegDl?.();
-      unlistenFfmpegSt?.();
-      unlistenWhisperSt?.();
-      unlistenPrefs?.();
-      unlistenSettings?.();
-      unlistenPopoutFocus?.();
-      unlistenCustomBg?.();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      unlisteners.forEach((fn) => fn());
     };
   });
 
@@ -2705,6 +2652,7 @@
         class="hub-custom-bg-img"
         src={customBgInfo.imageUrl}
         alt=""
+        decoding="async"
         style={`filter: blur(${playerPrefs.customBgBlurPx}px); transform: scale(${playerPrefs.customBgBlurPx > 0 ? 1.07 : 1});`}
       />
       <div
@@ -2793,7 +2741,7 @@
           onclick={toggleBgPicker}
         >
           {#if hasActiveCustomBgImage}
-            <img class="bg-swatch-thumb" src={customBgInfo.imageUrl} alt="" aria-hidden="true" />
+            <img class="bg-swatch-thumb" src={customBgInfo.imageUrl} alt="" decoding="async" aria-hidden="true" />
           {:else}
             <span class="bg-swatch-dot" style={`background: ${activeBgThemeDef.swatch};`} aria-hidden="true"></span>
           {/if}
@@ -2867,12 +2815,12 @@
         onwheel={handleStageWheel}
         aria-label="音视频播放舞台"
       >
-        {#if playerPrefs.uiBgTheme === 'album_ambient'}
+        {#if playerPrefs.uiBgTheme === 'album_ambient' && !(Boolean(session) && !isAudioMode)}
           <div class="stage-cover-aura" aria-hidden="true">
             {#if session?.coverArtUrl && !coverArtFailed}
-              <img class="stage-cover-aura-img" src={session.coverArtUrl} alt="" />
+              <img class="stage-cover-aura-img" src={session.coverArtUrl} alt="" decoding="async" />
             {:else}
-              <div class="stage-cover-aura-mesh" class:playing={isPlaying}></div>
+              <div class="stage-cover-aura-mesh" class:playing={isPlaying && isPlayerVisible}></div>
             {/if}
           </div>
         {/if}
@@ -2986,10 +2934,16 @@
               style={`${videoTransformStyle} filter: ${enhance.enabled && !glReady ? buildCssEnhanceFilter(enhance) : 'none'};`}
               onplay={() => {
                 isPlaying = true;
+                if (audioCtx && audioCtx.state === 'suspended') {
+                  void audioCtx.resume().catch(() => {});
+                }
                 syncOsMediaSession();
               }}
               onpause={() => {
                 isPlaying = false;
+                if (audioCtx && audioCtx.state === 'running') {
+                  void audioCtx.suspend().catch(() => {});
+                }
                 if (shadowPauseTimer) {
                   clearTimeout(shadowPauseTimer);
                   shadowPauseTimer = null;
@@ -3004,7 +2958,12 @@
                 notify('媒体流加载或解码失败，请检查文件是否完整、网络源是否在线，或启用解码扩展后重试');
               }}
               onseeked={() => requestSingleGlFrame()}
-              onended={handleVideoEnded}
+              onended={() => {
+                if (audioCtx && audioCtx.state === 'running') {
+                  void audioCtx.suspend().catch(() => {});
+                }
+                handleVideoEnded();
+              }}
               ontimeupdate={handleVideoTimeUpdate}
               onloadedmetadata={() => {
                 if (videoEl) {
@@ -3030,11 +2989,11 @@
               ondblclick={handleStageDoubleClick}
             ></video>
 
-            {#if !isAudioMode}
+            {#if !isAudioMode && enhance.enabled}
               <canvas
                 bind:this={enhanceCanvasEl}
                 class={`media-video ${videoAspectClass}`}
-                class:hidden-by-gl={!(enhance.enabled && glReady)}
+                class:hidden-by-gl={!glReady}
                 style={videoTransformStyle}
                 ondblclick={handleStageDoubleClick}
               ></canvas>
@@ -3042,14 +3001,15 @@
 
             {#if isAudioMode}
               <div class="audio-studio">
-                <div class="audio-ambient-glow" class:playing={isPlaying} aria-hidden="true"></div>
+                <div class="audio-ambient-glow" class:playing={isPlaying && isPlayerVisible} aria-hidden="true"></div>
 
                 <div class="audio-hero-row">
-                  <div class="vinyl-disc" class:spinning={isPlaying}>
+                  <div class="vinyl-disc" class:spinning={isPlaying && isPlayerVisible}>
                     {#if session.coverArtUrl && !coverArtFailed}
                       <img
                         src={session.coverArtUrl}
                         alt={session.title}
+                        decoding="async"
                         onerror={() => (coverArtFailed = true)}
                       />
                     {:else}
@@ -4130,7 +4090,7 @@
             >
               <div class="poster-art">
                 {#if item.posterUrl}
-                  <img src={item.posterUrl} alt={item.title} loading="lazy" />
+                  <img src={item.posterUrl} alt={item.title} loading="lazy" decoding="async" />
                 {:else}
                   <div class="poster-fallback" class:music={item.mediaType === 'music'} class:course={item.mediaType === 'course'}>
                     <Icon name={item.mediaType === 'music' ? 'music' : 'film'} size={28} />
@@ -4779,7 +4739,11 @@
       <div class="bgp-section">
         <div class="bgp-sec-head">
           <strong>自定义图片背景</strong>
-          <span>{customBgInfo.installed ? customBgInfo.fileName : '本地图片壁纸'}</span>
+          <span>
+            {customBgInfo.installed
+              ? `${customBgInfo.fileName}${customBgInfo.sizeBytes > 0 ? ` · ${formatFileSize(customBgInfo.sizeBytes)}` : ''}`
+              : '本地图片壁纸'}
+          </span>
         </div>
 
         {#if customBgInfo.installed && customBgInfo.imageUrl}
@@ -4790,7 +4754,7 @@
               aria-label="应用自定义图片背景"
               onclick={() => selectBgTheme('custom_image')}
             >
-              <img class="bgp-custom-preview-img" src={customBgInfo.imageUrl} alt="" />
+              <img class="bgp-custom-preview-img" src={customBgInfo.imageUrl} alt="" decoding="async" />
               {#if playerPrefs.uiBgTheme === 'custom_image'}
                 <span class="bgp-check" aria-hidden="true"><Icon name="check" size={11} /></span>
               {/if}
@@ -4931,6 +4895,7 @@
     z-index: 0;
     overflow: hidden;
     pointer-events: none;
+    contain: strict;
   }
 
   .hub-custom-bg-img {
@@ -4938,13 +4903,12 @@
     height: 100%;
     object-fit: cover;
     display: block;
-    transition: filter 0.16s ease, transform 0.16s ease;
+    will-change: transform;
   }
 
   .hub-custom-bg-scrim {
     position: absolute;
     inset: 0;
-    transition: background-color 0.16s ease;
   }
 
   .media-hub.has-custom-bg-img > :not(.hub-custom-bg-layer):not(.bg-picker-popover) {
@@ -4953,29 +4917,33 @@
   }
 
   .media-hub.has-custom-bg-img > .bg-picker-popover {
-    background: rgba(15, 20, 34, 0.94);
+    background: rgba(13, 18, 32, 0.94);
   }
 
+  /* Limit expensive backdrop-filter passes to top-level structural panes to keep 60fps smooth */
   .media-hub.has-custom-bg-img .hub-header,
-  .media-hub.has-custom-bg-img .study-sidebar,
+  .media-hub.has-custom-bg-img .study-sidebar {
+    backdrop-filter: blur(14px);
+  }
+
   .media-hub.has-custom-bg-img .engine-card,
   .media-hub.has-custom-bg-img .ext-hero,
   .media-hub.has-custom-bg-img .source-form,
   .media-hub.has-custom-bg-img .saved-source-card,
   .media-hub.has-custom-bg-img .browser-box,
   .media-hub.has-custom-bg-img .ext-advanced {
-    backdrop-filter: blur(14px);
+    background: rgba(14, 19, 34, 0.78);
   }
 
   .media-hub.has-custom-bg-img .stage-area:not(.stage-video-active) {
     background: rgba(8, 12, 22, 0.28);
-    backdrop-filter: blur(4px);
     border-color: rgba(255, 255, 255, 0.16);
   }
 
   .media-hub.has-custom-bg-img .stage-topbar,
   .media-hub.has-custom-bg-img .transport-bar {
-    background: rgba(8, 12, 22, 0.54);
+    background: rgba(8, 12, 22, 0.62);
+    backdrop-filter: none;
   }
 
   .media-hub.standalone {
@@ -5168,19 +5136,42 @@
     background: var(--bg-card);
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-lg);
-    backdrop-filter: blur(18px);
+    backdrop-filter: blur(16px);
     display: flex;
     flex-direction: column;
-    gap: 13px;
+    gap: 12px;
     overflow-y: auto;
     overscroll-behavior: contain;
     box-sizing: border-box;
+    transform-origin: top center;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .bg-picker-popover {
+      animation: bgpPopIn 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+  }
+
+  @keyframes bgpPopIn {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.975);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 
   .bgp-section {
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .bgp-section + .bgp-section {
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .bgp-sec-head {
@@ -5802,8 +5793,8 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    min-width: 0;
-    flex: 1;
+    min-width: 140px;
+    flex: 1 1 160px;
   }
 
   .media-title-text {
@@ -5956,20 +5947,23 @@
 
   .vinyl-disc {
     position: relative;
-    width: clamp(108px, 19vh, 146px);
-    height: clamp(108px, 19vh, 146px);
+    width: clamp(104px, 18vh, 142px);
+    height: clamp(104px, 18vh, 142px);
     border-radius: 50%;
     overflow: hidden;
-    border: 3px solid rgba(147, 197, 253, 0.26);
+    border: 2.5px solid rgba(147, 197, 253, 0.28);
     box-shadow:
-      0 14px 36px rgba(0, 0, 0, 0.62),
-      0 0 0 6px rgba(15, 23, 42, 0.65),
+      0 16px 38px rgba(0, 0, 0, 0.56),
+      0 0 0 6px rgba(15, 23, 42, 0.55),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
       inset 0 0 24px rgba(56, 189, 248, 0.14);
     display: grid;
     place-items: center;
     background:
       radial-gradient(circle at 30% 25%, rgba(96, 165, 250, 0.18), transparent 52%),
       radial-gradient(circle at center, #1e293b 0%, #0f172a 42%, #050811 100%);
+    animation: spinVinyl 20s linear infinite;
+    animation-play-state: paused;
   }
 
   .vinyl-grooves {
@@ -6001,7 +5995,7 @@
   }
 
   .vinyl-disc.spinning {
-    animation: spinVinyl 18s linear infinite;
+    animation-play-state: running;
   }
 
   @keyframes spinVinyl {
@@ -6050,21 +6044,21 @@
 
   .eq-pills {
     display: flex;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: wrap;
     justify-content: center;
+    max-width: 100%;
   }
 
   .audio-studio .mini-chip {
-    padding: 4px 11px;
+    padding: 4px 10px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    background: rgba(255, 255, 255, 0.06);
-    color: rgba(226, 232, 240, 0.86);
-    font-size: 11.5px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(15, 23, 42, 0.36);
+    color: rgba(226, 232, 240, 0.88);
+    font-size: 11px;
     font-weight: 500;
-    backdrop-filter: blur(8px);
-    transition: background-color 0.16s, border-color 0.16s, color 0.16s, box-shadow 0.16s;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s, box-shadow 0.15s, transform 0.1s;
   }
 
   .audio-studio .mini-chip:hover:not(.active) {
@@ -6223,16 +6217,23 @@
   .timeline-track {
     position: relative;
     direction: ltr;
-    height: 6px;
+    height: 5px;
     border-radius: 999px;
-    background: rgba(148, 163, 184, 0.22);
+    background: rgba(148, 163, 184, 0.24);
     cursor: pointer;
-    margin-bottom: 10px;
+    margin: 4px 0 11px;
     transition: height 0.14s ease;
   }
 
+  /* Generous invisible vertical hit target so scrubbing is effortless while keeping the bar sleek */
+  .timeline-track::before {
+    content: '';
+    position: absolute;
+    inset: -8px 0;
+  }
+
   .timeline-track:hover {
-    height: 8px;
+    height: 7px;
   }
 
   .timeline-fill {
@@ -6339,6 +6340,14 @@
   .ab-btn:hover {
     background: rgba(255, 255, 255, 0.14);
     border-color: rgba(147, 197, 253, 0.36);
+  }
+
+  .t-btn:active:not(:disabled),
+  .t-btn-xs:active:not(:disabled),
+  .ab-btn:active:not(:disabled),
+  .hud-pill-btn:active:not(:disabled),
+  .hub-tab:active:not(:disabled) {
+    transform: scale(0.96);
   }
 
   .play-btn {
@@ -6488,11 +6497,19 @@
   }
 
   .wb-controls {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 7px 8px;
+  }
+
+  .wb-controls select {
+    width: 100%;
+    height: 30px;
+  }
+
+  .wb-controls .chk-inline {
+    grid-column: 1 / -1;
   }
 
   .wb-btns,
@@ -6612,7 +6629,9 @@
     background: var(--bg-surface-subtle);
     color: var(--text-primary);
     cursor: pointer;
-    transition: background-color 0.14s, border-color 0.14s, transform 0.12s;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
+    transition: background-color 0.14s, border-color 0.14s, box-shadow 0.14s;
   }
 
   .cue-row:hover {
@@ -6621,32 +6640,35 @@
   }
 
   .cue-row.active {
-    border-color: var(--brand-ring);
+    border-color: var(--brand-primary);
     background: var(--brand-soft);
-    box-shadow: inset 3px 0 0 var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-ring);
   }
 
   .cue-time {
     font-size: 10.5px;
     font-weight: 600;
     color: var(--text-muted);
-    padding: 2px 5px;
-    border-radius: 5px;
+    padding: 2px 6px;
+    border-radius: 6px;
     background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
     flex-shrink: 0;
     margin-top: 1px;
   }
 
   .cue-row.active .cue-time {
-    color: var(--brand-text);
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: var(--text-on-brand);
   }
 
   .cue-edit-banner {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 9px;
-    border-radius: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
     background: var(--brand-soft);
     border: 1px solid var(--brand-ring);
     color: var(--brand-text);
@@ -6658,16 +6680,18 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 8px 9px;
+    padding: 9px 10px;
     border-radius: 10px;
     background: var(--bg-surface-subtle);
     border: 1px solid var(--border-subtle);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 96px;
   }
 
   .cue-edit-row.active {
-    border-color: var(--brand-ring);
+    border-color: var(--brand-primary);
     background: var(--brand-soft);
-    box-shadow: inset 3px 0 0 var(--brand-primary);
+    box-shadow: 0 0 0 1px var(--brand-ring);
   }
 
   .cue-edit-top {
@@ -6932,12 +6956,15 @@
     padding: 0;
     text-align: left;
     cursor: pointer;
-    transition: transform 0.15s, border-color 0.15s;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 280px;
+    transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s;
   }
 
   .poster-card:hover {
     transform: translateY(-3px);
     border-color: var(--brand-primary);
+    box-shadow: var(--shadow-md);
   }
 
   .poster-art {
@@ -7818,19 +7845,20 @@
   .audio-lyrics-scroll {
     position: relative;
     z-index: 1;
-    width: min(540px, 94%);
-    flex: 1 1 88px;
-    min-height: 76px;
-    max-height: 156px;
+    width: min(560px, 94%);
+    flex: 1 1 108px;
+    min-height: 84px;
+    max-height: 210px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 12px 14px;
-    border-radius: 14px;
-    background: rgba(15, 23, 42, 0.52);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    backdrop-filter: blur(10px);
+    gap: 5px;
+    padding: 18px 16px;
+    border-radius: 16px;
+    background: rgba(15, 23, 42, 0.44);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 87%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 13%, #000 87%, transparent 100%);
     scrollbar-width: thin;
   }
 
@@ -7840,12 +7868,14 @@
     color: rgba(203, 213, 225, 0.56);
     font-size: 13px;
     text-align: center;
-    padding: 6px 10px;
-    border-radius: 10px;
+    padding: 7px 12px;
+    border-radius: 11px;
     cursor: pointer;
     display: flex;
     flex-direction: column;
     gap: 3px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 48px;
     transition: color 0.18s ease, background-color 0.18s ease, transform 0.18s ease, border-color 0.18s ease;
   }
 
@@ -7991,6 +8021,113 @@
     background: var(--bg-input);
     color: var(--text-primary);
     font-size: 12.5px;
+  }
+
+  /* Themed thin scrollbars & custom range sliders across all Media Hub surfaces */
+  .side-body,
+  .cue-list,
+  .vocab-list,
+  .audio-lyrics-scroll,
+  .bg-picker-popover,
+  .posters-view,
+  .engines-view,
+  .qd-list,
+  .bb-list {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  .side-body::-webkit-scrollbar,
+  .cue-list::-webkit-scrollbar,
+  .vocab-list::-webkit-scrollbar,
+  .audio-lyrics-scroll::-webkit-scrollbar,
+  .bg-picker-popover::-webkit-scrollbar,
+  .posters-view::-webkit-scrollbar,
+  .engines-view::-webkit-scrollbar,
+  .qd-list::-webkit-scrollbar,
+  .bb-list::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .side-body::-webkit-scrollbar-track,
+  .cue-list::-webkit-scrollbar-track,
+  .vocab-list::-webkit-scrollbar-track,
+  .audio-lyrics-scroll::-webkit-scrollbar-track,
+  .bg-picker-popover::-webkit-scrollbar-track,
+  .posters-view::-webkit-scrollbar-track,
+  .engines-view::-webkit-scrollbar-track,
+  .qd-list::-webkit-scrollbar-track,
+  .bb-list::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .side-body::-webkit-scrollbar-thumb,
+  .cue-list::-webkit-scrollbar-thumb,
+  .vocab-list::-webkit-scrollbar-thumb,
+  .audio-lyrics-scroll::-webkit-scrollbar-thumb,
+  .bg-picker-popover::-webkit-scrollbar-thumb,
+  .posters-view::-webkit-scrollbar-thumb,
+  .engines-view::-webkit-scrollbar-thumb,
+  .qd-list::-webkit-scrollbar-thumb,
+  .bb-list::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.34);
+  }
+
+  .side-body::-webkit-scrollbar-thumb:hover,
+  .cue-list::-webkit-scrollbar-thumb:hover,
+  .vocab-list::-webkit-scrollbar-thumb:hover,
+  .audio-lyrics-scroll::-webkit-scrollbar-thumb:hover,
+  .bg-picker-popover::-webkit-scrollbar-thumb:hover,
+  .posters-view::-webkit-scrollbar-thumb:hover,
+  .engines-view::-webkit-scrollbar-thumb:hover,
+  .qd-list::-webkit-scrollbar-thumb:hover,
+  .bb-list::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.56);
+  }
+
+  .media-hub input[type='range'] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.28);
+    outline: none;
+    cursor: pointer;
+  }
+
+  .media-hub input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--brand-primary);
+    border: 2px solid #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.32);
+    transition: transform 0.12s ease;
+  }
+
+  .media-hub input[type='range']::-webkit-slider-thumb:hover {
+    transform: scale(1.14);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .vinyl-disc,
+    .stage-cover-aura-mesh.playing,
+    .audio-ambient-glow.playing {
+      animation: none;
+    }
+    .bgp-skin-card,
+    .poster-card,
+    .lyric-line,
+    .t-btn,
+    .t-btn-xs,
+    .ab-btn,
+    .hud-pill-btn {
+      transition: none;
+    }
   }
 
   @media (max-width: 980px) {

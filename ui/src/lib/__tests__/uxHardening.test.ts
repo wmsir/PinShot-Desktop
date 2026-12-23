@@ -529,5 +529,36 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(mediaHubSrc).toContain('setMediaCustomBackground');
     expect(mediaHubSrc).toContain('hub-custom-bg-layer');
     expect(mediaHubSrc).toContain('broadcastMediaPlayerPrefsUpdated');
+
+    // 6. Security, performance, and visual polish invariants (v1.12.12)
+    expect(mediaHubSrc).toContain('sanitizeMediaPlayerPreferences');
+    expect(mediaHubSrc).toContain('visibilitychange');
+    expect(mediaHubSrc).toContain('{#if !isAudioMode && enhance.enabled}');
+    expect(mediaHubSrc).toContain('content-visibility: auto;');
+    expect(mediaHubSrc).toContain('animation-play-state: paused;');
+    expect(mediaHubSrc).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(mediaHubSrc).not.toContain('box-shadow: inset 3px 0 0 var(--brand-primary)');
+    expect(mediaHubSrc).toContain('decoding="async"');
+
+    const mediaPlayerRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/media_player.rs'),
+      'utf8'
+    );
+    const streamServerRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/media_stream_server.rs'),
+      'utf8'
+    );
+    const extOpenerCap = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/capabilities/external-opener.json'),
+      'utf8'
+    );
+    expect(mediaPlayerRs).toContain('detect_bg_image_format');
+    expect(mediaPlayerRs).toContain('optimize_custom_bg_image');
+    expect(mediaPlayerRs).toContain('urls_share_origin(&config.endpoint, &saved.endpoint)');
+    expect(streamServerRs).toContain('deterministic_art_id');
+    expect(streamServerRs).toContain('CSP_SANDBOX_HDR');
+    expect(streamServerRs).toContain('write_all_timeout');
+    expect(extOpenerCap).toContain('"opener:default"');
+    expect(extOpenerCap).not.toContain('"media-player"');
   });
 });

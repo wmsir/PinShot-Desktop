@@ -2,7 +2,7 @@
 //! Strictly follows PinShot's lightweight installer architecture: zero models bundled in installer;
 //! users detect system `whisper-cli` or install on-demand into `<app_data>/plugins/whisper/`.
 
-use crate::ffmpeg_plugin::compute_file_sha256;
+use crate::ffmpeg_plugin::{compute_file_sha256, compute_file_sha256_cached, is_unc_network_path};
 use crate::native_engine::{MediaError, MediaResult};
 use pinshot_core::{parse_subtitle_text, BilingualSubtitleCue};
 use serde::{Deserialize, Serialize};
@@ -674,7 +674,6 @@ impl WhisperPluginManager {
 
     pub fn get_status(&self) -> WhisperEngineStatus {
         let manifest = self.read_manifest();
-        let detected = detect_system_whisper_candidates();
 
         // Keep `binary_installed` strictly aligned with `resolve_configured_binary()` so the UI
         // never displays "Ready" for an unpinned PATH candidate or a modified/stale SHA-256 hash.
@@ -683,7 +682,7 @@ impl WhisperPluginManager {
         {
             let bin = Path::new(&manifest.binary_path);
             let verified = !manifest.sha256.is_empty()
-                && compute_file_sha256(bin)
+                && compute_file_sha256_cached(bin)
                     .map(|actual| actual.eq_ignore_ascii_case(&manifest.sha256))
                     .unwrap_or(false);
             (
@@ -698,7 +697,7 @@ impl WhisperPluginManager {
         } else if self.plugin_binary_path().is_file() {
             let bin = self.plugin_binary_path();
             let verified = !manifest.sha256.is_empty()
-                && compute_file_sha256(&bin)
+                && compute_file_sha256_cached(&bin)
                     .map(|actual| actual.eq_ignore_ascii_case(&manifest.sha256))
                     .unwrap_or(false);
             (
@@ -708,6 +707,13 @@ impl WhisperPluginManager {
             )
         } else {
             (false, String::new(), "none".to_string())
+        };
+
+        // Avoid walking PATH and spawning `--help` subprocesses on every status query once verified.
+        let detected = if binary_installed {
+            Vec::new()
+        } else {
+            detect_system_whisper_candidates()
         };
 
         let mut models = canonical_whisper_models();
@@ -758,8 +764,7 @@ impl WhisperPluginManager {
         binary_path: &Path,
         source_kind: &str,
     ) -> MediaResult<WhisperEngineStatus> {
-        let raw_str = binary_path.to_string_lossy();
-        if raw_str.starts_with("\\\\") || raw_str.starts_with("//") {
+        if is_unc_network_path(binary_path) {
             return Err(MediaError::Plugin(
                 "出于安全考虑，不允许直接执行网络共享路径上的可执行文件".to_string(),
             ));
@@ -791,6 +796,11 @@ impl WhisperPluginManager {
             )));
         }
         let canonical = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+        if is_unc_network_path(&canonical) {
+            return Err(MediaError::Plugin(
+                "出于安全考虑，不允许直接执行指向网络共享路径的可执行文件".to_string(),
+            ));
+        }
         if !probe_whisper_help(&canonical, Duration::from_secs(5)) {
             return Err(MediaError::Plugin(
                 "所选文件未能通过离线语音组件校验".to_string(),
@@ -915,7 +925,11 @@ impl WhisperPluginManager {
 
         let extract_res: MediaResult<PathBuf> = (|| {
             const MAX_ENTRY_BYTES: u64 = 160 * 1024 * 1024;
+            const MAX_TOTAL_EXTRACTED_BYTES: u64 = 192 * 1024 * 1024;
+            const MAX_EXTRACTED_FILES: usize = 32;
             let mut extracted_exe: Option<PathBuf> = None;
+            let mut total_extracted_bytes: u64 = 0;
+            let mut extracted_files: usize = 0;
 
             for i in 0..archive.len() {
                 let entry = archive
@@ -923,6 +937,12 @@ impl WhisperPluginManager {
                     .map_err(|e| MediaError::Plugin(format!("读取压缩包文件失败: {e}")))?;
                 if entry.is_dir() {
                     continue;
+                }
+                if let Some(mode) = entry.unix_mode() {
+                    if (mode & 0o170000) == 0o120000 {
+                        // Skip Unix symlink entries to prevent link-based traversal
+                        continue;
+                    }
                 }
                 let Some(enclosed) = entry.enclosed_name() else {
                     continue;
@@ -946,6 +966,12 @@ impl WhisperPluginManager {
                 if !is_main_exe && !is_companion_lib {
                     continue;
                 }
+                extracted_files += 1;
+                if extracted_files > MAX_EXTRACTED_FILES {
+                    return Err(MediaError::Plugin(
+                        "压缩包包含过多文件，已中止解压".to_string(),
+                    ));
+                }
                 if entry.size() > MAX_ENTRY_BYTES {
                     return Err(MediaError::Plugin(format!(
                         "压缩包文件 {fname} 体积超出安全限制"
@@ -961,9 +987,19 @@ impl WhisperPluginManager {
                 let mut out_file = fs::File::create(&dst_path).map_err(|e| {
                     MediaError::Plugin(format!("写入引擎文件 {dst_name} 失败: {e}"))
                 })?;
-                std::io::copy(&mut entry.take(MAX_ENTRY_BYTES + 1), &mut out_file).map_err(
-                    |e| MediaError::Plugin(format!("解压引擎文件 {dst_name} 失败: {e}")),
-                )?;
+                let copied = std::io::copy(&mut entry.take(MAX_ENTRY_BYTES + 1), &mut out_file)
+                    .map_err(|e| MediaError::Plugin(format!("解压引擎文件 {dst_name} 失败: {e}")))?;
+                if copied == 0 || copied > MAX_ENTRY_BYTES {
+                    return Err(MediaError::Plugin(format!(
+                        "压缩包文件 {dst_name} 解压体积异常（{copied} 字节），已中止安装"
+                    )));
+                }
+                total_extracted_bytes = total_extracted_bytes.saturating_add(copied);
+                if total_extracted_bytes > MAX_TOTAL_EXTRACTED_BYTES {
+                    return Err(MediaError::Plugin(
+                        "压缩包累计解压体积超出安全上限，已中止安装".to_string(),
+                    ));
+                }
                 #[cfg(unix)]
                 if is_main_exe {
                     use std::os::unix::fs::PermissionsExt;
@@ -1052,19 +1088,19 @@ impl WhisperPluginManager {
                     "本地 Whisper 可执行文件缺少 SHA-256 校验记录，请重新校验绑定".to_string(),
                 ));
             }
-            let actual = compute_file_sha256(&bin)?;
+            let actual = compute_file_sha256_cached(&bin)?;
             if !actual.eq_ignore_ascii_case(&manifest.sha256) {
                 return Err(MediaError::Plugin(
-                    "本地 Whisper 可执行文件 SHA-256 校验与已登记记录不一致，请重新校验绑定".to_string(),
+                    "离线语音组件校验与已登记记录不一致，请重新启用".to_string(),
                 ));
             }
             Some(bin)
         } else if self.plugin_binary_path().is_file() && !manifest.sha256.is_empty() {
             let bin = self.plugin_binary_path();
-            let actual = compute_file_sha256(&bin)?;
+            let actual = compute_file_sha256_cached(&bin)?;
             if !actual.eq_ignore_ascii_case(&manifest.sha256) {
                 return Err(MediaError::Plugin(
-                    "插件版 Whisper 可执行文件 SHA-256 校验失败，请重新绑定".to_string(),
+                    "离线语音组件校验未通过，请重新安装或启用".to_string(),
                 ));
             }
             Some(bin)

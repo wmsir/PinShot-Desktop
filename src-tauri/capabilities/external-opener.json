@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "external-opener",
+  "description": "Least-privilege external URL and folder reveal capability restricted strictly to windows with user-initiated links.",
+  "windows": [
+    "main",
+    "paywall",
+    "ocr-result"
+  ],
+  "permissions": [
+    "opener:default"
+  ]
+}

@@ -244,7 +244,7 @@
               <div class="mps-custom-bg-row">
                 <div class="mps-custom-bg-lead">
                   {#if customBgInfo.installed && customBgInfo.imageUrl}
-                    <img class="mps-custom-bg-thumb" src={customBgInfo.imageUrl} alt="" />
+                    <img class="mps-custom-bg-thumb" src={customBgInfo.imageUrl} alt="" decoding="async" />
                   {:else}
                     <span class="mps-custom-bg-placeholder" aria-hidden="true">
                       <Icon name="image" size={16} />
@@ -873,6 +873,25 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  .mps-body::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  .mps-body::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .mps-body::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: var(--border-strong);
+  }
+
+  .mps-body::-webkit-scrollbar-thumb:hover {
+    background: var(--text-muted);
   }
 
   .mps-grid {
@@ -946,13 +965,22 @@
   }
 
   .mps-eq-stage {
+    position: relative;
     display: grid;
     grid-template-columns: repeat(10, minmax(38px, 1fr));
     gap: 6px;
-    padding: 14px 10px;
+    padding: 16px 12px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-subtle);
-    background: var(--bg-surface-subtle);
+    background:
+      linear-gradient(
+        to bottom,
+        transparent calc(50% - 0.5px),
+        var(--border-subtle) calc(50% - 0.5px),
+        var(--border-subtle) calc(50% + 0.5px),
+        transparent calc(50% + 0.5px)
+      ),
+      var(--bg-surface-subtle);
     overflow-x: auto;
   }
 
@@ -1269,6 +1297,14 @@
     .mps-foot {
       padding-left: 14px;
       padding-right: 14px;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mps-modal {
+      animation: none;
+    }
+    .mps-theme-card {
+      transition: none;
     }
   }
 </style>
