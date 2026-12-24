@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import { formatShortcutForDisplay, keyboardEventToShortcut } from '../lib/hotkeyRecorder';
   import { suspendGlobalHotkeys } from '../lib/api';
   import { SUPPORTED_LOCALES, localeStore, setLocale, type LocaleCode } from '../lib/i18n';
   import type { LegalDocTab } from '../lib/legalDocs';
   import { formatUpdateSummary } from '../lib/studioHelpers';
+  import { preferredScrollBehavior } from '../lib/uiUtils';
   import {
     APP_DISPLAY_NAME,
     APP_IDENTIFIER,
@@ -578,7 +580,15 @@
     if (captured) {
       e.preventDefault();
       editingShortcutDraft = captured;
-      recordingKeyHint = `已录入：${formatShortcutForDisplay(captured)}（按 Enter 或点击保存生效）`;
+      const dup = settings.hotkeys.find(
+        (hk) =>
+          hk.action !== action &&
+          hk.enabled &&
+          hk.shortcut.trim().toLowerCase() === captured.trim().toLowerCase()
+      );
+      recordingKeyHint = dup
+        ? `已录入：${formatShortcutForDisplay(captured)}（注意：与「${dup.label}」冲突，请更换或先修改原快捷键）`
+        : `已录入：${formatShortcutForDisplay(captured)}（按 Enter 或点击保存生效）`;
     }
   }
 
@@ -652,9 +662,49 @@
 
   const OCR_MODES: Array<{ id: OcrEngineMode; label: string }> = [
     { id: 'auto', label: '自动优先' },
-    { id: 'ppocr_v5', label: 'PP-OCRv5 高精度' },
+    { id: 'ppocr_v5', label: '高精度离线版' },
     { id: 'native', label: '系统原生 0-MB' },
   ];
+
+  let armedDangerAction = $state<string | null>(null);
+  let armedDangerTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function triggerArmedDanger(id: string, action: () => void): void {
+    if (armedDangerAction !== id) {
+      armedDangerAction = id;
+      if (armedDangerTimer) clearTimeout(armedDangerTimer);
+      armedDangerTimer = setTimeout(() => {
+        armedDangerAction = null;
+        armedDangerTimer = null;
+      }, 4000);
+      return;
+    }
+    armedDangerAction = null;
+    if (armedDangerTimer) {
+      clearTimeout(armedDangerTimer);
+      armedDangerTimer = null;
+    }
+    action();
+  }
+
+  onDestroy(() => {
+    if (armedDangerTimer) clearTimeout(armedDangerTimer);
+  });
+
+  const storageDirty = $derived(
+    JSON.stringify(storageDraft) !==
+      JSON.stringify(settings.storageLocations ?? createDefaultStorageLocationsConfig())
+  );
+  const uploadDirty = $derived(
+    Boolean(uploadSecretInput.trim()) ||
+      JSON.stringify(uploadDraft) !==
+        JSON.stringify(settings.imageUpload ?? createDefaultImageUploadConfig())
+  );
+  const translationDirty = $derived(
+    Boolean(translationSecretInput.trim()) ||
+      JSON.stringify(translationDraft) !==
+        JSON.stringify(settings.translationConfig ?? createDefaultTranslationConfig())
+  );
 
   const SPLIT_DOCK_EDGES: Array<{ id: SplitDockEdge; label: string }> = [
     { id: 'left', label: '屏幕左侧' },
@@ -733,7 +783,7 @@
 
   function scrollToSettingsSection(id: string): void {
     const el = document.getElementById(id);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    el?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
   }
 </script>
 
@@ -1372,6 +1422,9 @@
     </div>
 
     <div class="storage-footer-row">
+      {#if storageDirty}
+        <span class="dirty-pill">有未保存更改</span>
+      {/if}
       <label class="toggle-item">
         <input
           type="checkbox"
@@ -1567,7 +1620,7 @@
     </div>
   </section>
 
-  <!-- Dual-Engine Offline OCR (Stage 1 Enhanced Native + Stage 2 On-Demand PaddleOCR PP-OCRv5) -->
+  <!-- Dual-Engine Offline OCR (Stage 1 Enhanced Native + Stage 2 On-Demand High-Precision Pack) -->
   <section class="card block">
     <div class="setting-row">
       <div>
@@ -1578,12 +1631,12 @@
           </h3>
           <span class={ocrEngineStatus.ppocrInstalled ? 'badge-free' : 'tag-optional'}>
             {ocrEngineStatus.ppocrInstalled
-              ? `PP-OCRv5 已就绪 · ${formatFileSize(ocrEngineStatus.ppocrDiskBytes)}`
+              ? `高精度离线包已就绪 · ${formatFileSize(ocrEngineStatus.ppocrDiskBytes)}`
               : '系统原生增强版（0-MB）'}
           </span>
         </div>
         <p>
-          支持 0-MB 系统原生增强引擎（加边防裁切、小图锐化放大、深色代码反色、中文去空格），以及按需下载的 PaddleOCR PP-OCRv5 高精度神经网络引擎。
+          支持 0-MB 系统原生增强识字（加边防裁切、小图锐化放大、深色代码反色、中文去空格），以及按需一键安装的高精度离线识字扩展包。
         </p>
       </div>
     </div>
@@ -1591,7 +1644,7 @@
     <div class="setting-row">
       <div>
         <strong>默认识别引擎策略</strong>
-        <p>推荐「自动优先」：已安装 PP-OCRv5 时自动启用高精度模型，未安装或异常时无缝回退至系统原生增强引擎</p>
+        <p>推荐「自动优先」：已安装高精度离线扩展包时自动启用，未安装或异常时无缝回退至系统原生增强引擎</p>
       </div>
       <div class="seg" role="tablist" aria-label="选择默认离线 OCR 引擎模式">
         {#each OCR_MODES as mode (mode.id)}
@@ -1646,8 +1699,8 @@
     {#if ocrEngineStatus.ppocrInstalled}
       <div class="plugin-installed">
         <div class="mono plugin-meta">
-          <div>高精度引擎：PaddleOCR PP-OCRv5 Mobile · 版本 {ocrEngineStatus.ppocrVersion || 'ppocrv5'} · 占用 {formatFileSize(ocrEngineStatus.ppocrDiskBytes)}</div>
-          <div>模型目录：{ocrEngineStatus.ppocrModelDir}</div>
+          <div>高精度离线识字扩展包 · 版本 {ocrEngineStatus.ppocrVersion || 'v5'} · 占用 {formatFileSize(ocrEngineStatus.ppocrDiskBytes)}</div>
+          <div>本地存储目录：{ocrEngineStatus.ppocrModelDir}</div>
           <div>覆盖能力：中英日韩混排 · 深色代码 · 多栏表格 · 180° 文本方向自动校正 · 全程断网可用</div>
         </div>
         <div class="ocr-action-row">
@@ -1656,7 +1709,7 @@
               type="button"
               class="btn btn-sm btn-secondary btn-icon-row"
               disabled={downloadingPpocr}
-              aria-label="重新导入本地 PP-OCRv5 离线引擎包"
+              aria-label="重新导入本地高精度离线识字扩展包"
               onclick={onImportPpocrZip}
             >
               <Icon name="folder" size={14} />
@@ -1668,11 +1721,13 @@
               type="button"
               class="btn btn-sm btn-danger btn-icon-row"
               disabled={downloadingPpocr}
-              aria-label="卸载 PP-OCRv5 高精度离线引擎释放磁盘空间"
-              onclick={onUninstallPpocr}
+              aria-label={armedDangerAction === 'uninstall_ppocr'
+                ? '再次点击确认卸载高精度离线识字扩展包'
+                : '卸载高精度离线识字扩展包释放磁盘空间'}
+              onclick={() => triggerArmedDanger('uninstall_ppocr', onUninstallPpocr)}
             >
               <Icon name="trash" size={14} />
-              <span>卸载释放空间</span>
+              <span>{armedDangerAction === 'uninstall_ppocr' ? '确认卸载？' : '卸载释放空间'}</span>
             </button>
           {/if}
         </div>
@@ -1680,9 +1735,9 @@
     {:else}
       <div class="ocr-install-box">
         <div class="ocr-install-copy">
-          <strong>可选升级：PaddleOCR PP-OCRv5 高精度离线引擎（约 {ocrEngineStatus.ppocrPackSizeLabel}）</strong>
+          <strong>可选升级：高精度离线识字扩展包（约 {ocrEngineStatus.ppocrPackSizeLabel}）</strong>
           <p>
-            不增加安装包体积；按需一键从官方高速镜像下载并完成 SHA-256 指纹核验，安装后所有截图识字、历史全文索引与智能脱敏均自动获得 98%+ 高精度识别率。
+            不增加安装包体积；按需一键从官方高速镜像下载并完成完整性校验，安装后所有截图识字、历史全文索引与智能脱敏均自动获得 98%+ 高精度识别率。
           </p>
           {#if downloadingPpocr && ocrDownloadProgress}
             <div class="ocr-progress-wrap">
@@ -1704,11 +1759,11 @@
               type="button"
               class="btn btn-primary btn-icon-row"
               disabled={downloadingPpocr}
-              aria-label="一键在线下载并安装 PaddleOCR PP-OCRv5 离线引擎"
+              aria-label="一键在线下载并安装高精度离线识字扩展包"
               onclick={onDownloadPpocr}
             >
               <Icon name={downloadingPpocr ? 'loader' : 'download'} size={14} />
-              <span>{downloadingPpocr ? '正在下载安装…' : `一键安装 PP-OCRv5 (${ocrEngineStatus.ppocrPackSizeLabel})`}</span>
+              <span>{downloadingPpocr ? '正在下载安装…' : `一键安装高精度识字包 (${ocrEngineStatus.ppocrPackSizeLabel})`}</span>
             </button>
           {/if}
           {#if onImportPpocrZip}
@@ -1716,7 +1771,7 @@
               type="button"
               class="btn btn-secondary btn-icon-row"
               disabled={downloadingPpocr}
-              aria-label="从本地 ZIP 压缩包离线导入 PP-OCRv5 引擎"
+              aria-label="从本地 ZIP 压缩包离线导入高精度识字扩展包"
               onclick={onImportPpocrZip}
             >
               <Icon name="folder" size={14} />
@@ -1970,10 +2025,12 @@
                 type="button"
                 class="btn btn-sm btn-danger"
                 disabled={savingUploadConfig}
-                aria-label="清除已保存的云盘或 NAS 密钥"
-                onclick={() => handleSaveUpload(true)}
+                aria-label={armedDangerAction === 'clear_upload_secret'
+                  ? '再次点击确认清除已保存的云盘或 NAS 密钥'
+                  : '清除已保存的云盘或 NAS 密钥'}
+                onclick={() => triggerArmedDanger('clear_upload_secret', () => void handleSaveUpload(true))}
               >
-                清除密钥
+                {armedDangerAction === 'clear_upload_secret' ? '确认清除？' : '清除密钥'}
               </button>
             {/if}
           </div>
@@ -2082,6 +2139,9 @@
       </div>
 
       <div class="upload-actions">
+        {#if uploadDirty}
+          <span class="dirty-pill">有未保存更改</span>
+        {/if}
         {#if onSaveUploadConfig}
           <button
             type="button"
@@ -2265,10 +2325,13 @@
                 type="button"
                 class="btn btn-sm btn-danger"
                 disabled={savingTranslationConfig}
-                aria-label="从系统凭据库清除已保存的翻译 API Key"
-                onclick={() => handleSaveTranslation(true)}
+                aria-label={armedDangerAction === 'clear_translation_secret'
+                  ? '再次点击确认清除已保存的翻译 API Key'
+                  : '从系统凭据库清除已保存的翻译 API Key'}
+                onclick={() =>
+                  triggerArmedDanger('clear_translation_secret', () => void handleSaveTranslation(true))}
               >
-                清除密钥
+                {armedDangerAction === 'clear_translation_secret' ? '确认清除？' : '清除密钥'}
               </button>
             {/if}
           </div>
@@ -2276,6 +2339,9 @@
       </div>
 
       <div class="upload-actions">
+        {#if translationDirty}
+          <span class="dirty-pill">有未保存更改</span>
+        {/if}
         {#if onSaveTranslationConfig}
           <button
             type="button"
@@ -2363,7 +2429,7 @@
     <div class="setting-row">
       <div>
         <strong>视频硬件编码器</strong>
-        <p>Windows Media Foundation / macOS VideoToolbox 零 FFmpeg 原生直出</p>
+        <p>系统原生硬件加速直出，免装扩展即可流畅录制高清 MP4</p>
       </div>
       <div class="seg">
         {#each CODECS as c}
@@ -2602,10 +2668,16 @@
           <button
             type="button"
             class="btn btn-danger"
-            aria-label="卸载全格式影音扩展包释放空间"
-            onclick={onUninstallFfmpeg}
+            aria-label={armedDangerAction === 'uninstall_ffmpeg'
+              ? '再次点击确认卸载或停用全格式影音扩展包'
+              : '卸载全格式影音扩展包释放空间'}
+            onclick={() => triggerArmedDanger('uninstall_ffmpeg', onUninstallFfmpeg)}
           >
-            {ffmpegStatus.sourceKind === 'system' ? '停用扩展' : '卸载释放空间'}
+            {armedDangerAction === 'uninstall_ffmpeg'
+              ? '确认卸载？'
+              : ffmpegStatus.sourceKind === 'system'
+                ? '停用扩展'
+                : '卸载释放空间'}
           </button>
         {/if}
       </div>
@@ -2746,11 +2818,15 @@
       </div>
       <button
         type="button"
-        class="btn btn-sm btn-secondary"
-        aria-label="恢复全部默认快捷键"
-        onclick={onResetHotkeys}
+        class="btn btn-sm"
+        class:btn-danger={armedDangerAction === 'reset_hotkeys'}
+        class:btn-secondary={armedDangerAction !== 'reset_hotkeys'}
+        aria-label={armedDangerAction === 'reset_hotkeys'
+          ? '再次点击确认恢复全部默认快捷键'
+          : '恢复全部默认快捷键'}
+        onclick={() => triggerArmedDanger('reset_hotkeys', onResetHotkeys)}
       >
-        恢复默认
+        {armedDangerAction === 'reset_hotkeys' ? '确认恢复默认？' : '恢复默认'}
       </button>
     </div>
 
@@ -3185,10 +3261,23 @@
 
   .seg {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     padding: 2px;
     border-radius: 7px;
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
+  }
+
+  .dirty-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 99px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
   }
 
   .seg-btn {

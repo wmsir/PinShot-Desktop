@@ -20,7 +20,7 @@ use pinshot_platform::{
     release_split_dock_work_area, render_text_card_rgba, restore_fitted_external_window,
     select_display_for_cursor, ClipboardPayload, RgbaFrame,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
@@ -49,10 +49,14 @@ fn resolve_target_display(preferred_id: Option<u32>) -> DisplayTargetInfo {
 fn persist_split_dock_config(app: &AppHandle, state: &AppState, cfg: SplitDockConfig) {
     let updated = state.settings.lock().ok().map(|mut settings| {
         settings.split_dock_config = cfg;
-        state.persist_settings(&settings);
         settings.clone()
     });
     if let Some(s) = updated {
+        let app_bg = app.clone();
+        let snap = s.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_bg.state::<AppState>().persist_settings(&snap);
+        });
         let _ = app.emit("settings-updated", &s);
     }
 }
@@ -348,7 +352,7 @@ fn load_image_slot_from_source(
             }
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
-                .unwrap_or_else(|| PathBuf::from(&hist.file_path));
+                .ok_or_else(|| "历史截图文件已移动或超出受管目录".to_string())?;
             let frame = decode_image_file(&resolved)
                 .map_err(|e| format!("读取历史截图失败: {e}"))?;
             let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
@@ -375,7 +379,10 @@ fn load_image_slot_from_source(
                     .cloned()
                     .ok_or_else(|| "未找到目标剪贴板条目".to_string())?;
                 if let Some(ref img_path) = entry.image_path {
-                    let frame = decode_image_file(Path::new(img_path))
+                    let resolved = state
+                        .resolve_existing_clipboard_image_path(img_path)
+                        .ok_or_else(|| "剪贴板图片文件已移动或超出受管目录".to_string())?;
+                    let frame = decode_image_file(&resolved)
                         .map_err(|e| format!("读取剪贴板图片失败: {e}"))?;
                     let (fid, w, h) = store_frame_pinned(state, frame, "cmp")?;
                     return Ok(CompareImageSlot {
@@ -774,7 +781,7 @@ pub async fn add_item_to_split_dock(
             }
             let resolved = state
                 .resolve_existing_media_path(&hist.file_path, hist.kind)
-                .unwrap_or_else(|| PathBuf::from(&hist.file_path));
+                .ok_or_else(|| "历史截图文件已移动或超出受管目录".to_string())?;
             let frame = tauri::async_runtime::spawn_blocking(move || {
                 decode_image_file(&resolved)
                     .map_err(|e| format!("读取历史截图失败: {e}"))
@@ -800,8 +807,11 @@ pub async fn add_item_to_split_dock(
                     .cloned()
                     .ok_or_else(|| "未找到目标剪贴板条目".to_string())?;
                 if let Some(img_path) = entry.image_path.clone() {
+                    let resolved = state
+                        .resolve_existing_clipboard_image_path(&img_path)
+                        .ok_or_else(|| "剪贴板图片文件已移动或超出受管目录".to_string())?;
                     let frame = tauri::async_runtime::spawn_blocking(move || {
-                        decode_image_file(Path::new(&img_path))
+                        decode_image_file(&resolved)
                             .map_err(|e| format!("读取剪贴板图片失败: {e}"))
                     })
                     .await

@@ -95,6 +95,7 @@
 
   onMount(() => {
     let disposed = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
@@ -113,12 +114,13 @@
     };
 
     const refresh = async (): Promise<void> => {
-      if (disposed) return;
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const next = await getRecordingState();
         if (disposed) return;
         stateData = next;
-        if (next.errorMessage) errorTip = next.errorMessage;
+        if (next.errorMessage) showErrorTip(next.errorMessage);
         if (next.status === 'idle') {
           stopPolling();
         } else {
@@ -126,10 +128,17 @@
         }
       } catch {
         // Ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     };
 
     void (async () => {
+      void listDisplays()
+        .then((list) => {
+          if (!disposed) displays = list;
+        })
+        .catch(() => {});
       await refresh();
       if (disposed) return;
       void getCameraBubbleConfig()
@@ -191,6 +200,10 @@
     return () => {
       disposed = true;
       stopPolling();
+      if (errorTipTimer) {
+        clearTimeout(errorTipTimer);
+        errorTipTimer = null;
+      }
       if (markerFlashTimer) {
         clearTimeout(markerFlashTimer);
         markerFlashTimer = null;
@@ -198,6 +211,35 @@
       for (const fn of unlisteners) fn();
     };
   });
+
+  let errorTipTimer: ReturnType<typeof setTimeout> | null = null;
+  function showErrorTip(msg: string): void {
+    errorTip = msg;
+    if (errorTipTimer) clearTimeout(errorTipTimer);
+    if (!msg) return;
+    errorTipTimer = setTimeout(() => {
+      errorTip = '';
+      errorTipTimer = null;
+    }, 3800);
+  }
+
+  function handleWindowKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229 || busy) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void handleCancel();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      void handleStop();
+    } else if (
+      e.key === ' ' &&
+      stateData.status !== 'countdown' &&
+      stateData.status !== 'preparing'
+    ) {
+      e.preventDefault();
+      void togglePause();
+    }
+  }
 
   async function toggleMicMute(): Promise<void> {
     if (busy || !stateData.config.recordMicrophone) return;
@@ -209,18 +251,18 @@
         muted: nextMuted,
       };
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     }
   }
 
   async function togglePause(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       stateData = await pauseOrResumeRecording(!isPaused);
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -229,11 +271,11 @@
   async function handleStop(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       await stopScreenRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -252,7 +294,7 @@
         teleprompterVisible = true;
       }
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     }
   }
 
@@ -260,7 +302,7 @@
     try {
       await hideRecorderBar();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     }
   }
 
@@ -279,7 +321,7 @@
         markerCount: (stateData.markerCount ?? 0) + 1,
       };
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     }
   }
 
@@ -293,18 +335,18 @@
         cameraVisible = true;
       }
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     }
   }
 
   async function handleRestart(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       stateData = await restartScreenRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
@@ -313,18 +355,18 @@
   async function handleCancel(): Promise<void> {
     if (busy) return;
     busy = true;
-    errorTip = '';
+    showErrorTip('');
     try {
       await cancelScreenRecording();
     } catch (err) {
-      errorTip = String(err);
+      showErrorTip(String(err));
     } finally {
       busy = false;
     }
   }
 </script>
 
-<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+<svelte:window oncontextmenu={(e) => e.preventDefault()} onkeydown={handleWindowKeyDown} />
 
 <div class="hud-root" role="region" aria-label="录屏控制悬浮条">
   <div class="pill" title="按 Ctrl+Shift+R / Alt+Shift+R 可随时停止录屏">
@@ -405,6 +447,7 @@
     <button
       type="button"
       class="hud-btn"
+      class:active-pill={teleprompterVisible}
       title="呼出/隐藏录屏隐形提词器（仅自己可见，不录进视频，快捷键 Ctrl+Shift+P）"
       aria-label="切换录屏隐形提词器"
       onclick={() => void toggleTeleprompter()}
@@ -520,14 +563,20 @@
     min-height: 56px;
     display: flex;
     align-items: center;
-    justify-content: center;
-    gap: 8px;
-    padding: 0 12px;
+    justify-content: flex-start;
+    gap: 7px;
+    padding: 0 10px;
     border-radius: 0;
     background: linear-gradient(180deg, var(--hud-surface-elevated) 0%, var(--hud-surface) 100%);
     border: 1px solid var(--hud-border);
     box-sizing: border-box;
     white-space: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .pill::-webkit-scrollbar {
+    display: none;
   }
 
   .drag-handle {
@@ -578,7 +627,11 @@
     background: rgba(255, 255, 255, 0.12);
     color: #e2e8f0;
     white-space: nowrap;
-    flex-shrink: 0;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 148px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .audio-group {

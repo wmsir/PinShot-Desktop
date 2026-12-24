@@ -34,6 +34,7 @@
 
   onMount(() => {
     let disposed = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
@@ -52,7 +53,8 @@
     };
 
     const refresh = async (): Promise<void> => {
-      if (disposed) return;
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const next = await getGifRecordingState();
         if (disposed) return;
@@ -71,6 +73,8 @@
         }
       } catch {
         // Ignore poll error
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -164,9 +168,19 @@
       busy = false;
     }
   }
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229 || busy) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void handleCancel();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      void handleStop();
+    }
+  }
 </script>
 
-<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+<svelte:window oncontextmenu={(e) => e.preventDefault()} onkeydown={handleKeyDown} />
 
 <div class="hud-root" role="region" aria-label="区域 GIF 录制控制条">
   <div class="pill">

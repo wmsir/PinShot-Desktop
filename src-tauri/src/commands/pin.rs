@@ -175,6 +175,13 @@ pub fn create_and_open_pin(
         card_text,
     };
 
+    // Guarantee the backing frame stays pinned against ephemeral eviction for every pin creator
+    // (including photo editor, OCR, and history pins).
+    if !meta.frame_id.is_empty() {
+        if let Ok(mut store) = state.frames.lock() {
+            store.mark_pinned(&meta.frame_id);
+        }
+    }
     // Register metadata BEFORE opening the WebView so the newly mounted pin window never races
     // `get_pin_meta`, and roll back both metadata and pinned frame if window creation fails.
     if let Ok(mut pins) = state.pins.lock() {
@@ -743,7 +750,11 @@ pub async fn re_annotate_pin(
         .map_err(|_| "frames lock poisoned".to_string())?
         .get(&meta.frame_id)
         .ok_or_else(|| "贴图源图像已释放".to_string())?;
-    let transformed = apply_pin_frame_transform(&frame, &meta)?;
+    let transformed = tauri::async_runtime::spawn_blocking(move || {
+        apply_pin_frame_transform(&frame, &meta)
+    })
+    .await
+    .map_err(|e| format!("处理贴图变换线程异常: {e}"))??;
 
     open_frame_in_reannotate_overlay_async(&app, &state, transformed, "reannotate", Some(pin_id))
         .await

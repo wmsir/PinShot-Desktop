@@ -2655,17 +2655,30 @@ mod macos_impl {
                     src_ms,
                     &mut composite_buf,
                 );
-                let rc = unsafe {
-                    pinshot_macos_recorder_append_rgba(
-                        handle,
-                        composite_buf.as_ptr(),
-                        out_w,
-                        out_h,
-                        out_ms as i64,
-                        err_buf.as_mut_ptr(),
-                        err_buf.len(),
-                    )
-                };
+                // Retry briefly when AVAssetWriter's video input signals temporary backpressure (`rc == 1`)
+                // during faster-than-realtime offline Studio export so no composited frames are dropped.
+                let mut rc = 1i32;
+                let append_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while rc == 1 {
+                    rc = unsafe {
+                        pinshot_macos_recorder_append_rgba(
+                            handle,
+                            composite_buf.as_ptr(),
+                            out_w,
+                            out_h,
+                            out_ms as i64,
+                            err_buf.as_mut_ptr(),
+                            err_buf.len(),
+                        )
+                    };
+                    if rc == 1 {
+                        if std::time::Instant::now() >= append_deadline {
+                            rc = -1;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
                 if rc < 0 {
                     unsafe { pinshot_macos_recorder_cancel(handle) };
                     let _ = fs::remove_file(&video_dest);

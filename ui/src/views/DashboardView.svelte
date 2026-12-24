@@ -160,6 +160,7 @@
   } from '../lib/colorUtils';
   import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
   import { playShutterClick } from '../lib/shutterSound';
+  import { preferredScrollBehavior } from '../lib/uiUtils';
   import {
     canRepeatLastCapture,
     formatLastCaptureBadge,
@@ -371,6 +372,44 @@
   let refreshingLease = $state(false);
   let toastMessage = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let clearSwatchesArmed = $state(false);
+  let clearSwatchesTimer: ReturnType<typeof setTimeout> | null = null;
+  let clearShelfArmed = $state(false);
+  let clearShelfTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function disarmClearSwatches(): void {
+    clearSwatchesArmed = false;
+    if (clearSwatchesTimer) {
+      clearTimeout(clearSwatchesTimer);
+      clearSwatchesTimer = null;
+    }
+  }
+
+  function armClearSwatches(): void {
+    clearSwatchesArmed = true;
+    if (clearSwatchesTimer) clearTimeout(clearSwatchesTimer);
+    clearSwatchesTimer = setTimeout(() => {
+      clearSwatchesArmed = false;
+      clearSwatchesTimer = null;
+    }, 4000);
+  }
+
+  function disarmClearShelf(): void {
+    clearShelfArmed = false;
+    if (clearShelfTimer) {
+      clearTimeout(clearShelfTimer);
+      clearShelfTimer = null;
+    }
+  }
+
+  function armClearShelf(): void {
+    clearShelfArmed = true;
+    if (clearShelfTimer) clearTimeout(clearShelfTimer);
+    clearShelfTimer = setTimeout(() => {
+      clearShelfArmed = false;
+      clearShelfTimer = null;
+    }, 4000);
+  }
 
   const hasSavedRegion = $derived(canRepeatLastCapture(settings.lastCaptureRegion));
   const lastRegionBadge = $derived(formatLastCaptureBadge(settings.lastCaptureRegion));
@@ -915,6 +954,8 @@
       disposed = true;
       for (const fn of unlisteners) fn();
       if (toastTimer) clearTimeout(toastTimer);
+      if (clearSwatchesTimer) clearTimeout(clearSwatchesTimer);
+      if (clearShelfTimer) clearTimeout(clearShelfTimer);
       if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
       if (startupUpdateRetryTimer) clearTimeout(startupUpdateRetryTimer);
     };
@@ -1549,7 +1590,9 @@
     startupUpdateNotice = null;
     activeTab = 'settings';
     requestAnimationFrame(() => {
-      document.getElementById('sec-about')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      document
+        .getElementById('sec-about')
+        ?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
     });
   }
 
@@ -1684,7 +1727,7 @@
     };
     try {
       ocrEngineStatus = await downloadPpocrEngine();
-      notify('PaddleOCR PP-OCRv5 高精度离线引擎已安装完成');
+      notify('高精度离线识字扩展包已安装完成');
     } catch (err) {
       notify(`下载安装失败：${errText(err)}`);
     } finally {
@@ -1696,11 +1739,11 @@
   async function handleImportPpocrZip(): Promise<void> {
     if (downloadingPpocr) return;
     try {
-      const zipPath = await pickLocalZipPath('选择 PP-OCRv5 高精度离线引擎压缩包 (.zip)');
+      const zipPath = await pickLocalZipPath('选择高精度离线识字扩展包 (.zip)');
       if (!zipPath) return;
       downloadingPpocr = true;
       ocrEngineStatus = await installPpocrEngineFromZip(zipPath);
-      notify('已成功导入本地 PaddleOCR PP-OCRv5 高精度离线引擎');
+      notify('已成功导入本地高精度离线识字扩展包');
     } catch (err) {
       notify(`导入失败：${errText(err)}`);
     } finally {
@@ -1712,7 +1755,7 @@
     try {
       ocrEngineStatus = await uninstallPpocrEngine();
       settings = await getAppSettings();
-      notify('已卸载 PP-OCRv5 高精度引擎并释放磁盘空间');
+      notify('已卸载高精度离线识字扩展包并释放磁盘空间');
     } catch (err) {
       notify(`卸载失败：${errText(err)}`);
     }
@@ -2733,7 +2776,13 @@
               }
             }}
             onclick={handlePickLocalImage}
-            onkeydown={(e) => e.key === 'Enter' && handlePickLocalImage()}
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                void handlePickLocalImage();
+              }
+            }}
           >
             <span class="drop-icon-tile">
               <Icon name="upload" size={15} />
@@ -2970,16 +3019,23 @@
                 </button>
                 <button
                   type="button"
-                  class="btn btn-sm btn-secondary"
-                  aria-label="清空全部色板记录"
+                  class="btn btn-sm"
+                  class:btn-danger={clearSwatchesArmed}
+                  class:btn-secondary={!clearSwatchesArmed}
+                  aria-label={clearSwatchesArmed ? '再次点击确认清空全部色板记录' : '清空全部色板记录'}
                   onclick={async () => {
+                    if (!clearSwatchesArmed) {
+                      armClearSwatches();
+                      return;
+                    }
+                    disarmClearSwatches();
                     await clearColorSwatches();
                     swatches = [];
                     selectedSwatchId = null;
                     notify('色板已清空');
                   }}
                 >
-                  清空
+                  {clearSwatchesArmed ? '确认清空？' : '清空'}
                 </button>
               {/if}
             </div>
@@ -3775,13 +3831,18 @@
           type="button"
           class="btn btn-sm btn-danger"
           disabled={stagingShelf.length === 0}
-          aria-label="清空跨模块中转暂存篮"
+          aria-label={clearShelfArmed ? '再次点击确认清空跨模块中转暂存篮' : '清空跨模块中转暂存篮'}
           onclick={async () => {
+            if (!clearShelfArmed) {
+              armClearShelf();
+              return;
+            }
+            disarmClearShelf();
             stagingShelf = await clearStagingShelf();
             notify('已清空跨模块中转暂存篮');
           }}
         >
-          清空
+          {clearShelfArmed ? '确认清空？' : '清空'}
         </button>
         <button
           type="button"
@@ -3803,14 +3864,20 @@
         {#each stagingShelf as it (it.id)}
           <div class="shelf-card">
             {#if it.frameId}
-              <img src={thumbUrl(it.frameId)} alt={it.title} class="shelf-thumb" />
+              <img
+                src={thumbUrl(it.frameId)}
+                alt={it.title}
+                class="shelf-thumb"
+                loading="lazy"
+                decoding="async"
+              />
             {:else}
               <div class="shelf-icon">
                 <Icon name={it.kind === 'video' ? 'video' : 'clipboard'} size={15} />
               </div>
             {/if}
             <div class="shelf-meta">
-              <div class="shelf-title" title={it.title}>{it.title}</div>
+              <div class="shelf-title" data-i18n-skip title={it.title}>{it.title}</div>
               <div class="shelf-kind mono">{it.kind}</div>
             </div>
             <button
@@ -3832,7 +3899,7 @@
 
 {#if startupUpdateNotice}
   <aside
-    class="ps-update-toast hud-glass"
+    class="ps-update-toast card"
     role="status"
     aria-live="polite"
     aria-label="瞬贴 PinShot 新版本更新提示"
@@ -3916,6 +3983,7 @@
         await startScreenRecording(cfg);
       } catch (err) {
         notify(errText(err));
+        throw err;
       }
     }}
     onStartRegionSelect={async (dispId?: number) => {
@@ -3923,6 +3991,7 @@
         await startCapture('record_region', dispId);
       } catch (err) {
         notify(errText(err));
+        throw err;
       }
     }}
     onSaveDefaults={async (partial) => {
@@ -4611,7 +4680,7 @@
 
   .primary-grid {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
     gap: 12px;
   }
 
@@ -5048,8 +5117,8 @@
 
   .shelf-drawer {
     position: fixed;
-    left: calc(var(--sidebar-width) + 16px);
-    right: 20px;
+    inset-inline-start: calc(var(--sidebar-width) + 16px);
+    inset-inline-end: 20px;
     bottom: 16px;
     z-index: 65;
     padding: 14px 16px;
@@ -5163,15 +5232,16 @@
 
   .ps-update-toast {
     position: fixed;
-    right: 18px;
+    inset-inline-end: 18px;
     bottom: 18px;
     z-index: 90;
     width: 348px;
     max-width: calc(100vw - 32px);
     padding: 14px 16px;
     border-radius: 12px;
+    background: var(--bg-elevated, var(--bg-card));
     border: 1px solid var(--border-strong, rgba(59, 130, 246, 0.35));
-    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.24);
+    box-shadow: var(--shadow-lg, 0 14px 36px rgba(15, 23, 42, 0.24));
     display: flex;
     flex-direction: column;
     gap: 10px;

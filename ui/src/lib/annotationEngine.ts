@@ -1082,7 +1082,8 @@ export function renderAnnotationsToContext(
   dpr: number = 1,
   selectedId: string | null = null,
   showSelectionChrome: boolean = false,
-  dprY?: number
+  dprY?: number,
+  pixelPatchCache?: Map<string, ImageData>
 ): void {
   const scaleX = dpr > 0 ? dpr : 1;
   const scaleY = dprY && dprY > 0 ? dprY : scaleX;
@@ -1092,12 +1093,15 @@ export function renderAnnotationsToContext(
 
   // Pass 1: Pixel-level tools (Smart Eraser, Mosaic, Blur, and 2x Circular Loupe) operate strictly
   // on each item's clamped local bounding box (avoids 33 MB full-screen 4K getImageData GPU stalls!)
+  // When `pixelPatchCache` is supplied, committed pixel patches are reused across redraws so dragging
+  // unrelated shapes/selection never triggers repeated GPU readbacks or 3-pass blur reallocations.
   const pixelItems = items.filter(
     (it) =>
       it.tool === 'eraser' || it.tool === 'mosaic' || it.tool === 'blur' || it.tool === 'loupe'
   );
   if (pixelItems.length > 0) {
     try {
+      let prevChainSig = `${pixelW}x${pixelH}`;
       for (const item of pixelItems) {
         const b = getAnnotationBounds(item);
         const padPx = item.tool === 'eraser' ? Math.max(2, Math.round(2 * scale)) : 0;
@@ -1110,6 +1114,22 @@ export function renderAnnotationsToContext(
         if (rw <= 1 || rh <= 1) {
           continue;
         }
+        const paramSig =
+          item.tool === 'mosaic'
+            ? Math.round((item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale)
+            : item.tool === 'blur'
+              ? Math.round((item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale)
+              : 0;
+        const itemSig = `${item.id}:${item.tool}:${x0},${y0},${rw},${rh}:${paramSig}`;
+        const cacheKey = `${prevChainSig}|${itemSig}`;
+        prevChainSig = cacheKey;
+
+        const cachedPatch = pixelPatchCache?.get(cacheKey);
+        if (cachedPatch && cachedPatch.width === rw && cachedPatch.height === rh) {
+          ctx.putImageData(cachedPatch, x0, y0);
+          continue;
+        }
+
         const patch = ctx.getImageData(x0, y0, rw, rh);
         if (item.tool === 'eraser') {
           const innerX = Math.max(0, Math.floor(b.x * scaleX) - x0);
@@ -1123,17 +1143,18 @@ export function renderAnnotationsToContext(
             height: innerH,
           });
         } else if (item.tool === 'mosaic') {
-          const blockPx = Math.round(
-            (item.mosaicBlockSize ?? Math.max(8, item.strokeWidth * 2.5)) * scale
-          );
-          applyMosaicToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, blockPx);
+          applyMosaicToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, paramSig);
         } else if (item.tool === 'blur') {
-          const radiusPx = Math.round(
-            (item.blurRadius ?? Math.max(6, item.strokeWidth * 2)) * scale
-          );
-          applyBoxBlurToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, radiusPx, 3);
+          applyBoxBlurToRgba(patch.data, rw, rh, { x: 0, y: 0, width: rw, height: rh }, paramSig, 3);
         } else if (item.tool === 'loupe') {
           applyMagnifierLoupeToRgba(patch.data, rw, rh, 2.0);
+        }
+        if (pixelPatchCache) {
+          if (pixelPatchCache.size >= 48) {
+            const oldestKey = pixelPatchCache.keys().next().value;
+            if (oldestKey !== undefined) pixelPatchCache.delete(oldestKey);
+          }
+          pixelPatchCache.set(cacheKey, patch);
         }
         ctx.putImageData(patch, x0, y0);
       }
@@ -1516,7 +1537,7 @@ export function renderWatermarkToContext(
     ? Math.max(0.05, Math.min(1, watermark.opacity))
     : 0.38;
   const rawFont = Number.isFinite(watermark.fontSizePx) && watermark.fontSizePx > 0 ? watermark.fontSizePx : 14;
-  const fontPx = Math.max(10, Math.min(48, Math.round(rawFont)));
+  const fontPx = Math.max(10, Math.min(64, Math.round(rawFont)));
   const pos = (watermark.position || 'bottom_right').toLowerCase();
 
   ctx.save();
@@ -1533,7 +1554,7 @@ export function renderWatermarkToContext(
   ctx.shadowOffsetX = 0;
   ctx.shadowOffsetY = 1;
 
-  if (pos === 'tile' || pos === 'center_tile') {
+  if (pos === 'tile' || pos === 'center_tile' || pos === 'center_tiled') {
     const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(text).width : text.length * fontPx;
     const textW = Math.max(fontPx * 2, Number.isFinite(measuredW) ? measuredW : text.length * fontPx);
     const stepX = Math.max(120, Math.ceil(textW + fontPx * 3.5));

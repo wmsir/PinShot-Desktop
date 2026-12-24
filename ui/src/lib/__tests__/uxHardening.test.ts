@@ -586,5 +586,70 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(mediaPlayerRs).toContain('pub async fn delete_media_source');
     expect(mediaRs).toContain('"ffmpeg.martin-riedl.de"');
     expect(mediaRs).toContain('"gyan.dev"');
+
+    // 8. v1.12.14 whole-client security, deadlock, memory, rendering, i18n & a11y guards
+    expect(extOpenerCap).toContain('"overlay"');
+    expect(extOpenerCap).toContain('"pin-*"');
+
+    const splitCompareSrc = readFileSync(
+      resolve(__dirname, '../../views/SplitCompareView.svelte'),
+      'utf8'
+    );
+    const videoStudioTs = readFileSync(resolve(__dirname, '../videoStudio.ts'), 'utf8');
+    const photoEditorTs = readFileSync(resolve(__dirname, '../photoEditor.ts'), 'utf8');
+    const photoViewSrc = readFileSync(
+      resolve(__dirname, '../../views/PhotoEditorView.svelte'),
+      'utf8'
+    );
+    const annotationTs = readFileSync(resolve(__dirname, '../annotationEngine.ts'), 'utf8');
+    const domBridgeSrc = readFileSync(resolve(__dirname, '../i18n/domBridge.ts'), 'utf8');
+    const recorderBarSrc = readFileSync(
+      resolve(__dirname, '../../views/RecorderBarView.svelte'),
+      'utf8'
+    );
+    const ocrViewSrc = readFileSync(resolve(__dirname, '../../views/OcrResultView.svelte'), 'utf8');
+    const stateRsFull = readFileSync(resolve(__dirname, '../../../../src-tauri/src/state.rs'), 'utf8');
+    const mediaProbeRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-media/src/media_probe.rs'),
+      'utf8'
+    );
+    const ppocrRs = readFileSync(
+      resolve(__dirname, '../../../../crates/pinshot-platform/src/ppocr_engine.rs'),
+      'utf8'
+    );
+    const sopRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/sop.rs'),
+      'utf8'
+    );
+
+    // Frontend critical bug fixes & polish
+    expect(splitCompareSrc).toContain('function applySessionUpdate');
+    expect(splitCompareSrc).toContain('thumbUrl(h.frameId)');
+    expect(videoStudioTs).toContain('referenceFrameHeight = canvasH');
+    expect(photoEditorTs).toContain('cachedGradedBaseCanvas');
+    expect(photoEditorTs).toContain('isolatedExport?: boolean');
+    expect(photoViewSrc).toContain("id: 'center_tile'");
+    expect(photoViewSrc).not.toContain("'center_tiled'");
+    expect(annotationTs).toContain("pos === 'center_tiled'");
+    expect(annotationTs).toContain('pixelPatchCache?: Map<string, ImageData>');
+    expect(dashboardSrc).toContain('class="ps-update-toast card"');
+    expect(dashboardSrc).not.toContain('class="ps-update-toast hud-glass"');
+    expect(dashboardSrc).toMatch(/onStartRecording=[\s\S]*?throw err;/);
+    expect(domBridgeSrc).toContain('syncObserverAttachment');
+    expect(domBridgeSrc).toContain('readonly anchor: string');
+    expect(domBridgeSrc).toContain('.ocr-snippet');
+    expect(recorderBarSrc).toContain('class:active-pill={teleprompterVisible}');
+    expect(recorderBarSrc).toContain('function showErrorTip');
+    expect(settingsTabSrc).not.toMatch(/PaddleOCR|PP-OCRv5|VideoToolbox|Media Foundation|零 FFmpeg/);
+    expect(ocrViewSrc).not.toMatch(/PaddleOCR|神经网络引擎/);
+
+    // Backend deadlock, sandbox, memory & reliability guards
+    expect(winPlatformRs).not.toMatch(/if dock_rect\.width == 0 \|\| dock_rect\.height == 0 \{\s*let _ = release_split_dock_work_area\(\);/);
+    expect(stateRsFull).toContain('managed_storage_roots_cache');
+    expect(stateRsFull).toContain('cleanup_evicted_clipboard_entries');
+    expect(mediaRs).toContain('"mp3" => &["mp3"]');
+    expect(mediaProbeRs).toContain('fn run_bounded_command_output');
+    expect(ppocrRs).toContain('OnceLock<Mutex<Option<&\'static Environment>>>');
+    expect(sopRs).toContain('next_seq_arc.store(g.step_count');
   });
 });

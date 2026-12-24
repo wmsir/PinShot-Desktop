@@ -783,6 +783,16 @@ pub fn decode_photo_file_universal(
     path: &Path,
     max_dim: u32,
 ) -> PlatformResult<DecodedPhotoFrame> {
+    const MAX_PHOTO_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| {
+        PlatformError::Image(format!("读取图片文件信息 '{}' 失败: {e}", path.display()))
+    })?;
+    if meta.len() > MAX_PHOTO_FILE_BYTES {
+        return Err(PlatformError::Image(format!(
+            "图片文件过大（{:.1} MB，单文件上限 128 MB），已中止读取以保护内存",
+            (meta.len() as f64) / (1024.0 * 1024.0)
+        )));
+    }
     let bytes = std::fs::read(path).map_err(|e| {
         PlatformError::Image(format!("读取图片文件 '{}' 失败: {e}", path.display()))
     })?;

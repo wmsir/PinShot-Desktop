@@ -606,7 +606,7 @@ pub async fn undo_last_sop_step(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SopRecorderState, String> {
-    let (snap_arc, clock_arc) = {
+    let (snap_arc, clock_arc, next_seq_arc) = {
         let guard = state
             .sop_recorder
             .lock()
@@ -614,7 +614,11 @@ pub async fn undo_last_sop_step(
         let Some(rec) = guard.as_ref() else {
             return Err("当前没有进行中的 SOP 步骤录制".to_string());
         };
-        (Arc::clone(&rec.snapshot), Arc::clone(&rec.clock))
+        (
+            Arc::clone(&rec.snapshot),
+            Arc::clone(&rec.clock),
+            Arc::clone(&rec.next_step_seq),
+        )
     };
 
     let elapsed = clock_arc.lock().map(|c| c.elapsed_ms()).unwrap_or(0);
@@ -626,6 +630,7 @@ pub async fn undo_last_sop_step(
             return Err("当前还没有可撤回的步骤".to_string());
         };
         g.step_count = g.captured_history_ids.len() as u32;
+        next_seq_arc.store(g.step_count, Ordering::SeqCst);
         g.elapsed_ms = elapsed;
         g.last_step_title = if g.step_count == 0 {
             String::new()

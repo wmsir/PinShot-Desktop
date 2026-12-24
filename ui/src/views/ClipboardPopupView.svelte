@@ -116,6 +116,30 @@
     }
   }
 
+  async function refreshListOnly(keepSelection = false): Promise<void> {
+    const seq = ++refreshSeq;
+    const activeId = keepSelection ? (entries[activeIndex]?.id ?? null) : null;
+    try {
+      const list = await listClipboardEntries({
+        query: searchQuery,
+        kind: kindFilter === 'all' || kindFilter === 'pinned' ? null : kindFilter,
+        pinnedOnly: kindFilter === 'pinned',
+      });
+      if (seq !== refreshSeq) return;
+      entries = list;
+      const keptIndex = activeId ? list.findIndex((item) => item.id === activeId) : -1;
+      if (keptIndex >= 0) {
+        activeIndex = keptIndex;
+      } else if (!keepSelection) {
+        activeIndex = 0;
+      } else if (activeIndex >= entries.length) {
+        activeIndex = Math.max(0, entries.length - 1);
+      }
+    } catch {
+      // Non-fatal in headless preview
+    }
+  }
+
   let initialFilterSynced = false;
   $effect(() => {
     const query = searchQuery;
@@ -126,9 +150,9 @@
       return;
     }
     // A new query or filter starts from the best match at the top; typing is debounced so a
-    // burst of keystrokes triggers one backend search instead of one per key.
+    // burst of keystrokes triggers a single list query without redundant status/vault IPCs.
     activeIndex = 0;
-    const timer = setTimeout(() => void refreshData(false), query ? 90 : 0);
+    const timer = setTimeout(() => void refreshListOnly(false), query ? 90 : 0);
     return () => clearTimeout(timer);
   });
 
@@ -534,7 +558,13 @@
           <div class="row-main">
             {#if entry.kind === 'image'}
               <div class="row-img-wrap">
-                <img src={thumbUrl(entry.frameId)} alt="剪贴板图片缩略图" class="row-thumb" />
+                <img
+                  src={thumbUrl(entry.frameId)}
+                  alt="剪贴板图片缩略图"
+                  class="row-thumb"
+                  loading="lazy"
+                  decoding="async"
+                />
                 <div class="row-img-meta">
                   <span class="row-meta mono">{entry.imageWidth}×{entry.imageHeight}</span>
                   {#if entry.ocrText}
@@ -867,6 +897,8 @@
     background: var(--bg-card);
     border: 1px solid var(--border-subtle);
     cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 58px;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
@@ -1080,6 +1112,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 10px;
     font-size: 10.5px;
     color: var(--text-muted);
     background: var(--bg-card);

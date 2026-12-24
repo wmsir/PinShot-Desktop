@@ -158,10 +158,21 @@
     return typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
   }
 
+  let mutateRenderRafId = 0;
+  let projectLoadSeq = 0;
+
+  function scheduleMutateRender(): void {
+    if (mutateRenderRafId) return;
+    mutateRenderRafId = requestAnimationFrame(() => {
+      mutateRenderRafId = 0;
+      renderOnce();
+    });
+  }
+
   function mutateProject(updater: (draft: VideoStudioProject) => VideoStudioProject): void {
     if (!project) return;
     project = updater(project);
-    renderOnce();
+    scheduleMutateRender();
   }
 
   function renderOnce(): void {
@@ -185,6 +196,7 @@
   }
 
   async function loadProjectForSession(next: VideoExportSession | null): Promise<void> {
+    const seq = ++projectLoadSeq;
     videoFallbackToCover = false;
     isPlaying = false;
     currentSrcMs = 0;
@@ -208,6 +220,7 @@
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
+        if (seq !== projectLoadSeq || viewDisposed) return;
         coverImgEl = img;
         renderOnce();
       };
@@ -215,12 +228,14 @@
     }
     try {
       const loaded = await loadVideoStudioProject(next.videoPath);
+      if (seq !== projectLoadSeq || viewDisposed) return;
       project = loaded;
       detectedDurationMs = Math.max(500, loaded.durationMs || next.durationMs || 1000);
       selectedSegId = loaded.segments[0]?.id ?? null;
       selectedZoomId = loaded.zoomSegments[0]?.id ?? null;
       renderOnce();
     } catch (err) {
+      if (seq !== projectLoadSeq || viewDisposed) return;
       statusMsg = `初始化演播室工程失败：${errText(err)}`;
     }
   }
@@ -279,6 +294,7 @@
 
   onMount(() => {
     let disposed = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     viewDisposed = false;
     const unlisteners: Array<() => void> = [];
 
@@ -301,7 +317,9 @@
           await loadProjectForSession(s);
         }
         if (!s && allowRetry) {
-          setTimeout(() => {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
             if (!disposed && !session) {
               void refresh(false);
             }
@@ -347,6 +365,14 @@
       disposed = true;
       viewDisposed = true;
       stopPlaybackLoop();
+      if (mutateRenderRafId) {
+        cancelAnimationFrame(mutateRenderRafId);
+        mutateRenderRafId = 0;
+      }
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       if (videoEl) {
         videoEl.pause();
         videoEl.removeAttribute('src');
@@ -878,6 +904,7 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && showSrtModal) {
       e.preventDefault();
       e.stopPropagation();
@@ -2728,8 +2755,8 @@
   }
 
   .transport-bar {
-    height: 44px;
-    padding: 0 14px;
+    min-height: 44px;
+    padding: 4px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2738,6 +2765,12 @@
     border-top: 1px solid rgba(148, 163, 184, 0.14);
     border-bottom: 1px solid rgba(148, 163, 184, 0.14);
     flex-shrink: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .transport-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .transport-left,
@@ -2745,6 +2778,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-shrink: 0;
   }
 
   .icon-pill {

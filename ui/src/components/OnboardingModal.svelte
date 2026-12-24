@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { modalFocus } from '../lib/uiUtils';
 
   interface Props {
     onComplete: (startTrialNow?: boolean) => void;
@@ -67,7 +68,7 @@
 <svelte:window onkeydown={handleKeyDown} />
 
 <div class="scrim studio-modal-scrim" role="dialog" aria-modal="true" aria-label="瞬贴 PinShot 新手引导">
-  <div class="modal studio-modal-card">
+  <div class="modal studio-modal-card" use:modalFocus>
     <div class="top-row">
       <span class="step-badge">{steps[step].badge}</span>
       <button

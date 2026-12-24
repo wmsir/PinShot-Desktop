@@ -604,6 +604,9 @@
     cursorSample = formatRgbSample(basePixels[off], basePixels[off + 1], basePixels[off + 2]);
   }
 
+  let overlayPixelPatchCache = new Map<string, ImageData>();
+  let overlayPixelPatchCacheSig = '';
+
   function redrawOverlay(): void {
     if (!overlayCanvas || !baseCanvas || !frameLoaded) return;
     const isFullscreenCapture =
@@ -617,6 +620,11 @@
       stageRect: imageStageRect,
       isFullscreenCapture,
     });
+    const nextCacheSig = `${session?.frameId ?? ''}|${metrics.canvasWidth}x${metrics.canvasHeight}|${metrics.dstX},${metrics.dstY},${metrics.dstW},${metrics.dstH}`;
+    if (nextCacheSig !== overlayPixelPatchCacheSig) {
+      overlayPixelPatchCache.clear();
+      overlayPixelPatchCacheSig = nextCacheSig;
+    }
     if (
       overlayCanvas.width !== metrics.canvasWidth ||
       overlayCanvas.height !== metrics.canvasHeight
@@ -663,7 +671,8 @@
         metrics.scaleX,
         selectedAnnId,
         activeTool === 'select',
-        metrics.scaleY
+        metrics.scaleY,
+        overlayPixelPatchCache
       );
     }
 

@@ -8,8 +8,86 @@ use pinshot_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct BoundedCommandOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Runs an external `ffmpeg`/`ffprobe` process with a hard wall-clock deadline and strict
+/// stdout/stderr byte caps so stalled network streams or malformed containers never hang
+/// worker threads or exhaust memory.
+fn run_bounded_command_output(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> MediaResult<BoundedCommandOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MediaError::Plugin(format!("启动影音解析进程失败: {e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take((max_stdout as u64).saturating_add(1)).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take((max_stderr as u64).saturating_add(1)).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(MediaError::Plugin("影音解析超时，已安全终止子进程".to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(MediaError::Plugin(format!("等待影音解析进程失败: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if stdout.len() > max_stdout {
+        return Err(MediaError::Plugin("影音解析输出超出安全体积上限，已中止".to_string()));
+    }
+    Ok(BoundedCommandOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -375,8 +453,13 @@ pub fn probe_media_universal(
                 cmd.args(["-headers", hdrs]);
             }
             cmd.args(["-i", path_or_url]);
-            if let Ok(out) = cmd.output() {
-                if out.status.success() {
+            if let Ok(out) = run_bounded_command_output(
+                &mut cmd,
+                Duration::from_secs(15),
+                4 * 1024 * 1024,
+                256 * 1024,
+            ) {
+                if out.success {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     if let Ok(probed) = parse_ffprobe_json(&stdout, path_or_url, true) {
                         return probed;
@@ -519,10 +602,14 @@ pub fn extract_embedded_subtitle_ffmpeg(
         out_fmt,
         "pipe:1",
     ]);
-    let out = cmd
-        .output()
-        .map_err(|e| MediaError::Plugin(format!("提取内嵌字幕失败: {e}")))?;
-    if !out.status.success() {
+    let out = run_bounded_command_output(
+        &mut cmd,
+        Duration::from_secs(30),
+        16 * 1024 * 1024,
+        256 * 1024,
+    )
+    .map_err(|e| MediaError::Plugin(format!("提取内嵌字幕失败: {e}")))?;
+    if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(MediaError::Plugin(format!(
             "无法提取该内嵌字幕轨（可能为图片型 PGS/VobSub 字幕）: {}",
@@ -570,10 +657,14 @@ pub fn extract_frame_jpeg_ffmpeg(
         "mjpeg",
         "pipe:1",
     ]);
-    let out = cmd
-        .output()
-        .map_err(|e| MediaError::Plugin(format!("抽帧预览失败: {e}")))?;
-    if !out.status.success() || out.stdout.len() < 128 {
+    let out = run_bounded_command_output(
+        &mut cmd,
+        Duration::from_secs(15),
+        8 * 1024 * 1024,
+        256 * 1024,
+    )
+    .map_err(|e| MediaError::Plugin(format!("抽帧预览失败: {e}")))?;
+    if !out.success || out.stdout.len() < 128 {
         return Err(MediaError::Plugin("未能提取该时间点的视频帧".to_string()));
     }
     Ok(out.stdout)
@@ -589,10 +680,14 @@ pub fn extract_embedded_cover_jpeg_ffmpeg(
     cmd.args(["-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"])
         .arg(local_audio_path)
         .args(["-an", "-vcodec", "mjpeg", "-frames:v", "1", "-f", "image2pipe", "pipe:1"]);
-    let out = cmd
-        .output()
-        .map_err(|e| MediaError::Plugin(format!("提取音频封面失败: {e}")))?;
-    if !out.status.success() || out.stdout.len() < 128 {
+    let out = run_bounded_command_output(
+        &mut cmd,
+        Duration::from_secs(15),
+        8 * 1024 * 1024,
+        256 * 1024,
+    )
+    .map_err(|e| MediaError::Plugin(format!("提取音频封面失败: {e}")))?;
+    if !out.success || out.stdout.len() < 128 {
         return Err(MediaError::Plugin("该音频文件不含内嵌专辑封面".to_string()));
     }
     Ok(out.stdout)

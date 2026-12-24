@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
+  import { modalFocus } from '../lib/uiUtils';
   import {
     deleteFwptAccountDirect,
     listFwptFeedbacks,
@@ -202,7 +203,7 @@
     if (e.target === e.currentTarget && !submitting && !deletingAccount) onClose();
   }}
 >
-  <div class="studio-modal-card fb-dialog" role="dialog" aria-modal="true" aria-label="意见反馈与官方回复">
+  <div class="studio-modal-card fb-dialog" role="dialog" aria-modal="true" aria-label="意见反馈与官方回复" use:modalFocus>
     <div class="fb-head">
       <div class="fb-title">
         <Icon name="edit" size={16} />
@@ -302,6 +303,7 @@
                     type="button"
                     class="fb-star"
                     class:on={n <= rating}
+                    aria-pressed={n <= rating}
                     aria-label={`评分 ${n} 星`}
                     onclick={() => (rating = n)}
                   >
@@ -624,8 +626,6 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    max-height: 300px;
-    overflow-y: auto;
   }
   .fb-ticket {
     padding: 10px;

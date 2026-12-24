@@ -22,8 +22,8 @@ android {
         applicationId = "cn.fwpt.pinshot.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11213
-        versionName = "1.12.13"
+        versionCode = 11214
+        versionName = "1.12.14"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

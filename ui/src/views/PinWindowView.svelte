@@ -234,7 +234,11 @@
       un1 = fn1;
 
       const fn2 = await subscribeEvent('pins-updated', () => {
-        if (!disposed) void refreshMeta();
+        // Targeted updates already arrive via `pin-updated`; avoid N-way getPinMeta storms
+        // across every open pin window when another pin is created or closed.
+        if (!disposed && !meta) {
+          void refreshMeta().catch(() => {});
+        }
       });
       if (disposed) {
         fn2();
@@ -654,6 +658,16 @@
     onmouseleave={() => {
       hovered = false;
     }}
+    onfocusin={() => {
+      hovered = true;
+      syncViewportSize();
+    }}
+    onfocusout={(e) => {
+      const next = e.relatedTarget as Node | null;
+      if (!next || !shellEl?.contains(next)) {
+        hovered = false;
+      }
+    }}
     onwheel={handleWheel}
     oncontextmenu={openNativeMenu}
   >
@@ -768,7 +782,7 @@
       {/if}
 
       <!-- Responsive Single-Row Hover Toolbar (Never Wraps or Clips on Small Pins; Full Actions in OS Native Menu) -->
-      {#if hovered && !meta.clickThrough && !meta.thumbnailMode}
+      {#if !meta.clickThrough && !meta.thumbnailMode}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <div
           class="hover-bar hud-glass"
@@ -1117,6 +1131,15 @@
     overflow-y: hidden;
     scrollbar-width: none;
     z-index: 30;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  .pin-shell.hovered .hover-bar,
+  .pin-shell:focus-within .hover-bar {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .hover-bar::-webkit-scrollbar {

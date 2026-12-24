@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
+  import { modalFocus } from '../lib/uiUtils';
   import {
     closeCameraBubble,
     getCameraBubbleConfig,
@@ -240,7 +241,7 @@
     if (e.target === e.currentTarget && !busy) onClose();
   }}
 >
-  <div class="studio-launcher studio-modal-card" role="dialog" aria-modal="true" aria-label="演播室录屏启动器">
+  <div class="studio-launcher studio-modal-card" role="dialog" aria-modal="true" aria-label="演播室录屏启动器" use:modalFocus>
     <header class="launcher-head">
       <div class="head-title">
         <span class="head-icon"><Icon name="video" size={18} /></span>
@@ -391,7 +392,7 @@
                     aria-label={`选择窗口 ${w.appName || ''} ${w.title}`}
                     onclick={() => (selectedWindowId = w.windowId)}
                   >
-                    <div class="win-main">
+                    <div class="win-main" data-i18n-skip>
                       <strong>{w.title}</strong>
                       {#if w.appName}
                         <span class="win-app">{w.appName}</span>

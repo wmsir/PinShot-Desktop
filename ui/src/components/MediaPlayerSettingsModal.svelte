@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { modalFocus } from '../lib/uiUtils';
   import {
     AUDIO_EQ_PRESETS,
     CHINESE_SCRIPT_OPTIONS,
@@ -130,11 +131,42 @@
       recordingAction = null;
       return;
     }
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
     }
   }
+
+  let resetAllArmed = $state(false);
+  let resetAllTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleResetAllClick(): void {
+    if (!resetAllArmed) {
+      resetAllArmed = true;
+      if (resetAllTimer) clearTimeout(resetAllTimer);
+      resetAllTimer = setTimeout(() => {
+        resetAllArmed = false;
+        resetAllTimer = null;
+      }, 4000);
+      return;
+    }
+    resetAllArmed = false;
+    if (resetAllTimer) {
+      clearTimeout(resetAllTimer);
+      resetAllTimer = null;
+    }
+    onUpdate(createDefaultMediaPlayerPreferences());
+  }
+
+  $effect(() => {
+    if (!open && resetAllTimer) {
+      clearTimeout(resetAllTimer);
+      resetAllTimer = null;
+      resetAllArmed = false;
+    }
+  });
 
   $effect(() => {
     if (!open || typeof window === 'undefined') return;
@@ -156,7 +188,7 @@
       if (e.target === e.currentTarget && !recordingAction) onClose();
     }}
   >
-    <div class="mps-modal">
+    <div class="mps-modal" use:modalFocus>
       <header class="mps-head">
         <div>
           <h3>全能影音操控设置与快捷键大全</h3>
@@ -757,10 +789,11 @@
         <button
           type="button"
           class="mps-btn-ghost"
-          aria-label="重置全部播放偏好为出厂默认"
-          onclick={() => onUpdate(createDefaultMediaPlayerPreferences())}
+          class:mps-btn-danger={resetAllArmed}
+          aria-label={resetAllArmed ? '再次点击确认重置全部播放偏好' : '重置全部播放偏好为出厂默认'}
+          onclick={handleResetAllClick}
         >
-          重置全部播放设置
+          {resetAllArmed ? '再次点击确认重置？' : '重置全部播放设置'}
         </button>
         <button type="button" class="mps-btn-primary" aria-label="完成并关闭" onclick={onClose}>
           完成

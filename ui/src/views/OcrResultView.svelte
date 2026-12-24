@@ -108,12 +108,16 @@
   }
 
   async function loadResult(): Promise<void> {
-    const data = await getActiveOcrResult();
-    result = data;
-    editableText = data?.fullText ?? '';
-    translationResult = null;
-    translatedById = {};
-    showTranslationOverlay = false;
+    try {
+      const data = await getActiveOcrResult();
+      result = data;
+      editableText = data?.fullText ?? '';
+      translationResult = null;
+      translatedById = {};
+      showTranslationOverlay = false;
+    } catch (err) {
+      showNotice(`加载识别结果失败：${String(err)}`);
+    }
   }
 
   async function loadEngineStatus(): Promise<void> {
@@ -140,9 +144,7 @@
     };
 
     void (async () => {
-      await Promise.all([loadResult(), loadEngineStatus()]);
-      if (disposed) return;
-
+      // Register listeners BEFORE initial load so transient errors never prevent future OCR updates.
       const subs = await Promise.all([
         subscribeEvent('ocr-result-updated', () => {
           if (!disposed) void loadResult();
@@ -162,6 +164,9 @@
         }),
       ]);
       for (const fn of subs) register(fn);
+      if (disposed) return;
+
+      await Promise.all([loadResult(), loadEngineStatus()]);
     })();
 
     return () => {
@@ -197,7 +202,7 @@
     const nextEnhance = override?.enhance ?? selectedEnhance;
 
     if (nextMode === 'ppocr_v5' && !engineStatus.ppocrInstalled) {
-      showNotice('请先点击上方按钮一键安装 PP-OCRv5 高精度离线引擎');
+      showNotice('请先点击上方按钮一键安装高精度离线识字扩展包');
       return;
     }
 
@@ -232,12 +237,12 @@
       downloadedBytes: 0,
       totalBytes: 0,
       percent: 2,
-      message: '正在连接下载 PaddleOCR PP-OCRv5 离线引擎...',
+      message: '正在连接下载高精度离线识字扩展包...',
     };
     try {
       const st = await downloadPpocrEngine();
       engineStatus = st;
-      showNotice('PP-OCRv5 高精度离线引擎已安装完成，正在用新引擎重新识别...');
+      showNotice('高精度离线识字扩展包已安装完成，正在用新引擎重新识别...');
       if (result) {
         await handleRerun({ mode: 'ppocr_v5' });
       }
@@ -302,73 +307,78 @@
     const w = result.sourceWidth || img.naturalWidth;
     const h = result.sourceHeight || img.naturalHeight;
     const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    try {
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
 
-    ctx.drawImage(img, 0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
 
-    for (const blk of result.blocks) {
-      const tr = (translatedById[blk.id] ?? '').trim();
-      if (!tr) continue;
-      const bx = Math.max(0, blk.bounds.x - 2);
-      const by = Math.max(0, blk.bounds.y - 2);
-      const bw = Math.min(w - bx, Math.max(24, blk.bounds.width + 6));
-      const bh = Math.min(h - by, Math.max(18, blk.bounds.height + 4));
+      for (const blk of result.blocks) {
+        const tr = (translatedById[blk.id] ?? '').trim();
+        if (!tr) continue;
+        const bx = Math.max(0, blk.bounds.x - 2);
+        const by = Math.max(0, blk.bounds.y - 2);
+        const bw = Math.min(w - bx, Math.max(24, blk.bounds.width + 6));
+        const bh = Math.min(h - by, Math.max(18, blk.bounds.height + 4));
 
-      // Draw crisp rounded dark pill covering original foreign text
-      const r = Math.min(6, Math.floor(Math.min(bw, bh) * 0.25));
-      ctx.save();
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(bx + r, by);
-      ctx.lineTo(bx + bw - r, by);
-      ctx.quadraticCurveTo(bx + bw, by, bx + bw, by + r);
-      ctx.lineTo(bx + bw, by + bh - r);
-      ctx.quadraticCurveTo(bx + bw, by + bh, bx + bw - r, by + bh);
-      ctx.lineTo(bx + r, by + bh);
-      ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - r);
-      ctx.lineTo(bx, by + r);
-      ctx.quadraticCurveTo(bx, by, bx + r, by);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
+        // Draw crisp rounded dark pill covering original foreign text
+        const r = Math.min(6, Math.floor(Math.min(bw, bh) * 0.25));
+        ctx.save();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx + r, by);
+        ctx.lineTo(bx + bw - r, by);
+        ctx.quadraticCurveTo(bx + bw, by, bx + bw, by + r);
+        ctx.lineTo(bx + bw, by + bh - r);
+        ctx.quadraticCurveTo(bx + bw, by + bh, bx + bw - r, by + bh);
+        ctx.lineTo(bx + r, by + bh);
+        ctx.quadraticCurveTo(bx, by + bh, bx, by + bh - r);
+        ctx.lineTo(bx, by + r);
+        ctx.quadraticCurveTo(bx, by, bx + r, by);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
 
-      // Auto-fit font size inside bounding box
-      const padX = 4;
-      const padY = 2;
-      const availW = Math.max(12, bw - padX * 2);
-      const availH = Math.max(12, bh - padY * 2);
-      let fontSize = Math.max(11, Math.min(28, Math.round(availH * 0.72)));
-      let lines: string[] = [tr];
-      while (fontSize >= 10) {
-        ctx.font = `600 ${fontSize}px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif`;
-        lines = wrapCanvasText(ctx, tr, availW);
-        if (lines.length * (fontSize * 1.18) <= availH + 2) break;
-        fontSize -= 1;
+        // Auto-fit font size inside bounding box
+        const padX = 4;
+        const padY = 2;
+        const availW = Math.max(12, bw - padX * 2);
+        const availH = Math.max(12, bh - padY * 2);
+        let fontSize = Math.max(11, Math.min(28, Math.round(availH * 0.72)));
+        let lines: string[] = [tr];
+        while (fontSize >= 10) {
+          ctx.font = `600 ${fontSize}px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif`;
+          lines = wrapCanvasText(ctx, tr, availW);
+          if (lines.length * (fontSize * 1.18) <= availH + 2) break;
+          fontSize -= 1;
+        }
+
+        ctx.fillStyle = '#F8FAFC';
+        ctx.textBaseline = 'top';
+        const lineH = fontSize * 1.18;
+        const totalH = lines.length * lineH;
+        let ty = by + Math.max(padY, (bh - totalH) * 0.5);
+        for (const line of lines) {
+          if (ty + fontSize > by + bh + 2) break;
+          ctx.fillText(line, bx + padX, ty, availW);
+          ty += lineH;
+        }
+        ctx.restore();
       }
 
-      ctx.fillStyle = '#F8FAFC';
-      ctx.textBaseline = 'top';
-      const lineH = fontSize * 1.18;
-      const totalH = lines.length * lineH;
-      let ty = by + Math.max(padY, (bh - totalH) * 0.5);
-      for (const line of lines) {
-        if (ty + fontSize > by + bh + 2) break;
-        ctx.fillText(line, bx + padX, ty, availW);
-        ty += lineH;
-      }
-      ctx.restore();
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png')
+      );
+      if (!blob) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
-
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/png')
-    );
-    if (!blob) return null;
-    return new Uint8Array(await blob.arrayBuffer());
   }
 
   async function handlePinTranslatedImage(): Promise<void> {
@@ -481,7 +491,7 @@
         <h1>离线 OCR 识字 · 表格与原位翻译工作台</h1>
         {#if result}
           <span class="engine-pill" class:high-acc={isUsingPpocr}>
-            {isUsingPpocr ? 'PP-OCRv5 高精度' : '系统原生增强'}
+            {isUsingPpocr ? '高精度离线版' : '系统原生增强'}
           </span>
         {/if}
       </div>
@@ -523,13 +533,13 @@
             class="seg-btn"
             class:active={selectedMode === 'ppocr_v5'}
             disabled={rerunning || !engineStatus.ppocrInstalled}
-            aria-label="使用本地 PaddleOCR PP-OCRv5 高精度引擎"
+            aria-label="使用高精度离线识字引擎"
             title={engineStatus.ppocrInstalled
-              ? '使用本地 PaddleOCR PP-OCRv5 神经网络引擎'
-              : '请先一键安装 PP-OCRv5 离线引擎包'}
+              ? '使用本地高精度离线识字引擎'
+              : '请先一键安装高精度离线识字扩展包'}
             onclick={() => handleRerun({ mode: 'ppocr_v5' })}
           >
-            PP-OCRv5 高精度
+            高精度离线版
           </button>
           <button
             type="button"
@@ -609,7 +619,7 @@
         <div class="upgrade-info">
           <div class="upgrade-title">
             <Icon name="sparkles" size={15} />
-            <strong>升级至 PaddleOCR PP-OCRv5 高精度离线引擎</strong>
+            <strong>升级至高精度离线识字扩展包</strong>
             <span class="size-tag">仅 {engineStatus.ppocrPackSizeLabel} · 永久离线</span>
           </div>
           {#if downloadingEngine && downloadProgress}
@@ -634,7 +644,7 @@
           type="button"
           class="btn btn-sm btn-primary btn-icon-row"
           disabled={downloadingEngine}
-          aria-label="一键下载并安装 PP-OCRv5 高精度离线引擎"
+          aria-label="一键下载并安装高精度离线识字扩展包"
           onclick={handleInstallPpocr}
         >
           <Icon name={downloadingEngine ? 'loader' : 'download'} size={14} />
@@ -1300,6 +1310,13 @@
     min-height: 0;
   }
 
+  @media (max-width: 780px) {
+    .split {
+      grid-template-columns: 1fr;
+      overflow-y: auto;
+    }
+  }
+
   .pane {
     padding: 12px;
     display: flex;
@@ -1340,7 +1357,7 @@
     flex: 1;
     overflow: auto;
     border-radius: 8px;
-    background: #0b0f17;
+    background: var(--bg-stage);
     display: flex;
     align-items: center;
     justify-content: center;

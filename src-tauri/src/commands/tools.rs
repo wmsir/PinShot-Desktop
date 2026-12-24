@@ -1193,9 +1193,9 @@ pub async fn reveal_history_item_in_folder(
     let app_bg = app.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let resolved = st
-            .resolve_existing_media_path(&raw_path, kind)
-            .unwrap_or_else(|| PathBuf::from(&raw_path));
+        let Some(resolved) = st.resolve_existing_media_path(&raw_path, kind) else {
+            return Err("文件已被移动、删除或超出受管目录，无法在文件夹中显示".to_string());
+        };
         if !resolved.is_file() {
             return Err("文件已被移动或删除，无法在文件夹中显示".to_string());
         }
@@ -1297,9 +1297,10 @@ pub async fn export_history_items_to_folder(
         let mut exported = 0u32;
         let mut failed = 0u32;
         for (item, raw_path, kind) in &selected {
-            let src = st
-                .resolve_existing_media_path(raw_path, *kind)
-                .unwrap_or_else(|| PathBuf::from(raw_path));
+            let Some(src) = st.resolve_existing_media_path(raw_path, *kind) else {
+                failed = failed.saturating_add(1);
+                continue;
+            };
             let ext = src
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1359,7 +1360,7 @@ pub async fn re_edit_history_item(
     }
     let path = state
         .resolve_existing_media_path(&item.file_path, item.kind)
-        .unwrap_or_else(|| PathBuf::from(&item.file_path));
+        .ok_or_else(|| "历史图片文件已移动或超出受管目录".to_string())?;
     let frame = tauri::async_runtime::spawn_blocking(move || {
         decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))
     })
@@ -1401,7 +1402,7 @@ pub async fn pin_history_item(
 
     let path = state
         .resolve_existing_media_path(&item.file_path, item.kind)
-        .unwrap_or_else(|| PathBuf::from(&item.file_path));
+        .ok_or_else(|| "历史图片文件已移动或超出受管目录".to_string())?;
     let frame = tauri::async_runtime::spawn_blocking(move || {
         decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))
     })
@@ -1439,7 +1440,7 @@ pub async fn copy_history_item(
         .ok_or_else(|| "未找到目标历史记录".to_string())?;
     let path = state
         .resolve_existing_media_path(&item.file_path, item.kind)
-        .unwrap_or_else(|| PathBuf::from(&item.file_path));
+        .ok_or_else(|| "历史图片文件已移动或超出受管目录".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let frame = decode_image_file(&path).map_err(|e| format!("读取历史图片失败: {e}"))?;
         copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制图片失败: {e}"))
@@ -1492,9 +1493,7 @@ pub async fn stitch_history_items(
             ) {
                 return None;
             }
-            state
-                .resolve_existing_media_path(&item.file_path, item.kind)
-                .or_else(|| Some(PathBuf::from(&item.file_path)))
+            state.resolve_existing_media_path(&item.file_path, item.kind)
         })
         .collect();
 
@@ -1651,9 +1650,7 @@ pub async fn export_history_to_pdf(
             if item.kind == CaptureHistoryKind::Recording || item.file_path.is_empty() {
                 return None;
             }
-            state
-                .resolve_existing_media_path(&item.file_path, item.kind)
-                .or_else(|| Some(PathBuf::from(&item.file_path)))
+            state.resolve_existing_media_path(&item.file_path, item.kind)
         })
         .collect();
 
@@ -1810,9 +1807,13 @@ pub async fn index_history_ocr_batch(
                 }
                 processed += 1;
 
-                let resolved_item_path = st
-                    .resolve_existing_media_path(&item.file_path, item.kind)
-                    .unwrap_or_else(|| PathBuf::from(&item.file_path));
+                let Some(resolved_item_path) =
+                    st.resolve_existing_media_path(&item.file_path, item.kind)
+                else {
+                    st.update_history_ocr_text(&item.id, "");
+                    failed_count = failed_count.saturating_add(1);
+                    continue;
+                };
                 // A missing or undecodable file can never be indexed. Mark it as indexed (with no
                 // text) so it stops occupying the front of every later batch and starving the
                 // remaining screenshots.
@@ -1920,9 +1921,7 @@ pub async fn export_operation_guide(
             {
                 return None;
             }
-            let path = state
-                .resolve_existing_media_path(&item.file_path, item.kind)
-                .unwrap_or_else(|| PathBuf::from(&item.file_path));
+            let path = state.resolve_existing_media_path(&item.file_path, item.kind)?;
             Some((path, step_in.title, item.title.clone(), step_in.note))
         })
         .collect();

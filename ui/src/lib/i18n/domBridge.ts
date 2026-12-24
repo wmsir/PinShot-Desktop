@@ -10,6 +10,8 @@ export interface CompiledLocalePattern {
   readonly re: RegExp;
   readonly groups: readonly number[];
   readonly out: string;
+  /** Longest literal substring outside `{n}` placeholders for fast pre-filtering before RegExp evaluation. */
+  readonly anchor: string;
 }
 
 export interface CompiledLocaleDict {
@@ -59,6 +61,16 @@ const SKIP_SELECTOR = [
   '.fb-ticket-title',
   '.fb-ticket-text',
   '.card-title',
+  '.text-preview',
+  '.note-badge',
+  '.q-txt',
+  '.ocr-snippet',
+  '.shelf-title',
+  '.win-main',
+  '.pe-file-name',
+  '.slot-name',
+  '.last-step-chip',
+  '.focus-title',
 ].join(',');
 
 const textOriginals = new WeakMap<Text, { orig: string; shown: string }>();
@@ -68,6 +80,8 @@ let currentLangCode = 'zh-CN';
 let activeDict: CompiledLocaleDict | null = null;
 let fallbackDict: CompiledLocaleDict | null = null;
 let observer: MutationObserver | null = null;
+let observerAttached = false;
+let hasTranslatedDom = false;
 let dialogsPatched = false;
 let originalDocumentTitle: string | null = null;
 
@@ -86,6 +100,7 @@ export function compileLocaleDictionary(raw: Record<string, string>): CompiledLo
       continue;
     }
     const groups: number[] = [];
+    let longestAnchor = '';
     const regexBody = src
       .split(/(\{\d+\})/)
       .map((part) => {
@@ -94,6 +109,9 @@ export function compileLocaleDictionary(raw: Record<string, string>): CompiledLo
           groups.push(Number(m[1]));
           return '([\\s\\S]*?)';
         }
+        if (part.length > longestAnchor.length) {
+          longestAnchor = part;
+        }
         return escapeRegex(part);
       })
       .join('');
@@ -101,6 +119,7 @@ export function compileLocaleDictionary(raw: Record<string, string>): CompiledLo
       re: new RegExp(`^${regexBody}$`),
       groups,
       out: translated,
+      anchor: longestAnchor,
     });
   }
 
@@ -123,6 +142,7 @@ function lookupCompiled(
   if (depth > 1) return null;
   let resolved: string | null = null;
   for (const pat of dict.patterns) {
+    if (pat.anchor && !core.includes(pat.anchor)) continue;
     const m = core.match(pat.re);
     if (!m) continue;
     resolved = pat.out.replace(/\{(\d+)\}/g, (_match, nStr: string) => {
@@ -304,6 +324,24 @@ function patchBrowserDialogs(): void {
   }
 }
 
+function syncObserverAttachment(): void {
+  if (!observer || typeof document === 'undefined' || !document.body) return;
+  const shouldObserve = currentLangCode !== 'zh-CN' && activeDict !== null;
+  if (shouldObserve && !observerAttached) {
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: [...TRANSLATABLE_ATTRS],
+    });
+    observerAttached = true;
+  } else if (!shouldObserve && observerAttached) {
+    observer.disconnect();
+    observerAttached = false;
+  }
+}
+
 export function initDomObserver(): void {
   if (observer || typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
     return;
@@ -328,15 +366,11 @@ export function initDomObserver(): void {
         }
       }
     });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: [...TRANSLATABLE_ATTRS],
-    });
+    syncObserverAttachment();
     if (currentLangCode !== 'zh-CN' && activeDict) {
+      hasTranslatedDom = true;
       walkAndTranslate(document.body);
+      observer.takeRecords();
     }
   };
 
@@ -360,18 +394,23 @@ export function applyDomTranslation(
   if (originalDocumentTitle === null && document.title) {
     originalDocumentTitle = document.title;
   }
-  restoreOriginals(document.body);
+  if (hasTranslatedDom) {
+    restoreOriginals(document.body);
+  }
   if (langCode === 'zh-CN' || !primary) {
+    hasTranslatedDom = false;
     if (originalDocumentTitle !== null && document.title !== originalDocumentTitle) {
       document.title = originalDocumentTitle;
     }
   } else {
+    hasTranslatedDom = true;
     walkAndTranslate(document.body);
     const baseTitle = originalDocumentTitle ?? document.title;
     if (baseTitle && HAN_RE.test(baseTitle)) {
       document.title = translateStringWithCompiled(baseTitle, primary, fallback);
     }
   }
+  syncObserverAttachment();
   // Discard synthetic mutation records caused by our own bulk translation pass.
   observer?.takeRecords();
 }

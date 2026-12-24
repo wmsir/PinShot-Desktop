@@ -342,7 +342,7 @@ pub fn build_webdav_mkcol_urls(
 /// Cloud Drive or NAS folder.
 pub fn is_pinshot_managed_cache_filename(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "hist_", "rec_", "gif_", "vgif_", "seggif_", "cov_", "cb_", "tx_", "trim_",
+        "hist_", "photo_", "rec_", "gif_", "vgif_", "seggif_", "cov_", "cb_", "tx_", "trim_",
     ];
     const EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm", ".mp3"];
 

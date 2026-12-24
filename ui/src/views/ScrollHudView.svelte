@@ -41,6 +41,7 @@
 
   onMount(() => {
     let disposed = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     let unlisten: (() => void) | null = null;
 
@@ -59,7 +60,8 @@
     };
 
     const refresh = async (): Promise<void> => {
-      if (disposed) return;
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const next = await getScrollProgress();
         if (disposed) return;
@@ -74,6 +76,8 @@
         }
       } catch {
         // Ignore poll warning
+      } finally {
+        inFlight = false;
       }
     };
 

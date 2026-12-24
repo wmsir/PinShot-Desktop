@@ -800,6 +800,7 @@ pub struct AppState {
     pub ffmpeg_downloading: AtomicBool,
     pub ffmpeg_download_cancel: Arc<AtomicBool>,
     bg_ocr_tx: OnceLock<SyncSender<BgOcrJob>>,
+    managed_storage_roots_cache: std::sync::RwLock<Option<Vec<PathBuf>>>,
     history_writer: DebouncedJsonWriter,
     clipboard_writer: DebouncedJsonWriter,
 }
@@ -1055,6 +1056,7 @@ impl AppState {
             ffmpeg_downloading: AtomicBool::new(false),
             ffmpeg_download_cancel: Arc::new(AtomicBool::new(false)),
             bg_ocr_tx: OnceLock::new(),
+            managed_storage_roots_cache: std::sync::RwLock::new(None),
             history_writer,
             clipboard_writer,
         };
@@ -1065,6 +1067,7 @@ impl AppState {
     }
 
     pub fn persist_settings(&self, settings: &AppSettings) {
+        self.invalidate_managed_storage_roots_cache();
         save_json_atomic(&self.app_data_dir.join("settings.json"), settings);
         if self.is_exe_sibling_writable && self.default_storage_root != self.app_data_dir {
             save_json_atomic(&self.default_storage_root.join("settings.json"), settings);
@@ -1147,7 +1150,14 @@ impl AppState {
         dir
     }
 
+    pub fn invalidate_managed_storage_roots_cache(&self) {
+        if let Ok(mut guard) = self.managed_storage_roots_cache.write() {
+            *guard = None;
+        }
+    }
+
     pub fn set_storage_writer_paths(&self, images_dir: &Path, clipboard_dir: &Path) {
+        self.invalidate_managed_storage_roots_cache();
         self.history_writer
             .set_path(images_dir.join("history.json"));
         self.clipboard_writer
@@ -1156,7 +1166,13 @@ impl AppState {
 
     /// Returns all canonicalized local directories owned by PinShot storage so crafted
     /// `history.json` / `clipboard.json` entries can never read or delete arbitrary OS files.
+    /// Cached behind an `RwLock` and invalidated whenever settings / storage locations change.
     fn managed_storage_roots(&self) -> Vec<PathBuf> {
+        if let Ok(guard) = self.managed_storage_roots_cache.read() {
+            if let Some(ref cached) = *guard {
+                return cached.clone();
+            }
+        }
         let mut roots = Vec::with_capacity(5);
         for raw in [
             self.app_data_dir.clone(),
@@ -1170,6 +1186,9 @@ impl AppState {
                     roots.push(canon);
                 }
             }
+        }
+        if let Ok(mut guard) = self.managed_storage_roots_cache.write() {
+            *guard = Some(roots.clone());
         }
         roots
     }
@@ -1627,13 +1646,7 @@ impl AppState {
             (top, evicted)
         };
 
-        for old in evicted {
-            if let Some(path) = old.image_path {
-                if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(&path)) {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
+        self.cleanup_evicted_clipboard_entries(evicted);
         if let Ok(mut last) = self.clipboard_last_hash.lock() {
             *last = Some(hash);
         }
@@ -1678,17 +1691,17 @@ impl AppState {
         let hash = precomputed_hash
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| compute_clipboard_rgba_hash(frame.width, frame.height, &frame.rgba));
-        let existing_file: Option<(String, String, u64)> =
+        let candidate_existing: Option<(String, String, u64)> =
             self.clipboard_entries.lock().ok().and_then(|guard| {
                 guard.iter().find(|e| e.content_hash == hash).and_then(|e| {
                     let p = e.image_path.as_deref()?;
-                    if Path::new(p).is_file() {
-                        Some((e.id.clone(), p.to_string(), e.byte_size))
-                    } else {
-                        None
-                    }
+                    Some((e.id.clone(), p.to_string(), e.byte_size))
                 })
             });
+        let existing_file = candidate_existing.filter(|(_, p, _)| {
+            let pb = Path::new(p);
+            pb.is_file() && self.is_path_inside_managed_storage(pb)
+        });
 
         let (id, image_path, byte_size) = if let Some((eid, epath, esize)) = existing_file {
             (eid, epath, esize)
@@ -1751,13 +1764,7 @@ impl AppState {
             (top, evicted)
         };
 
-        for old in evicted {
-            if let Some(path) = old.image_path {
-                if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(&path)) {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
+        self.cleanup_evicted_clipboard_entries(evicted);
         if let Ok(mut last) = self.clipboard_last_hash.lock() {
             *last = Some(hash);
         }
@@ -1771,6 +1778,28 @@ impl AppState {
             }
         }
         result
+    }
+
+    /// Cleans up managed image files, cached JPEG thumbnails, and stale paste-queue references
+    /// for clipboard entries evicted during capacity trimming or Cloud/NAS sync merges.
+    /// Must be called outside `self.clipboard_entries.lock()`.
+    pub fn cleanup_evicted_clipboard_entries(&self, evicted: Vec<ClipboardEntry>) {
+        if evicted.is_empty() {
+            return;
+        }
+        let evicted_ids: std::collections::HashSet<String> =
+            evicted.iter().map(|e| e.id.clone()).collect();
+        if let Ok(mut q) = self.clipboard_queue.lock() {
+            q.retain(|id| !evicted_ids.contains(id));
+        }
+        for old in evicted {
+            if let Some(path) = old.image_path {
+                if !path.is_empty() && self.is_path_inside_managed_storage(Path::new(&path)) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            self.remove_cached_thumbnail(&old.id);
+        }
     }
 
     pub fn update_clipboard_entry_ocr_text(&self, entry_id: &str, ocr_text: &str) -> bool {
@@ -2940,18 +2969,27 @@ pub fn validate_export_target_dir(raw_dir: &str, app_data_dir: &Path) -> Result<
     if !dir.is_dir() {
         return Err("请选择一个已存在的文件夹".to_string());
     }
-    let norm_lower = format!("{}/", trimmed.replace('\\', "/").trim_end_matches('/')).to_ascii_lowercase();
-    for forbidden in [
-        "/.ssh/",
-        "/start menu/programs/startup/",
-        "/launchagents/",
-        "/launchdaemons/",
-    ] {
-        if norm_lower.contains(forbidden) {
-            return Err("出于安全考虑，禁止导出到系统启动项或敏感配置目录".to_string());
+    let check_sensitive_dir = |raw: &str| -> Result<(), String> {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let norm_lower = format!("{}/", stripped.replace('\\', "/").trim_end_matches('/')).to_ascii_lowercase();
+        for forbidden in [
+            "/.ssh/",
+            "/start menu/programs/startup/",
+            "/launchagents/",
+            "/launchdaemons/",
+        ] {
+            if norm_lower.contains(forbidden) {
+                return Err("出于安全考虑，禁止导出到系统启动项或敏感配置目录".to_string());
+            }
         }
+        Ok(())
+    };
+    check_sensitive_dir(trimmed)?;
+    let canon_dir_opt = fs::canonicalize(&dir).ok();
+    if let Some(ref canon_dir) = canon_dir_opt {
+        check_sensitive_dir(&canon_dir.to_string_lossy())?;
     }
-    if let (Ok(canon_app_data), Ok(canon_dir)) = (fs::canonicalize(app_data_dir), fs::canonicalize(&dir)) {
+    if let (Ok(canon_app_data), Some(ref canon_dir)) = (fs::canonicalize(app_data_dir), &canon_dir_opt) {
         if let Ok(rel) = canon_dir.strip_prefix(&canon_app_data) {
             let first_sub = rel
                 .components()
@@ -2972,8 +3010,8 @@ pub fn validate_export_target_dir(raw_dir: &str, app_data_dir: &Path) -> Result<
             .map(Path::to_path_buf)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no exe dir"))
     }) {
-        if let (Ok(canon_exe_dir), Ok(canon_dir)) = (fs::canonicalize(&exe_dir), fs::canonicalize(&dir)) {
-            if canon_dir == canon_exe_dir {
+        if let (Ok(canon_exe_dir), Some(ref canon_dir)) = (fs::canonicalize(&exe_dir), &canon_dir_opt) {
+            if canon_dir == &canon_exe_dir {
                 return Err("禁止导出到程序安装目录".to_string());
             }
         }
@@ -3013,21 +3051,26 @@ pub fn validate_export_target_path(
         ));
     }
 
-    let norm_lower = trimmed.replace('\\', "/").to_ascii_lowercase();
-    for forbidden in [
-        "/.ssh/",
-        "/start menu/programs/startup/",
-        "/launchagents/",
-        "/launchdaemons/",
-        "/.bashrc",
-        "/.zshrc",
-        "/.profile",
-        "/authorized_keys",
-    ] {
-        if norm_lower.contains(forbidden) {
-            return Err("出于安全考虑，禁止写入系统启动项或敏感配置目录".to_string());
+    let check_sensitive_path = |raw: &str| -> Result<(), String> {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        let norm_lower = stripped.replace('\\', "/").to_ascii_lowercase();
+        for forbidden in [
+            "/.ssh/",
+            "/start menu/programs/startup/",
+            "/launchagents/",
+            "/launchdaemons/",
+            "/.bashrc",
+            "/.zshrc",
+            "/.profile",
+            "/authorized_keys",
+        ] {
+            if norm_lower.contains(forbidden) {
+                return Err("出于安全考虑，禁止写入系统启动项或敏感配置目录".to_string());
+            }
         }
-    }
+        Ok(())
+    };
+    check_sensitive_path(trimmed)?;
 
     let resolve_logical_canon = |target: &Path| -> Option<PathBuf> {
         if let Ok(c) = fs::canonicalize(target) {
@@ -3051,8 +3094,13 @@ pub fn validate_export_target_path(
         None
     };
 
+    let resolved_target_opt = resolve_logical_canon(&path);
+    if let Some(ref resolved_target) = resolved_target_opt {
+        check_sensitive_path(&resolved_target.to_string_lossy())?;
+    }
+
     if let (Ok(canon_app_data), Some(resolved_target)) =
-        (fs::canonicalize(app_data_dir), resolve_logical_canon(&path))
+        (fs::canonicalize(app_data_dir), resolved_target_opt.as_ref())
     {
         if let Ok(rel) = resolved_target.strip_prefix(&canon_app_data) {
             // Allow user-visible media subfolders (`images/`, `videos/`, `recordings/`, `captures/`)

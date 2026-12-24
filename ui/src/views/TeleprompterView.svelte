@@ -92,6 +92,7 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       if (editing) {
@@ -109,6 +110,8 @@
       }
       return;
     }
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if (e.key === ' ') {
       e.preventDefault();
       togglePlay();
@@ -424,7 +427,8 @@
   .tp-footer {
     display: flex;
     align-items: center;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 6px 10px;
     padding: 5px 10px;
     background: #111c33;
     border-top: 1px solid rgba(148, 163, 184, 0.18);

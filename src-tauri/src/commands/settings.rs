@@ -208,14 +208,17 @@ pub async fn save_app_settings(
                 pinshot_core::MIN_SPLIT_DOCK_LOGICAL_WIDTH,
                 pinshot_core::MAX_SPLIT_DOCK_LOGICAL_WIDTH,
             );
-            let mut guard = st
-                .settings
-                .lock()
-                .map_err(|_| "settings lock poisoned".to_string())?;
-            let changed = guard.hotkeys != next.hotkeys;
-            let dock_changed = guard.split_dock_config != next.split_dock_config;
-            *guard = next;
-            st.persist_settings(&guard);
+            let (changed, dock_changed, snap) = {
+                let mut guard = st
+                    .settings
+                    .lock()
+                    .map_err(|_| "settings lock poisoned".to_string())?;
+                let changed = guard.hotkeys != next.hotkeys;
+                let dock_changed = guard.split_dock_config != next.split_dock_config;
+                *guard = next;
+                (changed, dock_changed, guard.clone())
+            };
+            st.persist_settings(&snap);
             Ok::<(bool, bool, bool, bool), String>((
                 changed,
                 dock_changed,
@@ -276,16 +279,19 @@ pub async fn update_hotkey_binding(
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut guard = st
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        if let Some(binding) = guard.hotkeys.iter_mut().find(|h| h.action == action) {
-            binding.shortcut = shortcut.trim().to_string();
-            binding.enabled = enabled;
-            binding.conflict_message.clear();
-        }
-        st.persist_settings(&guard);
+        let snap = {
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            if let Some(binding) = guard.hotkeys.iter_mut().find(|h| h.action == action) {
+                binding.shortcut = shortcut.trim().to_string();
+                binding.enabled = enabled;
+                binding.conflict_message.clear();
+            }
+            guard.clone()
+        };
+        st.persist_settings(&snap);
         Ok::<(), String>(())
     })
     .await
@@ -313,12 +319,15 @@ pub async fn rebind_hotkeys(
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut guard = st
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.hotkeys = bindings;
-        st.persist_settings(&guard);
+        let snap = {
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            guard.hotkeys = bindings;
+            guard.clone()
+        };
+        st.persist_settings(&snap);
         Ok::<(), String>(())
     })
     .await
@@ -341,12 +350,15 @@ pub async fn reset_default_hotkeys(
     let app_bg = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut guard = st
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.hotkeys = default_hotkeys();
-        st.persist_settings(&guard);
+        let snap = {
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            guard.hotkeys = default_hotkeys();
+            guard.clone()
+        };
+        st.persist_settings(&snap);
         Ok::<(), String>(())
     })
     .await
@@ -432,10 +444,10 @@ pub async fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool
         let st = app_bg.state::<AppState>();
         let updated_settings = st.settings.lock().ok().map(|mut guard| {
             guard.launch_at_startup = actual;
-            st.persist_settings(&guard);
             guard.clone()
         });
         if let Some(updated) = updated_settings {
+            st.persist_settings(&updated);
             let _ = app_bg.emit("settings-updated", &updated);
         }
         Ok::<bool, String>(actual)
@@ -518,9 +530,9 @@ pub async fn complete_onboarding(
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
             guard.onboarding_completed = true;
-            st.persist_settings(&guard);
             guard.clone()
         };
+        st.persist_settings(&updated);
         let trial_ent = if start_trial_now {
             st.start_trial().ok()
         } else {
@@ -543,13 +555,16 @@ pub async fn dismiss_rating_prompt(app: AppHandle) -> Result<AppSettings, String
     let app_bg = app.clone();
     let updated = tauri::async_runtime::spawn_blocking(move || {
         let st = app_bg.state::<AppState>();
-        let mut guard = st
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.rating_prompt_dismissed = true;
-        st.persist_settings(&guard);
-        Ok::<AppSettings, String>(guard.clone())
+        let updated = {
+            let mut guard = st
+                .settings
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            guard.rating_prompt_dismissed = true;
+            guard.clone()
+        };
+        st.persist_settings(&updated);
+        Ok::<AppSettings, String>(updated)
     })
     .await
     .map_err(|e| format!("更新引导状态线程异常: {e}"))??;

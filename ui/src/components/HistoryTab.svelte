@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import { thumbUrl } from '../lib/api';
+  import { modalFocus } from '../lib/uiUtils';
   import {
     formatFileSize,
     type CaptureHistoryItem,
@@ -51,7 +52,7 @@
     onRevealItem?: (item: CaptureHistoryItem) => void;
     onExportItems?: (itemIds: string[]) => Promise<boolean> | void;
     onDeleteItemsBatch?: (itemIds: string[]) => Promise<boolean> | void;
-    frameUrl: (frameId: string) => string;
+    frameUrl?: (frameId: string) => string;
   }
 
   let {
@@ -89,7 +90,6 @@
     onRevealItem,
     onExportItems,
     onDeleteItemsBatch,
-    frameUrl,
   }: Props = $props();
 
   type FilterKind = 'all' | 'starred' | CaptureHistoryKind;
@@ -134,6 +134,16 @@
 
   let stitchMode = $state(false);
   let selectedIds = $state<string[]>([]);
+
+  // Prune stale selectedIds whenever items are deleted or pruned in the background.
+  $effect(() => {
+    if (selectedIds.length === 0) return;
+    const liveIds = new Set(items.map((it) => it.id));
+    const pruned = selectedIds.filter((id) => liveIds.has(id));
+    if (pruned.length !== selectedIds.length) {
+      selectedIds = pruned;
+    }
+  });
   let stitchDirection = $state<MultiStitchDirection>('vertical');
   let stitchGapPx = $state(12);
   let pdfPageSizeMode = $state<PdfPageSizeMode>('a4_portrait');
@@ -321,25 +331,32 @@
   const visibleEntries = $derived(displayEntries.slice(0, visibleLimit));
   const remainingEntryCount = $derived(Math.max(0, displayEntries.length - visibleEntries.length));
 
-  function highlightSnippetTokens(text: string, query: string): HighlightSegment[] {
-    if (!text) return [];
-    const terms = query
+  const compiledHighlight = $derived.by<{ re: RegExp; lowerSet: Set<string> } | null>(() => {
+    const terms = keyword
       .trim()
       .split(/\s+/)
       .map((t) => t.trim())
       .filter((t) => t.length > 0);
-    if (terms.length === 0) {
-      return [{ text, match: false }];
-    }
-    const escaped = terms
+    if (terms.length === 0) return null;
+    const escaped = [...terms]
       .sort((a, b) => b.length - a.length)
       .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const re = new RegExp(`(${escaped.join('|')})`, 'gi');
-    const parts = text.split(re).filter((p) => p.length > 0);
-    const lowerTerms = terms.map((t) => t.toLowerCase());
+    return {
+      re: new RegExp(`(${escaped.join('|')})`, 'gi'),
+      lowerSet: new Set(terms.map((t) => t.toLowerCase())),
+    };
+  });
+
+  function highlightSnippetTokens(text: string): HighlightSegment[] {
+    if (!text) return [];
+    const compiled = compiledHighlight;
+    if (!compiled) {
+      return [{ text, match: false }];
+    }
+    const parts = text.split(compiled.re).filter((p) => p.length > 0);
     return parts.map((part) => ({
       text: part,
-      match: lowerTerms.includes(part.toLowerCase()),
+      match: compiled.lowerSet.has(part.toLowerCase()),
     }));
   }
 
@@ -576,6 +593,7 @@
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
   function handleGuideKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
     if (guideModalOpen && e.key === 'Escape' && !exportingGuide) {
       e.stopPropagation();
       guideModalOpen = false;
@@ -957,7 +975,13 @@
               onclick={() => toggleSelect(item)}
             >
               {#if item.frameId}
-                <img src={thumbUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
+                <img
+                  src={thumbUrl(item.frameId)}
+                  alt={item.title}
+                  class="thumb-img"
+                  loading="lazy"
+                  decoding="async"
+                />
               {:else}
                 <div class="thumb-placeholder">
                   <span>{item.kind === 'recording' ? '🎬' : item.kind === 'gif' ? '🎞' : '🖼'}</span>
@@ -973,7 +997,13 @@
           {:else}
             <div class="thumb-wrap">
               {#if item.frameId}
-                <img src={thumbUrl(item.frameId)} alt={item.title} class="thumb-img" loading="lazy" />
+                <img
+                  src={thumbUrl(item.frameId)}
+                  alt={item.title}
+                  class="thumb-img"
+                  loading="lazy"
+                  decoding="async"
+                />
               {:else}
                 <div class="thumb-placeholder">
                   <span>{item.kind === 'recording' ? '🎬' : item.kind === 'gif' ? '🎞' : '🖼'}</span>
@@ -1033,8 +1063,8 @@
             </div>
 
             {#if entry.snippet}
-              <p class="ocr-snippet" class:hit-snippet={keyword.trim().length > 0}>
-                {#each highlightSnippetTokens(entry.snippet, keyword) as seg}
+              <p class="ocr-snippet" data-i18n-skip class:hit-snippet={keyword.trim().length > 0}>
+                {#each highlightSnippetTokens(entry.snippet) as seg}
                   {#if seg.match}
                     <mark class="ocr-mark">{seg.text}</mark>
                   {:else}
@@ -1220,7 +1250,7 @@
       if (e.target === e.currentTarget && !exportingGuide) guideModalOpen = false;
     }}
   >
-    <div class="guide-modal studio-modal-card">
+    <div class="guide-modal studio-modal-card" use:modalFocus>
       <div class="gm-head">
         <div>
           <h3>📘 生成图文操作手册</h3>
@@ -1229,6 +1259,7 @@
         <button
           type="button"
           class="btn btn-sm btn-secondary"
+          disabled={exportingGuide}
           aria-label="关闭操作手册编排窗口"
           onclick={() => (guideModalOpen = false)}
         >
@@ -1302,7 +1333,13 @@
             <div class="gm-step-left">
               <span class="gm-step-badge mono">步骤 {String(idx + 1).padStart(2, '0')}</span>
               {#if step.frameId}
-                <img src={frameUrl(step.frameId)} alt={step.title} class="gm-step-thumb" />
+                <img
+                  src={thumbUrl(step.frameId)}
+                  alt={step.title}
+                  class="gm-step-thumb"
+                  loading="lazy"
+                  decoding="async"
+                />
               {:else}
                 <div class="gm-step-thumb placeholder mono">{step.width}×{step.height}</div>
               {/if}
@@ -1362,6 +1399,7 @@
           <button
             type="button"
             class="btn btn-secondary"
+            disabled={exportingGuide}
             aria-label="取消生成操作手册"
             onclick={() => (guideModalOpen = false)}
           >
@@ -1396,11 +1434,14 @@
 
   .search-wrap {
     position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .search-icon {
     position: absolute;
-    left: 10px;
+    inset-inline-start: 10px;
     top: 50%;
     transform: translateY(-50%);
     color: var(--text-muted);
@@ -1410,7 +1451,7 @@
   }
 
   .search-wrap .search-input {
-    padding-left: 30px;
+    padding-inline-start: 30px;
   }
 
   .stitch-bar {
@@ -1515,12 +1556,6 @@
     color: #ffffff;
   }
 
-  .search-wrap {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
   .search-input {
     width: 270px;
     height: 32px;
@@ -1589,6 +1624,8 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 260px;
     transition: border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
   }
 
@@ -1641,7 +1678,7 @@
   .kind-pill {
     position: absolute;
     top: 8px;
-    left: 8px;
+    inset-inline-start: 8px;
     padding: 2px 7px;
     border-radius: 5px;
     font-size: 10.5px;
@@ -1653,7 +1690,7 @@
   .indexed-pill {
     position: absolute;
     top: 8px;
-    right: 8px;
+    inset-inline-end: 8px;
     width: 20px;
     height: 20px;
     border-radius: 99px;
@@ -1669,7 +1706,7 @@
   .select-badge {
     position: absolute;
     top: 8px;
-    right: 8px;
+    inset-inline-end: 8px;
     width: 24px;
     height: 24px;
     border-radius: 99px;
@@ -1736,7 +1773,7 @@
 
   .star-btn {
     position: absolute;
-    right: 8px;
+    inset-inline-end: 8px;
     bottom: 8px;
     width: 26px;
     height: 26px;

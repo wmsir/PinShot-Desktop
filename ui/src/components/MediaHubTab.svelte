@@ -3,6 +3,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
   import MediaPlayerSettingsModal from './MediaPlayerSettingsModal.svelte';
+  import { preferredScrollBehavior } from '../lib/uiUtils';
   import {
     broadcastMediaPlayerPrefsUpdated,
     browseMediaSourceDir,
@@ -2550,16 +2551,17 @@
   $effect(() => {
     const activeId = activeCue?.id;
     if (!activeId || !isPlayerVisible) return;
+    const behavior = preferredScrollBehavior();
     if (audioLyricsContainerEl) {
       const el = audioLyricsContainerEl.querySelector('.lyric-line.active') as HTMLElement | null;
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        el.scrollIntoView({ behavior, block: 'center', inline: 'nearest' });
       }
     }
     if (sidebarCueListEl && sidePanelTab === 'subtitles' && !editingSubtitles) {
       const el = sidebarCueListEl.querySelector('.cue-row.active') as HTMLElement | null;
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+        el.scrollIntoView({ behavior, block: 'nearest', inline: 'nearest' });
       }
     }
   });
@@ -2715,6 +2717,7 @@
     }
 
     const onKey = (ev: KeyboardEvent) => {
+      if (!active || ev.isComposing || ev.keyCode === 229) return;
       if (bgPickerOpen && ev.key === 'Escape') {
         bgPickerOpen = false;
         return;
@@ -3496,7 +3499,7 @@
               {#if hoverPreviewVisible}
                 <div class="frame-hover-pop" style={`left: ${Math.max(8, Math.min(92, hoverPreviewPct))}%;`}>
                   {#if hoverPreviewUrl && !isAudioMode}
-                    <img src={hoverPreviewUrl} alt="帧预览" />
+                    <img src={hoverPreviewUrl} alt="帧预览" decoding="async" />
                   {/if}
                   <span class="mono">{formatTimecodeWithFrames(hoverPreviewMs, session.fps || 24)}</span>
                 </div>
@@ -6053,6 +6056,43 @@
     background: rgba(255, 255, 255, 0.88);
     border-color: rgba(148, 163, 184, 0.34);
     color: #334155;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .mini-chip:hover:not(.active),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-studio .mini-chip:hover:not(.active) {
+    background: rgba(226, 232, 240, 0.92);
+    border-color: rgba(59, 130, 246, 0.44);
+    color: #0f172a;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .hud-pill-btn:hover,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn:hover,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn-xs:hover,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .ab-btn:hover,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vol-pct:hover,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .hud-pill-btn:hover,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .t-btn:hover,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .t-btn-xs:hover,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .ab-btn:hover,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .vol-pct:hover {
+    background: rgba(219, 234, 254, 0.9);
+    border-color: rgba(59, 130, 246, 0.45);
+    color: #0f172a;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .ab-btn.active,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vol-pct.boosted,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .ab-btn.active,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .vol-pct.boosted {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(217, 119, 6, 0.52);
+    color: #92400e;
+  }
+
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line:hover:not(.active),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .lyric-line:hover:not(.active) {
+    color: #0f172a;
+    background: rgba(37, 99, 235, 0.08);
   }
 
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .eq-more-chip,

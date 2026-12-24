@@ -550,12 +550,13 @@ function drawCaptionOnContext(
   cue: StudioCaptionCue,
   project: VideoStudioProject,
   canvasW: number,
-  canvasH: number
+  canvasH: number,
+  referenceFrameHeight = canvasH
 ): void {
   const text = cue.text.trim();
   if (!text) return;
   const cap = project.captions;
-  const scale = Math.max(0.55, canvasH / 720);
+  const scale = Math.max(0.55, referenceFrameHeight / 720);
   const fontPx = Math.round(clamp(cap.fontSizePx, 14, 72) * scale);
   ctx.save();
   ctx.font = `700 ${fontPx}px "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif`;
@@ -894,30 +895,35 @@ export function renderStudioOverlayStampsForExport(
     y: number
   ): void => {
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(2, Math.round(w));
-    canvas.height = Math.max(2, Math.round(h));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    drawFn(ctx, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/png');
-    const b64 = dataUrl.split(',')[1] || '';
-    if (b64) {
-      stamps.push({
-        id,
-        startMs,
-        endMs,
-        x: Math.round(x),
-        y: Math.round(y),
-        width: canvas.width,
-        height: canvas.height,
-        pngBase64: b64,
-      });
+    try {
+      canvas.width = Math.max(2, Math.round(w));
+      canvas.height = Math.max(2, Math.round(h));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      drawFn(ctx, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/png');
+      const b64 = dataUrl.split(',')[1] || '';
+      if (b64) {
+        stamps.push({
+          id,
+          startMs,
+          endMs,
+          x: Math.round(x),
+          y: Math.round(y),
+          width: canvas.width,
+          height: canvas.height,
+          pngBase64: b64,
+        });
+      }
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
     }
   };
 
   // Caption cues rendered in a horizontal strip centered at positionY
   if (project.captions.enabled) {
-    const stripH = clamp(Math.round(ch * 0.24), 96, 360);
+    const stripH = clamp(Math.round(ch * 0.28), 96, Math.max(360, Math.round(ch * 0.36)));
     const centerY = clamp(project.captions.positionY, 0.12, 0.94) * ch;
     const stripY = Math.round(clamp(centerY - stripH / 2, 0, Math.max(0, ch - stripH)));
     for (const cue of project.captions.cues) {
@@ -934,7 +940,7 @@ export function renderStudioOverlayStampsForExport(
               positionY: 0.5,
             },
           };
-          drawCaptionOnContext(ctx, cue, fakeProject, w, h);
+          drawCaptionOnContext(ctx, cue, fakeProject, w, h, ch);
         },
         cw,
         stripH,

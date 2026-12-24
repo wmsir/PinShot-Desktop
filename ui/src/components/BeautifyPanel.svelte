@@ -72,7 +72,17 @@
       watermark: { ...config.watermark, [key]: value },
     });
   }
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeyDown} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside

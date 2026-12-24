@@ -139,17 +139,8 @@
     let unlisten: (() => void) | null = null;
 
     void (async () => {
-      try {
-        const cfg = await getCameraBubbleConfig();
-        if (!disposed) {
-          config = cfg;
-        }
-      } catch {
-        // Default config
-      }
-      if (!disposed) {
-        await startCamera(config.deviceId);
-      }
+      // Subscribe BEFORE awaiting getCameraBubbleConfig/startCamera (which can pause on an OS
+      // permission prompt) so close/reconfigure events never get missed during initialization.
       const fn = await subscribeEvent<CameraBubbleConfig>('camera-bubble-updated', (next) => {
         if (disposed || !next) return;
         const devChanged = (next.deviceId ?? null) !== (config.deviceId ?? null);
@@ -161,8 +152,23 @@
           void startCamera(next.deviceId);
         }
       });
-      if (disposed) fn();
-      else unlisten = fn;
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+
+      try {
+        const cfg = await getCameraBubbleConfig();
+        if (!disposed) {
+          config = cfg;
+        }
+      } catch {
+        // Default config
+      }
+      if (!disposed && config.enabled) {
+        await startCamera(config.deviceId);
+      }
     })();
 
     return () => {
@@ -431,7 +437,8 @@
     transition: opacity 140ms ease;
   }
 
-  .hover-bar.visible {
+  .hover-bar.visible,
+  .bubble-shell:focus-within .hover-bar {
     opacity: 1;
     pointer-events: auto;
   }

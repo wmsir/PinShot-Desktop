@@ -132,7 +132,7 @@
     { id: 'bottom_left', label: '左下角' },
     { id: 'top_right', label: '右上角' },
     { id: 'top_left', label: '左上角' },
-    { id: 'center_tiled', label: '全图平铺防伪' },
+    { id: 'center_tile', label: '全图平铺防伪' },
   ];
 
   let session = $state<PhotoEditorSession | null>(null);
@@ -625,6 +625,7 @@
   }
 
   function handleResizeWidthInput(raw: number): void {
+    pushUndoSnapshot();
     const val = Math.min(8192, Math.max(1, Math.round(raw || 1)));
     const ratio = outputDims.cropW / Math.max(1, outputDims.cropH);
     const nextH = editState.transform.lockAspect
@@ -642,6 +643,7 @@
   }
 
   function handleResizeHeightInput(raw: number): void {
+    pushUndoSnapshot();
     const val = Math.min(8192, Math.max(1, Math.round(raw || 1)));
     const ratio = outputDims.cropW / Math.max(1, outputDims.cropH);
     const nextW = editState.transform.lockAspect
@@ -1039,6 +1041,7 @@
         skipCrop: false,
         selectedAnnotationId: null,
         showSelectionChrome: false,
+        isolatedExport: true,
       }
     );
     const ctx = offscreen.getContext('2d', { willReadFrequently: true });
@@ -1808,6 +1811,7 @@
               placeholder="输入标注文字（Ctrl+Enter 确认，Esc 取消）"
               aria-label="输入照片文字标注内容"
               onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Escape') {
                   textDraftOpen = false;
                   textDraftValue = '';
@@ -1922,6 +1926,8 @@
                   aria-label="调整滤镜混合强度"
                   onpointerdown={beginSliderGesture}
                   onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
             {/if}
@@ -2048,6 +2054,8 @@
                 aria-label="微调照片旋转水平角度"
                 onpointerdown={beginSliderGesture}
                 onpointerup={endSliderGesture}
+                onpointercancel={endSliderGesture}
+                onchange={endSliderGesture}
               />
             </div>
           </section>
@@ -2382,6 +2390,8 @@
                   aria-label="调整画框外留白边距"
                   onpointerdown={beginSliderGesture}
                   onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
 
@@ -2399,6 +2409,8 @@
                   aria-label="调整画框内照片圆角"
                   onpointerdown={beginSliderGesture}
                   onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
 
@@ -2416,6 +2428,8 @@
                   aria-label="调整画框阴影强度"
                   onpointerdown={beginSliderGesture}
                   onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
             {/if}
@@ -2467,6 +2481,10 @@
                   step="0.02"
                   bind:value={editState.frame.watermark.opacity}
                   aria-label="调整水印文字透明度"
+                  onpointerdown={beginSliderGesture}
+                  onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
 
@@ -2482,6 +2500,10 @@
                   step="2"
                   bind:value={editState.frame.watermark.fontSizePx}
                   aria-label="调整水印文字字号"
+                  onpointerdown={beginSliderGesture}
+                  onpointerup={endSliderGesture}
+                  onpointercancel={endSliderGesture}
+                  onchange={endSliderGesture}
                 />
               </label>
             {/if}
@@ -2692,7 +2714,7 @@
   }
 
   .pe-topbar {
-    height: 48px;
+    min-height: 48px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -2701,6 +2723,12 @@
     padding: 0 12px;
     background: var(--bg-card);
     border-bottom: 1px solid var(--border-subtle);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .pe-topbar::-webkit-scrollbar {
+    display: none;
   }
 
   .pe-top-left,
@@ -2710,6 +2738,11 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+  }
+
+  .pe-top-center,
+  .pe-top-right {
+    flex-shrink: 0;
   }
 
   .pe-top-left {

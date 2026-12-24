@@ -896,15 +896,23 @@ pub fn delete_clipboard_entry(
     if let Ok(mut q) = state.clipboard_queue.lock() {
         q.retain(|id| id != &entry_id);
     }
-    if let Some(path) = removed_path {
-        if !path.is_empty() {
-            let pb = Path::new(&path);
-            if state.is_path_inside_managed_storage(pb) {
-                let _ = fs::remove_file(pb);
+    let app_bg = app.clone();
+    let eid_bg = entry_id;
+    let _ = thread::Builder::new()
+        .name("pinshot-clipboard-del".to_string())
+        .spawn(move || {
+            if let Some(st) = app_bg.try_state::<AppState>() {
+                if let Some(path) = removed_path {
+                    if !path.is_empty() {
+                        let pb = Path::new(&path);
+                        if st.is_path_inside_managed_storage(pb) {
+                            let _ = fs::remove_file(pb);
+                        }
+                    }
+                }
+                st.remove_cached_thumbnail(&eid_bg);
             }
-        }
-    }
-    state.remove_cached_thumbnail(&entry_id);
+        });
     let _ = app.emit("clipboard-updated", true);
     Ok(())
 }
@@ -1061,7 +1069,7 @@ pub fn add_to_staging_shelf(
     } else if item.subtitle.trim().is_empty() && !item.preview_text.trim().is_empty() {
         item.subtitle = item.preview_text.clone();
     }
-    let snapshot = {
+    let (snapshot, evicted_frames) = {
         let mut guard = state
             .staging_shelf
             .lock()
@@ -1078,12 +1086,22 @@ pub fn add_to_staging_shelf(
                     && existing.kind == "text"
                     && existing.text_content == item.text_content)
         });
+        let mut evicted_fids = Vec::new();
         if !dup {
             guard.insert(0, item);
-            guard.truncate(40);
+            if guard.len() > 40 {
+                for dropped in guard.drain(40..) {
+                    if !dropped.frame_id.is_empty() {
+                        evicted_fids.push(dropped.frame_id);
+                    }
+                }
+            }
         }
-        guard.clone()
+        (guard.clone(), evicted_fids)
     };
+    for fid in evicted_frames {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
     let _ = app.emit("staging-shelf-updated", true);
     Ok(snapshot)
 }
@@ -1094,14 +1112,27 @@ pub fn remove_from_staging_shelf(
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<Vec<StagingShelfItem>, String> {
-    let snapshot = {
+    let (snapshot, removed_frames) = {
         let mut guard = state
             .staging_shelf
             .lock()
             .map_err(|_| "staging_shelf lock poisoned".to_string())?;
-        guard.retain(|it| it.id != item_id);
-        guard.clone()
+        let mut removed_fids = Vec::new();
+        guard.retain(|it| {
+            if it.id == item_id {
+                if !it.frame_id.is_empty() {
+                    removed_fids.push(it.frame_id.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        (guard.clone(), removed_fids)
     };
+    for fid in removed_frames {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
     let _ = app.emit("staging-shelf-updated", true);
     Ok(snapshot)
 }
@@ -1111,14 +1142,20 @@ pub fn clear_staging_shelf(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<StagingShelfItem>, String> {
-    let snapshot = {
+    let (snapshot, cleared_frames) = {
         let mut guard = state
             .staging_shelf
             .lock()
             .map_err(|_| "staging_shelf lock poisoned".to_string())?;
-        guard.clear();
-        guard.clone()
+        let cleared_fids: Vec<String> = guard
+            .drain(..)
+            .filter_map(|it| (!it.frame_id.is_empty()).then_some(it.frame_id))
+            .collect();
+        (guard.clone(), cleared_fids)
     };
+    for fid in cleared_frames {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
     let _ = app.emit("staging-shelf-updated", true);
     Ok(snapshot)
 }

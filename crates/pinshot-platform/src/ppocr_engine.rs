@@ -96,7 +96,7 @@ struct LoadedPpOcrSessions {
     charset: Vec<String>,
 }
 
-static GLOBAL_ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+static GLOBAL_ORT_ENV: OnceLock<Mutex<Option<&'static Environment>>> = OnceLock::new();
 static CACHED_SESSIONS: OnceLock<Mutex<Option<LoadedPpOcrSessions>>> = OnceLock::new();
 static LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -151,17 +151,26 @@ pub fn plan_rec_batches(widths: &[u32], batch_size: usize) -> Vec<Vec<usize>> {
 }
 
 fn ensure_ort_env(runtime_lib_path: &Path) -> PlatformResult<&'static Environment> {
-    let res = GLOBAL_ORT_ENV.get_or_init(|| {
-        ort::init_from(runtime_lib_path)
-            .map_err(|e| format!("无法加载 ONNX Runtime 动态库 ({}): {e}", runtime_lib_path.display()))?
-            .with_name("pinshot-ppocrv5")
-            .build()
-            .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))
-    });
-    match res {
-        Ok(env) => Ok(env),
-        Err(msg) => Err(PlatformError::Ocr(msg.clone())),
+    let slot = GLOBAL_ORT_ENV.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| PlatformError::Ocr("初始化离线 OCR 运行环境锁异常".to_string()))?;
+    if let Some(env) = *guard {
+        return Ok(env);
     }
+    let env = ort::init_from(runtime_lib_path)
+        .map_err(|e| {
+            PlatformError::Ocr(format!(
+                "无法加载离线 OCR 推理运行库 ({}): {e}",
+                runtime_lib_path.display()
+            ))
+        })?
+        .with_name("pinshot-ppocrv5")
+        .build()
+        .map_err(|e| PlatformError::Ocr(format!("初始化离线 OCR 运行环境失败: {e}")))?;
+    let leaked: &'static Environment = Box::leak(Box::new(env));
+    *guard = Some(leaked);
+    Ok(leaked)
 }
 
 pub fn ppocr_model_dir(app_data_dir: &Path) -> PathBuf {
@@ -326,8 +335,12 @@ pub fn install_ppocr_pack_from_zip_bytes(
         }
         let dst = target_dir.join(name);
         if let Err(copy_err) = fs::copy(&src, &dst) {
-            // If runtime DLL is already loaded in-process on Windows and unchanged, allow keeping it.
+            // If runtime DLL is already loaded in-process on Windows, keep the active on-disk DLL
+            // and record its actual SHA-256 so the manifest stays consistent on next startup.
             if name == ORT_RUNTIME_LIB_NAME && dst.is_file() {
+                if let Ok(existing_bytes) = fs::read(&dst) {
+                    runtime_lib_sha256 = sha256_hex_bytes(&existing_bytes);
+                }
                 continue;
             }
             let _ = fs::remove_dir_all(&stage_dir);
@@ -425,15 +438,18 @@ fn load_or_get_sessions<'a>(
                 )
             })?;
         let expected_rt_sha = installed_meta.runtime_lib_sha256.trim();
-        if !expected_rt_sha.is_empty() {
-            let rt_bytes = fs::read(&lib_path)
-                .map_err(|e| PlatformError::Ocr(format!("读取推理运行库失败: {e}")))?;
-            let actual_rt_sha = sha256_hex_bytes(&rt_bytes);
-            if !actual_rt_sha.eq_ignore_ascii_case(expected_rt_sha) {
-                return Err(PlatformError::Ocr(
-                    "高精度 OCR 推理运行库 SHA-256 完整性校验失败，已阻止加载，请重新安装".to_string(),
-                ));
-            }
+        if expected_rt_sha.is_empty() {
+            return Err(PlatformError::Ocr(
+                "高精度 OCR 引擎包缺少运行库完整性摘要，已阻止加载，请重新安装".to_string(),
+            ));
+        }
+        let rt_bytes = fs::read(&lib_path)
+            .map_err(|e| PlatformError::Ocr(format!("读取推理运行库失败: {e}")))?;
+        let actual_rt_sha = sha256_hex_bytes(&rt_bytes);
+        if !actual_rt_sha.eq_ignore_ascii_case(expected_rt_sha) {
+            return Err(PlatformError::Ocr(
+                "高精度 OCR 推理运行库 SHA-256 完整性校验失败，已阻止加载，请重新安装".to_string(),
+            ));
         }
 
         let env = ensure_ort_env(&lib_path)?;

@@ -195,8 +195,11 @@ async fn put_bytes_to_remote(
     sub_prefix: &str,
     file_name: &str,
     mime: &str,
-    bytes: &[u8],
+    bytes: Vec<u8>,
 ) -> Result<String, String> {
+    const LARGE_WEBDAV_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_CUSTOM_HTTP_RESP_BYTES: usize = 1024 * 1024;
+
     let endpoint = cfg.endpoint.trim();
     if !is_safe_http_url(endpoint) {
         return Err("云盘 / NAS 服务地址必须以 https:// 或 http:// 开头".to_string());
@@ -225,13 +228,9 @@ async fn put_bytes_to_remote(
                 req.send()
             };
 
-            let resp = send_put(put_url.clone(), bytes.to_vec())
-                .await
-                .map_err(|e| format!("连接 WebDAV 服务失败，请检查网络与地址 ({e})"))?;
-            let status = resp.status();
-            let final_status = if status == reqwest::StatusCode::CONFLICT
-                || status == reqwest::StatusCode::NOT_FOUND
-            {
+            let final_status = if bytes.len() > LARGE_WEBDAV_THRESHOLD_BYTES {
+                // Ensure parent WebDAV collections before sending large (>8 MB) payloads so we move
+                // `bytes` once into the HTTP body without doubling up to 512 MB in RAM.
                 ensure_webdav_collections(
                     client,
                     endpoint,
@@ -241,12 +240,34 @@ async fn put_bytes_to_remote(
                     secret,
                 )
                 .await;
-                let retry_resp = send_put(put_url.clone(), bytes.to_vec())
+                let resp = send_put(put_url.clone(), bytes)
                     .await
-                    .map_err(|e| format!("自动建目录后重试 WebDAV 上传失败 ({e})"))?;
-                retry_resp.status()
+                    .map_err(|e| format!("连接 WebDAV 服务失败，请检查网络与地址 ({e})"))?;
+                resp.status()
             } else {
-                status
+                let resp = send_put(put_url.clone(), bytes.clone())
+                    .await
+                    .map_err(|e| format!("连接 WebDAV 服务失败，请检查网络与地址 ({e})"))?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::CONFLICT
+                    || status == reqwest::StatusCode::NOT_FOUND
+                {
+                    ensure_webdav_collections(
+                        client,
+                        endpoint,
+                        &effective_prefix,
+                        file_name,
+                        user,
+                        secret,
+                    )
+                    .await;
+                    let retry_resp = send_put(put_url.clone(), bytes)
+                        .await
+                        .map_err(|e| format!("自动建目录后重试 WebDAV 上传失败 ({e})"))?;
+                    retry_resp.status()
+                } else {
+                    status
+                }
             };
 
             if !final_status.is_success() {
@@ -262,7 +283,7 @@ async fn put_bytes_to_remote(
         }
         ImageUploadProvider::S3Compatible => {
             let object_key = normalize_object_key(&effective_prefix, file_name);
-            let payload_hash = sha256_hex(bytes);
+            let payload_hash = sha256_hex(&bytes);
             let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
             let signed = sign_s3_put_request(&S3SigV4Input {
                 method: "PUT",
@@ -286,7 +307,7 @@ async fn put_bytes_to_remote(
                 .header("x-amz-date", signed.amz_date.as_str())
                 .header("x-amz-content-sha256", signed.payload_hash.as_str())
                 .header(reqwest::header::CONTENT_TYPE, mime)
-                .body(bytes.to_vec())
+                .body(bytes)
                 .send()
                 .await
                 .map_err(|e| format!("连接对象存储服务失败，请检查网络与服务地址 ({e})"))?;
@@ -308,7 +329,7 @@ async fn put_bytes_to_remote(
             } else {
                 cfg.custom_form_field.trim().to_string()
             };
-            let part = reqwest::multipart::Part::bytes(bytes.to_vec())
+            let part = reqwest::multipart::Part::bytes(bytes)
                 .file_name(file_name.to_string())
                 .mime_str(mime)
                 .map_err(|e| format!("构建上传表单失败: {e}"))?;
@@ -319,12 +340,21 @@ async fn put_bytes_to_remote(
                 let header_val = validate_custom_header_value(secret)?;
                 req = req.header(header_name, header_val);
             }
-            let resp = req
+            let mut resp = req
                 .send()
                 .await
                 .map_err(|e| format!("连接自定义图床服务失败，请检查网络与接口地址 ({e})"))?;
             let status = resp.status();
-            let resp_text = resp.text().await.unwrap_or_default();
+            let mut resp_buf = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if resp_buf.len().saturating_add(chunk.len()) > MAX_CUSTOM_HTTP_RESP_BYTES {
+                    let remain = MAX_CUSTOM_HTTP_RESP_BYTES.saturating_sub(resp_buf.len());
+                    resp_buf.extend_from_slice(&chunk[..remain]);
+                    break;
+                }
+                resp_buf.extend_from_slice(&chunk);
+            }
+            let resp_text = String::from_utf8_lossy(&resp_buf);
             if !status.is_success() {
                 return Err(format!(
                     "自定义图床上传失败（HTTP {status}），请检查接口参数与鉴权密钥"
@@ -571,7 +601,7 @@ async fn upload_rgba_internal(
 
     let client = build_upload_client(30)?;
     let uploaded_url =
-        put_bytes_to_remote(&client, &cfg, &secret, "", &file_name, mime, &image_bytes).await?;
+        put_bytes_to_remote(&client, &cfg, &secret, "", &file_name, mime, image_bytes).await?;
 
     let alt_text = if file_name_hint.trim().is_empty() {
         "PinShot"
@@ -710,7 +740,7 @@ pub async fn sync_video_to_cloud_nas_silently(app: AppHandle, history_id: String
         "videos",
         &file_name,
         "video/mp4",
-        &bytes,
+        bytes,
     )
     .await
     {
@@ -781,7 +811,7 @@ pub async fn upload_media_file_for_share(
     .map_err(|e| format!("准备上传视频线程异常: {e}"))??;
 
     let client = build_upload_client(180)?;
-    let url = put_bytes_to_remote(&client, &cfg, &secret, "videos", &file_name, mime, &bytes).await?;
+    let url = put_bytes_to_remote(&client, &cfg, &secret, "videos", &file_name, mime, bytes).await?;
     let url_copy = url.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let _ = copy_text_to_clipboard(&url_copy);
@@ -926,7 +956,7 @@ pub async fn upload_history_item(
                 .ok_or_else(|| "未找到目标历史记录".to_string())?;
             let resolved = st
                 .resolve_existing_media_path(&item.file_path, item.kind)
-                .unwrap_or_else(|| PathBuf::from(&item.file_path));
+                .ok_or_else(|| "目标媒体文件已移动或超出受管目录".to_string())?;
 
             let src = match item.kind {
                 CaptureHistoryKind::Recording | CaptureHistoryKind::Gif => {
@@ -1011,7 +1041,7 @@ pub async fn upload_history_item(
 
             let client = build_upload_client(timeout_secs)?;
             let uploaded_url = put_bytes_to_remote(
-                &client, &cfg, &secret, sub_prefix, &file_name, mime, &raw_bytes,
+                &client, &cfg, &secret, sub_prefix, &file_name, mime, raw_bytes,
             )
             .await?;
 
@@ -1175,15 +1205,16 @@ pub async fn sync_storage_to_cloud_nas(
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{id}.{default_ext}"));
+            let byte_len = bytes.len() as u64;
             if let Err(e) =
-                put_bytes_to_remote(&client, &cfg, &secret, sub_prefix, &fname, mime, &bytes).await
+                put_bytes_to_remote(&client, &cfg, &secret, sub_prefix, &fname, mime, bytes).await
             {
                 sync_err = Some(e);
                 break;
             }
             manifest.insert(key);
             images_uploaded = images_uploaded.saturating_add(1);
-            bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
+            bytes_transferred = bytes_transferred.saturating_add(byte_len);
         }
     }
 
@@ -1218,6 +1249,7 @@ pub async fn sync_storage_to_cloud_nas(
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("{id}.mp4"));
+            let byte_len = bytes.len() as u64;
             if let Err(e) = put_bytes_to_remote(
                 &client,
                 &cfg,
@@ -1225,7 +1257,7 @@ pub async fn sync_storage_to_cloud_nas(
                 "videos",
                 &fname,
                 "video/mp4",
-                &bytes,
+                bytes,
             )
             .await
             {
@@ -1234,7 +1266,7 @@ pub async fn sync_storage_to_cloud_nas(
             }
             manifest.insert(key);
             videos_uploaded = videos_uploaded.saturating_add(1);
-            bytes_transferred = bytes_transferred.saturating_add(bytes.len() as u64);
+            bytes_transferred = bytes_transferred.saturating_add(byte_len);
         }
     }
 
@@ -1256,6 +1288,7 @@ pub async fn sync_storage_to_cloud_nas(
                             tauri::async_runtime::spawn_blocking(move || fs::read(&p_clone)).await
                         {
                             if !bytes.is_empty() {
+                                let byte_len = bytes.len() as u64;
                                 if let Err(e) = put_bytes_to_remote(
                                     &client,
                                     &cfg,
@@ -1263,7 +1296,7 @@ pub async fn sync_storage_to_cloud_nas(
                                     "clipboard/images",
                                     &fname,
                                     "image/png",
-                                    &bytes,
+                                    bytes,
                                 )
                                 .await
                                 {
@@ -1274,7 +1307,7 @@ pub async fn sync_storage_to_cloud_nas(
                                 clipboard_images_uploaded =
                                     clipboard_images_uploaded.saturating_add(1);
                                 bytes_transferred =
-                                    bytes_transferred.saturating_add(bytes.len() as u64);
+                                    bytes_transferred.saturating_add(byte_len);
                             }
                         }
                     }
@@ -1288,24 +1321,27 @@ pub async fn sync_storage_to_cloud_nas(
         if sync_err.is_none() {
             match serde_json::to_vec_pretty(&portable_entries) {
                 Err(e) => sync_err = Some(format!("序列化剪贴板数据失败: {e}")),
-                Ok(json_bytes) => match put_bytes_to_remote(
-                    &client,
-                    &cfg,
-                    &secret,
-                    "clipboard",
-                    "clipboard.json",
-                    "application/json",
-                    &json_bytes,
-                )
-                .await
-                {
-                    Err(e) => sync_err = Some(e),
-                    Ok(_) => {
-                        clipboard_entries_synced = portable_entries.len() as u32;
-                        bytes_transferred =
-                            bytes_transferred.saturating_add(json_bytes.len() as u64);
+                Ok(json_bytes) => {
+                    let json_len = json_bytes.len() as u64;
+                    match put_bytes_to_remote(
+                        &client,
+                        &cfg,
+                        &secret,
+                        "clipboard",
+                        "clipboard.json",
+                        "application/json",
+                        json_bytes,
+                    )
+                    .await
+                    {
+                        Err(e) => sync_err = Some(e),
+                        Ok(_) => {
+                            clipboard_entries_synced = portable_entries.len() as u32;
+                            bytes_transferred =
+                                bytes_transferred.saturating_add(json_len);
+                        }
                     }
-                },
+                }
             }
         }
     }
@@ -1425,12 +1461,17 @@ pub async fn pull_clipboard_from_cloud_nas(app: AppHandle) -> Result<CloudNasSyn
     let app_merge = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || {
         let st = app_merge.state::<AppState>();
-        if let Ok(mut guard) = st.clipboard_entries.lock() {
+        let evicted_all = if let Ok(mut guard) = st.clipboard_entries.lock() {
+            let mut all_evicted = Vec::new();
             for entry in remote_entries {
-                let _ = upsert_clipboard_entry(&mut guard, entry, max_items);
+                all_evicted.extend(upsert_clipboard_entry(&mut guard, entry, max_items));
             }
             st.persist_clipboard_entries();
-        }
+            all_evicted
+        } else {
+            Vec::new()
+        };
+        st.cleanup_evicted_clipboard_entries(evicted_all);
         st.flush_pending_persistence();
     })
     .await;

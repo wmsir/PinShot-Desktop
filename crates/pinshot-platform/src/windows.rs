@@ -1101,7 +1101,19 @@ pub fn apply_split_dock_work_area(
 
     let dock_rect = raw_rect_to_area(abd.rc);
     if dock_rect.width == 0 || dock_rect.height == 0 {
-        let _ = release_split_dock_work_area();
+        if let Some(active) = guard.take() {
+            let mut rem = RawAppBarData {
+                cb_size: std::mem::size_of::<RawAppBarData>() as u32,
+                hwnd: active.hwnd,
+                u_callback_message: active.callback_msg,
+                u_edge: active.u_edge,
+                rc: RawRect::default(),
+                l_param: 0,
+            };
+            unsafe {
+                let _ = SHAppBarMessage(ABM_REMOVE, &mut rem);
+            }
+        }
         return None;
     }
 

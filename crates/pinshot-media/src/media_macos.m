@@ -630,6 +630,7 @@ int pinshot_macos_recorder_finish(void *handle, bool *out_has_audio, char *err_b
         }];
         dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC));
         if (dispatch_semaphore_wait(sem, timeout) != 0) {
+            [rec.writer cancelWriting];
             pinshot_media_write_err(err_buf, err_len, @"Timed out finalizing AVAssetWriter");
             return -1;
         }

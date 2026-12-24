@@ -5,6 +5,7 @@
   import { localeStore } from '../lib/i18n';
   import { getPinShotLegalDoc, type LegalDocTab } from '../lib/legalDocs';
   import { DEVELOPER_LEGAL_ENTITY, SUPPORT_EMAIL } from '../lib/types';
+  import { modalFocus, preferredScrollBehavior } from '../lib/uiUtils';
 
   interface Props {
     initialTab: LegalDocTab;
@@ -41,7 +42,7 @@
     if (!bodyEl) return;
     const target = bodyEl.querySelector<HTMLElement>(`[data-section-id="${sectionId}"]`);
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'start' });
     }
   }
 
@@ -90,7 +91,7 @@
     if (e.target === e.currentTarget) onClose();
   }}
 >
-  <div class="legal-modal studio-modal-card">
+  <div class="legal-modal studio-modal-card" use:modalFocus>
     <!-- Fixed Header -->
     <div class="lm-header">
       <div class="lm-head-top">

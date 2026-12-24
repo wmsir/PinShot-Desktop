@@ -33,6 +33,7 @@
 
   onMount(() => {
     let disposed = false;
+    let inFlight = false;
     let timer: ReturnType<typeof setInterval> | null = null;
     const unlisteners: Array<() => void> = [];
 
@@ -51,7 +52,8 @@
     };
 
     const refresh = async (): Promise<void> => {
-      if (disposed) return;
+      if (disposed || inFlight) return;
+      inFlight = true;
       try {
         const next = await getSopRecordingState();
         if (disposed) return;
@@ -63,6 +65,8 @@
         }
       } catch {
         // Non-fatal poll skip
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -183,9 +187,22 @@
       busy = false;
     }
   }
+  function handleKeyDown(e: KeyboardEvent): void {
+    if (e.isComposing || e.keyCode === 229 || busy) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      void handleCancel();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      void handleFinish();
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      void handlePauseToggle();
+    }
+  }
 </script>
 
-<svelte:window oncontextmenu={(e) => e.preventDefault()} />
+<svelte:window oncontextmenu={(e) => e.preventDefault()} onkeydown={handleKeyDown} />
 
 <div class="hud-root" role="region" aria-label="SOP 点击自动录制悬浮条">
   <div class="pill" title="正常操作目标软件，每次鼠标左键点击将自动截图并高亮步骤序号">

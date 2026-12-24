@@ -510,7 +510,6 @@ impl FfmpegPluginManager {
     }
 
     pub fn get_status(&self) -> FfmpegPluginStatus {
-        let detected = detect_system_ffmpeg_candidates();
         let manifest: Option<FfmpegPluginManifest> = fs::read_to_string(self.manifest_path())
             .ok()
             .and_then(|txt| serde_json::from_str(&txt).ok());
@@ -539,7 +538,11 @@ impl FfmpegPluginManager {
                         } else {
                             Vec::new()
                         },
-                        detected_system_candidates: detected,
+                        detected_system_candidates: if verified {
+                            Vec::new()
+                        } else {
+                            detect_system_ffmpeg_candidates()
+                        },
                         source_kind: "system".to_string(),
                     };
                 }
@@ -556,7 +559,7 @@ impl FfmpegPluginManager {
                 sha256: String::new(),
                 verified: false,
                 capabilities: Vec::new(),
-                detected_system_candidates: detected,
+                detected_system_candidates: detect_system_ffmpeg_candidates(),
                 source_kind: "none".to_string(),
                 meets_min_version: true,
                 min_version_required: FFMPEG_MIN_VERSION_LABEL.to_string(),
@@ -586,7 +589,11 @@ impl FfmpegPluginManager {
             } else {
                 Vec::new()
             },
-            detected_system_candidates: detected,
+            detected_system_candidates: if verified {
+                Vec::new()
+            } else {
+                detect_system_ffmpeg_candidates()
+            },
             source_kind: if verified {
                 "plugin".to_string()
             } else {

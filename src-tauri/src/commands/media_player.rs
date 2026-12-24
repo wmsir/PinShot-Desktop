@@ -527,7 +527,12 @@ async fn open_local_media_with_meta(
     }
 
     let state = app.state::<AppState>();
-    let ff_bin = state.media_manager.verified_ffmpeg_binary();
+    let app_ff = app.clone();
+    let ff_bin = tauri::async_runtime::spawn_blocking(move || {
+        app_ff.state::<AppState>().media_manager.verified_ffmpeg_binary()
+    })
+    .await
+    .unwrap_or(None);
     state.media_stream_server.update_ffmpeg_binary(ff_bin.clone());
     let _port = state.media_stream_server.ensure_started().await?;
     let base_url = state
@@ -719,8 +724,16 @@ pub async fn open_poster_item_in_player(
         .cloned()
         .ok_or_else(|| "找不到该片源所属的云盘 / NAS 连接配置".to_string())?;
 
-    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
-    let ff_bin = state.media_manager.verified_ffmpeg_binary();
+    let app_prep = app.clone();
+    let sid_prep = source.id.clone();
+    let (secret, ff_bin) = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_prep.state::<AppState>();
+        let sec = load_media_source_secret(&st.app_data_dir, &sid_prep);
+        let ff = st.media_manager.verified_ffmpeg_binary();
+        (sec, ff)
+    })
+    .await
+    .map_err(|e| format!("读取媒体源配置线程异常: {e}"))?;
     state.media_stream_server.update_ffmpeg_binary(ff_bin.clone());
     let _port = state.media_stream_server.ensure_started().await?;
     let base_url = state
@@ -911,7 +924,13 @@ pub async fn load_subtitle_file(
                 // Only attach credentials when the subtitle URL shares the exact origin of the media source.
                 if urls_share_origin(&trimmed, &s.endpoint) {
                     matched_source_origin = true;
-                    let sec = load_media_source_secret(&state.app_data_dir, &s.id);
+                    let dir_kr = state.app_data_dir.clone();
+                    let sid_kr = s.id.clone();
+                    let sec = tauri::async_runtime::spawn_blocking(move || {
+                        load_media_source_secret(&dir_kr, &sid_kr)
+                    })
+                    .await
+                    .unwrap_or_default();
                     if matches!(s.kind, MediaSourceKind::Emby | MediaSourceKind::Jellyfin) {
                         if let Some((k, v)) = build_emby_auth_header(&sec) {
                             req = req.header(k, v);
@@ -952,15 +971,18 @@ pub async fn load_subtitle_file(
 
 #[tauri::command]
 pub async fn extract_embedded_media_subtitle(
+    app: AppHandle,
     state: State<'_, AppState>,
     ticket_id: String,
     sub_ordinal: u32,
     preferred_format: Option<String>,
 ) -> Result<ParsedSubtitleDocument, String> {
-    let ff = state
-        .media_manager
-        .verified_ffmpeg_binary()
-        .ok_or_else(|| "提取内嵌字幕需要先在「设置 / 扩展」启用 FFmpeg 扩展".to_string())?;
+    let ff = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().media_manager.verified_ffmpeg_binary()
+    })
+    .await
+    .unwrap_or(None)
+    .ok_or_else(|| "提取内嵌字幕需要先在「扩展插件」启用全格式影音扩展包".to_string())?;
     let target = state
         .media_stream_server
         .get_ticket(&ticket_id)
@@ -3427,7 +3449,13 @@ pub async fn browse_media_source_dir(
         .find(|s| s.id == source_id)
         .cloned()
         .ok_or_else(|| "找不到指定的媒体源".to_string())?;
-    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
+    let dir_kr = state.app_data_dir.clone();
+    let sid_kr = source.id.clone();
+    let secret = tauri::async_runtime::spawn_blocking(move || {
+        load_media_source_secret(&dir_kr, &sid_kr)
+    })
+    .await
+    .unwrap_or_default();
     let rel_sub = sub_path.unwrap_or_else(|| source.root_path.clone());
 
     match source.kind {
@@ -3818,17 +3846,23 @@ fn scan_local_media_recursive(
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
     for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        if p.is_dir() {
+        if ft.is_dir() {
             let low = name.to_ascii_lowercase();
             if !matches!(low.as_str(), "fonts" | "font" | "subtitles" | "subs" | "@eadir") {
                 subdirs.push(p);
             }
-        } else if p.is_file() {
+        } else if ft.is_file() {
             files.push((p, entry.metadata().map(|m| m.len()).unwrap_or(0)));
         }
     }

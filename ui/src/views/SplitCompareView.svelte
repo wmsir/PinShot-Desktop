@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from '../components/Icon.svelte';
   import {
@@ -20,6 +20,7 @@
     storeRenderedPngFrame,
     subscribeEvent,
     swapSplitCompareSlots,
+    thumbUrl,
   } from '../lib/api';
   import {
     clampCompareZoom,
@@ -115,15 +116,35 @@
     }, 2800);
   }
 
+  function applySessionUpdate(next: SplitCompareSession): void {
+    const prevLeftId = session.left?.frameId ?? null;
+    const prevRightId = session.right?.frameId ?? null;
+    const nextLeftId = next.left?.frameId ?? null;
+    const nextRightId = next.right?.frameId ?? null;
+    session = next;
+    if (next.defaultMode) {
+      mode = next.defaultMode;
+    }
+    if (nextLeftId !== prevLeftId) {
+      imgALoaded = false;
+    }
+    if (nextRightId !== prevRightId) {
+      imgBLoaded = false;
+    }
+    void tick().then(() => {
+      if (next.left && imgAEl?.complete && imgAEl.naturalWidth > 0) {
+        imgALoaded = true;
+      }
+      if (next.right && imgBEl?.complete && imgBEl.naturalWidth > 0) {
+        imgBLoaded = true;
+      }
+    });
+  }
+
   async function refreshSession(): Promise<void> {
     try {
       const next = await getSplitCompareSession();
-      session = next;
-      if (next.defaultMode) {
-        mode = next.defaultMode;
-      }
-      imgALoaded = false;
-      imgBLoaded = false;
+      applySessionUpdate(next);
     } catch (err) {
       flashStatus(`加载对比会话失败：${String(err)}`);
     }
@@ -192,7 +213,13 @@
       cancelAnimationFrame(diffRafId);
       diffRafId = 0;
     }
-    if (activeMode !== 'diff' || !canvas || !imgA || !imgB || !aOk || !bOk) return;
+    if (activeMode !== 'diff') {
+      releaseDiffScratchCanvases();
+      return;
+    }
+    const aReady = aOk || Boolean(imgA?.complete && imgA.naturalWidth > 0);
+    const bReady = bOk || Boolean(imgB?.complete && imgB.naturalWidth > 0);
+    if (!canvas || !imgA || !imgB || !aReady || !bReady) return;
 
     diffScheduleTimer = setTimeout(() => {
       diffScheduleTimer = null;
@@ -267,24 +294,24 @@
     let resizeObs: ResizeObserver | null = null;
     let pendingFocusTimer: ReturnType<typeof setTimeout> | null = null;
 
+    let curtainDragBox: DOMRect | null = null;
+    let pointerRafId = 0;
+    let pendingMoveEvent: MouseEvent | null = null;
+
     void (async () => {
       await refreshSession();
-      await loadPickerSources();
       if (!disposed) {
         requestAnimationFrame(() => fitZoomToStage());
       }
       const subs = await Promise.all([
         subscribeEvent<SplitCompareSession>('split-compare-updated', (next) => {
           if (!disposed && next && typeof next === 'object') {
-            session = next;
-            if (next.defaultMode) mode = next.defaultMode;
-            imgALoaded = false;
-            imgBLoaded = false;
+            applySessionUpdate(next);
             requestAnimationFrame(() => fitZoomToStage());
           }
         }),
         subscribeEvent<unknown>('history-updated', () => {
-          if (disposed) return;
+          if (disposed || (!pickerSlot && !pendingCaptureSlot)) return;
           void (async () => {
             await loadPickerSources();
             if (pendingCaptureSlot) {
@@ -298,11 +325,12 @@
                   pendingFocusTimer = null;
                 }
                 try {
-                  session = await setSplitCompareSlot({
+                  const nextSess = await setSplitCompareSlot({
                     slot,
                     sourceKind: 'history',
                     sourceId: newest.id,
                   });
+                  applySessionUpdate(nextSess);
                   pickerSlot = null;
                   flashStatus(`新截图已自动载入${slot === 'left' ? '图 A' : '图 B'}`);
                 } catch (err) {
@@ -313,10 +341,10 @@
           })();
         }),
         subscribeEvent<unknown>('pins-updated', () => {
-          if (!disposed) void loadPickerSources();
+          if (!disposed && pickerSlot) void loadPickerSources();
         }),
         subscribeEvent<unknown>('split-dock-updated', () => {
-          if (!disposed) void loadPickerSources();
+          if (!disposed && pickerSlot) void loadPickerSources();
         }),
       ]);
       for (const fn of subs) {
@@ -344,22 +372,46 @@
       resizeObs.observe(stageEl);
     }
 
-    const onWindowMove = (e: MouseEvent) => {
+    const flushPointerMove = () => {
+      pointerRafId = 0;
+      const e = pendingMoveEvent;
+      pendingMoveEvent = null;
+      if (!e) return;
       if (draggingCurtain && (stackEl || stageEl)) {
-        const box = (stackEl ?? stageEl)!.getBoundingClientRect();
+        if (!curtainDragBox) {
+          curtainDragBox = (stackEl ?? stageEl)!.getBoundingClientRect();
+        }
         if (curtainVertical) {
-          curtainPercent = clampCurtainPercent(((e.clientX - box.left) / Math.max(1, box.width)) * 100);
+          curtainPercent = clampCurtainPercent(
+            ((e.clientX - curtainDragBox.left) / Math.max(1, curtainDragBox.width)) * 100
+          );
         } else {
-          curtainPercent = clampCurtainPercent(((e.clientY - box.top) / Math.max(1, box.height)) * 100);
+          curtainPercent = clampCurtainPercent(
+            ((e.clientY - curtainDragBox.top) / Math.max(1, curtainDragBox.height)) * 100
+          );
         }
       } else if (panning) {
         panX = panOriginX + (e.clientX - panStartX);
         panY = panOriginY + (e.clientY - panStartY);
       }
     };
+
+    const onWindowMove = (e: MouseEvent) => {
+      if (!draggingCurtain && !panning) return;
+      pendingMoveEvent = e;
+      if (!pointerRafId) {
+        pointerRafId = requestAnimationFrame(flushPointerMove);
+      }
+    };
     const onWindowUp = () => {
       draggingCurtain = false;
       panning = false;
+      curtainDragBox = null;
+      pendingMoveEvent = null;
+      if (pointerRafId) {
+        cancelAnimationFrame(pointerRafId);
+        pointerRafId = 0;
+      }
     };
     window.addEventListener('mousemove', onWindowMove);
     window.addEventListener('mouseup', onWindowUp);
@@ -373,6 +425,7 @@
       if (pendingFocusTimer) clearTimeout(pendingFocusTimer);
       if (diffScheduleTimer) clearTimeout(diffScheduleTimer);
       if (diffRafId) cancelAnimationFrame(diffRafId);
+      if (pointerRafId) cancelAnimationFrame(pointerRafId);
       releaseDiffScratchCanvases();
       if (resizeObs) resizeObs.disconnect();
       for (const fn of unlisteners) fn();
@@ -534,112 +587,119 @@
   async function renderComparisonPng(): Promise<Uint8Array | null> {
     const a = imgAEl;
     const b = imgBEl;
-    if (!a || !b || !imgALoaded || !imgBLoaded) {
+    const aReady = Boolean(a && (imgALoaded || (a.complete && a.naturalWidth > 0)));
+    const bReady = Boolean(b && (imgBLoaded || (b.complete && b.naturalWidth > 0)));
+    if (!a || !b || !aReady || !bReady) {
       flashStatus('请先确保图 A 与图 B 均已加载');
       return null;
     }
 
     const canvas = document.createElement('canvas');
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
 
-    if (mode === 'diff' && diffCanvasEl && diffCanvasEl.width > 0) {
-      canvas.width = diffCanvasEl.width;
-      canvas.height = diffCanvasEl.height;
-      ctx.drawImage(diffCanvasEl, 0, 0);
-    } else if (mode === 'side_by_side') {
-      const gap = 12;
-      const headH = 34;
-      const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
-      const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
-      if (sideHorizontal) {
-        canvas.width = a.naturalWidth + drawBW + gap;
-        canvas.height = Math.max(a.naturalHeight, drawBH) + headH;
-        ctx.fillStyle = '#0F172A';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(a, 0, headH);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(a.naturalWidth + gap, headH, drawBW, Math.max(a.naturalHeight, drawBH));
-        ctx.clip();
-        ctx.drawImage(b, a.naturalWidth + gap + rightOffsetX, headH + rightOffsetY, drawBW, drawBH);
-        ctx.restore();
-        ctx.fillStyle = '#38BDF8';
-        ctx.font = 'bold 14px sans-serif';
-        ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
-        ctx.fillStyle = '#34D399';
-        ctx.fillText(`B · ${session.right?.label ?? '对比图'}`, a.naturalWidth + gap + 12, 22);
-      } else {
-        canvas.width = Math.max(a.naturalWidth, drawBW);
-        canvas.height = a.naturalHeight + drawBH + gap + headH * 2;
-        ctx.fillStyle = '#0F172A';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(a, 0, headH);
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, headH + a.naturalHeight + gap + headH, canvas.width, drawBH);
-        ctx.clip();
-        ctx.drawImage(
-          b,
-          rightOffsetX,
-          headH + a.naturalHeight + gap + headH + rightOffsetY,
-          drawBW,
-          drawBH
-        );
-        ctx.restore();
-        ctx.fillStyle = '#38BDF8';
-        ctx.font = 'bold 14px sans-serif';
-        ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
-        ctx.fillStyle = '#34D399';
-        ctx.fillText(
-          `B · ${session.right?.label ?? '对比图'}`,
-          12,
-          headH + a.naturalHeight + gap + 22
-        );
-      }
-    } else {
-      const w = stretchMatchB ? a.naturalWidth : Math.max(a.naturalWidth, b.naturalWidth);
-      const h = stretchMatchB ? a.naturalHeight : Math.max(a.naturalHeight, b.naturalHeight);
-      const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
-      const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
-      canvas.width = w;
-      canvas.height = h;
-      ctx.fillStyle = '#0F172A';
-      ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(a, 0, 0);
-      if (mode === 'onion') {
-        ctx.save();
-        ctx.globalAlpha = onionOpacity;
-        ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
-        ctx.restore();
-      } else {
-        ctx.save();
-        ctx.beginPath();
-        if (curtainVertical) {
-          const splitX = Math.round((w * curtainPercent) / 100);
-          ctx.rect(splitX, 0, w - splitX, h);
+      if (mode === 'diff' && diffCanvasEl && diffCanvasEl.width > 0) {
+        canvas.width = diffCanvasEl.width;
+        canvas.height = diffCanvasEl.height;
+        ctx.drawImage(diffCanvasEl, 0, 0);
+      } else if (mode === 'side_by_side') {
+        const gap = 12;
+        const headH = 34;
+        const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
+        const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
+        if (sideHorizontal) {
+          canvas.width = a.naturalWidth + drawBW + gap;
+          canvas.height = Math.max(a.naturalHeight, drawBH) + headH;
+          ctx.fillStyle = '#0F172A';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(a, 0, headH);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(a.naturalWidth + gap, headH, drawBW, Math.max(a.naturalHeight, drawBH));
           ctx.clip();
-          ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
+          ctx.drawImage(b, a.naturalWidth + gap + rightOffsetX, headH + rightOffsetY, drawBW, drawBH);
           ctx.restore();
           ctx.fillStyle = '#38BDF8';
-          ctx.fillRect(splitX - 1, 0, 2, h);
+          ctx.font = 'bold 14px sans-serif';
+          ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
+          ctx.fillStyle = '#34D399';
+          ctx.fillText(`B · ${session.right?.label ?? '对比图'}`, a.naturalWidth + gap + 12, 22);
         } else {
-          const splitY = Math.round((h * curtainPercent) / 100);
-          ctx.rect(0, splitY, w, h - splitY);
+          canvas.width = Math.max(a.naturalWidth, drawBW);
+          canvas.height = a.naturalHeight + drawBH + gap + headH * 2;
+          ctx.fillStyle = '#0F172A';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(a, 0, headH);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, headH + a.naturalHeight + gap + headH, canvas.width, drawBH);
           ctx.clip();
-          ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
+          ctx.drawImage(
+            b,
+            rightOffsetX,
+            headH + a.naturalHeight + gap + headH + rightOffsetY,
+            drawBW,
+            drawBH
+          );
           ctx.restore();
           ctx.fillStyle = '#38BDF8';
-          ctx.fillRect(0, splitY - 1, w, 2);
+          ctx.font = 'bold 14px sans-serif';
+          ctx.fillText(`A · ${session.left?.label ?? '基准图'}`, 12, 22);
+          ctx.fillStyle = '#34D399';
+          ctx.fillText(
+            `B · ${session.right?.label ?? '对比图'}`,
+            12,
+            headH + a.naturalHeight + gap + 22
+          );
+        }
+      } else {
+        const w = stretchMatchB ? a.naturalWidth : Math.max(a.naturalWidth, b.naturalWidth);
+        const h = stretchMatchB ? a.naturalHeight : Math.max(a.naturalHeight, b.naturalHeight);
+        const drawBW = stretchMatchB ? a.naturalWidth : b.naturalWidth;
+        const drawBH = stretchMatchB ? a.naturalHeight : b.naturalHeight;
+        canvas.width = w;
+        canvas.height = h;
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(a, 0, 0);
+        if (mode === 'onion') {
+          ctx.save();
+          ctx.globalAlpha = onionOpacity;
+          ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.beginPath();
+          if (curtainVertical) {
+            const splitX = Math.round((w * curtainPercent) / 100);
+            ctx.rect(splitX, 0, w - splitX, h);
+            ctx.clip();
+            ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
+            ctx.restore();
+            ctx.fillStyle = '#38BDF8';
+            ctx.fillRect(splitX - 1, 0, 2, h);
+          } else {
+            const splitY = Math.round((h * curtainPercent) / 100);
+            ctx.rect(0, splitY, w, h - splitY);
+            ctx.clip();
+            ctx.drawImage(b, rightOffsetX, rightOffsetY, drawBW, drawBH);
+            ctx.restore();
+            ctx.fillStyle = '#38BDF8';
+            ctx.fillRect(0, splitY - 1, w, 2);
+          }
         }
       }
-    }
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b2) => resolve(b2), 'image/png')
-    );
-    if (!blob) return null;
-    return new Uint8Array(await blob.arrayBuffer());
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b2) => resolve(b2), 'image/png')
+      );
+      if (!blob) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 
   async function handleCopyCompareImage(): Promise<void> {
@@ -1010,7 +1070,7 @@
             aria-label={`选择桌面贴图 ${p.originalWidth}乘${p.originalHeight}`}
             onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'pin', p.pinId)}
           >
-            <img src={frameUrl(p.frameId)} alt="桌面贴图缩略图" />
+            <img src={thumbUrl(p.frameId)} alt="桌面贴图缩略图" loading="lazy" decoding="async" />
             <span>贴图 · {p.originalWidth}×{p.originalHeight}</span>
           </button>
         {/each}
@@ -1021,7 +1081,7 @@
             aria-label={`选择历史截图 ${h.title}`}
             onclick={() => pickerSlot && handlePickExisting(pickerSlot, 'history', h.id)}
           >
-            <img src={frameUrl(h.frameId)} alt={h.title} />
+            <img src={thumbUrl(h.frameId)} alt={h.title} loading="lazy" decoding="async" />
             <span>{h.title || '历史截图'}</span>
           </button>
         {/each}

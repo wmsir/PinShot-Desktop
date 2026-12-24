@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import { formatShortcutForDisplay } from '../lib/hotkeyRecorder';
   import { DEFAULT_HOTKEYS, type HotkeyBinding } from '../lib/types';
+  import { modalFocus } from '../lib/uiUtils';
 
   interface Props {
     hotkeys?: HotkeyBinding[];
@@ -103,7 +104,7 @@
     if (e.target === e.currentTarget) onClose();
   }}
 >
-  <div class="modal studio-modal-card">
+  <div class="modal studio-modal-card" use:modalFocus>
     <div class="header">
       <h2 class="modal-title"><Icon name="keyboard" size={16} /> 快捷键速查表</h2>
       <button

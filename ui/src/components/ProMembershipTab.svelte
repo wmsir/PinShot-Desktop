@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import Icon from './Icon.svelte';
   import AccountLoginModal from './AccountLoginModal.svelte';
+  import { preferredScrollBehavior } from '../lib/uiUtils';
   import type { LegalDocTab } from '../lib/legalDocs';
   import {
     AUTO_UPGRADE_LIFETIME_YEARS,
@@ -134,7 +135,7 @@
       lastFocusLicenseSignal = focusLicenseSignal;
       licenseFoldOpen = true;
       requestAnimationFrame(() => {
-        licenseSectionEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        licenseSectionEl?.scrollIntoView({ behavior: preferredScrollBehavior(), block: 'center' });
         licenseInputEl?.focus();
       });
     }
@@ -315,6 +316,22 @@
 
   let checkoutCreateSeq = 0;
 
+  onMount(() => {
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden && checkoutOpen && checkoutOrder && !checkoutPaidResult) {
+        void checkOrderNow(false);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVis);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVis);
+      }
+    };
+  });
+
   async function createOrderNow(plan: CommercialPlanSpec, channel: 'wechat' | 'alipay'): Promise<void> {
     if (!onCreateInAppOrder) return;
     const seq = ++checkoutCreateSeq;
@@ -330,6 +347,7 @@
       checkoutOrder = order;
       if (onPollInAppOrderStatus) {
         pollInterval = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
           void checkOrderNow(false);
         }, 3000);
       }

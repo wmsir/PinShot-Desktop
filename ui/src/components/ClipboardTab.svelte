@@ -114,7 +114,29 @@
   let vaultExpanded = $state(false);
 
   let vaultNoticeTimer: ReturnType<typeof setTimeout> | null = null;
-  let nowTick = $state(Date.now());
+  let relTimeTick = $state(Date.now());
+  let burnTick = $state(Date.now());
+  let clearUnpinnedArmed = $state(false);
+  let clearUnpinnedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function handleClearUnpinnedClick(): void {
+    if (!hasUnpinnedEntries) return;
+    if (!clearUnpinnedArmed) {
+      clearUnpinnedArmed = true;
+      if (clearUnpinnedTimer) clearTimeout(clearUnpinnedTimer);
+      clearUnpinnedTimer = setTimeout(() => {
+        clearUnpinnedArmed = false;
+        clearUnpinnedTimer = null;
+      }, 4000);
+      return;
+    }
+    clearUnpinnedArmed = false;
+    if (clearUnpinnedTimer) {
+      clearTimeout(clearUnpinnedTimer);
+      clearUnpinnedTimer = null;
+    }
+    onClearUnpinned();
+  }
 
   function showVaultNotice(msg: string): void {
     vaultNotice = msg;
@@ -146,19 +168,26 @@
       if (disposed) fn();
       else unlisten = fn;
     })();
-    let tickTimer: ReturnType<typeof setInterval> | null = null;
+    let burnTimer: ReturnType<typeof setInterval> | null = null;
+    let relTimer: ReturnType<typeof setInterval> | null = null;
     if (typeof window !== 'undefined') {
-      tickTimer = setInterval(() => {
+      burnTimer = setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
-        const hasExpiring = entries.some((e) => Boolean(e.expiresAt && e.expiresAt > Date.now()));
-        if (hasExpiring || Math.floor(Date.now() / 1000) % 30 === 0) {
-          nowTick = Date.now();
+        const now = Date.now();
+        if (entries.some((e) => Boolean(e.expiresAt && e.expiresAt > now))) {
+          burnTick = now;
         }
       }, 1000);
+      relTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        relTimeTick = Date.now();
+      }, 60_000);
     }
     return () => {
       disposed = true;
-      if (tickTimer) clearInterval(tickTimer);
+      if (burnTimer) clearInterval(burnTimer);
+      if (relTimer) clearInterval(relTimer);
+      if (clearUnpinnedTimer) clearTimeout(clearUnpinnedTimer);
       if (vaultNoticeTimer) clearTimeout(vaultNoticeTimer);
       if (unlisten) unlisten();
     };
@@ -280,6 +309,16 @@
   const selectedIdSet = $derived(new Set(selectedIds));
   const hasUnpinnedEntries = $derived(entries.some((e) => !e.pinned));
 
+  // Prune stale selectedIds whenever entries are deleted or auto-burned.
+  $effect(() => {
+    if (selectedIds.length === 0) return;
+    const liveIds = new Set(entries.map((e) => e.id));
+    const pruned = selectedIds.filter((id) => liveIds.has(id));
+    if (pruned.length !== selectedIds.length) {
+      selectedIds = pruned;
+    }
+  });
+
   function toggleSelected(id: string): void {
     if (selectedIdSet.has(id)) {
       selectedIds = selectedIds.filter((x) => x !== id);
@@ -290,7 +329,7 @@
 
   function formatRemainingBurn(expiresAt?: number | null): string {
     if (!expiresAt) return '';
-    const remSec = Math.max(0, Math.ceil((expiresAt - nowTick) / 1000));
+    const remSec = Math.max(0, Math.ceil((expiresAt - burnTick) / 1000));
     if (remSec < 60) return `${remSec}秒后焚毁`;
     return `${Math.ceil(remSec / 60)}分钟后焚毁`;
   }
@@ -349,7 +388,7 @@
 
   function formatRelativeTime(epochMs: number): string {
     if (!epochMs) return '刚刚';
-    const diffSec = Math.max(0, Math.floor((nowTick - epochMs) / 1000));
+    const diffSec = Math.max(0, Math.floor((relTimeTick - epochMs) / 1000));
     if (diffSec < 60) return '刚刚';
     if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
     if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
@@ -426,10 +465,10 @@
         type="button"
         class="btn btn-sm btn-danger"
         disabled={!hasUnpinnedEntries}
-        aria-label="清空全部未收藏的剪贴板历史记录"
-        onclick={onClearUnpinned}
+        aria-label={clearUnpinnedArmed ? '再次点击确认清空全部未收藏剪贴板记录' : '清空全部未收藏的剪贴板历史记录'}
+        onclick={handleClearUnpinnedClick}
       >
-        清空未收藏
+        {clearUnpinnedArmed ? '确认清空未收藏？' : '清空未收藏'}
       </button>
     </div>
   </header>
@@ -835,7 +874,7 @@
                 </span>
               {/if}
               {#if entry.note}
-                <span class="note-badge">{entry.note}</span>
+                <span class="note-badge" data-i18n-skip>{entry.note}</span>
               {/if}
             </div>
             <div class="entry-meta mono">
@@ -858,7 +897,21 @@
 
           <!-- Content Preview or Inline Edit -->
           {#if editingId === entry.id}
-            <div class="edit-box">
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="edit-box"
+              onkeydown={(e) => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  editingId = null;
+                } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                  e.preventDefault();
+                  void saveEdit(entry);
+                }
+              }}
+            >
               <input
                 type="text"
                 class="note-input"
@@ -881,7 +934,7 @@
                   aria-label="取消编辑剪贴板条目"
                   onclick={() => (editingId = null)}
                 >
-                  取消
+                  取消 (Esc)
                 </button>
                 <button
                   type="button"
@@ -889,7 +942,7 @@
                   aria-label="保存剪贴板条目修改"
                   onclick={() => saveEdit(entry)}
                 >
-                  保存修改
+                  保存修改 (Ctrl+Enter)
                 </button>
               </div>
             </div>
@@ -900,6 +953,7 @@
                 alt="剪贴板图片预览"
                 class="entry-thumb"
                 loading="lazy"
+                decoding="async"
               />
             </div>
           {:else if entry.kind === 'color' && entry.colorHex}
@@ -913,7 +967,7 @@
           {:else if entry.kind === 'code'}
             <pre class="code-preview mono selectable">{entry.isSensitive && !revealedIds[entry.id] ? entry.previewText : entry.textContent}</pre>
           {:else}
-            <div class="text-preview selectable" class:link-preview={entry.kind === 'link'}>
+            <div class="text-preview selectable" data-i18n-skip class:link-preview={entry.kind === 'link'}>
               {entry.isSensitive && !revealedIds[entry.id] ? entry.previewText : entry.textContent}
             </div>
           {/if}
@@ -1326,6 +1380,8 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
   }
 
   .entry-card.is-pinned {
@@ -1357,23 +1413,23 @@
   }
 
   .kind-badge.kind-image {
-    background: rgba(16, 185, 129, 0.16);
-    color: #059669;
+    background: var(--status-success-bg);
+    color: var(--status-success);
   }
 
   .kind-badge.kind-color {
-    background: rgba(168, 85, 247, 0.16);
-    color: #9333ea;
+    background: var(--pro-badge-bg);
+    color: var(--pro-badge-text);
   }
 
   .kind-badge.kind-link {
-    background: rgba(14, 165, 233, 0.16);
-    color: #0284c7;
+    background: color-mix(in srgb, var(--brand-primary) 14%, transparent);
+    color: var(--brand-text);
   }
 
   .kind-badge.kind-code {
-    background: rgba(245, 158, 11, 0.16);
-    color: #b45309;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
   }
 
   .pin-badge {
@@ -1381,8 +1437,8 @@
     border-radius: 5px;
     font-size: 11px;
     font-weight: 700;
-    background: rgba(245, 158, 11, 0.18);
-    color: #d97706;
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
   }
 
   .note-badge {
@@ -1641,8 +1697,8 @@
     padding: 1px 7px;
     border-radius: 99px;
     font-size: 11px;
-    background: rgba(14, 165, 233, 0.14);
-    color: #0284c7;
+    background: color-mix(in srgb, var(--brand-primary) 14%, transparent);
+    color: var(--brand-text);
     font-weight: 600;
   }
 
@@ -1650,8 +1706,8 @@
     padding: 1px 7px;
     border-radius: 99px;
     font-size: 11px;
-    background: rgba(239, 68, 68, 0.14);
-    color: #dc2626;
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
     font-weight: 600;
   }
 

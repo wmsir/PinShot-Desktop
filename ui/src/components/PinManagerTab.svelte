@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
+  import { thumbUrl } from '../lib/api';
   import { type PinGroupInfo, type PinWindowMeta } from '../lib/types';
 
   interface Props {
@@ -45,8 +47,28 @@
   }: Props = $props();
 
   let newGroupName = $state('');
+  let activeGroupFilter = $state<string>('all');
+  let closeAllArmed = $state(false);
+  let closeAllTimer: ReturnType<typeof setTimeout> | null = null;
+  let armedGroupId = $state<string | null>(null);
+  let armedGroupTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clickThroughCount = $derived(pins.filter((p) => p.clickThrough).length);
+  const groupPinCounts = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (const p of pins) {
+      map.set(p.groupId, (map.get(p.groupId) ?? 0) + 1);
+    }
+    return map;
+  });
+  const visiblePins = $derived(
+    activeGroupFilter === 'all' ? pins : pins.filter((p) => p.groupId === activeGroupFilter)
+  );
+
+  onDestroy(() => {
+    if (closeAllTimer) clearTimeout(closeAllTimer);
+    if (armedGroupTimer) clearTimeout(armedGroupTimer);
+  });
 
   function handleCreateGroup(): void {
     const trimmed = newGroupName.trim();
@@ -56,13 +78,24 @@
   }
 
   function pinCountInGroup(groupId: string): number {
-    return pins.filter((p) => p.groupId === groupId).length;
+    return groupPinCounts.get(groupId) ?? 0;
   }
 
   function handleCloseAllPins(): void {
     if (pins.length === 0) return;
-    if (pins.length > 1 && !window.confirm(`确定关闭当前全部 ${pins.length} 张桌面置顶贴图吗？`)) {
+    if (pins.length > 1 && !closeAllArmed) {
+      closeAllArmed = true;
+      if (closeAllTimer) clearTimeout(closeAllTimer);
+      closeAllTimer = setTimeout(() => {
+        closeAllArmed = false;
+        closeAllTimer = null;
+      }, 4000);
       return;
+    }
+    closeAllArmed = false;
+    if (closeAllTimer) {
+      clearTimeout(closeAllTimer);
+      closeAllTimer = null;
     }
     onCloseAllPins();
   }
@@ -70,8 +103,19 @@
   function handleCloseGroupPins(group: PinGroupInfo): void {
     const count = pinCountInGroup(group.id);
     if (count === 0) return;
-    if (count > 1 && !window.confirm(`确定关闭分组「${group.name}」内的全部 ${count} 张贴图吗？`)) {
+    if (count > 1 && armedGroupId !== group.id) {
+      armedGroupId = group.id;
+      if (armedGroupTimer) clearTimeout(armedGroupTimer);
+      armedGroupTimer = setTimeout(() => {
+        armedGroupId = null;
+        armedGroupTimer = null;
+      }, 4000);
       return;
+    }
+    armedGroupId = null;
+    if (armedGroupTimer) {
+      clearTimeout(armedGroupTimer);
+      armedGroupTimer = null;
     }
     onCloseGroupPins(group.id);
   }
@@ -141,10 +185,10 @@
         <button
           type="button"
           class="btn btn-danger"
-          aria-label="关闭全部置顶贴图窗口"
+          aria-label={closeAllArmed ? `再次点击确认关闭全部 ${pins.length} 张贴图` : '关闭全部置顶贴图窗口'}
           onclick={handleCloseAllPins}
         >
-          关闭全部
+          {closeAllArmed ? `确认关闭全部 (${pins.length})？` : '关闭全部'}
         </button>
       {/if}
     </div>
@@ -223,11 +267,15 @@
             {#if pinCountInGroup(g.id) > 0}
               <button
                 type="button"
-                class="btn btn-sm btn-secondary"
-                aria-label={`关闭分组 ${g.name} 内的全部贴图`}
+                class="btn btn-sm"
+                class:btn-danger={armedGroupId === g.id}
+                class:btn-secondary={armedGroupId !== g.id}
+                aria-label={armedGroupId === g.id
+                  ? `再次点击确认关闭分组 ${g.name} 内的全部贴图`
+                  : `关闭分组 ${g.name} 内的全部贴图`}
                 onclick={() => handleCloseGroupPins(g)}
               >
-                清空贴图
+                {armedGroupId === g.id ? `确认关闭 (${pinCountInGroup(g.id)})？` : '清空贴图'}
               </button>
             {/if}
           </div>
@@ -239,17 +287,56 @@
   <!-- Active Pins List -->
   <section class="card section-card">
     <div class="section-head">
-      <h3>运行中的置顶贴图 ({pins.length})</h3>
+      <h3>运行中的置顶贴图 ({visiblePins.length}{#if activeGroupFilter !== 'all'} / {pins.length}{/if})</h3>
+      {#if groups.length > 1 && pins.length > 0}
+        <div class="filter-chips" role="tablist" aria-label="按分组筛选运行中的贴图">
+          <button
+            type="button"
+            class="filter-chip"
+            class:active={activeGroupFilter === 'all'}
+            aria-label="显示全部分组的贴图"
+            onclick={() => (activeGroupFilter = 'all')}
+          >
+            全部 ({pins.length})
+          </button>
+          {#each groups as g (g.id)}
+            <button
+              type="button"
+              class="filter-chip"
+              class:active={activeGroupFilter === g.id}
+              aria-label={`仅显示分组 ${g.name} 的贴图`}
+              onclick={() => (activeGroupFilter = g.id)}
+            >
+              {g.name} ({pinCountInGroup(g.id)})
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
 
-    {#if pins.length === 0}
+    {#if visiblePins.length === 0}
       <div class="empty-inline">
-        暂无置顶贴图。截图后点击「贴图」或按 <kbd class="studio-kbd">F3</kbd> 即可将剪贴板图片/文字贴到桌面。
+        {pins.length === 0
+          ? '暂无置顶贴图。截图后点击「贴图」或按 F3 即可将剪贴板图片/文字贴到桌面。'
+          : '当前所选分组内暂无贴图。'}
       </div>
     {:else}
       <div class="pin-list">
-        {#each pins as pin (pin.pinId)}
+        {#each visiblePins as pin (pin.pinId)}
           <div class="pin-row">
+            {#if pin.frameId && !pin.isTextCard}
+              <img
+                src={thumbUrl(pin.frameId)}
+                alt="桌面贴图缩略图"
+                class="pin-thumb"
+                loading="lazy"
+                decoding="async"
+              />
+            {:else}
+              <div class="pin-thumb pin-thumb-text" aria-hidden="true">
+                <Icon name="file-text" size={16} />
+              </div>
+            {/if}
             <div class="pin-info">
               <div class="pin-title">
                 <span class="pin-kind-label">
@@ -471,6 +558,54 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .pin-thumb {
+    width: 56px;
+    height: 40px;
+    border-radius: 6px;
+    object-fit: cover;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .pin-thumb-text {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .filter-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .filter-chip {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+  }
+
+  .filter-chip:hover {
+    border-color: var(--border-strong);
+  }
+
+  .filter-chip.active {
+    background: var(--brand-primary);
+    border-color: var(--brand-primary);
+    color: #ffffff;
   }
 
   .pin-title {

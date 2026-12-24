@@ -1,7 +1,7 @@
 {
   "name": "pinshot-desktop-ui",
   "private": true,
-  "version": "1.12.13",
+  "version": "1.12.14",
   "author": "fwpt.cn",
   "type": "module",
   "scripts": {

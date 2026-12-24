@@ -2568,6 +2568,7 @@ fn export_media_file_with_policy(
                 .unwrap_or_else(|| default_dir.to_path_buf());
             let allowed_exts: &[&str] = match ext.to_ascii_lowercase().as_str() {
                 "gif" => &["gif"],
+                "mp3" => &["mp3"],
                 "webm" => &["webm", "mp4"],
                 _ => &["mp4", "mov", "mkv", "webm"],
             };
@@ -2674,9 +2675,15 @@ pub async fn open_camera_bubble(
         }
         guard.clone()
     };
-    if let Ok(mut settings) = state.settings.lock() {
+    let settings_snap = state.settings.lock().ok().map(|mut settings| {
         settings.camera_bubble = next_cfg.clone();
-        state.persist_settings(&settings);
+        settings.clone()
+    });
+    if let Some(snap) = settings_snap {
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_bg.state::<AppState>().persist_settings(&snap);
+        });
     }
     let disp_opt = state
         .settings
@@ -2705,9 +2712,15 @@ pub fn close_camera_bubble(
         guard.enabled = false;
         guard.clone()
     };
-    if let Ok(mut settings) = state.settings.lock() {
+    let settings_snap = state.settings.lock().ok().map(|mut settings| {
         settings.camera_bubble = next_cfg.clone();
-        state.persist_settings(&settings);
+        settings.clone()
+    });
+    if let Some(snap) = settings_snap {
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_bg.state::<AppState>().persist_settings(&snap);
+        });
     }
     windows::close_camera_bubble_window(&app);
     let _ = app.emit("camera-bubble-updated", &next_cfg);

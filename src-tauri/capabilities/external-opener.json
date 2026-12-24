@@ -4,6 +4,8 @@
   "description": "Least-privilege external URL and folder reveal capability restricted strictly to windows with user-initiated links.",
   "windows": [
     "main",
+    "overlay",
+    "pin-*",
     "paywall",
     "ocr-result"
   ],

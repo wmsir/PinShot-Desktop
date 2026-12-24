@@ -600,14 +600,24 @@ export interface PhotoRenderMetrics {
 }
 
 let pooledWorkCanvas: HTMLCanvasElement | null = null;
+let cachedGradedBaseCanvas: HTMLCanvasElement | null = null;
+let cachedGradedBaseKey = '';
+let cachedGradedBaseSource: CanvasImageSource | null = null;
 
-/** Releases the reusable scratch canvas backing store when PhotoEditorView unmounts. */
+/** Releases the reusable scratch canvases when PhotoEditorView unmounts. */
 export function disposePhotoWorkCanvas(): void {
   if (pooledWorkCanvas) {
     pooledWorkCanvas.width = 0;
     pooledWorkCanvas.height = 0;
     pooledWorkCanvas = null;
   }
+  if (cachedGradedBaseCanvas) {
+    cachedGradedBaseCanvas.width = 0;
+    cachedGradedBaseCanvas.height = 0;
+    cachedGradedBaseCanvas = null;
+  }
+  cachedGradedBaseKey = '';
+  cachedGradedBaseSource = null;
 }
 
 function acquireWorkCanvas(width: number, height: number): HTMLCanvasElement {
@@ -622,6 +632,21 @@ function acquireWorkCanvas(width: number, height: number): HTMLCanvasElement {
     pooledWorkCanvas.height = height;
   }
   return pooledWorkCanvas;
+}
+
+function buildGradedBaseCacheKey(
+  srcW: number,
+  srcH: number,
+  photoW: number,
+  photoH: number,
+  state: PhotoEditState,
+  showOriginal: boolean,
+  skipCrop: boolean
+): string {
+  const t = state.transform;
+  const a = state.adjustments;
+  const c = skipCrop ? 'full' : `${t.crop.x.toFixed(4)},${t.crop.y.toFixed(4)},${t.crop.w.toFixed(4)},${t.crop.h.toFixed(4)}`;
+  return `${srcW}x${srcH}|${photoW}x${photoH}|${showOriginal ? 1 : 0}|${t.rotate90}|${t.flipH ? 1 : 0}|${t.flipV ? 1 : 0}|${t.straightenDeg.toFixed(2)}|${c}|${state.filterId}|${state.filterStrength}|${a.exposure}|${a.contrast}|${a.highlights}|${a.shadows}|${a.saturation}|${a.temperature}|${a.tint}|${a.sharpen}|${a.vignette}`;
 }
 
 /**
@@ -644,6 +669,7 @@ export function renderPhotoToCanvas(
     skipCrop?: boolean;
     selectedAnnotationId?: string | null;
     showSelectionChrome?: boolean;
+    isolatedExport?: boolean;
   } = {}
 ): PhotoRenderMetrics {
   const safeSrcW = Math.max(1, Math.round(srcW));
@@ -687,127 +713,185 @@ export function renderPhotoToCanvas(
   }
   ctx.clearRect(0, 0, outW, outH);
 
-  // Step 1: Render transformed + cropped photo onto a pooled offscreen work canvas
-  const work = acquireWorkCanvas(photoW, photoH);
-  const wctx = work.getContext('2d', { willReadFrequently: true });
-  if (wctx) {
-    wctx.clearRect(0, 0, photoW, photoH);
-    wctx.imageSmoothingEnabled = true;
-    wctx.imageSmoothingQuality = 'high';
-    if (!options.showOriginal) {
-      wctx.filter = buildCanvasFilterString(
-        state.adjustments,
-        state.filterId,
-        state.filterStrength
-      );
-    }
+  // Step 1: Render transformed + cropped photo onto a pooled preview work canvas
+  // (or an isolated temporary canvas for full-res export so pooled preview RAM never spikes to 48 MB+).
+  const isExport = Boolean(options.isolatedExport);
+  const work = isExport
+    ? (() => {
+        const tmp = document.createElement('canvas');
+        tmp.width = photoW;
+        tmp.height = photoH;
+        return tmp;
+      })()
+    : acquireWorkCanvas(photoW, photoH);
 
-    const crop = clampCropRect(effectiveTransform.crop);
-    // Map normalized crop viewport to work canvas coordinates
-    const scaleToWorkX = photoW / (base.width * crop.w);
-    const scaleToWorkY = photoH / (base.height * crop.h);
+  try {
+    const wctx = work.getContext('2d', { willReadFrequently: true });
+    if (wctx) {
+      wctx.clearRect(0, 0, photoW, photoH);
+      const cacheKey = !isExport
+        ? buildGradedBaseCacheKey(
+            safeSrcW,
+            safeSrcH,
+            photoW,
+            photoH,
+            state,
+            Boolean(options.showOriginal),
+            Boolean(options.skipCrop)
+          )
+        : '';
+      const hitGradedCache =
+        !isExport &&
+        cachedGradedBaseCanvas !== null &&
+        cachedGradedBaseSource === sourceImg &&
+        cachedGradedBaseKey === cacheKey &&
+        cachedGradedBaseCanvas.width === photoW &&
+        cachedGradedBaseCanvas.height === photoH;
 
-    wctx.save();
-    wctx.translate(-crop.x * base.width * scaleToWorkX, -crop.y * base.height * scaleToWorkY);
-    wctx.scale(scaleToWorkX, scaleToWorkY);
-    wctx.translate(base.width / 2, base.height / 2);
+      if (hitGradedCache && cachedGradedBaseCanvas) {
+        wctx.drawImage(cachedGradedBaseCanvas, 0, 0);
+      } else {
+        wctx.imageSmoothingEnabled = true;
+        wctx.imageSmoothingQuality = 'high';
+        if (!options.showOriginal) {
+          wctx.filter = buildCanvasFilterString(
+            state.adjustments,
+            state.filterId,
+            state.filterStrength
+          );
+        }
 
-    // Auto-zoom slightly during fine straighten so corners never expose transparent triangles
-    const rad = (effectiveTransform.straightenDeg * Math.PI) / 180;
-    if (Math.abs(effectiveTransform.straightenDeg) > 0.05) {
-      const absSin = Math.abs(Math.sin(rad));
-      const absCos = Math.abs(Math.cos(rad));
-      const s = Math.max(
-        absCos + (base.height / Math.max(1, base.width)) * absSin,
-        absCos + (base.width / Math.max(1, base.height)) * absSin
-      );
-      wctx.scale(s, s);
-      wctx.rotate(rad);
-    }
-    if (effectiveTransform.flipH || effectiveTransform.flipV) {
-      wctx.scale(effectiveTransform.flipH ? -1 : 1, effectiveTransform.flipV ? -1 : 1);
-    }
-    if (effectiveTransform.rotate90 !== 0) {
-      wctx.rotate((effectiveTransform.rotate90 * Math.PI) / 180);
-    }
-    wctx.drawImage(sourceImg, -safeSrcW / 2, -safeSrcH / 2, safeSrcW, safeSrcH);
-    wctx.restore();
-    wctx.filter = 'none';
+        const crop = clampCropRect(effectiveTransform.crop);
+        // Map normalized crop viewport to work canvas coordinates
+        const scaleToWorkX = photoW / (base.width * crop.w);
+        const scaleToWorkY = photoH / (base.height * crop.h);
 
-    // Step 2: Pixel-level color grading (Temperature / Tint / Highlights / Shadows / Sharpen / Vignette)
-    if (!options.showOriginal && needsPixelGradingPass(state.adjustments, state.filterId, state.filterStrength)) {
-      try {
-        const imgData = wctx.getImageData(0, 0, photoW, photoH);
-        applyPixelColorGrading(
-          imgData.data,
-          photoW,
-          photoH,
-          state.adjustments,
-          state.filterId,
-          state.filterStrength
+        wctx.save();
+        wctx.translate(-crop.x * base.width * scaleToWorkX, -crop.y * base.height * scaleToWorkY);
+        wctx.scale(scaleToWorkX, scaleToWorkY);
+        wctx.translate(base.width / 2, base.height / 2);
+
+        // Auto-zoom slightly during fine straighten so corners never expose transparent triangles
+        const rad = (effectiveTransform.straightenDeg * Math.PI) / 180;
+        if (Math.abs(effectiveTransform.straightenDeg) > 0.05) {
+          const absSin = Math.abs(Math.sin(rad));
+          const absCos = Math.abs(Math.cos(rad));
+          const s = Math.max(
+            absCos + (base.height / Math.max(1, base.width)) * absSin,
+            absCos + (base.width / Math.max(1, base.height)) * absSin
+          );
+          wctx.scale(s, s);
+          wctx.rotate(rad);
+        }
+        if (effectiveTransform.flipH || effectiveTransform.flipV) {
+          wctx.scale(effectiveTransform.flipH ? -1 : 1, effectiveTransform.flipV ? -1 : 1);
+        }
+        if (effectiveTransform.rotate90 !== 0) {
+          wctx.rotate((effectiveTransform.rotate90 * Math.PI) / 180);
+        }
+        wctx.drawImage(sourceImg, -safeSrcW / 2, -safeSrcH / 2, safeSrcW, safeSrcH);
+        wctx.restore();
+        wctx.filter = 'none';
+
+        // Step 2: Pixel-level color grading (Temperature / Tint / Highlights / Shadows / Sharpen / Vignette)
+        if (!options.showOriginal && needsPixelGradingPass(state.adjustments, state.filterId, state.filterStrength)) {
+          try {
+            const imgData = wctx.getImageData(0, 0, photoW, photoH);
+            applyPixelColorGrading(
+              imgData.data,
+              photoW,
+              photoH,
+              state.adjustments,
+              state.filterId,
+              state.filterStrength
+            );
+            wctx.putImageData(imgData, 0, 0);
+          } catch {
+            // Ignore tainted canvas in headless environments
+          }
+        }
+
+        // Cache color-graded preview base so annotation drawing / dragging skips CPU pixel re-grading
+        if (!isExport && typeof document !== 'undefined') {
+          if (!cachedGradedBaseCanvas) {
+            cachedGradedBaseCanvas = document.createElement('canvas');
+          }
+          if (cachedGradedBaseCanvas.width !== photoW || cachedGradedBaseCanvas.height !== photoH) {
+            cachedGradedBaseCanvas.width = photoW;
+            cachedGradedBaseCanvas.height = photoH;
+          }
+          const cacheCtx = cachedGradedBaseCanvas.getContext('2d');
+          if (cacheCtx) {
+            cacheCtx.clearRect(0, 0, photoW, photoH);
+            cacheCtx.drawImage(work, 0, 0);
+            cachedGradedBaseKey = cacheKey;
+            cachedGradedBaseSource = sourceImg;
+          }
+        }
+      }
+
+      // Step 3: Render all 14 annotation tools (coordinates are in full-resolution photo pixel space)
+      if (!options.showOriginal && !options.skipCrop && state.annotations.length > 0) {
+        const dprX = photoW / Math.max(1, fullPhotoW);
+        const dprY = photoH / Math.max(1, fullPhotoH);
+        renderAnnotationsToContext(
+          wctx,
+          state.annotations,
+          fullPhotoW,
+          fullPhotoH,
+          dprX,
+          options.selectedAnnotationId ?? null,
+          Boolean(options.showSelectionChrome),
+          dprY
         );
-        wctx.putImageData(imgData, 0, 0);
-      } catch {
-        // Ignore tainted canvas in headless environments
       }
     }
 
-    // Step 3: Render all 14 annotation tools (coordinates are in full-resolution photo pixel space)
-    if (!options.showOriginal && !options.skipCrop && state.annotations.length > 0) {
-      const dprX = photoW / Math.max(1, fullPhotoW);
-      const dprY = photoH / Math.max(1, fullPhotoH);
-      renderAnnotationsToContext(
-        wctx,
-        state.annotations,
-        fullPhotoW,
-        fullPhotoH,
-        dprX,
-        options.selectedAnnotationId ?? null,
-        Boolean(options.showSelectionChrome),
-        dprY
+    // Step 4: Composite work canvas onto targetCanvas (with optional beautify gradient card + shadow)
+    if (frameOn) {
+      const preset =
+        PHOTO_FRAME_PRESETS.find((p) => p.id === state.frame.presetId) ?? PHOTO_FRAME_PRESETS[0];
+      const angleRad = ((preset.angleDeg - 90) * Math.PI) / 180;
+      const gx = Math.cos(angleRad) * outW * 0.5;
+      const gy = Math.sin(angleRad) * outH * 0.5;
+      const grad = ctx.createLinearGradient(
+        outW / 2 - gx,
+        outH / 2 - gy,
+        outW / 2 + gx,
+        outH / 2 + gy
       );
-    }
-  }
+      grad.addColorStop(0, preset.start);
+      grad.addColorStop(1, preset.end);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, outW, outH);
 
-  // Step 4: Composite work canvas onto targetCanvas (with optional beautify gradient card + shadow)
-  if (frameOn) {
-    const preset =
-      PHOTO_FRAME_PRESETS.find((p) => p.id === state.frame.presetId) ?? PHOTO_FRAME_PRESETS[0];
-    const angleRad = ((preset.angleDeg - 90) * Math.PI) / 180;
-    const gx = Math.cos(angleRad) * outW * 0.5;
-    const gy = Math.sin(angleRad) * outH * 0.5;
-    const grad = ctx.createLinearGradient(
-      outW / 2 - gx,
-      outH / 2 - gy,
-      outW / 2 + gx,
-      outH / 2 + gy
-    );
-    grad.addColorStop(0, preset.start);
-    grad.addColorStop(1, preset.end);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, outW, outH);
+      const radius = Math.min(photoW / 2, photoH / 2, Math.max(0, state.frame.borderRadiusPx * renderScale));
+      const shadowAlpha = Math.min(0.65, Math.max(0, (state.frame.shadowStrength / 100) * 0.55));
 
-    const radius = Math.min(photoW / 2, photoH / 2, Math.max(0, state.frame.borderRadiusPx * renderScale));
-    const shadowAlpha = Math.min(0.65, Math.max(0, (state.frame.shadowStrength / 100) * 0.55));
+      if (shadowAlpha > 0.01) {
+        ctx.save();
+        ctx.shadowColor = `rgba(15, 23, 42, ${shadowAlpha.toFixed(2)})`;
+        ctx.shadowBlur = Math.max(6, Math.round(36 * renderScale * (state.frame.shadowStrength / 60)));
+        ctx.shadowOffsetY = Math.max(2, Math.round(14 * renderScale));
+        ctx.fillStyle = '#000000';
+        drawRoundedRectPath(ctx, pad, pad, photoW, photoH, radius);
+        ctx.fill();
+        ctx.restore();
+      }
 
-    if (shadowAlpha > 0.01) {
       ctx.save();
-      ctx.shadowColor = `rgba(15, 23, 42, ${shadowAlpha.toFixed(2)})`;
-      ctx.shadowBlur = Math.max(6, Math.round(36 * renderScale * (state.frame.shadowStrength / 60)));
-      ctx.shadowOffsetY = Math.max(2, Math.round(14 * renderScale));
-      ctx.fillStyle = '#000000';
       drawRoundedRectPath(ctx, pad, pad, photoW, photoH, radius);
-      ctx.fill();
+      ctx.clip();
+      ctx.drawImage(work, pad, pad, photoW, photoH);
       ctx.restore();
+    } else {
+      ctx.drawImage(work, 0, 0, photoW, photoH);
     }
-
-    ctx.save();
-    drawRoundedRectPath(ctx, pad, pad, photoW, photoH, radius);
-    ctx.clip();
-    ctx.drawImage(work, pad, pad, photoW, photoH);
-    ctx.restore();
-  } else {
-    ctx.drawImage(work, 0, 0, photoW, photoH);
+  } finally {
+    if (isExport) {
+      work.width = 0;
+      work.height = 0;
+    }
   }
 
   // Step 5: Optional watermark overlay

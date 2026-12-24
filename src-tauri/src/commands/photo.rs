@@ -492,29 +492,41 @@ pub async fn save_edited_photo_binary(
             && format != PhotoExportFormat::Pdf
         {
             let hist_id = format!("photo_{}", uuid::Uuid::new_v4().simple());
-            let title = meta
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|t| format!("照片精修 · {t}"))
-                .unwrap_or_else(|| "照片精修导出".to_string());
-            st.record_history_item(CaptureHistoryItem {
-                id: hist_id.clone(),
-                frame_id: hist_id,
-                file_path: path_str.clone(),
-                title,
-                kind: CaptureHistoryKind::Screenshot,
-                width: frame.width,
-                height: frame.height,
-                created_at: now_epoch_ms(),
-                file_size_bytes: encoded.len() as u64,
-                ocr_preview: String::new(),
-                ocr_full_text: String::new(),
-                ocr_indexed: false,
-                thumbnail_path: None,
-                starred: false,
-            });
+            let hist_file_path = if st.is_path_inside_managed_storage(&final_path) {
+                Some(path_str.clone())
+            } else {
+                let managed_copy = st
+                    .effective_images_captures_dir()
+                    .join(format!("{hist_id}.{}", format.extension()));
+                fs::write(&managed_copy, &encoded)
+                    .ok()
+                    .map(|_| managed_copy.to_string_lossy().into_owned())
+            };
+            if let Some(hist_path_str) = hist_file_path {
+                let title = meta
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("照片精修 · {t}"))
+                    .unwrap_or_else(|| "照片精修导出".to_string());
+                st.record_history_item(CaptureHistoryItem {
+                    id: hist_id.clone(),
+                    frame_id: hist_id,
+                    file_path: hist_path_str,
+                    title,
+                    kind: CaptureHistoryKind::Screenshot,
+                    width: frame.width,
+                    height: frame.height,
+                    created_at: now_epoch_ms(),
+                    file_size_bytes: encoded.len() as u64,
+                    ocr_preview: String::new(),
+                    ocr_full_text: String::new(),
+                    ocr_indexed: false,
+                    thumbnail_path: None,
+                    starred: false,
+                });
+            }
         }
 
         Ok::<_, String>((path_str, frame.width, frame.height, encoded.len() as u64))
@@ -695,10 +707,10 @@ pub async fn upload_edited_photo_binary(
                     thumbnail_path: None,
                     starred: false,
                 });
+                let _ = app_hist.emit("history-updated", true);
             }
         }
     });
-    let _ = app.emit("history-updated", true);
     Ok(result)
 }
 
