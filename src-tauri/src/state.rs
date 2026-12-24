@@ -2989,7 +2989,9 @@ pub fn validate_export_target_dir(raw_dir: &str, app_data_dir: &Path) -> Result<
     if let Some(ref canon_dir) = canon_dir_opt {
         check_sensitive_dir(&canon_dir.to_string_lossy())?;
     }
-    if let (Ok(canon_app_data), Some(ref canon_dir)) = (fs::canonicalize(app_data_dir), &canon_dir_opt) {
+    if let (Ok(canon_app_data), Some(canon_dir)) =
+        (fs::canonicalize(app_data_dir), canon_dir_opt.as_ref())
+    {
         if let Ok(rel) = canon_dir.strip_prefix(&canon_app_data) {
             let first_sub = rel
                 .components()
@@ -3010,8 +3012,10 @@ pub fn validate_export_target_dir(raw_dir: &str, app_data_dir: &Path) -> Result<
             .map(Path::to_path_buf)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no exe dir"))
     }) {
-        if let (Ok(canon_exe_dir), Some(ref canon_dir)) = (fs::canonicalize(&exe_dir), &canon_dir_opt) {
-            if canon_dir == &canon_exe_dir {
+        if let (Ok(canon_exe_dir), Some(canon_dir)) =
+            (fs::canonicalize(&exe_dir), canon_dir_opt.as_ref())
+        {
+            if *canon_dir == canon_exe_dir {
                 return Err("禁止导出到程序安装目录".to_string());
             }
         }
@@ -3126,7 +3130,7 @@ pub fn validate_export_target_path(
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no exe dir"))
     }) {
         if let (Ok(canon_exe_dir), Some(resolved_target)) =
-            (fs::canonicalize(&exe_dir), resolve_logical_canon(&path))
+            (fs::canonicalize(&exe_dir), resolved_target_opt.as_ref())
         {
             if resolved_target.parent() == Some(canon_exe_dir.as_path()) {
                 return Err("禁止覆盖写入程序安装目录".to_string());

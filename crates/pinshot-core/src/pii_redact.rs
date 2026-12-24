@@ -102,7 +102,7 @@ pub fn is_valid_luhn_card(digits: &str) -> bool {
         return false;
     }
     // Standard payment network IIN prefixes (UnionPay 62, Visa 4, MC 51-55/22-27, Amex/JCB 3).
-    if !matches!(first, b'3' | b'4' | b'5' | b'6' | b'2') {
+    if !matches!(first, b'2'..=b'6') {
         return false;
     }
     let mut sum = 0u32;
