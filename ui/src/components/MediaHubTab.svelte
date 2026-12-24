@@ -10,6 +10,7 @@
     cancelWhisperTranscribe,
     checkMediaProFeature,
     clearMediaCustomBackground,
+    copyTextToClipboard,
     deleteMediaSource,
     deleteVocabCard,
     deleteWhisperModel,
@@ -84,9 +85,11 @@
   } from '../lib/mediaPlayerCore';
   import {
     AUDIO_EQ_PRESETS,
+    CUSTOM_BG_ATMOSPHERE_PRESETS,
     EQ_BAND_FREQUENCIES_HZ,
     MEDIA_BG_THEMES,
     SUBTITLE_TARGET_LANG_OPTIONS,
+    classifyDroppedMediaPath,
     computeClampedPopoverPosition,
     computeNextQueueIndex,
     cycleAspectMode,
@@ -184,6 +187,13 @@
   let bgPickerPos = $state<ClampedPopoverPos>({ left: 16, top: 64, maxHeight: 460 });
   let appThemeMode = $state<ThemePreference>(getSavedThemePreference() ?? 'system');
   let editingSubtitles = $state(false);
+  let editBackupCues = $state.raw<BilingualSubtitleCue[] | null>(null);
+  let editHasChanges = $state(false);
+  let focusedEditCueId = $state<string | null>(null);
+  let cueSearchQuery = $state('');
+  let dragOverActive = $state(false);
+  let fsChromeHidden = $state(false);
+  let fsIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let customBgInfo = $state<MediaCustomBgInfo>(createDefaultMediaCustomBgInfo());
   let pickingCustomBg = $state(false);
   let pageHidden = $state(typeof document !== 'undefined' ? document.hidden : false);
@@ -483,6 +493,15 @@
   const activeCueTokens = $derived(
     activeCue ? tokenizeSubtitleSentence(activeCue.primaryText) : []
   );
+  const filteredCues = $derived.by(() => {
+    const q = cueSearchQuery.trim().toLowerCase();
+    if (!q) return cues;
+    return cues.filter(
+      (c) =>
+        c.primaryText.toLowerCase().includes(q) ||
+        c.secondaryText.toLowerCase().includes(q)
+    );
+  });
 
   const filteredPosters = $derived.by(() => {
     const q = posterSearch.trim().toLowerCase();
@@ -632,6 +651,46 @@
     flashHud(`翻译目标已设为：${label}`);
   }
 
+  function toggleSubtitleEditing(): void {
+    if (!editingSubtitles) {
+      editBackupCues = cues.map((c) => ({ ...c }));
+      editHasChanges = false;
+      focusedEditCueId = activeCue?.id ?? cues[0]?.id ?? null;
+      editingSubtitles = true;
+      flashHud('已开启字幕与译文编辑，修改将实时同步');
+    } else {
+      editBackupCues = null;
+      editHasChanges = false;
+      focusedEditCueId = null;
+      editingSubtitles = false;
+      flashHud('已完成编辑并锁定只读模式');
+    }
+  }
+
+  function undoSubtitleEdits(): void {
+    if (!editBackupCues) return;
+    cues = editBackupCues.map((c) => ({ ...c }));
+    editHasChanges = false;
+    flashHud('已撤销本次字幕与译文修改');
+  }
+
+  async function handleCopyBilingualSubtitles(): Promise<void> {
+    if (cues.length === 0) return;
+    const text = cues
+      .map((c) => (c.secondaryText.trim() ? `${c.primaryText}\n${c.secondaryText}` : c.primaryText))
+      .join('\n\n');
+    try {
+      if (isTauriRuntime()) {
+        await copyTextToClipboard(text);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+      flashHud(`已复制 ${cues.length} 条字幕文本到剪贴板`);
+    } catch {
+      notify('复制字幕到剪贴板失败');
+    }
+  }
+
   function updateCueField(
     cueId: string,
     field: 'primaryText' | 'secondaryText',
@@ -640,13 +699,77 @@
     const idx = cues.findIndex((c) => c.id === cueId);
     if (idx >= 0 && cues[idx][field] !== value) {
       cues[idx] = { ...cues[idx], [field]: value };
+      editHasChanges = true;
     }
   }
 
   function deleteCueById(cueId: string): void {
     cues = cues.filter((c) => c.id !== cueId);
+    editHasChanges = true;
     if (cues.length === 0) {
       editingSubtitles = false;
+      editBackupCues = null;
+      editHasChanges = false;
+    }
+  }
+
+  function pokeFullscreenChrome(): void {
+    fsChromeHidden = false;
+    if (fsIdleTimer) {
+      clearTimeout(fsIdleTimer);
+      fsIdleTimer = null;
+    }
+    if (isFullscreen && isPlaying && !isAudioMode && !showQueueDrawer && !jumpModalOpen && !lookupResult) {
+      fsIdleTimer = setTimeout(() => {
+        if (isFullscreen && isPlaying && !isAudioMode && !showQueueDrawer && !jumpModalOpen && !lookupResult) {
+          fsChromeHidden = true;
+        }
+      }, 2600);
+    }
+  }
+
+  async function handleDroppedLocalPaths(paths: string[]): Promise<void> {
+    if (!paths || paths.length === 0) return;
+    let handled = 0;
+    for (const rawPath of paths.slice(0, 4)) {
+      const kind = classifyDroppedMediaPath(rawPath);
+      try {
+        if (kind === 'media') {
+          const reqSeq = sessionLoadSeq;
+          const loaded = await openMediaFileInPlayer(rawPath, false);
+          if (reqSeq === sessionLoadSeq) {
+            await applyLoadedSession(loaded);
+            flashHud(`已载入：${loaded.title}`);
+          }
+          handled += 1;
+          break;
+        } else if (kind === 'subtitle') {
+          const doc = await loadSubtitleFile(rawPath, undefined, false);
+          cues = doc.cues;
+          cueSearchQuery = '';
+          flashHud(`已拖入加载字幕（${doc.cues.length} 条 · ${doc.format.toUpperCase()}）`);
+          handled += 1;
+        } else if (kind === 'image') {
+          const saved = await setMediaCustomBackground(rawPath);
+          customBgInfo = saved;
+          updatePlayerPrefs({ ...playerPrefs, uiBgTheme: 'custom_image' }, true);
+          flashHud(`已应用拖入的背景图片：${saved.fileName}`);
+          handled += 1;
+        } else if (kind === 'font') {
+          const asset = await registerExternalFontFile(rawPath);
+          await loadExternalFontFace(asset.familyName, asset.fontUrl);
+          registeredFonts = [...registeredFonts.filter((f) => f.id !== asset.id), asset];
+          activeFontFamily = asset.familyName;
+          flashHud(`已载入外挂字体：${asset.familyName}`);
+          handled += 1;
+        }
+      } catch (e) {
+        notify(errMsg(e));
+        return;
+      }
+    }
+    if (handled === 0) {
+      notify('支持拖入视频、音频、字幕歌词（SRT/ASS/LRC/VTT）、背景图片或字体文件');
     }
   }
 
@@ -924,7 +1047,11 @@
     currentMs = 0;
     durationMs = next.durationMs;
     cues = [];
+    cueSearchQuery = '';
     editingSubtitles = false;
+    editBackupCues = null;
+    editHasChanges = false;
+    focusedEditCueId = null;
     lookupResult = null;
     registeredFonts = [...next.registeredFonts];
     abLoop = {
@@ -1787,15 +1914,16 @@
     }
   }
 
-  async function handleExportSubtitles(fmt: 'srt' | 'ass'): Promise<void> {
+  async function handleExportSubtitles(fmt: 'srt' | 'ass' | 'lrc'): Promise<void> {
     if (cues.length === 0) return;
     try {
       const defaultName = `${(session?.title || 'subtitles').replace(/[\\/:*?"<>|]/g, '_')}.bilingual.${fmt}`;
-      const dst = await pickSaveExportFilePath('导出双语字幕', defaultName, `${fmt.toUpperCase()} 字幕`, [fmt]);
+      const label = fmt === 'lrc' ? 'LRC 同步歌词' : `${fmt.toUpperCase()} 字幕`;
+      const dst = await pickSaveExportFilePath('导出双语字幕 / 歌词', defaultName, label, [fmt]);
       if (!dst) return;
       const font = activeFontFamily === 'inherit' ? 'Noto Sans SC' : activeFontFamily;
       const saved = await exportBilingualSubtitleFile(cues, fmt, font, dst);
-      notify(`已导出双语字幕：${saved}`);
+      notify(`已导出双语${fmt === 'lrc' ? '歌词' : '字幕'}：${saved}`);
     } catch (e) {
       notify(errMsg(e));
     }
@@ -2371,6 +2499,25 @@
   $effect(() => {
     if (!active) {
       bgPickerOpen = false;
+      dragOverActive = false;
+    }
+  });
+
+  $effect(() => {
+    void isFullscreen;
+    void isPlaying;
+    void isAudioMode;
+    void showQueueDrawer;
+    void jumpModalOpen;
+    void lookupResult;
+    if (!isFullscreen || !isPlaying || isAudioMode) {
+      fsChromeHidden = false;
+      if (fsIdleTimer) {
+        clearTimeout(fsIdleTimer);
+        fsIdleTimer = null;
+      }
+    } else {
+      pokeFullscreenChrome();
     }
   });
 
@@ -2538,10 +2685,46 @@
       })
       .catch(() => {});
 
+    let unlistenDrop: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void getCurrentWindow()
+        .onDragDropEvent((event) => {
+          if (disposed || !active) {
+            dragOverActive = false;
+            return;
+          }
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            dragOverActive = true;
+          } else if (event.payload.type === 'leave') {
+            dragOverActive = false;
+          } else if (event.payload.type === 'drop') {
+            dragOverActive = false;
+            if (event.payload.paths && event.payload.paths.length > 0) {
+              void handleDroppedLocalPaths(event.payload.paths);
+            }
+          }
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenDrop = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
     const onKey = (ev: KeyboardEvent) => {
       if (bgPickerOpen && ev.key === 'Escape') {
         bgPickerOpen = false;
         return;
+      }
+      if (editingSubtitles && ev.key === 'Escape') {
+        toggleSubtitleEditing();
+        return;
+      }
+      if (isFullscreen) {
+        pokeFullscreenChrome();
       }
       handleKeydown(ev);
     };
@@ -2589,12 +2772,17 @@
       window.removeEventListener('storage', onStorageSync);
       document.removeEventListener('fullscreenchange', onFsChange);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      unlistenDrop?.();
       unlisteners.forEach((fn) => fn());
     };
   });
 
   onDestroy(() => {
     stopRenderLoop();
+    if (fsIdleTimer) {
+      clearTimeout(fsIdleTimer);
+      fsIdleTimer = null;
+    }
     if (whisperRunning) {
       whisperRunning = false;
       void cancelWhisperTranscribe().catch(() => {});
@@ -2659,6 +2847,16 @@
         class="hub-custom-bg-scrim"
         style={`background: rgba(8, 12, 22, ${playerPrefs.customBgDimPct / 100});`}
       ></div>
+      <div class="hub-custom-bg-vignette"></div>
+    </div>
+  {/if}
+  {#if dragOverActive}
+    <div class="hub-drop-overlay" role="status" aria-live="polite">
+      <div class="hub-drop-card">
+        <Icon name="upload" size={28} />
+        <strong>释放文件立即载入</strong>
+        <span>支持视频 / 无损音频 · SRT / ASS / LRC 字幕 · 自定义背景图片 · 外挂字体</span>
+      </div>
     </div>
   {/if}
   <!-- Top Hub Header & Sub-View Navigation -->
@@ -2806,10 +3004,17 @@
       <section
         class="stage-area"
         class:stage-video-active={Boolean(session) && !isAudioMode}
+        class:fs-chrome-hidden={fsChromeHidden && isFullscreen && isPlaying && !isAudioMode}
         data-bg-skin={playerPrefs.uiBgTheme}
         bind:this={stageEl}
-        onpointerdown={handleStagePointerDown}
-        onpointermove={handleStagePointerMove}
+        onpointerdown={(e) => {
+          pokeFullscreenChrome();
+          handleStagePointerDown(e);
+        }}
+        onpointermove={(e) => {
+          if (isFullscreen) pokeFullscreenChrome();
+          handleStagePointerMove(e);
+        }}
         onpointerup={handleStagePointerUp}
         onpointercancel={handleStagePointerUp}
         onwheel={handleStageWheel}
@@ -3506,6 +3711,19 @@
                       setVolumePercent(Number((e.currentTarget as HTMLInputElement).value));
                     }}
                   />
+                  <button
+                    type="button"
+                    class="vol-pct mono"
+                    class:boosted={volumePct > 100}
+                    title="点击一键恢复 100% 标准音量"
+                    aria-label={`当前音量 ${volumePct}%，点击恢复 100%`}
+                    onclick={() => {
+                      ensureAudioGraph();
+                      setVolumePercent(100);
+                    }}
+                  >
+                    {volumePct}%
+                  </button>
                 </div>
 
                 <button
@@ -3693,7 +3911,7 @@
               <!-- External / Embedded Subtitle Actions -->
               <div class="sub-toolbar">
                 <button type="button" class="btn-ghost-xs" aria-label="加载本地字幕文件" onclick={handleLoadLocalSubtitle}>
-                  + 加载 SRT/ASS/LRC
+                  + 加载字幕
                 </button>
                 {#if cues.length > 0}
                   <button
@@ -3701,31 +3919,65 @@
                     class={editingSubtitles ? 'btn-primary-xs' : 'btn-ghost-xs'}
                     aria-pressed={editingSubtitles}
                     aria-label={editingSubtitles ? '完成字幕与译文编辑' : '开启字幕与译文编辑模式'}
-                    onclick={() => {
-                      editingSubtitles = !editingSubtitles;
-                      flashHud(
-                        editingSubtitles
-                          ? '已开启字幕与译文编辑，修改将实时同步'
-                          : '已完成编辑并锁定只读模式'
-                      );
-                    }}
+                    onclick={toggleSubtitleEditing}
                   >
                     <Icon name={editingSubtitles ? 'check' : 'edit'} size={12} />
                     <span>{editingSubtitles ? '完成编辑' : '编辑字幕'}</span>
                   </button>
+                  <button type="button" class="btn-ghost-xs" aria-label="复制全部双语字幕文本" onclick={() => void handleCopyBilingualSubtitles()}>
+                    复制
+                  </button>
                   <button type="button" class="btn-ghost-xs" aria-label="导出双语 SRT 字幕" onclick={() => void handleExportSubtitles('srt')}>
-                    导出 SRT
+                    SRT
                   </button>
                   <button type="button" class="btn-ghost-xs" aria-label="导出双语 ASS 字幕" onclick={() => void handleExportSubtitles('ass')}>
-                    导出 ASS
+                    ASS
+                  </button>
+                  <button type="button" class="btn-ghost-xs" aria-label="导出双语 LRC 同步歌词" onclick={() => void handleExportSubtitles('lrc')}>
+                    LRC
                   </button>
                 {/if}
               </div>
 
+              {#if cues.length >= 6}
+                <div class="cue-search-bar">
+                  <Icon name="search" size={12} />
+                  <input
+                    type="search"
+                    placeholder="搜索歌词、台词或译文定位…"
+                    aria-label="搜索字幕或歌词内容"
+                    bind:value={cueSearchQuery}
+                  />
+                  {#if cueSearchQuery.trim()}
+                    <span class="cue-search-count mono">{filteredCues.length}/{cues.length}</span>
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label="清空字幕搜索词"
+                      onclick={() => (cueSearchQuery = '')}
+                    >
+                      <Icon name="x" size={11} />
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
               {#if editingSubtitles && cues.length > 0}
                 <div class="cue-edit-banner" role="status">
-                  <Icon name="edit" size={12} />
-                  <span>编辑模式：可直接修改原文或译文，修改实时同步画面与导出；点击时间戳可试听定位</span>
+                  <div class="cue-edit-banner-copy">
+                    <Icon name="edit" size={12} />
+                    <span>编辑模式：修改实时同步画面与导出，按 Esc 退出</span>
+                  </div>
+                  {#if editHasChanges && editBackupCues}
+                    <button
+                      type="button"
+                      class="btn-ghost-xs cue-undo-btn"
+                      aria-label="撤销本次编辑全部修改"
+                      onclick={undoSubtitleEdits}
+                    >
+                      撤销修改
+                    </button>
+                  {/if}
                 </div>
               {/if}
 
@@ -3752,63 +4004,93 @@
                     <Icon name={isAudioMode ? 'music' : 'sparkles'} size={22} />
                     <p class="muted-empty">
                       {isAudioMode
-                        ? '点击上方「实时提取歌词」即可秒配全曲同步双语歌词（自动适配歌曲标签与流式语音识别），或加载本地 LRC/SRT 歌词。'
-                        : '暂无字幕。点击上方「本地实时转录」由离线语音转录引擎实时流式生成，或载入 SRT / ASS / VTT / LRC 字幕。'}
+                        ? '点击上方「实时提取歌词」即可秒配全曲同步双语歌词（自动适配歌曲标签与流式语音识别），或直接拖入本地 LRC/SRT 歌词。'
+                        : '暂无字幕。点击上方「本地实时转录」由离线语音转录引擎实时流式生成，或直接拖入 SRT / ASS / VTT / LRC 字幕。'}
                     </p>
                   </div>
+                {:else if filteredCues.length === 0}
+                  <div class="empty-cues-card">
+                    <Icon name="search" size={20} />
+                    <p class="muted-empty">未找到包含「{cueSearchQuery.trim()}」的台词或译文</p>
+                  </div>
                 {:else if editingSubtitles}
-                  {#each cues as cue (cue.id)}
-                    <div class="cue-edit-row" class:active={activeCue?.id === cue.id}>
-                      <div class="cue-edit-top">
-                        <button
-                          type="button"
-                          class="cue-time cue-time-btn mono"
-                          title="点击跳转到该句位置试听"
-                          aria-label={`跳转试听 ${formatDurationMmSs(cue.startMs / 1000)}`}
-                          onclick={() => seekToMs(cue.startMs)}
-                        >
-                          {formatDurationMmSs(cue.startMs / 1000)}
-                        </button>
-                        <button
-                          type="button"
-                          class="mini-icon-btn cue-del-btn"
-                          title="删除这一句"
-                          aria-label={`删除 ${formatDurationMmSs(cue.startMs / 1000)} 字幕行`}
-                          onclick={() => deleteCueById(cue.id)}
-                        >
-                          <Icon name="trash" size={12} />
-                        </button>
+                  {@const compactEditMode = filteredCues.length > 160}
+                  {#each filteredCues as cue (cue.id)}
+                    {@const timeLabel = formatDurationMmSs(cue.startMs / 1000)}
+                    {@const isCueActive = activeCue?.id === cue.id}
+                    {@const showDirectInputs = !compactEditMode || focusedEditCueId === cue.id || isCueActive}
+                    {#if showDirectInputs}
+                      <div class="cue-edit-row" class:active={isCueActive}>
+                        <div class="cue-edit-top">
+                          <button
+                            type="button"
+                            class="cue-time cue-time-btn mono"
+                            title="点击跳转到该句位置试听"
+                            aria-label={`跳转试听 ${timeLabel}`}
+                            onclick={() => seekToMs(cue.startMs)}
+                          >
+                            {timeLabel}
+                          </button>
+                          <button
+                            type="button"
+                            class="mini-icon-btn cue-del-btn"
+                            title="删除这一句"
+                            aria-label={`删除 ${timeLabel} 字幕行`}
+                            onclick={() => deleteCueById(cue.id)}
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          class="cue-edit-input primary"
+                          value={cue.primaryText}
+                          placeholder="原文歌词 / 字幕"
+                          aria-label={`编辑 ${timeLabel} 原文`}
+                          onfocus={() => (focusedEditCueId = cue.id)}
+                          oninput={(e) =>
+                            updateCueField(cue.id, 'primaryText', (e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <input
+                          type="text"
+                          class="cue-edit-input secondary"
+                          value={cue.secondaryText}
+                          placeholder="输入或修改双语译文…"
+                          aria-label={`编辑 ${timeLabel} 译文`}
+                          onfocus={() => (focusedEditCueId = cue.id)}
+                          oninput={(e) =>
+                            updateCueField(cue.id, 'secondaryText', (e.currentTarget as HTMLInputElement).value)}
+                        />
                       </div>
-                      <input
-                        type="text"
-                        class="cue-edit-input primary"
-                        value={cue.primaryText}
-                        placeholder="原文歌词 / 字幕"
-                        aria-label={`编辑 ${formatDurationMmSs(cue.startMs / 1000)} 原文`}
-                        oninput={(e) =>
-                          updateCueField(cue.id, 'primaryText', (e.currentTarget as HTMLInputElement).value)}
-                      />
-                      <input
-                        type="text"
-                        class="cue-edit-input secondary"
-                        value={cue.secondaryText}
-                        placeholder="输入或修改双语译文…"
-                        aria-label={`编辑 ${formatDurationMmSs(cue.startMs / 1000)} 译文`}
-                        oninput={(e) =>
-                          updateCueField(cue.id, 'secondaryText', (e.currentTarget as HTMLInputElement).value)}
-                      />
-                    </div>
+                    {:else}
+                      <button
+                        type="button"
+                        class="cue-row cue-edit-compact"
+                        aria-label={`点击展开编辑 ${timeLabel} 字幕行`}
+                        onclick={() => (focusedEditCueId = cue.id)}
+                      >
+                        <span class="cue-time mono">{timeLabel}</span>
+                        <div class="cue-texts">
+                          <div class="cue-p">{cue.primaryText || '（空原文）'}</div>
+                          {#if cue.secondaryText}
+                            <div class="cue-s">{cue.secondaryText}</div>
+                          {/if}
+                        </div>
+                        <span class="cue-edit-hint" aria-hidden="true"><Icon name="edit" size={11} /></span>
+                      </button>
+                    {/if}
                   {/each}
                 {:else}
-                  {#each cues as cue (cue.id)}
+                  {#each filteredCues as cue (cue.id)}
+                    {@const timeLabel = formatDurationMmSs(cue.startMs / 1000)}
                     <button
                       type="button"
                       class="cue-row"
                       class:active={activeCue?.id === cue.id}
-                      aria-label={`跳转到字幕 ${formatDurationMmSs(cue.startMs / 1000)}`}
+                      aria-label={`跳转到字幕 ${timeLabel}`}
                       onclick={() => seekToMs(cue.startMs)}
                     >
-                      <span class="cue-time mono">{formatDurationMmSs(cue.startMs / 1000)}</span>
+                      <span class="cue-time mono">{timeLabel}</span>
                       <div class="cue-texts">
                         <div class="cue-p">{cue.primaryText}</div>
                         {#if cue.secondaryText}
@@ -4786,6 +5068,27 @@
           </div>
 
           {#if playerPrefs.uiBgTheme === 'custom_image'}
+            <div class="bgp-preset-strip" role="group" aria-label="自定义背景氛围一键预设">
+              {#each CUSTOM_BG_ATMOSPHERE_PRESETS as preset (preset.id)}
+                <button
+                  type="button"
+                  class="bgp-preset-pill"
+                  class:active={playerPrefs.customBgBlurPx === preset.blurPx && playerPrefs.customBgDimPct === preset.dimPct}
+                  aria-label={`应用${preset.label}背景氛围`}
+                  onclick={() =>
+                    updatePlayerPrefs(
+                      {
+                        ...playerPrefs,
+                        customBgBlurPx: preset.blurPx,
+                        customBgDimPct: preset.dimPct,
+                      },
+                      true
+                    )}
+                >
+                  {preset.label}
+                </button>
+              {/each}
+            </div>
             <div class="bgp-custom-sliders">
               <label class="bgp-slider-row">
                 <span>背景模糊</span>
@@ -4909,6 +5212,54 @@
   .hub-custom-bg-scrim {
     position: absolute;
     inset: 0;
+  }
+
+  .hub-custom-bg-vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 36%, rgba(4, 8, 18, 0.34) 100%);
+  }
+
+  .media-hub.has-custom-bg-img .audio-meta h3,
+  .media-hub.has-custom-bg-img .audio-subline,
+  .media-hub.has-custom-bg-img .lyric-p {
+    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.48);
+  }
+
+  .hub-drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 1500;
+    background: rgba(10, 15, 28, 0.68);
+    backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    pointer-events: none;
+  }
+
+  .hub-drop-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 26px 34px;
+    border-radius: 18px;
+    border: 2px dashed var(--brand-primary);
+    background: rgba(15, 23, 42, 0.9);
+    color: #f8fafc;
+    text-align: center;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .hub-drop-card strong {
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .hub-drop-card span {
+    font-size: 12px;
+    color: #cbd5e1;
   }
 
   .media-hub.has-custom-bg-img > :not(.hub-custom-bg-layer):not(.bg-picker-popover) {
@@ -5361,6 +5712,35 @@
     justify-content: flex-end;
   }
 
+  .bgp-preset-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .bgp-preset-pill {
+    padding: 5px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+  }
+
+  .bgp-preset-pill:hover:not(.active) {
+    background: var(--bg-card-hover);
+    color: var(--text-primary);
+  }
+
+  .bgp-preset-pill.active {
+    background: var(--brand-soft);
+    border-color: var(--brand-primary);
+    color: var(--brand-text);
+  }
+
   .bgp-custom-sliders {
     display: flex;
     flex-direction: column;
@@ -5613,8 +5993,9 @@
     background: radial-gradient(circle, rgba(52, 211, 153, 0.25) 0%, rgba(16, 185, 129, 0.12) 48%, transparent 72%);
   }
 
-  /* Studio Frost: Apple Music Light Mode / Frosted Pearl-White Stage */
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) {
+  /* Studio Frost & Light-Mode follow_app: Unified Frosted Pearl-White Audio/Empty Stage */
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) {
     background: radial-gradient(circle at 50% 18%, #ffffff 0%, #eef3ff 56%, #e4ebfb 100%);
     color: #0f172a;
     border-color: rgba(148, 163, 184, 0.32);
@@ -5622,19 +6003,25 @@
   }
 
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .stage-topbar,
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .transport-bar {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .transport-bar,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .stage-topbar,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .transport-bar {
     background: rgba(255, 255, 255, 0.8);
     border-color: rgba(148, 163, 184, 0.24);
     color: #0f172a;
   }
 
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .media-title-text,
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-meta h3 {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-meta h3,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .media-title-text,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-meta h3 {
     color: #0f172a;
   }
 
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-subline,
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .time-readout {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .time-readout,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-subline,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .time-readout {
     color: #475569;
   }
 
@@ -5642,55 +6029,75 @@
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .hud-pill-btn,
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn,
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .t-btn-xs,
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .ab-btn:not(.active),
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vol-pct:not(.boosted),
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .speed-select,
   .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .shortcut-hints span,
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .btn-ghost {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .btn-ghost,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .media-badge,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .hud-pill-btn,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .t-btn,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .t-btn-xs,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .ab-btn:not(.active),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .vol-pct:not(.boosted),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .speed-select,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .shortcut-hints span,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .btn-ghost {
     background: rgba(241, 245, 249, 0.9);
     border-color: rgba(148, 163, 184, 0.34);
     color: #1e293b;
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .mini-chip:not(.active) {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .mini-chip:not(.active),
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-studio .mini-chip:not(.active) {
     background: rgba(255, 255, 255, 0.88);
     border-color: rgba(148, 163, 184, 0.34);
     color: #334155;
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .eq-more-chip {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-studio .eq-more-chip,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-studio .eq-more-chip {
     color: #1d4ed8;
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-lyrics-scroll {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .audio-lyrics-scroll,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .audio-lyrics-scroll {
     background: rgba(255, 255, 255, 0.72);
     border-color: rgba(148, 163, 184, 0.28);
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .lyric-line {
     color: rgba(51, 65, 85, 0.65);
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line.active {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line.active,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .lyric-line.active {
     color: #0f172a;
     background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(99, 102, 241, 0.12));
     border-color: rgba(37, 99, 235, 0.32);
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-s {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-s,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .lyric-s {
     color: #1d4ed8;
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line:not(.active) .lyric-s {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .lyric-line:not(.active) .lyric-s,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .lyric-line:not(.active) .lyric-s {
     color: rgba(37, 99, 235, 0.56);
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vinyl-disc {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .vinyl-disc,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .vinyl-disc {
     box-shadow:
       0 14px 32px rgba(37, 99, 235, 0.16),
       0 0 0 6px rgba(255, 255, 255, 0.85);
     border-color: rgba(59, 130, 246, 0.34);
   }
 
-  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .timeline-track {
+  .stage-area[data-bg-skin='studio_frost']:not(.stage-video-active) .timeline-track,
+  :global([data-theme='light']) .stage-area[data-bg-skin='follow_app']:not(.stage-video-active) .timeline-track {
     background: rgba(148, 163, 184, 0.34);
   }
 
@@ -5780,6 +6187,17 @@
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     backdrop-filter: blur(12px);
     z-index: 4;
+    transition: opacity 0.24s ease;
+  }
+
+  .stage-area.fs-chrome-hidden {
+    cursor: none;
+  }
+
+  .stage-area.fs-chrome-hidden .stage-topbar,
+  .stage-area.fs-chrome-hidden .transport-bar {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .topbar-btns {
@@ -5854,6 +6272,38 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    container-type: size;
+    container-name: stage-viewport;
+  }
+
+  /* Compact stage heights automatically tighten vinyl & spectrum so synced lyrics get 2x space */
+  @container stage-viewport (max-height: 460px) {
+    .audio-studio {
+      gap: 7px;
+      padding: 10px 16px 8px;
+    }
+    .vinyl-disc {
+      width: 72px;
+      height: 72px;
+    }
+    .vinyl-center-hub {
+      width: 34px;
+      height: 34px;
+    }
+    .audio-meta h3 {
+      font-size: 15px;
+    }
+    .audio-subline {
+      margin-bottom: 6px;
+      font-size: 11.5px;
+    }
+    .spectrum-canvas {
+      height: 36px;
+    }
+    .audio-lyrics-scroll {
+      max-height: 100%;
+      padding: 10px 14px;
+    }
   }
 
   .media-video {
@@ -6212,6 +6662,7 @@
     border-top: 1px solid rgba(255, 255, 255, 0.07);
     backdrop-filter: blur(12px);
     z-index: 6;
+    transition: opacity 0.24s ease;
   }
 
   .timeline-track {
@@ -6400,6 +6851,30 @@
   .vol-group input {
     width: 66px;
     accent-color: #3b82f6;
+  }
+
+  .vol-pct {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.06);
+    color: rgba(226, 232, 240, 0.88);
+    min-width: 38px;
+    text-align: center;
+    cursor: pointer;
+    transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+  }
+
+  .vol-pct:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .vol-pct.boosted {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: rgba(251, 191, 36, 0.56);
+    color: #fcd34d;
   }
 
   /* Right Study Sidebar */
@@ -6663,10 +7138,45 @@
     color: var(--text-on-brand);
   }
 
-  .cue-edit-banner {
+  .cue-search-bar {
     display: flex;
     align-items: center;
     gap: 6px;
+    padding: 5px 9px;
+    border-radius: 9px;
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    transition: border-color 0.14s, box-shadow 0.14s;
+  }
+
+  .cue-search-bar:focus-within {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 2px var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .cue-search-bar input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    outline: none;
+  }
+
+  .cue-search-count {
+    font-size: 10px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .cue-edit-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 7px 10px;
     border-radius: 9px;
     background: var(--brand-soft);
@@ -6674,6 +7184,33 @@
     color: var(--brand-text);
     font-size: 11px;
     line-height: 1.45;
+  }
+
+  .cue-edit-banner-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cue-undo-btn {
+    flex-shrink: 0;
+  }
+
+  .cue-edit-compact {
+    align-items: center;
+  }
+
+  .cue-edit-hint {
+    color: var(--text-muted);
+    opacity: 0.65;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .cue-edit-compact:hover .cue-edit-hint {
+    color: var(--brand-text);
+    opacity: 1;
   }
 
   .cue-edit-row {

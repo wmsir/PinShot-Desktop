@@ -560,5 +560,31 @@ describe('v1.3.6 regression guards across views & components', () => {
     expect(streamServerRs).toContain('write_all_timeout');
     expect(extOpenerCap).toContain('"opener:default"');
     expect(extOpenerCap).not.toContain('"media-player"');
+
+    // 7. v1.12.13 studio ergonomics, drag-drop, LRC export, presets, adaptive layout & host allowlist
+    expect(mediaHubSrc).toContain('onDragDropEvent');
+    expect(mediaHubSrc).toContain('classifyDroppedMediaPath');
+    expect(mediaHubSrc).toContain('CUSTOM_BG_ATMOSPHERE_PRESETS');
+    expect(mediaHubSrc).toContain('hub-custom-bg-vignette');
+    expect(mediaHubSrc).toContain('undoSubtitleEdits');
+    expect(mediaHubSrc).toContain('handleCopyBilingualSubtitles');
+    expect(mediaHubSrc).toContain('cueSearchQuery');
+    expect(mediaHubSrc).toContain("handleExportSubtitles('lrc')");
+    expect(mediaHubSrc).toContain('focusedEditCueId');
+    expect(mediaHubSrc).toContain('container-type: size;');
+    expect(mediaHubSrc).toContain('fs-chrome-hidden');
+    expect(mediaHubSrc).toContain(":global([data-theme='light']) .stage-area[data-bg-skin='follow_app']");
+    expect(dashboardSrc).toMatch(/onDragDropEvent[\s\S]*?if \(activeTab === 'media'\)/);
+
+    const mediaRs = readFileSync(
+      resolve(__dirname, '../../../../src-tauri/src/commands/media.rs'),
+      'utf8'
+    );
+    expect(mediaPlayerRs).toContain('export_bilingual_lrc');
+    expect(mediaPlayerRs).toContain('pub async fn delete_vocab_card');
+    expect(mediaPlayerRs).toContain('pub async fn toggle_vocab_mastered');
+    expect(mediaPlayerRs).toContain('pub async fn delete_media_source');
+    expect(mediaRs).toContain('"ffmpeg.martin-riedl.de"');
+    expect(mediaRs).toContain('"gyan.dev"');
   });
 });

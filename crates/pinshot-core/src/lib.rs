@@ -105,10 +105,10 @@ pub use media_sources::{
     SidecarMatchResult,
 };
 pub use subtitle_study::{
-    export_bilingual_ass, export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown,
-    lemmatize_english_word, lookup_word_offline, merge_bilingual_cues, merge_whisper_chunk_cues,
-    parse_subtitle_text, BilingualSubtitleCue, ParsedSubtitleDocument, SubtitleStyleMeta,
-    VocabCardItem, WordLookupResult,
+    export_bilingual_ass, export_bilingual_lrc, export_bilingual_srt, export_vocab_anki_tsv,
+    export_vocab_markdown, lemmatize_english_word, lookup_word_offline, merge_bilingual_cues,
+    merge_whisper_chunk_cues, parse_subtitle_text, BilingualSubtitleCue, ParsedSubtitleDocument,
+    SubtitleStyleMeta, VocabCardItem, WordLookupResult,
 };
 pub use types::*;
 pub use upload::{

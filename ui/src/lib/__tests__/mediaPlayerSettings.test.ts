@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   AUDIO_EQ_PRESETS,
   CHINESE_SCRIPT_OPTIONS,
+  CUSTOM_BG_ATMOSPHERE_PRESETS,
   MEDIA_BG_THEMES,
   PLAYER_SHORTCUT_CATALOG,
   SUBTITLE_TARGET_LANG_OPTIONS,
   buildDefaultKeybindings,
+  classifyDroppedMediaPath,
   computeClampedPopoverPosition,
   computeNextQueueIndex,
   createDefaultMediaPlayerPreferences,
@@ -150,5 +152,25 @@ describe('mediaPlayerSettings (Pro Shortcuts, 10-Band EQ, Play Queue & Study Nav
     expect(sanitized.subtitlePrimaryColor).toBe(base.subtitlePrimaryColor);
     expect(sanitized.subtitleSecondaryColor).toBe('#22c55e');
     expect(sanitized.uiBgTheme).toBe(base.uiBgTheme);
+  });
+
+  it('provides custom background atmosphere presets and classifies dropped media/subtitle/image/font paths accurately', () => {
+    expect(CUSTOM_BG_ATMOSPHERE_PRESETS).toHaveLength(3);
+    for (const preset of CUSTOM_BG_ATMOSPHERE_PRESETS) {
+      expect(preset.blurPx).toBeGreaterThanOrEqual(0);
+      expect(preset.blurPx).toBeLessThanOrEqual(28);
+      expect(preset.dimPct).toBeGreaterThanOrEqual(10);
+      expect(preset.dimPct).toBeLessThanOrEqual(85);
+    }
+
+    expect(classifyDroppedMediaPath('C:\\Music\\track.FLAC')).toBe('media');
+    expect(classifyDroppedMediaPath('/Users/demo/movie.mkv')).toBe('media');
+    expect(classifyDroppedMediaPath('/tmp/song.lrc')).toBe('subtitle');
+    expect(classifyDroppedMediaPath('D:\\subs\\episode.ass')).toBe('subtitle');
+    expect(classifyDroppedMediaPath('C:\\Wallpapers\\scene.webp')).toBe('image');
+    expect(classifyDroppedMediaPath('C:\\Wallpapers\\poster.AVIF')).toBe('image');
+    expect(classifyDroppedMediaPath('/Library/Fonts/NotoSans.woff2')).toBe('font');
+    expect(classifyDroppedMediaPath('C:\\Downloads\\setup.exe')).toBe('unknown');
+    expect(classifyDroppedMediaPath('   ')).toBe('unknown');
   });
 });

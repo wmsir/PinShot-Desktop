@@ -2839,7 +2839,7 @@ export async function exportVocabCards(
 
 export async function exportBilingualSubtitleFile(
   cues: BilingualSubtitleCue[],
-  format: 'srt' | 'ass',
+  format: 'srt' | 'ass' | 'lrc',
   fontName: string,
   targetPath: string
 ): Promise<string> {

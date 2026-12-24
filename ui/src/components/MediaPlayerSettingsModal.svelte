@@ -3,6 +3,7 @@
   import {
     AUDIO_EQ_PRESETS,
     CHINESE_SCRIPT_OPTIONS,
+    CUSTOM_BG_ATMOSPHERE_PRESETS,
     EQ_BAND_LABELS,
     MEDIA_BG_THEMES,
     PLAYER_SHORTCUT_CATALOG,
@@ -292,6 +293,19 @@
               </div>
 
               {#if customBgInfo.installed && prefs.uiBgTheme === 'custom_image'}
+                <div class="mps-custom-bg-presets" role="group" aria-label="背景氛围一键预设">
+                  {#each CUSTOM_BG_ATMOSPHERE_PRESETS as preset (preset.id)}
+                    <button
+                      type="button"
+                      class="mps-chip"
+                      class:active={prefs.customBgBlurPx === preset.blurPx && prefs.customBgDimPct === preset.dimPct}
+                      aria-label={`应用${preset.label}背景氛围`}
+                      onclick={() => patch({ customBgBlurPx: preset.blurPx, customBgDimPct: preset.dimPct })}
+                    >
+                      {preset.label}
+                    </button>
+                  {/each}
+                </div>
                 <div class="mps-custom-bg-sliders">
                   <label class="mps-field">
                     <span>背景模糊度（{prefs.customBgBlurPx}px）</span>
@@ -1256,6 +1270,14 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .mps-custom-bg-presets {
+    margin-top: 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .mps-custom-bg-sliders {

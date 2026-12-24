@@ -2174,12 +2174,34 @@ fn is_allowed_ffmpeg_download_url(url: &reqwest::Url) -> bool {
     };
     let lower = host.to_ascii_lowercase();
     let unbracketed = lower.trim_matches(['[', ']']);
-    !unbracketed.is_empty()
-        && unbracketed != "localhost"
-        && !unbracketed.ends_with(".localhost")
-        && !unbracketed.ends_with(".local")
-        && !unbracketed.ends_with(".internal")
-        && unbracketed.parse::<std::net::IpAddr>().is_err()
+    if unbracketed.is_empty()
+        || unbracketed == "localhost"
+        || unbracketed.ends_with(".localhost")
+        || unbracketed.ends_with(".local")
+        || unbracketed.ends_with(".internal")
+        || unbracketed.parse::<std::net::IpAddr>().is_ok()
+    {
+        return false;
+    }
+    // Restrict downloads & redirects strictly to official FFmpeg distribution hosts and CDNs
+    matches!(
+        unbracketed,
+        "gyan.dev"
+            | "www.gyan.dev"
+            | "martin-riedl.de"
+            | "ffmpeg.martin-riedl.de"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "evermeet.cx"
+            | "johnvansickle.com"
+            | "fwpt.cn"
+            | "www.fwpt.cn"
+    ) || unbracketed.ends_with(".gyan.dev")
+        || unbracketed.ends_with(".martin-riedl.de")
+        || unbracketed.ends_with(".github.com")
+        || unbracketed.ends_with(".githubusercontent.com")
+        || unbracketed.ends_with(".fwpt.cn")
 }
 
 struct FfmpegDownloadTarget<'a> {

@@ -106,6 +106,42 @@ export const CUSTOM_IMAGE_BG_THEME: MediaBgThemeDef = {
   accent: '#60a5fa',
 };
 
+export interface CustomBgAtmospherePreset {
+  id: 'crisp' | 'frosted' | 'cinema';
+  label: string;
+  blurPx: number;
+  dimPct: number;
+}
+
+export const CUSTOM_BG_ATMOSPHERE_PRESETS: readonly CustomBgAtmospherePreset[] = [
+  { id: 'crisp', label: '清透原图', blurPx: 0, dimPct: 28 },
+  { id: 'frosted', label: '柔雾质感', blurPx: 8, dimPct: 48 },
+  { id: 'cinema', label: '影院深邃', blurPx: 16, dimPct: 68 },
+];
+
+export type DroppedMediaKind = 'media' | 'subtitle' | 'image' | 'font' | 'unknown';
+
+const DROPPED_MEDIA_EXTS = new Set([
+  'mp4', 'm4v', 'mov', 'mkv', 'webm', 'avi', 'flv', 'ts', 'm2ts', 'mts', 'wmv', 'rmvb', 'rm',
+  'mpg', 'mpeg', 'vob', 'ogv', '3gp', 'f4v', 'asf',
+  'mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'ape', 'alac', 'aiff', 'aif', 'dsf', 'dff', 'wv',
+]);
+const DROPPED_SUBTITLE_EXTS = new Set(['srt', 'ass', 'ssa', 'vtt', 'lrc']);
+const DROPPED_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'jpe', 'jfif', 'webp', 'gif', 'bmp', 'avif']);
+const DROPPED_FONT_EXTS = new Set(['ttf', 'otf', 'ttc', 'woff', 'woff2']);
+
+export function classifyDroppedMediaPath(rawPath: string): DroppedMediaKind {
+  const trimmed = rawPath.trim();
+  const dotIdx = trimmed.lastIndexOf('.');
+  if (dotIdx < 0 || dotIdx === trimmed.length - 1) return 'unknown';
+  const ext = trimmed.slice(dotIdx + 1).toLowerCase();
+  if (DROPPED_MEDIA_EXTS.has(ext)) return 'media';
+  if (DROPPED_SUBTITLE_EXTS.has(ext)) return 'subtitle';
+  if (DROPPED_IMAGE_EXTS.has(ext)) return 'image';
+  if (DROPPED_FONT_EXTS.has(ext)) return 'font';
+  return 'unknown';
+}
+
 export function isValidMediaBgTheme(raw: unknown): raw is MediaBgThemeId {
   return (
     raw === 'custom_image' ||

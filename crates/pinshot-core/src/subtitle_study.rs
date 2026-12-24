@@ -605,6 +605,40 @@ pub fn export_bilingual_ass(cues: &[BilingualSubtitleCue], font_name: &str) -> S
     out
 }
 
+fn format_lrc_ms(ms: u64) -> String {
+    let total_cs = ms / 10;
+    let cs = total_cs % 100;
+    let total_sec = total_cs / 100;
+    let m = total_sec / 60;
+    let s = total_sec % 60;
+    format!("[{m:02}:{s:02}.{cs:02}]")
+}
+
+/// Exports synced bilingual lyrics/subtitles in standard `.lrc` format (sharing exact timestamps
+/// for original + translation lines so music players render bilingual synced lyrics cleanly).
+pub fn export_bilingual_lrc(cues: &[BilingualSubtitleCue]) -> String {
+    let mut out = String::new();
+    for c in cues {
+        let p = c.primary_text.trim().replace(['\r', '\n'], " ");
+        let s = c.secondary_text.trim().replace(['\r', '\n'], " ");
+        if p.is_empty() && s.is_empty() {
+            continue;
+        }
+        let ts = format_lrc_ms(c.start_ms);
+        if !p.is_empty() {
+            out.push_str(&ts);
+            out.push_str(&p);
+            out.push('\n');
+        }
+        if !s.is_empty() {
+            out.push_str(&ts);
+            out.push_str(&s);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Lemmatizes common English inflections & irregular verbs to base dictionary forms.
 pub fn lemmatize_english_word(raw: &str) -> Vec<String> {
     let cleaned: String = raw
@@ -1921,6 +1955,11 @@ mod tests {
         let ass_out = export_bilingual_ass(&merged, "Noto Sans SC");
         assert!(ass_out.contains("Style: Primary,Noto Sans SC"));
         assert!(ass_out.contains("Dialogue: 0,0:00:03.20,0:00:06.50,Primary"));
+
+        let lrc_out = export_bilingual_lrc(&merged);
+        assert!(lrc_out.contains("[00:00.50]Welcome to the lecture."));
+        assert!(lrc_out.contains("[00:00.50]欢迎来到本节讲座。"));
+        assert!(lrc_out.contains("[00:03.20]Today we cover neural speech recognition."));
     }
 
     #[test]

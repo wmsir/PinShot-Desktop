@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use pinshot_core::{
     build_emby_image_url, build_emby_items_url, build_emby_stream_url,
     canonical_media_source_presets, classify_media_asset_kind, export_bilingual_ass,
-    export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown, is_font_extension,
+    export_bilingual_lrc, export_bilingual_srt, export_vocab_anki_tsv, export_vocab_markdown, is_font_extension,
     is_playable_media_path, lookup_word_offline, lowercase_extension, match_sidecar_assets,
     normalize_chinese_script_for_target, normalize_smb_unc_path, parse_chinese_script_target,
     parse_emby_items_json, parse_media_filename, parse_nfo_xml, parse_subtitle_text,
@@ -2922,55 +2922,78 @@ pub async fn save_vocab_card(
     if card.created_at == 0 {
         card.created_at = now_epoch_ms();
     }
-    let mut list = state
-        .vocab_cards
-        .lock()
-        .map_err(|_| "vocab lock poisoned".to_string())?;
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|x| x.id == card.id || x.lemma.eq_ignore_ascii_case(&card.lemma))
-    {
-        existing.meaning_zh = card.meaning_zh;
-        existing.context_sentence = card.context_sentence;
-        existing.context_translation = card.context_translation;
-        existing.timestamp_ms = card.timestamp_ms;
-        existing.review_count = existing.review_count.saturating_add(1);
-    } else {
-        list.insert(0, card);
-    }
-    state.persist_vocab_cards(&list);
-    Ok(list.clone())
+    let snapshot = {
+        let mut list = state
+            .vocab_cards
+            .lock()
+            .map_err(|_| "vocab lock poisoned".to_string())?;
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|x| x.id == card.id || x.lemma.eq_ignore_ascii_case(&card.lemma))
+        {
+            existing.meaning_zh = card.meaning_zh;
+            existing.context_sentence = card.context_sentence;
+            existing.context_translation = card.context_translation;
+            existing.timestamp_ms = card.timestamp_ms;
+            existing.review_count = existing.review_count.saturating_add(1);
+        } else {
+            list.insert(0, card);
+        }
+        list.clone()
+    };
+    let to_persist = snapshot.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().persist_vocab_cards(&to_persist);
+    })
+    .await;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn delete_vocab_card(
+pub async fn delete_vocab_card(
+    app: AppHandle,
     state: State<'_, AppState>,
     card_id: String,
 ) -> Result<Vec<VocabCardItem>, String> {
-    let mut list = state
-        .vocab_cards
-        .lock()
-        .map_err(|_| "vocab lock poisoned".to_string())?;
-    list.retain(|x| x.id != card_id);
-    state.persist_vocab_cards(&list);
-    Ok(list.clone())
+    let snapshot = {
+        let mut list = state
+            .vocab_cards
+            .lock()
+            .map_err(|_| "vocab lock poisoned".to_string())?;
+        list.retain(|x| x.id != card_id);
+        list.clone()
+    };
+    let to_persist = snapshot.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().persist_vocab_cards(&to_persist);
+    })
+    .await;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn toggle_vocab_mastered(
+pub async fn toggle_vocab_mastered(
+    app: AppHandle,
     state: State<'_, AppState>,
     card_id: String,
 ) -> Result<Vec<VocabCardItem>, String> {
-    let mut list = state
-        .vocab_cards
-        .lock()
-        .map_err(|_| "vocab lock poisoned".to_string())?;
-    if let Some(item) = list.iter_mut().find(|x| x.id == card_id) {
-        item.mastered = !item.mastered;
-        item.review_count = item.review_count.saturating_add(1);
-    }
-    state.persist_vocab_cards(&list);
-    Ok(list.clone())
+    let snapshot = {
+        let mut list = state
+            .vocab_cards
+            .lock()
+            .map_err(|_| "vocab lock poisoned".to_string())?;
+        if let Some(item) = list.iter_mut().find(|x| x.id == card_id) {
+            item.mastered = !item.mastered;
+            item.review_count = item.review_count.saturating_add(1);
+        }
+        list.clone()
+    };
+    let to_persist = snapshot.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().persist_vocab_cards(&to_persist);
+    })
+    .await;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -3013,11 +3036,13 @@ pub async fn export_bilingual_subtitle_file(
 ) -> Result<String, String> {
     let out_path = crate::state::validate_export_target_path(
         &target_path,
-        &["srt", "ass", "vtt"],
+        &["srt", "ass", "vtt", "lrc"],
         &state.app_data_dir,
     )?;
     let content = if format.eq_ignore_ascii_case("ass") {
         export_bilingual_ass(&cues, font_name.as_deref().unwrap_or("Noto Sans SC"))
+    } else if format.eq_ignore_ascii_case("lrc") {
+        export_bilingual_lrc(&cues)
     } else {
         export_bilingual_srt(&cues)
     };
@@ -3103,51 +3128,77 @@ pub async fn save_media_source(
     }
 
     let key = keyring_key_for_media_source(&config.id);
-    if clear_secret.unwrap_or(false) {
-        keyring_delete_secret(&key, Some(&state.app_data_dir));
-        config.has_secret = false;
-    } else if let Some(sec) = secret.filter(|s| !s.trim().is_empty()) {
-        keyring_set_secret(&key, &sec, Some(&state.app_data_dir))
-            .map_err(|e| format!("保存媒体源凭据至系统钥匙串失败: {e}"))?;
-        config.has_secret = true;
-    } else {
-        config.has_secret = !load_media_source_secret(&state.app_data_dir, &config.id).is_empty();
-    }
+    let app_dir_kr = state.app_data_dir.clone();
+    let cfg_id_kr = config.id.clone();
+    let clear_sec = clear_secret.unwrap_or(false);
+    config.has_secret = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        if clear_sec {
+            keyring_delete_secret(&key, Some(&app_dir_kr));
+            Ok(false)
+        } else if let Some(sec) = secret.filter(|s| !s.trim().is_empty()) {
+            keyring_set_secret(&key, &sec, Some(&app_dir_kr))
+                .map_err(|e| format!("保存媒体源凭据至系统钥匙串失败: {e}"))?;
+            Ok(true)
+        } else {
+            Ok(!load_media_source_secret(&app_dir_kr, &cfg_id_kr).is_empty())
+        }
+    })
+    .await
+    .map_err(|e| format!("存取系统钥匙串线程异常: {e}"))??;
 
-    let mut list = state
-        .media_sources
-        .lock()
-        .map_err(|_| "media sources lock poisoned".to_string())?;
-    if let Some(pos) = list.iter().position(|s| s.id == config.id) {
-        list[pos] = config;
-    } else {
-        list.push(config);
-    }
-    state.persist_media_sources(&list);
-    Ok(list.clone())
+    let snapshot = {
+        let mut list = state
+            .media_sources
+            .lock()
+            .map_err(|_| "media sources lock poisoned".to_string())?;
+        if let Some(pos) = list.iter().position(|s| s.id == config.id) {
+            list[pos] = config;
+        } else {
+            list.push(config);
+        }
+        list.clone()
+    };
+    let to_persist = snapshot.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().persist_media_sources(&to_persist);
+    })
+    .await;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn delete_media_source(
+pub async fn delete_media_source(
+    app: AppHandle,
     state: State<'_, AppState>,
     source_id: String,
 ) -> Result<Vec<MediaSourceConfig>, String> {
-    keyring_delete_secret(
-        &keyring_key_for_media_source(&source_id),
-        Some(&state.app_data_dir),
-    );
-    let mut list = state
-        .media_sources
-        .lock()
-        .map_err(|_| "media sources lock poisoned".to_string())?;
-    list.retain(|s| s.id != source_id);
-    state.persist_media_sources(&list);
-
-    if let Ok(mut items) = state.poster_wall_items.lock() {
+    let sources_snapshot = {
+        let mut list = state
+            .media_sources
+            .lock()
+            .map_err(|_| "media sources lock poisoned".to_string())?;
+        list.retain(|s| s.id != source_id);
+        list.clone()
+    };
+    let posters_snapshot = state.poster_wall_items.lock().ok().map(|mut items| {
         items.retain(|it| it.source_id != source_id);
-        state.persist_poster_wall(&items);
-    }
-    Ok(list.clone())
+        items.clone()
+    });
+
+    let src_persist = sources_snapshot.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        keyring_delete_secret(
+            &keyring_key_for_media_source(&source_id),
+            Some(&st.app_data_dir),
+        );
+        st.persist_media_sources(&src_persist);
+        if let Some(posters) = posters_snapshot {
+            st.persist_poster_wall(&posters);
+        }
+    })
+    .await;
+    Ok(sources_snapshot)
 }
 
 #[tauri::command]
@@ -3934,7 +3985,13 @@ pub async fn scrape_media_source_library(
         .find(|s| s.id == source_id)
         .cloned()
         .ok_or_else(|| "找不到指定的媒体源".to_string())?;
-    let secret = load_media_source_secret(&state.app_data_dir, &source.id);
+    let app_dir_kr = state.app_data_dir.clone();
+    let sid_kr = source.id.clone();
+    let secret = tauri::async_runtime::spawn_blocking(move || {
+        load_media_source_secret(&app_dir_kr, &sid_kr)
+    })
+    .await
+    .unwrap_or_default();
     let client = shared_media_http_client();
 
     let mut scraped: Vec<MediaPosterItem> = match source.kind {
@@ -4159,17 +4216,25 @@ pub async fn scrape_media_source_library(
         }
         all.retain(|x| x.source_id != source_id);
         all.extend(scraped);
-        state.persist_poster_wall(&all);
         all.clone()
     };
 
-    if let Ok(mut sources) = state.media_sources.lock() {
+    let sources_snapshot = state.media_sources.lock().ok().map(|mut sources| {
         if let Some(s) = sources.iter_mut().find(|x| x.id == source_id) {
             s.last_scanned_at = now;
             s.item_count = scraped_count;
         }
-        state.persist_media_sources(&sources);
-    }
+        sources.clone()
+    });
+    let posters_persist = merged.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        st.persist_poster_wall(&posters_persist);
+        if let Some(srcs) = sources_snapshot {
+            st.persist_media_sources(&srcs);
+        }
+    })
+    .await;
 
     Ok(project_poster_items_for_ui(&state, &merged).await)
 }

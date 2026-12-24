@@ -887,6 +887,11 @@
         try {
           const unDrop = await getCurrentWindow().onDragDropEvent((event) => {
             if (disposed) return;
+            // Let MediaHubTab own drag-and-drop (video/audio/subtitles/wallpaper/fonts) while active
+            if (activeTab === 'media') {
+              dropActive = false;
+              return;
+            }
             if (event.payload.type === 'enter' || event.payload.type === 'over') {
               dropActive = true;
             } else if (event.payload.type === 'leave') {
