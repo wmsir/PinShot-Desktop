@@ -806,7 +806,10 @@ mod tests {
     fn natural_cmp_orders_numbered_photos_like_file_explorer() {
         let mut names = vec!["img10.jpg", "img2.jpg", "img1.jpg", "IMG_20.png", "IMG_3.png"];
         names.sort_by(|a, b| natural_cmp_str(a, b));
-        assert_eq!(names, vec!["IMG_3.png", "IMG_20.png", "img1.jpg", "img2.jpg", "img10.jpg"]);
+        assert_eq!(
+            names,
+            vec!["img1.jpg", "img2.jpg", "img10.jpg", "IMG_3.png", "IMG_20.png"]
+        );
     }
 
     #[test]
