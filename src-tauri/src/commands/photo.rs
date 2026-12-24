@@ -919,7 +919,7 @@ pub async fn photo_batch_process(
                     };
                     let base_name = if request.rename_enabled {
                         let seq = request.rename_start_index.saturating_add(idx as u32);
-                        format!("{prefix}_{seq:0pad$}")
+                        format!("{prefix}_{seq:0width$}", width = pad)
                     } else {
                         src.file_stem()
                             .and_then(|s| s.to_str())

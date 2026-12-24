@@ -1109,14 +1109,13 @@ impl AppState {
             tok
         });
 
+        let valid_keys: std::collections::HashSet<String> = new_map.keys().cloned().collect();
         if let Ok(mut guard) = self.photo_viewer_tokens.lock() {
             *guard = new_map;
         }
-        // Evict stale thumbnails that no longer belong to the active folder
+        // Evict stale thumbnails that no longer belong to the active folder without nesting locks.
         if let Ok(mut cache) = self.photo_thumb_cache.lock() {
-            if let Ok(tokens) = self.photo_viewer_tokens.lock() {
-                cache.retain(|k, _| tokens.contains_key(k));
-            }
+            cache.retain(|k, _| valid_keys.contains(k));
         }
         active_tok
     }

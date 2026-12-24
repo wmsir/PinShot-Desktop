@@ -1,3 +1,4 @@
+use crate::pdf_export::PdfPageSizeMode;
 use crate::split_screen::SplitDockConfig;
 use crate::video_studio::{CameraBubbleConfig, RecordingTargetKind, RecordingWorkflowMode};
 use serde::{Deserialize, Serialize};
