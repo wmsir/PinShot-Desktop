@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.14';
+export const APP_VERSION = '1.12.15';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -2168,10 +2168,36 @@ export const SUPPORTED_PHOTO_EXTENSIONS: readonly string[] = [
   'icns',
 ];
 
+export interface PhotoExifMetadata {
+  hasExif: boolean;
+  cameraMake: string;
+  cameraModel: string;
+  lensModel: string;
+  dateTaken: string;
+  exposureTime: string;
+  fNumber: string;
+  iso: number | null;
+  focalLength: string;
+  focalLength35mm: string;
+  exposureBias: string;
+  flash: string;
+  whiteBalance: string;
+  meteringMode: string;
+  colorSpace: string;
+  software: string;
+  dpiX: number | null;
+  dpiY: number | null;
+  gpsLat: number | null;
+  gpsLon: number | null;
+}
+
 export interface PhotoSiblingEntry {
   path: string;
   fileName: string;
   formatLabel: string;
+  fileSizeBytes: number;
+  modifiedAtMs: number;
+  thumbToken: string;
 }
 
 export interface PhotoEditorSession {
@@ -2191,6 +2217,58 @@ export interface PhotoEditorSession {
   siblings: PhotoSiblingEntry[];
   currentSiblingIndex: number;
   openedAt: number;
+  isAnimated: boolean;
+  frameCount: number;
+  frameDelaysMs: number[];
+  rawMediaToken: string | null;
+  exif: PhotoExifMetadata;
+  createdAtMs: number;
+  modifiedAtMs: number;
+  folderPath: string | null;
+}
+
+export type PhotoBatchMode =
+  | 'convert_resize'
+  | 'stitch_vertical'
+  | 'stitch_horizontal'
+  | 'merge_pdf';
+
+export type PhotoBatchResizeMode = 'original' | 'percent' | 'fit_long_edge' | 'exact';
+
+export interface PhotoBatchRequest {
+  sourcePaths: string[];
+  targetDir: string;
+  mode: PhotoBatchMode;
+  format: PhotoExportFormat;
+  quality: number;
+  resizeMode: PhotoBatchResizeMode;
+  resizePercent: number;
+  resizeWidth: number;
+  resizeHeight: number;
+  renameEnabled: boolean;
+  renamePrefix: string;
+  renameStartIndex: number;
+  renamePadDigits: number;
+  stitchGapPx: number;
+  pdfPageSize: PdfPageSizeMode;
+}
+
+export interface PhotoBatchItemResult {
+  sourcePath: string;
+  outputPath: string;
+  success: boolean;
+  error: string;
+  outputBytes: number;
+}
+
+export interface PhotoBatchResult {
+  targetDir: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  totalOutputBytes: number;
+  combinedOutputPath: string | null;
+  items: PhotoBatchItemResult[];
 }
 
 // ============================================================================

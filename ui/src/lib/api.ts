@@ -75,6 +75,8 @@ import {
   type OperationGuideRequest,
   type OperationGuideResult,
   type PdfPageSizeMode,
+  type PhotoBatchRequest,
+  type PhotoBatchResult,
   type PhotoEditorSession,
   type PhotoExportFormat,
   type PiiMatchItem,
@@ -217,6 +219,36 @@ export function mediaUrl(mediaId: string, forceWindows?: boolean): string {
   return isWin
     ? `http://pinshot.localhost/media/${encoded}`
     : `pinshot://localhost/media/${encoded}`;
+}
+
+/**
+ * Compact 220px JPEG thumbnail URI for active photo viewer filmstrip & gallery grid.
+ */
+export function photoThumbUrl(token: string, forceWindows?: boolean): string {
+  if (!token) return '';
+  const isWin =
+    forceWindows !== undefined
+      ? forceWindows
+      : typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const encoded = encodeURIComponent(token);
+  return isWin
+    ? `http://pinshot.localhost/photo-thumb/${encoded}`
+    : `pinshot://localhost/photo-thumb/${encoded}`;
+}
+
+/**
+ * Lossless raw image/animation URI for native GIF / Animated WebP / APNG playback in the photo viewer.
+ */
+export function photoRawUrl(token: string, forceWindows?: boolean): string {
+  if (!token) return '';
+  const isWin =
+    forceWindows !== undefined
+      ? forceWindows
+      : typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  const encoded = encodeURIComponent(token);
+  return isWin
+    ? `http://pinshot.localhost/photo-raw/${encoded}`
+    : `pinshot://localhost/photo-raw/${encoded}`;
 }
 
 export async function subscribeEvent<T>(
@@ -2417,10 +2449,83 @@ export async function deleteFwptAccountDirect(password: string): Promise<string>
   return invoke<string>('delete_fwpt_account_direct', { password });
 }
 
-// ---------- Universal Photo Editor Studio Commands ----------
+// ---------- Universal Photo Viewer & Studio Commands ----------
 
 export async function openPhotoInEditor(filePath: string): Promise<PhotoEditorSession> {
   return invoke<PhotoEditorSession>('open_photo_in_editor', { filePath });
+}
+
+export async function openPhotoFolderInViewer(folderPath: string): Promise<PhotoEditorSession> {
+  return invoke<PhotoEditorSession>('open_photo_folder_in_viewer', { folderPath });
+}
+
+export async function openPhotoViewerEmpty(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_photo_viewer_empty');
+}
+
+export async function photoSetWallpaper(filePath: string): Promise<string> {
+  return invoke<string>('photo_set_wallpaper', { filePath });
+}
+
+export async function photoRenameFile(
+  filePath: string,
+  newName: string
+): Promise<PhotoEditorSession> {
+  return invoke<PhotoEditorSession>('photo_rename_file', { filePath, newName });
+}
+
+export async function photoTrashFile(filePath: string): Promise<PhotoEditorSession | null> {
+  return invoke<PhotoEditorSession | null>('photo_trash_file', { filePath });
+}
+
+export async function photoRevealInFolder(filePath: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('photo_reveal_in_folder', { filePath });
+}
+
+export async function photoExtractAnimationFrame(
+  filePath: string,
+  frameIndex: number
+): Promise<string> {
+  return invoke<string>('photo_extract_animation_frame', { filePath, frameIndex });
+}
+
+export async function photoExportAnimationFrames(
+  filePath: string,
+  targetDir: string
+): Promise<number> {
+  return invoke<number>('photo_export_animation_frames', { filePath, targetDir });
+}
+
+export async function photoBatchProcess(request: PhotoBatchRequest): Promise<PhotoBatchResult> {
+  return invoke<PhotoBatchResult>('photo_batch_process', { request });
+}
+
+export async function photoPrefetchSibling(filePath: string): Promise<void> {
+  if (!isTauriRuntime() || !filePath) return;
+  await invoke<void>('photo_prefetch_sibling', { filePath }).catch(() => {});
+}
+
+export async function pickMultipleImagePaths(
+  title = '选择多张图片进行批量处理'
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const selected = await openFileDialog({
+    title,
+    multiple: true,
+    directory: false,
+    filters: [
+      {
+        name: '全部常见照片与图片格式',
+        extensions: [...SUPPORTED_PHOTO_EXTENSIONS],
+      },
+    ],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  }
+  return [];
 }
 
 export async function openFrameInPhotoEditor(

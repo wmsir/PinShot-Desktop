@@ -2179,3 +2179,95 @@ pub fn decode_image_bytes_native(
     let frame = RgbaFrame::new(final_w, final_h, rgba)?;
     Ok((frame, oriented_w, oriented_h))
 }
+
+#[repr(C)]
+struct ShFileOpStructW {
+    hwnd: isize,
+    w_func: u32,
+    p_from: *const u16,
+    p_to: *const u16,
+    f_flags: u16,
+    f_any_operations_aborted: i32,
+    h_name_mappings: *mut std::ffi::c_void,
+    lpsz_progress_title: *const u16,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: *mut std::ffi::c_void,
+        f_win_ini: u32,
+    ) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+}
+
+/// Sets the Windows desktop wallpaper to `path` via `SystemParametersInfoW(SPI_SETDESKWALLPAPER)`.
+pub fn set_desktop_wallpaper(path: &std::path::Path) -> PlatformResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const SPI_SETDESKWALLPAPER: u32 = 0x0014;
+    const SPIF_UPDATEINIFILE: u32 = 0x01;
+    const SPIF_SENDCHANGE: u32 = 0x02;
+
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| PlatformError::Image(format!("壁纸图片路径无效: {e}")))?;
+    // Strip extended `\\?\` prefix because SystemParametersInfoW rejects verbatim prefixes on older shells.
+    let clean_str = canonical.to_string_lossy();
+    let stripped = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(stripped).encode_wide().collect();
+    wide.push(0);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            wide.as_mut_ptr().cast(),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    };
+    if ok == 0 {
+        return Err(PlatformError::Image("调用系统壁纸接口失败".to_string()));
+    }
+    Ok(())
+}
+
+/// Moves a local file safely into the Windows Recycle Bin (`FO_DELETE` + `FOF_ALLOWUNDO`).
+pub fn move_file_to_trash(path: &std::path::Path) -> PlatformResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| PlatformError::Image(format!("目标文件不存在或无法访问: {e}")))?;
+    let clean_str = canonical.to_string_lossy();
+    let stripped = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    // SHFileOperationW requires a double-null-terminated UTF-16 string.
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(stripped).encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let mut op = ShFileOpStructW {
+        hwnd: 0,
+        w_func: FO_DELETE,
+        p_from: wide.as_ptr(),
+        p_to: ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: ptr::null_mut(),
+        lpsz_progress_title: ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 || op.f_any_operations_aborted != 0 {
+        return Err(PlatformError::Image(format!(
+            "移入回收站失败（错误码 {rc}），文件可能正在被其他程序占用"
+        )));
+    }
+    Ok(())
+}

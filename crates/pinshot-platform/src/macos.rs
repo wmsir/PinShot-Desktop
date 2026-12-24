@@ -418,3 +418,45 @@ pub fn decode_image_bytes_native(
         if orig_h > 0 { orig_h } else { out_h },
     ))
 }
+
+/// Sets the macOS desktop wallpaper across all displays via AppleScript.
+pub fn set_desktop_wallpaper(path: &std::path::Path) -> PlatformResult<()> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| PlatformError::Image(format!("壁纸图片路径无效: {e}")))?;
+    let escaped = canonical
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let script = format!(
+        "tell application \"System Events\" to tell every desktop to set picture to POSIX file \"{escaped}\""
+    );
+    let out = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| PlatformError::Image(format!("调用系统壁纸服务失败: {e}")))?;
+    if !out.status.success() {
+        return Err(PlatformError::Image("设置桌面壁纸失败，请检查系统自动化权限".to_string()));
+    }
+    Ok(())
+}
+
+/// Moves a local file safely into macOS Trash (`~/.Trash`) with collision-safe naming.
+pub fn move_file_to_trash(path: &std::path::Path) -> PlatformResult<()> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| PlatformError::Image(format!("目标文件不存在或无法访问: {e}")))?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| PlatformError::Image("无法定位用户主目录".to_string()))?;
+    let trash_dir = home.join(".Trash");
+    let _ = std::fs::create_dir_all(&trash_dir);
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("photo");
+    let dest = crate::common::resolve_unique_file_path(&trash_dir, file_name);
+    if std::fs::rename(&canonical, &dest).is_err() {
+        std::fs::copy(&canonical, &dest)
+            .map_err(|e| PlatformError::Image(format!("移入废纸篓失败: {e}")))?;
+        let _ = std::fs::remove_file(&canonical);
+    }
+    Ok(())
+}

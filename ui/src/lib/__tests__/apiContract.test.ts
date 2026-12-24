@@ -1,7 +1,14 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { frameUrl, mediaUrl, packBinaryCommandPayload, thumbUrl } from '../api';
+import {
+  frameUrl,
+  mediaUrl,
+  packBinaryCommandPayload,
+  photoRawUrl,
+  photoThumbUrl,
+  thumbUrl,
+} from '../api';
 import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
@@ -118,6 +125,19 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('get_clipboard_status');
     expect(invoked).toContain('set_clipboard_paused');
     expect(invoked).toContain('copy_clipboard_entry');
+    // v1.12.15 Full-Feature High-Speed Photo Viewer & Batch Toolkit
+    expect(invoked).toContain('open_photo_folder_in_viewer');
+    expect(invoked).toContain('open_photo_viewer_empty');
+    expect(invoked).toContain('photo_set_wallpaper');
+    expect(invoked).toContain('photo_rename_file');
+    expect(invoked).toContain('photo_trash_file');
+    expect(invoked).toContain('photo_reveal_in_folder');
+    expect(invoked).toContain('photo_extract_animation_frame');
+    expect(invoked).toContain('photo_export_animation_frames');
+    expect(invoked).toContain('photo_batch_process');
+    expect(invoked).toContain('photo_prefetch_sibling');
+    expect(photoThumbUrl('pt_abc', true)).toBe('http://pinshot.localhost/photo-thumb/pt_abc');
+    expect(photoRawUrl('pt_abc', false)).toBe('pinshot://localhost/photo-raw/pt_abc');
     expect(invoked).toContain('pin_clipboard_entry');
     expect(invoked).toContain('re_annotate_clipboard_entry');
     expect(invoked).toContain('toggle_clipboard_entry_pinned');
@@ -365,7 +385,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.14');
+    expect(APP_VERSION).toBe('1.12.15');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

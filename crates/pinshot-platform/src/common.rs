@@ -1369,18 +1369,29 @@ pub fn detect_photo_format_label(bytes: &[u8], path: Option<&Path>) -> String {
     "IMAGE".to_string()
 }
 
-/// Enumerates sibling photos in the same directory as `path` for Prev/Next filmstrip browsing.
-pub fn list_sibling_photo_entries(path: &Path) -> (Vec<PhotoSiblingEntry>, i32) {
-    let Some(parent) = path.parent() else {
-        return (Vec::new(), -1);
+/// Helper converting a `std::time::SystemTime` to epoch milliseconds safely.
+pub fn system_time_to_epoch_ms(t: std::io::Result<std::time::SystemTime>) -> u64 {
+    t.ok()
+        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Enumerates all supported photo files inside a directory using human natural sorting.
+pub fn list_folder_photo_entries(folder: &Path) -> Vec<PhotoSiblingEntry> {
+    let Ok(read_dir) = fs::read_dir(folder) else {
+        return Vec::new();
     };
-    let Ok(read_dir) = fs::read_dir(parent) else {
-        return (Vec::new(), -1);
-    };
-    let mut entries: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut entries: Vec<(String, PathBuf, String, u64, u64)> = Vec::new();
     for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let p = entry.path();
-        if !p.is_file() || !is_supported_photo_path(&p) {
+        if !is_supported_photo_path(&p) {
             continue;
         }
         let fname = p
@@ -1396,40 +1407,53 @@ pub fn list_sibling_photo_entries(path: &Path) -> (Vec<PhotoSiblingEntry>, i32) 
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_uppercase())
             .unwrap_or_else(|| "IMG".to_string());
-        entries.push((fname.to_lowercase(), p, fmt));
-        if entries.len() >= 500 {
+        let meta = entry.metadata().ok();
+        let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ms = meta
+            .as_ref()
+            .map(|m| system_time_to_epoch_ms(m.modified()))
+            .unwrap_or(0);
+        entries.push((fname, p, fmt, file_size, modified_ms));
+        if entries.len() >= 1000 {
             break;
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by(|a, b| crate::photo_exif::natural_cmp_str(&a.0, &b.0));
 
+    entries
+        .into_iter()
+        .map(|(file_name, p, format_label, file_size_bytes, modified_at_ms)| PhotoSiblingEntry {
+            path: p.to_string_lossy().into_owned(),
+            file_name,
+            format_label,
+            file_size_bytes,
+            modified_at_ms,
+            thumb_token: String::new(),
+        })
+        .collect()
+}
+
+/// Enumerates sibling photos in the same directory as `path` for Prev/Next filmstrip browsing.
+pub fn list_sibling_photo_entries(path: &Path) -> (Vec<PhotoSiblingEntry>, i32) {
+    let Some(parent) = path.parent() else {
+        return (Vec::new(), -1);
+    };
+    let out = list_folder_photo_entries(parent);
     let target_canon = fs::canonicalize(path).ok();
     let target_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_lowercase());
     let mut current_idx = -1_i32;
-    let mut out = Vec::with_capacity(entries.len());
-    for (idx, (lower_name, p, fmt)) in entries.into_iter().enumerate() {
-        if current_idx < 0 {
-            let matched = target_canon
-                .as_ref()
-                .and_then(|tc| fs::canonicalize(&p).ok().map(|pc| pc == *tc))
-                .unwrap_or_else(|| target_name.as_deref() == Some(lower_name.as_str()));
-            if matched {
-                current_idx = idx as i32;
-            }
+    for (idx, item) in out.iter().enumerate() {
+        let matched = target_canon
+            .as_ref()
+            .and_then(|tc| fs::canonicalize(Path::new(&item.path)).ok().map(|pc| pc == *tc))
+            .unwrap_or_else(|| target_name.as_deref() == Some(item.file_name.to_lowercase().as_str()));
+        if matched {
+            current_idx = idx as i32;
+            break;
         }
-        let file_name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        out.push(PhotoSiblingEntry {
-            path: p.to_string_lossy().into_owned(),
-            file_name,
-            format_label: fmt,
-        });
     }
     (out, current_idx)
 }

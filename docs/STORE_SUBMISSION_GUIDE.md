@@ -1,4 +1,4 @@
-# PinShot 上架 Google Play Store 与 Apple App Store 完整审核与提交手册 (`v1.12.14`)
+# PinShot 上架 Google Play Store 与 Apple App Store 完整审核与提交手册 (`v1.12.15`)
 
 本文档涵盖 **瞬贴 PinShot** 移动端（Android `play` 渠道包与 iOS / iPadOS 原生客户端）上架 **Google Play Console** 与 **Apple App Store Connect** 所需的全部技术配置、商品 ID、隐私合规声明与审核注意事项。
 

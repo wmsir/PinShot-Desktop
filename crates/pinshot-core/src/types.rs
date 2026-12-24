@@ -317,16 +317,44 @@ impl PhotoExportFormat {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoExifMetadata {
+    pub has_exif: bool,
+    pub camera_make: String,
+    pub camera_model: String,
+    pub lens_model: String,
+    pub date_taken: String,
+    pub exposure_time: String,
+    pub f_number: String,
+    pub iso: Option<u32>,
+    pub focal_length: String,
+    pub focal_length_35mm: String,
+    pub exposure_bias: String,
+    pub flash: String,
+    pub white_balance: String,
+    pub metering_mode: String,
+    pub color_space: String,
+    pub software: String,
+    pub dpi_x: Option<u32>,
+    pub dpi_y: Option<u32>,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PhotoSiblingEntry {
     pub path: String,
     pub file_name: String,
     pub format_label: String,
+    pub file_size_bytes: u64,
+    pub modified_at_ms: u64,
+    pub thumb_token: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PhotoEditorSession {
     pub session_id: String,
     pub frame_id: String,
@@ -344,6 +372,76 @@ pub struct PhotoEditorSession {
     pub siblings: Vec<PhotoSiblingEntry>,
     pub current_sibling_index: i32,
     pub opened_at: u64,
+    pub is_animated: bool,
+    pub frame_count: u32,
+    pub frame_delays_ms: Vec<u32>,
+    pub raw_media_token: Option<String>,
+    pub exif: PhotoExifMetadata,
+    pub created_at_ms: u64,
+    pub modified_at_ms: u64,
+    pub folder_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoBatchMode {
+    #[default]
+    ConvertResize,
+    StitchVertical,
+    StitchHorizontal,
+    MergePdf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoBatchResizeMode {
+    #[default]
+    Original,
+    Percent,
+    FitLongEdge,
+    Exact,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoBatchRequest {
+    pub source_paths: Vec<String>,
+    pub target_dir: String,
+    pub mode: PhotoBatchMode,
+    pub format: PhotoExportFormat,
+    pub quality: u8,
+    pub resize_mode: PhotoBatchResizeMode,
+    pub resize_percent: u32,
+    pub resize_width: u32,
+    pub resize_height: u32,
+    pub rename_enabled: bool,
+    pub rename_prefix: String,
+    pub rename_start_index: u32,
+    pub rename_pad_digits: u32,
+    pub stitch_gap_px: u32,
+    pub pdf_page_size: PdfPageSizeMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoBatchItemResult {
+    pub source_path: String,
+    pub output_path: String,
+    pub success: bool,
+    pub error: String,
+    pub output_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoBatchResult {
+    pub target_dir: String,
+    pub total: u32,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub total_output_bytes: u64,
+    pub combined_output_path: Option<String>,
+    pub items: Vec<PhotoBatchItemResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2458,7 +2556,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.12.14");
+        assert_eq!(APP_VERSION, "1.12.15");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);
@@ -3340,9 +3438,20 @@ mod tests {
                 path: "/tmp/IMG_001.HEIC".to_string(),
                 file_name: "IMG_001.HEIC".to_string(),
                 format_label: "HEIC".to_string(),
+                file_size_bytes: 2_450_000,
+                modified_at_ms: 1_765_000_000_000,
+                thumb_token: "pt_001".to_string(),
             }],
             current_sibling_index: 0,
             opened_at: 1_765_000_000_000,
+            is_animated: false,
+            frame_count: 1,
+            frame_delays_ms: Vec::new(),
+            raw_media_token: Some("pt_001".to_string()),
+            exif: PhotoExifMetadata::default(),
+            created_at_ms: 1_765_000_000_000,
+            modified_at_ms: 1_765_000_000_000,
+            folder_path: Some("/tmp".to_string()),
         };
         let raw = serde_json::to_string(&sess).expect("serialize PhotoEditorSession");
         assert!(raw.contains("\"exifOrientation\":6"));

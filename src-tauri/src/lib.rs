@@ -1063,6 +1063,16 @@ fn extract_media_id_from_uri(uri: &str) -> Option<String> {
     extract_segment_after(uri, "/media/")
 }
 
+/// Extracts `<token>` for sibling photo thumbnails (`/photo-thumb/<token>`).
+fn extract_photo_thumb_token_from_uri(uri: &str) -> Option<String> {
+    extract_segment_after(uri, "/photo-thumb/")
+}
+
+/// Extracts `<token>` for active animated/raw photo streaming (`/photo-raw/<token>`).
+fn extract_photo_raw_token_from_uri(uri: &str) -> Option<String> {
+    extract_segment_after(uri, "/photo-raw/")
+}
+
 fn extract_segment_after(uri: &str, marker: &str) -> Option<String> {
     let without_query = uri.split('?').next().unwrap_or(uri);
     let idx = without_query.find(marker)?;
@@ -1342,6 +1352,58 @@ fn build_pinshot_protocol_response(
     range_header: Option<&str>,
     head_only: bool,
 ) -> tauri::http::Response<Vec<u8>> {
+    if let Some(photo_thumb_token) = extract_photo_thumb_token_from_uri(uri) {
+        if let Some(st) = app.try_state::<AppState>() {
+            if let Some((thumb_bytes, mime)) =
+                st.resolve_photo_viewer_thumbnail_bytes(&photo_thumb_token)
+            {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Content-Length", thumb_bytes.len().to_string())
+                    .header("Cache-Control", "max-age=3600")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only { Vec::new() } else { thumb_bytes })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+        }
+        return tauri::http::Response::builder()
+            .status(404)
+            .header("Content-Type", "text/plain")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(if head_only {
+                Vec::new()
+            } else {
+                b"photo thumb not found".to_vec()
+            })
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
+    if let Some(photo_raw_token) = extract_photo_raw_token_from_uri(uri) {
+        if let Some(st) = app.try_state::<AppState>() {
+            if let Some((raw_bytes, mime)) = st.resolve_photo_viewer_raw_bytes(&photo_raw_token) {
+                return tauri::http::Response::builder()
+                    .status(200)
+                    .header("Content-Type", mime)
+                    .header("Content-Length", raw_bytes.len().to_string())
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(if head_only { Vec::new() } else { raw_bytes })
+                    .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+            }
+        }
+        return tauri::http::Response::builder()
+            .status(404)
+            .header("Content-Type", "text/plain")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(if head_only {
+                Vec::new()
+            } else {
+                b"photo raw not found".to_vec()
+            })
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    }
+
     if let Some(media_id) = extract_media_id_from_uri(uri) {
         if let Some(st) = app.try_state::<AppState>() {
             if let Some(media_path) = st.resolve_media_file_path(&media_id) {
@@ -1791,6 +1853,7 @@ pub fn run() {
                         if let Some(fid) = prev {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
+                        state.clear_photo_viewer_caches();
                     }
                 } else if label == windows::WINDOW_SOP_BAR {
                     api.prevent_close();
@@ -1911,6 +1974,7 @@ pub fn run() {
                         if let Some(fid) = prev {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
+                        state.clear_photo_viewer_caches();
                     }
                 } else if label == windows::WINDOW_VIDEO_PREVIEW {
                     if let Some(state) = app.try_state::<AppState>() {
@@ -2011,12 +2075,22 @@ pub fn run() {
             commands::clipboard::clear_privacy_vault,
             commands::clipboard::anonymize_text_with_vault,
             commands::clipboard::restore_text_with_vault,
-            // Photo Editor Studio (Universal Photo Open, EXIF, Multi-Format Export & Distribution)
+            // Photo Viewer & Studio (Universal Viewer, EXIF, Animated GIF, File Ops, Batch & Edit)
             commands::photo::open_photo_in_editor,
+            commands::photo::open_photo_folder_in_viewer,
+            commands::photo::open_photo_viewer_empty,
             commands::photo::open_frame_in_photo_editor,
             commands::photo::open_history_item_in_photo_editor,
             commands::photo::get_active_photo_editor_session,
             commands::photo::close_photo_editor,
+            commands::photo::photo_set_wallpaper,
+            commands::photo::photo_rename_file,
+            commands::photo::photo_trash_file,
+            commands::photo::photo_reveal_in_folder,
+            commands::photo::photo_extract_animation_frame,
+            commands::photo::photo_export_animation_frames,
+            commands::photo::photo_batch_process,
+            commands::photo::photo_prefetch_sibling,
             commands::photo::save_edited_photo_binary,
             commands::photo::copy_edited_photo_binary,
             commands::photo::pin_edited_photo_binary,

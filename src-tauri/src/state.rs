@@ -771,6 +771,9 @@ pub struct AppState {
     pub active_qr: Mutex<Option<QrScanResultData>>,
     pub active_video_export: Mutex<Option<VideoExportSession>>,
     pub active_photo_editor: Mutex<Option<PhotoEditorSession>>,
+    pub photo_viewer_tokens: Mutex<HashMap<String, PathBuf>>,
+    pub photo_thumb_cache: Mutex<HashMap<String, (Vec<u8>, &'static str)>>,
+    pub photo_prefetch_cache: Mutex<Option<(String, pinshot_platform::DecodedPhotoFrame)>>,
     pub active_media_player: Mutex<Option<crate::commands::media_player::MediaPlayerSession>>,
     pub media_stream_server: Arc<crate::media_stream_server::MediaStreamServer>,
     pub media_sources: Mutex<Vec<MediaSourceConfig>>,
@@ -1028,6 +1031,9 @@ impl AppState {
             active_qr: Mutex::new(None),
             active_video_export: Mutex::new(None),
             active_photo_editor: Mutex::new(None),
+            photo_viewer_tokens: Mutex::new(HashMap::new()),
+            photo_thumb_cache: Mutex::new(HashMap::new()),
+            photo_prefetch_cache: Mutex::new(None),
             active_media_player: Mutex::new(None),
             media_stream_server,
             media_sources: Mutex::new(media_sources),
@@ -1064,6 +1070,144 @@ impl AppState {
         // thousands of files on slow or network disks. It now runs on a background thread shortly
         // after startup (see `spawn_deferred_orphan_prune` in lib.rs) instead of blocking app launch.
         state
+    }
+
+    pub fn clear_photo_viewer_caches(&self) {
+        if let Ok(mut t) = self.photo_viewer_tokens.lock() {
+            t.clear();
+        }
+        if let Ok(mut c) = self.photo_thumb_cache.lock() {
+            c.clear();
+        }
+        if let Ok(mut p) = self.photo_prefetch_cache.lock() {
+            *p = None;
+        }
+    }
+
+    /// Registers bounded opaque tokens for the active photo viewer session and its same-folder siblings
+    /// so `/photo-thumb/<token>` and `/photo-raw/<token>` can never read arbitrary filesystem paths.
+    pub fn register_photo_viewer_tokens(
+        &self,
+        siblings: &mut [pinshot_core::PhotoSiblingEntry],
+        active_path: Option<&Path>,
+    ) -> Option<String> {
+        let make_token = |p: &Path| -> String {
+            let h = pinshot_platform::sha256_hex_bytes(p.to_string_lossy().as_bytes());
+            format!("pt_{}", &h[..20])
+        };
+
+        let mut new_map: HashMap<String, PathBuf> = HashMap::with_capacity(siblings.len() + 1);
+        for item in siblings.iter_mut().take(1000) {
+            let pb = PathBuf::from(&item.path);
+            let tok = make_token(&pb);
+            item.thumb_token = tok.clone();
+            new_map.insert(tok, pb);
+        }
+        let active_tok = active_path.map(|ap| {
+            let tok = make_token(ap);
+            new_map.entry(tok.clone()).or_insert_with(|| ap.to_path_buf());
+            tok
+        });
+
+        if let Ok(mut guard) = self.photo_viewer_tokens.lock() {
+            *guard = new_map;
+        }
+        // Evict stale thumbnails that no longer belong to the active folder
+        if let Ok(mut cache) = self.photo_thumb_cache.lock() {
+            if let Ok(tokens) = self.photo_viewer_tokens.lock() {
+                cache.retain(|k, _| tokens.contains_key(k));
+            }
+        }
+        active_tok
+    }
+
+    pub fn resolve_photo_viewer_token_path(&self, token: &str) -> Option<PathBuf> {
+        let guard = self.photo_viewer_tokens.lock().ok()?;
+        guard.get(token).cloned()
+    }
+
+    /// Verifies that a frontend-requested photo path matches the active viewer session or its
+    /// registered sibling folder allowlist (canonicalized comparison).
+    pub fn is_path_in_photo_viewer_session(&self, path: &Path) -> bool {
+        let Ok(target_canon) = fs::canonicalize(path) else {
+            return false;
+        };
+        if let Ok(active) = self.active_photo_editor.lock() {
+            if let Some(ref sess) = *active {
+                if let Some(ref sp) = sess.source_path {
+                    if fs::canonicalize(sp).ok().as_ref() == Some(&target_canon) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Ok(tokens) = self.photo_viewer_tokens.lock() {
+            for p in tokens.values() {
+                if fs::canonicalize(p).ok().as_ref() == Some(&target_canon) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn resolve_photo_viewer_thumbnail_bytes(
+        &self,
+        token: &str,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        if let Ok(cache) = self.photo_thumb_cache.lock() {
+            if let Some(hit) = cache.get(token) {
+                return Some(hit.clone());
+            }
+        }
+        let path = self.resolve_photo_viewer_token_path(token)?;
+        if !path.is_file() {
+            return None;
+        }
+        let (mut bytes, mime) = pinshot_platform::decode_photo_thumbnail_jpeg(&path, 220).ok()?;
+        if mime == "image/svg+xml" {
+            let text = String::from_utf8_lossy(&bytes);
+            let clean = crate::commands::photo::sanitize_svg_markup(&text);
+            bytes = clean.into_bytes();
+        }
+        if let Ok(mut cache) = self.photo_thumb_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(token.to_string(), (bytes.clone(), mime));
+        }
+        Some((bytes, mime))
+    }
+
+    pub fn resolve_photo_viewer_raw_bytes(&self, token: &str) -> Option<(Vec<u8>, &'static str)> {
+        const MAX_RAW_PHOTO_BYTES: u64 = 64 * 1024 * 1024;
+        let path = self.resolve_photo_viewer_token_path(token)?;
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_RAW_PHOTO_BYTES {
+            return None;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "png" | "apng" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "svg" => "image/svg+xml",
+            "bmp" => "image/bmp",
+            "ico" => "image/x-icon",
+            _ => return None,
+        };
+        let mut bytes = fs::read(&path).ok()?;
+        if mime == "image/svg+xml" {
+            let text = String::from_utf8_lossy(&bytes);
+            let clean = crate::commands::photo::sanitize_svg_markup(&text);
+            bytes = clean.into_bytes();
+        }
+        Some((bytes, mime))
     }
 
     pub fn persist_settings(&self, settings: &AppSettings) {

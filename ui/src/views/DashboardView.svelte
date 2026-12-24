@@ -86,7 +86,9 @@
     openExternalUrl,
     openHistoryItemInPhotoEditor,
     openOrToggleSplitDock,
+    openPhotoFolderInViewer,
     openPhotoInEditor,
+    openPhotoViewerEmpty,
     openSplitCompare,
     openStorageDirectory,
     openTeleprompterWithText,
@@ -1067,11 +1069,29 @@
 
   async function handlePickLocalImage(): Promise<void> {
     try {
-      const path = await pickLocalImagePath('选择要打开编辑的照片或图片');
+      const path = await pickLocalImagePath('选择要打开查看或精修的照片');
       if (!path) return;
       await openPhotoInEditor(path);
     } catch (err) {
       notify(`打开照片失败：${errText(err)}`);
+    }
+  }
+
+  async function handlePickLocalPhotoFolder(): Promise<void> {
+    try {
+      const dir = await pickDirectoryPath('选择要浏览的相册文件夹');
+      if (!dir) return;
+      await openPhotoFolderInViewer(dir);
+    } catch (err) {
+      notify(`打开相册文件夹失败：${errText(err)}`);
+    }
+  }
+
+  async function handleOpenPhotoViewerWindow(): Promise<void> {
+    try {
+      await openPhotoViewerEmpty();
+    } catch (err) {
+      notify(`打开极速看图窗口失败：${errText(err)}`);
     }
   }
 
@@ -2382,9 +2402,9 @@
     {
       id: 'open_image',
       icon: 'image',
-      title: '全格式照片编辑',
-      desc: '支持 JPG/PNG/HEIC/WebP/AVIF/BMP/GIF/TIFF/RAW/PSD/SVG 裁剪、调色、滤镜与标注',
-      kbd: '支持拖放',
+      title: '极速看图 · 照片工作台',
+      desc: '全格式秒开看图 · 动图逐帧拆解 · 鹰眼缩略图 · 幻灯片 · EXIF直方图 · 批量转格式/拼图与精修编辑',
+      kbd: '全功能看图',
       pro: false,
       group: 'quick',
     },
@@ -2632,11 +2652,20 @@
             <button
               type="button"
               class="btn btn-secondary"
-              aria-label="打开本地任意常见格式照片进入照片编辑工作台"
-              onclick={handlePickLocalImage}
+              aria-label="打开极速看图与照片精修工作台"
+              onclick={handleOpenPhotoViewerWindow}
             >
               <Icon name="image" size={14} />
-              打开照片编辑
+              极速看图
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              aria-label="打开本地相册文件夹批量看图"
+              onclick={handlePickLocalPhotoFolder}
+            >
+              <Icon name="folder" size={14} />
+              相册图库
             </button>
             <button
               type="button"
@@ -2788,10 +2817,10 @@
               <Icon name="upload" size={15} />
             </span>
             <div class="drop-text">
-              <strong>拖入常见照片（JPG / PNG / HEIC / WebP / AVIF / RAW / PSD / SVG）立即精修编辑</strong>
-              <span>支持 EXIF 自动摆正、裁剪旋转、12 款滤镜与精细调色、15 种高分标注与多格式互转导出</span>
+              <strong>拖入常见照片（JPG / PNG / GIF / HEIC / WebP / AVIF / RAW / PSD / SVG）立即秒开极速看图</strong>
+              <span>支持鹰眼导航、动图逐帧拆解、幻灯片放映、完整 EXIF 直方图、批量转格式/拼图与专业精修编辑</span>
             </div>
-            <span class="btn btn-sm btn-soft">打开照片</span>
+            <span class="btn btn-sm btn-soft">极速看图</span>
           </div>
         </div>
 

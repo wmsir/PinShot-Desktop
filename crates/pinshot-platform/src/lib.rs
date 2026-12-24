@@ -1,5 +1,6 @@
 pub mod common;
 pub mod ocr_preprocess;
+pub mod photo_exif;
 pub mod ppocr_engine;
 
 #[cfg(target_os = "windows")]
@@ -26,6 +27,11 @@ pub use ppocr_engine::{
     DEFAULT_PPOCR_MANIFEST_URL, DEFAULT_PPOCR_VERSION, ORT_RUNTIME_LIB_NAME,
 };
 
+pub use photo_exif::{
+    decode_gif_frame_rgba, decode_photo_thumbnail_jpeg, extract_gif_frames_to_dir,
+    inspect_photo_animation, natural_cmp_str, read_photo_exif_metadata, PhotoAnimationInfo,
+};
+
 pub use common::{
     apply_exif_orientation, border_menu_labels, build_pixel_color_sample, build_win32_cf_dib_bytes,
     capture_display, capture_display_region, capture_window_by_id, compute_global_region_bounds,
@@ -37,14 +43,15 @@ pub use common::{
     hash_hardware_fingerprint, is_cursor_inside_global_rect, is_overwritable_photo_path,
     is_pinshot_internal_chrome_title, is_supported_photo_path, is_svg_photo_path,
     keyring_delete_secret, keyring_get_secret, keyring_set_secret, list_displays,
-    list_recordable_windows, list_sibling_photo_entries, list_visible_window_rects,
-    merge_tiled_ocr_blocks, move_cursor_physical, now_epoch_ms, pinshot_download_dir,
-    prefers_native_os_decoder, probe_directory_writable, project_window_rect_to_display,
-    read_clipboard_payload, read_exif_orientation, render_text_card_rgba, rescale_ocr_bounds,
-    resize_rgba_bilinear_platform, resolve_default_exe_storage_root, resolve_unique_file_path,
-    rgb_to_hsl_string, sample_rgba_color, save_bytes_to_dir, save_bytes_to_download_dir,
-    save_rgba_to_dir, save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical,
-    scroll_wheel_down, select_display_for_cursor, select_display_for_logical_cursor,
+    list_folder_photo_entries, list_recordable_windows, list_sibling_photo_entries,
+    list_visible_window_rects, merge_tiled_ocr_blocks, move_cursor_physical, now_epoch_ms,
+    pinshot_download_dir, prefers_native_os_decoder, probe_directory_writable,
+    project_window_rect_to_display, read_clipboard_payload, read_exif_orientation,
+    render_text_card_rgba, rescale_ocr_bounds, resize_rgba_bilinear_platform,
+    resolve_default_exe_storage_root, resolve_unique_file_path, rgb_to_hsl_string,
+    sample_rgba_color, save_bytes_to_dir, save_bytes_to_download_dir, save_rgba_to_dir,
+    save_rgba_to_download_dir, scale_monitor_origin_and_size_to_physical, scroll_wheel_down,
+    select_display_for_cursor, select_display_for_logical_cursor, system_time_to_epoch_ms,
     ClipboardPayload, DecodedPhotoFrame, NativeRecordingBorderAction,
     NativeRecordingBorderMenuLabels, NativeRecordingBorderMenuState, PlatformError, PlatformResult,
     RgbaFrame, MAX_PHOTO_DECODE_DIMENSION, SUPPORTED_PHOTO_EXTENSIONS,
@@ -810,6 +817,48 @@ pub fn decode_image_file(path: &Path) -> PlatformResult<RgbaFrame> {
 /// Decodes any supported in-memory encoded image/photo bytes into an upright `RgbaFrame`.
 pub fn decode_image_bytes(bytes: &[u8]) -> PlatformResult<RgbaFrame> {
     decode_photo_bytes_universal(bytes, None, MAX_PHOTO_DECODE_DIMENSION).map(|d| d.frame)
+}
+
+/// Sets the OS desktop wallpaper to the given image file path.
+pub fn set_desktop_wallpaper(path: &Path) -> PlatformResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_desktop_wallpaper(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_desktop_wallpaper(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::set_desktop_wallpaper(path)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(PlatformError::Image("unsupported platform for wallpaper".to_string()))
+    }
+}
+
+/// Safely moves a local file to the OS Recycle Bin / Trash instead of permanently unlinking.
+pub fn move_file_to_trash(path: &Path) -> PlatformResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::move_file_to_trash(path)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::move_file_to_trash(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::move_file_to_trash(path)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(PlatformError::Image("unsupported platform for trash".to_string()))
+    }
 }
 
 #[cfg(test)]
