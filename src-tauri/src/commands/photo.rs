@@ -1647,8 +1647,7 @@ pub async fn photo_batch_process(
                 let (gw, gh) = canvas_dims.unwrap_or((640, 480));
                 let frame_refs: Vec<&[u8]> =
                     decoded_frames.iter().map(|f| f.rgba.as_slice()).collect();
-                let gif_bytes =
-                    encode_gif89a(&frame_refs, gw as u16, gh as u16, u32::from(fps))?;
+                let gif_bytes = encode_gif89a(&frame_refs, gw as u16, gh as u16, fps)?;
                 let raw_prefix = sanitize_filename_segment(request.rename_prefix.trim());
                 let stem = if request.rename_enabled && !raw_prefix.is_empty() {
                     raw_prefix

@@ -761,7 +761,7 @@ struct PhotoViewerWorkspaceView: View {
                 }
                 .background(StudioTheme.canvas)
                 .navigationTitle("图片属性 · EXIF · 直方图")
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { activeModal = nil } } }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { activeModal = nil } } }
             }
 
         case .cutoutId:
@@ -834,7 +834,7 @@ struct PhotoViewerWorkspaceView: View {
                     }
                 }
                 .navigationTitle("相似与重复照片清理")
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { activeModal = nil } } }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { activeModal = nil } } }
             }
 
         case .printSheet:
@@ -1084,7 +1084,7 @@ private struct IosCutoutIdPhotoSheet: View {
             .padding(.vertical, 8)
             .background(StudioTheme.canvas)
             .navigationTitle("智能抠图与证件照")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
             .onAppear { recompute() }
         }
     }
@@ -1164,7 +1164,7 @@ private struct IosMagicEraserSheet: View {
             }
             .background(StudioTheme.canvas)
             .navigationTitle("魔法消除笔 · 去水印")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("取消") { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
         }
     }
 }
@@ -1234,7 +1234,7 @@ private struct IosBatchToolkitSheet: View {
                 }
             }
             .navigationTitle("批量图片工具箱")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { dismiss() }.disabled(running) } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() }.disabled(running) } }
         }
     }
 
@@ -1289,7 +1289,7 @@ private struct IosBatchToolkitSheet: View {
             case .mergePdf:
                 let pages: [PdfPageInput] = loaded.compactMap { img -> PdfPageInput? in
                     guard let jpg = img.jpegData(compressionQuality: CGFloat(quality) / 100.0) else { return nil }
-                    return PdfPageInput(widthPx: Int(img.size.width), heightPx: Int(img.size.height), jpegBytes: jpg)
+                    return PdfPageInput(widthPx: Int(img.size.width), heightPx: Int(img.size.height), jpegData: jpg)
                 }
                 if case .success(let pdfData) = Pdf14Exporter.buildPdfFromJpegs(pages, mode: .fitImage) {
                     let url = studio.writeExportFile(pdfData, fileName: "PinShot_Album_\(Int(Date().timeIntervalSince1970)).pdf")
@@ -1352,7 +1352,7 @@ private struct IosMultiUpPrintSheet: View {
             .padding()
             .background(StudioTheme.canvas)
             .navigationTitle("照片与电子发票排版打印")
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("取消", action: onClose) } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消", action: onClose) } }
         }
     }
 }
