@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { applySmartEraseToRgba } from '../annotationEngine';
+import { applySmartCutoutToRgba, createDefaultCutoutStyle } from '../photoEditor';
 import {
+  COLLAGE_TEMPLATE_OPTIONS,
+  PRINT_LAYOUT_OPTIONS,
   clampPanOffset,
   clampViewerZoom,
   compareNaturalNames,
@@ -9,9 +13,12 @@ import {
   formatExifSummaryText,
   minimapNormToPan,
   previewBatchRename,
+  removeViewerTab,
   rgbToHex,
   rgbToHslText,
   sortAndFilterSiblings,
+  toggleFavoritePath,
+  upsertViewerTab,
 } from '../photoViewer';
 import type { PhotoEditorSession, PhotoSiblingEntry } from '../types';
 
@@ -143,5 +150,122 @@ describe('photoViewer engine', () => {
     expect(summary).toContain('1/500 s');
     expect(summary).toContain('ISO 100');
     expect(summary).toContain('31.230400, 121.473700');
+  });
+
+  it('manages multi-tab viewer sessions, favorites, smart cutout & boundary-diffusion magic eraser', () => {
+    const baseSess = (id: string, p: string, name: string): PhotoEditorSession => ({
+      sessionId: id,
+      frameId: `f_${id}`,
+      sourcePath: p,
+      fileName: name,
+      formatLabel: 'PNG',
+      width: 800,
+      height: 600,
+      originalWidth: 800,
+      originalHeight: 600,
+      fileSizeBytes: 1024,
+      exifOrientation: 1,
+      canOverwriteOriginal: true,
+      svgDataUrl: null,
+      siblings: [],
+      currentSiblingIndex: 0,
+      openedAt: 1,
+      isAnimated: false,
+      frameCount: 1,
+      frameDelaysMs: [],
+      rawMediaToken: null,
+      createdAtMs: 0,
+      modifiedAtMs: 0,
+      folderPath: 'C:/Photos',
+      exif: {
+        hasExif: false,
+        cameraMake: '',
+        cameraModel: '',
+        lensModel: '',
+        dateTaken: '',
+        exposureTime: '',
+        fNumber: '',
+        iso: null,
+        focalLength: '',
+        focalLength35mm: '',
+        exposureBias: '',
+        flash: '',
+        whiteBalance: '',
+        meteringMode: '',
+        colorSpace: '',
+        software: '',
+        dpiX: null,
+        dpiY: null,
+        gpsLat: null,
+        gpsLon: null,
+      },
+    });
+
+    const t1 = upsertViewerTab([], baseSess('1', 'C:/a.png', 'a.png'));
+    const t2 = upsertViewerTab(t1.tabs, baseSess('2', 'C:/b.pdf', 'b.pdf'));
+    expect(t2.tabs).toHaveLength(2);
+    expect(t2.activeTabId).toBe('path:C:/b.pdf');
+
+    const closed = removeViewerTab(t2.tabs, 'path:C:/b.pdf', t2.activeTabId);
+    expect(closed.tabs).toHaveLength(1);
+    expect(closed.nextActiveTab?.path).toBe('C:/a.png');
+
+    const fav1 = toggleFavoritePath([], 'C:/a.png');
+    expect(fav1).toEqual(['C:/a.png']);
+    expect(toggleFavoritePath(fav1, 'C:/a.png')).toEqual([]);
+    expect(COLLAGE_TEMPLATE_OPTIONS.length).toBeGreaterThanOrEqual(7);
+    expect(PRINT_LAYOUT_OPTIONS.map((p) => p.perPage)).toEqual([1, 2, 4, 9]);
+
+    // Smart Cutout removes outer white backdrop while keeping center subject
+    const w = 24;
+    const h = 24;
+    const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+    for (let y = 8; y < 16; y++) {
+      for (let x = 8; x < 16; x++) {
+        const o = (y * w + x) * 4;
+        rgba[o] = 20;
+        rgba[o + 1] = 40;
+        rgba[o + 2] = 180;
+        rgba[o + 3] = 255;
+      }
+    }
+    applySmartCutoutToRgba(rgba, w, h, {
+      ...createDefaultCutoutStyle(),
+      enabled: true,
+      tolerance: 40,
+      feather: 10,
+      backdropMode: 'id_red',
+    });
+    expect(rgba[0]).toBe(217);
+    expect(rgba[1]).toBe(45);
+    expect(rgba[(12 * w + 12) * 4 + 2]).toBe(180);
+
+    // Boundary-diffusion Magic Eraser smoothly heals gradient instead of leaving a flat solid block
+    const gw = 20;
+    const gh = 20;
+    const grad = new Uint8ClampedArray(gw * gh * 4);
+    for (let y = 0; y < gh; y++) {
+      for (let x = 0; x < gw; x++) {
+        const o = (y * gw + x) * 4;
+        const v = Math.round((x / (gw - 1)) * 200);
+        grad[o] = v;
+        grad[o + 1] = v;
+        grad[o + 2] = v;
+        grad[o + 3] = 255;
+      }
+    }
+    // Paint red watermark in center 6..14
+    for (let y = 6; y < 14; y++) {
+      for (let x = 6; x < 14; x++) {
+        const o = (y * gw + x) * 4;
+        grad[o] = 255;
+        grad[o + 1] = 0;
+        grad[o + 2] = 0;
+      }
+    }
+    applySmartEraseToRgba(grad, gw, gh, { x: 6, y: 6, width: 8, height: 8 });
+    const leftHealed = grad[(10 * gw + 7) * 4];
+    const rightHealed = grad[(10 * gw + 12) * 4];
+    expect(rightHealed).toBeGreaterThan(leftHealed);
   });
 });

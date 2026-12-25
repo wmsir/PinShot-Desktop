@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.15';
+export const APP_VERSION = '1.12.16';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -503,7 +503,7 @@ export interface UpdateCheckResult {
   assetSize?: number;
 }
 
-export type PdfPageSizeMode = 'fit_image' | 'a4_portrait';
+export type PdfPageSizeMode = 'fit_image' | 'a4_portrait' | 'a4_landscape';
 
 export type RecordingStatus =
   | 'idle'
@@ -2200,6 +2200,81 @@ export interface PhotoSiblingEntry {
   thumbToken: string;
 }
 
+export type PhotoDocumentKind = 'image' | 'pdf' | 'ofd';
+
+export interface PdfDocumentSummary {
+  pageCount: number;
+  pdfVersion: string;
+  title: string;
+  author: string;
+  creator: string;
+  embeddedImageCount: number;
+}
+
+export interface OfdTextRun {
+  xMm: number;
+  yMm: number;
+  sizeMm: number;
+  color: string;
+  text: string;
+}
+
+export interface OfdVectorLine {
+  x1Mm: number;
+  y1Mm: number;
+  x2Mm: number;
+  y2Mm: number;
+  lineWidthMm: number;
+  color: string;
+}
+
+export interface OfdImagePlacement {
+  xMm: number;
+  yMm: number;
+  wMm: number;
+  hMm: number;
+  dataUrl: string;
+}
+
+export interface OfdPageData {
+  pageIndex: number;
+  widthMm: number;
+  heightMm: number;
+  texts: OfdTextRun[];
+  lines: OfdVectorLine[];
+  images: OfdImagePlacement[];
+}
+
+export interface OfdDocumentData {
+  title: string;
+  creator: string;
+  pageCount: number;
+  pages: OfdPageData[];
+}
+
+export interface PhotoDuplicateItem {
+  path: string;
+  fileName: string;
+  width: number;
+  height: number;
+  fileSizeBytes: number;
+  thumbToken: string;
+  recommendedKeep: boolean;
+}
+
+export interface PhotoDuplicateGroup {
+  groupId: string;
+  exactMatch: boolean;
+  similarityPct: number;
+  items: PhotoDuplicateItem[];
+}
+
+export interface PhotoDuplicateScanResult {
+  scannedCount: number;
+  duplicateGroups: PhotoDuplicateGroup[];
+  reclaimableBytes: number;
+}
+
 export interface PhotoEditorSession {
   sessionId: string;
   frameId: string;
@@ -2225,13 +2300,19 @@ export interface PhotoEditorSession {
   createdAtMs: number;
   modifiedAtMs: number;
   folderPath: string | null;
+  documentKind?: PhotoDocumentKind;
+  multiPageCount?: number;
+  pdfSummary?: PdfDocumentSummary | null;
+  ofdDocument?: OfdDocumentData | null;
 }
 
 export type PhotoBatchMode =
   | 'convert_resize'
   | 'stitch_vertical'
   | 'stitch_horizontal'
-  | 'merge_pdf';
+  | 'collage_grid'
+  | 'merge_pdf'
+  | 'make_gif';
 
 export type PhotoBatchResizeMode = 'original' | 'percent' | 'fit_long_edge' | 'exact';
 
@@ -2251,6 +2332,15 @@ export interface PhotoBatchRequest {
   renamePadDigits: number;
   stitchGapPx: number;
   pdfPageSize: PdfPageSizeMode;
+  targetMaxKb?: number;
+  watermarkText?: string;
+  watermarkPosition?: string;
+  watermarkOpacity?: number;
+  collageTemplate?: string;
+  collageBgColor?: string;
+  collageCornerRadius?: number;
+  gifFps?: number;
+  gifMaxWidth?: number;
 }
 
 export interface PhotoBatchItemResult {

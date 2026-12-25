@@ -61,6 +61,8 @@ struct PinShotRootView: View {
     @AppStorage(FwptTelemetryService.optOutKey) private var telemetryOptOut: Bool = false
 
     @State private var selectedTab: Int = 0
+    @State private var standalonePhotoViewerMode: Bool = false
+    @State private var pinsHistorySubTab: Int = 0
     @State private var mediaSubTab: Int = 0
     @State private var posterFilter: String = "ALL"
     @State private var prefs: PlayerPreferences = Self.loadPrefs()
@@ -143,28 +145,44 @@ struct PinShotRootView: View {
                     .background(PinShotTheme.canvas)
                 }
 
-                TabView(selection: $selectedTab) {
-                    StudioLaunchpadView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
-                        .tabItem { Label("工作台", systemImage: "camera.viewfinder") }
-                        .tag(0)
+                if standalonePhotoViewerMode {
+                    PhotoViewerWorkspaceView(
+                        selectedTab: $selectedTab,
+                        bannerMessage: $bannerMessage,
+                        standaloneMode: $standalonePhotoViewerMode
+                    )
+                } else {
+                    TabView(selection: $selectedTab) {
+                        StudioLaunchpadView(
+                            selectedTab: $selectedTab,
+                            bannerMessage: $bannerMessage,
+                            onOpenStandaloneViewer: { standalonePhotoViewerMode = true }
+                        )
+                            .tabItem { Label("工作台", systemImage: "camera.viewfinder") }
+                            .tag(0)
 
-                    PinsAndClipboardView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
-                        .tabItem { Label("贴图剪贴", systemImage: "pin.fill") }
-                        .tag(1)
+                        PhotoViewerWorkspaceView(
+                            selectedTab: $selectedTab,
+                            bannerMessage: $bannerMessage,
+                            standaloneMode: $standalonePhotoViewerMode
+                        )
+                            .tabItem { Label("极速看图", systemImage: "photo.on.rectangle.angled") }
+                            .tag(1)
 
-                    HistoryAndShelfView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
-                        .tabItem { Label("历史中转", systemImage: "photo.stack.fill") }
-                        .tag(2)
+                        pinsAndHistoryHubTab
+                            .tabItem { Label("贴图历史", systemImage: "pin.fill") }
+                            .tag(2)
 
-                    mediaHubTab
-                        .tabItem { Label("全能影音", systemImage: "play.rectangle.fill") }
-                        .tag(3)
+                        mediaHubTab
+                            .tabItem { Label("全能影音", systemImage: "play.rectangle.fill") }
+                            .tag(3)
 
-                    settingsAndProTab
-                        .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
-                        .tag(4)
+                        settingsAndProTab
+                            .tabItem { Label("设置/Pro", systemImage: "slider.horizontal.3") }
+                            .tag(4)
+                    }
+                    .tint(PinShotTheme.brandPrimary)
                 }
-                .tint(PinShotTheme.brandPrimary)
             }
             .background(PinShotTheme.canvas)
 
@@ -247,6 +265,28 @@ struct PinShotRootView: View {
         } message: {
             Text("此操作将永久删除已保存的历史作品、贴图与剪贴板记录、图床与云盘/NAS 凭据、海报墙索引、续播进度、生词本及偏好设置，且无法撤销。")
         }
+    }
+
+    // MARK: - Tab 2: Unified Pins & History Hub
+
+    private var pinsAndHistoryHubTab: some View {
+        VStack(spacing: 0) {
+            Picker("贴图与历史", selection: $pinsHistorySubTab) {
+                Text("贴图与剪贴板").tag(0)
+                Text("历史与中转").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(PinShotTheme.canvas)
+
+            if pinsHistorySubTab == 0 {
+                PinsAndClipboardView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
+            } else {
+                HistoryAndShelfView(selectedTab: $selectedTab, bannerMessage: $bannerMessage)
+            }
+        }
+        .background(PinShotTheme.canvas)
     }
 
     // MARK: - Tab 3: Unified Media Hub (Cinema Player + Poster Wall + Cloud/NAS)
@@ -1178,15 +1218,20 @@ struct PinShotRootView: View {
 
     private func handleIncomingURL(_ url: URL) {
         let ext = url.pathExtension.lowercased()
-        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff"]
-        if imageExts.contains(ext) {
+        let viewerExts: Set<String> = [
+            "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff",
+            "ico", "dng", "raw", "cr2", "nef", "arw", "psd", "svg", "avif", "pdf"
+        ]
+        if viewerExts.contains(ext) {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            if let data = try? Data(contentsOf: url), let img = UIImage(data: data),
-               let saved = studio.writeImageFile(img, prefix: "open") {
-                studio.pendingIncomingImagePath = saved.path
-                selectedTab = 0
-                bannerMessage = "已导入外部图片，进入标注工作台"
+            let fname = url.lastPathComponent.isEmpty ? "file.\(ext)" : url.lastPathComponent
+            let dest = studio.exportsDir.appendingPathComponent("open_\(UUID().uuidString.prefix(6))_\(fname)")
+            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                studio.pendingIncomingViewerURL = dest
+                selectedTab = 1
+                standalonePhotoViewerMode = true
+                bannerMessage = ext == "pdf" ? "已在极速看图独立模式打开 PDF 文档" : "已在极速看图独立模式打开图片"
                 return
             }
         }

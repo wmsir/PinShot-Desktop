@@ -17,6 +17,7 @@ struct StudioLaunchpadView: View {
 
     @Binding var selectedTab: Int
     @Binding var bannerMessage: String
+    var onOpenStandaloneViewer: () -> Void = {}
 
     @State private var activeSheet: IosStudioSheet?
     @State private var pendingSingleTool: IosStudioSheet = .annotate
@@ -152,7 +153,7 @@ struct StudioLaunchpadView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("全端统一桌面级创作套件").font(.headline).foregroundStyle(StudioTheme.textPrimary)
-                    Text("15 项标注打码 · 12 滤镜精修 · 端侧离线识字脱敏 · 贴图剪贴").font(.caption).foregroundStyle(StudioTheme.textMuted)
+                    Text("极速看图 · 15 项标注打码 · 抠图证件照 · 端侧识字 · 贴图剪贴").font(.caption).foregroundStyle(StudioTheme.textMuted)
                 }
                 Spacer()
                 Button { selectedTab = 4 } label: {
@@ -166,15 +167,21 @@ struct StudioLaunchpadView: View {
             }
             HStack(spacing: 8) {
                 Button {
-                    pendingSingleTool = .annotate; showSinglePhotoPicker = true
+                    onOpenStandaloneViewer()
                 } label: {
-                    Text("导入图片标注·打码").frame(maxWidth: .infinity)
+                    Text("极速看图（独立）").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 Button {
+                    pendingSingleTool = .annotate; showSinglePhotoPicker = true
+                } label: {
+                    Text("标注打码").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                Button {
                     pendingSingleTool = .photoEditor; showSinglePhotoPicker = true
                 } label: {
-                    Text("照片精修调色").frame(maxWidth: .infinity)
+                    Text("精修调色").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }
@@ -272,8 +279,8 @@ struct StudioLaunchpadView: View {
 
     private var quickCountersRow: some View {
         HStack(spacing: 8) {
-            statTile("置顶贴图", "\(studio.pins.count)") { selectedTab = 1 }
-            statTile("剪贴板", "\(studio.clipboardEntries.count)") { selectedTab = 1 }
+            statTile("极速看图", "全格式") { selectedTab = 1 }
+            statTile("贴图/剪贴", "\(studio.pins.count)/\(studio.clipboardEntries.count)") { selectedTab = 2 }
             statTile("历史/暂存", "\(studio.history.count)/\(studio.stagingShelf.count)") { selectedTab = 2 }
             statTile("全能影音", "全格式") { selectedTab = 3 }
         }

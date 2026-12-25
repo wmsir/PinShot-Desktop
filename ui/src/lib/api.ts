@@ -77,6 +77,7 @@ import {
   type PdfPageSizeMode,
   type PhotoBatchRequest,
   type PhotoBatchResult,
+  type PhotoDuplicateScanResult,
   type PhotoEditorSession,
   type PhotoExportFormat,
   type PiiMatchItem,
@@ -331,12 +332,16 @@ export async function pickLocalImagePath(title = '选择照片或图片文件'):
     title,
     filters: [
       {
-        name: '所有常见照片与图片',
-        extensions: [...SUPPORTED_PHOTO_EXTENSIONS],
+        name: '所有常见照片、图片与 PDF / OFD 文档',
+        extensions: [...SUPPORTED_PHOTO_EXTENSIONS, 'pdf', 'ofd'],
       },
       {
         name: '常用照片 (JPG / PNG / HEIC / WebP / AVIF / BMP / GIF / TIFF)',
         extensions: ['jpg', 'jpeg', 'png', 'heic', 'heif', 'webp', 'avif', 'bmp', 'gif', 'tif', 'tiff', 'ico'],
+      },
+      {
+        name: '电子发票与版式文档 (PDF / OFD)',
+        extensions: ['pdf', 'ofd'],
       },
       {
         name: '相机 RAW / 设计与矢量 (DNG / CR2 / CR3 / NEF / ARW / PSD / SVG)',
@@ -2462,6 +2467,45 @@ export async function openPhotoFolderInViewer(folderPath: string): Promise<Photo
 export async function openPhotoViewerEmpty(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke<void>('open_photo_viewer_empty');
+}
+
+export async function isPhotoViewerStandalone(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('is_photo_viewer_standalone').catch(() => false);
+}
+
+export async function openMainDashboardFromViewer(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('open_main_dashboard_from_viewer');
+}
+
+export async function createPhotoViewerShortcut(): Promise<string> {
+  if (!isTauriRuntime()) return '桌面快捷方式仅在桌面客户端可用';
+  return invoke<string>('create_photo_viewer_shortcut');
+}
+
+export async function photoExtractIcoEntry(
+  filePath: string,
+  entryIndex: number
+): Promise<string> {
+  return invoke<string>('photo_extract_ico_entry', { filePath, entryIndex });
+}
+
+export async function photoExtractPdfImages(
+  filePath: string,
+  targetDir: string
+): Promise<number> {
+  return invoke<number>('photo_extract_pdf_images', { filePath, targetDir });
+}
+
+export async function photoFindDuplicatesInFolder(
+  folderPath: string,
+  maxHamming = 6
+): Promise<PhotoDuplicateScanResult> {
+  return invoke<PhotoDuplicateScanResult>('photo_find_duplicates_in_folder', {
+    folderPath,
+    maxHamming,
+  });
 }
 
 export async function photoSetWallpaper(filePath: string): Promise<string> {

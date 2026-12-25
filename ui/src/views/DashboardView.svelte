@@ -2472,6 +2472,20 @@
           {/if}
         </button>
       {/each}
+
+      <button
+        type="button"
+        class="nav-item nav-standalone-viewer"
+        title="独立启动极速看图工作台（支持多标签、动图、PDF/OFD、抠图证件照与批量处理）"
+        aria-label="独立打开极速看图窗口"
+        onclick={() => void openPhotoViewerEmpty()}
+      >
+        <span class="nav-icon">
+          <Icon name="image" size={16} />
+        </span>
+        <span class="nav-label">极速看图</span>
+        <span class="nav-count">独立窗</span>
+      </button>
     </nav>
 
     <div class="sidebar-bottom">

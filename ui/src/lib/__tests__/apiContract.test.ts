@@ -125,9 +125,15 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('get_clipboard_status');
     expect(invoked).toContain('set_clipboard_paused');
     expect(invoked).toContain('copy_clipboard_entry');
-    // v1.12.15 Full-Feature High-Speed Photo Viewer & Batch Toolkit
+    // v1.12.15 + v1.12.16 Standalone Full-Feature High-Speed Photo Viewer & Batch Toolkit
     expect(invoked).toContain('open_photo_folder_in_viewer');
     expect(invoked).toContain('open_photo_viewer_empty');
+    expect(invoked).toContain('is_photo_viewer_standalone');
+    expect(invoked).toContain('open_main_dashboard_from_viewer');
+    expect(invoked).toContain('create_photo_viewer_shortcut');
+    expect(invoked).toContain('photo_extract_ico_entry');
+    expect(invoked).toContain('photo_extract_pdf_images');
+    expect(invoked).toContain('photo_find_duplicates_in_folder');
     expect(invoked).toContain('photo_set_wallpaper');
     expect(invoked).toContain('photo_rename_file');
     expect(invoked).toContain('photo_trash_file');
@@ -385,7 +391,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.15');
+    expect(APP_VERSION).toBe('1.12.16');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

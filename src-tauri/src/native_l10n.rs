@@ -87,6 +87,8 @@ pub fn tr_for(locale: NativeLocale, zh_cn: &'static str) -> &'static str {
         (NativeLocale::En, "侧边分屏停靠栏") => "Split Side Dock",
         (NativeLocale::ZhTw, "双图分屏 / 卷帘对比") => "雙圖分屏 / 捲簾對比",
         (NativeLocale::En, "双图分屏 / 卷帘对比") => "Split / Curtain Compare",
+        (NativeLocale::ZhTw, "极速看图") => "極速看圖",
+        (NativeLocale::En, "极速看图") => "Photo Viewer",
         (NativeLocale::ZhTw, "剪贴板历史") => "剪貼簿歷史",
         (NativeLocale::En, "剪贴板历史") => "Clipboard History",
         (NativeLocale::ZhTw, "队列粘贴下一条") => "佇列貼上下一條",

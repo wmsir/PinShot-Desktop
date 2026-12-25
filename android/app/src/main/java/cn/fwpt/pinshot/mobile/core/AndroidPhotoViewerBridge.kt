@@ -1,0 +1,681 @@
+package cn.fwpt.pinshot.mobile.core
+
+import android.app.WallpaperManager
+import android.content.ContentUris
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.pdf.PdfDocument
+import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
+import android.print.PrintManager
+import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+data class AnimatedGifSequence(
+    val frames: List<Bitmap>,
+    val delaysMs: List<Int>
+)
+
+enum class AndroidBatchMode(val label: String) {
+    CONVERT_COMPRESS("批量转格式 / 压体积 / 水印"),
+    COLLAGE_GRID("创意宫格拼图"),
+    STITCH_VERTICAL("纵向长拼图"),
+    STITCH_HORIZONTAL("横向拼图"),
+    MERGE_PDF("合并多页 PDF"),
+    MAKE_GIF("多图合成 GIF")
+}
+
+data class AndroidBatchResult(
+    val succeeded: Int,
+    val failed: Int,
+    val summaryMessage: String
+)
+
+/**
+ * Android native bridge powering the standalone PinShot Photo Viewer:
+ * MediaStore albums, ExifInterface metadata, PdfRenderer multi-page PDF viewing,
+ * WallpaperManager, multi-up PrintManager, target-KB compression, creative collage,
+ * watermark stamping, duplicate scan, and batch conversion/GIF/PDF export.
+ */
+object AndroidPhotoViewerBridge {
+
+    fun scanDeviceAlbums(context: Context, limit: Int = 400): List<PhotoViewerAlbumItem> {
+        val out = mutableListOf<PhotoViewerAlbumItem>()
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT
+        )
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                null,
+                null,
+                "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                val modCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+                val wCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+                val hCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                while (cursor.moveToNext() && out.size < limit) {
+                    val id = cursor.getLong(idCol)
+                    val name = cursor.getString(nameCol) ?: "IMG_$id.jpg"
+                    val bucket = cursor.getString(bucketCol)?.takeIf { it.isNotBlank() } ?: "相册"
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    val ext = name.substringAfterLast('.', "JPG").uppercase()
+                    out.add(
+                        PhotoViewerAlbumItem(
+                            id = "ms_$id",
+                            uriString = uri.toString(),
+                            displayName = name,
+                            bucketName = bucket,
+                            formatLabel = ext,
+                            sizeBytes = cursor.getLong(sizeCol).coerceAtLeast(0L),
+                            modifiedSec = cursor.getLong(modCol).coerceAtLeast(0L),
+                            width = cursor.getInt(wCol).coerceAtLeast(0),
+                            height = cursor.getInt(hCol).coerceAtLeast(0),
+                            isPdf = false
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    fun readExifFromUri(context: Context, uri: Uri): PhotoExifInfo {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val exif = ExifInterface(stream)
+                val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
+                val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
+                val date = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.trim()
+                    ?: exif.getAttribute(ExifInterface.TAG_DATETIME)?.trim().orEmpty()
+                val expRaw = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.toDoubleOrNull()
+                val exposure = when {
+                    expRaw == null || expRaw <= 0.0 -> ""
+                    expRaw >= 1.0 -> String.format(java.util.Locale.US, "%.1f s", expRaw)
+                    else -> "1/${(1.0 / expRaw).roundToInt().coerceAtLeast(1)} s"
+                }
+                val fRaw = exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.toDoubleOrNull()
+                val fNum = if (fRaw != null && fRaw > 0.0) String.format(java.util.Locale.US, "f/%.1f", fRaw) else ""
+                val iso = exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.trim().orEmpty()
+                val focalRaw = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1.0)
+                val focal = if (focalRaw > 0.0) "${focalRaw.roundToInt()} mm" else ""
+                val flash = exif.getAttribute(ExifInterface.TAG_FLASH)?.let {
+                    if ((it.toIntOrNull() ?: 0) and 1 == 1) "已闪光" else "未闪光"
+                }.orEmpty()
+                val wb = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE)?.let {
+                    if (it == "0") "自动白平衡" else "手动白平衡"
+                }.orEmpty()
+                val latLong = FloatArray(2)
+                @Suppress("DEPRECATION")
+                val hasGps = exif.getLatLong(latLong)
+                val hasAny = listOf(make, model, date, exposure, fNum, iso, focal).any { it.isNotBlank() } || hasGps
+                PhotoExifInfo(
+                    hasExif = hasAny,
+                    cameraMake = make,
+                    cameraModel = model,
+                    dateTaken = date,
+                    exposureTime = exposure,
+                    fNumber = fNum,
+                    iso = iso,
+                    focalLength = focal,
+                    flash = flash,
+                    whiteBalance = wb,
+                    gpsLat = if (hasGps) latLong[0].toDouble() else null,
+                    gpsLon = if (hasGps) latLong[1].toDouble() else null
+                )
+            } ?: PhotoExifInfo()
+        }.getOrDefault(PhotoExifInfo())
+    }
+
+    /** Decodes an animated GIF into frames + delays using Android Movie so users can pause, step, and extract frames. */
+    @Suppress("DEPRECATION")
+    fun decodeAnimatedGifFrames(context: Context, uri: Uri, maxFrames: Int = 36): AnimatedGifSequence? {
+        return runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            if (bytes.size < 6 || !(bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() && bytes[2] == 'F'.code.toByte())) {
+                return null
+            }
+            val movie = android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val dur = movie.duration()
+            val w = movie.width().coerceIn(1, 1080)
+            val h = movie.height().coerceIn(1, 1080)
+            if (dur <= 0 || w <= 1 || h <= 1) return null
+            val count = (dur / 100).coerceIn(2, maxFrames)
+            val stepMs = max(40, dur / count)
+            val frames = ArrayList<Bitmap>(count)
+            val delays = ArrayList<Int>(count)
+            for (i in 0 until count) {
+                movie.setTime((i * stepMs).coerceAtMost(max(0, dur - 1)))
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                movie.draw(canvas, 0f, 0f)
+                frames.add(bmp)
+                delays.add(stepMs)
+            }
+            if (frames.size > 1) AnimatedGifSequence(frames, delays) else null
+        }.getOrNull()
+    }
+
+    fun getPdfPageCount(context: Context, uri: Uri): Int {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                PdfRenderer(pfd).use { renderer -> renderer.pageCount }
+            } ?: 0
+        }.getOrDefault(0)
+    }
+
+    fun renderPdfPageBitmap(context: Context, uri: Uri, pageIndex: Int, maxEdge: Int = 1600): Bitmap? {
+        return runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (renderer.pageCount <= 0) return null
+                    val safeIdx = pageIndex.coerceIn(0, renderer.pageCount - 1)
+                    renderer.openPage(safeIdx).use { page ->
+                        val scale = min(2.5f, maxEdge.toFloat() / max(1, max(page.width, page.height)).toFloat())
+                        val tw = (page.width * scale).roundToInt().coerceIn(200, maxEdge)
+                        val th = (page.height * scale).roundToInt().coerceIn(200, maxEdge)
+                        val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(bmp)
+                        c.drawColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun setPhoneWallpaper(context: Context, bitmap: Bitmap, targetFlag: Int = WallpaperManager.FLAG_SYSTEM): Result<Unit> =
+        runCatching {
+            val wm = WallpaperManager.getInstance(context)
+            wm.setBitmap(bitmap, null, true, targetFlag)
+        }
+
+    /** Multi-up sheet printing (1 / 2 / 4 / 9 photos per A4 page — ideal for electronic invoices & photos). */
+    fun printBitmapsMultiUp(
+        context: Context,
+        bitmaps: List<Bitmap>,
+        perPage: Int,
+        jobName: String = "瞬贴极速看图打印"
+    ): Result<Unit> = runCatching {
+        if (bitmaps.isEmpty()) error("没有可打印的图片")
+        val pm = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+            ?: error("当前设备不支持系统打印服务")
+        val safePerPage = when (perPage) {
+            2, 4, 9 -> perPage
+            else -> 1
+        }
+        val copies = bitmaps.map { it.copy(Bitmap.Config.ARGB_8888, false) }
+        val adapter = object : PrintDocumentAdapter() {
+            private var totalPages = 1
+
+            override fun onLayout(
+                oldAttributes: PrintAttributes?,
+                newAttributes: PrintAttributes,
+                cancellationSignal: CancellationSignal?,
+                callback: LayoutResultCallback,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback.onLayoutCancelled()
+                    return
+                }
+                totalPages = ceil(copies.size.toDouble() / safePerPage.toDouble()).toInt().coerceAtLeast(1)
+                val info = PrintDocumentInfo.Builder("$jobName.pdf")
+                    .setContentType(PrintDocumentInfo.CONTENT_TYPE_PHOTO)
+                    .setPageCount(totalPages)
+                    .build()
+                callback.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out PageRange>,
+                destination: ParcelFileDescriptor,
+                cancellationSignal: CancellationSignal?,
+                callback: WriteResultCallback
+            ) {
+                val pdf = PdfDocument()
+                val pageW = 595
+                val pageH = 842
+                val margin = 24
+                val (cols, rows) = when (safePerPage) {
+                    2 -> 1 to 2
+                    4 -> 2 to 2
+                    9 -> 3 to 3
+                    else -> 1 to 1
+                }
+                val cellW = (pageW - margin * (cols + 1)) / cols
+                val cellH = (pageH - margin * (rows + 1)) / rows
+                try {
+                    for (pIdx in 0 until totalPages) {
+                        val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pIdx + 1).create()
+                        val page = pdf.startPage(pageInfo)
+                        val canvas = page.canvas
+                        canvas.drawColor(Color.WHITE)
+                        val start = pIdx * safePerPage
+                        for (slot in 0 until safePerPage) {
+                            val imgIdx = start + slot
+                            if (imgIdx >= copies.size) break
+                            val bmp = copies[imgIdx]
+                            val col = slot % cols
+                            val row = slot / cols
+                            val left = margin + col * (cellW + margin)
+                            val top = margin + row * (cellH + margin)
+                            val scale = min(cellW.toFloat() / max(1, bmp.width), cellH.toFloat() / max(1, bmp.height))
+                            val dw = (bmp.width * scale).roundToInt()
+                            val dh = (bmp.height * scale).roundToInt()
+                            val dx = left + (cellW - dw) / 2
+                            val dy = top + (cellH - dh) / 2
+                            canvas.drawBitmap(bmp, null, Rect(dx, dy, dx + dw, dy + dh), null)
+                        }
+                        pdf.finishPage(page)
+                    }
+                    FileOutputStream(destination.fileDescriptor).use { out -> pdf.writeTo(out) }
+                    callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                } catch (e: Exception) {
+                    callback.onWriteFailed(e.message)
+                } finally {
+                    pdf.close()
+                }
+            }
+        }
+        pm.print(jobName, adapter, PrintAttributes.Builder().build())
+    }
+
+    /** Binary-search quality & gentle downscale encoder to hit an exact target file size in KB. */
+    @Suppress("DEPRECATION")
+    fun encodeBitmapToTargetKb(
+        bitmap: Bitmap,
+        format: ExportImageFormat,
+        targetMaxKb: Int,
+        initialQuality: Int = 90
+    ): ByteArray {
+        val compressFmt = when (format) {
+            ExportImageFormat.PNG -> Bitmap.CompressFormat.PNG
+            ExportImageFormat.JPEG -> Bitmap.CompressFormat.JPEG
+            ExportImageFormat.WEBP -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+        }
+        fun encodeOnce(bmp: Bitmap, q: Int): ByteArray {
+            val baos = ByteArrayOutputStream()
+            bmp.compress(compressFmt, q.coerceIn(25, 100), baos)
+            return baos.toByteArray()
+        }
+
+        val first = encodeOnce(bitmap, initialQuality)
+        if (targetMaxKb <= 0) return first
+        val budget = targetMaxKb.coerceIn(10, 50_000) * 1024
+        if (first.size <= budget) return first
+
+        if (format != ExportImageFormat.PNG) {
+            var lo = 25
+            var hi = initialQuality.coerceIn(30, 98)
+            var best: ByteArray? = null
+            while (lo <= hi) {
+                val mid = lo + (hi - lo) / 2
+                val cand = encodeOnce(bitmap, mid)
+                if (cand.size <= budget) {
+                    best = cand
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if (best != null) return best
+        }
+
+        var cur = bitmap
+        var last = first
+        for (step in 0 until 7) {
+            val nw = (cur.width * 0.82f).roundToInt().coerceAtLeast(64)
+            val nh = (cur.height * 0.82f).roundToInt().coerceAtLeast(64)
+            if (nw == cur.width && nh == cur.height) break
+            val next = Bitmap.createScaledBitmap(cur, nw, nh, true)
+            if (cur !== bitmap) cur.recycle()
+            cur = next
+            val cand = encodeOnce(cur, 55)
+            last = cand
+            if (cand.size <= budget) break
+        }
+        if (cur !== bitmap) cur.recycle()
+        return last
+    }
+
+    fun composeCollageBitmap(
+        bitmaps: List<Bitmap>,
+        template: CollageTemplateId,
+        canvasWidth: Int = 1440,
+        gapPx: Int = 14,
+        cornerRadiusPx: Int = 16,
+        bgColor: Int = Color.WHITE
+    ): Bitmap {
+        val (slots, aspect) = PhotoViewerAlgorithms.computeCollageCells(template)
+        val cw = canvasWidth.coerceIn(480, 2400)
+        val ch = (cw / aspect).roundToInt().coerceIn(480, 2400)
+        val pad = 20f
+        val halfGap = gapPx.coerceIn(0, 48) * 0.5f
+        val innerW = (cw - pad * 2f).coerceAtLeast(32f)
+        val innerH = (ch - pad * 2f).coerceAtLeast(32f)
+        val out = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(bgColor)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        for ((idx, slot) in slots.withIndex()) {
+            val bmp = bitmaps.getOrNull(idx) ?: break
+            val x0 = pad + slot.x * innerW + if (slot.x > 0.001f) halfGap else 0f
+            val y0 = pad + slot.y * innerH + if (slot.y > 0.001f) halfGap else 0f
+            val x1 = pad + (slot.x + slot.w) * innerW - if (slot.x + slot.w < 0.999f) halfGap else 0f
+            val y1 = pad + (slot.y + slot.h) * innerH - if (slot.y + slot.h < 0.999f) halfGap else 0f
+            val dst = RectF(x0, y0, x1, y1)
+            val scale = max(dst.width() / max(1, bmp.width), dst.height() / max(1, bmp.height))
+            val cropW = (dst.width() / scale).roundToInt().coerceIn(1, bmp.width)
+            val cropH = (dst.height() / scale).roundToInt().coerceIn(1, bmp.height)
+            val srcX = ((bmp.width - cropW) / 2).coerceAtLeast(0)
+            val srcY = ((bmp.height - cropH) / 2).coerceAtLeast(0)
+            val src = Rect(srcX, srcY, srcX + cropW, srcY + cropH)
+
+            canvas.save()
+            if (cornerRadiusPx > 0) {
+                val clipPath = Path().apply {
+                    addRoundRect(dst, cornerRadiusPx.toFloat(), cornerRadiusPx.toFloat(), Path.Direction.CW)
+                }
+                canvas.clipPath(clipPath)
+            }
+            canvas.drawBitmap(bmp, src, dst, paint)
+            canvas.restore()
+        }
+        return out
+    }
+
+    fun stampWatermarkBitmap(
+        source: Bitmap,
+        text: String,
+        tiled: Boolean = false,
+        opacityPct: Int = 42
+    ): Bitmap {
+        val label = text.trim()
+        if (label.isEmpty()) return source.copy(Bitmap.Config.ARGB_8888, false)
+        val out = source.copy(Bitmap.Config.ARGB_8888, true)
+        val canvas = Canvas(out)
+        val alpha = ((opacityPct.coerceIn(10, 100) / 100f) * 255f).roundToInt()
+        val fontSize = (min(out.width, out.height) / 26f).coerceIn(18f, 64f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(alpha, 255, 255, 255)
+            textSize = fontSize
+            setShadowLayer(4f, 1.5f, 1.5f, Color.argb((alpha * 0.65f).roundToInt(), 15, 23, 42))
+        }
+        if (tiled) {
+            val stepX = max(240f, paint.measureText(label) + 110f)
+            val stepY = max(160f, fontSize * 4.2f)
+            canvas.save()
+            canvas.rotate(-24f, out.width * 0.5f, out.height * 0.5f)
+            var y = -out.height * 0.3f
+            while (y < out.height * 1.3f) {
+                var x = -out.width * 0.3f
+                while (x < out.width * 1.3f) {
+                    canvas.drawText(label, x, y, paint)
+                    x += stepX
+                }
+                y += stepY
+            }
+            canvas.restore()
+        } else {
+            val tw = paint.measureText(label)
+            val pad = max(20f, min(out.width, out.height) * 0.035f)
+            canvas.drawText(label, (out.width - tw - pad).coerceAtLeast(12f), (out.height - pad).coerceAtLeast(fontSize + 8f), paint)
+        }
+        return out
+    }
+
+    fun applyCutoutToBitmap(
+        source: Bitmap,
+        tolerance: Int,
+        feather: Int,
+        backdrop: CutoutBackdropPreset,
+        idPreset: IdPhotoPreset? = null
+    ): Bitmap {
+        val work = if (max(source.width, source.height) > 1600) {
+            val s = 1600f / max(source.width, source.height)
+            Bitmap.createScaledBitmap(source, (source.width * s).roundToInt().coerceAtLeast(2), (source.height * s).roundToInt().coerceAtLeast(2), true)
+        } else {
+            source
+        }
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
+        val processed = PhotoViewerAlgorithms.applySmartCutoutRgba(
+            rgba = rgba,
+            width = work.width,
+            height = work.height,
+            tolerance = tolerance,
+            feather = feather,
+            replaceRgb = backdrop.rgb
+        )
+        val cutBmp = StudioBitmapEngine.rgbaBytesToBitmap(processed, work.width, work.height)
+        if (work !== source) work.recycle()
+        if (idPreset == null) return cutBmp
+
+        // Center-crop & scale to exact standard ID photo dimensions
+        val targetRatio = idPreset.widthPx.toFloat() / idPreset.heightPx.toFloat()
+        val curRatio = cutBmp.width.toFloat() / max(1, cutBmp.height).toFloat()
+        val cropW = if (curRatio > targetRatio) (cutBmp.height * targetRatio).roundToInt() else cutBmp.width
+        val cropH = if (curRatio > targetRatio) cutBmp.height else (cutBmp.width / targetRatio).roundToInt()
+        val cx = ((cutBmp.width - cropW) / 2).coerceAtLeast(0)
+        val cy = ((cutBmp.height - cropH) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(cutBmp, cx, cy, cropW.coerceAtLeast(1), cropH.coerceAtLeast(1))
+        val scaled = Bitmap.createScaledBitmap(cropped, idPreset.widthPx, idPreset.heightPx, true)
+        if (cropped !== cutBmp) cropped.recycle()
+        cutBmp.recycle()
+        return scaled
+    }
+
+    fun applyMagicEraserToBitmap(source: Bitmap, normLeft: Float, normTop: Float, normRight: Float, normBottom: Float): Bitmap {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(source)
+        val rx = (min(normLeft, normRight).coerceIn(0f, 1f) * source.width).roundToInt()
+        val ry = (min(normTop, normBottom).coerceIn(0f, 1f) * source.height).roundToInt()
+        val rw = (kotlin.math.abs(normRight - normLeft) * source.width).roundToInt().coerceAtLeast(4)
+        val rh = (kotlin.math.abs(normBottom - normTop) * source.height).roundToInt().coerceAtLeast(4)
+        val healed = PhotoViewerAlgorithms.applyMagicEraserRgba(rgba, source.width, source.height, rx, ry, rw, rh)
+        return StudioBitmapEngine.rgbaBytesToBitmap(healed, source.width, source.height)
+    }
+
+    fun scanAlbumDuplicates(
+        context: Context,
+        items: List<PhotoViewerAlbumItem>,
+        maxHamming: Int = 6
+    ): List<DuplicateCluster> {
+        val probes = mutableListOf<DuplicateProbe>()
+        val md = MessageDigest.getInstance("SHA-256")
+        for (item in items.take(90)) {
+            if (item.isPdf) continue
+            val uri = Uri.parse(item.uriString)
+            val sha = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { ins ->
+                    md.reset()
+                    val buf = ByteArray(16384)
+                    var total = 0
+                    while (total < 12 * 1024 * 1024) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                        total += n
+                    }
+                    md.digest().joinToString("") { "%02x".format(it) }
+                } ?: ""
+            }.getOrDefault("")
+            val bmp = StudioBitmapEngine.loadBitmapFromUri(context, uri, 200) ?: continue
+            val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bmp)
+            val dhash = PhotoViewerAlgorithms.computeRgbaDhash(rgba, bmp.width, bmp.height)
+            val w = if (item.width > 0) item.width else bmp.width
+            val h = if (item.height > 0) item.height else bmp.height
+            bmp.recycle()
+            probes.add(
+                DuplicateProbe(
+                    id = item.id,
+                    uriString = item.uriString,
+                    displayName = item.displayName,
+                    width = w,
+                    height = h,
+                    sizeBytes = item.sizeBytes,
+                    sha256 = sha,
+                    dhash = dhash
+                )
+            )
+        }
+        return PhotoViewerAlgorithms.groupDuplicatesByHash(probes, maxHamming)
+    }
+
+    fun runBatchProcess(
+        context: Context,
+        uris: List<Uri>,
+        names: List<String>,
+        mode: AndroidBatchMode,
+        format: ExportImageFormat = ExportImageFormat.JPEG,
+        quality: Int = 90,
+        targetMaxKb: Int = 0,
+        resizeMaxEdge: Int = 0,
+        renameEnabled: Boolean = false,
+        renamePrefix: String = "PinShot",
+        watermarkText: String = "",
+        watermarkTiled: Boolean = false,
+        collageTemplate: CollageTemplateId = CollageTemplateId.GRID_2X2,
+        gifFps: Int = 3
+    ): AndroidBatchResult {
+        if (uris.isEmpty()) return AndroidBatchResult(0, 0, "请先选择至少 1 张图片")
+        val stamp = System.currentTimeMillis() / 1000L
+        return when (mode) {
+            AndroidBatchMode.CONVERT_COMPRESS -> {
+                var ok = 0; var fail = 0
+                val previews = PhotoViewerAlgorithms.previewBatchRename(
+                    names,
+                    renameEnabled,
+                    renamePrefix,
+                    1,
+                    3,
+                    format.ext
+                )
+                for ((idx, uri) in uris.take(60).withIndex()) {
+                    val bmp = StudioBitmapEngine.loadBitmapFromUri(context, uri, if (resizeMaxEdge > 0) resizeMaxEdge else 2400)
+                    if (bmp == null) {
+                        fail++
+                        continue
+                    }
+                    val stamped = if (watermarkText.isNotBlank()) {
+                        stampWatermarkBitmap(bmp, watermarkText, watermarkTiled).also { bmp.recycle() }
+                    } else {
+                        bmp
+                    }
+                    val bytes = encodeBitmapToTargetKb(stamped, format, targetMaxKb, quality)
+                    stamped.recycle()
+                    val fname = previews.getOrNull(idx)?.after ?: "PinShot_${stamp}_${idx + 1}.${format.ext}"
+                    if (StudioBitmapEngine.saveImageToGallery(context, bytes, fname, format.mime).isSuccess) ok++ else fail++
+                }
+                AndroidBatchResult(ok, fail, "批量处理完成：成功 $ok 张，失败 $fail 张，已保存到相册 Pictures/PinShot")
+            }
+            AndroidBatchMode.COLLAGE_GRID -> {
+                val bmps = uris.take(9).mapNotNull { StudioBitmapEngine.loadBitmapFromUri(context, it, 1200) }
+                if (bmps.isEmpty()) return AndroidBatchResult(0, uris.size, "未能加载拼图图片")
+                var collage = composeCollageBitmap(bmps, collageTemplate)
+                bmps.forEach { it.recycle() }
+                if (watermarkText.isNotBlank()) {
+                    val w = stampWatermarkBitmap(collage, watermarkText, watermarkTiled)
+                    collage.recycle()
+                    collage = w
+                }
+                val bytes = encodeBitmapToTargetKb(collage, format, targetMaxKb, quality)
+                collage.recycle()
+                val fname = "${renamePrefix.ifBlank { "PinShot_Collage" }}_$stamp.${format.ext}"
+                val saved = StudioBitmapEngine.saveImageToGallery(context, bytes, fname, format.mime)
+                if (saved.isSuccess) AndroidBatchResult(bmps.size, 0, "创意宫格拼图已保存到相册：$fname")
+                else AndroidBatchResult(0, bmps.size, "保存拼图失败")
+            }
+            AndroidBatchMode.STITCH_VERTICAL, AndroidBatchMode.STITCH_HORIZONTAL -> {
+                val bmps = uris.take(24).mapNotNull { StudioBitmapEngine.loadBitmapFromUri(context, it, 1200) }
+                val dir = if (mode == AndroidBatchMode.STITCH_HORIZONTAL) "horizontal" else "vertical"
+                val stitched = StudioBitmapEngine.stitchBitmaps(bmps, direction = dir, gapPx = 12)
+                bmps.forEach { it.recycle() }
+                if (stitched == null) return AndroidBatchResult(0, uris.size, "长图拼接失败")
+                val bytes = encodeBitmapToTargetKb(stitched, format, targetMaxKb, quality)
+                stitched.recycle()
+                val fname = "PinShot_Stitch_$stamp.${format.ext}"
+                val saved = StudioBitmapEngine.saveImageToGallery(context, bytes, fname, format.mime)
+                if (saved.isSuccess) AndroidBatchResult(bmps.size, 0, "长图拼接已保存到相册：$fname")
+                else AndroidBatchResult(0, bmps.size, "保存拼接结果失败")
+            }
+            AndroidBatchMode.MERGE_PDF -> {
+                val pages = mutableListOf<PdfPageInput>()
+                for (uri in uris.take(40)) {
+                    val bmp = StudioBitmapEngine.loadBitmapFromUri(context, uri, 1800) ?: continue
+                    val jpg = encodeBitmapToTargetKb(bmp, ExportImageFormat.JPEG, 0, quality)
+                    pages.add(PdfPageInput(bmp.width, bmp.height, jpg))
+                    bmp.recycle()
+                }
+                if (pages.isEmpty()) return AndroidBatchResult(0, uris.size, "没有可合并为 PDF 的有效图片")
+                val pdfBytes = Pdf14Exporter.buildPdfFromJpegs(pages, PdfPageSizeMode.FIT_IMAGE).getOrElse {
+                    return AndroidBatchResult(0, uris.size, "合成 PDF 失败：${it.message}")
+                }
+                val fname = "${renamePrefix.ifBlank { "PinShot_Album" }}_$stamp.pdf"
+                val saved = StudioBitmapEngine.saveFileToDownloads(context, pdfBytes, fname, "application/pdf")
+                if (saved.isSuccess) AndroidBatchResult(pages.size, 0, "多页 PDF 已保存到下载目录：${saved.getOrNull()}")
+                else AndroidBatchResult(0, pages.size, "写入 PDF 失败")
+            }
+            AndroidBatchMode.MAKE_GIF -> {
+                val bmps = uris.take(36).mapNotNull { StudioBitmapEngine.loadBitmapFromUri(context, it, 480) }
+                if (bmps.size < 2) {
+                    bmps.forEach { it.recycle() }
+                    return AndroidBatchResult(0, uris.size, "多图合成 GIF 至少需要 2 张图片")
+                }
+                val tw = bmps[0].width.coerceIn(64, 480)
+                val th = bmps[0].height.coerceIn(64, 480)
+                val rgbaFrames = bmps.map { b ->
+                    val norm = if (b.width == tw && b.height == th) b else Bitmap.createScaledBitmap(b, tw, th, true)
+                    val rgba = StudioBitmapEngine.bitmapToRgbaBytes(norm)
+                    if (norm !== b) norm.recycle()
+                    b.recycle()
+                    rgba
+                }
+                val gifBytes = Gif89aEncoder.encodeGif89a(rgbaFrames, tw, th, gifFps.coerceIn(1, 15)).getOrElse {
+                    return AndroidBatchResult(0, uris.size, "GIF 编码失败：${it.message}")
+                }
+                val fname = "${renamePrefix.ifBlank { "PinShot_Anim" }}_$stamp.gif"
+                val saved = StudioBitmapEngine.saveImageToGallery(context, gifBytes, fname, "image/gif")
+                if (saved.isSuccess) AndroidBatchResult(rgbaFrames.size, 0, "循环 GIF 动图已保存到相册：$fname")
+                else AndroidBatchResult(0, rgbaFrames.size, "保存 GIF 失败")
+            }
+        }
+    }
+}

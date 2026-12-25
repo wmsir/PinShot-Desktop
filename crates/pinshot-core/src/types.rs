@@ -354,6 +354,106 @@ pub struct PhotoSiblingEntry {
     pub thumb_token: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoDocumentKind {
+    #[default]
+    Image,
+    Pdf,
+    Ofd,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PdfDocumentSummary {
+    pub page_count: u32,
+    pub pdf_version: String,
+    pub title: String,
+    pub author: String,
+    pub creator: String,
+    pub embedded_image_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfdTextRun {
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub size_mm: f32,
+    pub color: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfdVectorLine {
+    pub x1_mm: f32,
+    pub y1_mm: f32,
+    pub x2_mm: f32,
+    pub y2_mm: f32,
+    pub line_width_mm: f32,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfdImagePlacement {
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub w_mm: f32,
+    pub h_mm: f32,
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfdPageData {
+    pub page_index: u32,
+    pub width_mm: f32,
+    pub height_mm: f32,
+    pub texts: Vec<OfdTextRun>,
+    pub lines: Vec<OfdVectorLine>,
+    pub images: Vec<OfdImagePlacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfdDocumentData {
+    pub title: String,
+    pub creator: String,
+    pub page_count: u32,
+    pub pages: Vec<OfdPageData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoDuplicateItem {
+    pub path: String,
+    pub file_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub file_size_bytes: u64,
+    pub thumb_token: String,
+    pub recommended_keep: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoDuplicateGroup {
+    pub group_id: String,
+    pub exact_match: bool,
+    pub similarity_pct: u8,
+    pub items: Vec<PhotoDuplicateItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhotoDuplicateScanResult {
+    pub scanned_count: u32,
+    pub duplicate_groups: Vec<PhotoDuplicateGroup>,
+    pub reclaimable_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PhotoEditorSession {
@@ -381,6 +481,10 @@ pub struct PhotoEditorSession {
     pub created_at_ms: u64,
     pub modified_at_ms: u64,
     pub folder_path: Option<String>,
+    pub document_kind: PhotoDocumentKind,
+    pub multi_page_count: u32,
+    pub pdf_summary: Option<PdfDocumentSummary>,
+    pub ofd_document: Option<OfdDocumentData>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -390,7 +494,9 @@ pub enum PhotoBatchMode {
     ConvertResize,
     StitchVertical,
     StitchHorizontal,
+    CollageGrid,
     MergePdf,
+    MakeGif,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -421,6 +527,15 @@ pub struct PhotoBatchRequest {
     pub rename_pad_digits: u32,
     pub stitch_gap_px: u32,
     pub pdf_page_size: PdfPageSizeMode,
+    pub target_max_kb: u32,
+    pub watermark_text: String,
+    pub watermark_position: String,
+    pub watermark_opacity: u8,
+    pub collage_template: String,
+    pub collage_bg_color: String,
+    pub collage_corner_radius: u32,
+    pub gif_fps: u32,
+    pub gif_max_width: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2557,7 +2672,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.12.15");
+        assert_eq!(APP_VERSION, "1.12.16");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

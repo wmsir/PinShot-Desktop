@@ -17,6 +17,7 @@ pub enum PdfPageSizeMode {
     #[default]
     FitImage,
     A4Portrait,
+    A4Landscape,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -93,6 +94,21 @@ pub fn compute_pdf_page_geometry(
                 page_height_pt: A4_HEIGHT_PT,
                 draw_x_pt: (A4_WIDTH_PT - draw_w) * 0.5,
                 draw_y_pt: (A4_HEIGHT_PT - draw_h) * 0.5,
+                draw_width_pt: draw_w,
+                draw_height_pt: draw_h,
+            }
+        }
+        PdfPageSizeMode::A4Landscape => {
+            let avail_w = (A4_HEIGHT_PT - margin * 2.0).max(36.0);
+            let avail_h = (A4_WIDTH_PT - margin * 2.0).max(36.0);
+            let scale = (avail_w / w_px).min(avail_h / h_px);
+            let draw_w = (w_px * scale).max(1.0);
+            let draw_h = (h_px * scale).max(1.0);
+            PdfPageGeometry {
+                page_width_pt: A4_HEIGHT_PT,
+                page_height_pt: A4_WIDTH_PT,
+                draw_x_pt: (A4_HEIGHT_PT - draw_w) * 0.5,
+                draw_y_pt: (A4_WIDTH_PT - draw_h) * 0.5,
                 draw_width_pt: draw_w,
                 draw_height_pt: draw_h,
             }

@@ -1,0 +1,1693 @@
+package cn.fwpt.pinshot.mobile.ui
+
+import android.Manifest
+import android.app.WallpaperManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import cn.fwpt.pinshot.mobile.core.AndroidBatchMode
+import cn.fwpt.pinshot.mobile.core.AndroidPhotoViewerBridge
+import cn.fwpt.pinshot.mobile.core.AnimatedGifSequence
+import cn.fwpt.pinshot.mobile.core.CollageTemplateId
+import cn.fwpt.pinshot.mobile.core.CutoutBackdropPreset
+import cn.fwpt.pinshot.mobile.core.DuplicateCluster
+import cn.fwpt.pinshot.mobile.core.ExportImageFormat
+import cn.fwpt.pinshot.mobile.core.IdPhotoPreset
+import cn.fwpt.pinshot.mobile.core.PhotoExifInfo
+import cn.fwpt.pinshot.mobile.core.PhotoHistogram
+import cn.fwpt.pinshot.mobile.core.PhotoViewerAlbumItem
+import cn.fwpt.pinshot.mobile.core.PhotoViewerAlgorithms
+import cn.fwpt.pinshot.mobile.core.StudioBitmapEngine
+import cn.fwpt.pinshot.mobile.core.StudioRepository
+import cn.fwpt.pinshot.mobile.core.ViewerBackdropMode
+import cn.fwpt.pinshot.mobile.core.ViewerSortField
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+
+private enum class MobileViewerSubMode {
+    SINGLE,
+    GALLERY
+}
+
+private enum class MobileViewerSheet {
+    NONE,
+    INFO_EXIF,
+    CUTOUT_ID,
+    MAGIC_ERASER,
+    BATCH_TOOLKIT,
+    DUPLICATES,
+    PRINT_SHEET
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PhotoViewerScreen(
+    studioRepo: StudioRepository,
+    standaloneMode: Boolean,
+    initialUri: Uri?,
+    initialIsPdf: Boolean,
+    onExitStandaloneToMain: () -> Unit,
+    onOpenInAnnotateStudio: (Bitmap, String) -> Unit,
+    onOpenInProPhotoEditor: (Bitmap, String) -> Unit,
+    onOpenOcrTool: (Bitmap) -> Unit,
+    onOpenQrTool: (Bitmap) -> Unit,
+    onOpenSplitCompare: (List<File>) -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onNotify: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val prefs = remember { appContext.getSharedPreferences("pinshot_photo_viewer_v1", Context.MODE_PRIVATE) }
+    val scope = rememberCoroutineScope()
+
+    var subMode by remember { mutableStateOf(MobileViewerSubMode.SINGLE) }
+    var albumItems by remember { mutableStateOf<List<PhotoViewerAlbumItem>>(emptyList()) }
+    var openTabs by remember { mutableStateOf<List<PhotoViewerAlbumItem>>(emptyList()) }
+    var activeItem by remember { mutableStateOf<PhotoViewerAlbumItem?>(null) }
+    var favoriteUris by remember {
+        mutableStateOf(prefs.getStringSet("favorite_uris", emptySet())?.toSet() ?: emptySet())
+    }
+
+    // Active loaded media state
+    var activeBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var activeExif by remember { mutableStateOf(PhotoExifInfo()) }
+    var activeHistogram by remember { mutableStateOf<PhotoHistogram?>(null) }
+    var loading by remember { mutableStateOf(false) }
+
+    // GIF animation state
+    var gifSeq by remember { mutableStateOf<AnimatedGifSequence?>(null) }
+    var gifPlaying by remember { mutableStateOf(true) }
+    var gifFrameIdx by remember { mutableIntStateOf(0) }
+    var gifSpeed by remember { mutableFloatStateOf(1.0f) }
+
+    // PDF reader state
+    var pdfPageCount by remember { mutableIntStateOf(0) }
+    var pdfPageIdx by remember { mutableIntStateOf(0) }
+
+    // Zoom, Pan, Rotation, Flip, Backdrop, Slideshow, Eyedropper
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var offsetX by remember { mutableFloatStateOf(0f) }
+    var offsetY by remember { mutableFloatStateOf(0f) }
+    var rotationDeg by remember { mutableIntStateOf(0) }
+    var flipH by remember { mutableStateOf(false) }
+    var backdrop by remember { mutableStateOf(ViewerBackdropMode.OBSIDIAN) }
+    var showFilmstrip by remember { mutableStateOf(true) }
+    var fullscreenChromeHidden by remember { mutableStateOf(false) }
+    var slideshowActive by remember { mutableStateOf(false) }
+    var slideshowSec by remember { mutableIntStateOf(3) }
+    var eyedropperMode by remember { mutableStateOf(false) }
+    var pickedColorText by remember { mutableStateOf("") }
+    var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
+
+    // Gallery filter & multi-select
+    var gallerySearch by remember { mutableStateOf("") }
+    var galleryBucket by remember { mutableStateOf("全部") }
+    var gallerySort by remember { mutableStateOf(ViewerSortField.MODIFIED) }
+    var galleryAsc by remember { mutableStateOf(false) }
+    var galleryFavOnly by remember { mutableStateOf(false) }
+    var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Active modal sheet
+    var activeSheet by remember { mutableStateOf(MobileViewerSheet.NONE) }
+    var dupClusters by remember { mutableStateOf<List<DuplicateCluster>>(emptyList()) }
+    var dupScanning by remember { mutableStateOf(false) }
+
+    // Thumbnail micro-cache for filmstrip & gallery
+    val thumbCache = remember { object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 72
+    } }
+
+    val filteredAlbum = remember(albumItems, gallerySort, galleryAsc, gallerySearch, galleryBucket, galleryFavOnly, favoriteUris) {
+        PhotoViewerAlgorithms.sortAndFilterAlbum(
+            items = albumItems,
+            sortField = gallerySort,
+            ascending = galleryAsc,
+            query = gallerySearch,
+            bucketFilter = galleryBucket,
+            favoritesOnly = galleryFavOnly,
+            favoriteUris = favoriteUris
+        )
+    }
+
+    val buckets = remember(albumItems) {
+        listOf("全部") + albumItems.map { it.bucketName }.distinct().sorted()
+    }
+
+    fun toggleFavorite(uriStr: String) {
+        val next = if (uriStr in favoriteUris) favoriteUris - uriStr else favoriteUris + uriStr
+        favoriteUris = next
+        prefs.edit().putStringSet("favorite_uris", next).apply()
+        onNotify(if (uriStr in next) "已加入极速看图收藏夹" else "已移出收藏夹")
+    }
+
+    fun resetTransform() {
+        zoomScale = 1f
+        offsetX = 0f
+        offsetY = 0f
+        rotationDeg = 0
+        flipH = false
+        pickedColorText = ""
+    }
+
+    fun openAlbumItem(item: PhotoViewerAlbumItem) {
+        activeItem = item
+        if (openTabs.none { it.uriString == item.uriString }) {
+            openTabs = (openTabs + item).takeLast(12)
+        }
+        subMode = MobileViewerSubMode.SINGLE
+        resetTransform()
+        gifSeq = null
+        gifFrameIdx = 0
+        gifPlaying = true
+        pdfPageCount = 0
+        pdfPageIdx = 0
+        activeExif = PhotoExifInfo()
+        activeHistogram = null
+        loading = true
+
+        scope.launch {
+            val uri = Uri.parse(item.uriString)
+            if (item.isPdf || item.formatLabel.equals("PDF", ignoreCase = true)) {
+                val pages = withContext(Dispatchers.IO) { AndroidPhotoViewerBridge.getPdfPageCount(appContext, uri) }
+                pdfPageCount = max(1, pages)
+                val firstPage = withContext(Dispatchers.IO) { AndroidPhotoViewerBridge.renderPdfPageBitmap(appContext, uri, 0) }
+                activeBitmap = firstPage
+                loading = false
+                if (firstPage == null) onNotify("无法渲染该 PDF 页面")
+            } else {
+                val loaded = withContext(Dispatchers.IO) {
+                    val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, uri, 2400)
+                    val exif = AndroidPhotoViewerBridge.readExifFromUri(appContext, uri)
+                    val gif = if (item.formatLabel.equals("GIF", ignoreCase = true)) {
+                        AndroidPhotoViewerBridge.decodeAnimatedGifFrames(appContext, uri)
+                    } else null
+                    val hist = bmp?.let {
+                        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(
+                            if (max(it.width, it.height) > 480) Bitmap.createScaledBitmap(it, 320, max(1, (it.height * 320f / max(1, it.width)).toInt()), true) else it
+                        )
+                        PhotoViewerAlgorithms.computeHistogramFromRgba(rgba, if (max(it.width, it.height) > 480) 320 else it.width, if (max(it.width, it.height) > 480) max(1, (it.height * 320f / max(1, it.width)).toInt()) else it.height)
+                    }
+                    Triple(bmp, exif, Pair(gif, hist))
+                }
+                activeBitmap = loaded.first
+                activeExif = loaded.second
+                gifSeq = loaded.third.first
+                activeHistogram = loaded.third.second
+                loading = false
+                if (loaded.first == null) onNotify("无法解码所选图片文件")
+            }
+        }
+    }
+
+    fun scanDeviceAlbumNow() {
+        scope.launch {
+            val scanned = withContext(Dispatchers.IO) { AndroidPhotoViewerBridge.scanDeviceAlbums(appContext) }
+            albumItems = scanned
+            if (activeItem == null && scanned.isNotEmpty() && initialUri == null) {
+                openAlbumItem(scanned.first())
+            }
+        }
+    }
+
+    val imagePermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            scanDeviceAlbumNow()
+        } else {
+            onNotify("未授予相册权限，仍可点击「打开图片/PDF」手动浏览任意文件")
+        }
+    }
+
+    val openDocPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val mime = appContext.contentResolver.getType(uri).orEmpty()
+            val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "文件" } ?: "文件"
+            val isPdf = mime.equals("application/pdf", ignoreCase = true) || name.lowercase().endsWith(".pdf")
+            val item = PhotoViewerAlbumItem(
+                id = "doc_${System.currentTimeMillis()}",
+                uriString = uri.toString(),
+                displayName = name,
+                bucketName = "本地文件",
+                formatLabel = if (isPdf) "PDF" else name.substringAfterLast('.', "IMG").uppercase(),
+                isPdf = isPdf
+            )
+            openAlbumItem(item)
+        }
+    }
+
+    // Initial load: check permissions & load incoming image/PDF if launched externally
+    LaunchedEffect(initialUri, initialIsPdf) {
+        if (initialUri != null) {
+            val name = initialUri.lastPathSegment?.substringAfterLast('/')?.ifBlank { if (initialIsPdf) "文档.pdf" else "图片.jpg" } ?: "图片.jpg"
+            openAlbumItem(
+                PhotoViewerAlbumItem(
+                    id = "in_${System.currentTimeMillis()}",
+                    uriString = initialUri.toString(),
+                    displayName = name,
+                    bucketName = "外部打开",
+                    formatLabel = if (initialIsPdf) "PDF" else name.substringAfterLast('.', "IMG").uppercase(),
+                    isPdf = initialIsPdf
+                )
+            )
+        }
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (ContextCompat.checkSelfPermission(appContext, perm) == PackageManager.PERMISSION_GRANTED) {
+            scanDeviceAlbumNow()
+        }
+    }
+
+    // Animated GIF playback loop
+    LaunchedEffect(gifSeq, gifPlaying, gifSpeed) {
+        val seq = gifSeq ?: return@LaunchedEffect
+        if (!gifPlaying || seq.frames.size <= 1) return@LaunchedEffect
+        while (gifPlaying) {
+            val delayMs = (seq.delaysMs.getOrElse(gifFrameIdx) { 100 } / gifSpeed.coerceIn(0.25f, 3f)).toLong().coerceAtLeast(30L)
+            delay(delayMs)
+            gifFrameIdx = (gifFrameIdx + 1) % seq.frames.size
+        }
+    }
+
+    // Slideshow auto-advance loop
+    LaunchedEffect(slideshowActive, slideshowSec, activeItem, filteredAlbum) {
+        if (!slideshowActive || filteredAlbum.size < 2) return@LaunchedEffect
+        while (slideshowActive) {
+            delay(slideshowSec.coerceIn(1, 15) * 1000L)
+            val idx = filteredAlbum.indexOfFirst { it.uriString == activeItem?.uriString }
+            val nextIdx = if (idx < 0) 0 else (idx + 1) % filteredAlbum.size
+            openAlbumItem(filteredAlbum[nextIdx])
+        }
+    }
+
+    // Step PDF page
+    fun jumpPdfPage(targetIdx: Int) {
+        val item = activeItem ?: return
+        if (pdfPageCount <= 0) return
+        val clamped = targetIdx.coerceIn(0, pdfPageCount - 1)
+        pdfPageIdx = clamped
+        scope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                AndroidPhotoViewerBridge.renderPdfPageBitmap(appContext, Uri.parse(item.uriString), clamped)
+            }
+            if (bmp != null) {
+                activeBitmap = bmp
+                resetTransform()
+            }
+        }
+    }
+
+    fun stepSibling(delta: Int) {
+        if (filteredAlbum.isEmpty()) return
+        val curIdx = filteredAlbum.indexOfFirst { it.uriString == activeItem?.uriString }
+        val nextIdx = if (curIdx < 0) 0 else ((curIdx + delta) % filteredAlbum.size + filteredAlbum.size) % filteredAlbum.size
+        openAlbumItem(filteredAlbum[nextIdx])
+    }
+
+    val displayedBitmap: Bitmap? = remember(activeBitmap, gifSeq, gifFrameIdx) {
+        val seq = gifSeq
+        if (seq != null && seq.frames.isNotEmpty()) {
+            seq.frames[gifFrameIdx.coerceIn(0, seq.frames.size - 1)]
+        } else {
+            activeBitmap
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B0E14))
+    ) {
+        // Top Header Bar
+        if (!fullscreenChromeHidden) {
+            Surface(color = Color(0xFF141A26), tonalElevation = 0.dp) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (standaloneMode) {
+                            OutlinedButton(
+                                onClick = onExitStandaloneToMain,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("主工作台", fontSize = 11.sp)
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = activeItem?.displayName ?: "瞬贴极速看图",
+                                color = Color(0xFFF1F5F9),
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    if (activeItem != null) {
+                                        append(activeItem!!.formatLabel)
+                                        if (pdfPageCount > 0) append(" · 第 ${pdfPageIdx + 1}/$pdfPageCount 页")
+                                        else if (displayedBitmap != null) append(" · ${displayedBitmap.width}×${displayedBitmap.height}")
+                                        if (gifSeq != null) append(" · 动图 ${gifSeq!!.frames.size} 帧")
+                                    } else {
+                                        append("全格式看图 · 动图拆帧 · PDF 阅读 · 抠图证件照 · 批量处理")
+                                    }
+                                },
+                                color = Color(0xFF94A3B8),
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                        FilterChip(
+                            selected = subMode == MobileViewerSubMode.SINGLE,
+                            onClick = { subMode = MobileViewerSubMode.SINGLE },
+                            label = { Text("看图", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = subMode == MobileViewerSubMode.GALLERY,
+                            onClick = {
+                                subMode = MobileViewerSubMode.GALLERY
+                                if (albumItems.isEmpty()) {
+                                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        Manifest.permission.READ_MEDIA_IMAGES
+                                    } else {
+                                        Manifest.permission.READ_EXTERNAL_STORAGE
+                                    }
+                                    if (ContextCompat.checkSelfPermission(appContext, perm) == PackageManager.PERMISSION_GRANTED) {
+                                        scanDeviceAlbumNow()
+                                    } else {
+                                        imagePermLauncher.launch(perm)
+                                    }
+                                }
+                            },
+                            label = { Text("图库", fontSize = 11.sp) }
+                        )
+                        Button(
+                            onClick = { openDocPicker.launch(arrayOf("image/*", "application/pdf")) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text("打开", fontSize = 11.sp)
+                        }
+                    }
+
+                    // Multi-Tab Strip
+                    if (openTabs.size > 1 && subMode == MobileViewerSubMode.SINGLE) {
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0E131D))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(openTabs, key = { it.uriString }) { tab ->
+                                val isCur = tab.uriString == activeItem?.uriString
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isCur) Color(0xFF2563EB).copy(alpha = 0.24f) else Color(0xFF141A26),
+                                    border = BorderStroke(1.dp, if (isCur) Color(0xFF60A5FA) else Color(0xFF222D40)),
+                                    modifier = Modifier.clickable { openAlbumItem(tab) }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = tab.displayName,
+                                            color = if (isCur) Color.White else Color(0xFFCBD5E1),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.width(86.dp)
+                                        )
+                                        Icon(
+                                            Icons.Default.Close,
+                                            contentDescription = "关闭标签",
+                                            tint = Color(0xFF94A3B8),
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clickable {
+                                                    openTabs = openTabs.filterNot { it.uriString == tab.uriString }
+                                                    if (isCur) {
+                                                        openTabs.lastOrNull()?.let { openAlbumItem(it) }
+                                                    }
+                                                }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (subMode == MobileViewerSubMode.GALLERY) {
+            // Album Gallery Grid Mode
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = gallerySearch,
+                        onValueChange = { gallerySearch = it },
+                        placeholder = { Text("搜索文件名 / 格式 / 相册…", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = galleryFavOnly,
+                        onClick = { galleryFavOnly = !galleryFavOnly },
+                        label = { Text("★收藏", fontSize = 11.sp) }
+                    )
+                }
+
+                // Album Bucket Chips & Tools
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    buckets.forEach { b ->
+                        FilterChip(
+                            selected = galleryBucket == b,
+                            onClick = { galleryBucket = b },
+                            label = { Text(b, fontSize = 11.sp) }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ViewerSortField.entries.forEach { sf ->
+                        FilterChip(
+                            selected = gallerySort == sf,
+                            onClick = {
+                                if (gallerySort == sf) galleryAsc = !galleryAsc else gallerySort = sf
+                            },
+                            label = { Text("${sf.label}${if (gallerySort == sf) (if (galleryAsc) "↑" else "↓") else ""}", fontSize = 11.sp) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            activeSheet = MobileViewerSheet.DUPLICATES
+                            dupScanning = true
+                            scope.launch {
+                                dupClusters = withContext(Dispatchers.IO) {
+                                    AndroidPhotoViewerBridge.scanAlbumDuplicates(appContext, filteredAlbum)
+                                }
+                                dupScanning = false
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("相似去重", fontSize = 11.sp) }
+                    Button(
+                        onClick = {
+                            if (selectedUris.isEmpty()) {
+                                selectedUris = filteredAlbum.take(9).map { it.uriString }.toSet()
+                            }
+                            activeSheet = MobileViewerSheet.BATCH_TOOLKIT
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) { Text("批量/拼图/合GIF(${selectedUris.size})", fontSize = 11.sp) }
+                    if (selectedUris.size == 2) {
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val files = withContext(Dispatchers.IO) {
+                                        selectedUris.mapNotNull { u ->
+                                            val b = StudioBitmapEngine.loadBitmapFromUri(appContext, Uri.parse(u), 1600) ?: return@mapNotNull null
+                                            val f = studioRepo.writeBitmapFile(b, "cmp")
+                                            b.recycle()
+                                            f
+                                        }
+                                    }
+                                    if (files.size == 2) onOpenSplitCompare(files)
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) { Text("双图对比", fontSize = 11.sp) }
+                    }
+                }
+
+                if (filteredAlbum.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("未扫描到相册照片", color = Color(0xFFCBD5E1), fontSize = 14.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = {
+                                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        Manifest.permission.READ_MEDIA_IMAGES
+                                    } else {
+                                        Manifest.permission.READ_EXTERNAL_STORAGE
+                                    }
+                                    imagePermLauncher.launch(perm)
+                                }) { Text("授权扫描本机相册") }
+                                OutlinedButton(onClick = { openDocPicker.launch(arrayOf("image/*", "application/pdf")) }) {
+                                    Text("手动打开文件")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(filteredAlbum, key = { it.uriString }) { item ->
+                            val isSel = item.uriString in selectedUris
+                            val isFav = item.uriString in favoriteUris
+                            var thumb by remember(item.uriString) { mutableStateOf(thumbCache[item.uriString]) }
+                            LaunchedEffect(item.uriString) {
+                                if (thumb == null) {
+                                    val decoded = withContext(Dispatchers.IO) {
+                                        StudioBitmapEngine.loadBitmapFromUri(appContext, Uri.parse(item.uriString), 280)
+                                    }
+                                    if (decoded != null) {
+                                        thumbCache[item.uriString] = decoded
+                                        thumb = decoded
+                                    }
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF141A26))
+                                    .border(
+                                        width = if (isSel) 2.dp else 1.dp,
+                                        color = if (isSel) Color(0xFF38BDF8) else Color(0xFF222D40),
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable { openAlbumItem(item) }
+                            ) {
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb!!.asImageBitmap(),
+                                        contentDescription = item.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                // Top-left multi-select badge
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(4.dp)
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isSel) Color(0xFF2563EB) else Color(0x880B0E14))
+                                        .clickable {
+                                            selectedUris = if (isSel) selectedUris - item.uriString else selectedUris + item.uriString
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(if (isSel) "✓" else "+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                                // Top-right star
+                                Icon(
+                                    imageVector = if (isFav) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                    contentDescription = "收藏",
+                                    tint = if (isFav) Color(0xFFFBBF24) else Color(0xAAFFFFFF),
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(20.dp)
+                                        .clickable { toggleFavorite(item.uriString) }
+                                )
+                                Surface(
+                                    color = Color(0xB3080C13),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "${item.formatLabel} · ${item.displayName}",
+                                        color = Color(0xFFE2E8F0),
+                                        fontSize = 9.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Single-Photo / PDF / GIF High-Speed Viewer Stage
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(backdrop.bgHex))
+                    .clipToBounds()
+                    .onSizeChanged { stageSize = it }
+                    .pointerInput(displayedBitmap, eyedropperMode) {
+                        if (eyedropperMode && displayedBitmap != null) {
+                            detectTapGestures { pos ->
+                                val nx = (pos.x / max(1, stageSize.width)).coerceIn(0f, 1f)
+                                val ny = (pos.y / max(1, stageSize.height)).coerceIn(0f, 1f)
+                                val info = StudioBitmapEngine.samplePixelColor(displayedBitmap, nx, ny)
+                                pickedColorText = "${info.hex} · ${info.rgb}"
+                                onCopyText("像素颜色 HEX", info.hex)
+                            }
+                        } else {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (zoomScale > 1.15f) {
+                                        zoomScale = 1f; offsetX = 0f; offsetY = 0f
+                                    } else {
+                                        zoomScale = 2.6f
+                                    }
+                                },
+                                onTap = {
+                                    fullscreenChromeHidden = !fullscreenChromeHidden
+                                }
+                            )
+                        }
+                    }
+                    .pointerInput(displayedBitmap, eyedropperMode) {
+                        if (!eyedropperMode) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (zoomScale * zoom).coerceIn(1f, 12f)
+                                zoomScale = nextScale
+                                if (nextScale <= 1.02f) {
+                                    offsetX = 0f; offsetY = 0f
+                                } else {
+                                    val maxX = stageSize.width * (nextScale - 1f) * 0.55f
+                                    val maxY = stageSize.height * (nextScale - 1f) * 0.55f
+                                    offsetX = (offsetX + pan.x).coerceIn(-maxX, maxX)
+                                    offsetY = (offsetY + pan.y).coerceIn(-maxY, maxY)
+                                }
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                // Checkerboard backdrop for transparent PNGs
+                if (backdrop == ViewerBackdropMode.CHECKER) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val cell = 24f
+                        var row = 0
+                        var y = 0f
+                        while (y < size.height) {
+                            var col = 0
+                            var x = 0f
+                            while (x < size.width) {
+                                val light = (row + col) % 2 == 0
+                                drawRect(
+                                    color = if (light) Color(0xFFCBD5E1) else Color(0xFF94A3B8),
+                                    topLeft = Offset(x, y),
+                                    size = Size(cell, cell)
+                                )
+                                x += cell; col++
+                            }
+                            y += cell; row++
+                        }
+                    }
+                }
+
+                when {
+                    loading -> {
+                        Text("正在高速解码画面…", color = Color(0xFF94A3B8), fontSize = 13.sp)
+                    }
+                    displayedBitmap != null -> {
+                        Image(
+                            bitmap = displayedBitmap.asImageBitmap(),
+                            contentDescription = activeItem?.displayName ?: "照片",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = zoomScale * if (flipH) -1f else 1f,
+                                    scaleY = zoomScale,
+                                    translationX = offsetX,
+                                    translationY = offsetY,
+                                    rotationZ = rotationDeg.toFloat()
+                                )
+                        )
+
+                        // Eagle-Eye Minimap when zoomed in
+                        val minimap = PhotoViewerAlgorithms.computeMinimapViewport(
+                            zoomScale, offsetX, offsetY, stageSize.width.toFloat(), stageSize.height.toFloat()
+                        )
+                        if (minimap.visible && !fullscreenChromeHidden) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(12.dp)
+                                    .size(96.dp, 72.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xCC0B0E14))
+                                    .border(1.dp, Color(0xFF475569), RoundedCornerShape(8.dp))
+                            ) {
+                                Image(
+                                    bitmap = displayedBitmap.asImageBitmap(),
+                                    contentDescription = "鹰眼导航图",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawRect(
+                                        color = Color(0xFF38BDF8),
+                                        topLeft = Offset(minimap.x * size.width, minimap.y * size.height),
+                                        size = Size(minimap.w * size.width, minimap.h * size.height),
+                                        style = Stroke(width = 2.5f)
+                                    )
+                                }
+                                Text(
+                                    text = "${(zoomScale * 100).toInt()}%",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .background(Color(0xAA000000))
+                                        .padding(horizontal = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(24.dp)
+                        ) {
+                            Text("瞬贴极速看图", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "支持全格式图片、动图逐帧播放与拆解、PDF 多页阅读、智能抠图证件照、消除笔去水印、相似图清理、创意宫格拼图与一页多张打印",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 12.sp
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(onClick = { openDocPicker.launch(arrayOf("image/*", "application/pdf")) }) {
+                                    Text("打开图片 / PDF")
+                                }
+                                OutlinedButton(onClick = {
+                                    subMode = MobileViewerSubMode.GALLERY
+                                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        Manifest.permission.READ_MEDIA_IMAGES
+                                    } else {
+                                        Manifest.permission.READ_EXTERNAL_STORAGE
+                                    }
+                                    if (ContextCompat.checkSelfPermission(appContext, perm) == PackageManager.PERMISSION_GRANTED) {
+                                        scanDeviceAlbumNow()
+                                    } else {
+                                        imagePermLauncher.launch(perm)
+                                    }
+                                }) {
+                                    Text("浏览本机相册")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Eyedropper live color badge
+                if (eyedropperMode) {
+                    Surface(
+                        color = Color(0xDD0F172A),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                    ) {
+                        Text(
+                            text = if (pickedColorText.isBlank()) "点击画面任意像素立即取色并复制 HEX" else "已复制：$pickedColorText",
+                            color = Color(0xFFBAE6FD),
+                            fontSize = 11.5.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                // GIF Playback & Frame Stepper Pill
+                val activeGif = gifSeq
+                if (activeGif != null && !fullscreenChromeHidden) {
+                    Surface(
+                        color = Color(0xDD0F172A),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF334155)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            TextButton(onClick = { gifPlaying = !gifPlaying }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                                Text(if (gifPlaying) "暂停" else "播放", fontSize = 11.sp)
+                            }
+                            TextButton(onClick = {
+                                gifPlaying = false
+                                gifFrameIdx = (gifFrameIdx - 1 + activeGif.frames.size) % activeGif.frames.size
+                            }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("上一帧", fontSize = 11.sp) }
+                            Text("${gifFrameIdx + 1}/${activeGif.frames.size}", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            TextButton(onClick = {
+                                gifPlaying = false
+                                gifFrameIdx = (gifFrameIdx + 1) % activeGif.frames.size
+                            }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("下一帧", fontSize = 11.sp) }
+                            TextButton(onClick = {
+                                gifSpeed = when {
+                                    gifSpeed < 0.8f -> 1f
+                                    gifSpeed < 1.3f -> 1.5f
+                                    gifSpeed < 1.8f -> 2f
+                                    else -> 0.5f
+                                }
+                            }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("${gifSpeed}x", fontSize = 11.sp) }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    val frame = activeGif.frames[gifFrameIdx]
+                                    val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(frame, ExportImageFormat.PNG) }
+                                    val res = withContext(Dispatchers.IO) {
+                                        StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_GIF_F${gifFrameIdx + 1}_${System.currentTimeMillis() / 1000}.png", "image/png")
+                                    }
+                                    onNotify(if (res.isSuccess) "已保存当前帧至相册" else "保存帧失败")
+                                }
+                            }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("存帧", fontSize = 11.sp) }
+                        }
+                    }
+                }
+
+                // Multi-Page PDF Stepper Pill
+                if (pdfPageCount > 0 && !fullscreenChromeHidden) {
+                    Surface(
+                        color = Color(0xDD0F172A),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, Color(0xFF334155)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TextButton(onClick = { jumpPdfPage(pdfPageIdx - 1) }, enabled = pdfPageIdx > 0) { Text("上一页", fontSize = 11.sp) }
+                            Text("PDF ${pdfPageIdx + 1} / $pdfPageCount", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            TextButton(onClick = { jumpPdfPage(pdfPageIdx + 1) }, enabled = pdfPageIdx < pdfPageCount - 1) { Text("下一页", fontSize = 11.sp) }
+                            TextButton(onClick = {
+                                val bmp = displayedBitmap ?: return@TextButton
+                                scope.launch {
+                                    val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.PNG) }
+                                    val res = withContext(Dispatchers.IO) {
+                                        StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_PDF_P${pdfPageIdx + 1}_${System.currentTimeMillis() / 1000}.png", "image/png")
+                                    }
+                                    onNotify(if (res.isSuccess) "已导出 PDF 当前页为高清 PNG" else "导出失败")
+                                }
+                            }) { Text("转存PNG", fontSize = 11.sp) }
+                        }
+                    }
+                }
+
+                // Slideshow indicator
+                if (slideshowActive) {
+                    Surface(
+                        color = Color(0xDD1E293B),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("幻灯片放映中 (${slideshowSec}s)", color = Color(0xFF34D399), fontSize = 11.5.sp)
+                            TextButton(onClick = { slideshowSec = if (slideshowSec >= 5) 2 else slideshowSec + 1 }) { Text("调速", fontSize = 11.sp) }
+                            TextButton(onClick = { slideshowActive = false }) { Text("停止", color = Color(0xFFF87171), fontSize = 11.sp) }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Thumbnail Filmstrip
+            if (!fullscreenChromeHidden && showFilmstrip && filteredAlbum.size > 1) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0F141E))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filteredAlbum.take(80), key = { it.uriString }) { item ->
+                        val isCur = item.uriString == activeItem?.uriString
+                        var thumb by remember(item.uriString) { mutableStateOf(thumbCache[item.uriString]) }
+                        LaunchedEffect(item.uriString) {
+                            if (thumb == null) {
+                                val decoded = withContext(Dispatchers.IO) {
+                                    StudioBitmapEngine.loadBitmapFromUri(appContext, Uri.parse(item.uriString), 160)
+                                }
+                                if (decoded != null) {
+                                    thumbCache[item.uriString] = decoded
+                                    thumb = decoded
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFF1E293B))
+                                .border(if (isCur) 2.dp else 1.dp, if (isCur) Color(0xFF60A5FA) else Color(0xFF334155), RoundedCornerShape(6.dp))
+                                .clickable { openAlbumItem(item) }
+                        ) {
+                            if (thumb != null) {
+                                Image(bitmap = thumb!!.asImageBitmap(), contentDescription = item.displayName, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Floating Action Dock (2345-complete capabilities)
+            if (!fullscreenChromeHidden && displayedBitmap != null) {
+                Surface(color = Color(0xFF141A26)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (filteredAlbum.size > 1) {
+                            ViewerDockChip("上一张") { stepSibling(-1) }
+                            ViewerDockChip("下一张") { stepSibling(1) }
+                        }
+                        ViewerDockChip("旋转") { rotationDeg = (rotationDeg + 90) % 360 }
+                        ViewerDockChip("镜像") { flipH = !flipH }
+                        ViewerDockChip("背景:${backdrop.label.take(2)}") {
+                            val list = ViewerBackdropMode.entries
+                            backdrop = list[(list.indexOf(backdrop) + 1) % list.size]
+                        }
+                        activeItem?.uriString?.let { u ->
+                            ViewerDockChip(if (u in favoriteUris) "★已藏" else "☆收藏", active = u in favoriteUris) { toggleFavorite(u) }
+                        }
+                        ViewerDockChip("抠图证件照") { activeSheet = MobileViewerSheet.CUTOUT_ID }
+                        ViewerDockChip("消除笔") { activeSheet = MobileViewerSheet.MAGIC_ERASER }
+                        ViewerDockChip("调色精修") {
+                            scope.launch {
+                                val f = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(displayedBitmap, "view_edit") }
+                                onOpenInProPhotoEditor(displayedBitmap, f.absolutePath)
+                            }
+                        }
+                        ViewerDockChip("标注重绘") {
+                            scope.launch {
+                                val f = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(displayedBitmap, "view_ann") }
+                                onOpenInAnnotateStudio(displayedBitmap, f.absolutePath)
+                            }
+                        }
+                        ViewerDockChip("批量/拼图/GIF") {
+                            if (selectedUris.isEmpty()) {
+                                selectedUris = (activeItem?.let { setOf(it.uriString) } ?: emptySet()) + filteredAlbum.take(6).map { it.uriString }
+                            }
+                            activeSheet = MobileViewerSheet.BATCH_TOOLKIT
+                        }
+                        ViewerDockChip("属性/EXIF") { activeSheet = MobileViewerSheet.INFO_EXIF }
+                        ViewerDockChip("取色", active = eyedropperMode) { eyedropperMode = !eyedropperMode }
+                        ViewerDockChip("幻灯片", active = slideshowActive) { slideshowActive = !slideshowActive }
+                        ViewerDockChip("识字OCR") { onOpenOcrTool(displayedBitmap) }
+                        ViewerDockChip("扫码") { onOpenQrTool(displayedBitmap) }
+                        ViewerDockChip("设壁纸") {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    AndroidPhotoViewerBridge.setPhoneWallpaper(appContext, displayedBitmap, WallpaperManager.FLAG_SYSTEM)
+                                }
+                                onNotify(if (res.isSuccess) "已设为手机桌面壁纸" else "设置壁纸失败：${res.exceptionOrNull()?.message}")
+                            }
+                        }
+                        ViewerDockChip("打印") { activeSheet = MobileViewerSheet.PRINT_SHEET }
+                        ViewerDockChip("分享") {
+                            scope.launch {
+                                val f = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(displayedBitmap, "share") }
+                                StudioBitmapEngine.shareFile(context, f, "image/png", "分享图片")
+                            }
+                        }
+                        ViewerDockChip(if (showFilmstrip) "藏胶片" else "显胶片") { showFilmstrip = !showFilmstrip }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== Modal Sheets ====================
+
+    when (activeSheet) {
+        MobileViewerSheet.INFO_EXIF -> {
+            val item = activeItem
+            AlertDialog(
+                onDismissRequest = { activeSheet = MobileViewerSheet.NONE },
+                title = { Text("图片属性 · EXIF · 色彩直方图", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (activeHistogram != null) {
+                            val h = activeHistogram!!
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(74.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF080C13))
+                            ) {
+                                val barW = size.width / 256f
+                                for (i in 0 until 256) {
+                                    val x = i * barW
+                                    val lH = (h.luma[i].toFloat() / h.maxCount) * size.height
+                                    val rH = (h.r[i].toFloat() / h.maxCount) * size.height
+                                    val gH = (h.g[i].toFloat() / h.maxCount) * size.height
+                                    val bH = (h.b[i].toFloat() / h.maxCount) * size.height
+                                    drawLine(Color(0x66FFFFFF), Offset(x, size.height), Offset(x, size.height - lH), strokeWidth = max(1f, barW))
+                                    drawLine(Color(0x66EF4444), Offset(x, size.height), Offset(x, size.height - rH), strokeWidth = max(1f, barW))
+                                    drawLine(Color(0x6622C55E), Offset(x, size.height), Offset(x, size.height - gH), strokeWidth = max(1f, barW))
+                                    drawLine(Color(0x663B82F6), Offset(x, size.height), Offset(x, size.height - bH), strokeWidth = max(1f, barW))
+                                }
+                            }
+                        }
+                        if (item != null) {
+                            val summary = PhotoViewerAlgorithms.formatExifSummary(item, activeExif)
+                            Text(summary, fontSize = 12.sp, color = Color(0xFFCBD5E1), fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val bmp = displayedBitmap ?: return@TextButton
+                        scope.launch {
+                            val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(bmp, ExportImageFormat.JPEG, 94) }
+                            val res = withContext(Dispatchers.IO) {
+                                StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_Clean_${System.currentTimeMillis() / 1000}.jpg", "image/jpeg")
+                            }
+                            onNotify(if (res.isSuccess) "已导出清除 EXIF 隐私的纯净照片" else "导出失败")
+                            activeSheet = MobileViewerSheet.NONE
+                        }
+                    }) { Text("无EXIF隐私另存") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("关闭") }
+                }
+            )
+        }
+
+        MobileViewerSheet.CUTOUT_ID -> {
+            val baseBmp = displayedBitmap
+            if (baseBmp != null) {
+                MobileCutoutIdPhotoDialog(
+                    sourceBitmap = baseBmp,
+                    onApplyPreview = { updated ->
+                        activeBitmap = updated
+                        activeSheet = MobileViewerSheet.NONE
+                        onNotify("已应用智能抠图 / 证件照换底")
+                    },
+                    onSaveToGallery = { updated, isTransparent ->
+                        scope.launch {
+                            val fmt = if (isTransparent) ExportImageFormat.PNG else ExportImageFormat.JPEG
+                            val bytes = withContext(Dispatchers.IO) { StudioBitmapEngine.encodeBitmapBytes(updated, fmt, 95) }
+                            val res = withContext(Dispatchers.IO) {
+                                StudioBitmapEngine.saveImageToGallery(appContext, bytes, "PinShot_IDPhoto_${System.currentTimeMillis() / 1000}.${fmt.ext}", fmt.mime)
+                            }
+                            onNotify(if (res.isSuccess) "证件照/抠图成品已保存到系统相册" else "保存失败")
+                            activeSheet = MobileViewerSheet.NONE
+                        }
+                    },
+                    onDismiss = { activeSheet = MobileViewerSheet.NONE }
+                )
+            }
+        }
+
+        MobileViewerSheet.MAGIC_ERASER -> {
+            val baseBmp = displayedBitmap
+            if (baseBmp != null) {
+                MobileMagicEraserDialog(
+                    sourceBitmap = baseBmp,
+                    onDone = { healed ->
+                        activeBitmap = healed
+                        activeSheet = MobileViewerSheet.NONE
+                        onNotify("消除笔处理完成，可点「分享」或进入「调色精修」导出保存")
+                    },
+                    onDismiss = { activeSheet = MobileViewerSheet.NONE }
+                )
+            }
+        }
+
+        MobileViewerSheet.BATCH_TOOLKIT -> {
+            val targets = remember(selectedUris, filteredAlbum, activeItem) {
+                val chosen = filteredAlbum.filter { it.uriString in selectedUris }
+                if (chosen.isNotEmpty()) chosen else listOfNotNull(activeItem)
+            }
+            MobileBatchToolkitDialog(
+                items = targets,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE },
+                onCompleted = { msg ->
+                    activeSheet = MobileViewerSheet.NONE
+                    onNotify(msg)
+                    scanDeviceAlbumNow()
+                }
+            )
+        }
+
+        MobileViewerSheet.DUPLICATES -> {
+            AlertDialog(
+                onDismissRequest = { activeSheet = MobileViewerSheet.NONE },
+                title = { Text("相似与重复照片扫描", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when {
+                            dupScanning -> Text("正在离线比对相册 SHA-256 与视觉感知指纹…", fontSize = 12.sp)
+                            dupClusters.isEmpty() -> Text("当前相册非常整洁，未发现重复或高度相似照片。", fontSize = 12.sp)
+                            else -> {
+                                dupClusters.forEachIndexed { idx, cl ->
+                                    Surface(
+                                        color = Color(0xFF141A26),
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF222D40))
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Text(
+                                                "第 ${idx + 1} 组 · ${if (cl.exactMatch) "完全相同" else "相似度 ${cl.similarityPct}%"} (${cl.items.size} 张)",
+                                                color = Color(0xFF60A5FA),
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            cl.items.forEachIndexed { pos, it ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable {
+                                                            filteredAlbum.find { a -> a.uriString == it.uriString }?.let { found ->
+                                                                openAlbumItem(found)
+                                                                activeSheet = MobileViewerSheet.NONE
+                                                            }
+                                                        },
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(
+                                                        "${if (pos == 0) "[推荐保留] " else ""}${it.displayName}",
+                                                        fontSize = 11.sp,
+                                                        color = if (pos == 0) Color(0xFF34D399) else Color(0xFFCBD5E1),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        "${it.width}×${it.height}",
+                                                        fontSize = 10.5.sp,
+                                                        color = Color(0xFF94A3B8),
+                                                        fontFamily = FontFamily.Monospace
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("完成") } }
+            )
+        }
+
+        MobileViewerSheet.PRINT_SHEET -> {
+            var perPage by remember { mutableIntStateOf(1) }
+            AlertDialog(
+                onDismissRequest = { activeSheet = MobileViewerSheet.NONE },
+                title = { Text("照片与电子发票排版打印", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("支持整页高清大图，或一页 2 / 4 / 9 张拼版打印电子发票与证件照。", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(1 to "每页1张", 2 to "每页2张(发票)", 4 to "每页4张(2×2)", 9 to "每页9张(3×3)").forEach { (n, lbl) ->
+                                FilterChip(selected = perPage == n, onClick = { perPage = n }, label = { Text(lbl, fontSize = 11.5.sp) })
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val bmp = displayedBitmap ?: return@Button
+                        val list = if (perPage == 1) listOf(bmp) else List(perPage) { bmp }
+                        AndroidPhotoViewerBridge.printBitmapsMultiUp(context, list, perPage)
+                            .onFailure { onNotify("打印失败：${it.message}") }
+                        activeSheet = MobileViewerSheet.NONE
+                    }) { Text("调用系统打印") }
+                },
+                dismissButton = { TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("取消") } }
+            )
+        }
+
+        MobileViewerSheet.NONE -> Unit
+    }
+}
+
+@Composable
+private fun ViewerDockChip(label: String, active: Boolean = false, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) Color(0xFF2563EB).copy(alpha = 0.28f) else Color(0xFF1B2436),
+        border = BorderStroke(1.dp, if (active) Color(0xFF60A5FA) else Color(0xFF33435E)),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = if (active) Color.White else Color(0xFFE2E8F0),
+            fontSize = 11.5.sp,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MobileCutoutIdPhotoDialog(
+    sourceBitmap: Bitmap,
+    onApplyPreview: (Bitmap) -> Unit,
+    onSaveToGallery: (Bitmap, Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var tolerance by remember { mutableFloatStateOf(42f) }
+    var feather by remember { mutableFloatStateOf(18f) }
+    var backdrop by remember { mutableStateOf(CutoutBackdropPreset.ID_BLUE) }
+    var selectedIdPreset by remember { mutableStateOf<IdPhotoPreset?>(null) }
+    var previewBmp by remember { mutableStateOf(sourceBitmap) }
+    var processing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(tolerance, feather, backdrop, selectedIdPreset) {
+        processing = true
+        val res = withContext(Dispatchers.Default) {
+            AndroidPhotoViewerBridge.applyCutoutToBitmap(
+                source = sourceBitmap,
+                tolerance = tolerance.toInt(),
+                feather = feather.toInt(),
+                backdrop = backdrop,
+                idPreset = selectedIdPreset
+            )
+        }
+        previewBmp = res
+        processing = false
+    }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B0E14)) {
+            Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("智能抠图与证件照换底", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    TextButton(onClick = onDismiss) { Text("关闭") }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF141A26)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(bitmap = previewBmp.asImageBitmap(), contentDescription = "抠图预览", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                    if (processing) {
+                        Text("实时处理中…", color = Color(0xFF60A5FA), modifier = Modifier.align(Alignment.TopEnd).padding(8.dp), fontSize = 11.sp)
+                    }
+                }
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("替换底色", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        CutoutBackdropPreset.entries.forEach { bg ->
+                            FilterChip(selected = backdrop == bg, onClick = { backdrop = bg }, label = { Text(bg.label, fontSize = 11.sp) })
+                        }
+                    }
+                    Text("标准证件照尺寸（可选）", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        FilterChip(selected = selectedIdPreset == null, onClick = { selectedIdPreset = null }, label = { Text("原图比例", fontSize = 11.sp) })
+                        IdPhotoPreset.entries.forEach { p ->
+                            FilterChip(selected = selectedIdPreset == p, onClick = { selectedIdPreset = p }, label = { Text("${p.label}(${p.widthPx}×${p.heightPx})", fontSize = 10.5.sp) })
+                        }
+                    }
+                    Text("背景容差：${tolerance.toInt()}   边缘羽化：${feather.toInt()}", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                    Slider(value = tolerance, onValueChange = { tolerance = it }, valueRange = 8f..130f)
+                    Slider(value = feather, onValueChange = { feather = it }, valueRange = 0f..50f)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { onApplyPreview(previewBmp) }, modifier = Modifier.weight(1f)) { Text("应用到画布") }
+                        Button(onClick = { onSaveToGallery(previewBmp, backdrop == CutoutBackdropPreset.TRANSPARENT) }, modifier = Modifier.weight(1f)) {
+                            Text("保存至相册")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MobileMagicEraserDialog(
+    sourceBitmap: Bitmap,
+    onDone: (Bitmap) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var working by remember { mutableStateOf(sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)) }
+    var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragEnd by remember { mutableStateOf<Offset?>(null) }
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B0E14)) {
+            Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column {
+                        Text("魔法消除笔 · 去水印 / 去杂物", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("在画面上拖动框选水印或杂物区域，松手即智能融边消除", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                    }
+                    TextButton(onClick = onDismiss) { Text("取消") }
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF141A26))
+                        .onSizeChanged { stageSize = it }
+                        .pointerInput(working) {
+                            detectDragGestures(
+                                onDragStart = { pos -> dragStart = pos; dragEnd = pos },
+                                onDrag = { change, _ -> change.consume(); dragEnd = change.position },
+                                onDragEnd = {
+                                    val s = dragStart; val e = dragEnd
+                                    dragStart = null; dragEnd = null
+                                    if (s != null && e != null && stageSize.width > 1 && stageSize.height > 1) {
+                                        scope.launch {
+                                            val healed = withContext(Dispatchers.Default) {
+                                                AndroidPhotoViewerBridge.applyMagicEraserToBitmap(
+                                                    working,
+                                                    s.x / stageSize.width,
+                                                    s.y / stageSize.height,
+                                                    e.x / stageSize.width,
+                                                    e.y / stageSize.height
+                                                )
+                                            }
+                                            working = healed
+                                        }
+                                    }
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(bitmap = working.asImageBitmap(), contentDescription = "消除笔画布", contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
+                    if (dragStart != null && dragEnd != null) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val l = min(dragStart!!.x, dragEnd!!.x)
+                            val t = min(dragStart!!.y, dragEnd!!.y)
+                            val r = max(dragStart!!.x, dragEnd!!.x)
+                            val b = max(dragStart!!.y, dragEnd!!.y)
+                            drawRect(Color(0x44EF4444), topLeft = Offset(l, t), size = Size(r - l, b - t))
+                            drawRect(Color(0xFFEF4444), topLeft = Offset(l, t), size = Size(r - l, b - t), style = Stroke(2.5f))
+                        }
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { working = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false) }, modifier = Modifier.weight(1f)) {
+                        Text("还原原图")
+                    }
+                    Button(onClick = { onDone(working) }, modifier = Modifier.weight(1f)) {
+                        Text("完成消除")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MobileBatchToolkitDialog(
+    items: List<PhotoViewerAlbumItem>,
+    onDismiss: () -> Unit,
+    onCompleted: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext }
+    val scope = rememberCoroutineScope()
+
+    var mode by remember { mutableStateOf(AndroidBatchMode.CONVERT_COMPRESS) }
+    var format by remember { mutableStateOf(ExportImageFormat.JPEG) }
+    var targetMaxKb by remember { mutableIntStateOf(0) }
+    var quality by remember { mutableFloatStateOf(90f) }
+    var renameEnabled by remember { mutableStateOf(false) }
+    var renamePrefix by remember { mutableStateOf("PinShot") }
+    var watermarkText by remember { mutableStateOf("") }
+    var watermarkTiled by remember { mutableStateOf(false) }
+    var collageTemplate by remember { mutableStateOf(CollageTemplateId.GRID_2X2) }
+    var gifFps by remember { mutableIntStateOf(3) }
+    var running by remember { mutableStateOf(false) }
+
+    Dialog(onDismissRequest = { if (!running) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B0E14)) {
+            Column(modifier = Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("批量图片工具箱（已选 ${items.size} 张）", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    TextButton(onClick = onDismiss, enabled = !running) { Text("关闭") }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        AndroidBatchMode.entries.forEach { m ->
+                            FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.label, fontSize = 11.sp) })
+                        }
+                    }
+
+                    if (mode == AndroidBatchMode.COLLAGE_GRID) {
+                        Text("选择宫格拼图模板", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CollageTemplateId.entries.forEach { tpl ->
+                                FilterChip(selected = collageTemplate == tpl, onClick = { collageTemplate = tpl }, label = { Text(tpl.label, fontSize = 11.sp) })
+                            }
+                        }
+                    }
+
+                    if (mode == AndroidBatchMode.MAKE_GIF) {
+                        Text("GIF 帧率：$gifFps 帧/秒", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                        Slider(value = gifFps.toFloat(), onValueChange = { gifFps = it.toInt() }, valueRange = 1f..12f)
+                    }
+
+                    if (mode != AndroidBatchMode.MERGE_PDF && mode != AndroidBatchMode.MAKE_GIF) {
+                        Text("输出格式与压缩上限（自动清除 EXIF）", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ExportImageFormat.entries.forEach { f ->
+                                FilterChip(selected = format == f, onClick = { format = f }, label = { Text(f.ext.uppercase(), fontSize = 11.sp) })
+                            }
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0 to "体积不限", 100 to "≤100KB", 200 to "≤200KB", 500 to "≤500KB", 1024 to "≤1MB").forEach { (kb, lbl) ->
+                                FilterChip(selected = targetMaxKb == kb, onClick = { targetMaxKb = kb }, label = { Text(lbl, fontSize = 11.sp) })
+                            }
+                        }
+                        Text("导出画质：${quality.toInt()}%", color = Color(0xFFCBD5E1), fontSize = 11.5.sp)
+                        Slider(value = quality, onValueChange = { quality = it }, valueRange = 50f..100f)
+                    }
+
+                    if (mode == AndroidBatchMode.CONVERT_COMPRESS || mode == AndroidBatchMode.COLLAGE_GRID) {
+                        OutlinedTextField(
+                            value = watermarkText,
+                            onValueChange = { watermarkText = it },
+                            label = { Text("批量水印文字（留空则不加水印）", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (watermarkText.isNotBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Switch(checked = watermarkTiled, onCheckedChange = { watermarkTiled = it })
+                                Text("全图斜向防伪平铺水印", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Switch(checked = renameEnabled, onCheckedChange = { renameEnabled = it })
+                        Text("统一命名前缀", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                    }
+                    if (renameEnabled) {
+                        OutlinedTextField(
+                            value = renamePrefix,
+                            onValueChange = { renamePrefix = it },
+                            label = { Text("输出文件名前缀", fontSize = 12.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Button(
+                    enabled = !running && items.isNotEmpty(),
+                    onClick = {
+                        running = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidPhotoViewerBridge.runBatchProcess(
+                                    context = appContext,
+                                    uris = items.map { Uri.parse(it.uriString) },
+                                    names = items.map { it.displayName },
+                                    mode = mode,
+                                    format = format,
+                                    quality = quality.toInt(),
+                                    targetMaxKb = targetMaxKb,
+                                    renameEnabled = renameEnabled,
+                                    renamePrefix = renamePrefix,
+                                    watermarkText = watermarkText,
+                                    watermarkTiled = watermarkTiled,
+                                    collageTemplate = collageTemplate,
+                                    gifFps = gifFps
+                                )
+                            }
+                            running = false
+                            onCompleted(res.summaryMessage)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (running) "正在高速批量处理…" else "开始执行批量处理 (${items.size} 张)")
+                }
+            }
+        }
+    }
+}

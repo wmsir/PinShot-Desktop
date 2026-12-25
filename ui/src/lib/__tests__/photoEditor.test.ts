@@ -45,7 +45,7 @@ describe('photoEditor non-destructive photo editing engine', () => {
     state.transform.resizeHeight = 1440;
     expect(computeCroppedOutputDims(4000, 3000, state.transform).width).toBe(1080);
     expect(CROP_ASPECT_OPTIONS.length).toBeGreaterThanOrEqual(9);
-    expect(PHOTO_FILTER_PRESETS.length).toBe(12);
+    expect(PHOTO_FILTER_PRESETS.length).toBe(14);
   });
 
   it('builds GPU filter strings and applies pixel-level temperature, shadows, vignette, and sharpen', () => {

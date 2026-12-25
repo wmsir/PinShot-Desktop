@@ -11,6 +11,7 @@ pub mod media_catalog;
 pub mod media_sources;
 pub mod ocr_text;
 pub mod pdf_export;
+pub mod photo_studio_algo;
 pub mod pii_redact;
 pub mod pin_transform;
 pub mod pinyin_initials;
@@ -59,6 +60,11 @@ pub use ocr_text::{clean_cjk_ocr_spaces, score_ocr_blocks_quality};
 pub use pdf_export::{
     build_pdf_from_jpegs, compute_pdf_page_geometry, encode_rgba_frames_to_pdf, PdfExportOptions,
     PdfPageGeometry, PdfPageInput, PdfPageSizeMode, A4_HEIGHT_PT, A4_WIDTH_PT, MAX_PDF_PAGES,
+};
+pub use photo_studio_algo::{
+    apply_smart_cutout_rgba, compose_collage_grid_rgba, compute_rgba_dhash, dhash_hamming_distance,
+    parse_hex_color_rgb, stamp_rgba_text_watermark, CollageGridOptions, CollageTemplateId,
+    SmartCutoutOptions,
 };
 pub use pii_redact::{detect_pii_in_ocr_blocks, is_valid_cn_id_card, is_valid_luhn_card};
 pub use pin_transform::{

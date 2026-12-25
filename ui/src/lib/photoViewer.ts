@@ -442,3 +442,132 @@ export function previewBatchRename(
     return { before: name, after: `${afterStem}.${ext}` };
   });
 }
+
+// ============================================================================
+// Multi-Tab Photo Viewer State, Favorites, Collage Templates & Multi-Up Print
+// ============================================================================
+
+export interface PhotoViewerTab {
+  id: string;
+  path: string | null;
+  frameId: string;
+  title: string;
+  formatLabel: string;
+  thumbToken: string;
+  documentKind: 'image' | 'pdf' | 'ofd';
+}
+
+export function upsertViewerTab(
+  tabs: readonly PhotoViewerTab[],
+  session: PhotoEditorSession,
+  maxTabs = 16
+): { tabs: PhotoViewerTab[]; activeTabId: string } {
+  const key = session.sourcePath ? `path:${session.sourcePath}` : `sess:${session.sessionId}`;
+  const docKind = session.documentKind ?? 'image';
+  const entry: PhotoViewerTab = {
+    id: key,
+    path: session.sourcePath,
+    frameId: session.frameId,
+    title: session.fileName,
+    formatLabel: session.formatLabel,
+    thumbToken: session.rawMediaToken ?? '',
+    documentKind: docKind,
+  };
+  const existingIdx = tabs.findIndex((t) => t.id === key);
+  if (existingIdx >= 0) {
+    const next = [...tabs];
+    next[existingIdx] = entry;
+    return { tabs: next, activeTabId: key };
+  }
+  const next = [...tabs, entry];
+  if (next.length > maxTabs) {
+    next.shift();
+  }
+  return { tabs: next, activeTabId: key };
+}
+
+export function removeViewerTab(
+  tabs: readonly PhotoViewerTab[],
+  closingId: string,
+  currentActiveId: string
+): { tabs: PhotoViewerTab[]; nextActiveTab: PhotoViewerTab | null } {
+  const idx = tabs.findIndex((t) => t.id === closingId);
+  if (idx < 0) {
+    return {
+      tabs: [...tabs],
+      nextActiveTab: tabs.find((t) => t.id === currentActiveId) ?? null,
+    };
+  }
+  const next = tabs.filter((t) => t.id !== closingId);
+  if (closingId !== currentActiveId) {
+    return {
+      tabs: next,
+      nextActiveTab: next.find((t) => t.id === currentActiveId) ?? null,
+    };
+  }
+  if (next.length === 0) {
+    return { tabs: [], nextActiveTab: null };
+  }
+  const fallbackIdx = Math.min(idx, next.length - 1);
+  return { tabs: next, nextActiveTab: next[fallbackIdx] };
+}
+
+const FAVORITES_STORAGE_KEY = 'pinshot.photoViewer.favorites.v1';
+
+export function loadPhotoFavorites(): string[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePhotoFavorites(paths: readonly string[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(paths.slice(0, 1000)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function toggleFavoritePath(paths: readonly string[], targetPath: string): string[] {
+  if (!targetPath) return [...paths];
+  return paths.includes(targetPath)
+    ? paths.filter((p) => p !== targetPath)
+    : [targetPath, ...paths];
+}
+
+export interface CollageTemplateSpec {
+  id: string;
+  label: string;
+  cells: number;
+  desc: string;
+}
+
+export const COLLAGE_TEMPLATE_OPTIONS: readonly CollageTemplateSpec[] = [
+  { id: 'grid_2_h', label: '2图左右', cells: 2, desc: '双图横排对照' },
+  { id: 'grid_2_v', label: '2图上下', cells: 2, desc: '双图竖排海报' },
+  { id: 'grid_3_cols', label: '3图三联', cells: 3, desc: '三栏全景画廊' },
+  { id: 'grid_1_plus_2', label: '1大+2小', cells: 3, desc: '主图精选排版' },
+  { id: 'grid_2x2', label: '4宫格', cells: 4, desc: '经典四宫格' },
+  { id: 'grid_3x2', label: '6宫格', cells: 6, desc: '旅行六图拼板' },
+  { id: 'grid_3x3', label: '9宫格', cells: 9, desc: '朋友圈九宫格' },
+];
+
+export type MultiUpPrintLayout = 1 | 2 | 4 | 9;
+
+export const PRINT_LAYOUT_OPTIONS: ReadonlyArray<{
+  perPage: MultiUpPrintLayout;
+  label: string;
+  desc: string;
+}> = [
+  { perPage: 1, label: '每页 1 张', desc: '整页高清大图打印' },
+  { perPage: 2, label: '每页 2 张', desc: '电子发票上下双拼' },
+  { perPage: 4, label: '每页 4 张', desc: '2×2 票据与照片拼版' },
+  { perPage: 9, label: '每页 9 张', desc: '3×3 缩略索引与证件照' },
+];

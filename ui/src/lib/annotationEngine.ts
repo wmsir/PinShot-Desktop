@@ -709,12 +709,104 @@ export function applySmartEraseToRgba(
   const fillG = gs.length > 0 ? gs[mid] : 255;
   const fillB = bs.length > 0 ? bs[mid] : 255;
 
-  for (let y = y0; y < y1; y++) {
-    let off = (y * width + x0) * 4;
-    for (let x = x0; x < x1; x++) {
-      rgba[off] = fillR;
-      rgba[off + 1] = fillG;
-      rgba[off + 2] = fillB;
+  // Directional boundary-interpolated + harmonic diffusion inpainting (Magic Eraser / Watermark Remover):
+  // Smoothly reconstructs sky/wall/gradient/textured backdrops from all 4 outer perimeter borders.
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  const hasTop = y0 > 0;
+  const hasBot = y1 < height;
+  const hasLeft = x0 > 0;
+  const hasRight = x1 < width;
+
+  if (rw <= 2 && rh <= 2) {
+    for (let y = y0; y < y1; y++) {
+      let off = (y * width + x0) * 4;
+      for (let x = x0; x < x1; x++) {
+        rgba[off] = fillR;
+        rgba[off + 1] = fillG;
+        rgba[off + 2] = fillB;
+        rgba[off + 3] = 255;
+        off += 4;
+      }
+    }
+    return [fillR, fillG, fillB];
+  }
+
+  // Pass 1: Distance-weighted 4-edge boundary interpolation (exact on solid backgrounds too!)
+  const buf = new Float32Array(rw * rh * 3);
+  for (let ly = 0; ly < rh; ly++) {
+    const py = y0 + ly;
+    const dTop = ly + 1;
+    const dBot = rh - ly;
+    const wTop = hasTop ? 1 / (dTop * dTop) : 0;
+    const wBot = hasBot ? 1 / (dBot * dBot) : 0;
+    const leftOff = (py * width + leftX) * 4;
+    const rightOff = (py * width + rightX) * 4;
+
+    for (let lx = 0; lx < rw; lx++) {
+      const px = x0 + lx;
+      const dLeft = lx + 1;
+      const dRight = rw - lx;
+      const wLeft = hasLeft ? 1 / (dLeft * dLeft) : 0;
+      const wRight = hasRight ? 1 / (dRight * dRight) : 0;
+      const wSum = wTop + wBot + wLeft + wRight;
+      const bIdx = (ly * rw + lx) * 3;
+      if (wSum <= 0) {
+        buf[bIdx] = fillR;
+        buf[bIdx + 1] = fillG;
+        buf[bIdx + 2] = fillB;
+      } else {
+        const topOff = (topY * width + px) * 4;
+        const botOff = (botY * width + px) * 4;
+        buf[bIdx] =
+          (rgba[topOff] * wTop +
+            rgba[botOff] * wBot +
+            rgba[leftOff] * wLeft +
+            rgba[rightOff] * wRight) /
+          wSum;
+        buf[bIdx + 1] =
+          (rgba[topOff + 1] * wTop +
+            rgba[botOff + 1] * wBot +
+            rgba[leftOff + 1] * wLeft +
+            rgba[rightOff + 1] * wRight) /
+          wSum;
+        buf[bIdx + 2] =
+          (rgba[topOff + 2] * wTop +
+            rgba[botOff + 2] * wBot +
+            rgba[leftOff + 2] * wLeft +
+            rgba[rightOff + 2] * wRight) /
+          wSum;
+      }
+    }
+  }
+
+  // Pass 2: 4-iteration harmonic Jacobi smoothing for seamless interior blending
+  if (rw >= 3 && rh >= 3 && rw * rh <= 260_000) {
+    const tmp = new Float32Array(buf.length);
+    for (let iter = 0; iter < 4; iter++) {
+      tmp.set(buf);
+      for (let ly = 1; ly < rh - 1; ly++) {
+        for (let lx = 1; lx < rw - 1; lx++) {
+          const i = (ly * rw + lx) * 3;
+          const up = ((ly - 1) * rw + lx) * 3;
+          const dn = ((ly + 1) * rw + lx) * 3;
+          const lt = (ly * rw + lx - 1) * 3;
+          const rt = (ly * rw + lx + 1) * 3;
+          buf[i] = (tmp[up] + tmp[dn] + tmp[lt] + tmp[rt]) * 0.25;
+          buf[i + 1] = (tmp[up + 1] + tmp[dn + 1] + tmp[lt + 1] + tmp[rt + 1]) * 0.25;
+          buf[i + 2] = (tmp[up + 2] + tmp[dn + 2] + tmp[lt + 2] + tmp[rt + 2]) * 0.25;
+        }
+      }
+    }
+  }
+
+  for (let ly = 0; ly < rh; ly++) {
+    let off = ((y0 + ly) * width + x0) * 4;
+    for (let lx = 0; lx < rw; lx++) {
+      const bIdx = (ly * rw + lx) * 3;
+      rgba[off] = Math.max(0, Math.min(255, Math.round(buf[bIdx])));
+      rgba[off + 1] = Math.max(0, Math.min(255, Math.round(buf[bIdx + 1])));
+      rgba[off + 2] = Math.max(0, Math.min(255, Math.round(buf[bIdx + 2])));
       rgba[off + 3] = 255;
       off += 4;
     }

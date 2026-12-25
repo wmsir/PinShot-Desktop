@@ -144,7 +144,55 @@ export const PHOTO_FILTER_PRESETS: readonly PhotoFilterPreset[] = [
     swatch: 'linear-gradient(135deg,#1e3a8a,#38bdf8)',
     adjustments: { exposure: 22, contrast: 12, shadows: 42, highlights: -16, sharpen: 16 },
   },
+  {
+    id: 'doc_scan',
+    name: '文档增白',
+    swatch: 'linear-gradient(135deg,#ffffff,#cbd5e1)',
+    adjustments: { exposure: 26, brightness: 18, contrast: 38, saturation: -80, shadows: 30, sharpen: 36 },
+  },
+  {
+    id: 'hdr_punch',
+    name: 'HDR 立体',
+    swatch: 'linear-gradient(135deg,#0ea5e9,#f59e0b)',
+    adjustments: { exposure: 4, contrast: 24, saturation: 20, highlights: -24, shadows: 32, sharpen: 26 },
+  },
 ];
+
+export type CutoutBackdropMode = 'transparent' | 'white' | 'id_blue' | 'id_red' | 'id_grad_blue' | 'custom';
+
+export interface PhotoCutoutStyle {
+  enabled: boolean;
+  tolerance: number; // 8..140
+  feather: number; // 0..60
+  backdropMode: CutoutBackdropMode;
+  customColor: string;
+}
+
+export interface IdPhotoSizePreset {
+  id: string;
+  label: string;
+  widthPx: number;
+  heightPx: number;
+  desc: string;
+}
+
+export const ID_PHOTO_SIZE_PRESETS: readonly IdPhotoSizePreset[] = [
+  { id: '1inch', label: '标准 1 寸', widthPx: 295, heightPx: 413, desc: '25×35mm · 简历/驾照' },
+  { id: 'small_1inch', label: '小 1 寸', widthPx: 260, heightPx: 378, desc: '22×32mm · 驾驶证/资格证' },
+  { id: '2inch', label: '标准 2 寸', widthPx: 413, heightPx: 579, desc: '35×49mm · 学历/报名' },
+  { id: 'small_2inch', label: '小 2 寸', widthPx: 413, heightPx: 531, desc: '35×45mm · 护照/签证' },
+  { id: 'visa_us', label: '美签 51×51', widthPx: 600, heightPx: 600, desc: '51×51mm · 正方形签证' },
+];
+
+export function createDefaultCutoutStyle(): PhotoCutoutStyle {
+  return {
+    enabled: false,
+    tolerance: 42,
+    feather: 18,
+    backdropMode: 'transparent',
+    customColor: '#438EDB',
+  };
+}
 
 export interface PhotoFramePreset {
   id: string;
@@ -193,6 +241,7 @@ export interface PhotoEditState {
   filterStrength: number; // 0..100
   transform: PhotoTransform;
   frame: PhotoFrameStyle;
+  cutout?: PhotoCutoutStyle;
   annotations: AnnotationItem[];
 }
 
@@ -243,6 +292,7 @@ export function createDefaultPhotoEditState(width: number = 1920, height: number
         fontSizePx: 18,
       },
     },
+    cutout: createDefaultCutoutStyle(),
     annotations: [],
   };
 }
@@ -260,6 +310,7 @@ export function clonePhotoEditState(state: PhotoEditState): PhotoEditState {
       ...state.frame,
       watermark: { ...state.frame.watermark },
     },
+    cutout: state.cutout ? { ...state.cutout } : createDefaultCutoutStyle(),
     annotations: state.annotations.map((a) => ({
       ...a,
       points: a.points.map((p) => ({ x: p.x, y: p.y })),
@@ -634,6 +685,148 @@ function acquireWorkCanvas(width: number, height: number): HTMLCanvasElement {
   return pooledWorkCanvas;
 }
 
+function parseHexRgbTuple(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return [67, 142, 219];
+}
+
+/**
+ * Interactive offline Smart Cutout & ID Photo Backdrop Replacement (border-seeded BFS flood fill
+ * with color-distance soft alpha feathering so interior subject regions stay intact).
+ */
+export function applySmartCutoutToRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  cutout: PhotoCutoutStyle
+): void {
+  if (!cutout.enabled || width < 2 || height < 2) return;
+  const total = width * height;
+  if (rgba.length < total * 4) return;
+
+  // Estimate dominant outer border background RGB
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let samples = 0;
+  const stepX = Math.max(1, Math.floor(width / 24));
+  const stepY = Math.max(1, Math.floor(height / 24));
+  for (let x = 0; x < width; x += stepX) {
+    const oTop = x * 4;
+    const oBot = ((height - 1) * width + x) * 4;
+    sumR += rgba[oTop] + rgba[oBot];
+    sumG += rgba[oTop + 1] + rgba[oBot + 1];
+    sumB += rgba[oTop + 2] + rgba[oBot + 2];
+    samples += 2;
+  }
+  for (let y = 0; y < height; y += stepY) {
+    const oL = y * width * 4;
+    const oR = (y * width + (width - 1)) * 4;
+    sumR += rgba[oL] + rgba[oR];
+    sumG += rgba[oL + 1] + rgba[oR + 1];
+    sumB += rgba[oL + 2] + rgba[oR + 2];
+    samples += 2;
+  }
+  const bgR = sumR / Math.max(1, samples);
+  const bgG = sumG / Math.max(1, samples);
+  const bgB = sumB / Math.max(1, samples);
+
+  const tol = Math.max(5, Math.min(160, cutout.tolerance));
+  const feather = Math.max(0, Math.min(80, cutout.feather));
+  const hardCut = tol + feather;
+  const hardCutSq = hardCut * hardCut;
+
+  const visited = new Uint8Array(total);
+  const keepAlpha = new Float32Array(total);
+  keepAlpha.fill(1.0);
+  const queue = new Int32Array(total);
+  let qHead = 0;
+  let qTail = 0;
+
+  const distSqAt = (idx: number): number => {
+    const o = idx * 4;
+    const dr = rgba[o] - bgR;
+    const dg = rgba[o + 1] - bgG;
+    const db = rgba[o + 2] - bgB;
+    return dr * dr + dg * dg + db * db;
+  };
+
+  const enqueue = (idx: number): void => {
+    if (visited[idx] === 0 && distSqAt(idx) <= hardCutSq) {
+      visited[idx] = 1;
+      queue[qTail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < width; x++) {
+    enqueue(x);
+    enqueue((height - 1) * width + x);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    enqueue(y * width);
+    enqueue(y * width + (width - 1));
+  }
+
+  const expandSq = (tol + feather * 0.65) * (tol + feather * 0.65);
+  while (qHead < qTail) {
+    const idx = queue[qHead++];
+    const dSq = distSqAt(idx);
+    const d = Math.sqrt(dSq);
+    if (d <= tol) {
+      keepAlpha[idx] = 0;
+    } else if (feather > 0.5 && d < hardCut) {
+      keepAlpha[idx] = Math.max(0, Math.min(1, (d - tol) / feather));
+    }
+    if (dSq <= expandSq) {
+      const x = idx % width;
+      const y = (idx - x) / width;
+      if (x > 0) enqueue(idx - 1);
+      if (x + 1 < width) enqueue(idx + 1);
+      if (y > 0) enqueue(idx - width);
+      if (y + 1 < height) enqueue(idx + width);
+    }
+  }
+
+  let solidBg: [number, number, number] | null = null;
+  const isGradBlue = cutout.backdropMode === 'id_grad_blue';
+  if (cutout.backdropMode === 'white') solidBg = [255, 255, 255];
+  else if (cutout.backdropMode === 'id_blue') solidBg = [67, 142, 219];
+  else if (cutout.backdropMode === 'id_red') solidBg = [217, 45, 32];
+  else if (cutout.backdropMode === 'custom') solidBg = parseHexRgbTuple(cutout.customColor);
+
+  for (let idx = 0; idx < total; idx++) {
+    const o = idx * 4;
+    const origA = rgba[o + 3] / 255;
+    const finalA = origA * keepAlpha[idx];
+    if (isGradBlue) {
+      const yNorm = Math.floor(idx / width) / Math.max(1, height - 1);
+      const br = 38 + yNorm * 46;
+      const bg = 114 + yNorm * 68;
+      const bb = 204 + yNorm * 38;
+      const inv = 1 - finalA;
+      rgba[o] = Math.round(rgba[o] * finalA + br * inv);
+      rgba[o + 1] = Math.round(rgba[o + 1] * finalA + bg * inv);
+      rgba[o + 2] = Math.round(rgba[o + 2] * finalA + bb * inv);
+      rgba[o + 3] = 255;
+    } else if (solidBg) {
+      const inv = 1 - finalA;
+      rgba[o] = Math.round(rgba[o] * finalA + solidBg[0] * inv);
+      rgba[o + 1] = Math.round(rgba[o + 1] * finalA + solidBg[1] * inv);
+      rgba[o + 2] = Math.round(rgba[o + 2] * finalA + solidBg[2] * inv);
+      rgba[o + 3] = 255;
+    } else {
+      rgba[o + 3] = Math.round(finalA * 255);
+    }
+  }
+}
+
 function buildGradedBaseCacheKey(
   srcW: number,
   srcH: number,
@@ -645,8 +838,12 @@ function buildGradedBaseCacheKey(
 ): string {
   const t = state.transform;
   const a = state.adjustments;
+  const cu = state.cutout;
+  const cuKey = cu?.enabled
+    ? `1:${cu.tolerance}:${cu.feather}:${cu.backdropMode}:${cu.customColor}`
+    : '0';
   const c = skipCrop ? 'full' : `${t.crop.x.toFixed(4)},${t.crop.y.toFixed(4)},${t.crop.w.toFixed(4)},${t.crop.h.toFixed(4)}`;
-  return `${srcW}x${srcH}|${photoW}x${photoH}|${showOriginal ? 1 : 0}|${t.rotate90}|${t.flipH ? 1 : 0}|${t.flipV ? 1 : 0}|${t.straightenDeg.toFixed(2)}|${c}|${state.filterId}|${state.filterStrength}|${a.exposure}|${a.contrast}|${a.highlights}|${a.shadows}|${a.saturation}|${a.temperature}|${a.tint}|${a.sharpen}|${a.vignette}`;
+  return `${srcW}x${srcH}|${photoW}x${photoH}|${showOriginal ? 1 : 0}|${t.rotate90}|${t.flipH ? 1 : 0}|${t.flipV ? 1 : 0}|${t.straightenDeg.toFixed(2)}|${c}|${state.filterId}|${state.filterStrength}|${a.exposure}|${a.contrast}|${a.highlights}|${a.shadows}|${a.saturation}|${a.temperature}|${a.tint}|${a.sharpen}|${a.vignette}|cu=${cuKey}`;
 }
 
 /**
@@ -793,18 +990,27 @@ export function renderPhotoToCanvas(
         wctx.restore();
         wctx.filter = 'none';
 
-        // Step 2: Pixel-level color grading (Temperature / Tint / Highlights / Shadows / Sharpen / Vignette)
-        if (!options.showOriginal && needsPixelGradingPass(state.adjustments, state.filterId, state.filterStrength)) {
+        // Step 2: Pixel-level color grading + optional Smart Cutout & ID backdrop replacement
+        const needGrade =
+          !options.showOriginal &&
+          needsPixelGradingPass(state.adjustments, state.filterId, state.filterStrength);
+        const needCutout = !options.showOriginal && Boolean(state.cutout?.enabled);
+        if (needGrade || needCutout) {
           try {
             const imgData = wctx.getImageData(0, 0, photoW, photoH);
-            applyPixelColorGrading(
-              imgData.data,
-              photoW,
-              photoH,
-              state.adjustments,
-              state.filterId,
-              state.filterStrength
-            );
+            if (needGrade) {
+              applyPixelColorGrading(
+                imgData.data,
+                photoW,
+                photoH,
+                state.adjustments,
+                state.filterId,
+                state.filterStrength
+              );
+            }
+            if (needCutout && state.cutout) {
+              applySmartCutoutToRgba(imgData.data, photoW, photoH, state.cutout);
+            }
             wctx.putImageData(imgData, 0, 0);
           } catch {
             // Ignore tainted canvas in headless environments

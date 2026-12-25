@@ -1,4 +1,6 @@
 <resources>
     <string name="app_name">瞬贴 PinShot</string>
-    <string name="app_tagline">全能影音 · 离线 AI 双语精听 · 云盘 NAS 海报墙</string>
+    <string name="app_tagline">极速看图 · 截图标注 · 全能影音 · 离线识字</string>
+    <string name="shortcut_viewer_short">极速看图</string>
+    <string name="shortcut_viewer_long">独立启动瞬贴极速看图</string>
 </resources>

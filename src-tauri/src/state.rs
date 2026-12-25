@@ -1198,6 +1198,7 @@ impl AppState {
             "svg" => "image/svg+xml",
             "bmp" => "image/bmp",
             "ico" => "image/x-icon",
+            "pdf" => "application/pdf",
             _ => return None,
         };
         let mut bytes = fs::read(&path).ok()?;

@@ -3,21 +3,28 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PhotoBatchModal from '../components/PhotoBatchModal.svelte';
+  import PhotoDuplicateModal from '../components/PhotoDuplicateModal.svelte';
   import PhotoGalleryGrid from '../components/PhotoGalleryGrid.svelte';
   import PhotoInfoDrawer from '../components/PhotoInfoDrawer.svelte';
+  import PhotoOfdCanvas from '../components/PhotoOfdCanvas.svelte';
   import {
     closePhotoEditor,
     copyEditedPhotoBinary,
     copyTextToClipboard,
+    createPhotoViewerShortcut,
     frameUrl,
     getActivePhotoEditorSession,
+    isPhotoViewerStandalone,
     isTauriRuntime,
     openLocalImageForAnnotation,
+    openMainDashboardFromViewer,
     openPhotoFolderInViewer,
     openPhotoInEditor,
     openSplitCompare,
     photoExportAnimationFrames,
     photoExtractAnimationFrame,
+    photoExtractIcoEntry,
+    photoExtractPdfImages,
     photoPrefetchSibling,
     photoRawUrl,
     photoRenameFile,
@@ -52,6 +59,7 @@
   } from '../lib/annotationEngine';
   import {
     CROP_ASPECT_OPTIONS,
+    ID_PHOTO_SIZE_PRESETS,
     PHOTO_FILTER_PRESETS,
     PHOTO_FRAME_PRESETS,
     PhotoHistoryStack,
@@ -59,30 +67,41 @@
     computeCroppedOutputDims,
     computeTransformedBaseDims,
     createDefaultAdjustments,
+    createDefaultCutoutStyle,
     createDefaultPhotoEditState,
     disposePhotoWorkCanvas,
     fitCropRectToAspect,
     renderPhotoToCanvas,
     type CropAspectPresetId,
+    type CutoutBackdropMode,
+    type IdPhotoSizePreset,
     type NormalizedCropRect,
     type PhotoAdjustments,
     type PhotoEditState,
     type PhotoRenderMetrics,
   } from '../lib/photoEditor';
   import {
+    PRINT_LAYOUT_OPTIONS,
     SLIDESHOW_INTERVAL_OPTIONS,
     VIEWER_BACKDROP_OPTIONS,
     clampPanOffset,
     clampViewerZoom,
     computeCursorAnchoredZoom,
     computeMinimapViewportRect,
+    loadPhotoFavorites,
     loadPhotoViewerPrefs,
     minimapNormToPan,
+    removeViewerTab,
     rgbToHex,
     rgbToHslText,
+    savePhotoFavorites,
     savePhotoViewerPrefs,
     sortAndFilterSiblings,
+    toggleFavoritePath,
+    upsertViewerTab,
+    type MultiUpPrintLayout,
     type PhotoViewerPrefs,
+    type PhotoViewerTab,
     type SlideshowTransitionId,
     type ViewerBackdropId,
     type ViewerSortField,
@@ -95,13 +114,14 @@
   } from '../lib/types';
 
   type WorkspaceMode = 'viewer' | 'editor' | 'gallery';
-  type InspectorTab = 'adjust' | 'crop' | 'annotate' | 'frame' | 'export';
+  type InspectorTab = 'adjust' | 'crop' | 'cutout' | 'annotate' | 'frame' | 'export';
   type CropDragKind = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
   const MODE_TABS: Array<{ id: InspectorTab; icon: IconName; label: string }> = [
     { id: 'adjust', icon: 'sliders', label: '调色滤镜' },
     { id: 'crop', icon: 'scissors', label: '裁剪变换' },
-    { id: 'annotate', icon: 'edit', label: '标注打码' },
+    { id: 'cutout', icon: 'user', label: '抠图证件' },
+    { id: 'annotate', icon: 'edit', label: '标注消除' },
     { id: 'frame', icon: 'sparkles', label: '画框水印' },
     { id: 'export', icon: 'save', label: '保存导出' },
   ];
@@ -142,7 +162,7 @@
     { id: 'spotlight', label: '聚光灯聚焦', short: '聚光' },
     { id: 'ruler', label: '像素测距标尺', short: '标尺' },
     { id: 'loupe', label: '局部放大镜', short: '放大镜' },
-    { id: 'eraser', label: '智能背景擦除', short: '擦除' },
+    { id: 'eraser', label: '魔法消除笔（去水印 / 去杂物）', short: '消除笔' },
   ];
 
   const EXPORT_FORMATS: Array<{
@@ -231,8 +251,13 @@
   let isFullscreen = $state(false);
 
   // Panels, overlays & modals
+  let standaloneMode = $state(false);
+  let openTabs = $state<PhotoViewerTab[]>([]);
+  let activeTabId = $state('');
+  let favoritePaths = $state<string[]>(loadPhotoFavorites());
   let showInfoDrawer = $state(false);
   let showBatchModal = $state(false);
+  let showDuplicateModal = $state(false);
   let batchInitialPaths = $state<string[]>([]);
   let showShortcutModal = $state(false);
   let showBackdropPopover = $state(false);
@@ -241,6 +266,18 @@
   let renameInputEl = $state<HTMLInputElement | null>(null);
   let trashArmed = $state(false);
   let trashArmTimer: ReturnType<typeof setTimeout> | null = null;
+  let icoLayerIndex = $state(0);
+  let printSheetOpen = $state(false);
+  let printLayout = $state<MultiUpPrintLayout>(1);
+  let printSheetPaths = $state<string[]>([]);
+  let pdfExtracting = $state(false);
+
+  const isDocumentSession = $derived(
+    session?.documentKind === 'pdf' || session?.documentKind === 'ofd'
+  );
+  const isCurrentFavorited = $derived(
+    Boolean(session?.sourcePath && favoritePaths.includes(session.sourcePath))
+  );
 
   // Context menu state
   let contextMenu = $state<{ x: number; y: number } | null>(null);
@@ -530,6 +567,7 @@
     animPaused = false;
     animFrameIndex = 0;
     animStepUrl = null;
+    icoLayerIndex = 0;
     historyStack.clear();
     syncHistoryFlags();
     dirty = false;
@@ -544,6 +582,25 @@
       stopSlideshow();
       if (isTauriRuntime()) {
         void getCurrentWindow().setTitle('瞬贴 PinShot 极速看图 · 照片工作台');
+      }
+      return;
+    }
+
+    const tabUpdate = upsertViewerTab(openTabs, next);
+    openTabs = tabUpdate.tabs;
+    activeTabId = tabUpdate.activeTabId;
+
+    // PDF / OFD multi-page document mode: skip raster decoding and open directly in Document Reader
+    if (next.documentKind === 'pdf' || next.documentKind === 'ofd') {
+      workspaceMode = 'viewer';
+      sourceImage = null;
+      srcWidth = next.originalWidth || 1200;
+      srcHeight = next.originalHeight || 1600;
+      loadingPhoto = false;
+      if (isTauriRuntime()) {
+        void getCurrentWindow().setTitle(
+          `${next.fileName} (${next.formatLabel} · ${next.multiPageCount ?? 1}页) — 极速看图 · 瞬贴 PinShot`
+        );
       }
       return;
     }
@@ -2260,10 +2317,145 @@
     }
   }
 
+  function handleToggleFavoritePath(path: string | null | undefined): void {
+    if (!path) return;
+    const next = toggleFavoritePath(favoritePaths, path);
+    favoritePaths = next;
+    savePhotoFavorites(next);
+    flashToast(next.includes(path) ? '已加入看图收藏夹' : '已移出看图收藏夹');
+  }
+
+  async function handleSelectViewerTab(tab: PhotoViewerTab): Promise<void> {
+    if (tab.id === activeTabId) return;
+    if (tab.path) {
+      workspaceMode = 'viewer';
+      await handleOpenPath(tab.path);
+    }
+  }
+
+  async function handleCloseViewerTab(tabId: string, e?: MouseEvent): Promise<void> {
+    e?.stopPropagation();
+    const res = removeViewerTab(openTabs, tabId, activeTabId);
+    openTabs = res.tabs;
+    if (tabId === activeTabId) {
+      if (res.nextActiveTab?.path) {
+        await handleOpenPath(res.nextActiveTab.path);
+      } else {
+        activeTabId = '';
+        await hydrateSession(null);
+      }
+    }
+  }
+
+  async function handleCreateDesktopShortcut(): Promise<void> {
+    showBackdropPopover = false;
+    try {
+      const msg = await createPhotoViewerShortcut();
+      flashToast(`独立极速看图入口已创建：${msg}`);
+    } catch (err) {
+      flashToast(`创建快捷方式失败：${errMsg(err)}`);
+    }
+  }
+
+  async function handleExtractPdfImages(): Promise<void> {
+    if (!session?.sourcePath || pdfExtracting) return;
+    const dir = await pickDirectoryPath('选择 PDF 提取图片输出文件夹');
+    if (!dir) return;
+    pdfExtracting = true;
+    try {
+      const count = await photoExtractPdfImages(session.sourcePath, dir);
+      flashToast(`已从 PDF 成功提取 ${count} 张原图至 ${dir}`);
+    } catch (err) {
+      flashToast(`提取失败：${errMsg(err)}`);
+    } finally {
+      pdfExtracting = false;
+    }
+  }
+
+  async function handleSwitchIcoLayer(nextIdx: number): Promise<void> {
+    if (!session?.sourcePath || !session.multiPageCount || session.multiPageCount <= 1) return;
+    const clamped = ((nextIdx % session.multiPageCount) + session.multiPageCount) % session.multiPageCount;
+    try {
+      const fid = await photoExtractIcoEntry(session.sourcePath, clamped);
+      const img = await loadImageElement(frameUrl(fid));
+      icoLayerIndex = clamped;
+      sourceImage = img;
+      srcWidth = img.naturalWidth || 256;
+      srcHeight = img.naturalHeight || 256;
+      schedulePreviewRender(false);
+      flashToast(`已切换至 ICO 第 ${clamped + 1}/${session.multiPageCount} 尺寸层 (${srcWidth}×${srcHeight})`);
+    } catch (err) {
+      flashToast(`切换图标层失败：${errMsg(err)}`);
+    }
+  }
+
+  function applyIdPhotoPreset(preset: IdPhotoSizePreset): void {
+    if (!sourceImage) return;
+    pushUndoSnapshot();
+    const ratio = preset.widthPx / preset.heightPx;
+    const curRatio = baseDims.width / Math.max(1, baseDims.height);
+    let crop: NormalizedCropRect;
+    if (curRatio > ratio) {
+      const w = Math.max(0.08, Math.min(1, ratio / curRatio));
+      crop = { x: (1 - w) / 2, y: 0, w, h: 1 };
+    } else {
+      const h = Math.max(0.08, Math.min(1, curRatio / ratio));
+      crop = { x: 0, y: (1 - h) / 2, w: 1, h };
+    }
+    const prevCutout = editState.cutout ?? createDefaultCutoutStyle();
+    editState = {
+      ...editState,
+      cutout: {
+        ...prevCutout,
+        enabled: true,
+        backdropMode: prevCutout.backdropMode === 'transparent' ? 'id_blue' : prevCutout.backdropMode,
+      },
+      transform: {
+        ...editState.transform,
+        crop,
+        aspectPreset: 'free',
+        resizeEnabled: true,
+        resizeWidth: preset.widthPx,
+        resizeHeight: preset.heightPx,
+        lockAspect: true,
+      },
+    };
+    flashToast(`已套用「${preset.label}」(${preset.widthPx}×${preset.heightPx} px)`);
+  }
+
+  function updateCutoutPatch(patch: Partial<NonNullable<PhotoEditState['cutout']>>): void {
+    const prev = editState.cutout ?? createDefaultCutoutStyle();
+    editState = {
+      ...editState,
+      cutout: { ...prev, ...patch },
+    };
+  }
+
+  function openMultiUpPrintModal(initialPaths?: string[]): void {
+    contextMenu = null;
+    const paths =
+      initialPaths && initialPaths.length > 0
+        ? initialPaths
+        : session?.sourcePath
+          ? [session.sourcePath]
+          : [];
+    printSheetPaths = paths;
+    printLayout = paths.length >= 4 ? 4 : paths.length >= 2 ? 2 : 1;
+    printSheetOpen = true;
+  }
+
+  function executeMultiUpPrint(): void {
+    printSheetOpen = false;
+    setTimeout(() => window.print(), 80);
+  }
+
   onMount(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     let ro: ResizeObserver | null = null;
+    void isPhotoViewerStandalone().then((v) => {
+      if (!disposed) standaloneMode = v;
+    });
 
     if (stageEl && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver((entries) => {
@@ -2354,15 +2546,28 @@
   <!-- Top Unified Viewer & Studio Bar -->
   <header class="pe-topbar no-print">
     <div class="pe-top-left">
+      {#if standaloneMode}
+        <button
+          type="button"
+          class="btn btn-sm btn-soft"
+          title="切换到瞬贴 PinShot 主工作台（截图 / 贴图 / 录屏 / 全能影音）"
+          aria-label="打开瞬贴主工作台"
+          onclick={() => void openMainDashboardFromViewer()}
+        >
+          <Icon name="zap" size={13} />
+          主工作台
+        </button>
+      {/if}
+
       <button
         type="button"
         class="btn btn-sm btn-secondary"
-        title="打开本地照片 (Ctrl+O)"
-        aria-label="打开本地任意常见格式照片"
+        title="打开本地照片、PDF 或 OFD 电子发票 (Ctrl+O)"
+        aria-label="打开本地任意常见格式照片或文档"
         onclick={handlePickPhoto}
       >
         <Icon name="image" size={14} />
-        打开图片
+        打开图片/文档
       </button>
 
       <button
@@ -2538,9 +2743,60 @@
                 />
                 <span>显示鹰眼导航图</span>
               </label>
+
+              <div class="pe-pop-sep"></div>
+              <button
+                type="button"
+                class="btn btn-sm btn-soft full"
+                aria-label="在桌面创建独立极速看图快捷方式"
+                onclick={() => void handleCreateDesktopShortcut()}
+              >
+                <Icon name="external-link" size={12} />
+                创建桌面独立看图快捷方式
+              </button>
             </div>
           {/if}
         </div>
+      {/if}
+
+      {#if session?.sourcePath && !isDocumentSession}
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-soft={isCurrentFavorited}
+          class:btn-secondary={!isCurrentFavorited}
+          title={isCurrentFavorited ? '取消收藏当前照片' : '收藏当前照片'}
+          aria-label={isCurrentFavorited ? '取消收藏当前照片' : '收藏当前照片'}
+          onclick={() => handleToggleFavoritePath(session?.sourcePath)}
+        >
+          <Icon name="star" size={13} />
+        </button>
+      {/if}
+
+      {#if session?.folderPath && siblingCount > 1}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          title="扫描当前文件夹完全相同与视觉相似重复照片"
+          aria-label="打开相似重复图片清理工具"
+          onclick={() => (showDuplicateModal = true)}
+        >
+          <Icon name="search" size={13} />
+          去重
+        </button>
+      {/if}
+
+      {#if session && !isDocumentSession}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          title="支持单页打印或一页 2 / 4 / 9 张拼版打印（电子发票与照片适用）(Ctrl+P)"
+          aria-label="打开单图或一页多张拼版打印设置"
+          onclick={() => openMultiUpPrintModal()}
+        >
+          <Icon name="file-text" size={13} />
+          打印
+        </button>
       {/if}
 
       <button
@@ -2626,6 +2882,59 @@
     </div>
   </header>
 
+  <!-- Browser-Style Multi-Tab Strip (Independent Multi-Photo / PDF / OFD Viewing) -->
+  {#if openTabs.length > 0 && !slideshowActive && !isFullscreen}
+    <div class="pe-tabbar no-print">
+      <div class="pe-tablist" role="tablist" aria-label="已打开的图片与文档标签页">
+        {#each openTabs as tab (tab.id)}
+          {@const selected = tab.id === activeTabId}
+          <div
+            class="pe-tab-item"
+            class:active={selected}
+            role="tab"
+            tabindex={selected ? 0 : -1}
+            aria-selected={selected}
+            title={tab.path ?? tab.title}
+            onclick={() => void handleSelectViewerTab(tab)}
+            onauxclick={(e) => {
+              if (e.button === 1) void handleCloseViewerTab(tab.id, e);
+            }}
+            onkeydown={(e) => {
+              if (e.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                void handleSelectViewerTab(tab);
+              }
+            }}
+          >
+            <span class="pe-tab-badge mono">{tab.formatLabel}</span>
+            <span class="pe-tab-title">{tab.title}</span>
+            {#if selected && dirty}
+              <span class="pe-tab-dirty" aria-label="未保存修改"></span>
+            {/if}
+            <button
+              type="button"
+              class="pe-tab-close"
+              aria-label={`关闭标签页 ${tab.title}`}
+              onclick={(e) => void handleCloseViewerTab(tab.id, e)}
+            >
+              ×
+            </button>
+          </div>
+        {/each}
+      </div>
+      <button
+        type="button"
+        class="pe-tab-add"
+        title="在新标签页打开图片、PDF 或 OFD 文档"
+        aria-label="打开新标签页"
+        onclick={handlePickPhoto}
+      >
+        <Icon name="plus" size={13} />
+      </button>
+    </div>
+  {/if}
+
   <!-- Main Workspace Body -->
   <div class="pe-body">
     {#if workspaceMode === 'gallery' && session}
@@ -2635,6 +2944,7 @@
         folderPath={session.folderPath}
         sortField={prefs.sortField}
         sortAsc={prefs.sortAsc}
+        {favoritePaths}
         onSortChange={(field: ViewerSortField, asc: boolean) =>
           updatePrefs({ sortField: field, sortAsc: asc })}
         onOpenPhoto={async (p) => {
@@ -2651,6 +2961,9 @@
             mode: 'curtain',
           });
         }}
+        onToggleFavorite={(p) => handleToggleFavoritePath(p)}
+        onOpenDuplicateFinder={() => (showDuplicateModal = true)}
+        onPrintSelected={(paths) => openMultiUpPrintModal(paths)}
         onCloseGallery={() => (workspaceMode = 'viewer')}
       />
     {:else}
@@ -2723,22 +3036,67 @@
               重新选择照片
             </button>
           </div>
+        {:else if session?.documentKind === 'pdf' && session.rawMediaToken}
+          <div class="pe-doc-shell">
+            <div class="pe-doc-bar no-print" role="toolbar" tabindex="-1" aria-label="PDF 文档查看器工具栏">
+              <div class="pe-doc-meta">
+                <span class="pe-pill pe-pill-anim mono">PDF {session.pdfSummary?.pdfVersion ?? '1.4'}</span>
+                <strong>{session.pdfSummary?.title || session.fileName}</strong>
+                <span class="pe-pill mono">共 {session.multiPageCount ?? session.pdfSummary?.pageCount ?? 1} 页</span>
+                {#if session.pdfSummary && session.pdfSummary.embeddedImageCount > 0}
+                  <span class="pe-pill mono">含 {session.pdfSummary.embeddedImageCount} 张内嵌图</span>
+                {/if}
+              </div>
+              <div class="pe-doc-acts">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-soft"
+                  disabled={pdfExtracting}
+                  aria-label="提取当前 PDF 文档中的全部高清原图"
+                  onclick={() => void handleExtractPdfImages()}
+                >
+                  <Icon name="download" size={13} />
+                  {pdfExtracting ? '正在提图…' : '提取内嵌原图'}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  aria-label="在系统文件夹定位该 PDF 文件"
+                  onclick={() => void handleRevealInFolder()}
+                >
+                  <Icon name="folder" size={13} />
+                  所在目录
+                </button>
+              </div>
+            </div>
+            <iframe
+              class="pe-pdf-frame"
+              title={`PDF 预览：${session.fileName}`}
+              src={photoRawUrl(session.rawMediaToken)}
+            ></iframe>
+          </div>
+        {:else if session?.documentKind === 'ofd' && session.ofdDocument}
+          <PhotoOfdCanvas
+            documentData={session.ofdDocument}
+            fileName={session.fileName}
+            onNotify={flashToast}
+          />
         {:else if !sourceImage}
           <div class="pe-empty-card card">
             <Icon name="image" size={34} />
-            <strong>瞬贴极速看图 · 全能照片工作台</strong>
+            <strong>瞬贴极速看图 · 独立看图与精修工作台</strong>
             <p class="subtitle">
-              拖入本地照片或整个相册文件夹即可秒开浏览：支持 60+ 常见与专业相机格式、动图逐帧播放拆解、滚轮缩放与鹰眼导航、幻灯片放映、完整 EXIF 直方图、批量转格式/改尺寸/重命名/拼图与专业精修编辑。
+              可脱离主窗口单独使用！拖入本地照片、相册文件夹或 PDF / OFD 电子发票即可秒开：支持多标签页看图、60+ 照片与 RAW 格式、动图逐帧播放与多图合 GIF、抠图换底证件照、魔法消除笔去水印、相似图清理、一页多张拼版打印与批量处理。
             </p>
             <div class="pe-empty-acts">
               <button
                 type="button"
                 class="btn btn-primary"
-                aria-label="选择本地照片立即看图"
+                aria-label="选择本地照片或 PDF/OFD 文档立即查看"
                 onclick={handlePickPhoto}
               >
                 <Icon name="image" size={14} />
-                打开本地照片
+                打开图片 / PDF / OFD
               </button>
               <button
                 type="button"
@@ -2749,9 +3107,47 @@
                 <Icon name="folder" size={14} />
                 打开相册文件夹
               </button>
+              <button
+                type="button"
+                class="btn btn-soft"
+                aria-label="在桌面创建独立极速看图快捷方式"
+                onclick={() => void handleCreateDesktopShortcut()}
+              >
+                <Icon name="external-link" size={14} />
+                创建桌面独立看图图标
+              </button>
             </div>
           </div>
         {:else}
+          <!-- Multi-Size ICO Layer Switcher Pill -->
+          {#if workspaceMode === 'viewer' && session?.formatLabel === 'ICO' && (session.multiPageCount ?? 1) > 1}
+            <div
+              class="pe-ico-bar no-print"
+              role="toolbar"
+              tabindex="-1"
+              aria-label="多尺寸 ICO 图标层切换"
+              onpointerdown={(e) => e.stopPropagation()}
+            >
+              <span>ICO 多尺寸层</span>
+              <button
+                type="button"
+                class="pe-hud-btn"
+                aria-label="切换到上一个 ICO 尺寸层"
+                onclick={() => void handleSwitchIcoLayer(icoLayerIndex - 1)}
+              >
+                ‹
+              </button>
+              <span class="mono">{icoLayerIndex + 1} / {session.multiPageCount} ({srcWidth}×{srcHeight})</span>
+              <button
+                type="button"
+                class="pe-hud-btn"
+                aria-label="切换到下一个 ICO 尺寸层"
+                onclick={() => void handleSwitchIcoLayer(icoLayerIndex + 1)}
+              >
+                ›
+              </button>
+            </div>
+          {/if}
           <!-- Left / Right Edge Navigation Arrows (Viewer Mode) -->
           {#if workspaceMode === 'viewer' && siblingCount > 1}
             <button
@@ -3904,6 +4300,138 @@
                 </div>
               </section>
             </div>
+          {:else if activeTab === 'cutout'}
+            {@const cu = editState.cutout ?? createDefaultCutoutStyle()}
+            <div class="pe-panel">
+              <div class="pe-panel-head">
+                <h3>智能抠图与证件照换底</h3>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={!sourceImage}
+                  aria-label="重置抠图与换底设置"
+                  onclick={() => {
+                    pushUndoSnapshot();
+                    editState = { ...editState, cutout: createDefaultCutoutStyle() };
+                  }}
+                >
+                  重置
+                </button>
+              </div>
+
+              <section class="pe-section">
+                <label class="pe-check-row">
+                  <input
+                    type="checkbox"
+                    checked={cu.enabled}
+                    disabled={!sourceImage}
+                    aria-label="启用智能主体抠图去除背景"
+                    onchange={(e) => {
+                      pushUndoSnapshot();
+                      updateCutoutPatch({ enabled: (e.currentTarget as HTMLInputElement).checked });
+                    }}
+                  />
+                  <span>启用智能边界抠图（去除纯色 / 证件照 / 印章背景）</span>
+                </label>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>背景识别容差</span>
+                    <span class="mono">{cu.tolerance}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="8"
+                    max="140"
+                    step="2"
+                    disabled={!sourceImage || !cu.enabled}
+                    value={cu.tolerance}
+                    aria-label="调整抠图颜色容差"
+                    onpointerdown={beginSliderGesture}
+                    oninput={(e) => updateCutoutPatch({ tolerance: Number((e.currentTarget as HTMLInputElement).value) })}
+                    onpointerup={endSliderGesture}
+                  />
+                </label>
+
+                <label class="pe-slider-row">
+                  <div class="pe-slider-meta">
+                    <span>边缘羽化过渡</span>
+                    <span class="mono">{cu.feather}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="60"
+                    step="2"
+                    disabled={!sourceImage || !cu.enabled}
+                    value={cu.feather}
+                    aria-label="调整抠图边缘柔化羽化度"
+                    onpointerdown={beginSliderGesture}
+                    oninput={(e) => updateCutoutPatch({ feather: Number((e.currentTarget as HTMLInputElement).value) })}
+                    onpointerup={endSliderGesture}
+                  />
+                </label>
+              </section>
+
+              <section class="pe-section">
+                <div class="pe-sec-label">一键替换证件照底色 / 透明 PNG</div>
+                <div class="pe-filter-grid">
+                  {#each [
+                    { id: 'transparent', name: '透明底 PNG', swatch: 'repeating-conic-gradient(#cbd5e1 0% 25%, #fff 0% 50%) 50% / 10px 10px' },
+                    { id: 'white', name: '证件纯白', swatch: '#ffffff' },
+                    { id: 'id_blue', name: '经典证件蓝', swatch: '#438edb' },
+                    { id: 'id_red', name: '标准证件红', swatch: '#d92d20' },
+                    { id: 'id_grad_blue', name: '渐变商务蓝', swatch: 'linear-gradient(180deg,#2672cc,#54b6f2)' },
+                    { id: 'custom', name: '自定义底色', swatch: cu.customColor },
+                  ] as bg (bg.id)}
+                    <button
+                      type="button"
+                      class="pe-filter-chip"
+                      class:active={cu.enabled && cu.backdropMode === bg.id}
+                      disabled={!sourceImage}
+                      aria-label={`将抠图背景设为${bg.name}`}
+                      onclick={() => {
+                        pushUndoSnapshot();
+                        updateCutoutPatch({ enabled: true, backdropMode: bg.id as CutoutBackdropMode });
+                      }}
+                    >
+                      <span class="pe-filter-swatch" style:background={bg.swatch}></span>
+                      <span>{bg.name}</span>
+                    </button>
+                  {/each}
+                </div>
+
+                {#if cu.backdropMode === 'custom'}
+                  <label class="pe-field">
+                    <span>自定义背景颜色</span>
+                    <input
+                      type="color"
+                      value={cu.customColor}
+                      aria-label="选择自定义换底颜色"
+                      oninput={(e) => updateCutoutPatch({ enabled: true, customColor: (e.currentTarget as HTMLInputElement).value })}
+                    />
+                  </label>
+                {/if}
+              </section>
+
+              <section class="pe-section">
+                <div class="pe-sec-label">标准证件照尺寸一键排版裁切</div>
+                <div class="pe-stack-btns">
+                  {#each ID_PHOTO_SIZE_PRESETS as preset (preset.id)}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary full"
+                      disabled={!sourceImage}
+                      aria-label={`套用${preset.label}标准尺寸`}
+                      onclick={() => applyIdPhotoPreset(preset)}
+                    >
+                      <span>{preset.label}</span>
+                      <span class="mono" style:margin-left="auto" style:opacity="0.78">{preset.widthPx}×{preset.heightPx}</span>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            </div>
           {:else if activeTab === 'frame'}
             <div class="pe-panel">
               <div class="pe-panel-head">
@@ -4501,6 +5029,110 @@
         onClose={() => (showBatchModal = false)}
         onNotify={flashToast}
       />
+    </div>
+  {/if}
+
+  <!-- Similar / Duplicate Image Cleanup Modal -->
+  {#if showDuplicateModal && session?.folderPath}
+    <div class="no-print">
+      <PhotoDuplicateModal
+        folderPath={session.folderPath}
+        onClose={() => (showDuplicateModal = false)}
+        onOpenPhoto={(p) => {
+          workspaceMode = 'viewer';
+          void handleOpenPath(p);
+        }}
+        onCleaned={(removed) => {
+          flashToast(`已将 ${removed} 张重复图片安全移入回收站`);
+          if (session?.sourcePath) {
+            void handleOpenPath(session.sourcePath);
+          }
+        }}
+      />
+    </div>
+  {/if}
+
+  <!-- Multi-Up Photo / Electronic Invoice Sheet Print Modal -->
+  {#if printSheetOpen}
+    <div
+      class="pe-modal-scrim no-print"
+      role="dialog"
+      aria-modal="true"
+      aria-label="照片与电子发票排版打印"
+      tabindex="-1"
+      use:modalFocus
+      onclick={(e) => {
+        if (e.target === e.currentTarget) printSheetOpen = false;
+      }}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') printSheetOpen = false;
+      }}
+    >
+      <div class="pe-shortcut-modal card">
+        <div class="pe-panel-head">
+          <h3>单图 / 一页多张排版打印</h3>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            aria-label="关闭打印排版设置"
+            onclick={() => (printSheetOpen = false)}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+        <p class="subtitle">适合电子发票上下双拼、2×2 票据合印或 3×3 证件照与相册索引纸质打印。</p>
+        <div class="pe-print-opts">
+          {#each PRINT_LAYOUT_OPTIONS as opt (opt.perPage)}
+            <button
+              type="button"
+              class="pe-format-card"
+              class:active={printLayout === opt.perPage}
+              aria-label={`选择${opt.label}打印排版`}
+              onclick={() => (printLayout = opt.perPage)}
+            >
+              <strong>{opt.label}</strong>
+              <span>{opt.desc}</span>
+            </button>
+          {/each}
+        </div>
+        {#if printLayout > 1 && sortedSiblings.length > 1}
+          <div class="pe-print-pick-note">
+            当前待打印照片：{printSheetPaths.length} 张（可在「图库」中勾选多张电子发票或照片后点击「拼版打印」）
+          </div>
+        {/if}
+        <div class="pe-modal-acts">
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            aria-label="取消打印"
+            onclick={() => (printSheetOpen = false)}
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            aria-label="立即调用系统打印"
+            onclick={executeMultiUpPrint}
+          >
+            立即打印
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Dedicated Multi-Up Print Sheet (Visible Only During @media print When Multi-Up Selected) -->
+  {#if printLayout > 1 && printSheetPaths.length > 0}
+    <div class={`pe-print-sheet print-only cols-${printLayout}`}>
+      {#each printSheetPaths as p (p)}
+        {@const sib = sortedSiblings.find((s) => s.path === p)}
+        {#if sib?.thumbToken}
+          <div class="pe-print-cell">
+            <img src={photoRawUrl(sib.thumbToken)} alt={sib.fileName} />
+          </div>
+        {/if}
+      {/each}
     </div>
   {/if}
 </div>
@@ -5872,9 +6504,245 @@
     line-height: 1.55;
   }
 
+  .pe-pop-sep {
+    height: 1px;
+    margin: 6px 0;
+    background: var(--border-subtle);
+  }
+
+  /* Browser-style Multi-Tab Bar */
+  .pe-tabbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px 0;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-subtle);
+    min-height: 34px;
+    flex-shrink: 0;
+  }
+
+  .pe-tablist {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .pe-tablist::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pe-tab-item {
+    position: relative;
+    flex: 0 1 auto;
+    min-width: 112px;
+    max-width: 210px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px 6px;
+    border-radius: 7px 7px 0 0;
+    border: 1px solid transparent;
+    border-bottom: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .pe-tab-item:hover {
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+  }
+
+  .pe-tab-item.active {
+    background: var(--bg-card);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .pe-tab-item.active::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--brand-primary, #3b82f6);
+  }
+
+  .pe-tab-badge {
+    font-size: 9.5px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-surface-subtle);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .pe-tab-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .pe-tab-dirty {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #f59e0b;
+    flex-shrink: 0;
+  }
+
+  .pe-tab-close {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 14px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .pe-tab-close:hover {
+    background: rgba(239, 68, 68, 0.16);
+    color: #f87171;
+  }
+
+  .pe-tab-add {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    margin-bottom: 4px;
+  }
+
+  .pe-tab-add:hover {
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+  }
+
+  /* PDF Document Reader */
+  .pe-doc-shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .pe-doc-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 8px 16px;
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .pe-doc-meta,
+  .pe-doc-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+  }
+
+  .pe-pdf-frame {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    border: none;
+    background: #1e293b;
+  }
+
+  .pe-ico-bar {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    color: #f8fafc;
+    font-size: 12px;
+  }
+
+  .pe-print-opts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .pe-print-pick-note {
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--bg-surface-subtle);
+    color: var(--text-secondary);
+  }
+
+  .print-only {
+    display: none;
+  }
+
   @media print {
     .no-print {
       display: none !important;
+    }
+    .print-only {
+      display: grid !important;
+      width: 100%;
+      gap: 10mm;
+      padding: 6mm;
+      box-sizing: border-box;
+    }
+    .pe-print-sheet.cols-2 {
+      grid-template-columns: 1fr;
+    }
+    .pe-print-sheet.cols-4 {
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .pe-print-sheet.cols-9 {
+      grid-template-columns: repeat(3, 1fr);
+    }
+    .pe-print-cell {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border: 0.5pt dashed #cbd5e1;
+      padding: 4mm;
+      break-inside: avoid;
+    }
+    .pe-print-cell img {
+      max-width: 100%;
+      max-height: 115mm;
+      object-fit: contain;
     }
     .pe-shell,
     .pe-body,

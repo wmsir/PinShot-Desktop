@@ -6,7 +6,10 @@
     pickDirectoryPath,
     pickMultipleImagePaths,
   } from '../lib/api';
-  import { previewBatchRename } from '../lib/photoViewer';
+  import {
+    COLLAGE_TEMPLATE_OPTIONS,
+    previewBatchRename,
+  } from '../lib/photoViewer';
   import { modalFocus } from '../lib/uiUtils';
   import {
     formatFileSize,
@@ -83,6 +86,16 @@
   let renamePadDigits = $state(3);
   let stitchGapPx = $state(12);
   let pdfPageSize = $state<PdfPageSizeMode>('fit_image');
+  let targetMaxKb = $state(0);
+  let watermarkEnabled = $state(false);
+  let watermarkText = $state('瞬贴 PinShot');
+  let watermarkPosition = $state('bottom_right');
+  let watermarkOpacity = $state(42);
+  let collageTemplate = $state('grid_2x2');
+  let collageBgColor = $state('#FFFFFF');
+  let collageCornerRadius = $state(14);
+  let gifFps = $state(3);
+  let gifMaxWidth = $state(640);
   let targetDir = $state('');
   let targetDirTouched = false;
   let running = $state(false);
@@ -166,6 +179,15 @@
         renamePadDigits,
         stitchGapPx,
         pdfPageSize,
+        targetMaxKb,
+        watermarkText: watermarkEnabled ? watermarkText.trim() : '',
+        watermarkPosition,
+        watermarkOpacity,
+        collageTemplate,
+        collageBgColor,
+        collageCornerRadius,
+        gifFps,
+        gifMaxWidth,
       });
       result = res;
       onNotify(`批量处理完成：成功 ${res.succeeded} 张${res.failed > 0 ? `，失败 ${res.failed} 张` : ''}`);
@@ -209,7 +231,7 @@
         <Icon name="layers" size={17} />
         <div>
           <h2>批量图片工具箱</h2>
-          <p>批量转换格式、统一尺寸、批量重命名、智能拼图与多图合成 PDF（绝不覆盖原图）</p>
+          <p>批量转格式、按目标体积 KB 压缩、加水印、改尺寸、重命名、创意宫格拼图、多图合 GIF 与合 PDF</p>
         </div>
       </div>
       <button
@@ -317,6 +339,17 @@
           <button
             type="button"
             role="tab"
+            aria-selected={mode === 'collage_grid'}
+            class="pb-tab"
+            class:active={mode === 'collage_grid'}
+            aria-label="多图创意宫格模板拼图"
+            onclick={() => (mode = 'collage_grid')}
+          >
+            创意宫格拼图
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={mode === 'merge_pdf'}
             class="pb-tab"
             class:active={mode === 'merge_pdf'}
@@ -325,9 +358,48 @@
           >
             合并多页 PDF
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'make_gif'}
+            class="pb-tab"
+            class:active={mode === 'make_gif'}
+            aria-label="多图合成为循环 GIF 动图"
+            onclick={() => (mode = 'make_gif')}
+          >
+            多图合 GIF
+          </button>
         </div>
 
-        {#if mode !== 'merge_pdf'}
+        {#if mode === 'make_gif'}
+          <div class="pb-group">
+            <div class="pb-label">GIF 动图帧率与分辨率（已选 {Math.min(checkedItems.length, 48)} 帧）</div>
+            <label class="pb-slider-row">
+              <span>播放帧率：<strong class="mono">{gifFps} 帧/秒</strong></span>
+              <input
+                type="range"
+                min="1"
+                max="15"
+                step="1"
+                bind:value={gifFps}
+                aria-label="设置多图合成 GIF 的播放帧率"
+              />
+            </label>
+            <div class="pb-chips">
+              {#each [360, 480, 640, 800] as w (w)}
+                <button
+                  type="button"
+                  class="pb-chip mono"
+                  class:active={gifMaxWidth === w}
+                  aria-label={`设置 GIF 最大宽度为 ${w} 像素`}
+                  onclick={() => (gifMaxWidth = w)}
+                >
+                  宽 {w}px
+                </button>
+              {/each}
+            </div>
+          </div>
+        {:else if mode !== 'merge_pdf'}
           <div class="pb-group">
             <div class="pb-label">目标输出格式（同步自动清除 EXIF 隐私）</div>
             <div class="pb-chips">
@@ -356,6 +428,29 @@
                 />
               </label>
             {/if}
+            <div class="pb-inline-fields">
+              <label class="pb-num">
+                <span>按目标体积压缩 (KB，0=不限)</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="50000"
+                  bind:value={targetMaxKb}
+                  aria-label="设置压缩目标文件大小上限 KB"
+                />
+              </label>
+              {#each [0, 100, 200, 500, 1024] as kb (kb)}
+                <button
+                  type="button"
+                  class="pb-chip mono"
+                  class:active={targetMaxKb === kb}
+                  aria-label={kb === 0 ? '不限制输出体积' : `压缩至 ${kb} KB 以内`}
+                  onclick={() => (targetMaxKb = kb)}
+                >
+                  {kb === 0 ? '不限' : kb >= 1024 ? '≤1MB' : `≤${kb}KB`}
+                </button>
+              {/each}
+            </div>
           </div>
         {:else}
           <div class="pb-group">
@@ -379,6 +474,15 @@
               >
                 A4 纵向打印
               </button>
+              <button
+                type="button"
+                class="pb-chip"
+                class:active={pdfPageSize === 'a4_landscape'}
+                aria-label="标准 A4 横向排版"
+                onclick={() => (pdfPageSize = 'a4_landscape')}
+              >
+                A4 横向排版
+              </button>
             </div>
             <label class="pb-slider-row">
               <span>页面压缩画质：<strong class="mono">{quality}%</strong></span>
@@ -391,6 +495,99 @@
                 aria-label="设置 PDF 内嵌图片压缩画质"
               />
             </label>
+          </div>
+        {/if}
+
+        {#if mode === 'collage_grid'}
+          <div class="pb-group">
+            <div class="pb-label">创意宫格模板（最多取前 9 张，自动居中无拉伸裁剪）</div>
+            <div class="pb-chips">
+              {#each COLLAGE_TEMPLATE_OPTIONS as tpl (tpl.id)}
+                <button
+                  type="button"
+                  class="pb-chip"
+                  class:active={collageTemplate === tpl.id}
+                  title={tpl.desc}
+                  aria-label={`选择${tpl.label}模板`}
+                  onclick={() => (collageTemplate = tpl.id)}
+                >
+                  {tpl.label}
+                </button>
+              {/each}
+            </div>
+            <div class="pb-inline-fields">
+              <label class="pb-num">
+                <span>间距 px</span>
+                <input type="number" min="0" max="80" bind:value={stitchGapPx} aria-label="设置拼图间距像素" />
+              </label>
+              <label class="pb-num">
+                <span>圆角 px</span>
+                <input type="number" min="0" max="64" bind:value={collageCornerRadius} aria-label="设置拼图圆角像素" />
+              </label>
+              <div class="pb-chips">
+                {#each ['#FFFFFF', '#0F172A', '#F1F5F9', '#FEF3C7', '#FCE7F3'] as bg (bg)}
+                  <button
+                    type="button"
+                    class="pb-chip mono"
+                    class:active={collageBgColor === bg}
+                    aria-label={`设置拼图背景色 ${bg}`}
+                    onclick={() => (collageBgColor = bg)}
+                  >
+                    <span style:display="inline-block" style:width="10px" style:height="10px" style:border-radius="2px" style:background={bg} style:border="1px solid rgba(148,163,184,0.45)" style:margin-right="4px"></span>
+                    {bg === '#FFFFFF' ? '纯白' : bg === '#0F172A' ? '暗夜' : bg === '#F1F5F9' ? '浅灰' : bg === '#FEF3C7' ? '暖米' : '柔粉'}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        {#if mode === 'convert_resize' || mode === 'collage_grid'}
+          <div class="pb-group">
+            <label class="pb-check">
+              <input
+                type="checkbox"
+                bind:checked={watermarkEnabled}
+                aria-label="为批量输出图片添加文字或防伪平铺水印"
+              />
+              <span>批量添加文字 / 防伪平铺水印</span>
+            </label>
+            {#if watermarkEnabled}
+              <div class="pb-inline-fields">
+                <label class="pb-text">
+                  <span>水印内容（ASCII / 品牌 / 日期）</span>
+                  <input
+                    type="text"
+                    bind:value={watermarkText}
+                    placeholder="例如：PinShot 2026"
+                    aria-label="输入批量水印文字"
+                  />
+                </label>
+                <label class="pb-num">
+                  <span>透明度 %</span>
+                  <input type="number" min="10" max="100" bind:value={watermarkOpacity} aria-label="设置批量水印透明度" />
+                </label>
+              </div>
+              <div class="pb-chips">
+                {#each [
+                  { id: 'bottom_right', label: '右下角' },
+                  { id: 'bottom_left', label: '左下角' },
+                  { id: 'top_right', label: '右上角' },
+                  { id: 'top_left', label: '左上角' },
+                  { id: 'center_tile', label: '全图平铺防伪' },
+                ] as pos (pos.id)}
+                  <button
+                    type="button"
+                    class="pb-chip"
+                    class:active={watermarkPosition === pos.id}
+                    aria-label={`水印位置设为${pos.label}`}
+                    onclick={() => (watermarkPosition = pos.id)}
+                  >
+                    {pos.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/if}
 

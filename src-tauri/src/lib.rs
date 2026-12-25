@@ -765,6 +765,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         &hotkeys,
     )?;
     let item_split_compare = tray_static_item(app, "tray_split_compare", "双图分屏 / 卷帘对比")?;
+    let item_photo_viewer = tray_static_item(app, "tray_photo_viewer", "极速看图")?;
     let item_clipboard = tray_hotkey_item(
         app,
         "tray_clipboard",
@@ -851,6 +852,7 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .item(&item_toggle_pins)
         .item(&item_split_dock)
         .item(&item_split_compare)
+        .item(&item_photo_viewer)
         .item(&item_clipboard)
         .item(&item_paste_stack)
         .item(&item_teleprompter)
@@ -920,6 +922,19 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                         None,
                     )
                     .await;
+                });
+            }
+            "tray_photo_viewer" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let consented = app_owned
+                        .try_state::<AppState>()
+                        .is_some_and(|st| st.is_privacy_consent_accepted());
+                    if !consented {
+                        windows::show_main_window(&app_owned);
+                        return;
+                    }
+                    let _ = windows::open_photo_editor_window(&app_owned);
                 });
             }
             "tray_sop" => {
@@ -1495,7 +1510,21 @@ fn build_pinshot_protocol_response(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
-/// Extracts the first supported local photo file path from CLI arguments or OS "Open With" argv.
+fn is_viewer_openable_path(path: &Path) -> bool {
+    pinshot_platform::is_supported_photo_path(path)
+        || pinshot_platform::is_supported_viewer_document_path(path)
+}
+
+fn has_standalone_viewer_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.trim().to_ascii_lowercase().as_str(),
+            "--viewer" | "--photo-viewer" | "-viewer"
+        )
+    })
+}
+
+/// Extracts the first supported local photo or PDF/OFD file path from CLI arguments or OS "Open With" argv.
 fn extract_first_photo_arg(args: &[String], cwd: Option<&str>) -> Option<String> {
     for raw in args {
         let trimmed = raw.trim().trim_matches('"');
@@ -1504,12 +1533,12 @@ fn extract_first_photo_arg(args: &[String], cwd: Option<&str>) -> Option<String>
         }
         let normalized = commands::capture::normalize_local_image_path(trimmed);
         let direct = std::path::PathBuf::from(&normalized);
-        if direct.is_file() && pinshot_platform::is_supported_photo_path(&direct) {
+        if direct.is_file() && is_viewer_openable_path(&direct) {
             return Some(direct.to_string_lossy().into_owned());
         }
         if let Some(base) = cwd.filter(|s| !s.trim().is_empty()) {
             let joined = std::path::Path::new(base).join(&normalized);
-            if joined.is_file() && pinshot_platform::is_supported_photo_path(&joined) {
+            if joined.is_file() && is_viewer_openable_path(&joined) {
                 return Some(joined.to_string_lossy().into_owned());
             }
         }
@@ -1562,6 +1591,10 @@ pub fn run() {
                         commands::photo::open_photo_file_in_editor_internal(&app_open, photo_path)
                             .await;
                 });
+                return;
+            }
+            if has_standalone_viewer_flag(&cli_args) {
+                let _ = windows::open_photo_editor_window(app);
                 return;
             }
             if let Some(media_path) = extract_first_media_arg(&cli_args, Some(&cwd)) {
@@ -1666,9 +1699,15 @@ pub fn run() {
             app.on_menu_event(|handle, event| {
                 commands::pin::handle_pin_context_menu_event(handle, event.id().as_ref());
             });
-            let start_minimized = consented
-                && tray_ready
-                && std::env::args().any(|arg| arg == "--minimized");
+            let startup_args: Vec<String> = std::env::args().skip(1).collect();
+            let startup_photo_arg = extract_first_photo_arg(&startup_args, None);
+            let launch_viewer_only =
+                consented && (has_standalone_viewer_flag(&startup_args) || startup_photo_arg.is_some());
+            windows::set_standalone_photo_viewer_mode(launch_viewer_only);
+            let start_minimized = launch_viewer_only
+                || (consented
+                    && tray_ready
+                    && std::env::args().any(|arg| arg == "--minimized"));
             windows::configure_main_window_dwm(app.handle());
             windows::configure_main_window_startup(app.handle(), start_minimized);
             // Defer FFmpeg SHA-256 verification off the synchronous setup thread so cold start
@@ -1713,16 +1752,21 @@ pub fn run() {
                 });
                 let managed = app.state::<AppState>();
                 let _ = apply_registered_hotkeys(app.handle(), &managed);
-                let startup_args: Vec<String> = std::env::args().skip(1).collect();
-                if let Some(photo_path) = extract_first_photo_arg(&startup_args, None) {
+                if let Some(photo_path) = startup_photo_arg {
                     let app_open = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
                         let _ = commands::photo::open_photo_file_in_editor_internal(
                             &app_open,
                             photo_path,
                         )
                         .await;
+                    });
+                } else if launch_viewer_only {
+                    let app_open = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                        let _ = windows::open_photo_editor_window(&app_open);
                     });
                 } else if let Some(media_path) = extract_first_media_arg(&startup_args, None) {
                     let app_open = app.handle().clone();
@@ -1975,6 +2019,25 @@ pub fn run() {
                             let _ = state.release_frame_if_unreferenced(&fid);
                         }
                         state.clear_photo_viewer_caches();
+                        if windows::is_standalone_photo_viewer_mode()
+                            && !windows::is_main_window_visible(app)
+                        {
+                            let keep_in_tray = SYSTEM_TRAY_READY
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                                && state
+                                    .settings
+                                    .lock()
+                                    .map(|cfg| cfg.minimize_to_tray_on_close)
+                                    .unwrap_or(true);
+                            let has_pins = state
+                                .pins
+                                .lock()
+                                .map(|p| !p.is_empty())
+                                .unwrap_or(false);
+                            if !keep_in_tray && !has_pins {
+                                commands::settings::request_graceful_app_exit(app);
+                            }
+                        }
                     }
                 } else if label == windows::WINDOW_VIDEO_PREVIEW {
                     if let Some(state) = app.try_state::<AppState>() {
@@ -2079,6 +2142,9 @@ pub fn run() {
             commands::photo::open_photo_in_editor,
             commands::photo::open_photo_folder_in_viewer,
             commands::photo::open_photo_viewer_empty,
+            commands::photo::is_photo_viewer_standalone,
+            commands::photo::open_main_dashboard_from_viewer,
+            commands::photo::create_photo_viewer_shortcut,
             commands::photo::open_frame_in_photo_editor,
             commands::photo::open_history_item_in_photo_editor,
             commands::photo::get_active_photo_editor_session,
@@ -2089,6 +2155,9 @@ pub fn run() {
             commands::photo::photo_reveal_in_folder,
             commands::photo::photo_extract_animation_frame,
             commands::photo::photo_export_animation_frames,
+            commands::photo::photo_extract_ico_entry,
+            commands::photo::photo_extract_pdf_images,
+            commands::photo::photo_find_duplicates_in_folder,
             commands::photo::photo_batch_process,
             commands::photo::photo_prefetch_sibling,
             commands::photo::save_edited_photo_binary,
@@ -2340,7 +2409,7 @@ pub fn run() {
                 }
                 for url in urls {
                     if let Ok(path) = url.to_file_path() {
-                        if path.is_file() && pinshot_platform::is_supported_photo_path(&path) {
+                        if path.is_file() && is_viewer_openable_path(&path) {
                             let app_open = app.clone();
                             let path_str = path.to_string_lossy().into_owned();
                             tauri::async_runtime::spawn(async move {

@@ -57,6 +57,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Movie
@@ -230,6 +231,8 @@ private val PinShotDarkPalette = darkColorScheme(
 fun PinShotMobileApp(
     initialMediaUri: Uri? = null,
     initialImageUri: Uri? = null,
+    initialPdfUri: Uri? = null,
+    startStandaloneViewer: Boolean = false,
     shortcutTick: Int = 0,
     shortcutAction: HardwareShortcutAction? = null,
     percentJump: Int? = null,
@@ -248,7 +251,9 @@ fun PinShotMobileApp(
     val studioRepo = remember { StudioRepository(appContext, prefs, secretStore) }
     val playerController = remember { UniversalPlayerController(appContext) }
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Studio, 1=Pins/Clip, 2=History/Shelf, 3=MediaHub, 4=Settings/Pro
+    var selectedTab by remember { mutableIntStateOf(if (startStandaloneViewer) 1 else 0) } // 0=Studio, 1=PhotoViewer, 2=Pins/History, 3=MediaHub, 4=Settings/Pro
+    var standalonePhotoViewerMode by remember { mutableStateOf(startStandaloneViewer) }
+    var pinsHistorySubTab by remember { mutableIntStateOf(0) } // 0=Pins/Clipboard, 1=History/Shelf
     var mediaSubTab by remember { mutableIntStateOf(0) } // 0=Player, 1=Posters, 2=Sources
 
     // Full Desktop-Parity Studio State
@@ -937,16 +942,16 @@ fun PinShotMobileApp(
         }
     }
 
-    LaunchedEffect(initialImageUri) {
-        if (initialImageUri != null) {
-            val bmp = withContext(Dispatchers.IO) { StudioBitmapEngine.loadBitmapFromUri(appContext, initialImageUri) }
-            if (bmp != null) {
-                val saved = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(bmp, "import") }
-                studioBitmap = bmp
-                studioBaseImagePath = saved.absolutePath
-                studioInitialAnnotations = emptyList()
-                activeStudioSheet = StudioToolSheet.ANNOTATE
-                statusBanner = "已载入分享图片，可直接标注、马赛克或精修"
+    LaunchedEffect(initialImageUri, initialPdfUri, startStandaloneViewer) {
+        if (startStandaloneViewer || initialImageUri != null || initialPdfUri != null) {
+            selectedTab = 1
+            standalonePhotoViewerMode = true
+            statusBanner = if (initialPdfUri != null) {
+                "已进入独立极速看图 · PDF 文档阅读模式"
+            } else if (initialImageUri != null) {
+                "已进入独立极速看图模式"
+            } else {
+                ""
             }
         }
     }
@@ -1042,7 +1047,7 @@ fun PinShotMobileApp(
     MaterialTheme(colorScheme = PinShotDarkPalette) {
         Scaffold(
             bottomBar = {
-                if (!isInPipMode) {
+                if (!isInPipMode && !(standalonePhotoViewerMode && selectedTab == 1)) {
                     val navItemColors = NavigationBarItemDefaults.colors(
                         selectedIconColor = PinShotColors.BrandText,
                         selectedTextColor = PinShotColors.BrandText,
@@ -1065,15 +1070,15 @@ fun PinShotMobileApp(
                             selected = selectedTab == 1,
                             onClick = { selectedTab = 1 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.PushPin, contentDescription = "贴图剪贴") },
-                            label = { Text("贴图剪贴", fontSize = 10.5.sp) }
+                            icon = { Icon(Icons.Default.Image, contentDescription = "极速看图") },
+                            label = { Text("极速看图", fontSize = 10.5.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 2,
                             onClick = { selectedTab = 2 },
                             colors = navItemColors,
-                            icon = { Icon(Icons.Default.History, contentDescription = "历史中转") },
-                            label = { Text("历史中转", fontSize = 10.5.sp) }
+                            icon = { Icon(Icons.Default.PushPin, contentDescription = "贴图历史") },
+                            label = { Text("贴图历史", fontSize = 10.5.sp) }
                         )
                         NavigationBarItem(
                             selected = selectedTab == 3,
@@ -1225,7 +1230,71 @@ fun PinShotMobileApp(
                         onJumpTab = { selectedTab = it }
                     )
 
-                    1 -> PinsAndClipboardTabScreen(
+                    1 -> PhotoViewerScreen(
+                        studioRepo = studioRepo,
+                        standaloneMode = standalonePhotoViewerMode,
+                        initialUri = initialPdfUri ?: initialImageUri,
+                        initialIsPdf = initialPdfUri != null,
+                        onExitStandaloneToMain = {
+                            standalonePhotoViewerMode = false
+                            selectedTab = 0
+                        },
+                        onOpenInAnnotateStudio = { bmp, path ->
+                            studioBitmap = bmp
+                            studioBaseImagePath = path
+                            studioInitialAnnotations = emptyList()
+                            activeStudioSheet = StudioToolSheet.ANNOTATE
+                        },
+                        onOpenInProPhotoEditor = { bmp, path ->
+                            studioBitmap = bmp
+                            studioBaseImagePath = path
+                            studioInitialAnnotations = emptyList()
+                            activeStudioSheet = StudioToolSheet.PHOTO_EDITOR
+                        },
+                        onOpenOcrTool = { bmp ->
+                            if (!WhisperAndEntitlementCore.isFeatureUnlocked(ProFeatureKey.OFFLINE_OCR, entitlement)) {
+                                statusBanner = "端侧离线识字为 Pro 专业版功能"; standalonePhotoViewerMode = false; selectedTab = 4
+                            } else {
+                                studioBitmap = bmp
+                                activeStudioSheet = StudioToolSheet.OCR_TRANSLATE
+                            }
+                        },
+                        onOpenQrTool = { bmp ->
+                            studioBitmap = bmp
+                            activeStudioSheet = StudioToolSheet.QR_SCANNER
+                        },
+                        onOpenSplitCompare = { files ->
+                            studioMultiFiles = files
+                            activeStudioSheet = StudioToolSheet.SPLIT_COMPARE
+                        },
+                        onCopyText = { label, text ->
+                            copyTextToClipboard(context, label, text)
+                            statusBanner = "已复制 $label"
+                        },
+                        onNotify = { statusBanner = it }
+                    )
+
+                    2 -> Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PinShotColors.Card)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = pinsHistorySubTab == 0,
+                                onClick = { pinsHistorySubTab = 0 },
+                                label = { Text("贴图与剪贴板 (${pins.size}/${clipboardEntries.size})", fontSize = 12.sp) }
+                            )
+                            FilterChip(
+                                selected = pinsHistorySubTab == 1,
+                                onClick = { pinsHistorySubTab = 1 },
+                                label = { Text("历史与中转 (${studioHistory.size}/${stagingShelf.size})", fontSize = 12.sp) }
+                            )
+                        }
+                        if (pinsHistorySubTab == 0) {
+                            PinsAndClipboardTabScreen(
                         entitlement = entitlement,
                         pins = pins,
                         pinGroups = pinGroups,
@@ -1359,8 +1428,8 @@ fun PinShotMobileApp(
                         onRequirePro = { msg -> statusBanner = msg; selectedTab = 4 },
                         onNotify = { statusBanner = it }
                     )
-
-                    2 -> HistoryAndShelfTabScreen(
+                        } else {
+                            HistoryAndShelfTabScreen(
                         entitlement = entitlement,
                         history = studioHistory,
                         stagingShelf = stagingShelf,
@@ -1455,6 +1524,8 @@ fun PinShotMobileApp(
                         },
                         onRequirePro = { msg -> statusBanner = msg; selectedTab = 4 }
                     )
+                        }
+                    }
 
                     3 -> Column(modifier = Modifier.fillMaxSize()) {
                         if (!isInPipMode) {

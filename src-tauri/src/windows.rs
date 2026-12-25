@@ -44,8 +44,17 @@ pub const STUDIO_DARK_BG: Color = Color(17, 19, 28, 255);
 
 static MAIN_WINDOW_START_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_REVEALED: AtomicBool = AtomicBool::new(false);
+static STANDALONE_PHOTO_VIEWER_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MAIN_WINDOW_CLOAKED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_standalone_photo_viewer_mode(enabled: bool) {
+    STANDALONE_PHOTO_VIEWER_MODE.store(enabled, Ordering::SeqCst);
+}
+
+pub fn is_standalone_photo_viewer_mode() -> bool {
+    STANDALONE_PHOTO_VIEWER_MODE.load(Ordering::SeqCst)
+}
 static PENDING_REVEAL_WINDOWS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn pending_reveal_set() -> &'static Mutex<HashSet<String>> {
@@ -1143,6 +1152,7 @@ pub fn show_main_window(app: &AppHandle) {
 fn show_main_window_impl(app: &AppHandle, force_compositor_cycle: bool) {
     MAIN_WINDOW_START_MINIMIZED.store(false, Ordering::SeqCst);
     MAIN_WINDOW_REVEALED.store(true, Ordering::SeqCst);
+    STANDALONE_PHOTO_VIEWER_MODE.store(false, Ordering::SeqCst);
     if let Ok(mut pending) = pending_reveal_set().lock() {
         pending.remove(WINDOW_MAIN);
     }

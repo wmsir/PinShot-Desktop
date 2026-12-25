@@ -10,20 +10,26 @@ use crate::state::AppState;
 use crate::windows;
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use pinshot_core::{
+    compose_collage_grid_rgba, compute_rgba_dhash, dhash_hamming_distance, encode_gif89a,
     encode_rgba_frames_to_pdf, format_export_file_name, sanitize_filename_segment,
-    stitch_rgba_frames, CaptureHistoryItem, CaptureHistoryKind, ImageUploadResult,
-    MultiStitchDirection, MultiStitchOptions, PdfExportOptions, PhotoBatchItemResult,
-    PhotoBatchMode, PhotoBatchRequest, PhotoBatchResizeMode, PhotoBatchResult, PhotoEditorSession,
+    stamp_rgba_text_watermark, stitch_rgba_frames, CaptureHistoryItem, CaptureHistoryKind,
+    CollageGridOptions, CollageTemplateId, ImageUploadResult, MultiStitchDirection,
+    MultiStitchOptions, OfdDocumentData, PdfDocumentSummary, PdfExportOptions, PhotoBatchItemResult,
+    PhotoBatchMode, PhotoBatchRequest, PhotoBatchResizeMode, PhotoBatchResult, PhotoDocumentKind,
+    PhotoDuplicateGroup, PhotoDuplicateItem, PhotoDuplicateScanResult, PhotoEditorSession,
     PhotoExifMetadata, PhotoExportFormat, PhotoSiblingEntry, PinWindowMeta, ProFeatureKey,
 };
 use pinshot_platform::{
-    copy_rgba_to_clipboard, decode_gif_frame_rgba, decode_photo_file_universal, encode_photo_bytes,
-    encode_rgba_png_fast, extract_gif_frames_to_dir, inspect_photo_animation,
-    is_overwritable_photo_path, is_supported_photo_path, is_svg_photo_path,
-    list_folder_photo_entries, list_sibling_photo_entries, move_file_to_trash, now_epoch_ms,
+    copy_rgba_to_clipboard, create_standalone_photo_viewer_shortcut, decode_gif_frame_rgba,
+    decode_ico_entry_rgba, decode_photo_file_universal, encode_photo_bytes,
+    encode_photo_to_target_kb, encode_rgba_png_fast, extract_gif_frames_to_dir,
+    extract_pdf_embedded_jpegs, inspect_multipage_image, inspect_pdf_document,
+    inspect_photo_animation, is_ofd_document_path, is_overwritable_photo_path,
+    is_pdf_document_path, is_supported_photo_path, is_svg_photo_path, list_folder_photo_entries,
+    list_sibling_photo_entries, move_file_to_trash, now_epoch_ms, parse_ofd_document,
     read_photo_exif_metadata, resize_rgba_bilinear_platform, resolve_unique_file_path,
-    save_bytes_to_dir, set_desktop_wallpaper, system_time_to_epoch_ms, RgbaFrame,
-    MAX_PHOTO_DECODE_DIMENSION,
+    save_bytes_to_dir, set_desktop_wallpaper, sha256_hex_bytes, system_time_to_epoch_ms,
+    RgbaFrame, MAX_PHOTO_DECODE_DIMENSION,
 };
 use serde::Deserialize;
 use std::fs;
@@ -79,6 +85,10 @@ struct PhotoSessionBuildInput {
     created_at_ms: u64,
     modified_at_ms: u64,
     folder_path: Option<String>,
+    document_kind: PhotoDocumentKind,
+    multi_page_count: u32,
+    pdf_summary: Option<PdfDocumentSummary>,
+    ofd_document: Option<OfdDocumentData>,
 }
 
 /// Strips active/dangerous SVG elements (`<script>`, `<foreignObject>`, `<iframe>`, `<object>`,
@@ -215,6 +225,10 @@ fn store_and_activate_photo_session(
         created_at_ms: input.created_at_ms,
         modified_at_ms: input.modified_at_ms,
         folder_path: input.folder_path,
+        document_kind: input.document_kind,
+        multi_page_count: input.multi_page_count.max(1),
+        pdf_summary: input.pdf_summary,
+        ofd_document: input.ofd_document,
     };
 
     let prev_fid = state
@@ -271,6 +285,93 @@ pub async fn open_photo_file_in_editor_internal(
             .map(|p| p.to_string_lossy().into_owned());
         let (siblings, sibling_idx) = list_sibling_photo_entries(&path_for_io);
 
+        if is_pdf_document_path(&path_for_io) {
+            const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
+            if file_size > MAX_PDF_FILE_BYTES {
+                return Err("PDF 文件体积超过 64 MB 限制，无法在内置看图器打开".to_string());
+            }
+            let raw_pdf = fs::read(&path_for_io)
+                .map_err(|e| format!("读取 PDF 文档失败: {e}"))?;
+            let summary = inspect_pdf_document(&raw_pdf);
+            let placeholder = RgbaFrame::new(1, 1, vec![255, 255, 255, 255])
+                .map_err(|e| e.to_string())?;
+            return Ok(PhotoSessionBuildInput {
+                frame: placeholder,
+                source_path: Some(normalized_for_io),
+                file_name,
+                format_label: "PDF".to_string(),
+                orig_w: 1240,
+                orig_h: 1754,
+                file_size_bytes: file_size,
+                exif_orientation: 1,
+                can_overwrite_original: false,
+                svg_data_url: None,
+                siblings,
+                current_sibling_index: sibling_idx,
+                is_animated: false,
+                frame_count: 1,
+                frame_delays_ms: Vec::new(),
+                exif: PhotoExifMetadata::default(),
+                created_at_ms,
+                modified_at_ms,
+                folder_path,
+                document_kind: PhotoDocumentKind::Pdf,
+                multi_page_count: summary.page_count.max(1),
+                pdf_summary: Some(summary),
+                ofd_document: None,
+            });
+        }
+
+        if is_ofd_document_path(&path_for_io) {
+            const MAX_OFD_FILE_BYTES: u64 = 32 * 1024 * 1024;
+            if file_size > MAX_OFD_FILE_BYTES {
+                return Err("OFD 文档体积超过 32 MB 限制，无法在内置看图器打开".to_string());
+            }
+            let raw_ofd = fs::read(&path_for_io)
+                .map_err(|e| format!("读取 OFD 文档失败: {e}"))?;
+            let ofd = parse_ofd_document(&raw_ofd).map_err(|e| e.to_string())?;
+            let first_w = ofd
+                .pages
+                .first()
+                .map(|p| (p.width_mm * 5.0).round() as u32)
+                .unwrap_or(1050)
+                .clamp(400, 3000);
+            let first_h = ofd
+                .pages
+                .first()
+                .map(|p| (p.height_mm * 5.0).round() as u32)
+                .unwrap_or(700)
+                .clamp(400, 4000);
+            let page_cnt = ofd.page_count.max(1);
+            let placeholder = RgbaFrame::new(1, 1, vec![255, 255, 255, 255])
+                .map_err(|e| e.to_string())?;
+            return Ok(PhotoSessionBuildInput {
+                frame: placeholder,
+                source_path: Some(normalized_for_io),
+                file_name,
+                format_label: "OFD".to_string(),
+                orig_w: first_w,
+                orig_h: first_h,
+                file_size_bytes: file_size,
+                exif_orientation: 1,
+                can_overwrite_original: false,
+                svg_data_url: None,
+                siblings,
+                current_sibling_index: sibling_idx,
+                is_animated: false,
+                frame_count: 1,
+                frame_delays_ms: Vec::new(),
+                exif: PhotoExifMetadata::default(),
+                created_at_ms,
+                modified_at_ms,
+                folder_path,
+                document_kind: PhotoDocumentKind::Ofd,
+                multi_page_count: page_cnt,
+                pdf_summary: None,
+                ofd_document: Some(ofd),
+            });
+        }
+
         if is_svg_photo_path(&path_for_io) {
             if file_size > MAX_SVG_FILE_BYTES {
                 return Err("SVG 文件体积超过 4 MB 限制，无法在内置看图器打开".to_string());
@@ -303,6 +404,10 @@ pub async fn open_photo_file_in_editor_internal(
                 created_at_ms,
                 modified_at_ms,
                 folder_path,
+                document_kind: PhotoDocumentKind::Image,
+                multi_page_count: 1,
+                pdf_summary: None,
+                ofd_document: None,
             });
         }
 
@@ -329,9 +434,10 @@ pub async fn open_photo_file_in_editor_internal(
                 .map_err(|e| format!("无法解码该照片文件：{e}"))?,
         };
 
-        // Read bounded header/file bytes for EXIF metadata & animation frame inspection.
+        // Read bounded header/file bytes for EXIF metadata, multi-page ICO/TIFF & animation inspection.
         let mut exif = PhotoExifMetadata::default();
         let mut anim = pinshot_platform::PhotoAnimationInfo::default();
+        let mut multi_page_count = 1u32;
         if file_size > 0 && file_size <= 64 * 1024 * 1024 {
             if let Ok(raw_bytes) = fs::read(&path_for_io) {
                 exif = read_photo_exif_metadata(&raw_bytes);
@@ -340,6 +446,9 @@ pub async fn open_photo_file_in_editor_internal(
                     "GIF" | "WEBP" | "WebP" | "PNG" | "APNG"
                 ) {
                     anim = inspect_photo_animation(&raw_bytes, &decoded.format_label);
+                }
+                if matches!(decoded.format_label.as_str(), "ICO" | "TIFF" | "TIF") {
+                    multi_page_count = inspect_multipage_image(&raw_bytes, &decoded.format_label);
                 }
             }
         }
@@ -365,6 +474,10 @@ pub async fn open_photo_file_in_editor_internal(
             created_at_ms,
             modified_at_ms,
             folder_path,
+            document_kind: PhotoDocumentKind::Image,
+            multi_page_count,
+            pdf_summary: None,
+            ofd_document: None,
         })
     })
     .await
@@ -417,6 +530,247 @@ pub fn open_photo_viewer_empty(app: AppHandle) -> Result<(), String> {
     windows::open_photo_editor_window(&app)
 }
 
+/// Reports whether the Photo Viewer was launched in standalone mode (`--viewer` or OS "Open With").
+#[tauri::command]
+pub fn is_photo_viewer_standalone() -> bool {
+    windows::is_standalone_photo_viewer_mode()
+}
+
+/// Switches from the standalone Photo Viewer back to the full PinShot main dashboard window.
+#[tauri::command]
+pub fn open_main_dashboard_from_viewer(app: AppHandle) -> Result<(), String> {
+    windows::show_main_window(&app);
+    Ok(())
+}
+
+/// Creates a dedicated desktop shortcut (`瞬贴极速看图`) that launches the standalone Photo Viewer directly.
+#[tauri::command]
+pub async fn create_photo_viewer_shortcut(app: AppHandle) -> Result<String, String> {
+    let created = tauri::async_runtime::spawn_blocking(|| {
+        create_standalone_photo_viewer_shortcut().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("创建快捷方式线程异常: {e}"))??;
+    let st = app.state::<AppState>();
+    windows::show_action_result_toast(
+        &app,
+        &st,
+        "独立极速看图入口已就绪",
+        &created,
+        "success",
+    );
+    Ok(created)
+}
+
+/// Decodes a specific 0-based resolution layer of a multi-size ICO icon into `AppState.frames`.
+#[tauri::command]
+pub async fn photo_extract_ico_entry(
+    app: AppHandle,
+    file_path: String,
+    entry_index: u32,
+) -> Result<String, String> {
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let pb = validate_session_photo_path(&st, &file_path)?;
+        let bytes = fs::read(&pb).map_err(|e| format!("读取 ICO 文件失败: {e}"))?;
+        let frame = decode_ico_entry_rgba(&bytes, entry_index).map_err(|e| e.to_string())?;
+        let (fid, entry) = st
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?
+            .insert_and_get_entry(frame, "ico_layer");
+        let _ = entry.encoded_png();
+        Ok::<String, String>(fid)
+    })
+    .await
+    .map_err(|e| format!("读取 ICO 图标层线程异常: {e}"))?
+}
+
+/// Extracts all embedded JPEG images from the active PDF document into `target_dir`.
+#[tauri::command]
+pub async fn photo_extract_pdf_images(
+    app: AppHandle,
+    file_path: String,
+    target_dir: String,
+) -> Result<u32, String> {
+    let app_bg = app.clone();
+    let count = tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let pb = validate_session_photo_path(&st, &file_path)?;
+        let safe_dir = crate::state::validate_export_target_dir(&target_dir, &st.app_data_dir)?;
+        let bytes = fs::read(&pb).map_err(|e| format!("读取 PDF 文件失败: {e}"))?;
+        let jpegs = extract_pdf_embedded_jpegs(&bytes, 100);
+        if jpegs.is_empty() {
+            return Err("当前 PDF 文档未包含可直接提取的内嵌位图图像".to_string());
+        }
+        let stem = pb
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sanitize_filename_segment)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "pdf_image".to_string());
+        let mut written = 0u32;
+        for (idx, jpg) in jpegs.iter().enumerate() {
+            let fname = format!("{stem}_img_{:03}.jpg", idx + 1);
+            let out_path = resolve_unique_file_path(&safe_dir, &fname);
+            fs::write(&out_path, jpg).map_err(|e| format!("写出 PDF 提取图片失败: {e}"))?;
+            written = written.saturating_add(1);
+        }
+        Ok::<u32, String>(written)
+    })
+    .await
+    .map_err(|e| format!("PDF 提图线程异常: {e}"))??;
+
+    let st = app.state::<AppState>();
+    windows::show_action_result_toast(
+        &app,
+        &st,
+        "PDF 提图完成",
+        &format!("已成功提取 {count} 张原图"),
+        "success",
+    );
+    Ok(count)
+}
+
+/// Scans the current viewer folder for exact (SHA-256) and perceptually similar (8×8 dHash)
+/// duplicate photos, ranking the highest-resolution / largest copy as recommended to keep.
+#[tauri::command]
+pub async fn photo_find_duplicates_in_folder(
+    app: AppHandle,
+    folder_path: String,
+    max_hamming: Option<u32>,
+) -> Result<PhotoDuplicateScanResult, String> {
+    let threshold = max_hamming.unwrap_or(6).clamp(0, 14);
+    let normalized = normalize_local_image_path(&folder_path);
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let dir = PathBuf::from(&normalized);
+        if !dir.is_dir() {
+            return Err("当前文件夹不存在或不可访问".to_string());
+        }
+        let entries = list_folder_photo_entries(&dir);
+        let max_scan = entries.len().min(180);
+        struct ScannedPhoto {
+            path: String,
+            file_name: String,
+            width: u32,
+            height: u32,
+            file_size: u64,
+            thumb_token: String,
+            sha256: String,
+            dhash: u64,
+        }
+        let mut scanned: Vec<ScannedPhoto> = Vec::with_capacity(max_scan);
+        for item in entries.iter().take(max_scan) {
+            let pb = PathBuf::from(&item.path);
+            if is_svg_photo_path(&pb) || !st.is_path_in_photo_viewer_session(&pb) {
+                continue;
+            }
+            let Ok(raw_bytes) = fs::read(&pb) else {
+                continue;
+            };
+            if raw_bytes.len() > 48 * 1024 * 1024 {
+                continue;
+            }
+            let sha = sha256_hex_bytes(&raw_bytes);
+            let Ok(dec) = decode_photo_file_universal(&pb, 256) else {
+                continue;
+            };
+            let dhash = compute_rgba_dhash(&dec.frame.rgba, dec.frame.width, dec.frame.height);
+            let tok_hash = sha256_hex_bytes(pb.to_string_lossy().as_bytes());
+            scanned.push(ScannedPhoto {
+                path: item.path.clone(),
+                file_name: item.file_name.clone(),
+                width: dec.original_width,
+                height: dec.original_height,
+                file_size: item.file_size_bytes,
+                thumb_token: format!("pt_{}", &tok_hash[..20]),
+                sha256: sha,
+                dhash,
+            });
+        }
+
+        let n = scanned.len();
+        let mut visited = vec![false; n];
+        let mut groups = Vec::new();
+        let mut reclaimable_bytes = 0u64;
+
+        for i in 0..n {
+            if visited[i] {
+                continue;
+            }
+            let mut cluster = vec![i];
+            let mut all_exact = true;
+            let mut worst_dist = 0u32;
+            for j in (i + 1)..n {
+                if visited[j] {
+                    continue;
+                }
+                let exact = scanned[i].sha256 == scanned[j].sha256;
+                let dist = if exact {
+                    0
+                } else {
+                    dhash_hamming_distance(scanned[i].dhash, scanned[j].dhash)
+                };
+                if exact || dist <= threshold {
+                    visited[j] = true;
+                    cluster.push(j);
+                    if !exact {
+                        all_exact = false;
+                        worst_dist = worst_dist.max(dist);
+                    }
+                }
+            }
+            if cluster.len() >= 2 {
+                visited[i] = true;
+                // Keep highest pixel area (or largest file size) first
+                cluster.sort_by(|&a, &b| {
+                    let pa = u64::from(scanned[a].width) * u64::from(scanned[a].height);
+                    let pb = u64::from(scanned[b].width) * u64::from(scanned[b].height);
+                    pb.cmp(&pa).then_with(|| scanned[b].file_size.cmp(&scanned[a].file_size))
+                });
+                let mut items = Vec::with_capacity(cluster.len());
+                for (pos, &idx) in cluster.iter().enumerate() {
+                    let sp = &scanned[idx];
+                    if pos > 0 {
+                        reclaimable_bytes = reclaimable_bytes.saturating_add(sp.file_size);
+                    }
+                    items.push(PhotoDuplicateItem {
+                        path: sp.path.clone(),
+                        file_name: sp.file_name.clone(),
+                        width: sp.width,
+                        height: sp.height,
+                        file_size_bytes: sp.file_size,
+                        thumb_token: sp.thumb_token.clone(),
+                        recommended_keep: pos == 0,
+                    });
+                }
+                let sim_pct = if all_exact {
+                    100
+                } else {
+                    ((64u32.saturating_sub(worst_dist)) * 100 / 64).clamp(70, 99) as u8
+                };
+                groups.push(PhotoDuplicateGroup {
+                    group_id: format!("dup_{}", groups.len() + 1),
+                    exact_match: all_exact,
+                    similarity_pct: sim_pct,
+                    items,
+                });
+            }
+        }
+
+        Ok::<PhotoDuplicateScanResult, String>(PhotoDuplicateScanResult {
+            scanned_count: n as u32,
+            duplicate_groups: groups,
+            reclaimable_bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("扫描相似图片线程异常: {e}"))?
+}
+
 #[tauri::command]
 pub async fn open_frame_in_photo_editor(
     app: AppHandle,
@@ -464,6 +818,10 @@ pub async fn open_frame_in_photo_editor(
             created_at_ms: 0,
             modified_at_ms: 0,
             folder_path: None,
+            document_kind: PhotoDocumentKind::Image,
+            multi_page_count: 1,
+            pdf_summary: None,
+            ofd_document: None,
         },
     )
 }
@@ -902,8 +1260,27 @@ pub async fn photo_batch_process(
                             continue;
                         }
                     };
-                    let resized = apply_batch_resize(decoded.frame, &request);
-                    let encoded = match encode_photo_bytes(&resized, request.format, quality) {
+                    let mut resized = apply_batch_resize(decoded.frame, &request);
+                    if !request.watermark_text.trim().is_empty() {
+                        stamp_rgba_text_watermark(
+                            &mut resized.rgba,
+                            resized.width,
+                            resized.height,
+                            &request.watermark_text,
+                            &request.watermark_position,
+                            if request.watermark_opacity == 0 {
+                                42
+                            } else {
+                                request.watermark_opacity
+                            },
+                        );
+                    }
+                    let encoded = match encode_photo_to_target_kb(
+                        &resized,
+                        request.format,
+                        request.target_max_kb,
+                        quality,
+                    ) {
                         Ok(b) => b,
                         Err(e) => {
                             failed = failed.saturating_add(1);
@@ -1102,6 +1479,193 @@ pub async fn photo_batch_process(
                     succeeded,
                     failed,
                     total_output_bytes: pdf_bytes.len() as u64,
+                    combined_output_path: Some(out_str),
+                    items,
+                })
+            }
+            PhotoBatchMode::CollageGrid => {
+                let mut decoded_frames: Vec<RgbaFrame> = Vec::new();
+                let mut items = Vec::new();
+                let mut failed = 0u32;
+                for src in paths.iter().take(9) {
+                    let src_str = src.to_string_lossy().into_owned();
+                    match decode_photo_file_universal(src, 2000) {
+                        Ok(d) => {
+                            decoded_frames.push(d.frame);
+                            items.push(PhotoBatchItemResult {
+                                source_path: src_str,
+                                output_path: String::new(),
+                                success: true,
+                                error: String::new(),
+                                output_bytes: 0,
+                            });
+                        }
+                        Err(e) => {
+                            failed = failed.saturating_add(1);
+                            items.push(PhotoBatchItemResult {
+                                source_path: src_str,
+                                output_path: String::new(),
+                                success: false,
+                                error: e.to_string(),
+                                output_bytes: 0,
+                            });
+                        }
+                    }
+                }
+                if decoded_frames.is_empty() {
+                    return Err("所选图片均无法解码，创意拼图失败".to_string());
+                }
+                let refs: Vec<(&[u8], u32, u32)> = decoded_frames
+                    .iter()
+                    .map(|f| (f.rgba.as_slice(), f.width, f.height))
+                    .collect();
+                let opts = CollageGridOptions {
+                    template: CollageTemplateId::parse(&request.collage_template),
+                    canvas_width: if request.resize_width >= 400 {
+                        request.resize_width.clamp(400, 4096)
+                    } else {
+                        1800
+                    },
+                    gap_px: request.stitch_gap_px.min(80),
+                    padding_px: 24,
+                    corner_radius_px: request.collage_corner_radius.min(64),
+                    background_hex: if request.collage_bg_color.trim().is_empty() {
+                        "#FFFFFF".to_string()
+                    } else {
+                        request.collage_bg_color.clone()
+                    },
+                };
+                let (mut rgba, w, h) = compose_collage_grid_rgba(&refs, &opts)?;
+                if !request.watermark_text.trim().is_empty() {
+                    stamp_rgba_text_watermark(
+                        &mut rgba,
+                        w,
+                        h,
+                        &request.watermark_text,
+                        &request.watermark_position,
+                        if request.watermark_opacity == 0 {
+                            42
+                        } else {
+                            request.watermark_opacity
+                        },
+                    );
+                }
+                let combined_frame = RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())?;
+                let out_fmt = if request.format == PhotoExportFormat::Ico {
+                    PhotoExportFormat::Png
+                } else {
+                    request.format
+                };
+                let encoded = encode_photo_to_target_kb(
+                    &combined_frame,
+                    out_fmt,
+                    request.target_max_kb,
+                    quality,
+                )
+                .map_err(|e| format!("编码创意拼图失败: {e}"))?;
+                let raw_prefix = sanitize_filename_segment(request.rename_prefix.trim());
+                let stem = if request.rename_enabled && !raw_prefix.is_empty() {
+                    raw_prefix
+                } else {
+                    format!("PinShot_Collage_{}", now_epoch_ms() / 1000)
+                };
+                let out_path =
+                    resolve_unique_file_path(&safe_dir, &format!("{stem}.{}", out_fmt.extension()));
+                fs::write(&out_path, &encoded).map_err(|e| format!("写入拼图文件失败: {e}"))?;
+                let out_str = out_path.to_string_lossy().into_owned();
+                let succeeded = decoded_frames.len() as u32;
+
+                Ok(PhotoBatchResult {
+                    target_dir: safe_dir.to_string_lossy().into_owned(),
+                    total,
+                    succeeded,
+                    failed,
+                    total_output_bytes: encoded.len() as u64,
+                    combined_output_path: Some(out_str),
+                    items,
+                })
+            }
+            PhotoBatchMode::MakeGif => {
+                let target_w = if request.gif_max_width >= 120 {
+                    request.gif_max_width.clamp(120, 960)
+                } else {
+                    640
+                };
+                let fps = if request.gif_fps >= 1 {
+                    request.gif_fps.clamp(1, 20)
+                } else {
+                    3
+                };
+                let mut decoded_frames: Vec<RgbaFrame> = Vec::new();
+                let mut items = Vec::new();
+                let mut failed = 0u32;
+                let mut canvas_dims: Option<(u32, u32)> = None;
+                for src in paths.iter().take(48) {
+                    let src_str = src.to_string_lossy().into_owned();
+                    match decode_photo_file_universal(src, target_w) {
+                        Ok(d) => {
+                            let (tw, th) = if let Some(dims) = canvas_dims {
+                                dims
+                            } else {
+                                let w = d.frame.width.min(target_w).max(64);
+                                let h = ((f64::from(d.frame.height) * f64::from(w)
+                                    / f64::from(d.frame.width.max(1)))
+                                .round() as u32)
+                                    .clamp(64, 960);
+                                canvas_dims = Some((w, h));
+                                (w, h)
+                            };
+                            let norm = if d.frame.width == tw && d.frame.height == th {
+                                d.frame
+                            } else {
+                                resize_rgba_bilinear_platform(&d.frame, tw, th)
+                            };
+                            decoded_frames.push(norm);
+                            items.push(PhotoBatchItemResult {
+                                source_path: src_str,
+                                output_path: String::new(),
+                                success: true,
+                                error: String::new(),
+                                output_bytes: 0,
+                            });
+                        }
+                        Err(e) => {
+                            failed = failed.saturating_add(1);
+                            items.push(PhotoBatchItemResult {
+                                source_path: src_str,
+                                output_path: String::new(),
+                                success: false,
+                                error: e.to_string(),
+                                output_bytes: 0,
+                            });
+                        }
+                    }
+                }
+                if decoded_frames.len() < 2 {
+                    return Err("多图合成 GIF 至少需要 2 张有效图片".to_string());
+                }
+                let (gw, gh) = canvas_dims.unwrap_or((640, 480));
+                let frame_refs: Vec<&[u8]> =
+                    decoded_frames.iter().map(|f| f.rgba.as_slice()).collect();
+                let gif_bytes =
+                    encode_gif89a(&frame_refs, gw as u16, gh as u16, u32::from(fps))?;
+                let raw_prefix = sanitize_filename_segment(request.rename_prefix.trim());
+                let stem = if request.rename_enabled && !raw_prefix.is_empty() {
+                    raw_prefix
+                } else {
+                    format!("PinShot_Animated_{}", now_epoch_ms() / 1000)
+                };
+                let out_path = resolve_unique_file_path(&safe_dir, &format!("{stem}.gif"));
+                fs::write(&out_path, &gif_bytes).map_err(|e| format!("写入 GIF 文件失败: {e}"))?;
+                let out_str = out_path.to_string_lossy().into_owned();
+                let succeeded = decoded_frames.len() as u32;
+
+                Ok(PhotoBatchResult {
+                    target_dir: safe_dir.to_string_lossy().into_owned(),
+                    total,
+                    succeeded,
+                    failed,
+                    total_output_bytes: gif_bytes.len() as u64,
                     combined_output_path: Some(out_str),
                     items,
                 })

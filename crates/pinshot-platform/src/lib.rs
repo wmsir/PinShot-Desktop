@@ -1,4 +1,5 @@
 pub mod common;
+pub mod doc_reader;
 pub mod ocr_preprocess;
 pub mod photo_exif;
 pub mod ppocr_engine;
@@ -27,6 +28,12 @@ pub use ppocr_engine::{
     DEFAULT_PPOCR_MANIFEST_URL, DEFAULT_PPOCR_VERSION, ORT_RUNTIME_LIB_NAME,
 };
 
+pub use doc_reader::{
+    create_standalone_photo_viewer_shortcut, decode_ico_entry_rgba, encode_photo_to_target_kb,
+    extract_pdf_embedded_jpegs, inspect_multipage_image, inspect_pdf_document,
+    is_ofd_document_path, is_pdf_document_path, is_supported_viewer_document_path,
+    parse_ofd_document, SUPPORTED_VIEWER_DOC_EXTENSIONS,
+};
 pub use photo_exif::{
     decode_gif_frame_rgba, decode_photo_thumbnail_jpeg, extract_gif_frames_to_dir,
     inspect_photo_animation, natural_cmp_str, read_photo_exif_metadata, PhotoAnimationInfo,

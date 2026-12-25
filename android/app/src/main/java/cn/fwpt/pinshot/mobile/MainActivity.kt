@@ -24,6 +24,8 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     private var incomingMediaUri by mutableStateOf<Uri?>(null)
     private var incomingImageUri by mutableStateOf<Uri?>(null)
+    private var incomingPdfUri by mutableStateOf<Uri?>(null)
+    private var launchStandaloneViewer by mutableStateOf(false)
     private var shortcutEventCounter by mutableStateOf(0)
     private var latestShortcutAction by mutableStateOf<HardwareShortcutAction?>(null)
     private var latestPercentJump by mutableStateOf<Int?>(null)
@@ -38,6 +40,8 @@ class MainActivity : ComponentActivity() {
             PinShotMobileApp(
                 initialMediaUri = incomingMediaUri,
                 initialImageUri = incomingImageUri,
+                initialPdfUri = incomingPdfUri,
+                startStandaloneViewer = launchStandaloneViewer,
                 shortcutTick = shortcutEventCounter,
                 shortcutAction = latestShortcutAction,
                 percentJump = latestPercentJump,
@@ -70,9 +74,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dispatchIncomingIntent(intent: Intent?) {
+        if (intent?.action == "cn.fwpt.pinshot.ACTION_STANDALONE_VIEWER") {
+            launchStandaloneViewer = true
+            return
+        }
+        val pdfUri = extractIncomingPdfUri(intent)
+        if (pdfUri != null) {
+            incomingPdfUri = pdfUri
+            launchStandaloneViewer = true
+            return
+        }
         val imgUri = extractIncomingImageUri(intent)
         if (imgUri != null) {
             incomingImageUri = imgUri
+            launchStandaloneViewer = true
             return
         }
         extractIncomingMediaUri(intent)?.let { incomingMediaUri = it }
@@ -159,6 +174,25 @@ class MainActivity : ComponentActivity() {
         if (!mime.startsWith("image/", ignoreCase = true)) return null
         return when (intent.action) {
             Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            else -> null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractIncomingPdfUri(intent: Intent?): Uri? {
+        if (intent == null) return null
+        val mime = intent.type.orEmpty()
+        val data = intent.data
+        val isPdf = mime.equals("application/pdf", ignoreCase = true) ||
+            data?.toString()?.lowercase()?.endsWith(".pdf") == true
+        if (!isPdf) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> data
             Intent.ACTION_SEND -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {

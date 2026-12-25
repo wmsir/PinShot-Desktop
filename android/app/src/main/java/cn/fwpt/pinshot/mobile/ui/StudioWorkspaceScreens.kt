@@ -249,6 +249,14 @@ fun StudioLaunchpadTabScreen(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
+                    onClick = { onJumpTab(1) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = STUDIO_BTN_PAD
+                ) {
+                    Text("极速看图(独立)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
                     onClick = { onRequestScreenCapture(3000L) },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp),
@@ -329,8 +337,8 @@ fun StudioLaunchpadTabScreen(
 
         // Quick Workspace Counters
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            QuickStatTile("桌面贴图", "$pinCount 张", Modifier.weight(1f)) { onJumpTab(1) }
-            QuickStatTile("剪贴板", "$clipboardCount 条", Modifier.weight(1f)) { onJumpTab(1) }
+            QuickStatTile("极速看图", "独立全能", Modifier.weight(1f)) { onJumpTab(1) }
+            QuickStatTile("贴图剪贴", "$pinCount/$clipboardCount", Modifier.weight(1f)) { onJumpTab(2) }
             QuickStatTile("历史/中转", "${recentHistory.size}/$shelfCount", Modifier.weight(1f)) { onJumpTab(2) }
             QuickStatTile("全能影音", "全格式", Modifier.weight(1f)) { onJumpTab(3) }
         }

@@ -14,10 +14,14 @@
     folderPath: string | null;
     sortField: ViewerSortField;
     sortAsc: boolean;
+    favoritePaths?: string[];
     onSortChange: (field: ViewerSortField, asc: boolean) => void;
     onOpenPhoto: (path: string) => void;
     onOpenBatchWithPaths: (paths: string[]) => void;
     onComparePair: (leftPath: string, rightPath: string) => void;
+    onToggleFavorite?: (path: string) => void;
+    onOpenDuplicateFinder?: () => void;
+    onPrintSelected?: (paths: string[]) => void;
     onCloseGallery: () => void;
   }
 
@@ -27,19 +31,26 @@
     folderPath,
     sortField,
     sortAsc,
+    favoritePaths = [],
     onSortChange,
     onOpenPhoto,
     onOpenBatchWithPaths,
     onComparePair,
+    onToggleFavorite,
+    onOpenDuplicateFinder,
+    onPrintSelected,
     onCloseGallery,
   }: Props = $props();
 
   let searchQuery = $state('');
+  let favoritesOnly = $state(false);
   let selectedPaths = $state<string[]>([]);
 
-  const visibleList = $derived(
-    sortAndFilterSiblings(siblings, sortField, sortAsc, searchQuery)
-  );
+  const favoriteSet = $derived(new Set(favoritePaths));
+  const visibleList = $derived.by(() => {
+    const base = sortAndFilterSiblings(siblings, sortField, sortAsc, searchQuery);
+    return favoritesOnly ? base.filter((s) => favoriteSet.has(s.path)) : base;
+  });
   const selectedSet = $derived(new Set(selectedPaths));
 
   function toggleSelect(path: string, e: MouseEvent): void {
@@ -123,6 +134,42 @@
         {selectedPaths.length > 0 && selectedPaths.length === visibleList.length ? '取消全选' : '全选'}
       </button>
 
+      <button
+        type="button"
+        class="btn btn-sm"
+        class:btn-soft={favoritesOnly}
+        class:btn-secondary={!favoritesOnly}
+        aria-label="仅筛选已收藏照片"
+        onclick={() => (favoritesOnly = !favoritesOnly)}
+      >
+        <Icon name="star" size={12} />
+        仅收藏
+      </button>
+
+      {#if onOpenDuplicateFinder && folderPath}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="扫描当前目录相似与重复图片"
+          onclick={onOpenDuplicateFinder}
+        >
+          <Icon name="search" size={12} />
+          相似去重
+        </button>
+      {/if}
+
+      {#if onPrintSelected && selectedPaths.length >= 1}
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          aria-label="将选中图片进行一页多张排版打印"
+          onclick={() => onPrintSelected(selectedPaths)}
+        >
+          <Icon name="file-text" size={12} />
+          拼版打印 ({selectedPaths.length})
+        </button>
+      {/if}
+
       {#if selectedPaths.length === 2}
         <button
           type="button"
@@ -205,6 +252,21 @@
                   <Icon name="check" size={11} />
                 {/if}
               </button>
+
+              {#if onToggleFavorite}
+                <button
+                  type="button"
+                  class="pg-fav-btn"
+                  class:starred={favoriteSet.has(item.path)}
+                  aria-label={favoriteSet.has(item.path) ? `取消收藏 ${item.fileName}` : `收藏 ${item.fileName}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    onToggleFavorite(item.path);
+                  }}
+                >
+                  <Icon name="star" size={12} />
+                </button>
+              {/if}
 
               <span class="pg-fmt-pill mono">{item.formatLabel}</span>
             </div>
@@ -404,6 +466,29 @@
   .pg-check-btn.checked {
     background: #10b981;
     border-color: #10b981;
+  }
+
+  .pg-fav-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(15, 23, 42, 0.62);
+    color: rgba(248, 250, 252, 0.72);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .pg-fav-btn.starred {
+    background: rgba(245, 158, 11, 0.92);
+    border-color: #fbbf24;
+    color: #0f172a;
   }
 
   .pg-fmt-pill {

@@ -101,7 +101,7 @@ enum FwptTelemetryService {
         let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .prefix(40)
-            .description ?? "1.12.15"
+            .description ?? "1.12.16"
         let hwModel = String(hardwareModelIdentifier().prefix(64))
         let genericName = String("\(meta.genericModel) (\(hwModel))".prefix(64))
         let localeRaw = Locale.preferredLanguages.first ?? Locale.current.identifier
@@ -110,7 +110,7 @@ enum FwptTelemetryService {
         let payload = DevicePingPayload(
             appKey: "pinshot",
             deviceId: anonId,
-            appVersion: appVersion.isEmpty ? "1.12.15" : appVersion,
+            appVersion: appVersion.isEmpty ? "1.12.16" : appVersion,
             os: "ios",
             osVersion: String(meta.osVersion.prefix(48)),
             arch: cpuArchitecture(),

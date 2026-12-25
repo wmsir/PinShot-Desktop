@@ -1,0 +1,494 @@
+import CryptoKit
+import ImageIO
+import PDFKit
+import Photos
+import PinShotCore
+import UIKit
+import UniformTypeIdentifiers
+import Vision
+
+struct IosAnimatedSequence {
+    let frames: [UIImage]
+    let delaysSec: [Double]
+}
+
+enum IosBatchMode: String, CaseIterable {
+    case convertCompress = "批量转格式/压体积/水印"
+    case collageGrid = "创意宫格拼图"
+    case stitchVertical = "纵向长拼图"
+    case stitchHorizontal = "横向拼图"
+    case mergePdf = "合并多页PDF"
+    case makeGif = "多图合成GIF"
+}
+
+enum PhotoViewerNativeEngine {
+
+    // MARK: - 1. Photos Library Album Scanner & Asset Loader
+
+    static func fetchPhotosLibraryItems(limit: Int = 300) async -> [PhotoViewerAlbumItem] {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            let opts = PHFetchOptions()
+            opts.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: false)]
+            opts.fetchLimit = limit
+            let assets = PHAsset.fetchAssets(with: .image, options: opts)
+            var out: [PhotoViewerAlbumItem] = []
+            assets.enumerateObjects { asset, _, _ in
+                let resources = PHAssetResource.assetResources(for: asset)
+                let fname = resources.first?.originalFilename ?? "IMG_\(asset.localIdentifier.prefix(8)).jpg"
+                let ext = (fname as NSString).pathExtension.uppercased()
+                let fmt = ext.isEmpty ? "IMG" : ext
+                let sizeVal = (resources.first?.value(forKey: "fileSize") as? Int64) ?? 0
+                let modSec = Int64(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0)
+                out.append(
+                    PhotoViewerAlbumItem(
+                        id: "ph_\(asset.localIdentifier)",
+                        sourceKey: asset.localIdentifier,
+                        displayName: fname,
+                        albumName: asset.mediaSubtypes.contains(.photoScreenshot) ? "截屏" : "系统相册",
+                        formatLabel: fmt,
+                        sizeBytes: sizeVal,
+                        modifiedSec: modSec,
+                        width: asset.pixelWidth,
+                        height: asset.pixelHeight,
+                        isPdf: false,
+                        isPhotosAsset: true
+                    )
+                )
+            }
+            return out
+        }.value
+    }
+
+    static func loadRawData(for item: PhotoViewerAlbumItem) async -> Data? {
+        if item.isPhotosAsset {
+            let res = PHAsset.fetchAssets(withLocalIdentifiers: [item.sourceKey], options: nil)
+            guard let asset = res.firstObject else { return nil }
+            return await withCheckedContinuation { cont in
+                let opts = PHImageRequestOptions()
+                opts.isNetworkAccessAllowed = true
+                opts.deliveryMode = .highQualityFormat
+                let lock = NSLock()
+                var resumed = false
+                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: opts) { data, _, _, _ in
+                    lock.lock()
+                    let shouldResume = !resumed
+                    resumed = true
+                    lock.unlock()
+                    if shouldResume {
+                        cont.resume(returning: data)
+                    }
+                }
+            }
+        }
+        let url = URL(fileURLWithPath: item.sourceKey)
+        return try? Data(contentsOf: url)
+    }
+
+    static func loadThumbnail(for item: PhotoViewerAlbumItem, targetSize: CGSize = CGSize(width: 240, height: 240)) async -> UIImage? {
+        if item.isPhotosAsset {
+            let res = PHAsset.fetchAssets(withLocalIdentifiers: [item.sourceKey], options: nil)
+            guard let asset = res.firstObject else { return nil }
+            return await withCheckedContinuation { cont in
+                let opts = PHImageRequestOptions()
+                opts.deliveryMode = .fastFormat
+                opts.resizeMode = .fast
+                opts.isNetworkAccessAllowed = true
+                let lock = NSLock()
+                var resumed = false
+                PHImageManager.default().requestImage(for: asset, targetSize: targetSize, contentMode: .aspectFill, options: opts) { img, _ in
+                    lock.lock()
+                    let shouldResume = !resumed
+                    resumed = true
+                    lock.unlock()
+                    if shouldResume {
+                        cont.resume(returning: img)
+                    }
+                }
+            }
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: item.sourceKey)) else { return nil }
+        return decodeDownsampledImage(data: data, maxPixel: 260)
+    }
+
+    static func decodeDownsampledImage(data: Data, maxPixel: Int = 2400) -> UIImage? {
+        let cfData = data as CFData
+        guard let src = CGImageSourceCreateWithData(cfData, nil) else {
+            return UIImage(data: data)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixel),
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        if let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
+    }
+
+    // MARK: - 2. ImageIO Full EXIF Reader & Multi-Frame GIF/APNG/WebP/TIFF/ICO Inspector
+
+    static func readExifMetadata(from data: Data) -> PhotoExifInfo {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else {
+            return PhotoExifInfo()
+        }
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+
+        let make = (tiff?[kCGImagePropertyTIFFMake] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = (tiff?[kCGImagePropertyTIFFModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lens = (exif?[kCGImagePropertyExifLensModel] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let date = (exif?[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (tiff?[kCGImagePropertyTIFFDateTime] as? String) ?? ""
+
+        var expText = ""
+        if let exp = exif?[kCGImagePropertyExifExposureTime] as? Double, exp > 0 {
+            expText = exp >= 1.0 ? String(format: "%.1f s", exp) : "1/\(max(1, Int((1.0 / exp).rounded()))) s"
+        }
+        var fText = ""
+        if let f = exif?[kCGImagePropertyExifFNumber] as? Double, f > 0 {
+            fText = String(format: "f/%.1f", f)
+        }
+        var isoText = ""
+        if let isos = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int], let first = isos.first {
+            isoText = "\(first)"
+        }
+        var focalText = ""
+        if let fl = exif?[kCGImagePropertyExifFocalLength] as? Double, fl > 0 {
+            focalText = "\(Int(fl.rounded())) mm"
+        }
+
+        var lat: Double? = nil
+        var lon: Double? = nil
+        if let rawLat = gps?[kCGImagePropertyGPSLatitude] as? Double,
+           let rawLon = gps?[kCGImagePropertyGPSLongitude] as? Double {
+            let latRef = (gps?[kCGImagePropertyGPSLatitudeRef] as? String) ?? "N"
+            let lonRef = (gps?[kCGImagePropertyGPSLongitudeRef] as? String) ?? "E"
+            lat = latRef == "S" ? -abs(rawLat) : abs(rawLat)
+            lon = lonRef == "W" ? -abs(rawLon) : abs(rawLon)
+        }
+        let hasAny = ![make, model, lens, date, expText, fText, isoText, focalText].allSatisfy(\.isEmpty) || lat != nil
+        return PhotoExifInfo(
+            hasExif: hasAny,
+            cameraMake: make,
+            cameraModel: model,
+            lensModel: lens,
+            dateTaken: date,
+            exposureTime: expText,
+            fNumber: fText,
+            iso: isoText,
+            focalLength: focalText,
+            gpsLat: lat,
+            gpsLon: lon
+        )
+    }
+
+    static func decodeAnimatedOrMultiPageFrames(from data: Data, maxFrames: Int = 60) -> IosAnimatedSequence? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard count > 1 else { return nil }
+        let limit = min(count, maxFrames)
+        var frames: [UIImage] = []
+        var delays: [Double] = []
+        for i in 0..<limit {
+            guard let cg = CGImageSourceCreateImageAtIndex(src, i, nil) else { continue }
+            frames.append(UIImage(cgImage: cg))
+            var delay = 0.1
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any] {
+                if let gif = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                    delay = (gif[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                        ?? (gif[kCGImagePropertyGIFDelayTime] as? Double) ?? 0.1
+                } else if let png = props[kCGImagePropertyPNGDictionary] as? [CFString: Any] {
+                    delay = (png[kCGImagePropertyAPNGUnclampedDelayTime] as? Double)
+                        ?? (png[kCGImagePropertyAPNGDelayTime] as? Double) ?? 0.1
+                } else if let webp = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
+                    delay = (webp[kCGImagePropertyWebPUnclampedDelayTime] as? Double)
+                        ?? (webp[kCGImagePropertyWebPDelayTime] as? Double) ?? 0.1
+                }
+            }
+            delays.append(max(0.03, delay))
+        }
+        return frames.count > 1 ? IosAnimatedSequence(frames: frames, delaysSec: delays) : nil
+    }
+
+    // MARK: - 3. PDFKit Multi-Page Document Reader
+
+    static func getPdfPageCount(url: URL) -> Int {
+        PDFDocument(url: url)?.pageCount ?? 0
+    }
+
+    static func renderPdfPage(url: URL, pageIndex: Int, maxEdge: CGFloat = 1600) -> UIImage? {
+        guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { return nil }
+        let idx = max(0, min(doc.pageCount - 1, pageIndex))
+        guard let page = doc.page(at: idx) else { return nil }
+        let bounds = page.bounds(for: .mediaBox)
+        let longest = max(1, max(bounds.width, bounds.height))
+        let scale = min(3.0, maxEdge / longest)
+        let targetSize = CGSize(width: max(200, bounds.width * scale), height: max(200, bounds.height * scale))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        return UIGraphicsImageRenderer(size: targetSize, format: fmt).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: targetSize))
+            ctx.cgContext.translateBy(x: 0, y: targetSize.height)
+            ctx.cgContext.scaleBy(x: scale, y: -scale)
+            page.draw(with: .mediaBox, to: ctx.cgContext)
+        }
+    }
+
+    // MARK: - 4. Smart Foreground Cutout & ID Photo Studio (Vision iOS 17+ / BFS Fallback)
+
+    static func applySmartCutout(
+        image: UIImage,
+        tolerance: Int,
+        feather: Int,
+        backdrop: CutoutBackdropPreset,
+        idPreset: IdPhotoPreset? = nil
+    ) -> UIImage {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1400)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return norm }
+        let processed = PhotoViewerAlgorithms.applySmartCutoutRgba(
+            rgba: rgba,
+            width: w,
+            height: h,
+            tolerance: tolerance,
+            feather: feather,
+            replaceRgb: backdrop.rgb
+        )
+        let cutImg = StudioImageEngine.image(fromRgba: processed, width: w, height: h) ?? norm
+        guard let preset = idPreset else { return cutImg }
+
+        let targetSize = CGSize(width: preset.widthPx, height: preset.heightPx)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        return UIGraphicsImageRenderer(size: targetSize, format: fmt).image { _ in
+            let scale = max(targetSize.width / max(1, cutImg.size.width), targetSize.height / max(1, cutImg.size.height))
+            let dw = cutImg.size.width * scale
+            let dh = cutImg.size.height * scale
+            cutImg.draw(in: CGRect(x: (targetSize.width - dw) * 0.5, y: (targetSize.height - dh) * 0.5, width: dw, height: dh))
+        }
+    }
+
+    static func applyMagicEraser(image: UIImage, normRect: CGRect) -> UIImage {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1600)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return norm }
+        let rx = Int((max(0, min(1, normRect.minX)) * CGFloat(w)).rounded())
+        let ry = Int((max(0, min(1, normRect.minY)) * CGFloat(h)).rounded())
+        let rw = max(4, Int((normRect.width * CGFloat(w)).rounded()))
+        let rh = max(4, Int((normRect.height * CGFloat(h)).rounded()))
+        let healed = PhotoViewerAlgorithms.applyMagicEraserRgba(rgba: rgba, width: w, height: h, rx: rx, ry: ry, rw: rw, rh: rh)
+        return StudioImageEngine.image(fromRgba: healed, width: w, height: h) ?? norm
+    }
+
+    // MARK: - 5. Target-KB Compression, Creative Collage, Watermark & Multi-Up AirPrint
+
+    static func encodeToTargetKB(
+        image: UIImage,
+        format: ExportImageFormat,
+        targetMaxKB: Int,
+        initialQuality: Int = 90
+    ) -> Data? {
+        func encodeOnce(_ img: UIImage, _ q: Int) -> Data? {
+            if format == .png { return img.pngData() }
+            return img.jpegData(compressionQuality: CGFloat(max(25, min(100, q))) / 100.0)
+        }
+        guard let first = encodeOnce(image, initialQuality) else { return nil }
+        if targetMaxKB <= 0 { return first }
+        let budget = max(10, min(50_000, targetMaxKB)) * 1024
+        if first.count <= budget { return first }
+
+        if format != .png {
+            var lo = 25
+            var hi = max(30, min(98, initialQuality))
+            var best: Data? = nil
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2
+                if let cand = encodeOnce(image, mid), cand.count <= budget {
+                    best = cand
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if let best { return best }
+        }
+
+        var cur = image
+        var last = first
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        for _ in 0..<7 {
+            let nw = max(64, Int((cur.size.width * 0.82).rounded()))
+            let nh = max(64, Int((cur.size.height * 0.82).rounded()))
+            if nw == Int(cur.size.width) && nh == Int(cur.size.height) { break }
+            cur = UIGraphicsImageRenderer(size: CGSize(width: nw, height: nh), format: fmt).image { _ in
+                cur.draw(in: CGRect(x: 0, y: 0, width: nw, height: nh))
+            }
+            if let cand = encodeOnce(cur, 55) {
+                last = cand
+                if cand.count <= budget { break }
+            }
+        }
+        return last
+    }
+
+    static func composeCollage(
+        images: [UIImage],
+        template: CollageTemplateId,
+        canvasWidth: CGFloat = 1440,
+        gapPx: CGFloat = 14,
+        cornerRadius: CGFloat = 16,
+        bgColor: UIColor = .white
+    ) -> UIImage? {
+        guard !images.isEmpty else { return nil }
+        let (slots, aspect) = PhotoViewerAlgorithms.computeCollageCells(template: template)
+        let cw = max(480, min(2400, canvasWidth))
+        let ch = max(480, min(2400, cw / CGFloat(aspect)))
+        let pad: CGFloat = 20
+        let halfGap = max(0, min(48, gapPx)) * 0.5
+        let innerW = max(32, cw - pad * 2)
+        let innerH = max(32, ch - pad * 2)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        return UIGraphicsImageRenderer(size: CGSize(width: cw, height: ch), format: fmt).image { ctx in
+            bgColor.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+            for (idx, slot) in slots.enumerated() {
+                guard idx < images.count else { break }
+                let img = StudioImageEngine.normalizeOrientation(images[idx], maxDimension: 1200)
+                let x0 = pad + CGFloat(slot.x) * innerW + (slot.x > 0.001 ? halfGap : 0)
+                let y0 = pad + CGFloat(slot.y) * innerH + (slot.y > 0.001 ? halfGap : 0)
+                let x1 = pad + CGFloat(slot.x + slot.w) * innerW - (slot.x + slot.w < 0.999 ? halfGap : 0)
+                let y1 = pad + CGFloat(slot.y + slot.h) * innerH - (slot.y + slot.h < 0.999 ? halfGap : 0)
+                let dst = CGRect(x: x0, y: y0, width: max(4, x1 - x0), height: max(4, y1 - y0))
+                ctx.cgContext.saveGState()
+                let clip = UIBezierPath(roundedRect: dst, cornerRadius: cornerRadius)
+                clip.addClip()
+                let scale = max(dst.width / max(1, img.size.width), dst.height / max(1, img.size.height))
+                let dw = img.size.width * scale
+                let dh = img.size.height * scale
+                img.draw(in: CGRect(x: dst.midX - dw * 0.5, y: dst.midY - dh * 0.5, width: dw, height: dh))
+                ctx.cgContext.restoreGState()
+            }
+        }
+    }
+
+    static func stampWatermark(image: UIImage, text: String, tiled: Bool, opacityPct: Int = 42) -> UIImage {
+        let label = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else { return image }
+        let norm = StudioImageEngine.normalizeOrientation(image)
+        let alpha = CGFloat(max(10, min(100, opacityPct))) / 100.0
+        let fontSize = max(18, min(64, min(norm.size.width, norm.size.height) / 26.0))
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor(white: 0.05, alpha: alpha * 0.65)
+        shadow.shadowOffset = CGSize(width: 1.5, height: 1.5)
+        shadow.shadowBlurRadius = 3
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: UIColor(white: 1.0, alpha: alpha),
+            .shadow: shadow
+        ]
+        let nsText = label as NSString
+        let textSize = nsText.size(withAttributes: attrs)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        return UIGraphicsImageRenderer(size: norm.size, format: fmt).image { ctx in
+            norm.draw(in: CGRect(origin: .zero, size: norm.size))
+            if tiled {
+                ctx.cgContext.saveGState()
+                ctx.cgContext.translateBy(x: norm.size.width * 0.5, y: norm.size.height * 0.5)
+                ctx.cgContext.rotate(by: -0.42)
+                ctx.cgContext.translateBy(x: -norm.size.width * 0.5, y: -norm.size.height * 0.5)
+                let stepX = max(220, textSize.width + 100)
+                let stepY = max(140, textSize.height * 4.2)
+                var y = -norm.size.height * 0.3
+                while y < norm.size.height * 1.3 {
+                    var x = -norm.size.width * 0.3
+                    while x < norm.size.width * 1.3 {
+                        nsText.draw(at: CGPoint(x: x, y: y), withAttributes: attrs)
+                        x += stepX
+                    }
+                    y += stepY
+                }
+                ctx.cgContext.restoreGState()
+            } else {
+                let pad = max(20, min(norm.size.width, norm.size.height) * 0.035)
+                nsText.draw(
+                    at: CGPoint(x: max(12, norm.size.width - textSize.width - pad), y: max(12, norm.size.height - textSize.height - pad)),
+                    withAttributes: attrs
+                )
+            }
+        }
+    }
+
+    @MainActor
+    static func printImagesMultiUp(images: [UIImage], perPage: Int, jobName: String = "瞬贴极速看图打印") {
+        guard !images.isEmpty else { return }
+        let safePerPage = [1, 2, 4, 9].contains(perPage) ? perPage : 1
+        let pageRect = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+        let pdfData = renderer.pdfData { ctx in
+            let margin: CGFloat = 24
+            let (cols, rows): (Int, Int) = safePerPage == 2 ? (1, 2) : (safePerPage == 4 ? (2, 2) : (safePerPage == 9 ? (3, 3) : (1, 1)))
+            let cellW = (pageRect.width - margin * CGFloat(cols + 1)) / CGFloat(cols)
+            let cellH = (pageRect.height - margin * CGFloat(rows + 1)) / CGFloat(rows)
+            let totalPages = Int(ceil(Double(images.count) / Double(safePerPage)))
+            for p in 0..<max(1, totalPages) {
+                ctx.beginPage()
+                let start = p * safePerPage
+                for slot in 0..<safePerPage {
+                    let idx = start + slot
+                    guard idx < images.count else { break }
+                    let img = StudioImageEngine.normalizeOrientation(images[idx], maxDimension: 1800)
+                    let col = slot % cols
+                    let row = slot / cols
+                    let left = margin + CGFloat(col) * (cellW + margin)
+                    let top = margin + CGFloat(row) * (cellH + margin)
+                    let scale = min(cellW / max(1, img.size.width), cellH / max(1, img.size.height))
+                    let dw = img.size.width * scale
+                    let dh = img.size.height * scale
+                    img.draw(in: CGRect(x: left + (cellW - dw) * 0.5, y: top + (cellH - dh) * 0.5, width: dw, height: dh))
+                }
+            }
+        }
+        let info = UIPrintInfo(dictionary: nil)
+        info.jobName = jobName
+        info.outputType = .photo
+        let controller = UIPrintInteractionController.shared
+        controller.printInfo = info
+        controller.printingItem = pdfData
+        controller.present(animated: true)
+    }
+
+    static func scanDuplicates(items: [PhotoViewerAlbumItem], maxHamming: Int = 6) async -> [DuplicateCluster] {
+        var probes: [DuplicateProbe] = []
+        for item in items.prefix(70) where !item.isPdf {
+            guard let raw = await loadRawData(for: item) else { continue }
+            let digest = SHA256.hash(data: raw.prefix(12 * 1024 * 1024))
+            let sha = digest.map { String(format: "%02x", $0) }.joined()
+            guard let small = decodeDownsampledImage(data: raw, maxPixel: 200),
+                  let (rgba, w, h) = StudioImageEngine.rgbaData(from: small) else { continue }
+            let dhash = PhotoViewerAlgorithms.computeRgbaDhash(rgba: rgba, width: w, height: h)
+            probes.append(
+                DuplicateProbe(
+                    id: item.id,
+                    sourceKey: item.sourceKey,
+                    displayName: item.displayName,
+                    width: item.width > 0 ? item.width : w,
+                    height: item.height > 0 ? item.height : h,
+                    sizeBytes: item.sizeBytes > 0 ? item.sizeBytes : Int64(raw.count),
+                    sha256: sha,
+                    dhash: dhash
+                )
+            )
+        }
+        return PhotoViewerAlgorithms.groupDuplicates(probes: probes, maxHamming: maxHamming)
+    }
+}

@@ -32,6 +32,7 @@ const required = [
   'app/src/main/res/layout/pinshot_player_view.xml',
   'app/src/main/res/values/strings.xml',
   'app/src/main/res/values/themes.xml',
+  'app/src/main/res/xml/shortcuts.xml',
   'app/src/main/res/drawable/ic_pinshot_launcher.xml',
   'app/src/main/java/cn/fwpt/pinshot/mobile/MainActivity.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/billing/PlayBillingManager.kt',
@@ -44,6 +45,8 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioModels.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/PinShotCoreEngines.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioBitmapEngine.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/PhotoViewerCore.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/core/AndroidPhotoViewerBridge.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/CloudUploadAndTranslateClient.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/core/StudioRepository.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/capture/ScreenCaptureService.kt',
@@ -52,12 +55,14 @@ const required = [
   'app/src/main/java/cn/fwpt/pinshot/mobile/player/UniversalPlayerController.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioTheme.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioWorkspaceScreens.kt',
+  'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PhotoViewerScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinsAndClipboardScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/HistoryAndShelfScreen.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/StudioSettingsExtensions.kt',
   'app/src/main/java/cn/fwpt/pinshot/mobile/ui/PinShotMobileApp.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/MediaSuiteUnitTest.kt',
   'app/src/test/java/cn/fwpt/pinshot/mobile/AndroidStudioCoreUnitTest.kt',
+  'app/src/test/java/cn/fwpt/pinshot/mobile/PhotoViewerUnitTest.kt',
 ];
 for (const rel of required) {
   assert(fs.existsSync(path.join(ANDROID, rel)), `Missing required Android file: android/${rel}`);
