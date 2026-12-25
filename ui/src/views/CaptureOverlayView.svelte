@@ -57,8 +57,9 @@
   import { formatColorValue, formatRgbSample } from '../lib/colorUtils';
   import { playShutterClick } from '../lib/shutterSound';
   import { isEditableEventTarget, resolveToolStyle, updateToolStyleMap } from '../lib/studioHelpers';
-  import { applyAspectRatioToRect } from '../lib/toolbarLayout';
+  import { applyAspectRatioToRect, aspectRatioPresetToNumber } from '../lib/toolbarLayout';
   import {
+    CAPTURE_SIZE_PRESETS,
     createDefaultAppSettings,
     createDefaultBeautifyConfig,
     createDefaultEntitlementStatus,
@@ -106,10 +107,15 @@
   let selection = $state<RectArea | null>(null);
   let selecting = $state(false);
   let selectOrigin = $state({ x: 0, y: 0 });
+  let spaceHeld = $state(false);
+  let spaceLastPtr = $state({ x: 0, y: 0 });
   let resizingEdge = $state<ResizeEdge | null>(null);
   let resizeStartPtr = $state({ x: 0, y: 0 });
   let resizeStartRect = $state<RectArea | null>(null);
   let aspectRatio = $state<AspectRatioPreset>('free');
+  let showSizePopover = $state(false);
+  let customWidthInput = $state('');
+  let customHeightInput = $state('');
 
   // Cursor & Loupe
   let cursorX = $state(0);
@@ -127,6 +133,9 @@
   let strokeWidth = $state(4);
   let activeTextBg = $state<string>('transparent');
   let shapeFilled = $state(false);
+  let annotationShadow = $state(true);
+  let redactionStrength = $state(12);
+  let customStepNext = $state<number | null>(null);
   let selectedAnnId = $state<string | null>(null);
   let historyItems = $state<CaptureHistoryItem[]>([]);
   let historyCursor = $state(-1);
@@ -169,6 +178,46 @@
     const found = annotations.find((it) => it.id === selectedAnnId);
     return found && (found.tool === 'rect' || found.tool === 'ellipse') ? found : null;
   });
+  const selectedShadowAnnotation = $derived.by(() => {
+    if (!selectedAnnId) return null;
+    const found = annotations.find((it) => it.id === selectedAnnId);
+    return found &&
+      (found.tool === 'rect' ||
+        found.tool === 'ellipse' ||
+        found.tool === 'arrow' ||
+        found.tool === 'curvedArrow' ||
+        found.tool === 'line' ||
+        found.tool === 'pen')
+      ? found
+      : null;
+  });
+  const selectedRedactionAnnotation = $derived.by(() => {
+    if (!selectedAnnId) return null;
+    const found = annotations.find((it) => it.id === selectedAnnId);
+    return found && (found.tool === 'mosaic' || found.tool === 'blur') ? found : null;
+  });
+  const effectiveStepNext = $derived(customStepNext ?? getNextStepNumber(annotations));
+  const toolbarShadowActive = $derived(
+    !textDraft && activeTool === 'select' && selectedShadowAnnotation
+      ? Boolean(selectedShadowAnnotation.shadow)
+      : annotationShadow
+  );
+  const toolbarRedactionStrength = $derived.by(() => {
+    if (!textDraft && activeTool === 'select' && selectedRedactionAnnotation) {
+      if (selectedRedactionAnnotation.tool === 'mosaic') {
+        return selectedRedactionAnnotation.mosaicBlockSize ?? redactionStrength;
+      }
+      return Math.round((selectedRedactionAnnotation.blurRadius ?? 9) / 0.75);
+    }
+    return redactionStrength;
+  });
+  const hasSavedLastRegion = $derived(
+    Boolean(
+      settings.lastCaptureRegion &&
+        settings.lastCaptureRegion.region.width >= 8 &&
+        settings.lastCaptureRegion.region.height >= 8
+    )
+  );
   const dimPillSizePx = $derived.by(() => {
     if (!selection) return { w: 0, h: 0 };
     if (baseCanvas && frameLoaded) {
@@ -401,7 +450,10 @@
     imageStageRect = { x: 0, y: 0, width: viewportW, height: viewportH };
     selection = null;
     selecting = false;
+    spaceHeld = false;
     resizingEdge = null;
+    showSizePopover = false;
+    customStepNext = null;
     hoveredSnapRect = null;
     resetAnnotations([]);
     draftItem = null;
@@ -441,7 +493,10 @@
     frameLoaded = false;
     selection = null;
     selecting = false;
+    spaceHeld = false;
     resizingEdge = null;
+    showSizePopover = false;
+    customStepNext = null;
     hoveredSnapRect = null;
     resetAnnotations([]);
     draftItem = null;
@@ -704,6 +759,27 @@
         ctx.strokeStyle = isRecordMode ? '#F87171' : '#38BDF8';
         ctx.lineWidth = 1.5;
         ctx.strokeRect(s.x + 0.5, s.y + 0.5, s.width - 1, s.height - 1);
+
+        // Rule-of-thirds composition guides while dragging or resizing selection
+        if ((selecting || resizingEdge !== null) && s.width >= 90 && s.height >= 90) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 4]);
+          const thirdW = s.width / 3;
+          const thirdH = s.height / 3;
+          ctx.beginPath();
+          ctx.moveTo(Math.round(s.x + thirdW) + 0.5, s.y + 1);
+          ctx.lineTo(Math.round(s.x + thirdW) + 0.5, s.y + s.height - 1);
+          ctx.moveTo(Math.round(s.x + thirdW * 2) + 0.5, s.y + 1);
+          ctx.lineTo(Math.round(s.x + thirdW * 2) + 0.5, s.y + s.height - 1);
+          ctx.moveTo(s.x + 1, Math.round(s.y + thirdH) + 0.5);
+          ctx.lineTo(s.x + s.width - 1, Math.round(s.y + thirdH) + 0.5);
+          ctx.moveTo(s.x + 1, Math.round(s.y + thirdH * 2) + 0.5);
+          ctx.lineTo(s.x + s.width - 1, Math.round(s.y + thirdH * 2) + 0.5);
+          ctx.stroke();
+          ctx.restore();
+        }
       } else {
         const showFullscreenReady = !selecting && supportsFullscreenConfirm;
         ctx.fillStyle = showFullscreenReady ? 'rgba(0, 0, 0, 0.22)' : 'rgba(0, 0, 0, 0.44)';
@@ -759,6 +835,7 @@
     void draftItem;
     void selection;
     void selecting;
+    void resizingEdge;
     void session;
     void imageStageRect;
     void hoveredSnapRect;
@@ -769,6 +846,7 @@
     void beautifyConfig;
     void isPro;
     void frameLoaded;
+    void settings.showCrosshairGuides;
     // The cursor position only affects the picture while the pre-selection crosshair guides are
     // drawn. Tracking it unconditionally repainted the whole (often 4K) frame plus every
     // annotation on each mouse move, which made hovering and annotating sluggish.
@@ -937,8 +1015,8 @@
   function applyAspectConstraint(x0: number, y0: number, x1: number, y1: number): RectArea {
     let dx = x1 - x0;
     let dy = y1 - y0;
-    if (aspectRatio !== 'free') {
-      const ratio = aspectRatio === '16:9' ? 16 / 9 : aspectRatio === '4:3' ? 4 / 3 : 1;
+    const ratio = aspectRatioPresetToNumber(aspectRatio);
+    if (ratio !== null) {
       const signX = dx >= 0 ? 1 : -1;
       const signY = dy >= 0 ? 1 : -1;
       const absW = Math.max(Math.abs(dx), Math.abs(dy) * ratio);
@@ -1106,6 +1184,7 @@
     const y = e.clientY;
     cursorX = x;
     cursorY = y;
+    showSizePopover = false;
 
     if (isEyedropper) {
       pickCurrentEyedropperColor(continuousPick || e.shiftKey);
@@ -1200,7 +1279,7 @@
       }
 
       if (activeTool === 'stepNumber') {
-        const nextNum = getNextStepNumber(annotations);
+        const nextNum = effectiveStepNext;
         const item: AnnotationItem = {
           id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           tool: 'stepNumber',
@@ -1214,11 +1293,21 @@
           stepNumber: nextNum,
         };
         commitAnnotations([...annotations, item]);
+        if (customStepNext !== null) {
+          customStepNext = nextNum + 1;
+        }
         selectedAnnId = item.id;
         return;
       }
 
       // Start drawing vector/redaction/spotlight/ruler item
+      const usesVectorShadow =
+        activeTool === 'rect' ||
+        activeTool === 'ellipse' ||
+        activeTool === 'arrow' ||
+        activeTool === 'curvedArrow' ||
+        activeTool === 'line' ||
+        activeTool === 'pen';
       draftItem = {
         id: `ann_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         tool: activeTool,
@@ -1230,6 +1319,10 @@
         endY: y,
         points: activeTool === 'pen' || activeTool === 'highlight' ? [{ x, y }] : [],
         filled: activeTool === 'rect' || activeTool === 'ellipse' ? shapeFilled : undefined,
+        shadow: usesVectorShadow ? annotationShadow : undefined,
+        mosaicBlockSize: activeTool === 'mosaic' ? redactionStrength : undefined,
+        blurRadius:
+          activeTool === 'blur' ? Math.max(4, Math.round(redactionStrength * 0.75)) : undefined,
       };
       return;
     }
@@ -1243,6 +1336,26 @@
     }
 
     if (selecting) {
+      if (spaceHeld && selection) {
+        const dx = x - spaceLastPtr.x;
+        const dy = y - spaceLastPtr.y;
+        spaceLastPtr = { x, y };
+        const nx = Math.max(0, Math.min(viewportW - selection.width, selection.x + dx));
+        const ny = Math.max(0, Math.min(viewportH - selection.height, selection.y + dy));
+        const appliedDx = nx - selection.x;
+        const appliedDy = ny - selection.y;
+        selectOrigin = {
+          x: selectOrigin.x + appliedDx,
+          y: selectOrigin.y + appliedDy,
+        };
+        selection = {
+          x: Math.round(nx),
+          y: Math.round(ny),
+          width: selection.width,
+          height: selection.height,
+        };
+        return;
+      }
       selection = applyAspectConstraint(selectOrigin.x, selectOrigin.y, x, y);
       return;
     }
@@ -1272,13 +1385,13 @@
 
       // Enforce aspect ratio lock on corner resize handles
       const isCorner = resizingEdge.length === 2;
-      if (isCorner && aspectRatio !== 'free') {
-        const ratio = aspectRatio === '16:9' ? 16 / 9 : aspectRatio === '4:3' ? 4 / 3 : 1;
-        nextH = Math.max(16, Math.round(nextW / ratio));
+      const lockedRatio = isCorner ? aspectRatioPresetToNumber(aspectRatio) : null;
+      if (lockedRatio !== null) {
+        nextH = Math.max(16, Math.round(nextW / lockedRatio));
         if (resizingEdge.includes('n')) {
           top = Math.max(0, bottom - nextH);
           nextH = Math.max(16, Math.round(bottom - top));
-          nextW = Math.max(16, Math.round(nextH * ratio));
+          nextW = Math.max(16, Math.round(nextH * lockedRatio));
         }
         if (resizingEdge.includes('w')) {
           left = Math.max(0, right - nextW);
@@ -1352,6 +1465,7 @@
 
   function handleMouseUp(): void {
     flushPendingMouseMove();
+    spaceHeld = false;
     if (selecting) {
       selecting = false;
       if (!selection || (selection.width < 8 && selection.height < 8)) {
@@ -1517,11 +1631,108 @@
       activeTextBg = normalizeTextBackgroundColor(preset.backgroundColor);
       void focusOverlayWindow();
       showNotice('文字标注模式：在选区内点击即可输入（Enter 确认 · Shift+Enter 换行）');
+    } else if (tool === 'curvedArrow') {
+      showNotice('弯曲弧线箭头：拖拽绘制后切换选择模式拖动橙色中点即可自由弯曲弧度');
+    } else if (tool === 'redact') {
+      showNotice('免费纯色遮挡条：不可逆纯色遮盖密码、密钥与隐私文本');
     } else if (tool === 'eraser') {
       showNotice('智能擦除：拖拽框选抹除原文字（自动吸取周围背景色），再按 T 键即可原地改字');
     } else if (tool === 'loupe') {
       showNotice('2× 局部放大镜：拖拽绘制圆形细节放大镜（按住 Shift 锁定正圆）');
     }
+  }
+
+  function handleToggleShadow(): void {
+    annotationShadow = !annotationShadow;
+    if (!textDraft && selectedAnnId && activeTool === 'select' && selectedShadowAnnotation) {
+      commitAnnotations(
+        annotations.map((it) =>
+          it.id === selectedAnnId ? { ...it, shadow: annotationShadow } : it
+        )
+      );
+    }
+    showNotice(annotationShadow ? '已开启标注柔和投影' : '已关闭标注柔和投影');
+  }
+
+  function handleChangeRedactionStrength(strength: number): void {
+    const clamped = Math.max(6, Math.min(28, Math.round(strength)));
+    redactionStrength = clamped;
+    if (!textDraft && selectedAnnId && activeTool === 'select' && selectedRedactionAnnotation) {
+      commitAnnotations(
+        annotations.map((it) =>
+          it.id === selectedAnnId
+            ? it.tool === 'mosaic'
+              ? { ...it, mosaicBlockSize: clamped }
+              : { ...it, blurRadius: Math.max(4, Math.round(clamped * 0.75)) }
+            : it
+        )
+      );
+    }
+  }
+
+  function handleChangeStepNextNumber(nextNum: number): void {
+    customStepNext = Math.max(1, Math.min(99, Math.round(nextNum)));
+  }
+
+  function toggleCrosshairGuides(): void {
+    const nextVal = !settings.showCrosshairGuides;
+    const nextSettings = { ...settings, showCrosshairGuides: nextVal };
+    settings = nextSettings;
+    void saveAppSettings(nextSettings).catch(() => {});
+    showNotice(nextVal ? '已开启全屏十字准星引导线 (X)' : '已隐藏全屏十字准星引导线 (X)');
+  }
+
+  function openSizePopover(): void {
+    if (!selection) return;
+    if (!showSizePopover) {
+      customWidthInput = String(dimPillSizePx.w);
+      customHeightInput = String(dimPillSizePx.h);
+    }
+    showSizePopover = !showSizePopover;
+  }
+
+  function applyCustomSelectionSize(targetPxW: number, targetPxH: number): void {
+    if (!selection) return;
+    const safeDpr = dpr > 0 ? dpr : 1;
+    const clampedPxW = Math.max(16, Math.min(Math.round(viewportW * safeDpr), Math.round(targetPxW)));
+    const clampedPxH = Math.max(16, Math.min(Math.round(viewportH * safeDpr), Math.round(targetPxH)));
+    const cssW = Math.max(16, Math.min(viewportW, Math.round(clampedPxW / safeDpr)));
+    const cssH = Math.max(16, Math.min(viewportH, Math.round(clampedPxH / safeDpr)));
+    const cx = selection.x + selection.width / 2;
+    const cy = selection.y + selection.height / 2;
+    const nx = Math.max(0, Math.min(viewportW - cssW, Math.round(cx - cssW / 2)));
+    const ny = Math.max(0, Math.min(viewportH - cssH, Math.round(cy - cssH / 2)));
+    aspectRatio = 'free';
+    selection = { x: nx, y: ny, width: cssW, height: cssH };
+    showSizePopover = false;
+    showNotice(`选区已精确设为 ${clampedPxW} × ${clampedPxH} px`);
+  }
+
+  function handleApplyCustomSizeForm(): void {
+    const w = Number(customWidthInput);
+    const h = Number(customHeightInput);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 16 || h < 16) {
+      showNotice('请输入有效的像素尺寸（最小 16 × 16）');
+      return;
+    }
+    applyCustomSelectionSize(w, h);
+  }
+
+  function applyLastCaptureRegion(): void {
+    const saved = settings.lastCaptureRegion?.region;
+    if (!saved || saved.width < 8 || saved.height < 8) {
+      showNotice('暂无可恢复的上次截图选区');
+      return;
+    }
+    const safeDpr = dpr > 0 ? dpr : 1;
+    const cssW = Math.max(16, Math.min(viewportW, Math.round(saved.width / safeDpr)));
+    const cssH = Math.max(16, Math.min(viewportH, Math.round(saved.height / safeDpr)));
+    const nx = Math.max(0, Math.min(viewportW - cssW, Math.round(saved.x / safeDpr)));
+    const ny = Math.max(0, Math.min(viewportH - cssH, Math.round(saved.y / safeDpr)));
+    aspectRatio = 'free';
+    selection = { x: nx, y: ny, width: cssW, height: cssH };
+    showSizePopover = false;
+    showNotice(`已恢复上次选区 (${saved.width} × ${saved.height} px)`);
   }
 
   function handleToggleShapeFilled(): void {
@@ -1642,8 +1853,8 @@
 
   function handleSelectAspectRatio(ratio: AspectRatioPreset): void {
     aspectRatio = ratio;
-    if (selection && ratio !== 'free') {
-      const targetRatio = ratio === '16:9' ? 16 / 9 : ratio === '4:3' ? 4 / 3 : 1;
+    const targetRatio = aspectRatioPresetToNumber(ratio);
+    if (selection && targetRatio !== null) {
       selection = applyAspectRatioToRect(selection, targetRatio, viewportW, viewportH);
     }
   }
@@ -2153,10 +2364,21 @@
       return;
     }
 
+    if (e.code === 'Space' && selecting && !textDraft) {
+      e.preventDefault();
+      if (!spaceHeld) {
+        spaceHeld = true;
+        spaceLastPtr = { x: cursorX, y: cursorY };
+      }
+      return;
+    }
+
     if (e.key === 'Escape') {
       e.preventDefault();
       if (draftItem) {
         draftItem = null;
+      } else if (showSizePopover) {
+        showSizePopover = false;
       } else if (qrOverlay) {
         qrOverlay = null;
       } else if (showBeautifyPanel) {
@@ -2411,6 +2633,8 @@
       void handleSelectTool('ellipse');
     } else if (k === '3') {
       void handleSelectTool('arrow');
+    } else if (k === 'u') {
+      void handleSelectTool('curvedArrow');
     } else if (k === '4') {
       void handleSelectTool('line');
     } else if (k === '5') {
@@ -2427,18 +2651,29 @@
       void handleSelectTool('mosaic');
     } else if (k === 'b') {
       void handleSelectTool('blur');
+    } else if (k === 'k') {
+      void handleSelectTool('redact');
     } else if (k === 'e') {
       void handleSelectTool('eraser');
     } else if (k === 'l') {
       void handleSelectTool('loupe');
     } else if (k === 's') {
       void handleSelectTool('spotlight');
+    } else if (k === 'x') {
+      toggleCrosshairGuides();
+    }
+  }
+
+  function handleKeyUp(e: KeyboardEvent): void {
+    if (e.code === 'Space') {
+      spaceHeld = false;
     }
   }
 </script>
 
 <svelte:window
   onkeydown={handleKeyDown}
+  onkeyup={handleKeyUp}
   onmousemove={handleMouseMove}
   onmouseup={handleMouseUp}
   oncontextmenu={handleContextMenu}
@@ -2727,21 +2962,32 @@
   {#if frameLoaded && !selecting && !selection && !isEyedropper}
     <div class="bottom-hint hud-glass" role="status">
       {supportsFullscreenConfirm
-        ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽可自选区域 · 右键 / Esc 退出'
-        : '左键拖拽框选目标区域 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
+        ? '默认选中当前显示器全屏 · 点顶部「确定」或按 Enter 立即生效 · 左键拖拽自选（按住 Space 可边拖边移） · X 切换十字线 · 右键 / Esc 退出'
+        : '左键拖拽框选目标区域（按住 Space 可边拖边移） · X 切换十字线 · 右键 / Esc 退出'}{availableDisplays.length > 1 ? ' · Tab 切换显示器' : ''}
     </div>
   {/if}
 
-  <!-- Selection Dimension Pill + Aspect Ratio Bar + 8 Resize Handles -->
+  <!-- Selection Dimension Pill + Editable Size Popover + Aspect Ratio Bar + 8 Resize Handles -->
   {#if selection && !isEyedropper}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="dim-pill hud-glass mono"
-      style:left="{Math.min(Math.max(8, selection.x), Math.max(8, viewportW - 260))}px"
+      style:left="{Math.min(Math.max(8, selection.x), Math.max(8, viewportW - 350))}px"
       style:top="{Math.max(8, selection.y - 30)}px"
+      onmousedown={(e) => e.stopPropagation()}
     >
-      <span>{dimPillSizePx.w} × {dimPillSizePx.h}</span>
+      <button
+        type="button"
+        class="dim-size-btn mono"
+        class:active={showSizePopover}
+        title="点击自定义精确像素尺寸或套用常用画幅预设"
+        aria-label="自定义选区像素尺寸与预设"
+        onclick={openSizePopover}
+      >
+        {dimPillSizePx.w} × {dimPillSizePx.h} ▾
+      </button>
       <span class="sep">|</span>
-      {#each ['free', '16:9', '4:3', '1:1'] as ratio}
+      {#each ['free', '16:9', '4:3', '1:1', '3:4', '9:16'] as ratio}
         <button
           type="button"
           class="ratio-btn"
@@ -2753,6 +2999,85 @@
         </button>
       {/each}
     </div>
+
+    {#if showSizePopover && !selecting}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="size-popover hud-glass"
+        role="dialog"
+        tabindex="-1"
+        aria-label="精确选区尺寸与常用预设弹窗"
+        style:left="{Math.min(Math.max(8, selection.x), Math.max(8, viewportW - 296))}px"
+        style:top="{Math.min(viewportH - 220, Math.max(40, selection.y + 4))}px"
+        onmousedown={(e) => e.stopPropagation()}
+        oncontextmenu={(e) => e.stopPropagation()}
+      >
+        <div class="sp-title">精确尺寸（物理像素）</div>
+        <div class="sp-inputs">
+          <input
+            type="number"
+            min="16"
+            max="7680"
+            class="sp-num mono"
+            bind:value={customWidthInput}
+            aria-label="选区目标宽度像素"
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleApplyCustomSizeForm();
+              }
+            }}
+          />
+          <span class="sp-x">×</span>
+          <input
+            type="number"
+            min="16"
+            max="4320"
+            class="sp-num mono"
+            bind:value={customHeightInput}
+            aria-label="选区目标高度像素"
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleApplyCustomSizeForm();
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="sp-apply"
+            aria-label="应用自定义选区像素尺寸"
+            onclick={handleApplyCustomSizeForm}
+          >
+            应用
+          </button>
+        </div>
+        <div class="sp-title">常用像素预设</div>
+        <div class="sp-presets">
+          {#each CAPTURE_SIZE_PRESETS as preset (preset.id)}
+            <button
+              type="button"
+              class="sp-preset-btn"
+              aria-label={`套用预设尺寸 ${preset.label} (${preset.width}×${preset.height})`}
+              onclick={() => applyCustomSelectionSize(preset.width, preset.height)}
+            >
+              <span>{preset.label}</span>
+              <span class="mono sp-dim">{preset.width}×{preset.height}</span>
+            </button>
+          {/each}
+        </div>
+        {#if hasSavedLastRegion}
+          <button
+            type="button"
+            class="sp-restore-btn"
+            aria-label="恢复上次截图的选区坐标与尺寸"
+            onclick={applyLastCaptureRegion}
+          >
+            ↺ 恢复上次选区 ({settings.lastCaptureRegion?.region.width}×{settings.lastCaptureRegion?.region.height})
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     <!-- 8 Selection Resize Handles -->
     {#if !selecting}
@@ -2888,6 +3213,12 @@
         showTextBgControl={activeTool === 'text' || Boolean(textDraft) || (activeTool === 'select' && selectedTextAnnotation !== null)}
         {shapeFilled}
         showShapeFillControl={activeTool === 'rect' || activeTool === 'ellipse' || (activeTool === 'select' && selectedShapeAnnotation !== null)}
+        annotationShadow={toolbarShadowActive}
+        showShadowControl={activeTool === 'rect' || activeTool === 'ellipse' || activeTool === 'arrow' || activeTool === 'curvedArrow' || activeTool === 'line' || activeTool === 'pen' || (activeTool === 'select' && selectedShadowAnnotation !== null)}
+        redactionStrength={toolbarRedactionStrength}
+        showRedactionStrengthControl={activeTool === 'mosaic' || activeTool === 'blur' || (activeTool === 'select' && selectedRedactionAnnotation !== null)}
+        stepNextNumber={effectiveStepNext}
+        showStepStartControl={activeTool === 'stepNumber'}
         annotationsCount={annotations.length}
         {canUndo}
         {canRedo}
@@ -2902,6 +3233,9 @@
         onSelectStroke={handleSelectStroke}
         onSelectTextBg={handleSelectTextBg}
         onToggleShapeFilled={handleToggleShapeFilled}
+        onToggleShadow={handleToggleShadow}
+        onChangeRedactionStrength={handleChangeRedactionStrength}
+        onChangeStepNextNumber={handleChangeStepNextNumber}
         onClearAnnotations={handleClearAllAnnotations}
         onUndo={undoAnnotations}
         onRedo={redoAnnotations}
@@ -3180,6 +3514,119 @@
     background: #1d5ce0;
     color: #ffffff;
     font-weight: 700;
+  }
+
+  .dim-size-btn {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #f8fafc;
+    background: rgba(255, 255, 255, 0.08);
+    cursor: pointer;
+  }
+
+  .dim-size-btn:hover,
+  .dim-size-btn.active {
+    background: #1d5ce0;
+    color: #ffffff;
+  }
+
+  .size-popover {
+    position: fixed;
+    z-index: 62;
+    width: 280px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: #f8fafc;
+  }
+
+  .sp-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+
+  .sp-inputs {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .sp-num {
+    width: 78px;
+    height: 26px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(0, 0, 0, 0.3);
+    color: #ffffff;
+    font-size: 11.5px;
+  }
+
+  .sp-x {
+    color: #94a3b8;
+    font-size: 12px;
+  }
+
+  .sp-apply {
+    flex: 1;
+    height: 26px;
+    border-radius: 6px;
+    background: #0850e0;
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .sp-apply:hover {
+    background: #1d5ce0;
+  }
+
+  .sp-presets {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .sp-preset-btn {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .sp-preset-btn:hover {
+    background: rgba(56, 189, 248, 0.22);
+    color: #ffffff;
+  }
+
+  .sp-dim {
+    font-size: 10.5px;
+    color: #94a3b8;
+  }
+
+  .sp-restore-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 6px;
+    background: rgba(14, 165, 233, 0.22);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #e0f2fe;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .sp-restore-btn:hover {
+    background: rgba(14, 165, 233, 0.36);
   }
 
   .handle {

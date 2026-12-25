@@ -788,6 +788,7 @@ pub(crate) fn prepare_for_process_exit(app: &AppHandle) {
 /// or frontend IPC commands. Hides `main` immediately, runs cleanup off the UI/IPC thread, invokes
 /// `app.exit(0)`, and arms a 2.5s failsafe watchdog so WebView2 teardown can never hang exit.
 pub(crate) fn request_graceful_app_exit(app: &AppHandle) {
+    pinshot_platform::restore_desktop_icons_if_hidden_by_app();
     windows::hide_main_window(app);
     if EXIT_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -801,6 +802,36 @@ pub(crate) fn request_graceful_app_exit(app: &AppHandle) {
         });
         app_exit.exit(0);
     });
+}
+
+/// Returns whether OS desktop icons are currently hidden.
+#[tauri::command]
+pub fn get_desktop_icons_hidden() -> bool {
+    pinshot_platform::are_desktop_icons_hidden()
+}
+
+/// Hides or reveals OS desktop icons cleanly for clutter-free screenshots and presentations.
+#[tauri::command]
+pub async fn set_desktop_icons_hidden(app: AppHandle, hidden: bool) -> Result<bool, String> {
+    let actual = tauri::async_runtime::spawn_blocking(move || {
+        pinshot_platform::set_desktop_icons_hidden(hidden).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("切换桌面图标状态线程异常: {e}"))??;
+    let _ = app.emit("desktop-icons-updated", actual);
+    let st = app.state::<AppState>();
+    windows::show_action_result_toast(
+        &app,
+        &st,
+        if actual { "桌面图标已隐藏" } else { "桌面图标已恢复显示" },
+        if actual {
+            "截图与演示更清爽，随时可在托盘或工作台恢复"
+        } else {
+            "系统桌面图标已重新显示"
+        },
+        "info",
+    );
+    Ok(actual)
 }
 
 fn format_diagnostics_report(state: &AppState) -> String {

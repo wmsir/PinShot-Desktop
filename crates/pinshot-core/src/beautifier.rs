@@ -1,4 +1,7 @@
-use crate::types::{BeautifyAspectRatio, BeautifyConfig, MultiStitchDirection, MultiStitchOptions};
+use crate::types::{
+    BeautifyAlignment, BeautifyAspectRatio, BeautifyConfig, BeautifyFrameStyle,
+    MultiStitchDirection, MultiStitchOptions,
+};
 
 pub const MAX_OUTPUT_PIXELS: u64 = 16_777_216; // 16 MP (4096 x 4096)
 pub const MAX_OUTPUT_DIMENSION_PX: u32 = 8192;
@@ -17,7 +20,53 @@ pub struct BeautifyLayout {
     pub image_y: u32,
     pub image_width: u32,
     pub image_height: u32,
+    pub inset_px: u32,
     pub downscaled: bool,
+}
+
+fn effective_frame_style(config: &BeautifyConfig) -> BeautifyFrameStyle {
+    match config.frame_style {
+        BeautifyFrameStyle::None => BeautifyFrameStyle::None,
+        BeautifyFrameStyle::MacosDark if !config.show_window_chrome => BeautifyFrameStyle::None,
+        other => other,
+    }
+}
+
+/// Samples average border RGB of a screenshot for clean Auto-Balance / Smart Inset padding.
+pub fn sample_edge_average_rgb(src_rgba: &[u8], src_width: u32, src_height: u32) -> [u8; 3] {
+    let w = src_width as usize;
+    let h = src_height as usize;
+    if w == 0 || h == 0 || src_rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return [255, 255, 255];
+    }
+    let mut sum = [0u64; 3];
+    let mut cnt = 0u64;
+    let sx = (w / 48).max(1);
+    let sy = (h / 48).max(1);
+    for x in (0..w).step_by(sx) {
+        for &y in &[0usize, h - 1] {
+            let o = (y * w + x) * 4;
+            sum[0] += u64::from(src_rgba[o]);
+            sum[1] += u64::from(src_rgba[o + 1]);
+            sum[2] += u64::from(src_rgba[o + 2]);
+            cnt += 1;
+        }
+    }
+    for y in (0..h).step_by(sy) {
+        for &x in &[0usize, w - 1] {
+            let o = (y * w + x) * 4;
+            sum[0] += u64::from(src_rgba[o]);
+            sum[1] += u64::from(src_rgba[o + 1]);
+            sum[2] += u64::from(src_rgba[o + 2]);
+            cnt += 1;
+        }
+    }
+    let d = cnt.max(1);
+    [
+        (sum[0] / d).min(255) as u8,
+        (sum[1] / d).min(255) as u8,
+        (sum[2] / d).min(255) as u8,
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +100,20 @@ pub fn compute_beautify_layout(
     let sw = src_width.max(1);
     let sh = src_height.max(1);
     let pad = config.padding_px.min(240);
-    let chrome = if config.show_window_chrome && sh >= 24 {
+    let inset = config.inset_px.min(120);
+    let frame_style = effective_frame_style(config);
+    let has_titlebar = matches!(
+        frame_style,
+        BeautifyFrameStyle::MacosDark | BeautifyFrameStyle::MacosLight
+    );
+    let chrome = if has_titlebar && sh >= 24 {
         CHROME_BAR_HEIGHT_PX.min((sh / 2).max(20))
     } else {
         0
     };
 
-    let raw_card_w = sw;
-    let raw_card_h = sh.saturating_add(chrome);
+    let raw_card_w = sw.saturating_add(inset.saturating_mul(2));
+    let raw_card_h = sh.saturating_add(inset.saturating_mul(2)).saturating_add(chrome);
     let mut raw_canvas_w = raw_card_w.saturating_add(pad.saturating_mul(2));
     let mut raw_canvas_h = raw_card_h.saturating_add(pad.saturating_mul(2));
 
@@ -97,14 +152,26 @@ pub fn compute_beautify_layout(
     } else {
         0
     };
+    let scaled_inset = if inset > 0 {
+        ((f64::from(inset) * scale).round() as u32).max(1)
+    } else {
+        0
+    };
     let img_w = ((f64::from(sw) * scale).round() as u32).max(1);
     let img_h = ((f64::from(sh) * scale).round() as u32).max(1);
-    let card_w = img_w;
-    let card_h = img_h + scaled_chrome;
+    let card_w = img_w.saturating_add(scaled_inset.saturating_mul(2));
+    let card_h = img_h
+        .saturating_add(scaled_inset.saturating_mul(2))
+        .saturating_add(scaled_chrome);
     let canvas_w = ((f64::from(raw_canvas_w) * scale).round() as u32).max(card_w);
     let canvas_h = ((f64::from(raw_canvas_h) * scale).round() as u32).max(card_h);
     let card_x = (canvas_w - card_w) / 2;
-    let card_y = (canvas_h - card_h) / 2;
+    let card_y = match config.alignment {
+        BeautifyAlignment::Center => (canvas_h - card_h) / 2,
+        BeautifyAlignment::Top => ((f64::from(pad) * scale).round() as u32)
+            .min(canvas_h.saturating_sub(card_h)),
+        BeautifyAlignment::Bottom => canvas_h.saturating_sub(card_h),
+    };
 
     BeautifyLayout {
         canvas_width: canvas_w,
@@ -114,10 +181,11 @@ pub fn compute_beautify_layout(
         card_width: card_w,
         card_height: card_h,
         chrome_height: scaled_chrome,
-        image_x: card_x,
-        image_y: card_y + scaled_chrome,
+        image_x: card_x + scaled_inset,
+        image_y: card_y + scaled_chrome + scaled_inset,
         image_width: img_w,
         image_height: img_h,
+        inset_px: scaled_inset,
         downscaled,
     }
 }
@@ -213,32 +281,39 @@ pub fn render_beautified_rgba(
     let ch = layout.canvas_height as usize;
     let mut canvas = vec![0u8; cw * ch * 4];
 
-    // 1. Angled linear gradient background (supports automatic edge dominant backdrop)
-    let (c1, c2) = if config.auto_edge_gradient {
-        extract_edge_dominant_gradient(src_rgba, src_width, src_height)
-    } else {
-        (
-            parse_hex_rgb(&config.gradient_start, [56, 189, 248]),
-            parse_hex_rgb(&config.gradient_end, [37, 99, 235]),
-        )
-    };
-    let rad = f64::from(config.angle_deg).to_radians();
-    let dx = rad.cos();
-    let dy = rad.sin();
-    for y in 0..ch {
-        let ny = (y as f64) / (ch.max(1) as f64) - 0.5;
-        for x in 0..cw {
-            let nx = (x as f64) / (cw.max(1) as f64) - 0.5;
-            let t = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
-            let idx = (y * cw + x) * 4;
-            canvas[idx] = lerp_u8(c1[0], c2[0], t);
-            canvas[idx + 1] = lerp_u8(c1[1], c2[1], t);
-            canvas[idx + 2] = lerp_u8(c1[2], c2[2], t);
-            canvas[idx + 3] = 255;
+    // 1. Background fill: transparent shadow-only PNG, solid color, auto edge gradient, or angled linear gradient
+    if !config.transparent_bg {
+        let (c1, c2) = if config.preset_id.eq_ignore_ascii_case("solid")
+            && !config.solid_bg_color.trim().is_empty()
+        {
+            let solid = parse_hex_rgb(&config.solid_bg_color, [241, 245, 249]);
+            (solid, solid)
+        } else if config.auto_edge_gradient {
+            extract_edge_dominant_gradient(src_rgba, src_width, src_height)
+        } else {
+            (
+                parse_hex_rgb(&config.gradient_start, [56, 189, 248]),
+                parse_hex_rgb(&config.gradient_end, [37, 99, 235]),
+            )
+        };
+        let rad = f64::from(config.angle_deg).to_radians();
+        let dx = rad.cos();
+        let dy = rad.sin();
+        for y in 0..ch {
+            let ny = (y as f64) / (ch.max(1) as f64) - 0.5;
+            for x in 0..cw {
+                let nx = (x as f64) / (cw.max(1) as f64) - 0.5;
+                let t = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
+                let idx = (y * cw + x) * 4;
+                canvas[idx] = lerp_u8(c1[0], c2[0], t);
+                canvas[idx + 1] = lerp_u8(c1[1], c2[1], t);
+                canvas[idx + 2] = lerp_u8(c1[2], c2[2], t);
+                canvas[idx + 3] = 255;
+            }
         }
     }
 
-    // 2. Soft drop shadow beneath the card
+    // 2. Soft drop shadow beneath the card (proper alpha compositing when transparent_bg is enabled)
     let radius = config
         .corner_radius_px
         .min(layout.card_width / 2)
@@ -265,18 +340,48 @@ pub fn render_beautified_rgba(
                 if dist < bf {
                     let falloff = (1.0 - (dist.max(0.0) / bf)).powi(2);
                     let alpha = (falloff * 0.34).clamp(0.0, 0.38);
-                    blend_pixel(&mut canvas[(y * cw + x) * 4..][..4], [15, 23, 42], alpha);
+                    blend_pixel_over(&mut canvas[(y * cw + x) * 4..][..4], [15, 23, 42], alpha);
                 }
             }
         }
     }
 
-    // 3. Optional desktop window chrome bar + rounded screenshot body
+    // 2.5 Optional frosted outer glass bezel for GlassFrame style
+    let frame_style = effective_frame_style(config);
+    if frame_style == BeautifyFrameStyle::GlassFrame {
+        let bezel = 8.0f64;
+        let bx0 = (layout.card_x as f64 - bezel).max(0.0);
+        let by0 = (layout.card_y as f64 - bezel).max(0.0);
+        let bx1 = ((layout.card_x + layout.card_width) as f64 + bezel).min(cw as f64);
+        let by1 = ((layout.card_y + layout.card_height) as f64 + bezel).min(ch as f64);
+        let brf = f64::from(radius) + bezel * 0.7;
+        for y in (by0 as usize)..(by1.ceil() as usize).min(ch) {
+            for x in (bx0 as usize)..(bx1.ceil() as usize).min(cw) {
+                let dist = rounded_rect_sdf(x as f64 + 0.5, y as f64 + 0.5, bx0, by0, bx1, by1, brf);
+                if dist <= 0.75 {
+                    let cov = (0.75 - dist).clamp(0.0, 1.0);
+                    let alpha = if dist > -1.4 { 0.48 * cov } else { 0.22 * cov };
+                    blend_pixel_over(&mut canvas[(y * cw + x) * 4..][..4], [255, 255, 255], alpha);
+                }
+            }
+        }
+    }
+
+    // 3. Optional desktop window chrome bar + smart inset + rounded screenshot body
     let card_x0 = layout.card_x as f64;
     let card_y0 = layout.card_y as f64;
     let card_x1 = (layout.card_x + layout.card_width) as f64;
     let card_y1 = (layout.card_y + layout.card_height) as f64;
     let rf = f64::from(radius);
+    let inset_rgb = if config.inset_color_auto || config.inset_color.trim().is_empty() {
+        sample_edge_average_rgb(src_rgba, src_width, src_height)
+    } else {
+        parse_hex_rgb(&config.inset_color, [255, 255, 255])
+    };
+    let chrome_base_rgb = match frame_style {
+        BeautifyFrameStyle::MacosLight => [241u8, 245, 249],
+        _ => [30u8, 41, 59],
+    };
 
     for ly in 0..layout.card_height {
         let cy = (layout.card_y + ly) as usize;
@@ -297,8 +402,7 @@ pub fn render_beautified_rgba(
             let cov = (0.75 - dist).clamp(0.0, 1.0);
             let dst = &mut canvas[(cy * cw + cx) * 4..][..4];
             if ly < layout.chrome_height {
-                let mut bar_rgb = [30u8, 41, 59];
-                // Three macOS/PC traffic-light chrome dots on top-left
+                let mut bar_rgb = chrome_base_rgb;
                 let dot_y = (layout.chrome_height as f64) * 0.5;
                 let dot_r = ((layout.chrome_height as f64) * 0.17).clamp(3.0, 6.0);
                 let dots: [(f64, [u8; 3]); 3] = [
@@ -313,20 +417,34 @@ pub fn render_beautified_rgba(
                         break;
                     }
                 }
-                blend_pixel(dst, bar_rgb, cov);
+                blend_pixel_over(dst, bar_rgb, cov);
             } else {
-                let img_ly = ly - layout.chrome_height;
-                let px = sample_bilinear_rgba(
-                    src_rgba,
-                    src_width,
-                    src_height,
-                    lx,
-                    img_ly,
-                    layout.image_width,
-                    layout.image_height,
-                );
-                let alpha = (f64::from(px[3]) / 255.0) * cov;
-                blend_pixel(dst, [px[0], px[1], px[2]], alpha);
+                let body_ly = ly - layout.chrome_height;
+                let in_inset = lx < layout.inset_px
+                    || lx >= layout.inset_px + layout.image_width
+                    || body_ly < layout.inset_px
+                    || body_ly >= layout.inset_px + layout.image_height;
+                if in_inset {
+                    blend_pixel_over(dst, inset_rgb, cov);
+                } else {
+                    let img_lx = lx - layout.inset_px;
+                    let img_ly = body_ly - layout.inset_px;
+                    let px = sample_bilinear_rgba(
+                        src_rgba,
+                        src_width,
+                        src_height,
+                        img_lx,
+                        img_ly,
+                        layout.image_width,
+                        layout.image_height,
+                    );
+                    let alpha = (f64::from(px[3]) / 255.0) * cov;
+                    blend_pixel_over(dst, [px[0], px[1], px[2]], alpha);
+                }
+            }
+            // Crisp hairline border on MinimalBorder style
+            if frame_style == BeautifyFrameStyle::MinimalBorder && dist > -1.5 {
+                blend_pixel_over(dst, [255, 255, 255], 0.36 * cov);
             }
         }
     }
@@ -571,6 +689,32 @@ fn blend_pixel(dst: &mut [u8], src_rgb: [u8; 3], alpha: f64) {
     dst[3] = 255;
 }
 
+/// Proper Porter-Duff source-over compositing that preserves transparent canvas corners cleanly.
+#[inline]
+fn blend_pixel_over(dst: &mut [u8], src_rgb: [u8; 3], alpha: f64) {
+    let sa = alpha.clamp(0.0, 1.0);
+    if sa <= 0.0001 {
+        return;
+    }
+    let da = f64::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0001 {
+        dst[3] = 0;
+        return;
+    }
+    let inv_sa = 1.0 - sa;
+    dst[0] = ((f64::from(src_rgb[0]) * sa + f64::from(dst[0]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = ((f64::from(src_rgb[1]) * sa + f64::from(dst[1]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = ((f64::from(src_rgb[2]) * sa + f64::from(dst[2]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
 #[inline]
 fn rounded_rect_sdf(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> f64 {
     let cx = (x0 + x1) * 0.5;
@@ -713,5 +857,32 @@ mod tests {
         let (stitched, sw, sh) =
             stitch_rgba_frames(&[(&f1, 40, 30), (&f2, 80, 60)], &opts_v).expect("stitch");
         assert_eq!(stitched.len(), (sw * sh * 4) as usize);
+    }
+
+    #[test]
+    fn beautifier_v2_supports_smart_inset_transparent_shadow_and_bottom_alignment() {
+        let src = vec![240u8, 244, 248, 255].repeat(80 * 60);
+        let mut cfg = BeautifyConfig::default();
+        cfg.enabled = true;
+        cfg.inset_px = 16;
+        cfg.inset_color_auto = true;
+        cfg.transparent_bg = true;
+        cfg.frame_style = BeautifyFrameStyle::MacosLight;
+        cfg.alignment = BeautifyAlignment::Bottom;
+
+        let layout = compute_beautify_layout(80, 60, &cfg);
+        assert_eq!(layout.inset_px, 16);
+        assert_eq!(layout.card_width, 80 + 32);
+        assert_eq!(layout.card_y + layout.card_height, layout.canvas_height);
+
+        let (rgba, w, h) = render_beautified_rgba(&src, 80, 60, &cfg).expect("render v2");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Far top-left corner should stay transparent in shadow-only PNG mode
+        assert_eq!(rgba[3], 0);
+        // Center of screenshot should remain opaque
+        let mid_x = (layout.image_x + layout.image_width / 2) as usize;
+        let mid_y = (layout.image_y + layout.image_height / 2) as usize;
+        let mid_off = (mid_y * (w as usize) + mid_x) * 4;
+        assert_eq!(rgba[mid_off + 3], 255);
     }
 }

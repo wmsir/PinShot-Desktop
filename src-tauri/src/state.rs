@@ -11,7 +11,8 @@ use pinshot_core::{
     ImageExportFormat, LocalFunnelMetrics, MediaPosterItem, MediaSourceConfig, OcrRecognizeOptions,
     OcrResultData, PhotoEditorSession, PinGroupInfo,
     PinWindowMeta, PrivacyConsentState, PrivacyVaultSession, ProFeatureKey, QrScanResultData,
-    RecordingConfig, RecordingState, RectArea, ScrollStitchProgress, ScrollStitchStatus,
+    QuickAccessItem, RecordingConfig, RecordingState, RectArea, ScrollStitchProgress,
+    ScrollStitchStatus,
     SplitCompareSession, SplitDockState, StagingShelfItem, StoredTrialRecord, TrialStatus,
     VideoExportSession, VocabCardItem, CLIPBOARD_PREVIEW_CHARS,
     DEFAULT_LICENSE_PUBLIC_KEY, DEFAULT_LICENSE_SERVER_URL, DEFAULT_MAX_SCROLL_HEIGHT_PX,
@@ -771,6 +772,7 @@ pub struct AppState {
     pub active_qr: Mutex<Option<QrScanResultData>>,
     pub active_video_export: Mutex<Option<VideoExportSession>>,
     pub active_photo_editor: Mutex<Option<PhotoEditorSession>>,
+    pub quick_access_items: Mutex<Vec<QuickAccessItem>>,
     pub photo_viewer_tokens: Mutex<HashMap<String, PathBuf>>,
     pub photo_thumb_cache: Mutex<HashMap<String, (Vec<u8>, &'static str)>>,
     pub photo_prefetch_cache: Mutex<Option<(String, pinshot_platform::DecodedPhotoFrame)>>,
@@ -1031,6 +1033,7 @@ impl AppState {
             active_qr: Mutex::new(None),
             active_video_export: Mutex::new(None),
             active_photo_editor: Mutex::new(None),
+            quick_access_items: Mutex::new(Vec::new()),
             photo_viewer_tokens: Mutex::new(HashMap::new()),
             photo_thumb_cache: Mutex::new(HashMap::new()),
             photo_prefetch_cache: Mutex::new(None),
@@ -1412,6 +1415,29 @@ impl AppState {
     /// Split-Screen Reference Dock item, Dual-Image Compare slot, active capture session, or open
     /// OCR window still references it. Prevents premature use-after-free broken images and closes
     /// pinned-frame RAM leaks when consumers are removed or replaced.
+    /// Pushes a newly captured screenshot card into the Quick Access floating stack (capped at 6)
+    /// and safely releases any unreferenced frame evicted from the tail.
+    pub fn push_quick_access_item(&self, item: QuickAccessItem) -> Vec<QuickAccessItem> {
+        const MAX_QUICK_ACCESS_ITEMS: usize = 6;
+        let mut evicted_fids = Vec::new();
+        let snapshot = if let Ok(mut list) = self.quick_access_items.lock() {
+            list.retain(|it| it.id != item.id);
+            list.insert(0, item);
+            while list.len() > MAX_QUICK_ACCESS_ITEMS {
+                if let Some(old) = list.pop() {
+                    evicted_fids.push(old.frame_id);
+                }
+            }
+            list.clone()
+        } else {
+            Vec::new()
+        };
+        for fid in evicted_fids {
+            let _ = self.release_frame_if_unreferenced(&fid);
+        }
+        snapshot
+    }
+
     pub fn release_frame_if_unreferenced(&self, frame_id: &str) -> bool {
         let fid = frame_id.trim();
         if fid.is_empty() {
@@ -1469,6 +1495,13 @@ impl AppState {
             .active_photo_editor
             .lock()
             .is_ok_and(|ph| ph.as_ref().is_some_and(|p| p.frame_id == fid))
+        {
+            return false;
+        }
+        if self
+            .quick_access_items
+            .lock()
+            .is_ok_and(|qa| qa.iter().any(|it| it.frame_id == fid))
         {
             return false;
         }

@@ -766,6 +766,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     )?;
     let item_split_compare = tray_static_item(app, "tray_split_compare", "双图分屏 / 卷帘对比")?;
     let item_photo_viewer = tray_static_item(app, "tray_photo_viewer", "极速看图")?;
+    let item_toggle_desktop_icons =
+        tray_static_item(app, "tray_toggle_desktop_icons", "隐藏 / 显示桌面图标")?;
+    let item_delayed_3s = tray_static_item(app, "tray_delayed_3s", "延时 3 秒截图")?;
     let item_clipboard = tray_hotkey_item(
         app,
         "tray_clipboard",
@@ -847,7 +850,9 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
     let menu = MenuBuilder::new(app)
         .item(&item_capture)
         .item(&item_delay)
+        .item(&item_delayed_3s)
         .item(&item_repeat)
+        .item(&item_toggle_desktop_icons)
         .item(&item_pin)
         .item(&item_toggle_pins)
         .item(&item_split_dock)
@@ -895,6 +900,27 @@ fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
         .on_menu_event(|handle, event| match event.id().as_ref() {
             "tray_capture" => dispatch_hotkey_action(handle, HotkeyAction::Capture),
             "tray_delay" => dispatch_hotkey_action(handle, HotkeyAction::DelayCapture),
+            "tray_delayed_3s" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = app_owned.state::<AppState>();
+                    let _ = commands::capture::start_delayed_capture(
+                        app_owned.clone(),
+                        st,
+                        Some(3),
+                        Some(CaptureMode::Standard),
+                        None,
+                    )
+                    .await;
+                });
+            }
+            "tray_toggle_desktop_icons" => {
+                let app_owned = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let next = !pinshot_platform::are_desktop_icons_hidden();
+                    let _ = commands::settings::set_desktop_icons_hidden(app_owned, next).await;
+                });
+            }
             "tray_repeat" => dispatch_hotkey_action(handle, HotkeyAction::RepeatLastCapture),
             "tray_pin" => dispatch_hotkey_action(handle, HotkeyAction::PinClipboard),
             "tray_toggle_pins" => dispatch_hotkey_action(handle, HotkeyAction::ToggleAllPins),
@@ -2078,6 +2104,17 @@ pub fn run() {
             commands::capture::complete_capture_region_action,
             commands::capture::complete_capture_action_binary,
             commands::capture::repeat_last_capture,
+            commands::capture::get_quick_access_items,
+            commands::capture::dismiss_quick_access_item,
+            commands::capture::close_quick_access_overlay,
+            commands::capture::quick_access_copy_item,
+            commands::capture::quick_access_save_item,
+            commands::capture::quick_access_pin_item,
+            commands::capture::quick_access_annotate_item,
+            commands::capture::quick_access_ocr_item,
+            commands::capture::quick_access_upload_item,
+            commands::capture::quick_access_reveal_item,
+            commands::capture::quick_access_delete_item,
             commands::capture::get_color_swatches,
             commands::capture::delete_color_swatch,
             commands::capture::clear_color_swatches,
@@ -2373,6 +2410,8 @@ pub fn run() {
             commands::settings::sync_app_locale,
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
+            commands::settings::get_desktop_icons_hidden,
+            commands::settings::set_desktop_icons_hidden,
             commands::settings::update_hotkey_binding,
             commands::settings::rebind_hotkeys,
             commands::settings::suspend_global_hotkeys,

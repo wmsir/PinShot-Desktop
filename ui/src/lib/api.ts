@@ -88,6 +88,7 @@ import {
   type PrivacyVaultStatus,
   type ProFeatureKey,
   type QrScanResultData,
+  type QuickAccessItem,
   type RecordableWindowInfo,
   type RecordingConfig,
   type RecordingMarker,
@@ -3067,4 +3068,72 @@ export async function checkMediaProFeature(
 ): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>('check_media_pro_feature', { feature, label: label ?? null });
+}
+
+export async function getDesktopIconsHidden(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('get_desktop_icons_hidden');
+}
+
+export async function setDesktopIconsHidden(hidden: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return hidden;
+  return invoke<boolean>('set_desktop_icons_hidden', { hidden });
+}
+
+export async function getQuickAccessItems(): Promise<QuickAccessItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<QuickAccessItem[]>('get_quick_access_items');
+}
+
+export async function dismissQuickAccessItem(itemId: string): Promise<QuickAccessItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<QuickAccessItem[]>('dismiss_quick_access_item', { itemId });
+}
+
+export async function closeQuickAccessOverlay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('close_quick_access_overlay');
+}
+
+export async function quickAccessCopyItem(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('quick_access_copy_item', { itemId });
+}
+
+export async function quickAccessSaveItem(
+  itemId: string,
+  targetPath?: string | null
+): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('quick_access_save_item', {
+    itemId,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function quickAccessPinItem(itemId: string): Promise<PinWindowMeta> {
+  return invoke<PinWindowMeta>('quick_access_pin_item', { itemId });
+}
+
+export async function quickAccessAnnotateItem(itemId: string): Promise<CaptureSessionData> {
+  return invoke<CaptureSessionData>('quick_access_annotate_item', { itemId });
+}
+
+export async function quickAccessOcrItem(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('quick_access_ocr_item', { itemId });
+}
+
+export async function quickAccessUploadItem(itemId: string): Promise<ImageUploadResult> {
+  return invoke<ImageUploadResult>('quick_access_upload_item', { itemId });
+}
+
+export async function quickAccessRevealItem(itemId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>('quick_access_reveal_item', { itemId });
+}
+
+export async function quickAccessDeleteItem(itemId: string): Promise<QuickAccessItem[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<QuickAccessItem[]>('quick_access_delete_item', { itemId });
 }

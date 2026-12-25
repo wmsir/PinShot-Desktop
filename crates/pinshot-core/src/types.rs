@@ -1235,6 +1235,26 @@ pub enum BeautifyAspectRatio {
     Ratio1x1,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeautifyFrameStyle {
+    None,
+    #[default]
+    MacosDark,
+    MacosLight,
+    MinimalBorder,
+    GlassFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeautifyAlignment {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BeautifyConfig {
@@ -1251,6 +1271,27 @@ pub struct BeautifyConfig {
     pub aspect_ratio: BeautifyAspectRatio,
     #[serde(default)]
     pub auto_edge_gradient: bool,
+    /// Smart inner padding around the screenshot (Auto-Balance / Inset).
+    #[serde(default)]
+    pub inset_px: u32,
+    /// Automatically samples screenshot edge color for clean uniform inset fill.
+    #[serde(default = "default_true")]
+    pub inset_color_auto: bool,
+    /// Custom hex color for inset when `inset_color_auto` is false.
+    #[serde(default)]
+    pub inset_color: String,
+    /// Exports with a fully transparent PNG background + soft drop shadow only.
+    #[serde(default)]
+    pub transparent_bg: bool,
+    /// Custom solid background hex when `preset_id == "solid"`.
+    #[serde(default)]
+    pub solid_bg_color: String,
+    /// Optional explicit window frame / bezel style.
+    #[serde(default)]
+    pub frame_style: BeautifyFrameStyle,
+    /// Card vertical placement inside the canvas (`center`, `top`, `bottom`).
+    #[serde(default)]
+    pub alignment: BeautifyAlignment,
     pub watermark: WatermarkConfig,
 }
 
@@ -1268,9 +1309,43 @@ impl Default for BeautifyConfig {
             angle_deg: 135.0,
             aspect_ratio: BeautifyAspectRatio::Auto,
             auto_edge_gradient: false,
+            inset_px: 0,
+            inset_color_auto: true,
+            inset_color: String::new(),
+            transparent_bg: false,
+            solid_bg_color: String::new(),
+            frame_style: BeautifyFrameStyle::MacosDark,
+            alignment: BeautifyAlignment::Center,
             watermark: WatermarkConfig::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAccessCorner {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAccessItem {
+    pub id: String,
+    pub frame_id: String,
+    #[serde(default)]
+    pub history_id: String,
+    #[serde(default)]
+    pub saved_path: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub action_label: String,
+    pub format_label: String,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2321,6 +2396,25 @@ pub struct AppSettings {
     pub recording_auto_zoom: bool,
     #[serde(default)]
     pub camera_bubble: CameraBubbleConfig,
+    /// Show interactive floating Quick Access thumbnail card after capturing a screenshot.
+    #[serde(default = "default_true")]
+    pub show_quick_access_overlay: bool,
+    /// Screen corner where the floating Quick Access preview card docks.
+    #[serde(default)]
+    pub quick_access_corner: QuickAccessCorner,
+    /// Auto-dismiss seconds for the Quick Access overlay (0 = stay open until dismissed).
+    #[serde(default = "default_quick_access_dismiss_sec")]
+    pub quick_access_auto_dismiss_sec: u32,
+    /// Temporarily hide cluttered desktop icons while taking a screenshot, restoring right after.
+    #[serde(default)]
+    pub auto_hide_desktop_icons_on_capture: bool,
+    /// Add clean transparent drop-shadow padding when capturing a single window.
+    #[serde(default = "default_true")]
+    pub window_capture_shadow_padding: bool,
+}
+
+fn default_quick_access_dismiss_sec() -> u32 {
+    8
 }
 
 fn default_ocr_language() -> String {
@@ -2396,6 +2490,11 @@ impl Default for AppSettings {
             recording_workflow_mode: RecordingWorkflowMode::Studio,
             recording_auto_zoom: true,
             camera_bubble: CameraBubbleConfig::default(),
+            show_quick_access_overlay: true,
+            quick_access_corner: QuickAccessCorner::BottomLeft,
+            quick_access_auto_dismiss_sec: default_quick_access_dismiss_sec(),
+            auto_hide_desktop_icons_on_capture: false,
+            window_capture_shadow_padding: true,
         }
     }
 }
@@ -2672,7 +2771,7 @@ mod tests {
 
     #[test]
     fn v101_version_and_new_dto_fields_roundtrip_cleanly() {
-        assert_eq!(APP_VERSION, "1.12.17");
+        assert_eq!(APP_VERSION, "1.12.18");
         assert_eq!(DEFAULT_LIFETIME_PRICE_LABEL, "¥30");
         assert_eq!(DEFAULT_YEARLY_PRICE_LABEL, "¥11 / 年");
         assert_eq!(AUTO_UPGRADE_LIFETIME_YEARS, 3);

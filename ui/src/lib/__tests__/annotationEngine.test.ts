@@ -11,6 +11,7 @@ import {
   constrainPointWithShift,
   getAnnotationBounds,
   getAnnotationHandles,
+  getCurvedArrowControlPoint,
   getNextStepNumber,
   hitTestAnnotation,
   moveAnnotation,
@@ -399,5 +400,62 @@ describe('annotationEngine', () => {
     expect(rgba[2]).toBe(255);
     const expandedOff = (10 * w + 7) * 4;
     expect(rgba[expandedOff]).toBeGreaterThan(200);
+  });
+
+  it('supports curvedArrow quadratic Bézier control handle, arc hit-test, move, and free solid redact bar', () => {
+    const curved: AnnotationItem = {
+      id: 'ca1',
+      tool: 'curvedArrow',
+      color: '#EF4444',
+      strokeWidth: 4,
+      startX: 100,
+      startY: 200,
+      endX: 300,
+      endY: 200,
+      points: [],
+      shadow: true,
+    };
+    const defaultCp = getCurvedArrowControlPoint(curved);
+    expect(defaultCp.x).toBeCloseTo(200, 3);
+    expect(defaultCp.y).toBeLessThan(200);
+
+    const handles = getAnnotationHandles(curved);
+    expect(handles.map((h) => h.kind)).toEqual(['start', 'control', 'end']);
+
+    // Drag control handle to bend arc downward
+    const bent = resizeAnnotationHandle(curved, 'control', 200, 290);
+    expect(bent.controlX).toBe(200);
+    expect(bent.controlY).toBe(290);
+    expect(bent.shadow).toBe(true);
+
+    // Hit test on curved arc midpoint (t=0.5 => y = 0.25*200 + 0.5*290 + 0.25*200 = 245)
+    expect(hitTestAnnotation([bent], 200, 245)?.itemId).toBe('ca1');
+    expect(hitTestAnnotation([bent], 200, 290, 'ca1')).toEqual({ itemId: 'ca1', handle: 'control' });
+
+    // Moving curved arrow shifts start, end, and explicit control point identically
+    const moved = moveAnnotation(bent, 30, -20);
+    expect(moved.startX).toBe(130);
+    expect(moved.endX).toBe(330);
+    expect(moved.controlX).toBe(230);
+    expect(moved.controlY).toBe(270);
+
+    // Free solid redact bar supports 4-corner handles and interior hit-test
+    const redact: AnnotationItem = {
+      id: 'rd1',
+      tool: 'redact',
+      color: '#111827',
+      strokeWidth: 4,
+      startX: 40,
+      startY: 60,
+      endX: 180,
+      endY: 96,
+      points: [],
+    };
+    expect(getAnnotationHandles(redact).map((h) => h.kind)).toEqual(['nw', 'ne', 'sw', 'se']);
+    expect(hitTestAnnotation([redact], 100, 78)?.itemId).toBe('rd1');
+    expect(constrainPointWithShift('redact', { x: 10, y: 10 }, { x: 60, y: 30 }, true)).toEqual({
+      x: 60,
+      y: 60,
+    });
   });
 });

@@ -2200,6 +2200,73 @@ extern "system" {
         pv_param: *mut std::ffi::c_void,
         f_win_ini: u32,
     ) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    fn FindWindowExW(
+        hwnd_parent: isize,
+        hwnd_child_after: isize,
+        lpsz_class: *const u16,
+        lpsz_window: *const u16,
+    ) -> isize;
+}
+
+fn find_desktop_shell_def_view() -> isize {
+    use std::os::windows::ffi::OsStrExt;
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let progman_cls = to_wide("Progman");
+    let worker_cls = to_wide("WorkerW");
+    let def_view_cls = to_wide("SHELLDLL_DefView");
+
+    unsafe {
+        let progman = FindWindowW(progman_cls.as_ptr(), ptr::null());
+        if progman != 0 {
+            let child = FindWindowExW(progman, 0, def_view_cls.as_ptr(), ptr::null());
+            if child != 0 {
+                return child;
+            }
+        }
+        let mut worker = 0isize;
+        loop {
+            worker = FindWindowExW(0, worker, worker_cls.as_ptr(), ptr::null());
+            if worker == 0 {
+                break;
+            }
+            let child = FindWindowExW(worker, 0, def_view_cls.as_ptr(), ptr::null());
+            if child != 0 {
+                return child;
+            }
+        }
+    }
+    0
+}
+
+/// Returns whether Windows desktop icons (`SHELLDLL_DefView`) are currently hidden.
+pub fn are_desktop_icons_hidden() -> bool {
+    let view = find_desktop_shell_def_view();
+    if view == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(view) == 0 }
+}
+
+/// Instantly hides or reveals Windows desktop icons without restarting Explorer.
+pub fn set_desktop_icons_hidden(hidden: bool) -> PlatformResult<bool> {
+    const SW_HIDE: i32 = 0;
+    const SW_SHOW: i32 = 5;
+    let view = find_desktop_shell_def_view();
+    if view == 0 {
+        return Err(PlatformError::Image(
+            "未找到系统桌面图标图层，无法切换显示状态".to_string(),
+        ));
+    }
+    unsafe {
+        let _ = ShowWindow(view, if hidden { SW_HIDE } else { SW_SHOW });
+    }
+    Ok(are_desktop_icons_hidden())
 }
 
 #[link(name = "shell32")]

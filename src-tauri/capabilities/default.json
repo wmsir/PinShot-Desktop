@@ -21,7 +21,8 @@
     "split-compare",
     "camera-bubble",
     "photo-editor",
-    "media-player"
+    "media-player",
+    "quick-access"
   ],
   "permissions": [
     "core:default",

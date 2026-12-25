@@ -28,6 +28,12 @@
     showTextBgControl?: boolean;
     shapeFilled?: boolean;
     showShapeFillControl?: boolean;
+    annotationShadow?: boolean;
+    showShadowControl?: boolean;
+    redactionStrength?: number;
+    showRedactionStrengthControl?: boolean;
+    stepNextNumber?: number;
+    showStepStartControl?: boolean;
     annotationsCount?: number;
     canUndo: boolean;
     canRedo: boolean;
@@ -42,6 +48,9 @@
     onSelectStroke: (width: number) => void;
     onSelectTextBg?: (bg: string) => void;
     onToggleShapeFilled?: () => void;
+    onToggleShadow?: () => void;
+    onChangeRedactionStrength?: (strength: number) => void;
+    onChangeStepNextNumber?: (nextNum: number) => void;
     onClearAnnotations?: () => void;
     onUndo: () => void;
     onRedo: () => void;
@@ -71,6 +80,12 @@
     showTextBgControl = false,
     shapeFilled = false,
     showShapeFillControl = false,
+    annotationShadow = true,
+    showShadowControl = false,
+    redactionStrength = 12,
+    showRedactionStrengthControl = false,
+    stepNextNumber = 1,
+    showStepStartControl = false,
     annotationsCount = 0,
     canUndo,
     canRedo,
@@ -85,6 +100,9 @@
     onSelectStroke,
     onSelectTextBg,
     onToggleShapeFilled,
+    onToggleShadow,
+    onChangeRedactionStrength,
+    onChangeStepNextNumber,
     onClearAnnotations,
     onUndo,
     onRedo,
@@ -107,7 +125,8 @@
     { id: 'select', icon: '↖', label: '选择与调整标注', shortcut: 'V', isPro: false },
     { id: 'rect', icon: '▭', label: '矩形框', shortcut: '1', isPro: false },
     { id: 'ellipse', icon: '◯', label: '椭圆框', shortcut: '2', isPro: false },
-    { id: 'arrow', icon: '↗', label: '箭头', shortcut: '3', isPro: false },
+    { id: 'arrow', icon: '↗', label: '直线箭头', shortcut: '3', isPro: false },
+    { id: 'curvedArrow', icon: '⤴', label: '弯曲弧线箭头（可拖中点调弧度）', shortcut: 'U', isPro: false },
     { id: 'line', icon: '╱', label: '直线', shortcut: '4', isPro: false },
     { id: 'pen', icon: '✎', label: '画笔', shortcut: '5', isPro: false },
     { id: 'highlight', icon: '🖍', label: '荧光笔', shortcut: '6', isPro: false },
@@ -116,12 +135,13 @@
     { id: 'ruler', icon: '📏', label: '像素标尺', shortcut: '9', isPro: false },
     { id: 'mosaic', icon: '▦', label: '免费马赛克打码', shortcut: 'M', isPro: false },
     { id: 'blur', icon: '◌', label: '免费高斯模糊', shortcut: 'B', isPro: false },
+    { id: 'redact', icon: '▬', label: '免费纯色遮挡条（不可逆遮盖）', shortcut: 'K', isPro: false },
     { id: 'eraser', icon: '◫', label: '智能擦除改字（自动吸取背景色）', shortcut: 'E', isPro: false },
     { id: 'loupe', icon: '🔍', label: '2× 局部圆形放大镜', shortcut: 'L', isPro: false },
     { id: 'spotlight', icon: '✦', label: '聚光灯高亮', shortcut: 'S', isPro: true },
   ];
 
-  const ESTIMATED_W = 970;
+  const ESTIMATED_W = 1040;
   const ESTIMATED_H = 82;
   let measuredW = $state(0);
   let measuredH = $state(0);
@@ -365,6 +385,67 @@
       >
         {shapeFilled ? '■ 实心' : '□ 空心'}
       </button>
+    {/if}
+
+    {#if showShadowControl && onToggleShadow}
+      <div class="divider"></div>
+      <button
+        type="button"
+        class="pill-btn"
+        class:active={annotationShadow}
+        title="为图形和箭头添加柔和投影，在浅色界面上更清晰"
+        aria-label="开关标注柔和投影"
+        aria-pressed={annotationShadow}
+        onmousedown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onclick={onToggleShadow}
+      >
+        {annotationShadow ? '◐ 投影开' : '○ 无投影'}
+      </button>
+    {/if}
+
+    {#if showRedactionStrengthControl && onChangeRedactionStrength}
+      <div class="divider"></div>
+      <label class="strength-ctl" title="调节马赛克块大小或高斯模糊强度">
+        <span class="bg-label">强度</span>
+        <input
+          type="range"
+          min="6"
+          max="28"
+          step="2"
+          value={redactionStrength}
+          aria-label="调节打码或模糊强度"
+          oninput={(e) => onChangeRedactionStrength(Number(e.currentTarget.value))}
+        />
+        <span class="strength-val mono">{redactionStrength}</span>
+      </label>
+    {/if}
+
+    {#if showStepStartControl && onChangeStepNextNumber}
+      <div class="divider"></div>
+      <div class="group step-ctl" role="group" aria-label="调整下一个步骤序号">
+        <span class="bg-label">序号</span>
+        <button
+          type="button"
+          class="step-adj-btn"
+          disabled={stepNextNumber <= 1}
+          aria-label="减小下一个步骤序号"
+          onclick={() => onChangeStepNextNumber(Math.max(1, stepNextNumber - 1))}
+        >
+          −
+        </button>
+        <span class="step-num mono">{stepNextNumber}</span>
+        <button
+          type="button"
+          class="step-adj-btn"
+          aria-label="增大下一个步骤序号"
+          onclick={() => onChangeStepNextNumber(Math.min(99, stepNextNumber + 1))}
+        >
+          +
+        </button>
+      </div>
     {/if}
 
     {#if showTextBgControl && onSelectTextBg}
@@ -637,6 +718,56 @@
     color: #cbd5e1;
     margin-right: 2px;
     white-space: nowrap;
+  }
+
+  .strength-ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #e2e8f0;
+  }
+
+  .strength-ctl input[type='range'] {
+    width: 68px;
+    accent-color: #38bdf8;
+    cursor: pointer;
+  }
+
+  .strength-val {
+    min-width: 18px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    text-align: right;
+  }
+
+  .step-ctl {
+    gap: 3px;
+  }
+
+  .step-adj-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.12);
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .step-adj-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  .step-num {
+    min-width: 18px;
+    text-align: center;
+    font-size: 11px;
+    font-weight: 700;
+    color: #38bdf8;
   }
 
   .bg-swatch-btn {

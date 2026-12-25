@@ -17,6 +17,7 @@ export type AnnotationToolId =
   | 'rect'
   | 'ellipse'
   | 'arrow'
+  | 'curvedArrow'
   | 'line'
   | 'pen'
   | 'highlight'
@@ -24,6 +25,7 @@ export type AnnotationToolId =
   | 'text'
   | 'mosaic'
   | 'blur'
+  | 'redact'
   | 'spotlight'
   | 'ruler'
   | 'loupe'
@@ -51,11 +53,14 @@ export interface AnnotationItem {
   endX: number;
   endY: number;
   points: Vec2[];
+  controlX?: number;
+  controlY?: number;
   text?: string;
   stepNumber?: number;
   fontSize?: number;
   backgroundColor?: string;
   filled?: boolean;
+  shadow?: boolean;
   mosaicBlockSize?: number;
   blurRadius?: number;
 }
@@ -151,7 +156,43 @@ export function computeOverlayCanvasMetrics(params: {
   };
 }
 
-export type HandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'start' | 'end';
+export type HandleKind = 'nw' | 'ne' | 'sw' | 'se' | 'start' | 'end' | 'control';
+
+/**
+ * Resolves the quadratic Bézier control point for a curved arrow.
+ * Uses the user-dragged `(controlX, controlY)` when present, otherwise derives a clean
+ * perpendicular arc offset proportional to the chord length.
+ */
+export function getCurvedArrowControlPoint(item: AnnotationItem): Vec2 {
+  if (
+    typeof item.controlX === 'number' &&
+    typeof item.controlY === 'number' &&
+    Number.isFinite(item.controlX) &&
+    Number.isFinite(item.controlY)
+  ) {
+    return { x: item.controlX, y: item.controlY };
+  }
+  const dx = item.endX - item.startX;
+  const dy = item.endY - item.startY;
+  const dist = Math.hypot(dx, dy);
+  const midX = (item.startX + item.endX) / 2;
+  const midY = (item.startY + item.endY) / 2;
+  if (dist < 1) {
+    return { x: midX, y: midY - 24 };
+  }
+  const bend = Math.min(72, Math.max(18, dist * 0.24));
+  // Perpendicular vector preferring an upward/natural arc
+  let nx = -dy / dist;
+  let ny = dx / dist;
+  if (ny > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  return {
+    x: midX + nx * bend,
+    y: midY + ny * bend,
+  };
+}
 
 export interface AnnotationHandle {
   kind: HandleKind;
@@ -259,6 +300,7 @@ export function constrainPointWithShift(
     tool === 'ellipse' ||
     tool === 'mosaic' ||
     tool === 'blur' ||
+    tool === 'redact' ||
     tool === 'spotlight' ||
     tool === 'loupe' ||
     tool === 'eraser'
@@ -272,7 +314,7 @@ export function constrainPointWithShift(
     };
   }
 
-  if (tool === 'arrow' || tool === 'line' || tool === 'ruler') {
+  if (tool === 'arrow' || tool === 'curvedArrow' || tool === 'line' || tool === 'ruler') {
     const dist = Math.hypot(dx, dy);
     if (dist < 0.001) {
       return { x: end.x, y: end.y };
@@ -299,11 +341,14 @@ export function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     endX: item.endX,
     endY: item.endY,
     points: item.points.map((pt) => ({ x: pt.x, y: pt.y })),
+    controlX: item.controlX,
+    controlY: item.controlY,
     text: item.text,
     stepNumber: item.stepNumber,
     fontSize: item.fontSize,
     backgroundColor: item.backgroundColor,
     filled: item.filled,
+    shadow: item.shadow,
     mosaicBlockSize: item.mosaicBlockSize,
     blurRadius: item.blurRadius,
   };
@@ -913,6 +958,32 @@ export function getAnnotationBounds(item: AnnotationItem): BoundsRect {
     return { x: item.startX - padX, y: item.startY - padY, width: w, height: h };
   }
 
+  if (item.tool === 'curvedArrow') {
+    const cp = getCurvedArrowControlPoint(item);
+    let minX = Math.min(item.startX, item.endX);
+    let minY = Math.min(item.startY, item.endY);
+    let maxX = Math.max(item.startX, item.endX);
+    let maxY = Math.max(item.startY, item.endY);
+    const steps = 12;
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      const mt = 1 - t;
+      const qx = mt * mt * item.startX + 2 * mt * t * cp.x + t * t * item.endX;
+      const qy = mt * mt * item.startY + 2 * mt * t * cp.y + t * t * item.endY;
+      if (qx < minX) minX = qx;
+      if (qy < minY) minY = qy;
+      if (qx > maxX) maxX = qx;
+      if (qy > maxY) maxY = qy;
+    }
+    const pad = Math.max(6, item.strokeWidth * 1.5);
+    return {
+      x: minX - pad,
+      y: minY - pad,
+      width: Math.max(8, maxX - minX + pad * 2),
+      height: Math.max(8, maxY - minY + pad * 2),
+    };
+  }
+
   const minX = Math.min(item.startX, item.endX);
   const minY = Math.min(item.startY, item.endY);
   const maxX = Math.max(item.startX, item.endX);
@@ -926,6 +997,15 @@ export function getAnnotationBounds(item: AnnotationItem): BoundsRect {
 }
 
 export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
+  if (item.tool === 'curvedArrow') {
+    const cp = getCurvedArrowControlPoint(item);
+    return [
+      { kind: 'start', x: item.startX, y: item.startY },
+      { kind: 'control', x: cp.x, y: cp.y },
+      { kind: 'end', x: item.endX, y: item.endY },
+    ];
+  }
+
   if (item.tool === 'arrow' || item.tool === 'line' || item.tool === 'ruler') {
     return [
       { kind: 'start', x: item.startX, y: item.startY },
@@ -938,6 +1018,7 @@ export function getAnnotationHandles(item: AnnotationItem): AnnotationHandle[] {
     item.tool === 'ellipse' ||
     item.tool === 'mosaic' ||
     item.tool === 'blur' ||
+    item.tool === 'redact' ||
     item.tool === 'spotlight' ||
     item.tool === 'loupe' ||
     item.tool === 'eraser'
@@ -988,6 +1069,25 @@ export function hitTestAnnotation(
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     const tol = Math.max(tolerance, item.strokeWidth + 4);
+
+    if (item.tool === 'curvedArrow') {
+      const cp = getCurvedArrowControlPoint(item);
+      const segs = 16;
+      let prevX = item.startX;
+      let prevY = item.startY;
+      for (let s = 1; s <= segs; s++) {
+        const t = s / segs;
+        const mt = 1 - t;
+        const nx = mt * mt * item.startX + 2 * mt * t * cp.x + t * t * item.endX;
+        const ny = mt * mt * item.startY + 2 * mt * t * cp.y + t * t * item.endY;
+        if (distToSegment(px, py, prevX, prevY, nx, ny) <= tol) {
+          return { itemId: item.id, handle: null };
+        }
+        prevX = nx;
+        prevY = ny;
+      }
+      continue;
+    }
 
     if (item.tool === 'arrow' || item.tool === 'line' || item.tool === 'ruler') {
       if (distToSegment(px, py, item.startX, item.startY, item.endX, item.endY) <= tol) {
@@ -1068,6 +1168,12 @@ export function moveAnnotation(item: AnnotationItem, dx: number, dy: number): An
   next.startY += dy;
   next.endX += dx;
   next.endY += dy;
+  if (typeof next.controlX === 'number' && Number.isFinite(next.controlX)) {
+    next.controlX += dx;
+  }
+  if (typeof next.controlY === 'number' && Number.isFinite(next.controlY)) {
+    next.controlY += dy;
+  }
   for (const pt of next.points) {
     pt.x += dx;
     pt.y += dy;
@@ -1090,6 +1196,11 @@ export function resizeAnnotationHandle(
   if (handle === 'end') {
     next.endX = newX;
     next.endY = newY;
+    return next;
+  }
+  if (handle === 'control') {
+    next.controlX = newX;
+    next.controlY = newY;
     return next;
   }
 
@@ -1290,7 +1401,27 @@ export function renderAnnotationsToContext(
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    if (item.tool === 'loupe') {
+    const applyVectorShadow =
+      Boolean(item.shadow) &&
+      (item.tool === 'rect' ||
+        item.tool === 'ellipse' ||
+        item.tool === 'arrow' ||
+        item.tool === 'curvedArrow' ||
+        item.tool === 'line' ||
+        item.tool === 'pen');
+    if (applyVectorShadow) {
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.42)';
+      ctx.shadowBlur = 7;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 2;
+    }
+
+    if (item.tool === 'redact') {
+      const b = getAnnotationBounds(item);
+      ctx.fillStyle = item.color || '#111827';
+      drawRoundedRectPath(ctx, b.x, b.y, b.width, b.height, 2);
+      ctx.fill();
+    } else if (item.tool === 'loupe') {
       const b = getAnnotationBounds(item);
       const cx = b.x + b.width / 2;
       const cy = b.y + b.height / 2;
@@ -1369,6 +1500,40 @@ export function renderAnnotationsToContext(
         ctx.beginPath();
         ctx.moveTo(item.startX, item.startY);
         ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.stroke();
+
+        const leftX = item.endX - headLen * Math.cos(angle) + (headWidth / 2) * Math.sin(angle);
+        const leftY = item.endY - headLen * Math.sin(angle) - (headWidth / 2) * Math.cos(angle);
+        const rightX = item.endX - headLen * Math.cos(angle) - (headWidth / 2) * Math.sin(angle);
+        const rightY = item.endY - headLen * Math.sin(angle) + (headWidth / 2) * Math.cos(angle);
+
+        ctx.beginPath();
+        ctx.moveTo(item.endX, item.endY);
+        ctx.lineTo(leftX, leftY);
+        ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.lineTo(rightX, rightY);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (item.tool === 'curvedArrow') {
+      const cp = getCurvedArrowControlPoint(item);
+      const chordDist = Math.hypot(item.endX - item.startX, item.endY - item.startY);
+      if (chordDist > 1) {
+        let tx = item.endX - cp.x;
+        let ty = item.endY - cp.y;
+        if (Math.hypot(tx, ty) < 0.5) {
+          tx = item.endX - item.startX;
+          ty = item.endY - item.startY;
+        }
+        const angle = Math.atan2(ty, tx);
+        const headLen = Math.max(12, item.strokeWidth * 4.2);
+        const headWidth = Math.max(8, item.strokeWidth * 2.8);
+        const shaftEndX = item.endX - Math.cos(angle) * (headLen * 0.68);
+        const shaftEndY = item.endY - Math.sin(angle) * (headLen * 0.68);
+
+        ctx.beginPath();
+        ctx.moveTo(item.startX, item.startY);
+        ctx.quadraticCurveTo(cp.x, cp.y, shaftEndX, shaftEndY);
         ctx.stroke();
 
         const leftX = item.endX - headLen * Math.cos(angle) + (headWidth / 2) * Math.sin(angle);
@@ -1527,12 +1692,25 @@ export function renderAnnotationsToContext(
       ctx.strokeRect(b.x - 3, b.y - 3, b.width + 6, b.height + 6);
       ctx.setLineDash([]);
 
+      if (selected.tool === 'curvedArrow') {
+        const cp = getCurvedArrowControlPoint(selected);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(selected.startX, selected.startY);
+        ctx.lineTo(cp.x, cp.y);
+        ctx.lineTo(selected.endX, selected.endY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
       for (const h of getAnnotationHandles(selected)) {
-        ctx.fillStyle = '#FFFFFF';
-        ctx.strokeStyle = '#0850E0';
+        ctx.fillStyle = h.kind === 'control' ? '#F59E0B' : '#FFFFFF';
+        ctx.strokeStyle = h.kind === 'control' ? '#FFFFFF' : '#0850E0';
         ctx.lineWidth = 1.75;
         ctx.beginPath();
-        ctx.arc(h.x, h.y, 4.5, 0, Math.PI * 2);
+        ctx.arc(h.x, h.y, h.kind === 'control' ? 5.2 : 4.5, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }

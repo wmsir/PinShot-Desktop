@@ -460,3 +460,31 @@ pub fn move_file_to_trash(path: &std::path::Path) -> PlatformResult<()> {
     }
     Ok(())
 }
+
+/// Queries whether macOS Finder desktop icons are hidden (`CreateDesktop == false`).
+pub fn are_desktop_icons_hidden() -> bool {
+    Command::new("defaults")
+        .args(["read", "com.apple.finder", "CreateDesktop"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+            s == "0" || s == "false"
+        })
+        .unwrap_or(false)
+}
+
+/// Hides or restores macOS Finder desktop icons cleanly.
+pub fn set_desktop_icons_hidden(hidden: bool) -> PlatformResult<bool> {
+    let val = if hidden { "false" } else { "true" };
+    let out = Command::new("defaults")
+        .args(["write", "com.apple.finder", "CreateDesktop", "-bool", val])
+        .output()
+        .map_err(|e| PlatformError::Image(format!("切换桌面图标状态失败: {e}")))?;
+    if !out.status.success() {
+        return Err(PlatformError::Image("无法更新系统桌面图标显示设置".to_string()));
+    }
+    let _ = Command::new("killall").arg("Finder").status();
+    Ok(hidden)
+}

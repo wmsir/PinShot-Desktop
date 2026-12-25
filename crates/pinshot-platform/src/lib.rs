@@ -843,7 +843,57 @@ pub fn set_desktop_wallpaper(path: &Path) -> PlatformResult<()> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = path;
-        Err(PlatformError::Image("unsupported platform for wallpaper".to_string()))
+        Err(PlatformError::Image(
+            "unsupported platform for wallpaper".to_string(),
+        ))
+    }
+}
+
+static PINSHOT_HID_DESKTOP_ICONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether OS desktop icons are currently hidden.
+pub fn are_desktop_icons_hidden() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::are_desktop_icons_hidden()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::are_desktop_icons_hidden()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::are_desktop_icons_hidden()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Hides or restores OS desktop icons, tracking whether PinShot initiated the hide so graceful
+/// shutdown can safely restore the user's desktop automatically.
+pub fn set_desktop_icons_hidden(hidden: bool) -> PlatformResult<bool> {
+    #[cfg(target_os = "windows")]
+    let res = windows::set_desktop_icons_hidden(hidden);
+    #[cfg(target_os = "macos")]
+    let res = macos::set_desktop_icons_hidden(hidden);
+    #[cfg(target_os = "linux")]
+    let res = linux::set_desktop_icons_hidden(hidden);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let res: PlatformResult<bool> = Err(PlatformError::Image("unsupported platform".to_string()));
+
+    if let Ok(actual_hidden) = res {
+        PINSHOT_HID_DESKTOP_ICONS.store(actual_hidden, std::sync::atomic::Ordering::SeqCst);
+    }
+    res
+}
+
+/// Restores OS desktop icons during app exit if PinShot was the one that hid them.
+pub fn restore_desktop_icons_if_hidden_by_app() {
+    if PINSHOT_HID_DESKTOP_ICONS.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        let _ = set_desktop_icons_hidden(false);
     }
 }
 

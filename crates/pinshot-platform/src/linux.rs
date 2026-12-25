@@ -126,3 +126,27 @@ pub fn move_file_to_trash(path: &std::path::Path) -> PlatformResult<()> {
     }
     Ok(())
 }
+
+/// Queries whether desktop icons are hidden on GNOME-compatible Linux desktops.
+pub fn are_desktop_icons_hidden() -> bool {
+    std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.background", "show-desktop-icons"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(false)
+}
+
+/// Hides or reveals desktop icons on GNOME-compatible Linux desktops.
+pub fn set_desktop_icons_hidden(hidden: bool) -> PlatformResult<bool> {
+    let val = if hidden { "false" } else { "true" };
+    let st = std::process::Command::new("gsettings")
+        .args(["set", "org.gnome.desktop.background", "show-desktop-icons", val])
+        .status()
+        .map_err(|e| PlatformError::Image(format!("切换桌面图标状态失败: {e}")))?;
+    if !st.success() {
+        return Err(PlatformError::Image("当前桌面环境暂不支持切换桌面图标显示".to_string()));
+    }
+    Ok(hidden)
+}

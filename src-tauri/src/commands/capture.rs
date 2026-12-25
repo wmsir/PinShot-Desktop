@@ -1,26 +1,69 @@
+use crate::commands::upload::{
+    ensure_cloud_upload_pro, ensure_upload_configured_fast, upload_rgba_with_active_config,
+};
 use crate::state::AppState;
 use crate::windows;
 use pinshot_core::{
     apply_hdr_soft_tone_map_rgba, decode_qr_from_rgba, detect_smart_snap_regions,
     format_export_file_name, render_beautified_rgba, AppSettings, BeautifyConfig,
-    CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem, CornerToastPayload,
-    DisplayTargetInfo, ImageExportFormat, LastCaptureRegion, OcrEngineMode, PinWindowMeta,
-    PixelColorSample, ProFeatureKey, RectArea,
+    BeautifyFrameStyle, CaptureHistoryKind, CaptureMode, CaptureSessionData, ColorSwatchItem,
+    CornerToastPayload, DisplayTargetInfo, ImageExportFormat, ImageUploadResult,
+    LastCaptureRegion, OcrEngineMode, PinWindowMeta, PixelColorSample, ProFeatureKey,
+    QuickAccessItem, RectArea,
 };
 use pinshot_platform::{
-    capture_display, capture_window_by_id, copy_rgba_to_clipboard, copy_text_to_clipboard,
-    create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file, encode_rgba_image,
-    get_cursor_position_physical, inspect_ppocr_install, list_displays as platform_list_displays,
-    list_visible_window_rects, now_epoch_ms, sample_rgba_color, save_rgba_to_dir,
-    select_display_for_cursor, warmup_ppocr_sessions, RgbaFrame,
+    are_desktop_icons_hidden, capture_display, capture_window_by_id, copy_rgba_to_clipboard,
+    copy_text_to_clipboard, create_color_swatch, crop_rgba, decode_image_bytes, decode_image_file,
+    encode_rgba_image, get_cursor_position_physical, inspect_ppocr_install,
+    list_displays as platform_list_displays, list_visible_window_rects, move_file_to_trash,
+    now_epoch_ms, sample_rgba_color, save_rgba_to_dir, select_display_for_cursor,
+    set_desktop_icons_hidden, warmup_ppocr_sessions, RgbaFrame,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
+
+/// RAII guard that temporarily hides OS desktop icons for a clutter-free capture and
+/// unconditionally restores them on Drop.
+struct AutoHideDesktopIconsGuard {
+    should_restore: bool,
+}
+
+impl AutoHideDesktopIconsGuard {
+    async fn engage_if_enabled(enabled: bool) -> Self {
+        if !enabled {
+            return Self { should_restore: false };
+        }
+        let hid_now = tauri::async_runtime::spawn_blocking(|| {
+            if !are_desktop_icons_hidden() {
+                set_desktop_icons_hidden(true).unwrap_or(false)
+            } else {
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if hid_now {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+        }
+        Self {
+            should_restore: hid_now,
+        }
+    }
+}
+
+impl Drop for AutoHideDesktopIconsGuard {
+    fn drop(&mut self) {
+        if self.should_restore {
+            let _ = set_desktop_icons_hidden(false);
+        }
+    }
+}
 
 /// RAII single-flight guard preventing concurrent re-entrant screen captures from racing
 /// window hide/show state or wedging the Windows overlay compositor.
@@ -231,6 +274,9 @@ pub async fn start_capture(
 
     let any_hidden = windows::hide_windows_for_screen_capture(&app);
     windows::wait_for_compositor_after_hide(any_hidden).await;
+    let _desktop_icons_guard =
+        AutoHideDesktopIconsGuard::engage_if_enabled(settings.auto_hide_desktop_icons_on_capture)
+            .await;
 
     let enable_smart_snap = settings.enable_smart_snap
         && !matches!(
@@ -1108,8 +1154,38 @@ async fn execute_capture_action(
 
     let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
 
-    let frame = Arc::new(frame);
     let act = action.trim().to_ascii_lowercase();
+    if !beautify_applied
+        && settings.window_capture_shadow_padding
+        && active_session
+            .as_ref()
+            .is_some_and(|s| s.mode == CaptureMode::WindowPick)
+        && act != "ocr"
+        && act != "qr"
+    {
+        let mut win_shadow = BeautifyConfig::default();
+        win_shadow.enabled = true;
+        win_shadow.transparent_bg = true;
+        win_shadow.padding_px = 28;
+        win_shadow.corner_radius_px = 10;
+        win_shadow.shadow_blur_px = 26;
+        win_shadow.frame_style = BeautifyFrameStyle::None;
+        win_shadow.show_window_chrome = false;
+        win_shadow.inset_px = 0;
+        win_shadow.watermark.enabled = false;
+        if let Ok(Ok(shadowed)) = tauri::async_runtime::spawn_blocking(move || {
+            let (rgba, w, h) =
+                render_beautified_rgba(&frame.rgba, frame.width, frame.height, &win_shadow)?;
+            RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string())
+        })
+        .await
+        {
+            frame = shadowed;
+            beautify_applied = true;
+        }
+    }
+
+    let frame = Arc::new(frame);
     match act.as_str() {
         "copy" => {
             let frame_clip = Arc::clone(&frame);
@@ -1129,6 +1205,19 @@ async fn execute_capture_action(
                 let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
+            let qa_fid = if settings.show_quick_access_overlay {
+                push_and_open_quick_access(
+                    &app,
+                    state,
+                    Arc::clone(&frame),
+                    "区域截图",
+                    "已复制到剪贴板",
+                    "",
+                    &settings,
+                )
+            } else {
+                String::new()
+            };
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -1136,11 +1225,15 @@ async fn execute_capture_action(
                 CaptureHistoryKind::Screenshot,
                 String::new(),
                 updated_settings_for_emit,
-                Some((
-                    "截图已复制".to_string(),
-                    "已写入系统剪贴板，可直接粘贴使用".to_string(),
-                    "success".to_string(),
-                )),
+                if settings.show_quick_access_overlay {
+                    None
+                } else {
+                    Some((
+                        "截图已复制".to_string(),
+                        "已写入系统剪贴板，可直接粘贴使用".to_string(),
+                        "success".to_string(),
+                    ))
+                },
                 true,
             );
 
@@ -1148,7 +1241,7 @@ async fn execute_capture_action(
                 action: "copy".to_string(),
                 success: true,
                 saved_path: String::new(),
-                frame_id: String::new(),
+                frame_id: qa_fid,
                 message: "已复制到系统剪贴板".to_string(),
                 pin_meta: None,
             })
@@ -1184,6 +1277,19 @@ async fn execute_capture_action(
                 let _ = state.release_frame_if_unreferenced(&old_fid);
             }
             windows::hide_overlay_window(&app);
+            let qa_fid = if settings.show_quick_access_overlay {
+                push_and_open_quick_access(
+                    &app,
+                    state,
+                    Arc::clone(&frame),
+                    "区域截图",
+                    "已保存至本地",
+                    &saved_path,
+                    &settings,
+                )
+            } else {
+                String::new()
+            };
             spawn_post_capture_housekeeping(
                 app,
                 frame,
@@ -1191,11 +1297,15 @@ async fn execute_capture_action(
                 CaptureHistoryKind::Screenshot,
                 String::new(),
                 updated_settings_for_emit,
-                Some((
-                    "截图已保存".to_string(),
-                    saved_path.clone(),
-                    "success".to_string(),
-                )),
+                if settings.show_quick_access_overlay {
+                    None
+                } else {
+                    Some((
+                        "截图已保存".to_string(),
+                        saved_path.clone(),
+                        "success".to_string(),
+                    ))
+                },
                 true,
             );
 
@@ -1203,7 +1313,7 @@ async fn execute_capture_action(
                 action: "save".to_string(),
                 success: true,
                 saved_path: saved_path.clone(),
-                frame_id: String::new(),
+                frame_id: qa_fid,
                 message: format!("已保存至 {saved_path}"),
                 pin_meta: None,
             })
@@ -1664,14 +1774,15 @@ pub async fn repeat_last_capture(
         return Err("正在准备截屏画面，请稍候".to_string());
     };
 
-    let hdr_tone_map = state
-        .settings
-        .lock()
-        .map(|s| s.hdr_tone_mapping_enabled)
-        .unwrap_or(false);
+    let settings_snap = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let hdr_tone_map = settings_snap.hdr_tone_mapping_enabled;
 
     let any_hidden = windows::hide_windows_for_screen_capture(&app);
     windows::wait_for_compositor_after_hide(any_hidden).await;
+    let _desktop_icons_guard = AutoHideDesktopIconsGuard::engage_if_enabled(
+        settings_snap.auto_hide_desktop_icons_on_capture,
+    )
+    .await;
 
     let cropped = tokio::time::timeout(
         Duration::from_secs(12),
@@ -1705,6 +1816,20 @@ pub async fn repeat_last_capture(
         .await
         .map_err(|e| format!("复制重复选区线程异常: {e}"))??;
 
+        let qa_fid = if settings_snap.show_quick_access_overlay {
+            push_and_open_quick_access(
+                &app,
+                &state,
+                Arc::clone(&frame),
+                &format!("重复区域截图 ({w}×{h})"),
+                "已重复截取并复制",
+                "",
+                &settings_snap,
+            )
+        } else {
+            String::new()
+        };
+
         spawn_post_capture_housekeeping(
             app,
             frame,
@@ -1712,18 +1837,22 @@ pub async fn repeat_last_capture(
             CaptureHistoryKind::Screenshot,
             String::new(),
             None,
-            Some((
-                "已重复截取上次选区".to_string(),
-                format!("{w}×{h} 已复制到剪贴板"),
-                "success".to_string(),
-            )),
+            if settings_snap.show_quick_access_overlay {
+                None
+            } else {
+                Some((
+                    "已重复截取上次选区".to_string(),
+                    format!("{w}×{h} 已复制到剪贴板"),
+                    "success".to_string(),
+                ))
+            },
             true,
         );
         Ok(CaptureActionResponse {
             action: "copy".to_string(),
             success: true,
             saved_path: String::new(),
-            frame_id: String::new(),
+            frame_id: qa_fid,
             message: format!("已重复截取上次选区 ({w}×{h}) 并复制到剪贴板"),
             pin_meta: None,
         })
@@ -1844,6 +1973,326 @@ pub fn resolve_pin_placement_rect(
         r.height = final_height.max(60);
     }
     Some(r)
+}
+
+/// Inserts a newly captured frame into `AppState.frames`, pushes a Quick Access preview card,
+/// and opens the corner floating Quick Access window without stealing focus.
+fn push_and_open_quick_access(
+    app: &AppHandle,
+    state: &AppState,
+    frame: Arc<RgbaFrame>,
+    title: &str,
+    action_label: &str,
+    saved_path: &str,
+    settings: &AppSettings,
+) -> String {
+    let w = frame.width;
+    let h = frame.height;
+    let (frame_id, entry) = match state.frames.lock() {
+        Ok(mut store) => store.insert_and_get_entry((*frame).clone(), "qa"),
+        Err(_) => return String::new(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+    let fmt_label = match settings.export_format {
+        ImageExportFormat::Png => "PNG",
+        ImageExportFormat::Jpeg => "JPG",
+        ImageExportFormat::Webp => "WEBP",
+    };
+    let now = now_epoch_ms();
+    let item = QuickAccessItem {
+        id: format!("qa_{}_{}", now, &frame_id[frame_id.len().saturating_sub(6)..]),
+        frame_id: frame_id.clone(),
+        history_id: String::new(),
+        saved_path: saved_path.to_string(),
+        title: title.to_string(),
+        width: w,
+        height: h,
+        action_label: action_label.to_string(),
+        format_label: fmt_label.to_string(),
+        created_at: now,
+    };
+    let items = state.push_quick_access_item(item);
+    let _ = windows::open_quick_access_window(app, settings.quick_access_corner);
+    let _ = app.emit("quick-access-updated", &items);
+    frame_id
+}
+
+fn find_quick_access_item(state: &AppState, item_id: &str) -> Result<QuickAccessItem, String> {
+    let id = item_id.trim();
+    state
+        .quick_access_items
+        .lock()
+        .map_err(|_| "quick_access_items lock poisoned".to_string())?
+        .iter()
+        .find(|it| it.id == id)
+        .cloned()
+        .ok_or_else(|| "快速访问卡片已过期或关闭".to_string())
+}
+
+#[tauri::command]
+pub fn get_quick_access_items(state: State<'_, AppState>) -> Result<Vec<QuickAccessItem>, String> {
+    state
+        .quick_access_items
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "quick_access_items lock poisoned".to_string())
+}
+
+#[tauri::command]
+pub fn dismiss_quick_access_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<QuickAccessItem>, String> {
+    let mut removed_fid: Option<String> = None;
+    let remaining = {
+        let mut list = state
+            .quick_access_items
+            .lock()
+            .map_err(|_| "quick_access_items lock poisoned".to_string())?;
+        if let Some(pos) = list.iter().position(|it| it.id == item_id.trim()) {
+            removed_fid = Some(list.remove(pos).frame_id);
+        }
+        list.clone()
+    };
+    if let Some(fid) = removed_fid {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
+    if remaining.is_empty() {
+        windows::hide_quick_access_window(&app);
+    }
+    let _ = app.emit("quick-access-updated", &remaining);
+    Ok(remaining)
+}
+
+#[tauri::command]
+pub fn close_quick_access_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let fids: Vec<String> = if let Ok(mut list) = state.quick_access_items.lock() {
+        list.drain(..).map(|it| it.frame_id).collect()
+    } else {
+        Vec::new()
+    };
+    for fid in fids {
+        let _ = state.release_frame_if_unreferenced(&fid);
+    }
+    windows::hide_quick_access_window(&app);
+    let _ = app.emit("quick-access-updated", Vec::<QuickAccessItem>::new());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quick_access_copy_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放，请在历史记录中操作".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_rgba_to_clipboard(&frame).map_err(|e| format!("复制失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("复制线程异常: {e}"))??;
+    if let Ok(mut list) = state.quick_access_items.lock() {
+        if let Some(entry) = list.iter_mut().find(|it| it.id == item.id) {
+            entry.action_label = "已复制到剪贴板".to_string();
+        }
+        let _ = app.emit("quick-access-updated", &*list);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quick_access_save_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放，请在历史记录中保存".to_string())?;
+    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let default_dir = state.effective_images_dir();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        save_frame_with_policy(&frame, "Shot", &settings, target_path.as_deref(), &default_dir)
+    })
+    .await
+    .map_err(|e| format!("保存线程异常: {e}"))??;
+    if let Ok(mut list) = state.quick_access_items.lock() {
+        if let Some(entry) = list.iter_mut().find(|it| it.id == item.id) {
+            entry.saved_path = saved.clone();
+            entry.action_label = "已保存至本地".to_string();
+        }
+        let _ = app.emit("quick-access-updated", &*list);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn quick_access_pin_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<PinWindowMeta, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放".to_string())?;
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::UnlimitedPin)
+    })
+    .await
+    .map_err(|e| format!("校验贴图授权失败: {e}"))?;
+    if !unlocked {
+        let _ = windows::open_paywall_window(&app);
+        return Err("免费版同时支持 5 张置顶贴图，升级专业版可解锁不限张数贴图".to_string());
+    }
+    let (fid, entry) = {
+        let mut store = state
+            .frames
+            .lock()
+            .map_err(|_| "frame store lock poisoned".to_string())?;
+        let (f, ent) = store.insert_and_get_entry((*frame).clone(), "pin");
+        store.mark_pinned(&f);
+        (f, ent)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = entry.encoded_png();
+    });
+    let meta = crate::commands::pin::create_and_open_pin(
+        &app,
+        &state,
+        fid,
+        frame.width,
+        frame.height,
+        None,
+        false,
+        None,
+    )?;
+    let _ = dismiss_quick_access_item(app, state, item_id);
+    Ok(meta)
+}
+
+#[tauri::command]
+pub async fn quick_access_annotate_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<CaptureSessionData, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放".to_string())?;
+    windows::hide_quick_access_window(&app);
+    open_frame_in_reannotate_overlay_async(&app, &state, (*frame).clone(), "qa_edit", None).await
+}
+
+#[tauri::command]
+pub async fn quick_access_ocr_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let app_check = app.clone();
+    let unlocked = tauri::async_runtime::spawn_blocking(move || {
+        app_check
+            .state::<AppState>()
+            .is_pro_feature_unlocked(ProFeatureKey::OfflineOcr)
+    })
+    .await
+    .map_err(|e| format!("校验 OCR 授权失败: {e}"))?;
+    if !unlocked {
+        let _ = windows::open_paywall_window(&app);
+        return Err("离线文字识别为 Pro 专业版功能".to_string());
+    }
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放".to_string())?;
+    let fid = item.frame_id.clone();
+    let app_ocr = app.clone();
+    let ocr = tauri::async_runtime::spawn_blocking(move || {
+        app_ocr.state::<AppState>().recognize_frame_ocr(&frame, &fid, None)
+    })
+    .await
+    .map_err(|e| format!("OCR 识别线程异常: {e}"))??;
+    if let Ok(mut active) = state.active_ocr.lock() {
+        *active = Some(ocr);
+    }
+    windows::open_ocr_result_window(&app)?;
+    let _ = app.emit("ocr-result-updated", true);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quick_access_upload_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<ImageUploadResult, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    ensure_cloud_upload_pro(&app, false).await?;
+    ensure_upload_configured_fast(&state)?;
+    let frame = state
+        .load_frame_or_history(&item.frame_id)
+        .ok_or_else(|| "图像帧已释放".to_string())?;
+    let result = upload_rgba_with_active_config(&app, &frame, "Shot").await?;
+    if let Ok(mut list) = state.quick_access_items.lock() {
+        if let Some(entry) = list.iter_mut().find(|it| it.id == item.id) {
+            entry.action_label = "已上传图床并复制链接".to_string();
+        }
+        let _ = app.emit("quick-access-updated", &*list);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn quick_access_reveal_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let path_str = item.saved_path.trim();
+    if path_str.is_empty() {
+        return Err("当前截图尚未保存为本地文件，请先点击「保存」".to_string());
+    }
+    let pb = PathBuf::from(path_str);
+    if !pb.is_file() {
+        return Err("文件已被移动或删除".to_string());
+    }
+    app.opener()
+        .reveal_item_in_dir(&pb)
+        .map_err(|e| format!("打开文件所在位置失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn quick_access_delete_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Vec<QuickAccessItem>, String> {
+    let item = find_quick_access_item(&state, &item_id)?;
+    let saved = item.saved_path.trim().to_string();
+    if !saved.is_empty() {
+        let pb = PathBuf::from(saved);
+        if pb.is_file() {
+            let _ = tauri::async_runtime::spawn_blocking(move || move_file_to_trash(&pb)).await;
+        }
+    }
+    dismiss_quick_access_item(app, state, item_id)
 }
 
 #[cfg(test)]

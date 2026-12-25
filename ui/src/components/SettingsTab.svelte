@@ -41,6 +41,7 @@
     type OcrEngineDownloadProgress,
     type OcrEngineMode,
     type OcrEngineStatus,
+    type QuickAccessCorner,
     type RecordingMode,
     type SplitDockConfig,
     type SplitDockEdge,
@@ -660,6 +661,20 @@
     { id: 'tailwind', label: 'Tailwind' },
   ];
 
+  const QUICK_ACCESS_CORNERS: Array<{ id: QuickAccessCorner; label: string }> = [
+    { id: 'bottom_left', label: '左下角' },
+    { id: 'bottom_right', label: '右下角' },
+    { id: 'top_left', label: '左上角' },
+    { id: 'top_right', label: '右上角' },
+  ];
+
+  const QUICK_ACCESS_DISMISS_PRESETS: Array<{ secs: number; label: string }> = [
+    { secs: 5, label: '5 秒' },
+    { secs: 8, label: '8 秒（推荐）' },
+    { secs: 15, label: '15 秒' },
+    { secs: 0, label: '常驻不收起' },
+  ];
+
   const OCR_MODES: Array<{ id: OcrEngineMode; label: string }> = [
     { id: 'auto', label: '自动优先' },
     { id: 'ppocr_v5', label: '高精度离线版' },
@@ -1002,6 +1017,91 @@
         {/each}
       </div>
     </div>
+  </section>
+
+  <!-- Quick Access Floating Preview Card & Clean Capture Preferences -->
+  <section class="card block">
+    <div class="title-with-badge">
+      <h3 class="heading-with-icon">
+        <Icon name="sparkles" size={16} />
+        <span>截后悬浮预览卡与清爽捕获</span>
+      </h3>
+      <span class="badge-free">免费开放</span>
+    </div>
+
+    <div class="toggles-grid">
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.showQuickAccessOverlay !== false}
+          aria-label="截图完成后弹出角落悬浮预览卡"
+          onchange={(e) => patch('showQuickAccessOverlay', e.currentTarget.checked)}
+        />
+        <span>截图完成后弹出角落悬浮预览卡（快捷复制、保存、再标注、置顶贴图、识字、上传与删图）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={Boolean(settings.autoHideDesktopIconsOnCapture)}
+          aria-label="截图瞬间自动临时隐藏桌面图标，截完立即恢复"
+          onchange={(e) => patch('autoHideDesktopIconsOnCapture', e.currentTarget.checked)}
+        />
+        <span>截图时自动临时隐藏桌面图标，捕获完成瞬间自动恢复（保持背景干干净净）</span>
+      </label>
+
+      <label class="toggle-item">
+        <input
+          type="checkbox"
+          checked={settings.windowCaptureShadowPadding !== false}
+          aria-label="单窗口截图自动保留柔和透明外阴影边距"
+          onchange={(e) => patch('windowCaptureShadowPadding', e.currentTarget.checked)}
+        />
+        <span>单窗口截图自动保留柔和透明外阴影边距（贴入文档与幻灯片更有层次）</span>
+      </label>
+    </div>
+
+    {#if settings.showQuickAccessOverlay !== false}
+      <div class="setting-row">
+        <div>
+          <strong>悬浮预览卡停靠位置</strong>
+          <p>默认显示在主显示器左下角，鼠标悬停在卡片上时自动暂停倒计时</p>
+        </div>
+        <div class="seg" role="group" aria-label="选择悬浮预览卡停靠角落">
+          {#each QUICK_ACCESS_CORNERS as corner (corner.id)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={(settings.quickAccessCorner ?? 'bottom_left') === corner.id}
+              aria-label={`设置悬浮预览卡停靠于屏幕${corner.label}`}
+              onclick={() => patch('quickAccessCorner', corner.id)}
+            >
+              {corner.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div>
+          <strong>悬浮预览卡自动收起时间</strong>
+          <p>卡片内也可随时点击「固定」图标让本次预览常驻不消失</p>
+        </div>
+        <div class="seg" role="group" aria-label="选择悬浮预览卡自动收起时长">
+          {#each QUICK_ACCESS_DISMISS_PRESETS as opt (opt.secs)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={(settings.quickAccessAutoDismissSec ?? 8) === opt.secs}
+              aria-label={`设置悬浮预览卡自动收起时间为 ${opt.label}`}
+              onclick={() => patch('quickAccessAutoDismissSec', opt.secs)}
+            >
+              {opt.label}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
   </section>
 
   <!-- Single-Monitor Split-Screen Reference Dock Preferences -->

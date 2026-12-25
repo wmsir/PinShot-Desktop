@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyAspectRatioToRect,
+  aspectRatioPresetToNumber,
   computeFloatingToolbarPosition,
   computeLoupeBlitRects,
   computeLoupePosition,
@@ -84,5 +85,18 @@ describe('toolbarLayout', () => {
     expect(locked.y).toBeGreaterThanOrEqual(0);
     expect(locked.x + locked.width).toBeLessThanOrEqual(1920);
     expect(locked.y + locked.height).toBeLessThanOrEqual(1080);
+  });
+
+  it('aspectRatioPresetToNumber resolves portrait 3:4, 9:16, landscape presets, and free', () => {
+    expect(aspectRatioPresetToNumber('free')).toBeNull();
+    expect(aspectRatioPresetToNumber('16:9')).toBeCloseTo(16 / 9, 5);
+    expect(aspectRatioPresetToNumber('4:3')).toBeCloseTo(4 / 3, 5);
+    expect(aspectRatioPresetToNumber('1:1')).toBe(1);
+    expect(aspectRatioPresetToNumber('3:4')).toBeCloseTo(0.75, 5);
+    expect(aspectRatioPresetToNumber('9:16')).toBeCloseTo(9 / 16, 5);
+
+    const portrait = applyAspectRatioToRect({ x: 300, y: 100, width: 360, height: 360 }, 9 / 16, 1920, 1080);
+    expect(portrait.width).toBe(360);
+    expect(portrait.height).toBe(640);
   });
 });

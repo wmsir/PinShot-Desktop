@@ -52,6 +52,7 @@
     getClipboardQueue,
     getClipboardStatus,
     getColorSwatches,
+    getDesktopIconsHidden,
     getDeviceRequestCode,
     getEntitlementStatus,
     getFfmpegDownloadGuide,
@@ -124,6 +125,7 @@
     setAutostartEnabled,
     setClipboardPaused,
     setClipboardQueueMode,
+    setDesktopIconsHidden,
     setPinClickThrough,
     startCapture,
     startDelayedCapture,
@@ -282,6 +284,8 @@
   let clipboardQueue = $state<ClipboardEntry[]>([]);
   let stagingShelf = $state<StagingShelfItem[]>([]);
   let showStagingShelf = $state(false);
+  let desktopIconsHidden = $state(false);
+  let togglingDesktopIcons = $state(false);
   let showStudioRecorder = $state(false);
   let studioRecorderInitialTarget = $state<RecordingTargetKind>('display');
   let shelfUploading = $state(false);
@@ -664,6 +668,7 @@
       acctProf,
       cbStatus,
       shelfItems,
+      iconsHidden,
     ] = await Promise.all([
       getEntitlementStatus(),
       listDisplays(),
@@ -687,6 +692,7 @@
           }) as ClipboardMonitorStatus
       ),
       listStagingShelf().catch(() => [] as StagingShelfItem[]),
+      getDesktopIconsHidden().catch(() => false),
     ]);
 
     entitlement = ent;
@@ -699,6 +705,7 @@
     accountProfile = acctProf;
     clipboardStatus = cbStatus;
     stagingShelf = shelfItems;
+    desktopIconsHidden = iconsHidden;
   }
 
   onMount(() => {
@@ -896,6 +903,11 @@
             tk === 'window' || tk === 'region' || tk === 'display' ? tk : 'display';
           showStudioRecorder = true;
         }),
+        subscribeEvent<boolean>('desktop-icons-updated', (hidden) => {
+          if (!disposed && typeof hidden === 'boolean') {
+            desktopIconsHidden = hidden;
+          }
+        }),
         subscribeEvent<SopRecorderState>('sop-recording-finished', async (sopRes) => {
           if (disposed || !sopRes) return;
           history = await listHistory();
@@ -990,6 +1002,8 @@
         await startCapture('standard', disp);
       } else if (actionId === 'delay_capture') {
         await startDelayedCapture(settings.defaultDelaySeconds, 'standard', disp);
+      } else if (actionId === 'toggle_desktop_icons') {
+        await handleToggleDesktopIcons();
       } else if (actionId === 'clipboard_popup') {
         await openClipboardPopup();
       } else if (actionId === 'teleprompter') {
@@ -1056,6 +1070,24 @@
       }
     } catch (err) {
       notify(errText(err));
+    }
+  }
+
+  async function handleToggleDesktopIcons(): Promise<void> {
+    if (togglingDesktopIcons) return;
+    togglingDesktopIcons = true;
+    try {
+      const next = await setDesktopIconsHidden(!desktopIconsHidden);
+      desktopIconsHidden = next;
+      notify(
+        next
+          ? '已隐藏桌面图标，截屏与录屏更清爽（退出软件时会自动恢复）'
+          : '已恢复显示桌面图标'
+      );
+    } catch (err) {
+      notify(`切换桌面图标显示失败：${errText(err)}`);
+    } finally {
+      togglingDesktopIcons = false;
     }
   }
 
@@ -2337,6 +2369,15 @@
       group: 'quick',
     },
     {
+      id: 'toggle_desktop_icons',
+      icon: desktopIconsHidden ? 'eye' : 'eye-off',
+      title: desktopIconsHidden ? '恢复桌面图标' : '隐藏桌面图标',
+      desc: '截图录屏前一键清爽隐藏桌面杂乱图标，随时一键恢复',
+      kbd: desktopIconsHidden ? '已隐藏' : '清爽桌面',
+      pro: false,
+      group: 'quick',
+    },
+    {
       id: 'repeat_last',
       icon: 'repeat',
       title: '重复上次选区',
@@ -2663,6 +2704,17 @@
           </div>
 
           <div class="studio-header-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={togglingDesktopIcons}
+              title={desktopIconsHidden ? '一键恢复显示桌面图标' : '截图录屏前一键隐藏桌面杂乱图标'}
+              aria-label={desktopIconsHidden ? '恢复显示桌面图标' : '隐藏桌面图标以保持截屏清爽'}
+              onclick={handleToggleDesktopIcons}
+            >
+              <Icon name={desktopIconsHidden ? 'eye' : 'eye-off'} size={14} />
+              {desktopIconsHidden ? '恢复桌面图标' : '隐藏桌面图标'}
+            </button>
             <button
               type="button"
               class="btn btn-secondary"

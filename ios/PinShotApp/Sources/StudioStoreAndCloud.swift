@@ -36,7 +36,7 @@ enum IosOfflineLegalDocs {
 
     static let termsOfService = """
     瞬贴 PinShot 用户协议与权益说明（离线内置版）
-    版本：v1.12.17 · 官方网站：https://fwpt.cn
+    版本：v1.12.18 · 官方网站：https://fwpt.cn
 
     1. 永久免费能力
     导入编辑、核心标注工具、手动马赛克与模糊、5 张置顶贴图、像素取色、离线扫码、多图转 PDF、双图对比、智能剪贴板、提词器及全格式本地影音播放永久免费。

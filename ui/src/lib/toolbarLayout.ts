@@ -174,6 +174,27 @@ export function computeLoupeBlitRects(
 }
 
 /**
+ * Resolves a named aspect ratio preset (`'16:9'`, `'4:3'`, `'1:1'`, `'3:4'`, `'9:16'`)
+ * into its numeric width/height ratio, returning `null` for `'free'` or unknown presets.
+ */
+export function aspectRatioPresetToNumber(preset: string): number | null {
+  switch (preset) {
+    case '16:9':
+      return 16 / 9;
+    case '4:3':
+      return 4 / 3;
+    case '1:1':
+      return 1;
+    case '3:4':
+      return 3 / 4;
+    case '9:16':
+      return 9 / 16;
+    default:
+      return null;
+  }
+}
+
+/**
  * Fits an existing selection rectangle cleanly to a target aspect ratio (`width / height`)
  * while staying strictly clamped within `[0, viewportWidth] x [0, viewportHeight]`.
  */

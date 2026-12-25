@@ -1,8 +1,10 @@
 <script lang="ts">
   import {
     DEFAULT_BEAUTIFY_PRESETS,
+    type BeautifyAlignment,
     type BeautifyAspectRatio,
     type BeautifyConfig,
+    type BeautifyFrameStyle,
     type BeautifyPreset,
   } from '../lib/types';
 
@@ -14,12 +16,52 @@
 
   let { config, onChange, onClose }: Props = $props();
 
+  type BgMode = 'gradient' | 'solid' | 'transparent';
+
+  const bgMode = $derived<BgMode>(
+    config.transparentBg ? 'transparent' : config.presetId === 'solid' ? 'solid' : 'gradient'
+  );
+
+  const activeFrameStyle = $derived<BeautifyFrameStyle>(
+    config.frameStyle ?? (config.showWindowChrome ? 'macos_dark' : 'none')
+  );
+
+  const activeAlignment = $derived<BeautifyAlignment>(config.alignment ?? 'center');
+  const activeInsetPx = $derived(config.insetPx ?? 0);
+  const activeInsetAuto = $derived(config.insetColorAuto ?? true);
+  const activeSolidColor = $derived(config.solidBgColor || '#F1F5F9');
+
+  const SOLID_BG_SWATCHES: readonly string[] = [
+    '#F8FAFC',
+    '#E2E8F0',
+    '#0F172A',
+    '#1E293B',
+    '#0EA5E9',
+    '#6366F1',
+    '#10B981',
+    '#F59E0B',
+  ];
+
   const ASPECT_RATIOS: Array<{ id: BeautifyAspectRatio; label: string }> = [
     { id: 'auto', label: '自适应' },
     { id: '16:9', label: '16:9' },
     { id: '4:3', label: '4:3' },
-    { id: '3:4', label: '3:4 竖版' },
+    { id: '3:4', label: '3:4' },
     { id: '1:1', label: '1:1' },
+  ];
+
+  const ALIGNMENTS: Array<{ id: BeautifyAlignment; label: string }> = [
+    { id: 'center', label: '居中' },
+    { id: 'top', label: '贴顶' },
+    { id: 'bottom', label: '贴底' },
+  ];
+
+  const FRAME_STYLES: Array<{ id: BeautifyFrameStyle; label: string }> = [
+    { id: 'none', label: '无边框' },
+    { id: 'macos_dark', label: '深色窗框' },
+    { id: 'macos_light', label: '浅色窗框' },
+    { id: 'minimal_border', label: '极简描边' },
+    { id: 'glass_frame', label: '磨砂玻璃' },
   ];
 
   const WATERMARK_POSITIONS: Array<{ id: string; label: string }> = [
@@ -29,15 +71,65 @@
     { id: 'center_tile', label: '居中平铺' },
   ];
 
+  function setBgMode(mode: BgMode): void {
+    if (mode === 'transparent') {
+      onChange({
+        ...config,
+        enabled: true,
+        transparentBg: true,
+        autoEdgeGradient: false,
+      });
+    } else if (mode === 'solid') {
+      onChange({
+        ...config,
+        enabled: true,
+        transparentBg: false,
+        autoEdgeGradient: false,
+        presetId: 'solid',
+        solidBgColor: config.solidBgColor || '#F1F5F9',
+      });
+    } else {
+      const fallback = DEFAULT_BEAUTIFY_PRESETS[0];
+      const nextPresetId = config.presetId === 'solid' ? fallback.id : config.presetId || fallback.id;
+      onChange({
+        ...config,
+        enabled: true,
+        transparentBg: false,
+        presetId: nextPresetId,
+      });
+    }
+  }
+
   function selectPreset(preset: BeautifyPreset): void {
     onChange({
       ...config,
       enabled: true,
+      transparentBg: false,
       autoEdgeGradient: false,
       presetId: preset.id,
       gradientStart: preset.gradientStart,
       gradientEnd: preset.gradientEnd,
       angleDeg: preset.angleDeg,
+    });
+  }
+
+  function selectSolidColor(hex: string): void {
+    onChange({
+      ...config,
+      enabled: true,
+      transparentBg: false,
+      autoEdgeGradient: false,
+      presetId: 'solid',
+      solidBgColor: hex,
+    });
+  }
+
+  function selectFrameStyle(style: BeautifyFrameStyle): void {
+    onChange({
+      ...config,
+      enabled: true,
+      frameStyle: style,
+      showWindowChrome: style === 'macos_dark' || style === 'macos_light',
     });
   }
 
@@ -72,6 +164,7 @@
       watermark: { ...config.watermark, [key]: value },
     });
   }
+
   function handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
@@ -92,7 +185,7 @@
   oncontextmenu={(e) => e.stopPropagation()}
 >
   <div class="header">
-    <span class="title">✨ 截图美化与水印</span>
+    <span class="title">✨ 专业级截图美化</span>
     <button
       type="button"
       class="close-btn"
@@ -103,29 +196,113 @@
     </button>
   </div>
 
+  <!-- Background Mode Switch -->
   <div class="section">
-    <div class="label">渐变背景预设</div>
-    <div class="presets">
-      {#each DEFAULT_BEAUTIFY_PRESETS as preset}
+    <div class="label">衬底背景模式</div>
+    <div class="mode-tabs" role="group" aria-label="选择衬底背景模式">
+      <button
+        type="button"
+        class="pos-btn"
+        class:active={bgMode === 'gradient'}
+        aria-label="渐变背景模式"
+        onclick={() => setBgMode('gradient')}
+      >
+        渐变画布
+      </button>
+      <button
+        type="button"
+        class="pos-btn"
+        class:active={bgMode === 'solid'}
+        aria-label="纯色背景模式"
+        onclick={() => setBgMode('solid')}
+      >
+        纯色背景
+      </button>
+      <button
+        type="button"
+        class="pos-btn"
+        class:active={bgMode === 'transparent'}
+        aria-label="透明背景仅保留柔和阴影"
+        onclick={() => setBgMode('transparent')}
+      >
+        透明阴影 PNG
+      </button>
+    </div>
+
+    {#if bgMode === 'gradient'}
+      <div class="presets">
+        {#each DEFAULT_BEAUTIFY_PRESETS as preset (preset.id)}
+          <button
+            type="button"
+            class="preset-chip"
+            class:active={!config.autoEdgeGradient && config.presetId === preset.id}
+            aria-label={`选择美化预设 ${preset.name}`}
+            onclick={() => selectPreset(preset)}
+          >
+            <span
+              class="grad-dot"
+              style:background={`linear-gradient(${preset.angleDeg}deg, ${preset.gradientStart}, ${preset.gradientEnd})`}
+            ></span>
+            <span class="preset-name">{preset.name}</span>
+          </button>
+        {/each}
+      </div>
+      <label class="toggle-row">
+        <input
+          type="checkbox"
+          checked={Boolean(config.autoEdgeGradient)}
+          aria-label="自动吸取截图边缘主色调生成渐变衬底"
+          onchange={(e) => updateField('autoEdgeGradient', e.currentTarget.checked)}
+        />
+        <span>自动吸取截图边缘主色衬底</span>
+      </label>
+    {:else if bgMode === 'solid'}
+      <div class="solid-row">
+        {#each SOLID_BG_SWATCHES as hex (hex)}
+          <button
+            type="button"
+            class="solid-dot"
+            class:active={activeSolidColor.toUpperCase() === hex.toUpperCase()}
+            style:background={hex}
+            aria-label={`选择纯色衬底 ${hex}`}
+            onclick={() => selectSolidColor(hex)}
+          ></button>
+        {/each}
+        <label class="color-picker-wrap" title="自定义纯色">
+          <input
+            type="color"
+            value={activeSolidColor}
+            aria-label="自定义纯色衬底颜色"
+            oninput={(e) => selectSolidColor(e.currentTarget.value)}
+          />
+        </label>
+      </div>
+    {:else}
+      <p class="hint-note">导出透明通道 PNG，仅保留圆角与柔和悬浮阴影，适合直接贴入 PPT 与设计文档。</p>
+    {/if}
+  </div>
+
+  <!-- Window Frame Style -->
+  <div class="section">
+    <div class="label">装饰边框风格</div>
+    <div class="frame-grid">
+      {#each FRAME_STYLES as fs (fs.id)}
         <button
           type="button"
-          class="preset-chip"
-          class:active={config.presetId === preset.id}
-          aria-label={`选择美化预设 ${preset.name}`}
-          onclick={() => selectPreset(preset)}
+          class="pos-btn"
+          class:active={activeFrameStyle === fs.id}
+          aria-label={`设置边框风格为 ${fs.label}`}
+          onclick={() => selectFrameStyle(fs.id)}
         >
-          <span
-            class="grad-dot"
-            style:background={`linear-gradient(${preset.angleDeg}deg, ${preset.gradientStart}, ${preset.gradientEnd})`}
-          ></span>
-          <span>{preset.name}</span>
+          {fs.label}
         </button>
       {/each}
     </div>
   </div>
 
+  <!-- Aspect Ratio & Alignment -->
   <div class="section">
-    <div class="label">画幅比例（社媒 / 汇报适配）</div>
+    <div class="label">画幅比例与画布对齐</div>
     <div class="ratio-row">
       {#each ASPECT_RATIOS as ratio (ratio.id)}
         <button
@@ -139,23 +316,28 @@
         </button>
       {/each}
     </div>
-    <label class="toggle-row">
-      <input
-        type="checkbox"
-        checked={Boolean(config.autoEdgeGradient)}
-        aria-label="自动吸取截图边缘主色调生成渐变衬底"
-        onchange={(e) => updateField('autoEdgeGradient', e.currentTarget.checked)}
-      />
-      <span>自动吸取截图边缘主色衬底</span>
-    </label>
+    <div class="align-row">
+      {#each ALIGNMENTS as al (al.id)}
+        <button
+          type="button"
+          class="pos-btn"
+          class:active={activeAlignment === al.id}
+          aria-label={`设置截图画布对齐方式为 ${al.label}`}
+          onclick={() => updateField('alignment', al.id)}
+        >
+          {al.label}
+        </button>
+      {/each}
+    </div>
   </div>
 
+  <!-- Padding, Auto-Balance Inset, Radius & Shadow -->
   <div class="section sliders">
     <label class="slider-row">
-      <span>边距</span>
+      <span>外边距</span>
       <input
         type="range"
-        min="16"
+        min="0"
         max="96"
         step="4"
         value={config.paddingPx}
@@ -164,6 +346,43 @@
       />
       <span class="mono val">{config.paddingPx}px</span>
     </label>
+
+    <label class="slider-row" title="在截图内部自动扩展同色留白，视觉比例更平衡">
+      <span>智能内距</span>
+      <input
+        type="range"
+        min="0"
+        max="64"
+        step="4"
+        value={activeInsetPx}
+        aria-label="设置智能平衡内边距像素"
+        oninput={(e) => updateField('insetPx', Number(e.currentTarget.value))}
+      />
+      <span class="mono val">{activeInsetPx}px</span>
+    </label>
+
+    {#if activeInsetPx > 0}
+      <div class="inset-opt-row">
+        <label class="toggle-row">
+          <input
+            type="checkbox"
+            checked={activeInsetAuto}
+            aria-label="自动吸取截图边缘色填充智能内边距"
+            onchange={(e) => updateField('insetColorAuto', e.currentTarget.checked)}
+          />
+          <span>自动吸色填充内距</span>
+        </label>
+        {#if !activeInsetAuto}
+          <input
+            type="color"
+            class="mini-color"
+            value={config.insetColor || '#FFFFFF'}
+            aria-label="自定义智能内边距填充颜色"
+            oninput={(e) => updateField('insetColor', e.currentTarget.value)}
+          />
+        {/if}
+      </div>
+    {/if}
 
     <label class="slider-row">
       <span>圆角</span>
@@ -192,18 +411,9 @@
       />
       <span class="mono val">{config.shadowBlurPx}px</span>
     </label>
-
-    <label class="toggle-row">
-      <input
-        type="checkbox"
-        checked={config.showWindowChrome}
-        aria-label="显示桌面窗口标题栏装饰"
-        onchange={(e) => updateField('showWindowChrome', e.currentTarget.checked)}
-      />
-      <span>显示桌面窗口标题栏</span>
-    </label>
   </div>
 
+  <!-- Watermark -->
   <div class="section wm">
     <div class="wm-head-row">
       <label class="toggle-row">
@@ -238,7 +448,7 @@
       />
 
       <div class="pos-row">
-        {#each WATERMARK_POSITIONS as pos}
+        {#each WATERMARK_POSITIONS as pos (pos.id)}
           <button
             type="button"
             class="pos-btn"
@@ -274,14 +484,14 @@
     top: 16px;
     right: 16px;
     z-index: 55;
-    width: 288px;
+    width: 304px;
     max-height: calc(100vh - 32px);
     overflow-y: auto;
     padding: 12px 14px;
     border-radius: 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 11px;
     color: #f8fafc;
   }
 
@@ -315,7 +525,7 @@
   }
 
   .section.sliders {
-    gap: 8px;
+    gap: 7px;
   }
 
   .label {
@@ -324,22 +534,36 @@
     font-weight: 600;
   }
 
+  .mode-tabs,
+  .align-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+  }
+
+  .frame-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+  }
+
   .presets {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
   }
 
   .preset-chip {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
-    border-radius: 7px;
-    font-size: 11.5px;
+    gap: 5px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    font-size: 10.5px;
     color: #e2e8f0;
     background: rgba(255, 255, 255, 0.08);
     border: 1px solid transparent;
+    min-width: 0;
   }
 
   .preset-chip:hover {
@@ -348,14 +572,67 @@
 
   .preset-chip.active {
     border-color: #38bdf8;
-    background: rgba(56, 189, 248, 0.18);
+    background: rgba(56, 189, 248, 0.2);
+  }
+
+  .preset-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .grad-dot {
-    width: 14px;
-    height: 14px;
+    width: 13px;
+    height: 13px;
     border-radius: 4px;
     flex-shrink: 0;
+  }
+
+  .solid-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .solid-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1.5px solid rgba(255, 255, 255, 0.42);
+    padding: 0;
+  }
+
+  .solid-dot.active {
+    border: 2px solid #38bdf8;
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+    transform: scale(1.1);
+  }
+
+  .color-picker-wrap input[type='color'],
+  .mini-color {
+    width: 24px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.3);
+    border-radius: 5px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .hint-note {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: #cbd5e1;
+  }
+
+  .inset-opt-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-left: 2px;
   }
 
   .slider-row {
@@ -366,13 +643,17 @@
     color: #cbd5e1;
   }
 
+  .slider-row > span:first-child {
+    min-width: 48px;
+  }
+
   .slider-row input[type='range'] {
     flex: 1;
     accent-color: #38bdf8;
   }
 
   .val {
-    width: 38px;
+    width: 36px;
     text-align: right;
     font-size: 11px;
     color: #f8fafc;
@@ -382,7 +663,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12px;
+    font-size: 11.5px;
     color: #f1f5f9;
     cursor: pointer;
   }
@@ -444,10 +725,17 @@
     font-size: 10.5px;
     color: #cbd5e1;
     background: rgba(255, 255, 255, 0.08);
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+
+  .pos-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
   }
 
   .pos-btn.active {
     background: #1d5ce0;
     color: #ffffff;
+    font-weight: 600;
   }
 </style>

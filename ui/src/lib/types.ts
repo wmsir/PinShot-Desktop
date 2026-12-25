@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.12.17';
+export const APP_VERSION = '1.12.18';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -96,7 +96,22 @@ export type CaptureMode =
 export type RecordingMode = 'fullscreen' | 'region';
 export type ColorCopyFormat = 'hex' | 'hex_no_hash' | 'rgb' | 'hsl' | 'tailwind';
 
-export type AspectRatioPreset = 'free' | '16:9' | '4:3' | '1:1';
+export type AspectRatioPreset = 'free' | '16:9' | '4:3' | '1:1' | '3:4' | '9:16';
+
+export interface CaptureSizePreset {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+}
+
+export const CAPTURE_SIZE_PRESETS: readonly CaptureSizePreset[] = [
+  { id: 'fhd', label: '1920×1080', width: 1920, height: 1080 },
+  { id: 'hd', label: '1280×720', width: 1280, height: 720 },
+  { id: 'og', label: '1200×630', width: 1200, height: 630 },
+  { id: 'sq', label: '1080×1080', width: 1080, height: 1080 },
+  { id: 'card', label: '800×600', width: 800, height: 600 },
+];
 
 export interface CaptureSessionData {
   sessionId: string;
@@ -760,6 +775,12 @@ export const DEFAULT_BEAUTIFY_PRESETS: BeautifyPreset[] = [
   { id: 'warm_sunset', name: '暖阳橙', gradientStart: '#FB923C', gradientEnd: '#F43F5E', angleDeg: 135 },
   { id: 'night_frost', name: '暗夜磨砂', gradientStart: '#1E293B', gradientEnd: '#0F172A', angleDeg: 145 },
   { id: 'minimal_white', name: '极简纯白', gradientStart: '#F8FAFC', gradientEnd: '#E2E8F0', angleDeg: 180 },
+  { id: 'aurora_jade', name: '极光翡翠', gradientStart: '#34D399', gradientEnd: '#2563EB', angleDeg: 125 },
+  { id: 'cherry_glow', name: '樱桃霞光', gradientStart: '#F472B6', gradientEnd: '#7C3AED', angleDeg: 130 },
+  { id: 'amber_sand', name: '琥珀金沙', gradientStart: '#FBBF24', gradientEnd: '#EA580C', angleDeg: 140 },
+  { id: 'deep_nebula', name: '深海星云', gradientStart: '#0EA5E9', gradientEnd: '#312E81', angleDeg: 150 },
+  { id: 'cloud_paper', name: '雾灰云纸', gradientStart: '#CBD5E1', gradientEnd: '#94A3B8', angleDeg: 160 },
+  { id: 'royal_indigo', name: '皇家靛蓝', gradientStart: '#6366F1', gradientEnd: '#0F172A', angleDeg: 135 },
 ];
 
 export interface WatermarkConfig {
@@ -771,6 +792,8 @@ export interface WatermarkConfig {
 }
 
 export type BeautifyAspectRatio = 'auto' | '16:9' | '4:3' | '3:4' | '1:1';
+export type BeautifyFrameStyle = 'none' | 'macos_dark' | 'macos_light' | 'minimal_border' | 'glass_frame';
+export type BeautifyAlignment = 'center' | 'top' | 'bottom';
 
 export interface BeautifyConfig {
   enabled: boolean;
@@ -784,7 +807,29 @@ export interface BeautifyConfig {
   angleDeg: number;
   aspectRatio?: BeautifyAspectRatio;
   autoEdgeGradient?: boolean;
+  insetPx?: number;
+  insetColorAuto?: boolean;
+  insetColor?: string;
+  transparentBg?: boolean;
+  solidBgColor?: string;
+  frameStyle?: BeautifyFrameStyle;
+  alignment?: BeautifyAlignment;
   watermark: WatermarkConfig;
+}
+
+export type QuickAccessCorner = 'bottom_left' | 'bottom_right' | 'top_left' | 'top_right';
+
+export interface QuickAccessItem {
+  id: string;
+  frameId: string;
+  historyId: string;
+  savedPath: string;
+  title: string;
+  width: number;
+  height: number;
+  actionLabel: string;
+  formatLabel: string;
+  createdAt: number;
 }
 
 export type MultiStitchDirection = 'vertical' | 'horizontal';
@@ -1654,6 +1699,11 @@ export interface AppSettings {
   recordingWorkflowMode?: RecordingWorkflowMode;
   recordingAutoZoom?: boolean;
   cameraBubble?: CameraBubbleConfig;
+  showQuickAccessOverlay?: boolean;
+  quickAccessCorner?: QuickAccessCorner;
+  quickAccessAutoDismissSec?: number;
+  autoHideDesktopIconsOnCapture?: boolean;
+  windowCaptureShadowPadding?: boolean;
 }
 
 export type CaptureHistoryKind =
@@ -1836,6 +1886,13 @@ export function createDefaultBeautifyConfig(): BeautifyConfig {
     angleDeg: 135,
     aspectRatio: 'auto',
     autoEdgeGradient: false,
+    insetPx: 0,
+    insetColorAuto: true,
+    insetColor: '',
+    transparentBg: false,
+    solidBgColor: '',
+    frameStyle: 'macos_dark',
+    alignment: 'center',
     watermark: {
       enabled: false,
       text: '瞬贴 PinShot · 内部参考',
@@ -1947,6 +2004,11 @@ export function createDefaultAppSettings(): AppSettings {
     recordingWorkflowMode: 'studio',
     recordingAutoZoom: true,
     cameraBubble: createDefaultCameraBubbleConfig(),
+    showQuickAccessOverlay: true,
+    quickAccessCorner: 'bottom_left',
+    quickAccessAutoDismissSec: 8,
+    autoHideDesktopIconsOnCapture: false,
+    windowCaptureShadowPadding: true,
   };
 }
 

@@ -13,8 +13,10 @@ import { formatRgbSample } from '../colorUtils';
 import {
   APP_VERSION,
   AUTO_UPGRADE_LIFETIME_YEARS,
+  CAPTURE_SIZE_PRESETS,
   CLOUD_NAS_PRESETS,
   COMMERCIAL_PLANS,
+  DEFAULT_BEAUTIFY_PRESETS,
   DEFAULT_FREE_PIN_LIMIT,
   DEFAULT_HOTKEYS,
   DEFAULT_LICENSE_SERVER_URL,
@@ -297,6 +299,22 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('test_media_source_connection');
     expect(invoked).toContain('scrape_media_source_library');
     expect(invoked).toContain('check_media_pro_feature');
+    // v1.12.18 Quick Access Floating Preview Card, Hide Desktop Icons & Beautifier 2.0
+    expect(invoked).toContain('get_desktop_icons_hidden');
+    expect(invoked).toContain('set_desktop_icons_hidden');
+    expect(invoked).toContain('get_quick_access_items');
+    expect(invoked).toContain('dismiss_quick_access_item');
+    expect(invoked).toContain('close_quick_access_overlay');
+    expect(invoked).toContain('quick_access_copy_item');
+    expect(invoked).toContain('quick_access_save_item');
+    expect(invoked).toContain('quick_access_pin_item');
+    expect(invoked).toContain('quick_access_annotate_item');
+    expect(invoked).toContain('quick_access_ocr_item');
+    expect(invoked).toContain('quick_access_upload_item');
+    expect(invoked).toContain('quick_access_reveal_item');
+    expect(invoked).toContain('quick_access_delete_item');
+    expect(DEFAULT_BEAUTIFY_PRESETS.length).toBeGreaterThanOrEqual(12);
+    expect(CAPTURE_SIZE_PRESETS.length).toBeGreaterThanOrEqual(5);
   });
 
   it('provides exe-sibling default storage settings and built-in Cloud Drive / NAS presets', () => {
@@ -391,7 +409,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.12.17');
+    expect(APP_VERSION).toBe('1.12.18');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

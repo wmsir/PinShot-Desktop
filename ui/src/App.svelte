@@ -27,6 +27,7 @@
     'camera-bubble': () => import('./views/CameraBubbleView.svelte'),
     'photo-editor': () => import('./views/PhotoEditorView.svelte'),
     'media-player': () => import('./views/MediaPlayerView.svelte'),
+    'quick-access': () => import('./views/QuickAccessView.svelte'),
   };
 
   const DARK_ONLY_VIEWS = new Set([
@@ -39,6 +40,7 @@
     'camera-bubble',
     'toast',
     'photo-editor',
+    'quick-access',
   ]);
 
   const params =

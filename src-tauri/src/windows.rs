@@ -1,7 +1,8 @@
 use crate::state::AppState;
 use pinshot_core::{
     CameraBubbleConfig, CameraBubbleCorner, CameraBubbleShape, CameraBubbleSize,
-    CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, RectArea, ThemeMode,
+    CaptureSessionData, CornerToastPayload, DisplayTargetInfo, PinWindowMeta, QuickAccessCorner,
+    RectArea, ThemeMode,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -33,6 +34,7 @@ pub const WINDOW_SPLIT_COMPARE: &str = "split-compare";
 pub const WINDOW_CAMERA_BUBBLE: &str = "camera-bubble";
 pub const WINDOW_PHOTO_EDITOR: &str = "photo-editor";
 pub const WINDOW_MEDIA_PLAYER: &str = "media-player";
+pub const WINDOW_QUICK_ACCESS: &str = "quick-access";
 
 /// Opaque dark slate background (#0F172A) for frameless HUD windows so Windows WebView2
 /// never flashes or sticks on a solid white surface during initialization or show/hide cycles.
@@ -1262,6 +1264,7 @@ pub fn hide_windows_for_screen_capture(app: &AppHandle) -> bool {
         WINDOW_OVERLAY,
         WINDOW_CLIPBOARD_POPUP,
         WINDOW_TOAST,
+        WINDOW_QUICK_ACCESS,
     ] {
         if let Some(win) = app.get_webview_window(label) {
             disable_dwm_transitions(&win);
@@ -2575,6 +2578,89 @@ pub fn show_action_result_toast(
         kind: kind.to_string(),
     };
     let _ = show_corner_toast(app, Arc::clone(&state.toast_generation), &payload);
+}
+
+/// Opens or updates the interactive corner Quick Access preview card without stealing focus
+/// from the user's active editor, browser, or chat window.
+pub fn open_quick_access_window(
+    app: &AppHandle,
+    corner: QuickAccessCorner,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.should_exclude_self_during_recording() {
+            return Ok(());
+        }
+    }
+
+    let card_w_logical = 336.0_f64;
+    let card_h_logical = 286.0_f64;
+
+    let win = if let Some(existing) = app.get_webview_window(WINDOW_QUICK_ACCESS) {
+        existing
+    } else {
+        let created = WebviewWindowBuilder::new(
+            app,
+            WINDOW_QUICK_ACCESS,
+            WebviewUrl::App("index.html?view=quick-access".into()),
+        )
+        .title("瞬贴 PinShot 快速访问")
+        .inner_size(card_w_logical, card_h_logical)
+        .decorations(false)
+        .transparent(!cfg!(target_os = "windows"))
+        .background_color(HUD_DARK_BG)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(true)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("failed to create quick-access window: {e}"))?;
+        disable_dwm_transitions(&created);
+        apply_window_capture_exclusion(&created, true);
+        created
+    };
+
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_size(LogicalSize::new(card_w_logical, card_h_logical));
+    apply_window_capture_exclusion(&win, true);
+
+    if let Ok(Some(monitor)) = win.primary_monitor() {
+        let scale = monitor.scale_factor().max(0.5);
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let w_px = (card_w_logical * scale).round() as i32;
+        let h_px = (card_h_logical * scale).round() as i32;
+        let margin_x = (20.0 * scale).round() as i32;
+        let margin_bottom = (58.0 * scale).round() as i32;
+        let margin_top = (28.0 * scale).round() as i32;
+        let (x, y) = match corner {
+            QuickAccessCorner::BottomLeft => (
+                mon_pos.x + margin_x,
+                mon_pos.y + (mon_size.height as i32) - h_px - margin_bottom,
+            ),
+            QuickAccessCorner::BottomRight => (
+                mon_pos.x + (mon_size.width as i32) - w_px - margin_x,
+                mon_pos.y + (mon_size.height as i32) - h_px - margin_bottom,
+            ),
+            QuickAccessCorner::TopLeft => (mon_pos.x + margin_x, mon_pos.y + margin_top),
+            QuickAccessCorner::TopRight => (
+                mon_pos.x + (mon_size.width as i32) - w_px - margin_x,
+                mon_pos.y + margin_top,
+            ),
+        };
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+
+    show_window_without_focus(&win);
+    Ok(())
+}
+
+pub fn hide_quick_access_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(WINDOW_QUICK_ACCESS) {
+        let _ = win.hide();
+    }
 }
 
 /// Maps `(mode, paused)` to a crisp exterior border RGB hex color for the native Win32 hollow border.
