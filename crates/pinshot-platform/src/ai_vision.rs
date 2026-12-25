@@ -1312,45 +1312,54 @@ fn try_inpaint_ai_pack(
 
     let pred_frame: RgbaFrame =
         with_vision_session(app_data_dir, VisionPackId::SmartInpaint, |session| {
+            let extract_frame = |outputs: ort::session::SessionOutputs<'_>| -> Option<RgbaFrame> {
+                let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
+                let dims: &[i64] = out_shape;
+                if dims.len() < 4 || dims[1] < 3 {
+                    return None;
+                }
+                let oh = usize::try_from(dims[2]).ok()?;
+                let ow = usize::try_from(dims[3]).ok()?;
+                let oplane = ow * oh;
+                if oplane == 0 || out_slice.len() < 3 * oplane {
+                    return None;
+                }
+                let max_val = out_slice
+                    .iter()
+                    .take(3 * oplane)
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                let scale_out = if max_val > 2.0 { 1.0 } else { 255.0 };
+                let mut rgba = vec![255u8; oplane * 4];
+                for i in 0..oplane {
+                    rgba[i * 4] = (out_slice[i] * scale_out).round().clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 1] =
+                        (out_slice[oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 2] =
+                        (out_slice[2 * oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
+                }
+                RgbaFrame::new(ow as u32, oh as u32, rgba).ok()
+            };
+
             let img_t = Tensor::from_array((vec![1usize, 3, model_side, model_side], img_chw.clone())).ok()?;
             let mask_t = Tensor::from_array((vec![1usize, 1, model_side, model_side], mask_chw.clone())).ok()?;
 
-            let outputs = match session.run(ort::inputs![img_t, mask_t]) {
-                Ok(out) => out,
-                Err(_) => {
-                    let mut combined = Vec::with_capacity(4 * plane);
-                    combined.extend_from_slice(&img_chw);
-                    combined.extend_from_slice(&mask_chw);
-                    let t4 = Tensor::from_array((vec![1usize, 4, model_side, model_side], combined)).ok()?;
-                    session.run(ort::inputs![t4]).ok()?
+            let two_input_res = {
+                match session.run(ort::inputs![img_t, mask_t]) {
+                    Ok(out) => extract_frame(out),
+                    Err(_) => None,
                 }
             };
-            let (out_shape, out_slice) = outputs[0].try_extract_tensor::<f32>().ok()?;
-            let dims: &[i64] = out_shape;
-            if dims.len() < 4 || dims[1] < 3 {
-                return None;
+            if let Some(frame) = two_input_res {
+                return Some(frame);
             }
-            let oh = usize::try_from(dims[2]).ok()?;
-            let ow = usize::try_from(dims[3]).ok()?;
-            let oplane = ow * oh;
-            if oplane == 0 || out_slice.len() < 3 * oplane {
-                return None;
-            }
-            let max_val = out_slice
-                .iter()
-                .take(3 * oplane)
-                .copied()
-                .fold(0.0f32, f32::max);
-            let scale_out = if max_val > 2.0 { 1.0 } else { 255.0 };
-            let mut rgba = vec![255u8; oplane * 4];
-            for i in 0..oplane {
-                rgba[i * 4] = (out_slice[i] * scale_out).round().clamp(0.0, 255.0) as u8;
-                rgba[i * 4 + 1] =
-                    (out_slice[oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
-                rgba[i * 4 + 2] =
-                    (out_slice[2 * oplane + i] * scale_out).round().clamp(0.0, 255.0) as u8;
-            }
-            RgbaFrame::new(ow as u32, oh as u32, rgba).ok()
+
+            let mut combined = Vec::with_capacity(4 * plane);
+            combined.extend_from_slice(&img_chw);
+            combined.extend_from_slice(&mask_chw);
+            let t4 = Tensor::from_array((vec![1usize, 4, model_side, model_side], combined)).ok()?;
+            let out4 = session.run(ort::inputs![t4]).ok()?;
+            extract_frame(out4)
         })?;
 
     let back = resize_rgba_bicubic(&pred_frame, cw as u32, ch as u32);

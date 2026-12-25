@@ -826,7 +826,7 @@ pub fn decode_photo_file_universal(
             original_width: ow,
             original_height: oh,
             format_label: "DXF".to_string(),
-            downscaled: false,
+            exif_orientation: 1,
         });
     }
     if ext_lower == "eps" || ext_lower == "ai" {
@@ -837,7 +837,7 @@ pub fn decode_photo_file_universal(
                 original_width: ow,
                 original_height: oh,
                 format_label: ext_lower.to_ascii_uppercase(),
-                downscaled: false,
+                exif_orientation: 1,
             });
         }
     }

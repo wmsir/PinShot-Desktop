@@ -270,7 +270,7 @@ pub fn detect_document_quad_rgba(rgba: &[u8], width: u32, height: u32) -> DocQua
     // Border-seeded flood fill to label background connected to frame boundary
     let mut is_bg = vec![false; total];
     let mut queue = Vec::with_capacity(total);
-    let mut enqueue_bg = |idx: usize, is_bg: &mut [bool], queue: &mut Vec<usize>| {
+    let enqueue_bg = |idx: usize, is_bg: &mut [bool], queue: &mut Vec<usize>| {
         if !is_bg[idx] && dist[idx] <= thresh {
             is_bg[idx] = true;
             queue.push(idx);
@@ -2215,7 +2215,6 @@ fn hex_upper(bytes: &[u8]) -> String {
 }
 
 struct PdfStandardSecurity {
-    file_id: [u8; 16],
     file_key: [u8; 16],
     o_entry: [u8; 32],
     u_entry: [u8; 32],
@@ -2273,7 +2272,6 @@ impl PdfStandardSecurity {
         u_entry[16..].copy_from_slice(&PDF_PASSWORD_PADDING[..16]);
 
         Self {
-            file_id,
             file_key,
             o_entry,
             u_entry,

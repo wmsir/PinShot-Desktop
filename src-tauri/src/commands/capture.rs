@@ -2514,7 +2514,7 @@ pub async fn quick_access_open_video_editor(
         return Err("视频文件未找到或已被移除".to_string());
     }
     windows::hide_quick_access_window(&app);
-    let _ = crate::commands::media::open_video_export_studio(app, state, path_str).await?;
+    let _ = crate::commands::media::open_video_export_studio(app, path_str).await?;
     Ok(())
 }
 

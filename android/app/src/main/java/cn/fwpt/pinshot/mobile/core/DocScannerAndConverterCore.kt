@@ -2712,11 +2712,13 @@ object PdfSecurityEngine {
     private fun parseEncryptMeta(pdfBytes: ByteArray): ParsedEncryptMeta? {
         val latin = String(pdfBytes, StandardCharsets.ISO_8859_1)
         if (!latin.contains("/Encrypt")) return null
-        val rVal = Regex("""/R\s+(\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: return null
-        val lenBits = Regex("""/Length\s+(\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: if (rVal >= 3) 128 else 40
-        val pVal = Regex("""/P\s+(-?\d+)""").find(latin)?.groupValues?.get(1)?.toIntOrNull() ?: return null
-        val oHex = Regex("""/O\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
-        val uHex = Regex("""/U\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
+        val encryptDict = Regex("""\d+\s+0\s+obj\b(?:(?!\bendobj\b)[\s\S])*?/Filter\s*/Standard(?:(?!\bendobj\b)[\s\S])*?\bendobj\b""")
+            .find(latin)?.value ?: return null
+        val rVal = Regex("""/R\s+(\d+)""").find(encryptDict)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val lenBits = Regex("""/Length\s+(\d+)""").find(encryptDict)?.groupValues?.get(1)?.toIntOrNull() ?: if (rVal >= 3) 128 else 40
+        val pVal = Regex("""/P\s+(-?\d+)""").find(encryptDict)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        val oHex = Regex("""/O\s*<([0-9A-Fa-f\s]+)>""").find(encryptDict)?.groupValues?.get(1) ?: return null
+        val uHex = Regex("""/U\s*<([0-9A-Fa-f\s]+)>""").find(encryptDict)?.groupValues?.get(1) ?: return null
         val idHex = Regex("""/ID\s*\[\s*<([0-9A-Fa-f\s]+)>""").find(latin)?.groupValues?.get(1) ?: return null
         val oBytes = fromHex(oHex)
         val uBytes = fromHex(uHex)
