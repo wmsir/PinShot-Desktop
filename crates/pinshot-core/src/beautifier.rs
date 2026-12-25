@@ -861,14 +861,16 @@ mod tests {
 
     #[test]
     fn beautifier_v2_supports_smart_inset_transparent_shadow_and_bottom_alignment() {
-        let src = vec![240u8, 244, 248, 255].repeat(80 * 60);
-        let mut cfg = BeautifyConfig::default();
-        cfg.enabled = true;
-        cfg.inset_px = 16;
-        cfg.inset_color_auto = true;
-        cfg.transparent_bg = true;
-        cfg.frame_style = BeautifyFrameStyle::MacosLight;
-        cfg.alignment = BeautifyAlignment::Bottom;
+        let src = [240u8, 244, 248, 255].repeat(80 * 60);
+        let cfg = BeautifyConfig {
+            enabled: true,
+            inset_px: 16,
+            inset_color_auto: true,
+            transparent_bg: true,
+            frame_style: BeautifyFrameStyle::MacosLight,
+            alignment: BeautifyAlignment::Bottom,
+            ..Default::default()
+        };
 
         let layout = compute_beautify_layout(80, 60, &cfg);
         assert_eq!(layout.inset_px, 16);

@@ -1163,16 +1163,17 @@ async fn execute_capture_action(
         && act != "ocr"
         && act != "qr"
     {
-        let mut win_shadow = BeautifyConfig::default();
-        win_shadow.enabled = true;
-        win_shadow.transparent_bg = true;
-        win_shadow.padding_px = 28;
-        win_shadow.corner_radius_px = 10;
-        win_shadow.shadow_blur_px = 26;
-        win_shadow.frame_style = BeautifyFrameStyle::None;
-        win_shadow.show_window_chrome = false;
-        win_shadow.inset_px = 0;
-        win_shadow.watermark.enabled = false;
+        let win_shadow = BeautifyConfig {
+            enabled: true,
+            transparent_bg: true,
+            padding_px: 28,
+            corner_radius_px: 10,
+            shadow_blur_px: 26,
+            frame_style: BeautifyFrameStyle::None,
+            show_window_chrome: false,
+            inset_px: 0,
+            ..Default::default()
+        };
         let (next_frame, applied) = tauri::async_runtime::spawn_blocking(move || {
             match render_beautified_rgba(&frame.rgba, frame.width, frame.height, &win_shadow)
                 .and_then(|(rgba, w, h)| RgbaFrame::new(w, h, rgba).map_err(|e| e.to_string()))
