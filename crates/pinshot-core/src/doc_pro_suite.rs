@@ -221,10 +221,7 @@ fn contains_chemical_species(s: &str) -> bool {
         }
         i += 1;
     }
-    if elem_digit_hits >= 1 && (total_elems >= 2 || trimmed.contains("->") || trimmed.contains('^')) {
-        return true;
-    }
-    false
+    elem_digit_hits >= 1 && (total_elems >= 2 || trimmed.contains("->") || trimmed.contains('^'))
 }
 
 /// Checks whether a normalized text line represents a mathematical or chemical formula
@@ -1159,8 +1156,8 @@ impl FormulaParser {
         }
         let mut depth = 0i32;
         let mut end_idx = None;
-        for idx in self.pos..self.chars.len() {
-            match self.chars[idx] {
+        for (idx, &ch) in self.chars.iter().enumerate().skip(self.pos) {
+            match ch {
                 '[' => depth += 1,
                 ']' => {
                     depth -= 1;

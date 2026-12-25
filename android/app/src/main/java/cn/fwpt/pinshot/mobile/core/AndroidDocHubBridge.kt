@@ -3088,7 +3088,7 @@ object AndroidDocHubBridge {
             pdf.finishPage(page)
             val baos = ByteArrayOutputStream(32_768)
             pdf.writeTo(baos)
-            baos.toByteArray()
+            return baos.toByteArray()
         } finally {
             pdf.close()
         }
@@ -3122,7 +3122,7 @@ object AndroidDocHubBridge {
         val weights = FloatArray(cols) { 6f }
         for (row in table.rows.take(50)) {
             for (c in 0 until cols) {
-                val len = row.getOrNull(c).orEmpty().sumOf { if (it.code > 127) 2 else 1 }.toFloat()
+                val len = row.getOrNull(c).orEmpty().sumOf { ch -> if (ch.code > 127) 2.0 else 1.0 }.toFloat()
                 if (len > weights[c]) weights[c] = min(36f, len)
             }
         }

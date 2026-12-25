@@ -523,9 +523,9 @@ extension DocScannerNativeEngine {
                 let step = arcChars.count > 1 ? (totalSpan / CGFloat(arcChars.count - 1)) : 0.0
 
                 for (idx, ch) in arcChars.enumerated() {
-                    let angle = arcChars.count == 1 ? (-.pi * 0.5) : (startAngle + CGFloat(idx) * step)
-                    let px = center.x + textRadius * cos(angle)
-                    let py = center.y + textRadius * sin(angle)
+                    let angle: CGFloat = arcChars.count == 1 ? (-CGFloat.pi * 0.5) : (startAngle + CGFloat(idx) * step)
+                    let px = center.x + textRadius * CoreGraphics.cos(angle)
+                    let py = center.y + textRadius * CoreGraphics.sin(angle)
                     let s = String(ch) as NSString
                     let sz = s.size(withAttributes: attrs)
                     cg.saveGState()
@@ -610,9 +610,9 @@ extension DocScannerNativeEngine {
         let innerRadius = outerRadius * 0.382
         let path = UIBezierPath()
         for i in 0..<10 {
-            let r = (i % 2 == 0) ? outerRadius : innerRadius
-            let angle = -.pi * 0.5 + CGFloat(i) * (.pi / 5.0)
-            let pt = CGPoint(x: center.x + r * cos(angle), y: center.y + r * sin(angle))
+            let r: CGFloat = (i % 2 == 0) ? outerRadius : innerRadius
+            let angle: CGFloat = -CGFloat.pi * 0.5 + CGFloat(i) * (CGFloat.pi / 5.0)
+            let pt = CGPoint(x: center.x + r * CoreGraphics.cos(angle), y: center.y + r * CoreGraphics.sin(angle))
             if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
         }
         path.close()
