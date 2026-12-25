@@ -8,10 +8,10 @@ use pinshot_platform::ai_vision::{
     compute_hair_level_alpha_matte_rgba, enhance_super_resolution_rgba,
     exemplar_inpaint_region_rgba, inspect_vision_packs, install_vision_pack_from_file,
     install_vision_pack_from_file_verified, install_vision_runtime_from_bytes, is_valid_sha256_hex,
-    save_manifest_size_hints, uninstall_vision_pack, verify_ort_runtime_lib, vision_models_dir,
-    VisionManifestPackEntry, VisionManifestRuntimeEntry, VisionPackId, VisionPackStatus,
-    VisionPacksManifest, DEFAULT_VISION_MANIFEST_URL, MAX_VISION_PACK_BYTES,
-    MAX_VISION_RUNTIME_BYTES,
+    restore_and_colorize_old_photo_rgba, save_manifest_size_hints, uninstall_vision_pack,
+    verify_ort_runtime_lib, vision_models_dir, VisionManifestPackEntry, VisionManifestRuntimeEntry,
+    VisionPackId, VisionPackStatus, VisionPacksManifest, DEFAULT_VISION_MANIFEST_URL,
+    MAX_VISION_PACK_BYTES, MAX_VISION_RUNTIME_BYTES,
 };
 use pinshot_platform::{
     current_ocr_platform_pack_key, encode_rgba_png_fast, RgbaFrame, DEFAULT_PPOCR_MANIFEST_URL,
@@ -124,6 +124,18 @@ struct PhotoAiInpaintMeta {
     pub height: Option<u32>,
     pub frame_id: Option<String>,
     pub rect: RectArea,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PhotoAiRestoreOldPhotoMeta {
+    pub pixel_format: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub frame_id: Option<String>,
+    pub remove_scratches: Option<bool>,
+    pub colorize: Option<bool>,
+    pub warmth: Option<f32>,
 }
 
 fn parse_pack_id(raw: &str) -> Result<VisionPackId, String> {
@@ -874,4 +886,61 @@ pub async fn photo_ai_smart_inpaint(
     })
     .await
     .map_err(|e| format!("无痕消除线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn photo_ai_restore_old_photo(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<PhotoAiProcessResult, String> {
+    let raw_bytes = extract_raw_ipc_bytes(request)?;
+    let (meta_bytes, payload_bytes) = parse_framed_binary_payload(&raw_bytes)?;
+    let meta: PhotoAiRestoreOldPhotoMeta = if meta_bytes.is_empty() {
+        PhotoAiRestoreOldPhotoMeta::default()
+    } else {
+        serde_json::from_slice(meta_bytes)
+            .map_err(|e| format!("解析老照片修复参数失败: {e}"))?
+    };
+
+    let source_frame = resolve_source_frame(
+        &state,
+        payload_bytes,
+        meta.pixel_format.as_deref(),
+        meta.width,
+        meta.height,
+        meta.frame_id.as_deref(),
+    )?;
+    let remove_scratches = meta.remove_scratches.unwrap_or(true);
+    let colorize = meta.colorize.unwrap_or(true);
+    let warmth = meta.warmth.unwrap_or(0.25);
+    let app_data_dir: PathBuf = state.app_data_dir.clone();
+    let frames_store = Arc::clone(&state.frames);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let (out_frame, used_ai) = restore_and_colorize_old_photo_rgba(
+            &app_data_dir,
+            &source_frame,
+            remove_scratches,
+            colorize,
+            warmth,
+        )
+        .map_err(|e| format!("老照片修复与上色失败: {e}"))?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let mode_label = if used_ai {
+            "老照片上色增强包"
+        } else {
+            "内置修复上色引擎"
+        };
+        store_and_encode_result(
+            &frames_store,
+            out_frame,
+            "photo_ai_old_restore",
+            used_ai,
+            elapsed_ms,
+            mode_label,
+        )
+    })
+    .await
+    .map_err(|e| format!("老照片修复线程异常: {e}"))?
 }

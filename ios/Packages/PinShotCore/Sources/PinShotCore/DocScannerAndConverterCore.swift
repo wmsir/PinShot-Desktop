@@ -115,13 +115,77 @@ public struct OcrLineBox: Codable, Equatable, Sendable {
     }
 }
 
+public struct TableMergedSpan: Codable, Equatable, Sendable {
+    public var startRow: Int
+    public var startCol: Int
+    public var rowSpan: Int
+    public var colSpan: Int
+
+    public init(startRow: Int, startCol: Int, rowSpan: Int, colSpan: Int) {
+        self.startRow = max(0, startRow)
+        self.startCol = max(0, startCol)
+        self.rowSpan = max(1, rowSpan)
+        self.colSpan = max(1, colSpan)
+    }
+}
+
 public struct RecognizedTable: Codable, Equatable, Sendable {
     public var rows: [[String]]
     public var columnCount: Int
+    public var mergedSpans: [TableMergedSpan]
 
-    public init(rows: [[String]], columnCount: Int) {
+    private enum CodingKeys: String, CodingKey {
+        case rows, columnCount, mergedSpans
+    }
+
+    public init(rows: [[String]], columnCount: Int, mergedSpans: [TableMergedSpan] = []) {
         self.rows = rows
         self.columnCount = columnCount
+        self.mergedSpans = mergedSpans
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.rows = try c.decode([[String]].self, forKey: .rows)
+        self.columnCount = try c.decode(Int.self, forKey: .columnCount)
+        self.mergedSpans = try c.decodeIfPresent([TableMergedSpan].self, forKey: .mergedSpans) ?? []
+    }
+}
+
+public enum RecognizedFormulaKind: String, Codable, CaseIterable, Sendable {
+    case math
+    case chemistry
+
+    public var label: String {
+        switch self {
+        case .math: return "数学公式"
+        case .chemistry: return "化学方程式"
+        }
+    }
+}
+
+public struct RecognizedFormula: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var kind: RecognizedFormulaKind
+    public var rawExpression: String
+    public var latex: String
+    public var mathML: String
+    public var omml: String
+
+    public init(
+        id: String = UUID().uuidString,
+        kind: RecognizedFormulaKind,
+        rawExpression: String,
+        latex: String,
+        mathML: String,
+        omml: String
+    ) {
+        self.id = id
+        self.kind = kind
+        self.rawExpression = rawExpression
+        self.latex = latex
+        self.mathML = mathML
+        self.omml = omml
     }
 }
 
@@ -146,6 +210,12 @@ public struct OcrStructuredResult: Codable, Equatable, Sendable {
     public var table: RecognizedTable?
     public var extractedFields: [StructuredDocField]
     public var charCount: Int
+    public var formulas: [RecognizedFormula]
+    public var isTwoColumnLayout: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case rawText, formattedText, lines, table, extractedFields, charCount, formulas, isTwoColumnLayout
+    }
 
     public init(
         rawText: String,
@@ -153,7 +223,9 @@ public struct OcrStructuredResult: Codable, Equatable, Sendable {
         lines: [OcrLineBox],
         table: RecognizedTable?,
         extractedFields: [StructuredDocField],
-        charCount: Int
+        charCount: Int,
+        formulas: [RecognizedFormula] = [],
+        isTwoColumnLayout: Bool = false
     ) {
         self.rawText = rawText
         self.formattedText = formattedText
@@ -161,6 +233,20 @@ public struct OcrStructuredResult: Codable, Equatable, Sendable {
         self.table = table
         self.extractedFields = extractedFields
         self.charCount = charCount
+        self.formulas = formulas
+        self.isTwoColumnLayout = isTwoColumnLayout
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.rawText = try c.decode(String.self, forKey: .rawText)
+        self.formattedText = try c.decode(String.self, forKey: .formattedText)
+        self.lines = try c.decode([OcrLineBox].self, forKey: .lines)
+        self.table = try c.decodeIfPresent(RecognizedTable.self, forKey: .table)
+        self.extractedFields = try c.decode([StructuredDocField].self, forKey: .extractedFields)
+        self.charCount = try c.decode(Int.self, forKey: .charCount)
+        self.formulas = try c.decodeIfPresent([RecognizedFormula].self, forKey: .formulas) ?? []
+        self.isTwoColumnLayout = try c.decodeIfPresent(Bool.self, forKey: .isTwoColumnLayout) ?? false
     }
 }
 
@@ -1248,6 +1334,17 @@ public enum DocScannerAlgorithms {
             let sortedRow = row.sorted { $0.left < $1.left }
             var used = Set<Int>()
             for box in sortedRow {
+                // Skip wide merged header cells when seeding/updating narrow column anchors
+                if !anchors.isEmpty {
+                    let multiHit = anchors.filter { col in
+                        let ov = min(box.right, col.maxRight) - max(box.left, col.minLeft)
+                        return ov >= max(0.01, (col.maxRight - col.minLeft) * 0.35)
+                            || (box.left <= col.avgCx && box.right >= col.avgCx)
+                    }
+                    if multiHit.count >= 2 {
+                        continue
+                    }
+                }
                 let cx = (box.left + box.right) * 0.5
                 var bestIdx: Int? = nil
                 var bestScore = Double.greatestFiniteMagnitude
@@ -1287,14 +1384,52 @@ public enum DocScannerAlgorithms {
         let colCount = anchors.count
         guard colCount >= 2 else { return nil }
 
+        struct RawPlacedCell {
+            let rowIdx: Int
+            let startCol: Int
+            let endCol: Int
+            let box: OcrLineBox
+        }
+
+        let rowBands: [(top: Double, bottom: Double)] = groupedRows.map { r in
+            let tops = r.map(\.top).sorted()
+            let bots = r.map(\.bottom).sorted()
+            let medTop = tops[tops.count / 2]
+            let medBot = bots[bots.count / 2]
+            return (medTop, max(medTop + 0.004, medBot))
+        }
+
         var matrix: [[String]] = []
-        for row in groupedRows {
+        var placedCells: [RawPlacedCell] = []
+        for (rIdx, row) in groupedRows.enumerated() {
             let sortedRow = row.sorted { $0.left < $1.left }
             var cells = Array(repeating: "", count: colCount)
             var minColAllowed = 0
             for box in sortedRow {
                 let text = box.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty { continue }
+
+                var spanned: [Int] = []
+                for c in minColAllowed..<colCount {
+                    let col = anchors[c]
+                    let colW = max(0.01, col.maxRight - col.minLeft)
+                    let ov = min(box.right, col.maxRight) - max(box.left, col.minLeft)
+                    if ov >= colW * 0.35 || (box.left <= col.avgCx && box.right >= col.avgCx) {
+                        spanned.append(c)
+                    }
+                }
+
+                if spanned.count >= 2, let firstC = spanned.first, let lastC = spanned.last, lastC > firstC {
+                    if cells[firstC].isEmpty {
+                        cells[firstC] = text
+                    } else {
+                        cells[firstC] += " " + text
+                    }
+                    placedCells.append(RawPlacedCell(rowIdx: rIdx, startCol: firstC, endCol: lastC, box: box))
+                    minColAllowed = min(colCount - 1, lastC + 1)
+                    continue
+                }
+
                 let cx = (box.left + box.right) * 0.5
                 var bestCol = min(minColAllowed, colCount - 1)
                 var bestScore = Double.greatestFiniteMagnitude
@@ -1316,23 +1451,83 @@ public enum DocScannerAlgorithms {
                 } else {
                     cells[bestCol] += " " + text
                 }
+                placedCells.append(RawPlacedCell(rowIdx: rIdx, startCol: bestCol, endCol: bestCol, box: box))
                 minColAllowed = min(colCount - 1, bestCol + 1)
             }
             matrix.append(cells)
         }
 
-        // Remove completely empty columns if any
+        // Remove completely empty columns unless covered by a horizontal span
+        var spannedColsSet = Set<Int>()
+        for pc in placedCells where pc.endCol > pc.startCol {
+            for c in pc.startCol...pc.endCol { spannedColsSet.insert(c) }
+        }
         var keepCols: [Int] = []
         for c in 0..<colCount {
-            if matrix.contains(where: { !$0[c].isEmpty }) {
+            if spannedColsSet.contains(c) || matrix.contains(where: { !$0[c].isEmpty }) {
                 keepCols.append(c)
             }
         }
         guard keepCols.count >= 2 else { return nil }
+        var colRemap: [Int: Int] = [:]
+        for (newIdx, oldIdx) in keepCols.enumerated() {
+            colRemap[oldIdx] = newIdx
+        }
         let cleaned = matrix.map { row -> [String] in
             keepCols.map { row[$0] }
         }
-        return RecognizedTable(rows: cleaned, columnCount: keepCols.count)
+
+        // Reconstruct horizontal colSpan & vertical rowSpan merged regions
+        var mergedSpans: [TableMergedSpan] = []
+        var occupied = Array(repeating: Array(repeating: false, count: keepCols.count), count: cleaned.count)
+        for pc in placedCells {
+            guard let mappedStart = colRemap[pc.startCol] else { continue }
+            var mappedEnd = mappedStart
+            for oldC in pc.startCol...pc.endCol {
+                if let mc = colRemap[oldC] {
+                    mappedEnd = max(mappedEnd, mc)
+                }
+            }
+            let cSpan = mappedEnd - mappedStart + 1
+            var rSpan = 1
+            let bandH = max(0.005, rowBands[pc.rowIdx].bottom - rowBands[pc.rowIdx].top)
+            if pc.box.bottom - pc.box.top > bandH * 1.65 {
+                var probeRow = pc.rowIdx + 1
+                while probeRow < cleaned.count {
+                    let nextBand = rowBands[probeRow]
+                    let nextMid = (nextBand.top + nextBand.bottom) * 0.5
+                    let colsEmpty = (mappedStart...mappedEnd).allSatisfy { cleaned[probeRow][$0].isEmpty }
+                    if pc.box.bottom >= nextMid && colsEmpty {
+                        rSpan += 1
+                        probeRow += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            if cSpan > 1 || rSpan > 1 {
+                var conflict = false
+                for rr in pc.rowIdx..<(pc.rowIdx + rSpan) {
+                    for cc in mappedStart..<(mappedStart + cSpan) {
+                        if occupied[rr][cc] { conflict = true }
+                    }
+                }
+                if !conflict {
+                    for rr in pc.rowIdx..<(pc.rowIdx + rSpan) {
+                        for cc in mappedStart..<(mappedStart + cSpan) {
+                            occupied[rr][cc] = true
+                        }
+                    }
+                    mergedSpans.append(TableMergedSpan(
+                        startRow: pc.rowIdx,
+                        startCol: mappedStart,
+                        rowSpan: rSpan,
+                        colSpan: cSpan
+                    ))
+                }
+            }
+        }
+        return RecognizedTable(rows: cleaned, columnCount: keepCols.count, mergedSpans: mergedSpans)
     }
 
     public static func extractStructuredFields(text: String) -> [StructuredDocField] {
@@ -2385,7 +2580,9 @@ public enum OfficeOpenXmlExporter {
         paragraphs: [String],
         tables: [RecognizedTable] = [],
         embeddedPageJpegs: [(data: Data, widthPx: Int, heightPx: Int)] = [],
-        includeImages: Bool = true
+        includeImages: Bool = true,
+        formulas: [RecognizedFormula] = [],
+        columnCount: Int = 1
     ) -> Data {
         var entries: [(path: String, data: Data)] = []
 
@@ -2480,6 +2677,10 @@ public enum OfficeOpenXmlExporter {
                       </w:r>
                     </w:p>
                     """
+                } else if trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 {
+                    let expr = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces)
+                    let parsedFormula = MathChemFormulaRecognizer.recognizeFormula(from: expr)
+                    bodyXml += "<w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr>\(parsedFormula.omml)</w:p>"
                 } else {
                     bodyXml += """
                     <w:p>
@@ -2494,10 +2695,15 @@ public enum OfficeOpenXmlExporter {
             }
         }
 
+        for formula in formulas where !formula.omml.isEmpty {
+            bodyXml += "<w:p><w:pPr><w:spacing w:before=\"80\" w:after=\"120\"/></w:pPr>\(formula.omml)</w:p>"
+        }
+
         for table in tables where !table.rows.isEmpty {
             let cols = max(1, max(table.columnCount, table.rows.map(\.count).max() ?? 1))
             let totalTableWidth = 9638
             let colW = max(900, totalTableWidth / cols)
+            let validSpans = sanitizeTableMergedSpans(table.mergedSpans, rowCount: table.rows.count, colCount: cols)
             bodyXml += """
             <w:tbl>
               <w:tblPr>
@@ -2529,7 +2735,8 @@ public enum OfficeOpenXmlExporter {
                 let isHeader = rowIdx == 0
                 let trPr = isHeader ? "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" : "<w:trPr><w:cantSplit/></w:trPr>"
                 bodyXml += "<w:tr>\(trPr)"
-                for cell in padded {
+                var colIdx = 0
+                while colIdx < cols {
                     let shd: String
                     if isHeader {
                         shd = "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E2E8F0\"/>"
@@ -2539,12 +2746,44 @@ public enum OfficeOpenXmlExporter {
                         shd = ""
                     }
                     let bold = isHeader ? "<w:b/>" : ""
-                    bodyXml += """
-                    <w:tc>
-                      <w:tcPr><w:tcW w:w="\(colW)" w:type="dxa"/>\(shd)<w:vAlign w:val="center"/></w:tcPr>
-                      <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr>\(fontDecl)\(bold)<w:color w:val="0F172A"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
-                    </w:tc>
-                    """
+                    if let span = validSpans.first(where: {
+                        rowIdx >= $0.startRow && rowIdx < ($0.startRow + $0.rowSpan)
+                            && colIdx >= $0.startCol && colIdx < ($0.startCol + $0.colSpan)
+                    }) {
+                        if colIdx > span.startCol {
+                            colIdx += 1
+                            continue
+                        }
+                        let gridSpanXml = span.colSpan > 1 ? "<w:gridSpan w:val=\"\(span.colSpan)\"/>" : ""
+                        let tcWidth = colW * span.colSpan
+                        if rowIdx == span.startRow {
+                            let vMergeXml = span.rowSpan > 1 ? "<w:vMerge w:val=\"restart\"/>" : ""
+                            let cell = padded[colIdx]
+                            bodyXml += """
+                            <w:tc>
+                              <w:tcPr><w:tcW w:w="\(tcWidth)" w:type="dxa"/>\(gridSpanXml)\(vMergeXml)\(shd)<w:vAlign w:val="center"/></w:tcPr>
+                              <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr>\(fontDecl)\(bold)<w:color w:val="0F172A"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
+                            </w:tc>
+                            """
+                        } else {
+                            bodyXml += """
+                            <w:tc>
+                              <w:tcPr><w:tcW w:w="\(tcWidth)" w:type="dxa"/>\(gridSpanXml)<w:vMerge/>\(shd)<w:vAlign w:val="center"/></w:tcPr>
+                              <w:p/>
+                            </w:tc>
+                            """
+                        }
+                        colIdx += span.colSpan
+                    } else {
+                        let cell = padded[colIdx]
+                        bodyXml += """
+                        <w:tc>
+                          <w:tcPr><w:tcW w:w="\(colW)" w:type="dxa"/>\(shd)<w:vAlign w:val="center"/></w:tcPr>
+                          <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr>\(fontDecl)\(bold)<w:color w:val="0F172A"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr><w:t xml:space="preserve">\(escapeXml(cell))</w:t></w:r></w:p>
+                        </w:tc>
+                        """
+                        colIdx += 1
+                    }
                 }
                 bodyXml += "</w:tr>"
             }
@@ -2596,14 +2835,17 @@ public enum OfficeOpenXmlExporter {
             bodyXml = "<w:p><w:r><w:t></w:t></w:r></w:p>"
         }
 
+        let clampedColumns = max(1, min(4, columnCount))
+        let colsSectXml = clampedColumns >= 2 ? "\n      <w:cols w:num=\"\(clampedColumns)\" w:space=\"720\"/>" : ""
+
         let documentXml = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
           <w:body>
             \(bodyXml)
             <w:sectPr>
               <w:pgSz w:w="11906" w:h="16838"/>
-              <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/>
+              <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/>\(colsSectXml)
             </w:sectPr>
           </w:body>
         </w:document>
@@ -2741,13 +2983,25 @@ public enum OfficeOpenXmlExporter {
         }
         sstXml += "</sst>"
 
+        let validSpans = sanitizeTableMergedSpans(table.mergedSpans, rowCount: rows.count, colCount: colCount)
+        var mergeCellsXml = ""
+        if !validSpans.isEmpty {
+            mergeCellsXml = "\n  <mergeCells count=\"\(validSpans.count)\">"
+            for sp in validSpans {
+                let startRef = "\(excelColumnName(sp.startCol))\(sp.startRow + 1)"
+                let endRef = "\(excelColumnName(sp.startCol + sp.colSpan - 1))\(sp.startRow + sp.rowSpan)"
+                mergeCellsXml += "<mergeCell ref=\"\(startRef):\(endRef)\"/>"
+            }
+            mergeCellsXml += "</mergeCells>"
+        }
+
         let sheetXml = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
         <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           \(colsXml)
           <sheetData>
             \(sheetRowsXml)
-          </sheetData>
+          </sheetData>\(mergeCellsXml)
         </worksheet>
         """
 
@@ -3146,6 +3400,42 @@ public enum OfficeOpenXmlExporter {
         }
 
         return MinimalZipWriter.buildArchive(entries: entries)
+    }
+
+    public static func sanitizeTableMergedSpans(
+        _ rawSpans: [TableMergedSpan],
+        rowCount: Int,
+        colCount: Int
+    ) -> [TableMergedSpan] {
+        guard rowCount > 0, colCount > 0, !rawSpans.isEmpty else { return [] }
+        var occupied = Array(repeating: Array(repeating: false, count: colCount), count: rowCount)
+        var valid: [TableMergedSpan] = []
+        for sp in rawSpans {
+            guard sp.startRow >= 0, sp.startCol >= 0,
+                  sp.startRow < rowCount, sp.startCol < colCount else { continue }
+            let rSpan = min(sp.rowSpan, rowCount - sp.startRow)
+            let cSpan = min(sp.colSpan, colCount - sp.startCol)
+            guard rSpan > 1 || cSpan > 1 else { continue }
+            var overlap = false
+            for r in sp.startRow..<(sp.startRow + rSpan) {
+                for c in sp.startCol..<(sp.startCol + cSpan) {
+                    if occupied[r][c] {
+                        overlap = true
+                        break
+                    }
+                }
+                if overlap { break }
+            }
+            if !overlap {
+                for r in sp.startRow..<(sp.startRow + rSpan) {
+                    for c in sp.startCol..<(sp.startCol + cSpan) {
+                        occupied[r][c] = true
+                    }
+                }
+                valid.append(TableMergedSpan(startRow: sp.startRow, startCol: sp.startCol, rowSpan: rSpan, colSpan: cSpan))
+            }
+        }
+        return valid
     }
 
     public static func excelColumnName(_ zeroBasedIndex: Int) -> String {

@@ -71,7 +71,8 @@ data class OcrLineBox(
 
 data class RecognizedTable(
     val rows: List<List<String>>,
-    val columnCount: Int
+    val columnCount: Int,
+    val mergedRegions: List<TableMergedRegion> = emptyList()
 )
 
 data class StructuredDocField(
@@ -86,7 +87,9 @@ data class OcrStructuredResult(
     val lines: List<OcrLineBox>,
     val table: RecognizedTable?,
     val extractedFields: List<StructuredDocField>,
-    val charCount: Int
+    val charCount: Int,
+    val formulas: List<RecognizedFormula> = emptyList(),
+    val columnLayoutCount: Int = 1
 )
 
 data class ScannedPageItem(
@@ -1214,7 +1217,75 @@ object DocScannerAlgorithms {
         """^(?:第[一二三四五六七八九十百千0-9]+[章节条条款项篇]|(?:\d+|[一二三四五六七八九十]+)[.、)）]\s*|[-•·*]\s+|【|#+ )"""
     )
 
+    /**
+     * Detects 2-column academic/newspaper layout where body lines partition cleanly into
+     * Left and Right prose columns separated by a central vertical whitespace gutter.
+     */
+    fun detectTwoColumnLayout(lines: List<OcrLineBox>): Boolean {
+        val valid = lines.filter { it.text.trim().length >= 4 && it.right > it.left }
+        if (valid.size < 6) return false
+        val minL = valid.minOf { it.left }
+        val maxR = valid.maxOf { it.right }
+        val pageSpan = maxR - minL
+        if (pageSpan < 120f) return false
+
+        // Search central gutter split X in 42%..58% of page width
+        for (pct in 42..58 step 2) {
+            val splitX = minL + pageSpan * (pct / 100f)
+            val leftCol = valid.filter { it.right <= splitX + pageSpan * 0.02f }
+            val rightCol = valid.filter { it.left >= splitX - pageSpan * 0.02f }
+            val spanning = valid.filter { it.left < splitX - pageSpan * 0.04f && it.right > splitX + pageSpan * 0.04f }
+
+            val wideLeft = leftCol.count { (it.right - it.left) >= pageSpan * 0.25f }
+            val wideRight = rightCol.count { (it.right - it.left) >= pageSpan * 0.25f }
+            // Allow at most 2 full-width title/header boxes at top while body is strictly 2-column prose
+            if (wideLeft >= 3 && wideRight >= 3 && spanning.size <= max(2, valid.size / 7)) {
+                val minTopBody = min(
+                    leftCol.minOfOrNull { it.top } ?: Float.MAX_VALUE,
+                    rightCol.minOfOrNull { it.top } ?: Float.MAX_VALUE
+                )
+                val maxBotBody = max(
+                    leftCol.maxOfOrNull { it.bottom } ?: 0f,
+                    rightCol.maxOfOrNull { it.bottom } ?: 0f
+                )
+                val overlapV = min(
+                    leftCol.maxOf { it.bottom },
+                    rightCol.maxOf { it.bottom }
+                ) - max(
+                    leftCol.minOf { it.top },
+                    rightCol.minOf { it.top }
+                )
+                if (overlapV > (maxBotBody - minTopBody) * 0.45f) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     fun reconstructParagraphs(lines: List<OcrLineBox>): String {
+        if (lines.isEmpty()) return ""
+        if (detectTwoColumnLayout(lines)) {
+            val valid = lines.filter { it.text.isNotBlank() }
+            val minL = valid.minOf { it.left }
+            val maxR = valid.maxOf { it.right }
+            val pageSpan = max(1f, maxR - minL)
+            val midX = minL + pageSpan * 0.5f
+            val topSpanning = valid.filter { it.left < midX - pageSpan * 0.08f && it.right > midX + pageSpan * 0.08f }
+                .sortedBy { it.top }
+            val leftCol = valid.filter { it !in topSpanning && (it.left + it.right) * 0.5f < midX }
+            val rightCol = valid.filter { it !in topSpanning && (it.left + it.right) * 0.5f >= midX }
+            val parts = listOfNotNull(
+                reconstructSingleColumnParagraphs(topSpanning).takeIf { it.isNotBlank() },
+                reconstructSingleColumnParagraphs(leftCol).takeIf { it.isNotBlank() },
+                reconstructSingleColumnParagraphs(rightCol).takeIf { it.isNotBlank() }
+            )
+            if (parts.isNotEmpty()) return parts.joinToString("\n")
+        }
+        return reconstructSingleColumnParagraphs(lines)
+    }
+
+    private fun reconstructSingleColumnParagraphs(lines: List<OcrLineBox>): String {
         val rows = clusterVisualRows(lines)
         if (rows.isEmpty()) return ""
 
@@ -1381,7 +1452,16 @@ object DocScannerAlgorithms {
     }
 
     fun reconstructTableFromBoxes(lines: List<OcrLineBox>): RecognizedTable? {
-        val rows = clusterVisualRows(lines)
+        val valid = lines.filter { it.text.isNotBlank() }
+        if (valid.size < 3) return null
+
+        // Separate normal-height cells from tall multi-row vertically merged cells before row clustering
+        val heights = valid.map { max(6f, it.bottom - it.top) }.sorted()
+        val medianH = heights[heights.size / 2].coerceAtLeast(10f)
+        val tallBoxes = valid.filter { (it.bottom - it.top) > medianH * 1.75f }
+        val baseBoxes = valid.filter { (it.bottom - it.top) <= medianH * 1.75f }.ifEmpty { valid }
+
+        val rows = clusterVisualRows(baseBoxes)
         if (rows.size < 2) return null
 
         // Split any single-box rows that contain explicit tab or multi-space columns
@@ -1410,14 +1490,22 @@ object DocScannerAlgorithms {
         val colSnapTol = max(14f, avgH * 0.9f)
         val buckets = mutableListOf<ColumnBucket>()
 
-        // Establish column grid starting from the rows with the most cells
-        val rowIndicesByDensity = expandedRows.indices.sortedByDescending { expandedRows[it].size }
-        val rowAssignments = Array(expandedRows.size) { mutableListOf<Pair<ColumnBucket, String>>() }
-
-        for (rIdx in rowIndicesByDensity) {
+        // Step 1: Establish column buckets ONLY from multi-column rows first so spanning banner headers don't merge columns!
+        val denseRows = expandedRows.indices.filter { expandedRows[it].size >= 2 }
+            .sortedByDescending { expandedRows[it].size }
+        for (rIdx in denseRows) {
             val cells = expandedRows[rIdx]
             val usedBuckets = mutableSetOf<ColumnBucket>()
             for (cell in cells) {
+                // Skip obvious wide multi-column header cells when seeding initial column widths
+                if (buckets.size >= 2) {
+                    val coveredExisting = buckets.count { b ->
+                        val bSpan = max(1f, b.maxRight - b.minLeft)
+                        val ov = min(cell.right, b.maxRight) - max(cell.left, b.minLeft)
+                        ov >= bSpan * 0.45f || (cell.left <= b.center && cell.right >= b.center)
+                    }
+                    if (coveredExisting >= 2) continue
+                }
                 val cx = (cell.left + cell.right) * 0.5f
                 var bestBucket: ColumnBucket? = null
                 var bestDist = Float.MAX_VALUE
@@ -1445,26 +1533,121 @@ object DocScannerAlgorithms {
                     ColumnBucket(cell.left, cell.right, cx, 1).also { buckets.add(it) }
                 }
                 usedBuckets.add(chosen)
-                rowAssignments[rIdx].add(chosen to cell.text.trim())
+            }
+        }
+
+        // Also check if tall vertically-merged boxes define an additional leftmost/middle column bucket
+        for (tall in tallBoxes) {
+            val cx = (tall.left + tall.right) * 0.5f
+            val matchesAny = buckets.any { b ->
+                val ov = min(tall.right, b.maxRight) - max(tall.left, b.minLeft)
+                ov > 0f || abs(cx - b.center) <= colSnapTol
+            }
+            if (!matchesAny) {
+                buckets.add(ColumnBucket(tall.left, tall.right, cx, 1))
             }
         }
 
         if (buckets.size < 2) return null
         val orderedBuckets = buckets.sortedBy { it.center }
-        val bucketIndex = orderedBuckets.withIndex().associate { (i, b) -> b to i }
         val colCount = orderedBuckets.size
 
-        val grid = expandedRows.indices.map { rIdx ->
-            val arr = Array(colCount) { "" }
-            for ((bucket, txt) in rowAssignments[rIdx]) {
-                val c = bucketIndex[bucket] ?: continue
-                arr[c] = if (arr[c].isEmpty()) txt else "${arr[c]} $txt"
+        fun resolveBucketSpan(box: OcrLineBox): IntRange {
+            val covered = orderedBuckets.indices.filter { c ->
+                val b = orderedBuckets[c]
+                val bSpan = max(1f, b.maxRight - b.minLeft)
+                val ov = min(box.right, b.maxRight) - max(box.left, b.minLeft)
+                ov >= bSpan * 0.42f || (box.left <= b.center - 2f && box.right >= b.center + 2f)
             }
-            arr.toList()
-        }.filter { row -> row.any { it.isNotBlank() } }
+            if (covered.size >= 2) {
+                return covered.first()..covered.last()
+            }
+            val cx = (box.left + box.right) * 0.5f
+            val nearest = orderedBuckets.indices.minByOrNull { c ->
+                val b = orderedBuckets[c]
+                val ov = min(box.right, b.maxRight) - max(box.left, b.minLeft)
+                if (ov > 0f) -ov else min(abs(box.left - b.minLeft), abs(cx - b.center))
+            } ?: 0
+            return nearest..nearest
+        }
 
-        if (grid.size < 2 || colCount < 2) return null
-        return RecognizedTable(rows = grid, columnCount = colCount)
+        val rawGrid = Array(expandedRows.size) { Array(colCount) { "" } }
+        val rawMerges = mutableListOf<TableMergedRegion>()
+        val occupied = Array(expandedRows.size) { BooleanArray(colCount) }
+
+        // Place normal row cells & detect horizontal colSpan
+        for (rIdx in expandedRows.indices) {
+            for (cell in expandedRows[rIdx]) {
+                val colRange = resolveBucketSpan(cell)
+                val cStart = colRange.first
+                val cSpan = colRange.last - colRange.first + 1
+                val txt = cell.text.trim()
+                rawGrid[rIdx][cStart] = if (rawGrid[rIdx][cStart].isEmpty()) txt else "${rawGrid[rIdx][cStart]} $txt"
+                if (cSpan > 1 && (cStart..colRange.last).none { occupied[rIdx][it] }) {
+                    rawMerges.add(TableMergedRegion(rIdx, cStart, rowSpan = 1, colSpan = cSpan))
+                    for (cc in colRange) occupied[rIdx][cc] = true
+                }
+            }
+        }
+
+        // Place tall vertically-merged cells (rowSpan >= 2)
+        for (tall in tallBoxes) {
+            val coveredRows = rows.indices.filter { rIdx ->
+                val r = rows[rIdx]
+                val ov = min(tall.bottom, r.maxBottom) - max(tall.top, r.minTop)
+                ov >= r.avgH * 0.35f || (tall.top <= r.avgY && tall.bottom >= r.avgY)
+            }
+            if (coveredRows.isNotEmpty()) {
+                val rStart = coveredRows.first()
+                val rSpan = coveredRows.last() - rStart + 1
+                val colRange = resolveBucketSpan(tall)
+                val cStart = colRange.first
+                val cSpan = colRange.last - cStart + 1
+                val txt = tall.text.trim()
+                if (rawGrid[rStart][cStart].isEmpty()) {
+                    rawGrid[rStart][cStart] = txt
+                }
+                if (rSpan > 1 || cSpan > 1) {
+                    val canMerge = (rStart until rStart + rSpan).all { rr ->
+                        (cStart until cStart + cSpan).all { cc ->
+                            !occupied[rr][cc] && (rr == rStart && cc == cStart || rawGrid[rr][cc].isEmpty())
+                        }
+                    }
+                    if (canMerge) {
+                        rawMerges.add(TableMergedRegion(rStart, cStart, rowSpan = rSpan, colSpan = cSpan))
+                        for (rr in rStart until rStart + rSpan) {
+                            for (cc in cStart until cStart + cSpan) occupied[rr][cc] = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keep non-empty rows (or rows covered by a vertical merge) and remap row indices
+        val rowKeepMap = IntArray(rawGrid.size) { -1 }
+        val finalRows = mutableListOf<List<String>>()
+        for (rIdx in rawGrid.indices) {
+            val coveredByVerticalMerge = rawMerges.any { m -> rIdx in m.startRow until m.endRowExclusive }
+            if (rawGrid[rIdx].any { it.isNotBlank() } || coveredByVerticalMerge) {
+                rowKeepMap[rIdx] = finalRows.size
+                finalRows.add(rawGrid[rIdx].toList())
+            }
+        }
+
+        if (finalRows.size < 2 || colCount < 2) return null
+
+        val remappedMerges = rawMerges.mapNotNull { m ->
+            val newStart = rowKeepMap.getOrNull(m.startRow) ?: -1
+            if (newStart < 0) return@mapNotNull null
+            var newSpan = 0
+            for (rr in m.startRow until m.endRowExclusive.coerceAtMost(rawGrid.size)) {
+                if (rowKeepMap[rr] >= 0) newSpan++
+            }
+            val reg = TableMergedRegion(newStart, m.startCol, max(1, newSpan), m.colSpan)
+            if (reg.isMultiCell) reg else null
+        }
+
+        return RecognizedTable(rows = finalRows, columnCount = colCount, mergedRegions = remappedMerges)
     }
 
     private val ID_CARD_WEIGHTS = intArrayOf(7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
@@ -1707,6 +1890,73 @@ object DocScannerAlgorithms {
         }
         return if (stack.isEmpty()) "/" else "/" + stack.joinToString("/")
     }
+
+    // ------------------------------------------------------------------------
+    // 6. Book Scan, Formula Recognition, Seal Rasterizer & Vertical Pro Tools
+    // ------------------------------------------------------------------------
+    fun splitBookSpreadRgba(rgba: ByteArray, width: Int, height: Int): BookSpreadSplitResult =
+        BookScanEngine.splitBookSpreadRgba(rgba, width, height)
+
+    fun decurveBookPageRgba(rgba: ByteArray, width: Int, height: Int, isLeftPage: Boolean = true): ByteArray =
+        BookScanEngine.decurveBookPageRgba(rgba, width, height, isLeftPage)
+
+    fun eraseEdgeFingersRgba(rgba: ByteArray, width: Int, height: Int): ByteArray =
+        BookScanEngine.eraseEdgeFingersRgba(rgba, width, height)
+
+    fun recognizeFormulasFromBoxes(lines: List<OcrLineBox>): List<RecognizedFormula> =
+        MathChemFormulaEngine.recognizeFormulasFromBoxes(lines)
+
+    fun parseFormulaExpression(rawExpression: String, bounds: OcrLineBox? = null): RecognizedFormula =
+        MathChemFormulaEngine.parseFormulaExpression(rawExpression, bounds)
+
+    fun rasterizeOfficialSealRgba(
+        config: OfficialSealConfig,
+        width: Int = 240,
+        height: Int = if (config.shape == OfficialSealShape.OVAL) 168 else 240
+    ): ByteArray = PdfVisualEditorEngine.rasterizeOfficialSealRgba(config, width, height)
+
+    fun parseElectronicInvoice(text: String, sourceName: String = "电子发票"): ElectronicInvoiceRecord =
+        VerticalProToolsEngine.parseElectronicInvoice(text, sourceName)
+
+    fun auditInvoiceBatch(invoices: List<ElectronicInvoiceRecord>): InvoiceAuditSummary =
+        VerticalProToolsEngine.auditInvoiceBatch(invoices)
+
+    fun computeContractAntiTamperDiff(
+        originalText: String,
+        revisedText: String,
+        originalTitle: String = "原版合同",
+        revisedTitle: String = "比对版合同"
+    ): ContractDiffReport = VerticalProToolsEngine.computeContractAntiTamperDiff(
+        originalText, revisedText, originalTitle, revisedTitle
+    )
+
+    fun renderContractDiffHtml(report: ContractDiffReport): String =
+        VerticalProToolsEngine.renderContractDiffHtml(report)
+
+    fun detectObjectsForCountingRgba(
+        rgba: ByteArray,
+        width: Int,
+        height: Int,
+        preset: ObjectCountPreset = ObjectCountPreset.STEEL_PIPE,
+        sensitivity: Float = 0.55f
+    ): List<DetectedObjectMarker> =
+        VerticalProToolsEngine.detectObjectsForCountingRgba(rgba, width, height, preset, sensitivity)
+
+    fun toggleOrAddObjectMarker(
+        existing: List<DetectedObjectMarker>,
+        tapXNorm: Float,
+        tapYNorm: Float,
+        defaultRadiusNorm: Float = 0.030f
+    ): List<DetectedObjectMarker> =
+        VerticalProToolsEngine.toggleOrAddObjectMarker(existing, tapXNorm, tapYNorm, defaultRadiusNorm)
+
+    fun extractBusinessCardProfile(
+        text: String,
+        lines: List<OcrLineBox> = emptyList()
+    ): BusinessCardProfile = VerticalProToolsEngine.extractBusinessCardProfile(text, lines)
+
+    fun buildVCard30(profile: BusinessCardProfile): String =
+        VerticalProToolsEngine.buildVCard30(profile)
 }
 
 // ============================================================================
@@ -1760,7 +2010,9 @@ object OfficeOpenXmlExporter {
         paragraphs: List<String>,
         tables: List<RecognizedTable> = emptyList(),
         embeddedPageJpegs: List<Triple<ByteArray, Int, Int>> = emptyList(),
-        includeImages: Boolean = true
+        includeImages: Boolean = true,
+        formulas: List<RecognizedFormula> = emptyList(),
+        twoColumnLayout: Boolean = false
     ): ByteArray {
         val validImages = if (includeImages) embeddedPageJpegs.filter { it.first.isNotEmpty() } else emptyList()
 
@@ -1811,6 +2063,7 @@ object OfficeOpenXmlExporter {
             appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
             appendLine(
                 """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" """ +
+                    """xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" """ +
                     """xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" """ +
                     """xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" """ +
                     """xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" """ +
@@ -1828,6 +2081,7 @@ object OfficeOpenXmlExporter {
 
             for (para in paragraphs) {
                 val trimmed = para.trim()
+                val isBlockLatex = trimmed.length >= 5 && trimmed.startsWith("$$") && trimmed.endsWith("$$")
                 val headingLevel = when {
                     trimmed.startsWith("### ") -> 3
                     trimmed.startsWith("## ") -> 2
@@ -1835,7 +2089,13 @@ object OfficeOpenXmlExporter {
                     else -> 0
                 }
                 val isPageMarker = trimmed.startsWith("--- ") && trimmed.endsWith(" ---")
-                if (headingLevel > 0) {
+                if (isBlockLatex) {
+                    val parsedF = MathChemFormulaEngine.parseFormulaExpression(trimmed)
+                    appendLine("    <w:p>")
+                    appendLine("""      <w:pPr><w:spacing w:before="80" w:after="120"/></w:pPr>""")
+                    appendLine("      ${parsedF.ommlXml}")
+                    appendLine("    </w:p>")
+                } else if (headingLevel > 0) {
                     val headingText = trimmed.substring(headingLevel + 1).trim()
                     val halfPts = when (headingLevel) {
                         1 -> 32
@@ -1863,10 +2123,30 @@ object OfficeOpenXmlExporter {
                 }
             }
 
+            if (formulas.isNotEmpty()) {
+                for (f in formulas) {
+                    if (f.ommlXml.isBlank()) continue
+                    appendLine("    <w:p>")
+                    appendLine("""      <w:pPr><w:spacing w:before="80" w:after="120"/></w:pPr>""")
+                    appendLine("      ${f.ommlXml}")
+                    appendLine("    </w:p>")
+                }
+            }
+
             for (tbl in tables) {
                 if (tbl.rows.isEmpty()) continue
                 val cols = max(tbl.columnCount, tbl.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+                val rowCount = tbl.rows.size
                 val cellWidthDxa = (9638 / cols).coerceAtLeast(400)
+
+                val validMerges = tbl.mergedRegions.filter { m ->
+                    m.isMultiCell &&
+                        m.startRow in 0 until rowCount &&
+                        m.startCol in 0 until cols &&
+                        m.endRowExclusive <= rowCount &&
+                        m.endColExclusive <= cols
+                }
+
                 appendLine("    <w:tbl>")
                 appendLine(
                     """      <w:tblPr>""" +
@@ -1897,18 +2177,46 @@ object OfficeOpenXmlExporter {
                     if (rIdx == 0) {
                         appendLine("        <w:trPr><w:tblHeader/></w:trPr>")
                     }
-                    for (c in 0 until cols) {
-                        val cellText = row.getOrNull(c).orEmpty()
+                    var c = 0
+                    while (c < cols) {
+                        val merge = validMerges.firstOrNull { m ->
+                            rIdx in m.startRow until m.endRowExclusive &&
+                                c in m.startCol until m.endColExclusive
+                        }
+                        if (merge != null && c > merge.startCol) {
+                            c++
+                            continue
+                        }
+                        val cSpan = merge?.colSpan ?: 1
+                        val isVMergeRestart = merge != null && merge.rowSpan > 1 && rIdx == merge.startRow
+                        val isVMergeContinue = merge != null && merge.rowSpan > 1 && rIdx > merge.startRow
+                        val tcWidth = cellWidthDxa * cSpan
+                        val gridSpanXml = if (cSpan > 1) """<w:gridSpan w:val="$cSpan"/>""" else ""
+                        val vMergeXml = when {
+                            isVMergeRestart -> """<w:vMerge w:val="restart"/>"""
+                            isVMergeContinue -> """<w:vMerge/>"""
+                            else -> ""
+                        }
+                        val cellText = if (isVMergeContinue) "" else row.getOrNull(c).orEmpty()
                         appendLine("        <w:tc>")
                         if (rIdx == 0) {
-                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr>""")
-                            appendLine("""          <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="0F172A"/></w:rPr><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            appendLine("""          <w:tcPr><w:tcW w:w="$tcWidth" w:type="dxa"/>$gridSpanXml$vMergeXml<w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr>""")
+                            if (isVMergeContinue) {
+                                appendLine("          <w:p/>")
+                            } else {
+                                appendLine("""          <w:p><w:pPr><w:spacing w:before="40" w:after="40"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="0F172A"/></w:rPr><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            }
                         } else {
                             val altFill = if (rIdx % 2 == 0) """<w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/>""" else ""
-                            appendLine("""          <w:tcPr><w:tcW w:w="$cellWidthDxa" w:type="dxa"/>$altFill</w:tcPr>""")
-                            appendLine("""          <w:p><w:pPr><w:spacing w:before="30" w:after="30"/></w:pPr><w:r><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            appendLine("""          <w:tcPr><w:tcW w:w="$tcWidth" w:type="dxa"/>$gridSpanXml$vMergeXml$altFill</w:tcPr>""")
+                            if (isVMergeContinue) {
+                                appendLine("          <w:p/>")
+                            } else {
+                                appendLine("""          <w:p><w:pPr><w:spacing w:before="30" w:after="30"/></w:pPr><w:r><w:t xml:space="preserve">${escapeXml(cellText)}</w:t></w:r></w:p>""")
+                            }
                         }
                         appendLine("        </w:tc>")
+                        c += cSpan
                     }
                     appendLine("      </w:tr>")
                 }
@@ -1941,7 +2249,8 @@ object OfficeOpenXmlExporter {
                 )
             }
 
-            appendLine("""    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>""")
+            val colsXml = if (twoColumnLayout) """<w:cols w:num="2" w:space="425"/>""" else ""
+            appendLine("""    <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="708" w:footer="708" w:gutter="0"/>$colsXml</w:sectPr>""")
             appendLine("  </w:body>")
             append("</w:document>")
         }
@@ -2035,6 +2344,26 @@ object OfficeOpenXmlExporter {
             append("  </cols>")
         }
 
+        val validExcelMerges = table.mergedRegions.filter { m ->
+            m.isMultiCell &&
+                m.startRow in 0 until rows.size &&
+                m.startCol in 0 until cols &&
+                m.endRowExclusive <= rows.size &&
+                m.endColExclusive <= cols
+        }
+        val mergeCellsXml = if (validExcelMerges.isEmpty()) {
+            ""
+        } else {
+            buildString {
+                appendLine("""  <mergeCells count="${validExcelMerges.size}">""")
+                for (m in validExcelMerges) {
+                    val ref = "${excelColumnName(m.startCol)}${m.startRow + 1}:${excelColumnName(m.endColExclusive - 1)}${m.endRowExclusive}"
+                    appendLine("""    <mergeCell ref="$ref"/>""")
+                }
+                append("  </mergeCells>\n")
+            }
+        }
+
         val worksheetXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <dimension ref="$dimensionRef"/>
@@ -2043,7 +2372,7 @@ object OfficeOpenXmlExporter {
 $colsXml
   <sheetData>
 $sheetDataXml  </sheetData>
-</worksheet>"""
+$mergeCellsXml</worksheet>"""
 
         val sharedStringsXml = buildString(2048) {
             appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
@@ -2120,6 +2449,155 @@ $sheetDataXml  </sheetData>
             putUtf8Entry(zos, "xl/styles.xml", stylesXml)
             putUtf8Entry(zos, "xl/sharedStrings.xml", sharedStringsXml)
             putUtf8Entry(zos, "xl/worksheets/sheet1.xml", worksheetXml)
+        }
+        return baos.toByteArray()
+    }
+
+    /**
+     * Exports a formatted Financial Reimbursement Summary Excel (.xlsx) with merged title banner,
+     * per-invoice tax-math verification, duplicate invoice warnings, and deduplicated totals row.
+     */
+    fun buildInvoiceReimbursementXlsx(
+        audit: InvoiceAuditSummary,
+        sheetTitle: String = "财务报销汇总表"
+    ): ByteArray {
+        val rows = mutableListOf<List<String>>()
+        val colCount = 12
+        rows.add(listOf("财务报销电子发票智能核验汇总表") + List(colCount - 1) { "" })
+        rows.add(
+            listOf(
+                "序号", "核验结论", "发票号码", "发票代码", "开票日期",
+                "销售方名称", "报销项目摘要", "不含税金额", "税额", "价税合计",
+                "税额勾稽", "重复报销预警"
+            )
+        )
+        audit.records.forEachIndexed { idx, rec ->
+            val status = when {
+                rec.isDuplicate -> "重复预警"
+                !rec.taxMathValid -> "税额异常"
+                else -> "核验通过"
+            }
+            rows.add(
+                listOf(
+                    (idx + 1).toString(),
+                    status,
+                    rec.invoiceNumber.ifBlank { "待补录" },
+                    rec.invoiceCode,
+                    rec.issueDate,
+                    rec.sellerName,
+                    rec.itemSummary,
+                    String.format(Locale.ROOT, "%.2f", rec.amountExclTax),
+                    String.format(Locale.ROOT, "%.2f", rec.taxAmount),
+                    String.format(Locale.ROOT, "%.2f", rec.totalWithTax),
+                    if (rec.taxMathValid) "金额+税额=价税合计" else "勾稽不符",
+                    if (rec.isDuplicate) "发现重复发票号" else "正常"
+                )
+            )
+        }
+        rows.add(
+            listOf(
+                "合计",
+                "有效 ${audit.validCount} 张",
+                "共 ${audit.records.size} 张",
+                "",
+                "",
+                "",
+                "已自动剔除重复发票金额",
+                String.format(Locale.ROOT, "%.2f", audit.totalAmountExclTax),
+                String.format(Locale.ROOT, "%.2f", audit.totalTaxAmount),
+                String.format(Locale.ROOT, "%.2f", audit.totalAmountWithTax),
+                if (audit.mathMismatchCount == 0) "全部通过" else "${audit.mathMismatchCount} 张异常",
+                if (audit.duplicateCount == 0) "0 重复" else "${audit.duplicateCount} 张重复"
+            )
+        )
+        val merges = listOf(TableMergedRegion(startRow = 0, startCol = 0, rowSpan = 1, colSpan = colCount))
+        return buildXlsx(sheetTitle, RecognizedTable(rows = rows, columnCount = colCount, mergedRegions = merges))
+    }
+
+    /**
+     * Exports a formatted side-by-side Contract Anti-Tamper Diff Word (.docx) report
+     * with Red (removed), Green (added), and Amber (modified) clause highlighting.
+     */
+    fun buildContractDiffDocx(report: ContractDiffReport): ByteArray {
+        val contentTypesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+</Types>"""
+        val rootRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+        val docRelsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>"""
+        val stylesXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr></w:rPrDefault></w:docDefaults>
+</w:styles>"""
+
+        fun appendSegRuns(sb: StringBuilder, segs: List<ContractDiffSegment>) {
+            if (segs.isEmpty()) {
+                sb.append("""<w:r><w:rPr><w:color w:val="94A3B8"/></w:rPr><w:t>（无）</w:t></w:r>""")
+                return
+            }
+            for (seg in segs) {
+                val rPr = when (seg.kind) {
+                    ContractDiffKind.REMOVED -> """<w:rPr><w:b/><w:strike/><w:color w:val="B91C1C"/><w:shd w:val="clear" w:color="auto" w:fill="FEE2E2"/></w:rPr>"""
+                    ContractDiffKind.ADDED -> """<w:rPr><w:b/><w:color w:val="15803D"/><w:shd w:val="clear" w:color="auto" w:fill="DCFCE7"/></w:rPr>"""
+                    ContractDiffKind.MODIFIED -> """<w:rPr><w:b/><w:color w:val="B45309"/><w:shd w:val="clear" w:color="auto" w:fill="FEF3C7"/></w:rPr>"""
+                    ContractDiffKind.UNCHANGED -> ""
+                }
+                sb.append("""<w:r>$rPr<w:t xml:space="preserve">${escapeXml(seg.text)}</w:t></w:r>""")
+            }
+        }
+
+        val docXml = buildString(8192) {
+            appendLine("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            appendLine("""<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>""")
+            appendLine("""  <w:p><w:r><w:rPr><w:b/><w:sz w:val="34"/><w:szCs w:val="34"/></w:rPr><w:t>合同防篡改逐字比对报告</w:t></w:r></w:p>""")
+            val summary = "基准版：${report.originalTitle} | 比对版：${report.revisedTitle} | 一致性：${report.similarityPct}% | 修改段落：${report.modifiedClauseCount} | 删除 -${report.removedCharCount} 字 | 新增 +${report.addedCharCount} 字"
+            appendLine("""  <w:p><w:r><w:rPr><w:color w:val="334155"/></w:rPr><w:t xml:space="preserve">${escapeXml(summary)}</w:t></w:r></w:p>""")
+            for (alert in report.highRiskAlerts) {
+                appendLine("""  <w:p><w:r><w:rPr><w:b/><w:color w:val="B45309"/></w:rPr><w:t xml:space="preserve">【高风险预警】${escapeXml(alert)}</w:t></w:r></w:p>""")
+            }
+            appendLine("""  <w:tbl><w:tblPr><w:tblW w:w="9638" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/><w:left w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/><w:right w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/></w:tblBorders></w:tblPr>""")
+            appendLine("""    <w:tblGrid><w:gridCol w:w="838"/><w:gridCol w:w="4400"/><w:gridCol w:w="4400"/></w:tblGrid>""")
+            appendLine("""    <w:tr><w:trPr><w:tblHeader/></w:trPr>""")
+            appendLine("""      <w:tc><w:tcPr><w:tcW w:w="838" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>段落</w:t></w:r></w:p></w:tc>""")
+            appendLine("""      <w:tc><w:tcPr><w:tcW w:w="4400" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(report.originalTitle)}</w:t></w:r></w:p></w:tc>""")
+            appendLine("""      <w:tc><w:tcPr><w:tcW w:w="4400" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(report.revisedTitle)}</w:t></w:r></w:p></w:tc>""")
+            appendLine("""    </w:tr>""")
+            for (row in report.rows) {
+                val rowFill = when (row.kind) {
+                    ContractDiffKind.REMOVED -> "FEF2F2"
+                    ContractDiffKind.ADDED -> "F0FDF4"
+                    ContractDiffKind.MODIFIED -> "FFFBEB"
+                    ContractDiffKind.UNCHANGED -> "FFFFFF"
+                }
+                appendLine("    <w:tr>")
+                appendLine("""      <w:tc><w:tcPr><w:tcW w:w="838" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="$rowFill"/></w:tcPr><w:p><w:r><w:t>#${row.clauseIndex}</w:t></w:r></w:p></w:tc>""")
+                append("""      <w:tc><w:tcPr><w:tcW w:w="4400" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="$rowFill"/></w:tcPr><w:p>""")
+                appendSegRuns(this, row.originalSegments)
+                appendLine("</w:p></w:tc>")
+                append("""      <w:tc><w:tcPr><w:tcW w:w="4400" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="$rowFill"/></w:tcPr><w:p>""")
+                appendSegRuns(this, row.revisedSegments)
+                appendLine("</w:p></w:tc>")
+                appendLine("    </w:tr>")
+            }
+            appendLine("""  </w:tbl><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="850" w:right="850" w:bottom="850" w:left="850"/></w:sectPr></w:body></w:document>""")
+        }
+
+        val baos = ByteArrayOutputStream(8192)
+        ZipOutputStream(baos).use { zos ->
+            putUtf8Entry(zos, "[Content_Types].xml", contentTypesXml)
+            putUtf8Entry(zos, "_rels/.rels", rootRelsXml)
+            putUtf8Entry(zos, "word/_rels/document.xml.rels", docRelsXml)
+            putUtf8Entry(zos, "word/styles.xml", stylesXml)
+            putUtf8Entry(zos, "word/document.xml", docXml)
         }
         return baos.toByteArray()
     }

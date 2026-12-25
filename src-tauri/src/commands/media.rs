@@ -4,16 +4,19 @@ use crate::commands::capture::{
 use crate::commands::pin::create_and_open_pin;
 use crate::state::{ActiveScrollSession, AppState};
 use crate::windows;
+use pinshot_core::stitch::{detect_active_scroll_subviewport, ScrollSubViewport};
 use pinshot_core::{
-    build_default_studio_project, export_srt_captions as core_export_srt_captions,
-    format_export_file_name, generate_auto_zoom_segments,
+    apply_keep_ranges_to_clip_segments, build_default_studio_project,
+    detect_audio_silence_keep_segments, export_srt_captions as core_export_srt_captions,
+    format_export_file_name, generate_auto_zoom_segments, generate_cursor_bezier_auto_zooms,
     parse_srt_captions as core_parse_srt_captions, AudioInputDeviceInfo, AudioLevelPayload,
-    CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, DisplayTargetInfo,
-    FfmpegDetectedCandidate, FfmpegDownloadGuide, FfmpegDownloadProgress, FfmpegPluginStatus,
-    GifRecordingConfig, GifRecordingState, GifRecordingStatus, ImageUploadProvider, ProFeatureKey,
-    RecordableWindowInfo, RecordingConfig, RecordingMarker, RecordingState, RecordingStatus,
-    RecordingTargetKind, RecordingTelemetrySidecar, RecordingWorkflowMode, RectArea,
-    ScrollStitchProgress, StudioCaptionCue, StudioExportFormat, StudioExportRequest,
+    CameraBubbleConfig, CaptureHistoryItem, CaptureHistoryKind, ClickEvent, CursorSample,
+    CursorTrackPoint, DisplayTargetInfo, FfmpegDetectedCandidate, FfmpegDownloadGuide,
+    FfmpegDownloadProgress, FfmpegPluginStatus, GifRecordingConfig, GifRecordingState,
+    GifRecordingStatus, ImageUploadProvider, ProFeatureKey, RecordableWindowInfo, RecordingConfig,
+    RecordingMarker, RecordingState, RecordingStatus, RecordingTargetKind,
+    RecordingTelemetrySidecar, RecordingWorkflowMode, RectArea, ScrollStitchProgress,
+    SilenceAutoCutResult, StudioCaptionCue, StudioExportFormat, StudioExportRequest,
     StudioExportResult, StudioZoomSegment, VideoExportSession, VideoSegmentRequest,
     VideoStudioProject, VideoTranscodeProfile, VideoTrimSpeedRequest, APP_VERSION,
 };
@@ -22,18 +25,133 @@ use pinshot_media::{
     telemetry_sidecar_path,
 };
 use pinshot_platform::desktop_env::{RecordingDndGuard, TempCleanWallpaperGuard};
+use pinshot_platform::input_hud::{
+    read_cursor_track_sidecar, write_cursor_track_sidecar, ActiveCursorTrajectoryRecorder,
+    AudioLevelSamplerFn, CursorTrackSidecar,
+};
 use pinshot_platform::{
     copy_file_to_dir, copy_rgba_to_clipboard, copy_text_to_clipboard, decode_image_file,
-    encode_rgba_png_fast, get_cursor_position_physical, list_displays,
+    encode_rgba_png_fast, get_cursor_position_physical, get_window_bounds_by_id, list_displays,
     list_recordable_windows as platform_list_windows, now_epoch_ms, select_display_for_cursor,
 };
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
+
+static CURSOR_TRACK_RECORDER: OnceLock<Mutex<Option<ActiveCursorTrajectoryRecorder>>> =
+    OnceLock::new();
+
+fn cursor_track_recorder_slot() -> &'static Mutex<Option<ActiveCursorTrajectoryRecorder>> {
+    CURSOR_TRACK_RECORDER.get_or_init(|| Mutex::new(None))
+}
+
+fn start_cursor_trajectory_session(
+    app: &AppHandle,
+    cfg: &RecordingConfig,
+    target_display: Option<&DisplayTargetInfo>,
+) {
+    let disp_rect = target_display
+        .map(|d| (d.x, d.y, d.width_px.max(16), d.height_px.max(16)))
+        .unwrap_or((0, 0, cfg.video_width.max(320), cfg.video_height.max(240)));
+
+    let origin_rect = if cfg.target_kind == RecordingTargetKind::Window {
+        cfg.target_window_id
+            .and_then(get_window_bounds_by_id)
+            .unwrap_or(disp_rect)
+    } else if cfg.is_region && cfg.region.width >= 32 && cfg.region.height >= 32 {
+        (
+            disp_rect.0.saturating_add(cfg.region.x),
+            disp_rect.1.saturating_add(cfg.region.y),
+            cfg.region.width,
+            cfg.region.height,
+        )
+    } else {
+        disp_rect
+    };
+
+    let target_wid = if cfg.target_kind == RecordingTargetKind::Window {
+        cfg.target_window_id
+    } else {
+        None
+    };
+
+    let app_audio = app.clone();
+    let sampler: AudioLevelSamplerFn = Arc::new(move || {
+        let st = app_audio.try_state::<AppState>()?;
+        let guard = st.video_recorder.lock().ok()?;
+        let rec = guard.as_ref()?;
+        if !rec.is_recording_active() || rec.is_paused() {
+            return None;
+        }
+        let (mic, sys) = rec.get_audio_levels();
+        let eff_mic = if rec.is_mic_muted() { 0.0 } else { mic };
+        Some(eff_mic.max(sys).clamp(0.0, 1.0))
+    });
+
+    let next_rec = ActiveCursorTrajectoryRecorder::start(origin_rect, target_wid, Some(sampler));
+    if let Ok(mut guard) = cursor_track_recorder_slot().lock() {
+        if let Some(prev) = guard.replace(next_rec) {
+            let _ = prev.stop_and_build(0);
+        }
+    }
+}
+
+fn set_cursor_trajectory_paused(paused: bool) {
+    if let Ok(guard) = cursor_track_recorder_slot().lock() {
+        if let Some(rec) = guard.as_ref() {
+            rec.set_paused(paused);
+        }
+    }
+}
+
+fn take_and_stop_cursor_trajectory(duration_ms: u64) -> Option<CursorTrackSidecar> {
+    let taken = cursor_track_recorder_slot()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    taken.map(|rec| rec.stop_and_build(duration_ms))
+}
+
+fn hydrate_telemetry_from_cursor_track(
+    telemetry: &mut RecordingTelemetrySidecar,
+    track: &CursorTrackSidecar,
+) {
+    if telemetry.duration_ms == 0 && track.duration_ms > 0 {
+        telemetry.duration_ms = track.duration_ms;
+    }
+    if telemetry.cursor_samples.is_empty() && !track.samples.is_empty() {
+        telemetry.cursor_samples = track
+            .samples
+            .iter()
+            .map(|s| CursorSample {
+                t_ms: s.t_ms,
+                x: s.norm_x,
+                y: s.norm_y,
+                pressed: s.clicked,
+            })
+            .collect();
+    }
+    if telemetry.clicks.is_empty() && !track.samples.is_empty() {
+        let mut prev_clicked = false;
+        for s in &track.samples {
+            if s.clicked && !prev_clicked {
+                telemetry.clicks.push(ClickEvent {
+                    t_ms: s.t_ms,
+                    x: s.norm_x,
+                    y: s.norm_y,
+                    button: "left".to_string(),
+                });
+            }
+            prev_clicked = s.clicked;
+        }
+    }
+}
 
 struct ActiveRecordingEnvGuards {
     _dnd: RecordingDndGuard,
@@ -1134,6 +1252,7 @@ pub async fn start_screen_recording(
         show_keys,
         highlight_clicks,
     );
+    start_cursor_trajectory_session(&app, &cfg, target_display.as_ref());
     spawn_recording_vu_emitter(&app, &state);
     let _ = app.emit(&format!("{}-updated", windows::WINDOW_RECORDER_BAR), true);
     Ok(st)
@@ -1190,6 +1309,7 @@ pub fn pause_or_resume_recording(
             return Err("当前没有正在进行的录屏会话".to_string());
         }
     }
+    set_cursor_trajectory_paused(paused);
     windows::set_recording_border_paused(&app, paused, "mp4");
     let mut rs = state
         .recording_state
@@ -1260,6 +1380,7 @@ pub async fn stop_screen_recording(
         ));
 
     state.stop_recording_vu_emitter();
+    let _ = take_and_stop_cursor_trajectory(0);
     crate::commands::live_assist::stop_live_assist_overlay_session(&app);
     release_recording_env_guards();
     windows::hide_recorder_bar_window(&app);
@@ -1284,6 +1405,12 @@ pub async fn stop_screen_recording(
             rs.status = RecordingStatus::Idle;
         }
         let probe = stop_result.map_err(|e| e.to_string())?;
+        let track_sidecar_opt = take_and_stop_cursor_trajectory(probe.duration_ms);
+        if let Some(ref track_sc) = track_sidecar_opt {
+            if !track_sc.samples.is_empty() || !track_sc.audio_rms_db.is_empty() {
+                let _ = write_cursor_track_sidecar(&probe.path, track_sc);
+            }
+        }
 
         let mut cover_path_str = String::new();
         let mut cover_frame_id = String::new();
@@ -1359,7 +1486,7 @@ pub async fn stop_screen_recording(
         st.increment_completed_capture_count();
 
         let sidecar_p = telemetry_sidecar_path(&probe.path);
-        let (has_telemetry, marker_count) = if sidecar_p.is_file() {
+        let (mut has_telemetry, marker_count) = if sidecar_p.is_file() {
             let parsed = fs::read_to_string(&sidecar_p)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<RecordingTelemetrySidecar>(&raw).ok());
@@ -1373,6 +1500,13 @@ pub async fn stop_screen_recording(
         } else {
             (false, 0)
         };
+        if !has_telemetry
+            && track_sidecar_opt
+                .as_ref()
+                .is_some_and(|t| !t.samples.is_empty())
+        {
+            has_telemetry = true;
+        }
         let proj_p = studio_project_path(&probe.path);
         let studio_proj_str = if proj_p.is_file() {
             proj_p.to_string_lossy().into_owned()
@@ -1535,6 +1669,7 @@ pub async fn cancel_screen_recording(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.stop_recording_vu_emitter();
+    let _ = take_and_stop_cursor_trajectory(0);
     crate::commands::live_assist::stop_live_assist_overlay_session(&app);
     release_recording_env_guards();
     let taken = state
@@ -1608,7 +1743,7 @@ pub async fn open_video_export_studio(
         }
 
         let sidecar_p = telemetry_sidecar_path(path);
-        let (has_telemetry, marker_count) = if sidecar_p.is_file() {
+        let (mut has_telemetry, marker_count) = if sidecar_p.is_file() {
             let parsed = fs::read_to_string(&sidecar_p)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<RecordingTelemetrySidecar>(&raw).ok());
@@ -1622,6 +1757,11 @@ pub async fn open_video_export_studio(
         } else {
             (false, 0)
         };
+        if !has_telemetry
+            && read_cursor_track_sidecar(path).is_some_and(|t| !t.samples.is_empty())
+        {
+            has_telemetry = true;
+        }
         let proj_p = studio_project_path(path);
         let studio_proj_str = if proj_p.is_file() {
             proj_p.to_string_lossy().into_owned()
@@ -2854,7 +2994,7 @@ pub async fn load_video_studio_project(
         let path = Path::new(&resolved_path);
         let proj_p = studio_project_path(path);
         let sidecar_p = telemetry_sidecar_path(path);
-        let telemetry: RecordingTelemetrySidecar = if sidecar_p.is_file() {
+        let mut telemetry: RecordingTelemetrySidecar = if sidecar_p.is_file() {
             fs::read_to_string(&sidecar_p)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -2862,6 +3002,9 @@ pub async fn load_video_studio_project(
         } else {
             RecordingTelemetrySidecar::default()
         };
+        if let Some(track_sc) = read_cursor_track_sidecar(path) {
+            hydrate_telemetry_from_cursor_track(&mut telemetry, &track_sc);
+        }
 
         if proj_p.is_file() {
             if let Ok(raw) = fs::read_to_string(&proj_p) {
@@ -3054,4 +3197,720 @@ pub fn import_srt_captions(srt_text: String) -> Result<Vec<StudioCaptionCue>, St
 #[tauri::command]
 pub fn export_srt_captions(cues: Vec<StudioCaptionCue>) -> Result<String, String> {
     Ok(core_export_srt_captions(&cues))
+}
+
+// --- Cursor-Trajectory Smooth Bezier Auto-Zoom + PCM Audio Silence Auto-Cut + Scroll Sub-Viewport ---
+
+/// Generates C²-smooth cubic-Bezier / critically-damped pan-and-zoom segments + velocity-adaptive
+/// cursor motion blur from `<video>.track.json` (or embedded Studio telemetry).
+#[tauri::command]
+pub async fn generate_cursor_auto_zooms(
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+    project: Option<VideoStudioProject>,
+    max_zoom: Option<f32>,
+    sensitivity: Option<f32>,
+) -> Result<Vec<StudioZoomSegment>, String> {
+    let explicit = video_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            project
+                .as_ref()
+                .map(|p| p.video_path.as_str())
+                .filter(|s| !s.trim().is_empty())
+        });
+    let resolved_path = resolve_target_video_path(&state, explicit).unwrap_or_default();
+    let target_max_zoom = max_zoom.unwrap_or(1.95).clamp(1.2, 3.5);
+    let target_sensitivity = sensitivity.unwrap_or(0.55).clamp(0.0, 1.0);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut points: Vec<CursorTrackPoint> = Vec::new();
+        let mut duration_ms = project
+            .as_ref()
+            .map(|p| p.duration_ms.max(p.telemetry.duration_ms))
+            .unwrap_or(0);
+
+        if !resolved_path.is_empty() {
+            let vpath = Path::new(&resolved_path);
+            if let Some(track) = read_cursor_track_sidecar(vpath) {
+                duration_ms = duration_ms.max(track.duration_ms);
+                points = track
+                    .samples
+                    .into_iter()
+                    .map(|s| CursorTrackPoint {
+                        t_ms: s.t_ms,
+                        norm_x: s.norm_x,
+                        norm_y: s.norm_y,
+                        clicked: s.clicked,
+                    })
+                    .collect();
+            }
+            if points.is_empty() {
+                let telem_p = telemetry_sidecar_path(vpath);
+                if telem_p.is_file() {
+                    if let Some(sc) = fs::read_to_string(&telem_p)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<RecordingTelemetrySidecar>(&raw).ok())
+                    {
+                        duration_ms = duration_ms.max(sc.duration_ms);
+                        points = cursor_track_points_from_telemetry(&sc);
+                    }
+                }
+            }
+        }
+
+        if points.is_empty() {
+            if let Some(ref proj) = project {
+                points = cursor_track_points_from_telemetry(&proj.telemetry);
+            }
+        }
+
+        let eff_dur = duration_ms
+            .max(points.last().map(|p| p.t_ms.saturating_add(400)).unwrap_or(0))
+            .max(500);
+        Ok(generate_cursor_bezier_auto_zooms(
+            &points,
+            eff_dur,
+            target_max_zoom,
+            target_sensitivity,
+        ))
+    })
+    .await
+    .map_err(|e| format!("生成智能平滑缩放轨道异常: {e}"))?
+}
+
+fn cursor_track_points_from_telemetry(sc: &RecordingTelemetrySidecar) -> Vec<CursorTrackPoint> {
+    let mut pts: Vec<CursorTrackPoint> = sc
+        .cursor_samples
+        .iter()
+        .copied()
+        .map(CursorTrackPoint::from)
+        .collect();
+    for click in &sc.clicks {
+        pts.push(CursorTrackPoint {
+            t_ms: click.t_ms,
+            norm_x: click.x,
+            norm_y: click.y,
+            clicked: true,
+        });
+    }
+    pts.sort_by_key(|p| p.t_ms);
+    pts
+}
+
+fn amplitude_rms_to_dbfs(sum_sq: f64, count: usize) -> f32 {
+    if count == 0 || sum_sq <= 0.0 {
+        return -90.0;
+    }
+    let rms = (sum_sq / (count as f64)).sqrt();
+    if rms <= 1e-5 {
+        -90.0
+    } else {
+        (20.0 * rms.log10()).clamp(-90.0, 0.0) as f32
+    }
+}
+
+/// Pure-Rust RIFF `.wav` PCM envelope analyzer supporting 8-bit unsigned, 16/24/32-bit signed PCM,
+/// and 32-bit IEEE float WAV streams (mono or multi-channel).
+pub(crate) fn analyze_wav_pcm_rms_db_bytes(
+    wav_bytes: &[u8],
+    frame_ms: u64,
+) -> Result<(Vec<f32>, u64, u64), String> {
+    if wav_bytes.len() < 44 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return Err("不是有效的 RIFF WAVE 音频格式".to_string());
+    }
+    let step_ms = frame_ms.clamp(10, 200);
+    let mut audio_format: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut pos = 12_usize;
+    while pos + 8 <= wav_bytes.len() {
+        let chunk_id = &wav_bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav_bytes[pos + 4],
+            wav_bytes[pos + 5],
+            wav_bytes[pos + 6],
+            wav_bytes[pos + 7],
+        ]) as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(chunk_len).min(wav_bytes.len());
+        if chunk_id == b"fmt " && body_end >= body_start + 16 {
+            let fmt = &wav_bytes[body_start..body_end];
+            audio_format = u16::from_le_bytes([fmt[0], fmt[1]]);
+            channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+            if audio_format == 0xFFFE && fmt.len() >= 26 {
+                audio_format = u16::from_le_bytes([fmt[24], fmt[25]]);
+            }
+        } else if chunk_id == b"data" {
+            data_slice = Some(&wav_bytes[body_start..body_end]);
+            break;
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        pos = body_start.saturating_add(padded);
+    }
+
+    let pcm = data_slice.ok_or_else(|| "WAV 文件缺少音频数据块".to_string())?;
+    if channels == 0 || sample_rate == 0 || !matches!(audio_format, 1 | 3) {
+        return Err("暂不支持该 WAV 编码子格式".to_string());
+    }
+    let bytes_per_sample = (bits_per_sample / 8) as usize;
+    if !matches!(bytes_per_sample, 1..=4) {
+        return Err("不支持的 WAV 采样位深".to_string());
+    }
+    let block_align = (channels as usize).saturating_mul(bytes_per_sample).max(1);
+    let total_frames = pcm.len() / block_align;
+    if total_frames == 0 {
+        return Err("WAV 音频采样为空".to_string());
+    }
+
+    let frames_per_window =
+        (((sample_rate as u64).saturating_mul(step_ms)) / 1000).max(1) as usize;
+    let mut rms_db = Vec::with_capacity(total_frames / frames_per_window + 1);
+
+    let mut frame_idx = 0_usize;
+    while frame_idx < total_frames {
+        let end_frame = (frame_idx + frames_per_window).min(total_frames);
+        let mut sum_sq = 0.0_f64;
+        let mut sample_cnt = 0_usize;
+
+        for f in frame_idx..end_frame {
+            let base = f * block_align;
+            for ch in 0..(channels as usize) {
+                let off = base + ch * bytes_per_sample;
+                let norm = match (audio_format, bytes_per_sample) {
+                    (1, 1) => ((f64::from(pcm[off]) - 128.0) / 128.0).clamp(-1.0, 1.0),
+                    (1, 2) => {
+                        let v = i16::from_le_bytes([pcm[off], pcm[off + 1]]);
+                        (f64::from(v) / 32768.0).clamp(-1.0, 1.0)
+                    }
+                    (1, 3) => {
+                        let raw = i32::from(pcm[off])
+                            | (i32::from(pcm[off + 1]) << 8)
+                            | (i32::from(pcm[off + 2] as i8) << 16);
+                        (f64::from(raw) / 8_388_608.0).clamp(-1.0, 1.0)
+                    }
+                    (1, 4) => {
+                        let v = i32::from_le_bytes([
+                            pcm[off],
+                            pcm[off + 1],
+                            pcm[off + 2],
+                            pcm[off + 3],
+                        ]);
+                        (f64::from(v) / 2_147_483_648.0).clamp(-1.0, 1.0)
+                    }
+                    (3, 4) => {
+                        let v = f32::from_le_bytes([
+                            pcm[off],
+                            pcm[off + 1],
+                            pcm[off + 2],
+                            pcm[off + 3],
+                        ]);
+                        if v.is_finite() {
+                            f64::from(v).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                sum_sq += norm * norm;
+                sample_cnt += 1;
+            }
+        }
+        rms_db.push(amplitude_rms_to_dbfs(sum_sq, sample_cnt));
+        frame_idx = end_frame;
+    }
+
+    let duration_ms = ((total_frames as u64).saturating_mul(1000)) / u64::from(sample_rate);
+    Ok((rms_db, step_ms, duration_ms.max(step_ms)))
+}
+
+fn stream_pcm_s16le_from_decoder(
+    decoder_bin: &Path,
+    media_path: &Path,
+    frame_ms: u64,
+) -> Result<(Vec<f32>, u64, u64), String> {
+    let step_ms = frame_ms.clamp(10, 200);
+    let sample_rate: u64 = 16_000;
+    let samples_per_window = ((sample_rate * step_ms) / 1000).max(1) as usize;
+
+    let mut cmd = Command::new(decoder_bin);
+    cmd.arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-nostdin")
+        .arg("-i")
+        .arg(media_path)
+        .arg("-vn")
+        .arg("-ac")
+        .arg("1")
+        .arg("-ar")
+        .arg("16000")
+        .arg("-f")
+        .arg("s16le")
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动音频波形分析失败: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取音频分析管道".to_string())?;
+
+    let mut out_db: Vec<f32> = Vec::with_capacity(2048);
+    let mut read_buf = [0u8; 16 * 1024];
+    let mut carry_byte: Option<u8> = None;
+    let mut win_sum_sq = 0.0_f64;
+    let mut win_count = 0_usize;
+    let mut total_samples: u64 = 0;
+
+    loop {
+        let n = stdout
+            .read(&mut read_buf)
+            .map_err(|e| format!("读取音频采样流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let mut idx = 0_usize;
+        if let Some(lo) = carry_byte.take() {
+            let sample = i16::from_le_bytes([lo, read_buf[0]]);
+            let norm = (f64::from(sample) / 32768.0).clamp(-1.0, 1.0);
+            win_sum_sq += norm * norm;
+            win_count += 1;
+            total_samples += 1;
+            if win_count >= samples_per_window {
+                out_db.push(amplitude_rms_to_dbfs(win_sum_sq, win_count));
+                win_sum_sq = 0.0;
+                win_count = 0;
+            }
+            idx = 1;
+        }
+        let slice = &read_buf[idx..n];
+        let (pairs, rem) = slice.as_chunks::<2>();
+        for &[lo, hi] in pairs {
+            let sample = i16::from_le_bytes([lo, hi]);
+            let norm = (f64::from(sample) / 32768.0).clamp(-1.0, 1.0);
+            win_sum_sq += norm * norm;
+            win_count += 1;
+            total_samples += 1;
+            if win_count >= samples_per_window {
+                out_db.push(amplitude_rms_to_dbfs(win_sum_sq, win_count));
+                win_sum_sq = 0.0;
+                win_count = 0;
+            }
+        }
+        if let Some(&b) = rem.first() {
+            carry_byte = Some(b);
+        }
+        if out_db.len() >= 360_000 {
+            break;
+        }
+    }
+    if win_count > 0 {
+        out_db.push(amplitude_rms_to_dbfs(win_sum_sq, win_count));
+    }
+    let _ = child.wait();
+
+    if out_db.is_empty() {
+        return Err("视频中未检测到有效音轨采样".to_string());
+    }
+    let duration_ms = ((total_samples.saturating_mul(1000)) / sample_rate).max(step_ms);
+    Ok((out_db, step_ms, duration_ms))
+}
+
+/// Pure-Rust ISO-BMFF (`.mp4` / `.mov`) audio `stsz` + `stts` packet-energy envelope fallback
+/// when an imported MP4 has no `.track.json` sidecar and no external audio decoder binary is installed.
+/// Variable-bitrate AAC encoders allocate significantly fewer bytes to silent frames than voiced speech!
+fn estimate_mp4_audio_packet_envelope_db(
+    mp4_path: &Path,
+    frame_ms: u64,
+) -> Option<(Vec<f32>, u64, u64)> {
+    let meta = fs::metadata(mp4_path).ok()?;
+    if meta.len() == 0 || meta.len() > 256 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(mp4_path).ok()?;
+
+    fn find_box<'a>(buf: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut pos = 0_usize;
+        while pos + 8 <= buf.len() {
+            let sz32 = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            let kind = &buf[pos + 4..pos + 8];
+            let (hdr, box_len) = if sz32 == 1 {
+                if pos + 16 > buf.len() {
+                    break;
+                }
+                let sz64 = u64::from_be_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                    buf[pos + 12],
+                    buf[pos + 13],
+                    buf[pos + 14],
+                    buf[pos + 15],
+                ]) as usize;
+                (16_usize, sz64)
+            } else if sz32 == 0 {
+                (8_usize, buf.len() - pos)
+            } else {
+                (8_usize, sz32 as usize)
+            };
+            if box_len < hdr || pos + box_len > buf.len() {
+                break;
+            }
+            if kind == target {
+                return Some(&buf[pos + hdr..pos + box_len]);
+            }
+            pos += box_len;
+        }
+        None
+    }
+
+    let moov = find_box(&bytes, b"moov")?;
+    let mut pos = 0_usize;
+    while pos + 8 <= moov.len() {
+        let sz = u32::from_be_bytes([moov[pos], moov[pos + 1], moov[pos + 2], moov[pos + 3]]) as usize;
+        if sz < 8 || pos + sz > moov.len() {
+            break;
+        }
+        if &moov[pos + 4..pos + 8] == b"trak" {
+            let trak = &moov[pos + 8..pos + sz];
+            if let Some(mdia) = find_box(trak, b"mdia") {
+                let is_soun = find_box(mdia, b"hdlr")
+                    .is_some_and(|h| h.len() >= 12 && &h[8..12] == b"soun");
+                if is_soun {
+                    let mdhd = find_box(mdia, b"mdhd")?;
+                    let timescale = if mdhd.first().copied() == Some(1) && mdhd.len() >= 24 {
+                        u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]])
+                    } else if mdhd.len() >= 16 {
+                        u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]])
+                    } else {
+                        0
+                    };
+                    if timescale == 0 {
+                        return None;
+                    }
+                    let stbl = find_box(find_box(mdia, b"minf")?, b"stbl")?;
+                    let stsz = find_box(stbl, b"stsz")?;
+                    if stsz.len() < 12 {
+                        return None;
+                    }
+                    let fixed_sz = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]);
+                    let count =
+                        u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+                    if !(8..=500_000).contains(&count) {
+                        return None;
+                    }
+                    let mut sizes = Vec::with_capacity(count);
+                    if fixed_sz > 0 {
+                        sizes.resize(count, fixed_sz);
+                    } else {
+                        if stsz.len() < 12 + count * 4 {
+                            return None;
+                        }
+                        let (chunks, _) = stsz[12..12 + count * 4].as_chunks::<4>();
+                        for &b in chunks {
+                            sizes.push(u32::from_be_bytes(b));
+                        }
+                    }
+
+                    let stts = find_box(stbl, b"stts")?;
+                    let total_ticks: u64 = if stts.len() >= 8 {
+                        let entries =
+                            u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]) as usize;
+                        let avail = stts.len().saturating_sub(8) / 8;
+                        let (pairs, _) = stts[8..8 + entries.min(avail) * 8].as_chunks::<8>();
+                        pairs
+                            .iter()
+                            .map(|b| {
+                                let sc = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                                let sd = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as u64;
+                                sc.saturating_mul(sd)
+                            })
+                            .sum()
+                    } else {
+                        (count as u64) * 1024
+                    };
+
+                    let duration_ms = ((total_ticks.saturating_mul(1000)) / u64::from(timescale)).max(100);
+                    let mut sorted = sizes.clone();
+                    sorted.sort_unstable();
+                    let p92 = f64::from(sorted[(sorted.len() * 92 / 100).min(sorted.len() - 1)].max(1));
+                    let p08 = f64::from(sorted[sorted.len() * 8 / 100]);
+                    if (p92 - p08) < 12.0 {
+                        return None;
+                    }
+
+                    let step_ms = frame_ms.clamp(20, 100);
+                    let num_bins = ((duration_ms / step_ms).max(1)) as usize;
+                    let mut out_db = Vec::with_capacity(num_bins);
+                    for bin in 0..num_bins {
+                        let s_idx = (bin * sizes.len()) / num_bins;
+                        let e_idx = (((bin + 1) * sizes.len()) / num_bins).max(s_idx + 1).min(sizes.len());
+                        let avg_sz: f64 = sizes[s_idx..e_idx].iter().map(|&v| f64::from(v)).sum::<f64>()
+                            / ((e_idx - s_idx) as f64);
+                        let ratio = ((avg_sz - p08 * 0.85) / (p92 - p08 * 0.85).max(1.0)).clamp(0.0, 1.0);
+                        let db = if ratio <= 0.03 {
+                            -72.0_f32
+                        } else {
+                            (-58.0 + (ratio.sqrt() as f32) * 52.0).clamp(-72.0, -4.0)
+                        };
+                        out_db.push(db);
+                    }
+                    return Some((out_db, step_ms, duration_ms));
+                }
+            }
+        }
+        pos += sz;
+    }
+    None
+}
+
+fn downsample_envelope_for_ui(rms_db: &[f32], max_bars: usize) -> Vec<f32> {
+    let cap = max_bars.max(24);
+    if rms_db.len() <= cap {
+        return rms_db.to_vec();
+    }
+    let mut bars = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let start = (i * rms_db.len()) / cap;
+        let end = (((i + 1) * rms_db.len()) / cap).max(start + 1).min(rms_db.len());
+        let peak = rms_db[start..end]
+            .iter()
+            .copied()
+            .fold(-90.0_f32, f32::max);
+        bars.push((peak * 10.0).round() / 10.0);
+    }
+    bars
+}
+
+/// Analyzes the audio envelope of a recorded WAV/MP4 clip and computes non-destructive
+/// active-speech keep segments + silent cut segments for 1-click Studio Silence Auto-Cut.
+#[tauri::command]
+pub async fn auto_cut_video_silences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_path: Option<String>,
+    threshold_db: Option<f32>,
+    min_silence_ms: Option<u64>,
+    pad_ms: Option<u64>,
+) -> Result<SilenceAutoCutResult, String> {
+    let resolved_path = resolve_target_video_path(&state, video_path.as_deref())?;
+    let target_threshold_db = threshold_db.unwrap_or(-38.0).clamp(-75.0, -10.0);
+    let target_min_silence_ms = min_silence_ms.unwrap_or(550).clamp(180, 10_000);
+    let target_pad_ms = pad_ms.unwrap_or(140).clamp(0, 1_500);
+
+    let app_bg = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_bg.state::<AppState>();
+        let path = Path::new(&resolved_path);
+        if !path.is_file() {
+            return Err("未找到目标音视频文件".to_string());
+        }
+
+        let probe_opt = st.media_manager.probe_video(path).ok();
+        if let Some(ref p) = probe_opt {
+            if !p.has_audio && read_cursor_track_sidecar(path).is_none_or(|t| t.audio_rms_db.is_empty()) {
+                return Err("当前录屏未包含麦克风或系统声音音轨，无需剪除静音".to_string());
+            }
+        }
+
+        let target_frame_ms = 25_u64;
+        let is_wav = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+        let analyzed: Result<(Vec<f32>, u64, u64), String> = if is_wav {
+            let wav_bytes = fs::read(path).map_err(|e| format!("读取 WAV 音频文件失败: {e}"))?;
+            analyze_wav_pcm_rms_db_bytes(&wav_bytes, target_frame_ms)
+        } else if let Some(bin) = st.media_manager.verified_ffmpeg_binary().or_else(|| {
+            st.media_manager
+                .detect_system_ffmpeg()
+                .into_iter()
+                .next()
+                .map(|c| PathBuf::from(c.path))
+        }) {
+            stream_pcm_s16le_from_decoder(&bin, path, target_frame_ms)
+        } else if let Some(track) = read_cursor_track_sidecar(path).filter(|t| !t.audio_rms_db.is_empty()) {
+            let step = track.audio_frame_ms.max(10);
+            let dur = track
+                .duration_ms
+                .max((track.audio_rms_db.len() as u64).saturating_mul(step));
+            Ok((track.audio_rms_db, step, dur))
+        } else {
+            #[cfg(target_os = "macos")]
+            let macos_res: Option<(Vec<f32>, u64, u64)> = {
+                let tmp_wav = st
+                    .app_data_dir
+                    .join("transcode_tmp")
+                    .join(format!("sil_{}.wav", uuid::Uuid::new_v4().simple()));
+                let _ = fs::create_dir_all(tmp_wav.parent().unwrap_or_else(|| Path::new(".")));
+                let _guard = TempFileGuard::new(Some(tmp_wav.clone()));
+                let ok = Command::new("/usr/bin/afconvert")
+                    .arg("-f")
+                    .arg("WAVE")
+                    .arg("-d")
+                    .arg("LEI16@16000")
+                    .arg("-c")
+                    .arg("1")
+                    .arg(path)
+                    .arg(&tmp_wav)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if ok {
+                    fs::read(&tmp_wav)
+                        .ok()
+                        .and_then(|b| analyze_wav_pcm_rms_db_bytes(&b, target_frame_ms).ok())
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(target_os = "macos"))]
+            let macos_res: Option<(Vec<f32>, u64, u64)> = None;
+
+            if let Some(res) = macos_res.or_else(|| estimate_mp4_audio_packet_envelope_db(path, target_frame_ms)) {
+                Ok(res)
+            } else {
+                Err("未能读取该外部视频的音频包络，请在演播室一键启用全格式影音扩展包后重试".to_string())
+            }
+        };
+
+        let (rms_db, actual_frame_ms, analyzed_dur_ms) = analyzed?;
+        let total_dur_ms = probe_opt
+            .map(|p| p.duration_ms)
+            .filter(|&d| d > 0)
+            .unwrap_or(analyzed_dur_ms)
+            .max(100);
+
+        let keep_ranges = detect_audio_silence_keep_segments(
+            &rms_db,
+            actual_frame_ms,
+            target_threshold_db,
+            target_min_silence_ms,
+            target_pad_ms,
+        );
+        let segments = apply_keep_ranges_to_clip_segments(&keep_ranges, total_dur_ms);
+        let kept_duration_ms: u64 = segments
+            .iter()
+            .filter(|s| !s.deleted)
+            .map(|s| s.end_ms.saturating_sub(s.start_ms))
+            .sum();
+        let removed_count = segments.iter().filter(|s| s.deleted).count() as u32;
+        let removed_silence_ms = total_dur_ms.saturating_sub(kept_duration_ms);
+        let envelope_db = downsample_envelope_for_ui(&rms_db, 200);
+
+        Ok(SilenceAutoCutResult {
+            keep_ranges,
+            segments,
+            envelope_db,
+            frame_ms: actual_frame_ms,
+            original_duration_ms: total_dur_ms,
+            kept_duration_ms,
+            removed_silence_ms,
+            removed_count,
+        })
+    })
+    .await
+    .map_err(|e| format!("智能静音剪除线程异常: {e}"))?
+}
+
+/// Detects the active inner scrolling sub-viewport between two consecutive long-screenshot frames,
+/// cropping out stationary top toolbars, bottom chat input boxes, left sidebars, and right scrollbar tracks.
+#[tauri::command]
+pub async fn detect_scroll_subviewport(
+    first_image_path: String,
+    second_image_path: String,
+) -> Result<ScrollSubViewport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prev = decode_image_file(Path::new(first_image_path.trim()))
+            .map_err(|e| format!("读取首帧图像失败: {e}"))?;
+        let next = decode_image_file(Path::new(second_image_path.trim()))
+            .map_err(|e| format!("读取次帧图像失败: {e}"))?;
+        if prev.width != next.width || prev.height != next.height {
+            return Err("两帧截图尺寸不一致，无法分析子滚动视口".to_string());
+        }
+        Ok(detect_active_scroll_subviewport(
+            &prev.rgba,
+            &next.rgba,
+            prev.width,
+            prev.height,
+        ))
+    })
+    .await
+    .map_err(|e| format!("分析子滚动区域线程异常: {e}"))?
+}
+
+#[cfg(test)]
+mod silence_wav_tests {
+    use super::*;
+
+    fn build_synthetic_wav_s16le(sample_rate: u32, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let mut out = Vec::with_capacity(44 + samples.len() * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2_u16.to_le_bytes());
+        out.extend_from_slice(&16_u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn parses_wav_pcm_envelope_and_cuts_long_silence() {
+        let sr = 8_000_u32;
+        // 0.0..0.5s speech (-12 dB), 0.5..1.5s silence, 1.5..2.0s speech (-12 dB)
+        let mut samples = Vec::with_capacity((sr * 2) as usize);
+        for i in 0..(sr / 2) {
+            let v = if i % 20 < 10 { 8200_i16 } else { -8200_i16 };
+            samples.push(v);
+        }
+        samples.resize((sr * 3 / 2) as usize, 0_i16);
+        for i in 0..(sr / 2) {
+            let v = if i % 20 < 10 { 8200_i16 } else { -8200_i16 };
+            samples.push(v);
+        }
+        let wav = build_synthetic_wav_s16le(sr, &samples);
+        let (rms_db, step_ms, dur_ms) =
+            analyze_wav_pcm_rms_db_bytes(&wav, 25).expect("valid wav envelope");
+        assert_eq!(step_ms, 25);
+        assert_eq!(dur_ms, 2000);
+        assert_eq!(rms_db.len(), 80);
+
+        let keep = detect_audio_silence_keep_segments(&rms_db, step_ms, -35.0, 500, 100);
+        assert_eq!(keep.len(), 2);
+        assert_eq!(keep[0].start_ms, 0);
+        assert_eq!(keep[0].end_ms, 600);
+        assert_eq!(keep[1].start_ms, 1400);
+        assert_eq!(keep[1].end_ms, 2000);
+    }
 }

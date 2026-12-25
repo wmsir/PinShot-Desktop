@@ -494,7 +494,18 @@ val DEFAULT_CLOUD_DRIVE_QUICK_PRESETS: List<CloudDriveQuickPreset> = listOf(
         defaultRootPath = "/apps/PinShot",
         accountLabel = "备注名称（选填）",
         secretLabel = "百度网盘授权访问令牌（Access Token）",
-        setupGuide = "输入百度网盘授权 Access Token 即可直连浏览网盘文档目录、下载转 Office 及上传扫描成品（默认应用目录 /apps/PinShot）",
+        setupGuide = "输入百度网盘授权 Access Token 或使用上方安全登录获取令牌，即可直连浏览网盘文档目录并双向同步（默认目录 /apps/PinShot）",
+        usesBearerToken = true
+    ),
+    CloudDriveQuickPreset(
+        id = "doc_onedrive_direct",
+        title = "OneDrive（官方直连）",
+        kindWireName = "one_drive",
+        defaultEndpoint = "https://graph.microsoft.com/v1.0",
+        defaultRootPath = "/PinShot-DocVault",
+        accountLabel = "账号备注（选填）",
+        secretLabel = "OneDrive 授权访问令牌（Access Token）",
+        setupGuide = "支持通过 OAuth 2.0 安全授权登录自动续期或填入访问令牌，一键双向同步 /PinShot-DocVault/ 文档库",
         usesBearerToken = true
     ),
     CloudDriveQuickPreset(

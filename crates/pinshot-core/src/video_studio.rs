@@ -17,6 +17,26 @@ fn default_half_f32() -> f32 {
     0.5
 }
 
+fn default_bezier_p1_x() -> f32 {
+    0.33
+}
+
+fn default_bezier_p1_y() -> f32 {
+    0.0
+}
+
+fn default_bezier_p2_x() -> f32 {
+    0.20
+}
+
+fn default_bezier_p2_y() -> f32 {
+    1.0
+}
+
+fn default_motion_blur_f32() -> f32 {
+    0.35
+}
+
 fn default_studio_version() -> u32 {
     STUDIO_PROJECT_VERSION
 }
@@ -114,6 +134,66 @@ pub struct CursorSample {
     pub x: f32,
     pub y: f32,
     pub pressed: bool,
+}
+
+/// Global cursor trajectory sample persisted in `<video>.track.json` (`(t_ms, norm_x, norm_y, clicked)`).
+/// Supports seamless serde round-trip with both `normX`/`normY`/`clicked` and `x`/`y`/`pressed`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CursorTrackPoint {
+    pub t_ms: u64,
+    #[serde(alias = "x")]
+    pub norm_x: f32,
+    #[serde(alias = "y")]
+    pub norm_y: f32,
+    #[serde(alias = "pressed")]
+    pub clicked: bool,
+}
+
+impl From<CursorSample> for CursorTrackPoint {
+    fn from(s: CursorSample) -> Self {
+        Self {
+            t_ms: s.t_ms,
+            norm_x: s.x,
+            norm_y: s.y,
+            clicked: s.pressed,
+        }
+    }
+}
+
+impl From<CursorTrackPoint> for CursorSample {
+    fn from(p: CursorTrackPoint) -> Self {
+        Self {
+            t_ms: p.t_ms,
+            x: p.norm_x,
+            y: p.norm_y,
+            pressed: p.clicked,
+        }
+    }
+}
+
+/// Active audio keep-interval `[start_ms, end_ms]` produced by silence auto-cut analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioKeepRange {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Result returned by `auto_cut_video_silences` containing kept active-speech ranges,
+/// non-destructive `StudioClipSegment`s (silent intervals marked `deleted = true`), and
+/// downsampled dBFS envelope bars for interactive Studio timeline visualization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SilenceAutoCutResult {
+    pub keep_ranges: Vec<AudioKeepRange>,
+    pub segments: Vec<StudioClipSegment>,
+    pub envelope_db: Vec<f32>,
+    pub frame_ms: u64,
+    pub original_duration_ms: u64,
+    pub kept_duration_ms: u64,
+    pub removed_silence_ms: u64,
+    pub removed_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -238,6 +318,8 @@ pub struct StudioCursorConfig {
     pub click_ripple: bool,
     pub ripple_color: String,
     pub hide_when_idle: bool,
+    #[serde(default = "default_motion_blur_f32")]
+    pub motion_blur: f32,
 }
 
 impl Default for StudioCursorConfig {
@@ -250,6 +332,7 @@ impl Default for StudioCursorConfig {
             click_ripple: true,
             ripple_color: "#38BDF8".to_string(),
             hide_when_idle: false,
+            motion_blur: 0.35,
         }
     }
 }
@@ -290,8 +373,22 @@ pub struct StudioZoomSegment {
     pub focus_x: f32,
     #[serde(default = "default_half_f32")]
     pub focus_y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_focus_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_focus_y: Option<f32>,
     pub auto_follow: bool,
     pub easing_ms: u64,
+    #[serde(default = "default_bezier_p1_x")]
+    pub bezier_p1_x: f32,
+    #[serde(default = "default_bezier_p1_y")]
+    pub bezier_p1_y: f32,
+    #[serde(default = "default_bezier_p2_x")]
+    pub bezier_p2_x: f32,
+    #[serde(default = "default_bezier_p2_y")]
+    pub bezier_p2_y: f32,
+    #[serde(default = "default_motion_blur_f32")]
+    pub motion_blur: f32,
 }
 
 impl Default for StudioZoomSegment {
@@ -303,8 +400,15 @@ impl Default for StudioZoomSegment {
             scale: 1.8,
             focus_x: 0.5,
             focus_y: 0.5,
+            end_focus_x: None,
+            end_focus_y: None,
             auto_follow: true,
-            easing_ms: 360,
+            easing_ms: 420,
+            bezier_p1_x: 0.33,
+            bezier_p1_y: 0.0,
+            bezier_p2_x: 0.20,
+            bezier_p2_y: 1.0,
+            motion_blur: 0.35,
         }
     }
 }
@@ -580,6 +684,9 @@ pub struct StudioCursorState {
     pub y: f32,
     pub visible: bool,
     pub ripple_progress: Option<f32>,
+    pub velocity_x: f32,
+    pub velocity_y: f32,
+    pub motion_blur_intensity: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,8 +804,15 @@ pub fn generate_auto_zoom_segments(
                     scale,
                     focus_x: (sum_x / count).clamp(0.05, 0.95),
                     focus_y: (sum_y / count).clamp(0.05, 0.95),
+                    end_focus_x: None,
+                    end_focus_y: None,
                     auto_follow: true,
                     easing_ms: 360,
+                    bezier_p1_x: 0.33,
+                    bezier_p1_y: 0.0,
+                    bezier_p2_x: 0.20,
+                    bezier_p2_y: 1.0,
+                    motion_blur: 0.35,
                 });
             }
         }
@@ -706,6 +820,525 @@ pub fn generate_auto_zoom_segments(
     }
 
     out.truncate(32);
+    out
+}
+
+/// Solves a 1D monotonic cubic-Bezier curve `B(u)` with `P0=(0,0)`, `P1=(x1,y1)`, `P2=(x2,y2)`, `P3=(1,1)`
+/// and blends it with a C²-continuous quintic boundary envelope so velocity and acceleration vanish at `t=0` & `t=1`.
+pub fn evaluate_cubic_bezier_easing(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    if clamped <= 0.0 {
+        return 0.0;
+    }
+    if clamped >= 1.0 {
+        return 1.0;
+    }
+    let cx1 = x1.clamp(0.0, 1.0);
+    let cx2 = x2.clamp(0.0, 1.0);
+    let cy1 = y1.clamp(0.0, 1.0);
+    let cy2 = y2.clamp(0.0, 1.0);
+
+    let bezier_coord = |u: f32, p1: f32, p2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+    };
+    let bezier_slope = |u: f32, p1: f32, p2: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+    };
+
+    // Newton-Raphson with bisection safeguard for B_x(u) = clamped
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = clamped;
+    for _ in 0..8 {
+        let bx = bezier_coord(u, cx1, cx2);
+        let err = bx - clamped;
+        if err.abs() < 1e-5 {
+            break;
+        }
+        if err < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let d = bezier_slope(u, cx1, cx2);
+        if d.abs() > 1e-4 {
+            let cand = u - err / d;
+            u = if cand > lo && cand < hi {
+                cand
+            } else {
+                0.5 * (lo + hi)
+            };
+        } else {
+            u = 0.5 * (lo + hi);
+        }
+    }
+    let by = bezier_coord(u, cy1, cy2).clamp(0.0, 1.0);
+    let c2 = smootherstep(clamped);
+    // C²-smooth blend preserving Bezier pacing while enforcing zero endpoint curvature jerk
+    (0.65 * by + 0.35 * c2).clamp(0.0, 1.0)
+}
+
+/// Evaluates critically-damped 2D spring cursor follower `(x, y, vx, vy)` at `src_ms`
+/// (`x'' + 2*omega*x' + omega^2*(x - target) = 0`), eliminating high-frequency hand jitter
+/// with zero overshoot and exact C² continuity.
+pub fn sample_critically_damped_cursor(
+    samples: &[CursorSample],
+    src_ms: u64,
+    smoothing: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let lookback_ms = 650_u64;
+    let start_t = src_ms.saturating_sub(lookback_ms);
+    let start_idx = samples
+        .partition_point(|s| s.t_ms < start_t)
+        .saturating_sub(1);
+    let slice = &samples[start_idx..];
+    if slice.is_empty() {
+        let last = samples[samples.len() - 1];
+        return Some((last.x.clamp(0.0, 1.0), last.y.clamp(0.0, 1.0), 0.0, 0.0));
+    }
+
+    // Natural angular frequency omega (rad/s): lower omega = smoother cinematic glide
+    let omega = (24.0 - smoothing.clamp(0.0, 1.0) * 14.5).clamp(7.5, 26.0);
+    let mut px = slice[0].x.clamp(0.0, 1.0);
+    let mut py = slice[0].y.clamp(0.0, 1.0);
+    let mut vx = 0.0_f32;
+    let mut vy = 0.0_f32;
+    let mut prev_t = slice[0].t_ms.min(src_ms);
+
+    let step_spring = |pos: f32, vel: f32, target: f32, dt: f32| -> (f32, f32) {
+        if dt <= 1e-5 {
+            return (pos, vel);
+        }
+        let exp_term = (-omega * dt).exp();
+        let err = pos - target;
+        let c1 = err;
+        let c2 = vel + omega * err;
+        let next_pos = target + (c1 + c2 * dt) * exp_term;
+        let next_vel = (c2 - omega * (c1 + c2 * dt)) * exp_term;
+        (next_pos.clamp(0.0, 1.0), next_vel)
+    };
+
+    for s in slice.iter().skip(1) {
+        if s.t_ms >= src_ms {
+            let span = s.t_ms.saturating_sub(prev_t).max(1) as f32;
+            let frac = (src_ms.saturating_sub(prev_t) as f32 / span).clamp(0.0, 1.0);
+            let tx = (px + (s.x.clamp(0.0, 1.0) - px) * frac).clamp(0.0, 1.0);
+            let ty = (py + (s.y.clamp(0.0, 1.0) - py) * frac).clamp(0.0, 1.0);
+            let dt = (src_ms.saturating_sub(prev_t) as f32 / 1000.0).clamp(0.0, 0.25);
+            let (nx, nvx) = step_spring(px, vx, tx, dt);
+            let (ny, nvy) = step_spring(py, vy, ty, dt);
+            return Some((nx, ny, nvx, nvy));
+        }
+        let dt = (s.t_ms.saturating_sub(prev_t) as f32 / 1000.0).clamp(0.0, 0.25);
+        let (nx, nvx) = step_spring(px, vx, s.x.clamp(0.0, 1.0), dt);
+        let (ny, nvy) = step_spring(py, vy, s.y.clamp(0.0, 1.0), dt);
+        px = nx;
+        py = ny;
+        vx = nvx;
+        vy = nvy;
+        prev_t = s.t_ms;
+    }
+
+    let tail_dt = (src_ms.saturating_sub(prev_t) as f32 / 1000.0).clamp(0.0, 0.25);
+    let last_target = slice[slice.len() - 1];
+    let (nx, nvx) = step_spring(px, vx, last_target.x.clamp(0.0, 1.0), tail_dt);
+    let (ny, nvy) = step_spring(py, vy, last_target.y.clamp(0.0, 1.0), tail_dt);
+    Some((nx, ny, nvx, nvy))
+}
+
+/// Clusters global cursor trajectory samples (`click` hotspots + active focus dwells after movement)
+/// into non-overlapping C²-smooth cubic-Bezier / critically-damped pan-and-zoom segments with
+/// velocity-adaptive cursor motion-blur intensity.
+pub fn generate_cursor_bezier_auto_zooms(
+    samples: &[CursorTrackPoint],
+    duration_ms: u64,
+    max_zoom: f32,
+    sensitivity: f32,
+) -> Vec<StudioZoomSegment> {
+    if samples.is_empty() || duration_ms < 450 {
+        return Vec::new();
+    }
+    let sens = sensitivity.clamp(0.0, 1.0);
+    let target_max_zoom = max_zoom.clamp(1.2, 3.5);
+
+    let mut ordered: Vec<CursorTrackPoint> = samples.to_vec();
+    ordered.sort_by_key(|s| s.t_ms);
+
+    #[derive(Debug, Clone, Copy)]
+    struct FocusHotspot {
+        start_ms: u64,
+        end_ms: u64,
+        x: f32,
+        y: f32,
+        weight: f32,
+        peak_speed: f32,
+    }
+
+    let mut hotspots: Vec<FocusHotspot> = Vec::new();
+
+    // 1. Extract rising-edge click hotspots
+    let mut prev_clicked = false;
+    let mut last_click_ms = 0_u64;
+    for (idx, pt) in ordered.iter().enumerate() {
+        if pt.clicked && (!prev_clicked || pt.t_ms.saturating_sub(last_click_ms) >= 140) {
+            let speed = if idx > 0 {
+                let prev = ordered[idx - 1];
+                let dt_s = (pt.t_ms.saturating_sub(prev.t_ms).max(16) as f32) / 1000.0;
+                ((pt.norm_x - prev.norm_x).hypot(pt.norm_y - prev.norm_y) / dt_s).clamp(0.0, 6.0)
+            } else {
+                0.0
+            };
+            hotspots.push(FocusHotspot {
+                start_ms: pt.t_ms,
+                end_ms: pt.t_ms,
+                x: pt.norm_x.clamp(0.05, 0.95),
+                y: pt.norm_y.clamp(0.05, 0.95),
+                weight: 1.5,
+                peak_speed: speed,
+            });
+            last_click_ms = pt.t_ms;
+        }
+        prev_clicked = pt.clicked;
+    }
+
+    // 2. Detect active focus dwells (rapid cursor transit followed by deliberate tight inspection)
+    let min_dwell_ms = (1280.0 - sens * 760.0).round() as u64; // 1280ms @ 0.0 -> 520ms @ 1.0
+    let max_dwell_radius = 0.025 + sens * 0.032; // 2.5% .. 5.7% screen radius
+    let min_approach_travel = 0.11 - sens * 0.055; // 11% .. 5.5% approach travel
+
+    let mut i = 0_usize;
+    while i < ordered.len() {
+        let anchor = ordered[i];
+        let mut j = i + 1;
+        let mut sum_x = anchor.norm_x;
+        let mut sum_y = anchor.norm_y;
+        let mut cnt = 1.0_f32;
+        while j < ordered.len() {
+            let cx = sum_x / cnt;
+            let cy = sum_y / cnt;
+            let dist = (ordered[j].norm_x - cx).hypot(ordered[j].norm_y - cy);
+            if dist > max_dwell_radius {
+                break;
+            }
+            sum_x += ordered[j].norm_x;
+            sum_y += ordered[j].norm_y;
+            cnt += 1.0;
+            j += 1;
+        }
+        let last_pt = ordered[j - 1];
+        let dwell_span = last_pt.t_ms.saturating_sub(anchor.t_ms);
+        if dwell_span >= min_dwell_ms && dwell_span <= 5_500 {
+            let cx = (sum_x / cnt).clamp(0.05, 0.95);
+            let cy = (sum_y / cnt).clamp(0.05, 0.95);
+            // Verify cursor traveled into or out of this dwell zone (ignores completely untouched idle mouse)
+            let lookback_t = anchor.t_ms.saturating_sub(900);
+            let pre_idx = ordered.partition_point(|s| s.t_ms < lookback_t);
+            let pre_dist = ordered
+                .get(pre_idx)
+                .map(|p| (p.norm_x - cx).hypot(p.norm_y - cy))
+                .unwrap_or(0.0);
+            let post_dist = ordered
+                .get(j)
+                .map(|p| (p.norm_x - cx).hypot(p.norm_y - cy))
+                .unwrap_or(0.0);
+            let travel = pre_dist.max(post_dist);
+            if travel >= min_approach_travel {
+                hotspots.push(FocusHotspot {
+                    start_ms: anchor.t_ms,
+                    end_ms: last_pt.t_ms.min(anchor.t_ms + 2_200),
+                    x: cx,
+                    y: cy,
+                    weight: 1.0,
+                    peak_speed: (travel / 0.45).clamp(0.2, 5.0),
+                });
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    if hotspots.is_empty() {
+        return Vec::new();
+    }
+    hotspots.sort_by_key(|h| h.start_ms);
+
+    // 3. Merge temporally close hotspots into smooth Bezier pan-and-zoom segments
+    let merge_gap_ms = (2050.0 - sens * 650.0).round() as u64;
+    let lead_in_ms = 300_u64;
+    let tail_ms = 1050_u64;
+    let mut segments: Vec<StudioZoomSegment> = Vec::new();
+
+    let mut k = 0_usize;
+    while k < hotspots.len() {
+        let first = hotspots[k];
+        let mut cluster_end_ms = first.end_ms;
+        let mut start_wx = first.x * first.weight;
+        let mut start_wy = first.y * first.weight;
+        let mut start_w = first.weight;
+        let mut end_x = first.x;
+        let mut end_y = first.y;
+        let mut min_x = first.x;
+        let mut max_x = first.x;
+        let mut min_y = first.y;
+        let mut max_y = first.y;
+        let mut max_speed = first.peak_speed;
+
+        let mut m = k + 1;
+        while m < hotspots.len()
+            && hotspots[m].start_ms.saturating_sub(cluster_end_ms) <= merge_gap_ms
+        {
+            let h = hotspots[m];
+            cluster_end_ms = cluster_end_ms.max(h.end_ms);
+            if m == k + 1 {
+                start_wx += h.x * (h.weight * 0.35);
+                start_wy += h.y * (h.weight * 0.35);
+                start_w += h.weight * 0.35;
+            }
+            end_x = h.x;
+            end_y = h.y;
+            min_x = min_x.min(h.x);
+            max_x = max_x.max(h.x);
+            min_y = min_y.min(h.y);
+            max_y = max_y.max(h.y);
+            max_speed = max_speed.max(h.peak_speed);
+            m += 1;
+        }
+
+        let raw_start = first.start_ms.saturating_sub(lead_in_ms);
+        let clamped_start = if let Some(prev) = segments.last() {
+            raw_start.max(prev.end_ms.saturating_add(140))
+        } else {
+            raw_start
+        };
+        let seg_end = cluster_end_ms.saturating_add(tail_ms).min(duration_ms);
+
+        if seg_end > clamped_start.saturating_add(440) {
+            let fx0 = (start_wx / start_w.max(0.01)).clamp(0.05, 0.95);
+            let fy0 = (start_wy / start_w.max(0.01)).clamp(0.05, 0.95);
+            let pan_dist = (end_x - fx0).hypot(end_y - fy0);
+            let spread = (max_x - min_x).hypot(max_y - min_y);
+            // Adapt zoom scale so wide pans stay comfortably framed without jarring edge clipping
+            let adaptive_scale =
+                (target_max_zoom / (1.0 + spread * 0.55)).clamp(1.25, target_max_zoom);
+            let easing_ms = (400.0 + pan_dist * 320.0).round().clamp(360.0, 640.0) as u64;
+            let blur_intensity = (0.18 + (max_speed / 4.5) * 0.58).clamp(0.15, 0.85);
+            let has_pan = pan_dist >= 0.04;
+            let idx = segments.len() + 1;
+
+            segments.push(StudioZoomSegment {
+                id: format!("zoom_bezier_{idx}"),
+                start_ms: clamped_start,
+                end_ms: seg_end,
+                scale: (adaptive_scale * 100.0).round() / 100.0,
+                focus_x: fx0,
+                focus_y: fy0,
+                end_focus_x: has_pan.then_some(end_x.clamp(0.05, 0.95)),
+                end_focus_y: has_pan.then_some(end_y.clamp(0.05, 0.95)),
+                auto_follow: true,
+                easing_ms,
+                bezier_p1_x: 0.33,
+                bezier_p1_y: 0.0,
+                bezier_p2_x: 0.20,
+                bezier_p2_y: 1.0,
+                motion_blur: (blur_intensity * 100.0).round() / 100.0,
+            });
+        }
+        k = m;
+    }
+
+    segments.truncate(32);
+    segments
+}
+
+/// Detects active speech / non-silent `[start_ms, end_ms]` keep intervals from fixed-step
+/// RMS dBFS audio envelope frames (`rms_db_frames`, e.g. `-90.0..=0.0`).
+///
+/// - Only contiguous silent stretches (`db < threshold_db`) lasting at least `min_silence_ms`
+///   are cut; shorter natural breathing pauses are preserved seamlessly.
+/// - Each kept speech interval is symmetrically padded by `pad_ms` and overlapping/adjacent
+///   intervals are merged cleanly.
+pub fn detect_audio_silence_keep_segments(
+    rms_db_frames: &[f32],
+    frame_ms: u64,
+    threshold_db: f32,
+    min_silence_ms: u64,
+    pad_ms: u64,
+) -> Vec<AudioKeepRange> {
+    let step_ms = frame_ms.max(1);
+    if rms_db_frames.is_empty() {
+        return Vec::new();
+    }
+    let total_ms = (rms_db_frames.len() as u64).saturating_mul(step_ms);
+    let min_silent_frames = min_silence_ms.max(step_ms).div_ceil(step_ms) as usize;
+
+    // 1. Mark each frame active (true) vs silent (false)
+    let mut active_mask: Vec<bool> = rms_db_frames
+        .iter()
+        .map(|&db| db.is_finite() && db >= threshold_db)
+        .collect();
+    if !active_mask.iter().any(|&v| v) {
+        return Vec::new();
+    }
+
+    // 2. Bridge short interior silent gaps (< min_silent_frames) between active speech frames
+    let mut idx = 0_usize;
+    while idx < active_mask.len() {
+        if !active_mask[idx] {
+            let run_start = idx;
+            while idx < active_mask.len() && !active_mask[idx] {
+                idx += 1;
+            }
+            let run_len = idx - run_start;
+            let touches_edge = run_start == 0 || idx == active_mask.len();
+            if !touches_edge && run_len < min_silent_frames {
+                for slot in &mut active_mask[run_start..idx] {
+                    *slot = true;
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    // Also keep leading/trailing silences if shorter than min_silent_frames so short clips aren't clipped unnecessarily
+    let first_active = active_mask.iter().position(|&v| v).unwrap_or(0);
+    if first_active > 0 && first_active < min_silent_frames {
+        for slot in &mut active_mask[..first_active] {
+            *slot = true;
+        }
+    }
+    if let Some(last_active) = active_mask.iter().rposition(|&v| v) {
+        let trailing_len = active_mask.len().saturating_sub(last_active + 1);
+        if trailing_len > 0 && trailing_len < min_silent_frames {
+            for slot in &mut active_mask[last_active + 1..] {
+                *slot = true;
+            }
+        }
+    }
+
+    // 3. Extract contiguous active runs, apply symmetric `pad_ms`, and merge overlapping ranges
+    let mut merged: Vec<AudioKeepRange> = Vec::new();
+    let merge_bridge_ms = 60_u64;
+    let mut pos = 0_usize;
+    while pos < active_mask.len() {
+        if !active_mask[pos] {
+            pos += 1;
+            continue;
+        }
+        let s_frame = pos;
+        while pos < active_mask.len() && active_mask[pos] {
+            pos += 1;
+        }
+        let e_frame = pos;
+        let raw_start = (s_frame as u64).saturating_mul(step_ms);
+        let raw_end = (e_frame as u64).saturating_mul(step_ms).min(total_ms);
+        let padded_start = raw_start.saturating_sub(pad_ms);
+        let padded_end = raw_end.saturating_add(pad_ms).min(total_ms);
+        if padded_end <= padded_start {
+            continue;
+        }
+        if let Some(prev) = merged.last_mut() {
+            if padded_start <= prev.end_ms.saturating_add(merge_bridge_ms) {
+                prev.end_ms = prev.end_ms.max(padded_end);
+                continue;
+            }
+        }
+        merged.push(AudioKeepRange {
+            start_ms: padded_start,
+            end_ms: padded_end,
+        });
+    }
+
+    merged
+}
+
+/// Converts detected `AudioKeepRange`s into a complete non-destructive `StudioClipSegment` timeline
+/// covering `0..total_duration_ms`, marking silent gaps `deleted = true` so users can visually inspect
+/// or restore any auto-cut pause on the Studio timeline.
+pub fn apply_keep_ranges_to_clip_segments(
+    keep_ranges: &[AudioKeepRange],
+    total_duration_ms: u64,
+) -> Vec<StudioClipSegment> {
+    let safe_total = total_duration_ms.max(100);
+    if keep_ranges.is_empty() {
+        return vec![StudioClipSegment {
+            id: "seg_keep_1".to_string(),
+            start_ms: 0,
+            end_ms: safe_total,
+            speed: 1.0,
+            muted: false,
+            deleted: false,
+        }];
+    }
+
+    let mut out = Vec::new();
+    let mut cursor = 0_u64;
+    let mut seq = 1_usize;
+
+    for kr in keep_ranges {
+        let s = kr.start_ms.min(safe_total);
+        let e = kr.end_ms.min(safe_total);
+        if e <= s {
+            continue;
+        }
+        if s > cursor.saturating_add(40) {
+            out.push(StudioClipSegment {
+                id: format!("seg_silence_{seq}"),
+                start_ms: cursor,
+                end_ms: s,
+                speed: 1.0,
+                muted: false,
+                deleted: true,
+            });
+            seq += 1;
+        }
+        let seg_start = if s > cursor && s <= cursor.saturating_add(40) {
+            cursor
+        } else {
+            s
+        };
+        if e > seg_start.saturating_add(20) {
+            out.push(StudioClipSegment {
+                id: format!("seg_keep_{seq}"),
+                start_ms: seg_start,
+                end_ms: e,
+                speed: 1.0,
+                muted: false,
+                deleted: false,
+            });
+            seq += 1;
+            cursor = e;
+        }
+    }
+
+    if safe_total > cursor.saturating_add(40) {
+        out.push(StudioClipSegment {
+            id: format!("seg_silence_{seq}"),
+            start_ms: cursor,
+            end_ms: safe_total,
+            speed: 1.0,
+            muted: false,
+            deleted: true,
+        });
+    } else if let Some(last) = out.last_mut() {
+        last.end_ms = safe_total;
+    }
+
+    if !out.iter().any(|s| !s.deleted) {
+        return vec![StudioClipSegment {
+            id: "seg_keep_1".to_string(),
+            start_ms: 0,
+            end_ms: safe_total,
+            speed: 1.0,
+            muted: false,
+            deleted: false,
+        }];
+    }
     out
 }
 
@@ -892,7 +1525,8 @@ pub fn sample_smooth_cursor_pos(
     }
 }
 
-/// Evaluates Studio camera zoom & pan center `(zoom, cx, cy)` at source timestamp `src_ms`.
+/// Evaluates Studio camera zoom & pan center `(zoom, cx, cy)` at source timestamp `src_ms`
+/// using C²-smooth cubic-Bezier easing and critically-damped cursor tracking.
 pub fn evaluate_camera_at_ms(project: &VideoStudioProject, src_ms: u64) -> StudioCameraState {
     for z in &project.zoom_segments {
         if src_ms < z.start_ms || src_ms > z.end_ms || z.end_ms <= z.start_ms {
@@ -903,19 +1537,44 @@ pub fn evaluate_camera_at_ms(project: &VideoStudioProject, src_ms: u64) -> Studi
         let ease = z.easing_ms.clamp(80, 900).clamp(1, (span / 2).max(1));
 
         let weight = if src_ms < z.start_ms + ease {
-            smootherstep((src_ms - z.start_ms) as f32 / ease as f32)
+            let phase = (src_ms - z.start_ms) as f32 / ease as f32;
+            evaluate_cubic_bezier_easing(
+                phase,
+                z.bezier_p1_x,
+                z.bezier_p1_y,
+                z.bezier_p2_x,
+                z.bezier_p2_y,
+            )
         } else if src_ms > z.end_ms - ease {
-            smootherstep((z.end_ms - src_ms) as f32 / ease as f32)
+            let phase = (z.end_ms - src_ms) as f32 / ease as f32;
+            evaluate_cubic_bezier_easing(
+                phase,
+                z.bezier_p1_x,
+                z.bezier_p1_y,
+                z.bezier_p2_x,
+                z.bezier_p2_y,
+            )
         } else {
             1.0
         };
 
+        let seg_progress = ((src_ms - z.start_ms) as f32 / (span.max(1) as f32)).clamp(0.0, 1.0);
+        let pan_alpha = smootherstep(seg_progress);
+        let planned_fx = match z.end_focus_x {
+            Some(ex) => z.focus_x + (ex - z.focus_x) * pan_alpha,
+            None => z.focus_x,
+        };
+        let planned_fy = match z.end_focus_y {
+            Some(ey) => z.focus_y + (ey - z.focus_y) * pan_alpha,
+            None => z.focus_y,
+        };
+
         let (fx, fy) = if z.auto_follow {
-            sample_smooth_cursor_pos(&project.telemetry.cursor_samples, src_ms, 0.85)
-                .map(|(cx, cy, _)| (cx, cy))
-                .unwrap_or((z.focus_x, z.focus_y))
+            sample_critically_damped_cursor(&project.telemetry.cursor_samples, src_ms, 0.85)
+                .map(|(cx, cy, _, _)| (0.72 * cx + 0.28 * planned_fx, 0.72 * cy + 0.28 * planned_fy))
+                .unwrap_or((planned_fx, planned_fy))
         } else {
-            (z.focus_x, z.focus_y)
+            (planned_fx, planned_fy)
         };
 
         let zoom = 1.0 + (target_zoom - 1.0) * weight;
@@ -931,7 +1590,8 @@ pub fn evaluate_camera_at_ms(project: &VideoStudioProject, src_ms: u64) -> Studi
     StudioCameraState::default()
 }
 
-/// Evaluates smooth cursor display & click ripple phase (`0..1` over 420ms) at `src_ms`.
+/// Evaluates smooth cursor display, velocity vector, directional motion-blur intensity,
+/// and click ripple phase (`0..1` over 420ms) at `src_ms`.
 pub fn evaluate_cursor_at_ms(
     project: &VideoStudioProject,
     src_ms: u64,
@@ -939,11 +1599,19 @@ pub fn evaluate_cursor_at_ms(
     if !project.cursor.enabled {
         return None;
     }
-    let (x, y, _pressed) = sample_smooth_cursor_pos(
+    let (x, y, vx, vy) = sample_critically_damped_cursor(
         &project.telemetry.cursor_samples,
         src_ms,
         project.cursor.smoothing,
-    )?;
+    )
+    .or_else(|| {
+        sample_smooth_cursor_pos(
+            &project.telemetry.cursor_samples,
+            src_ms,
+            project.cursor.smoothing,
+        )
+        .map(|(sx, sy, _)| (sx, sy, 0.0, 0.0))
+    })?;
 
     let mut visible = true;
     if project.cursor.hide_when_idle && project.telemetry.cursor_samples.len() >= 2 {
@@ -977,11 +1645,28 @@ pub fn evaluate_cursor_at_ms(
         None
     };
 
+    let speed = vx.hypot(vy);
+    let active_zoom_blur = project
+        .zoom_segments
+        .iter()
+        .find(|z| src_ms >= z.start_ms && src_ms <= z.end_ms)
+        .map(|z| z.motion_blur)
+        .unwrap_or(project.cursor.motion_blur);
+    let blur_cfg = project.cursor.motion_blur.max(active_zoom_blur * 0.65).clamp(0.0, 1.0);
+    let motion_blur_intensity = if speed > 0.18 && blur_cfg > 0.01 {
+        ((speed - 0.18) / 2.4 * blur_cfg).clamp(0.0, 0.92)
+    } else {
+        0.0
+    };
+
     Some(StudioCursorState {
         x,
         y,
         visible,
         ripple_progress,
+        velocity_x: vx,
+        velocity_y: vy,
+        motion_blur_intensity,
     })
 }
 
@@ -1547,6 +2232,29 @@ impl StudioFrameCompositor {
                 if in_video {
                     let base_scale =
                         self.project.cursor.scale.clamp(0.8, 3.0) * (vw as f32 / 1280.0).max(0.7);
+                    // Directional velocity motion-blur ghost trail behind rapid cursor sweeps
+                    if cur.motion_blur_intensity > 0.04 {
+                        let speed = cur.velocity_x.hypot(cur.velocity_y).max(1e-3);
+                        let dir_x = (cur.velocity_x / speed) * (vw as f32 * 0.022) * cur.motion_blur_intensity;
+                        let dir_y = (cur.velocity_y / speed) * (vh as f32 * 0.022) * cur.motion_blur_intensity;
+                        for tap in (1..=4).rev() {
+                            let frac = tap as f32 / 4.0;
+                            let gx = cx - dir_x * frac;
+                            let gy = cy - dir_y * frac;
+                            let ghost_alpha =
+                                ((1.0 - frac * 0.72) * cur.motion_blur_intensity * 95.0).round() as u8;
+                            draw_filled_circle(
+                                out_rgba,
+                                cw,
+                                ch,
+                                gx + 4.0 * base_scale,
+                                gy + 8.0 * base_scale,
+                                5.5 * base_scale * (1.0 - frac * 0.25),
+                                [226, 232, 240],
+                                ghost_alpha,
+                            );
+                        }
+                    }
                     if let Some(rp) = cur.ripple_progress {
                         let rip_col = parse_hex_rgb(&self.project.cursor.ripple_color, [56, 189, 248]);
                         let radius = (8.0 + 30.0 * smootherstep(rp)) * base_scale;
@@ -2389,5 +3097,98 @@ mod tests {
         assert!(exported.contains("00:00:01,250 --> 00:00:03,500"));
         assert!(exported.contains("00:00:04,000 --> 00:00:06,200"));
         assert_eq!(parse_srt_captions(&exported).len(), 2);
+    }
+
+    #[test]
+    fn cursor_bezier_auto_zoom_clusters_clicks_and_active_dwells_with_smooth_motion_blur() {
+        let mut samples = Vec::new();
+        // 0..400ms: rapid sweep from top-left (0.1, 0.1) to button A (0.30, 0.28), then click at 450ms & 900ms
+        for step in 0..=10 {
+            let t = step * 40;
+            let f = step as f32 / 10.0;
+            samples.push(CursorTrackPoint {
+                t_ms: t,
+                norm_x: 0.10 + 0.20 * f,
+                norm_y: 0.10 + 0.18 * f,
+                clicked: false,
+            });
+        }
+        samples.push(CursorTrackPoint {
+            t_ms: 450,
+            norm_x: 0.30,
+            norm_y: 0.28,
+            clicked: true,
+        });
+        samples.push(CursorTrackPoint {
+            t_ms: 900,
+            norm_x: 0.34,
+            norm_y: 0.30,
+            clicked: true,
+        });
+
+        // 4200..4500ms: sweep to inspector panel (0.78, 0.66) and dwell without clicking until 5600ms
+        samples.push(CursorTrackPoint {
+            t_ms: 4_100,
+            norm_x: 0.35,
+            norm_y: 0.31,
+            clicked: false,
+        });
+        for step in 0..=24 {
+            samples.push(CursorTrackPoint {
+                t_ms: 4_400 + step * 50,
+                norm_x: 0.78 + ((step % 3) as f32) * 0.004,
+                norm_y: 0.66 + ((step % 2) as f32) * 0.004,
+                clicked: false,
+            });
+        }
+
+        let zooms = generate_cursor_bezier_auto_zooms(&samples, 8_000, 2.2, 0.7);
+        assert_eq!(zooms.len(), 2, "expected 1 click cluster + 1 active dwell cluster");
+        assert!(zooms[0].end_ms < zooms[1].start_ms, "segments must not overlap");
+        assert!(zooms[0].scale >= 1.5 && zooms[0].scale <= 2.2);
+        assert!((zooms[0].focus_x - 0.31).abs() < 0.06);
+        assert!((zooms[1].focus_x - 0.78).abs() < 0.05);
+        assert!(zooms[0].motion_blur >= 0.15 && zooms[0].motion_blur <= 0.85);
+
+        // Verify C² cubic-Bezier easing boundary conditions and monotonicity
+        assert_eq!(evaluate_cubic_bezier_easing(0.0, 0.33, 0.0, 0.20, 1.0), 0.0);
+        assert_eq!(evaluate_cubic_bezier_easing(1.0, 0.33, 0.0, 0.20, 1.0), 1.0);
+        let mut prev_val = 0.0;
+        for step in 1..=20 {
+            let v = evaluate_cubic_bezier_easing(step as f32 / 20.0, 0.33, 0.0, 0.20, 1.0);
+            assert!(v >= prev_val, "Bezier easing must be monotonically non-decreasing");
+            prev_val = v;
+        }
+    }
+
+    #[test]
+    fn audio_silence_detector_preserves_short_breaths_and_cuts_long_silences_with_padding() {
+        // 50ms per frame, 200 frames = 10,000ms total
+        // Speech 1: 1000..2500ms (with a short 150ms breath gap at 1700..1850ms < 500ms min_silence)
+        // Long silence: 2500..6000ms (3500ms >= 500ms -> MUST BE CUT!)
+        // Speech 2: 6000..8200ms
+        // Trailing silence: 8200..10000ms (1800ms >= 500ms -> MUST BE CUT!)
+        let mut db_frames = vec![-58.0_f32; 200];
+        for (i, slot) in db_frames.iter_mut().enumerate() {
+            let t = (i as u64) * 50;
+            let in_speech_1 = (1_000..2_500).contains(&t) && !(1_700..1_850).contains(&t);
+            let in_speech_2 = (6_000..8_200).contains(&t);
+            if in_speech_1 || in_speech_2 {
+                *slot = -16.0;
+            }
+        }
+
+        let keep = detect_audio_silence_keep_segments(&db_frames, 50, -38.0, 500, 150);
+        assert_eq!(keep.len(), 2, "short breath must be bridged; long silence must split");
+        assert_eq!(keep[0], AudioKeepRange { start_ms: 850, end_ms: 2_650 });
+        assert_eq!(keep[1], AudioKeepRange { start_ms: 5_850, end_ms: 8_350 });
+
+        let segs = apply_keep_ranges_to_clip_segments(&keep, 10_000);
+        let active_segs: Vec<&StudioClipSegment> = segs.iter().filter(|s| !s.deleted).collect();
+        let deleted_segs: Vec<&StudioClipSegment> = segs.iter().filter(|s| s.deleted).collect();
+        assert_eq!(active_segs.len(), 2);
+        assert_eq!(deleted_segs.len(), 3); // leading + middle + trailing silences marked deleted
+        let mapper = TimelineMapper::new(&segs, 10_000);
+        assert_eq!(mapper.total_output_ms(), (2_650 - 850) + (8_350 - 5_850));
     }
 }

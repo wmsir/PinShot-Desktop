@@ -9,6 +9,7 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
     case cloudAlist = "cloud_alist"
     case aliyunDrive = "aliyun_drive"
     case baiduNetdisk = "baidu_netdisk"
+    case oneDrive = "one_drive"
     case quarkDrive = "quark_drive"
 
     public init(from decoder: Decoder) throws {
@@ -35,6 +36,8 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
             self = .aliyunDrive
         case "baidu", "baidupan", "baidunetdisk", "baidu_netdisk":
             self = .baiduNetdisk
+        case "onedrive", "one_drive", "msgraph", "microsoft_onedrive":
+            self = .oneDrive
         case "quark", "quarkdrive", "quark_drive":
             self = .quarkDrive
         default:
@@ -58,6 +61,7 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
         case .cloudAlist: return "主流网盘聚合（OpenList / AList）"
         case .aliyunDrive: return "阿里云盘（官方直连）"
         case .baiduNetdisk: return "百度网盘（官方直连）"
+        case .oneDrive: return "OneDrive（官方直连）"
         case .quarkDrive: return "夸克网盘（WebDAV 桥接）"
         }
     }
@@ -72,13 +76,14 @@ public enum MediaSourceKind: String, Codable, CaseIterable, Sendable {
         case .cloudAlist: return "网盘聚合"
         case .aliyunDrive: return "阿里云盘"
         case .baiduNetdisk: return "百度网盘"
+        case .oneDrive: return "OneDrive"
         case .quarkDrive: return "夸克网盘"
         }
     }
 
     public var supportsDocCloudBrowse: Bool {
         switch self {
-        case .localFiles, .webDav, .cloudAlist, .aliyunDrive, .baiduNetdisk, .quarkDrive:
+        case .localFiles, .webDav, .cloudAlist, .aliyunDrive, .baiduNetdisk, .oneDrive, .quarkDrive:
             return true
         case .smb, .emby, .jellyfin:
             return false

@@ -218,10 +218,14 @@ struct StudioLaunchpadView: View {
             }
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                docShortcutTile("文档扫描", "连拍纠偏·证件A4", "doc.viewfinder") { onOpenDocScanner(0) }
-                docShortcutTile("识字表格", "提字校对·转Excel", "tablecells") { onOpenDocScanner(1) }
-                docShortcutTile("PDF 转换", "Word·合并拆分压缩", "arrow.triangle.2.circlepath") { onOpenDocScanner(2) }
-                docShortcutTile("网盘文档", "NAS 同步·本地库", "icloud.and.arrow.up") { onOpenDocScanner(3) }
+                docShortcutTile("文档扫描", "书籍拆页·证件A4", "doc.viewfinder") { onOpenDocScanner(0) }
+                docShortcutTile("识字与公式", "公式表格·双栏还原", "function") { onOpenDocScanner(1) }
+                docShortcutTile("PDF 精编转换", "涂改盖章·互转加密", "arrow.triangle.2.circlepath") { onOpenDocScanner(2) }
+                docShortcutTile("网盘双向同步", "自动续期·云端文档库", "icloud.and.arrow.up") { onOpenDocScanner(3) }
+            }
+
+            docShortcutTile("专项效率工具箱", "批量发票报销汇总 · 合同防篡改比对 · 拍照计数 · 名片转通讯录", "briefcase.fill") {
+                onOpenDocScanner(4)
             }
         }
         .padding(14)

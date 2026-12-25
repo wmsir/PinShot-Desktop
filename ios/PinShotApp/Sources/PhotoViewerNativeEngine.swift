@@ -1,3 +1,5 @@
+import CoreLocation
+import CoreVideo
 import CryptoKit
 import ImageIO
 import PDFKit
@@ -41,6 +43,8 @@ enum PhotoViewerNativeEngine {
                 let fmt = ext.isEmpty ? "IMG" : ext
                 let sizeVal = (resources.first?.value(forKey: "fileSize") as? Int64) ?? 0
                 let modSec = Int64(asset.modificationDate?.timeIntervalSince1970 ?? asset.creationDate?.timeIntervalSince1970 ?? 0)
+                let coord = asset.location?.coordinate
+                let validGps = coord.map { abs($0.latitude) <= 90 && abs($0.longitude) <= 180 && !(abs($0.latitude) < 0.0001 && abs($0.longitude) < 0.0001) } ?? false
                 out.append(
                     PhotoViewerAlbumItem(
                         id: "ph_\(asset.localIdentifier)",
@@ -53,7 +57,9 @@ enum PhotoViewerNativeEngine {
                         width: asset.pixelWidth,
                         height: asset.pixelHeight,
                         isPdf: false,
-                        isPhotosAsset: true
+                        isPhotosAsset: true,
+                        gpsLat: validGps ? coord?.latitude : nil,
+                        gpsLon: validGps ? coord?.longitude : nil
                     )
                 )
             }
@@ -444,8 +450,124 @@ enum PhotoViewerNativeEngine {
         let ry = Int((max(0, min(1, normRect.minY)) * CGFloat(h)).rounded())
         let rw = max(4, Int((normRect.width * CGFloat(w)).rounded()))
         let rh = max(4, Int((normRect.height * CGFloat(h)).rounded()))
-        let healed = PhotoViewerAlgorithms.applyMagicEraserRgba(rgba: rgba, width: w, height: h, rx: rx, ry: ry, rw: rw, rh: rh)
+        let healed = PhotoViewerAlgorithms.applyExemplarSmartEraserRgba(rgba: rgba, width: w, height: h, rx: rx, ry: ry, rw: rw, rh: rh)
         return StudioImageEngine.image(fromRgba: healed, width: w, height: h) ?? norm
+    }
+
+    // MARK: - 4B. Mobile Offline Vision AI Studio (2x/4x Super-Res, Hair Matting, Exemplar Eraser, Old-Photo Restore)
+
+    static func applySuperResolution(
+        image: UIImage,
+        scaleFactor: Int = 2,
+        detailStrength: Double = 0.62
+    ) -> UIImage {
+        let safeScale = scaleFactor >= 4 ? 4 : 2
+        let baseCap: CGFloat = safeScale == 4 ? 960 : 1600
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: baseCap)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return norm }
+        let sr = PhotoViewerAlgorithms.applySuperResolutionRgba(
+            rgba: rgba,
+            width: w,
+            height: h,
+            scaleFactor: safeScale,
+            detailStrength: detailStrength
+        )
+        return StudioImageEngine.image(fromRgba: sr.data, width: sr.width, height: sr.height) ?? norm
+    }
+
+    static func applyVisionGuidedHairCutout(
+        image: UIImage,
+        backdrop: CutoutBackdropPreset,
+        idPreset: IdPhotoPreset? = nil
+    ) -> UIImage {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1400)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return norm }
+
+        var coarseMask: [UInt8]? = nil
+        if let cg = norm.cgImage {
+            let req = VNGeneratePersonSegmentationRequest()
+            req.qualityLevel = .accurate
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            if (try? handler.perform([req])) != nil,
+               let obs = req.results?.first {
+                coarseMask = resampleOneComponentPixelBuffer(obs.pixelBuffer, targetWidth: w, targetHeight: h)
+            }
+        }
+
+        let matted = PhotoViewerAlgorithms.applyGuidedFilterMattingRgba(
+            rgba: rgba,
+            width: w,
+            height: h,
+            coarseMask: coarseMask,
+            radius: 5,
+            epsilon: 0.0022,
+            replaceRgb: backdrop.rgb
+        )
+        let cutImg = StudioImageEngine.image(fromRgba: matted, width: w, height: h) ?? norm
+        guard let preset = idPreset else { return cutImg }
+
+        let targetSize = CGSize(width: preset.widthPx, height: preset.heightPx)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        return UIGraphicsImageRenderer(size: targetSize, format: fmt).image { _ in
+            let scale = max(targetSize.width / max(1, cutImg.size.width), targetSize.height / max(1, cutImg.size.height))
+            let dw = cutImg.size.width * scale
+            let dh = cutImg.size.height * scale
+            cutImg.draw(in: CGRect(x: (targetSize.width - dw) * 0.5, y: (targetSize.height - dh) * 0.5, width: dw, height: dh))
+        }
+    }
+
+    private static func resampleOneComponentPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer,
+        targetWidth: Int,
+        targetHeight: Int
+    ) -> [UInt8]? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let mw = CVPixelBufferGetWidth(pixelBuffer)
+        let mh = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard mw > 1, mh > 1, let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+
+        var fgPixels = 0
+        var out = [UInt8](repeating: 0, count: targetWidth * targetHeight)
+        for ty in 0..<targetHeight {
+            let sy = min(mh - 1, (ty * mh) / targetHeight)
+            let rowPtr = base + sy * bpr
+            for tx in 0..<targetWidth {
+                let sx = min(mw - 1, (tx * mw) / targetWidth)
+                let v = rowPtr[sx]
+                if v > 64 { fgPixels += 1 }
+                out[ty * targetWidth + tx] = v
+            }
+        }
+        // If person segmentation detected < 2% foreground (e.g. non-human product photo), fall back to automatic border matting
+        guard Double(fgPixels) >= Double(targetWidth * targetHeight) * 0.02 else {
+            return nil
+        }
+        return out
+    }
+
+    static func restoreAndColorizeOldPhoto(
+        image: UIImage,
+        repairScratches: Bool = true,
+        colorize: Bool = true,
+        warmth: Double = 0.15
+    ) -> UIImage {
+        let norm = StudioImageEngine.normalizeOrientation(image, maxDimension: 1800)
+        guard let (rgba, w, h) = StudioImageEngine.rgbaData(from: norm) else { return norm }
+        let restored = PhotoViewerAlgorithms.restoreAndColorizeOldPhotoRgba(
+            rgba: rgba,
+            width: w,
+            height: h,
+            repairScratches: repairScratches,
+            colorize: colorize,
+            warmth: warmth
+        )
+        return StudioImageEngine.image(fromRgba: restored, width: w, height: h) ?? norm
     }
 
     // MARK: - 5. Target-KB Compression, Creative Collage, Watermark & Multi-Up AirPrint
@@ -619,6 +741,129 @@ enum PhotoViewerNativeEngine {
                 }
             }
         }
+        let info = UIPrintInfo(dictionary: nil)
+        info.jobName = jobName
+        info.outputType = .photo
+        let controller = UIPrintInteractionController.shared
+        controller.printInfo = info
+        controller.printingItem = pdfData
+        controller.present(animated: true)
+    }
+
+    static func composeA4PrintSheet300DpiPdf(
+        images: [UIImage],
+        preset: PhotoPrintLayoutPreset,
+        copiesCount: Int,
+        includeCropMarks: Bool
+    ) -> Data {
+        let layout = PhotoViewerAlgorithms.computeA4PrintLayout300Dpi(
+            preset: preset,
+            copiesCount: copiesCount,
+            includeCropMarks: includeCropMarks
+        )
+        let pageRect = CGRect(x: 0, y: 0, width: A4PrintSheetLayout.a4WidthPt, height: A4PrintSheetLayout.a4HeightPt)
+        let prepared: [UIImage] = images.map { StudioImageEngine.normalizeOrientation($0, maxDimension: 2400) }
+        let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
+
+        return renderer.pdfData { ctx in
+            ctx.beginPage()
+            let cg = ctx.cgContext
+            UIColor.white.setFill()
+            cg.fill(pageRect)
+
+            guard !prepared.isEmpty else { return }
+
+            for slot in layout.slots {
+                let srcImg = prepared[slot.index % prepared.count]
+                let dst = CGRect(x: slot.xPt, y: slot.yPt, width: slot.widthPt, height: slot.heightPt)
+                drawPrintPhotoInSlot(image: srcImg, dst: dst, rotateLandscape: slot.rotateLandscape, cg: cg)
+            }
+
+            if !layout.cropMarks.isEmpty {
+                UIColor(white: 0.32, alpha: 0.85).setStroke()
+                for mk in layout.cropMarks {
+                    let p = UIBezierPath()
+                    p.lineWidth = 0.45
+                    p.move(to: CGPoint(x: mk.x1Pt, y: mk.y1Pt))
+                    p.addLine(to: CGPoint(x: mk.x2Pt, y: mk.y2Pt))
+                    p.stroke()
+                }
+            }
+        }
+    }
+
+    static func composeA4PrintSheet300DpiImage(
+        images: [UIImage],
+        preset: PhotoPrintLayoutPreset,
+        copiesCount: Int,
+        includeCropMarks: Bool
+    ) -> UIImage {
+        let layout = PhotoViewerAlgorithms.computeA4PrintLayout300Dpi(
+            preset: preset,
+            copiesCount: copiesCount,
+            includeCropMarks: includeCropMarks
+        )
+        let canvasSize = CGSize(width: A4PrintSheetLayout.a4WidthPx, height: A4PrintSheetLayout.a4HeightPx)
+        let prepared: [UIImage] = images.map { StudioImageEngine.normalizeOrientation($0, maxDimension: 2400) }
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+
+        return UIGraphicsImageRenderer(size: canvasSize, format: fmt).image { ctx in
+            let cg = ctx.cgContext
+            UIColor.white.setFill()
+            cg.fill(CGRect(origin: .zero, size: canvasSize))
+
+            guard !prepared.isEmpty else { return }
+
+            for slot in layout.slots {
+                let srcImg = prepared[slot.index % prepared.count]
+                let dst = CGRect(x: slot.xPx, y: slot.yPx, width: slot.widthPx, height: slot.heightPx)
+                drawPrintPhotoInSlot(image: srcImg, dst: dst, rotateLandscape: slot.rotateLandscape, cg: cg)
+            }
+
+            if !layout.cropMarks.isEmpty {
+                UIColor(white: 0.28, alpha: 0.90).setStroke()
+                for mk in layout.cropMarks {
+                    let p = UIBezierPath()
+                    p.lineWidth = 1.8
+                    p.move(to: CGPoint(x: mk.x1Px, y: mk.y1Px))
+                    p.addLine(to: CGPoint(x: mk.x2Px, y: mk.y2Px))
+                    p.stroke()
+                }
+            }
+        }
+    }
+
+    private static func drawPrintPhotoInSlot(
+        image: UIImage,
+        dst: CGRect,
+        rotateLandscape: Bool,
+        cg: CGContext
+    ) {
+        cg.saveGState()
+        UIBezierPath(rect: dst).addClip()
+        let isPortraitImg = image.size.height > image.size.width
+        if rotateLandscape && isPortraitImg {
+            cg.translateBy(x: dst.midX, y: dst.midY)
+            cg.rotate(by: -.pi * 0.5)
+            let rotDst = CGRect(x: -dst.height * 0.5, y: -dst.width * 0.5, width: dst.height, height: dst.width)
+            let scale = max(rotDst.width / max(1, image.size.width), rotDst.height / max(1, image.size.height))
+            let dw = image.size.width * scale
+            let dh = image.size.height * scale
+            image.draw(in: CGRect(x: rotDst.midX - dw * 0.5, y: rotDst.midY - dh * 0.5, width: dw, height: dh))
+        } else {
+            let scale = max(dst.width / max(1, image.size.width), dst.height / max(1, image.size.height))
+            let dw = image.size.width * scale
+            let dh = image.size.height * scale
+            image.draw(in: CGRect(x: dst.midX - dw * 0.5, y: dst.midY - dh * 0.5, width: dw, height: dh))
+        }
+        cg.restoreGState()
+    }
+
+    @MainActor
+    static func presentAirPrintPdfData(_ pdfData: Data, jobName: String = "瞬贴 300 DPI 相片排版打印") {
+        guard !pdfData.isEmpty else { return }
         let info = UIPrintInfo(dictionary: nil)
         info.jobName = jobName
         info.outputType = .photo

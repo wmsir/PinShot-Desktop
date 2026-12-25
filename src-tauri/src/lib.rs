@@ -1642,9 +1642,36 @@ fn extract_first_media_arg(args: &[String], cwd: Option<&str>) -> Option<String>
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Headless fast-path for Windows Explorer cascading menu (`--quick-convert <op> <file>`)
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--quick-convert") {
+        if let (Some(op), Some(input)) = (raw_args.get(pos + 1), raw_args.get(pos + 2)) {
+            let _ = pinshot_platform::photo_pro::run_cli_quick_convert_file(
+                op,
+                std::path::Path::new(input),
+            );
+            return;
+        }
+    }
+
     tauri::Builder::default()
         // Single-instance plugin MUST be registered FIRST in Tauri v2.
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let raw_cli: Vec<String> = argv.iter().skip(1).cloned().collect();
+            if let Some(pos) = raw_cli.iter().position(|a| a == "--quick-convert") {
+                if let (Some(op), Some(input)) = (
+                    raw_cli.get(pos + 1).cloned(),
+                    raw_cli.get(pos + 2).cloned(),
+                ) {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = pinshot_platform::photo_pro::run_cli_quick_convert_file(
+                            &op,
+                            std::path::Path::new(&input),
+                        );
+                    });
+                    return;
+                }
+            }
             let consented = app
                 .try_state::<AppState>()
                 .is_some_and(|st| st.is_privacy_consent_accepted());
@@ -2165,7 +2192,14 @@ pub fn run() {
             commands::live_assist::set_live_assist_draw_mode,
             commands::live_assist::clear_live_assist_drawings,
             commands::live_assist::get_live_assist_state,
+            commands::live_assist::set_live_assist_masked_windows,
             commands::upload::upload_share_page_binary,
+            commands::upload::upload_official_cloud_share_binary,
+            commands::upload::get_official_cloud_share_stats,
+            commands::upload::delete_official_cloud_share,
+            commands::media::generate_cursor_auto_zooms,
+            commands::media::auto_cut_video_silences,
+            commands::media::detect_scroll_subviewport,
             commands::photo_pro::get_photo_file_association_status,
             commands::photo_pro::register_photo_file_associations,
             commands::photo_pro::unregister_photo_file_associations,
@@ -2176,6 +2210,12 @@ pub fn run() {
             commands::photo_pro::photo_strip_exif_privacy,
             commands::photo_pro::photo_strip_exif_privacy_batch,
             commands::photo_pro::photo_update_exif_datetime,
+            commands::photo_pro::photo_render_pdf_page,
+            commands::photo_pro::photo_parse_cad_scene,
+            commands::photo_pro::photo_develop_raw_preview,
+            commands::photo_pro::photo_compose_print_sheet,
+            commands::photo_pro::photo_scan_gallery_folder,
+            commands::photo_pro::photo_set_item_rating_tag,
             commands::photo_ai::get_vision_ai_packs,
             commands::photo_ai::download_vision_ai_pack,
             commands::photo_ai::import_vision_ai_pack_file,
@@ -2183,6 +2223,7 @@ pub fn run() {
             commands::photo_ai::photo_ai_super_res,
             commands::photo_ai::photo_ai_smart_cutout,
             commands::photo_ai::photo_ai_smart_inpaint,
+            commands::photo_ai::photo_ai_restore_old_photo,
             commands::doc_studio::doc_auto_detect_quad,
             commands::doc_studio::doc_scan_enhance_file,
             commands::doc_studio::doc_compose_id_card_a4,
@@ -2205,6 +2246,19 @@ pub fn run() {
             commands::doc_studio::doc_cloud_list_dir,
             commands::doc_studio::doc_cloud_download_file,
             commands::doc_studio::doc_cloud_upload_file,
+            commands::doc_studio::doc_recognize_formulas,
+            commands::doc_studio::doc_book_scan_process,
+            commands::doc_studio::doc_office_to_pdf,
+            commands::doc_studio::doc_pdf_render_pages_preview,
+            commands::doc_studio::doc_load_image_preview_frame,
+            commands::doc_studio::doc_pdf_apply_visual_edits,
+            commands::doc_studio::doc_cloud_oauth_authorize,
+            commands::doc_studio::doc_cloud_sync_vault,
+            commands::doc_studio::doc_batch_invoices_to_xlsx,
+            commands::doc_studio::doc_compare_contracts,
+            commands::doc_studio::doc_auto_count_objects,
+            commands::doc_studio::doc_save_counted_proof_image,
+            commands::doc_studio::doc_business_card_to_vcf,
             commands::capture::get_color_swatches,
             commands::capture::delete_color_swatch,
             commands::capture::clear_color_swatches,

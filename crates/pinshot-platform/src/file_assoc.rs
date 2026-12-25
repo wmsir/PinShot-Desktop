@@ -15,6 +15,20 @@ pub const SUPPORTED_PHOTO_ASSOC_EXTENSIONS: &[&str] = &[
     "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "psd", "svg", "ico", "dxf", "dwg",
 ];
 
+/// Cascading Windows Explorer Quick-Convert & Privacy-Clean sub-commands (`PinShot.QuickConvert`).
+pub const QUICK_CONVERT_SUBCOMMANDS: &[(&str, &str, &str)] = &[
+    ("01_to_jpg", "转为 JPG 照片", "jpg"),
+    ("02_to_png", "转为 PNG 无损图", "png"),
+    ("03_to_webp", "转为 WebP 高压缩图", "webp"),
+    ("04_to_pdf", "转为 PDF 单页文档", "pdf"),
+    ("05_strip_privacy", "剥离隐私元数据", "strip-privacy"),
+];
+
+/// Formats the CLI command line invoked by Explorer's cascading `PinShot.QuickConvert` menu.
+pub fn build_quick_convert_command_line(exe_str: &str, target_op: &str) -> String {
+    format!("\"{exe_str}\" --quick-convert {target_op} \"%1\"")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileAssociationStatus {
@@ -164,8 +178,8 @@ pub fn open_os_default_apps_settings() -> PlatformResult<()> {
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::{
-        supported_extensions_vec, FileAssociationStatus, PlatformError, PlatformResult,
-        SUPPORTED_PHOTO_ASSOC_EXTENSIONS,
+        build_quick_convert_command_line, supported_extensions_vec, FileAssociationStatus,
+        PlatformError, PlatformResult, QUICK_CONVERT_SUBCOMMANDS, SUPPORTED_PHOTO_ASSOC_EXTENSIONS,
     };
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -177,11 +191,15 @@ mod win_impl {
     };
 
     const PROG_ID: &str = "PinShot.PhotoViewer";
+    const QUICK_CONVERT_PROG_ID: &str = "PinShot.QuickConvert";
     const REGISTERED_APP_NAME: &str = "PinShotPhotoViewer";
     const CAPABILITIES_PATH: &str = "Software\\PinShot\\PhotoViewer\\Capabilities";
     const FILE_ASSOC_PATH: &str = "Software\\PinShot\\PhotoViewer\\Capabilities\\FileAssociations";
     const CONTEXT_MENU_PATH: &str =
         "Software\\Classes\\SystemFileAssociations\\image\\shell\\PinShotPhotoViewer";
+    const QUICK_CONVERT_MENU_PATH: &str =
+        "Software\\Classes\\SystemFileAssociations\\image\\shell\\PinShot.QuickConvert";
+    const QUICK_CONVERT_STORE_PATH: &str = "Software\\Classes\\PinShot.QuickConvert";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     #[link(name = "shell32")]
@@ -324,7 +342,8 @@ mod win_impl {
             }
         }
         let context_menu_installed =
-            hkcu_value_exists(&format!("{CONTEXT_MENU_PATH}\\command"), None);
+            hkcu_value_exists(&format!("{CONTEXT_MENU_PATH}\\command"), None)
+                || hkcu_value_exists(QUICK_CONVERT_MENU_PATH, Some("MUIVerb"));
 
         let platform_hint = if registered.is_empty() {
             "勾选常用图片格式后点击「设为默认看图软件」，无需管理员权限即可完成用户级关联。".to_string()
@@ -386,13 +405,49 @@ mod win_impl {
             }
         }
 
-        // 4. Optional Explorer right-click menu on image files
+        // 4. Optional Explorer right-click menu + zero-UAC cascading Quick-Convert menu (`PinShot.QuickConvert`)
         if register_context_menu {
             set_sz_value(CONTEXT_MENU_PATH, None, "用瞬贴极速看图打开")?;
             set_sz_value(CONTEXT_MENU_PATH, Some("Icon"), &icon_ref)?;
             set_sz_value(&format!("{CONTEXT_MENU_PATH}\\command"), None, &open_cmd)?;
+
+            // Zero-UAC HKCU cascading menu (`MUIVerb = "瞬贴快捷转换与清理"`, `SubCommands = ""`,
+            // `ExtendedSubCommandsKey = "PinShot.QuickConvert"`)
+            for menu_root in [
+                QUICK_CONVERT_MENU_PATH.to_string(),
+                format!("{prog_root}\\shell\\{QUICK_CONVERT_PROG_ID}"),
+            ] {
+                set_sz_value(&menu_root, Some("MUIVerb"), "瞬贴快捷转换与清理")?;
+                set_sz_value(&menu_root, Some("Icon"), &icon_ref)?;
+                set_sz_value(&menu_root, Some("SubCommands"), "")?;
+                set_sz_value(
+                    &menu_root,
+                    Some("ExtendedSubCommandsKey"),
+                    QUICK_CONVERT_PROG_ID,
+                )?;
+                for &(verb_key, label, target_op) in QUICK_CONVERT_SUBCOMMANDS {
+                    let sub_path = format!("{menu_root}\\shell\\{verb_key}");
+                    let sub_cmd = build_quick_convert_command_line(&exe_str, target_op);
+                    set_sz_value(&sub_path, None, label)?;
+                    set_sz_value(&sub_path, Some("MUIVerb"), label)?;
+                    set_sz_value(&sub_path, Some("Icon"), &icon_ref)?;
+                    set_sz_value(&format!("{sub_path}\\command"), None, &sub_cmd)?;
+                }
+            }
+
+            // Populate HKCU\Software\Classes\PinShot.QuickConvert\shell\<verb> for ExtendedSubCommandsKey
+            for &(verb_key, label, target_op) in QUICK_CONVERT_SUBCOMMANDS {
+                let sub_path = format!("{QUICK_CONVERT_STORE_PATH}\\shell\\{verb_key}");
+                let sub_cmd = build_quick_convert_command_line(&exe_str, target_op);
+                set_sz_value(&sub_path, None, label)?;
+                set_sz_value(&sub_path, Some("MUIVerb"), label)?;
+                set_sz_value(&sub_path, Some("Icon"), &icon_ref)?;
+                set_sz_value(&format!("{sub_path}\\command"), None, &sub_cmd)?;
+            }
         } else {
             delete_hkcu_tree_ignore_missing(CONTEXT_MENU_PATH);
+            delete_hkcu_tree_ignore_missing(QUICK_CONVERT_MENU_PATH);
+            delete_hkcu_tree_ignore_missing(QUICK_CONVERT_STORE_PATH);
         }
 
         notify_shell_associations_changed();
@@ -401,9 +456,11 @@ mod win_impl {
 
     pub fn unregister() -> PlatformResult<FileAssociationStatus> {
         delete_hkcu_tree_ignore_missing(&format!("Software\\Classes\\{PROG_ID}"));
+        delete_hkcu_tree_ignore_missing(QUICK_CONVERT_STORE_PATH);
         delete_hkcu_tree_ignore_missing("Software\\PinShot\\PhotoViewer");
         delete_hkcu_value_ignore_missing("Software\\RegisteredApplications", REGISTERED_APP_NAME);
         delete_hkcu_tree_ignore_missing(CONTEXT_MENU_PATH);
+        delete_hkcu_tree_ignore_missing(QUICK_CONVERT_MENU_PATH);
         for ext in SUPPORTED_PHOTO_ASSOC_EXTENSIONS {
             let open_with_key = format!("Software\\Classes\\.{ext}\\OpenWithProgids");
             delete_hkcu_value_ignore_missing(&open_with_key, PROG_ID);
@@ -685,5 +742,14 @@ mod tests {
                 "dwg".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn quick_convert_cascading_subcommands_cover_all_five_operations() {
+        assert_eq!(QUICK_CONVERT_SUBCOMMANDS.len(), 5);
+        let ops: Vec<&str> = QUICK_CONVERT_SUBCOMMANDS.iter().map(|i| i.2).collect();
+        assert_eq!(ops, vec!["jpg", "png", "webp", "pdf", "strip-privacy"]);
+        let cmd = build_quick_convert_command_line(r"C:\App\PinShot.exe", "webp");
+        assert_eq!(cmd, r#""C:\App\PinShot.exe" --quick-convert webp "%1""#);
     }
 }

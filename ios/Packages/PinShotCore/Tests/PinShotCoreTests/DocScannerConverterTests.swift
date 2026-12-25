@@ -864,4 +864,402 @@ final class DocScannerConverterTests: XCTestCase {
         XCTAssertTrue(formBody.contains("size=42"))
         XCTAssertFalse(formBody.contains("+"))
     }
+
+    // MARK: - 11. Math & Chemistry Formula Recognizer (LaTeX, MathML, Word OMML & Spatial 2D Boxes)
+
+    func testMathAndChemistryFormulaRecognitionAndDocxOmmlEmbedding() {
+        let quadFormula = MathChemFormulaRecognizer.recognizeFormula(from: "x = (-b ± √(b^2 - 4ac))/(2a)")
+        XCTAssertEqual(quadFormula.kind, .math)
+        XCTAssertTrue(quadFormula.latex.contains("\\frac"))
+        XCTAssertTrue(quadFormula.latex.contains("\\sqrt"))
+        XCTAssertTrue(quadFormula.mathML.contains("<mfrac>"))
+        XCTAssertTrue(quadFormula.mathML.contains("<msqrt>"))
+        XCTAssertTrue(quadFormula.omml.contains("<m:oMathPara><m:oMath>"))
+        XCTAssertTrue(quadFormula.omml.contains("<m:f>"))
+        XCTAssertTrue(quadFormula.omml.contains("<m:rad>"))
+
+        let integralFormula = MathChemFormulaRecognizer.recognizeFormula(from: "\\int_{0}^{1} x^{2} dx")
+        XCTAssertTrue(integralFormula.latex.contains("\\int"))
+        XCTAssertTrue(integralFormula.mathML.contains("<munderover>"))
+        XCTAssertTrue(integralFormula.omml.contains("<m:nary>"))
+
+        let matrixFormula = MathChemFormulaRecognizer.recognizeFormula(from: "[1, 2; 3, 4]")
+        XCTAssertTrue(matrixFormula.latex.contains("\\begin{bmatrix}"))
+        XCTAssertTrue(matrixFormula.mathML.contains("<mtable>"))
+        XCTAssertTrue(matrixFormula.omml.contains("<m:m>"))
+
+        let chemFormula = MathChemFormulaRecognizer.recognizeFormula(from: "2H2 + O2 = 2H2O")
+        XCTAssertEqual(chemFormula.kind, .chemistry)
+        XCTAssertTrue(chemFormula.latex.contains("_{\(2)}") || chemFormula.latex.contains("_{2}"))
+        XCTAssertTrue(chemFormula.mathML.contains("<msub>"))
+        XCTAssertTrue(chemFormula.omml.contains("<m:sSub>"))
+
+        // Spatial 2D fraction from OCR bounding boxes (numerator above horizontal bar above denominator)
+        let spatialBoxes = [
+            OcrLineBox(text: "y =", left: 0.10, top: 0.44, right: 0.22, bottom: 0.50),
+            OcrLineBox(text: "a + b", left: 0.28, top: 0.36, right: 0.48, bottom: 0.42),
+            OcrLineBox(text: "————", left: 0.26, top: 0.45, right: 0.50, bottom: 0.48),
+            OcrLineBox(text: "c + d", left: 0.28, top: 0.51, right: 0.48, bottom: 0.57)
+        ]
+        let spatialFormulas = MathChemFormulaRecognizer.extractFormulasFromOcrBoxes(spatialBoxes)
+        XCTAssertFalse(spatialFormulas.isEmpty)
+        XCTAssertTrue(spatialFormulas[0].latex.contains("\\frac"))
+        XCTAssertTrue(spatialFormulas[0].omml.contains("<m:f>"))
+
+        // Embed native OMML & 2-column layout in DOCX
+        let docx = OfficeOpenXmlExporter.buildDocx(
+            title: "公式与双栏测试",
+            paragraphs: ["正文引言", "$$E = mc^2$$"],
+            tables: [],
+            embeddedPageJpegs: [],
+            includeImages: false,
+            formulas: [quadFormula, chemFormula],
+            columnCount: 2
+        )
+        let entries = unpackStoredZip(docx)
+        let docXml = String(data: entries["word/document.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(docXml.contains("xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\""))
+        XCTAssertTrue(docXml.contains("<m:oMathPara>"))
+        XCTAssertTrue(docXml.contains("<w:cols w:num=\"2\""))
+    }
+
+    // MARK: - 12. Book Scan Mode (Spine Split, 3D Decurve & Border Finger Removal)
+
+    func testBookSpreadSplitDecurveAndEdgeFingerEraser() {
+        let w = 120, h = 80
+        var spread = [UInt8](repeating: 242, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let o = (y * w + x) * 4
+                spread[o + 3] = 255
+                // Dark spine valley centered at x = 58
+                let distSpine = abs(x - 58)
+                if distSpine <= 4 {
+                    let shade = UInt8(110 + distSpine * 25)
+                    spread[o] = shade; spread[o + 1] = shade; spread[o + 2] = shade
+                }
+            }
+        }
+        let split = DocScannerAlgorithms.splitBookSpreadRgba(rgba: Data(spread), width: w, height: h)
+        XCTAssertEqual(split.leftWidth + split.rightWidth, w)
+        XCTAssertEqual(Double(split.spineX), 58.0, accuracy: 4.0)
+        XCTAssertEqual(split.leftRgba.count, split.leftWidth * h * 4)
+        XCTAssertEqual(split.rightRgba.count, split.rightWidth * h * 4)
+
+        let decurved = DocScannerAlgorithms.decurveBookPageRgba(
+            rgba: split.leftRgba,
+            width: split.leftWidth,
+            height: h,
+            isRightPage: false
+        )
+        XCTAssertEqual(decurved.count, split.leftRgba.count)
+        // Spine shadow near right edge of left page should be brightened by shadow compensation
+        let spineEdgeOff = (40 * split.leftWidth + (split.leftWidth - 2)) * 4
+        XCTAssertGreaterThan(decurved[spineEdgeOff], split.leftRgba[spineEdgeOff])
+
+        // Border-connected finger skin blob vs interior warm patch
+        let pw = 60, ph = 60
+        var page = [UInt8](repeating: 245, count: pw * ph * 4)
+        for i in 0..<(pw * ph) { page[i * 4 + 3] = 255 }
+        // Left border finger (x: 0..<8, y: 20..<36) -> skin RGB (212, 152, 126)
+        for y in 20..<36 {
+            for x in 0..<8 {
+                let o = (y * pw + x) * 4
+                page[o] = 212; page[o + 1] = 152; page[o + 2] = 126
+            }
+        }
+        // Interior warm illustration not connected to page margin (x: 26..<34, y: 26..<34)
+        for y in 26..<34 {
+            for x in 26..<34 {
+                let o = (y * pw + x) * 4
+                page[o] = 212; page[o + 1] = 152; page[o + 2] = 126
+            }
+        }
+        let cleaned = DocScannerAlgorithms.eraseEdgeFingersRgba(rgba: Data(page), width: pw, height: ph)
+        let fingerOff = (28 * pw + 3) * 4
+        let interiorOff = (30 * pw + 30) * 4
+        XCTAssertGreaterThan(cleaned[fingerOff], 228, "Border finger must be inpainted to paper tone")
+        XCTAssertEqual(cleaned[interiorOff], 212, "Interior non-border illustration must not be erased")
+    }
+
+    // MARK: - 13. Merged-Cell Tables, 2-Column Detection & Reverse Office Parser (.docx/.xlsx/.pptx)
+
+    func testMergedCellTablesTwoColumnLayoutAndReverseOfficeParser() throws {
+        // Merged header spanning all 3 columns + normal 3-col rows
+        let boxes = [
+            OcrLineBox(text: "年度预算总表", left: 0.06, top: 0.08, right: 0.88, bottom: 0.13),
+            OcrLineBox(text: "科目", left: 0.06, top: 0.18, right: 0.24, bottom: 0.22),
+            OcrLineBox(text: "上半年", left: 0.38, top: 0.18, right: 0.54, bottom: 0.22),
+            OcrLineBox(text: "下半年", left: 0.70, top: 0.18, right: 0.88, bottom: 0.22),
+            OcrLineBox(text: "研发", left: 0.06, top: 0.26, right: 0.22, bottom: 0.30),
+            OcrLineBox(text: "500", left: 0.40, top: 0.26, right: 0.50, bottom: 0.30),
+            OcrLineBox(text: "600", left: 0.72, top: 0.26, right: 0.84, bottom: 0.30)
+        ]
+        guard let mergedTbl = DocScannerAlgorithms.reconstructTableFromBoxes(lines: boxes) else {
+            XCTFail("Expected merged-cell table reconstruction")
+            return
+        }
+        XCTAssertEqual(mergedTbl.columnCount, 3)
+        XCTAssertTrue(mergedTbl.mergedSpans.contains(where: { $0.startRow == 0 && $0.startCol == 0 && $0.colSpan == 3 }))
+
+        // Verify <w:gridSpan>, <w:vMerge> in DOCX and <mergeCells> in XLSX
+        let customTable = RecognizedTable(
+            rows: [
+                ["跨三列表头", "", ""],
+                ["大类A", "子项1", "100"],
+                ["", "子项2", "200"]
+            ],
+            columnCount: 3,
+            mergedSpans: [
+                TableMergedSpan(startRow: 0, startCol: 0, rowSpan: 1, colSpan: 3),
+                TableMergedSpan(startRow: 1, startCol: 0, rowSpan: 2, colSpan: 1)
+            ]
+        )
+        let docxData = OfficeOpenXmlExporter.buildDocx(
+            title: "合并表格文档",
+            paragraphs: ["# 第一章 概述", "正文段落内容。"],
+            tables: [customTable],
+            includeImages: false,
+            columnCount: 2
+        )
+        let docxEntries = unpackStoredZip(docxData)
+        let wordXml = String(data: docxEntries["word/document.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(wordXml.contains("<w:gridSpan w:val=\"3\"/>"))
+        XCTAssertTrue(wordXml.contains("<w:vMerge w:val=\"restart\"/>"))
+        XCTAssertTrue(wordXml.contains("<w:vMerge/>"))
+
+        let xlsxData = OfficeOpenXmlExporter.buildXlsx(sheetName: "合并表", table: customTable)
+        let xlsxEntries = unpackStoredZip(xlsxData)
+        let sheetXml = String(data: xlsxEntries["xl/worksheets/sheet1.xml"] ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(sheetXml.contains("<mergeCells count=\"2\">"))
+        XCTAssertTrue(sheetXml.contains("ref=\"A1:C1\""))
+        XCTAssertTrue(sheetXml.contains("ref=\"A2:A3\""))
+
+        // Reverse OfficeOpenXmlParser round-trip for .docx, .xlsx, .pptx
+        let parsedDocx = try OfficeOpenXmlParser.parseOfficeArchive(data: docxData, fileExtension: "docx", fallbackTitle: "合并表格文档").get()
+        XCTAssertEqual(parsedDocx.format, .docx)
+        XCTAssertEqual(parsedDocx.columnCount, 2)
+        XCTAssertFalse(parsedDocx.docxBlocks.isEmpty)
+
+        let parsedXlsx = try OfficeOpenXmlParser.parseOfficeArchive(data: xlsxData, fileExtension: "xlsx", fallbackTitle: "预算表").get()
+        XCTAssertEqual(parsedXlsx.format, .xlsx)
+        XCTAssertEqual(parsedXlsx.xlsxSheets.count, 1)
+        XCTAssertEqual(parsedXlsx.xlsxSheets[0].table.rows[1][1], "子项1")
+        XCTAssertEqual(parsedXlsx.xlsxSheets[0].table.mergedSpans.count, 2)
+
+        let pptxData = OfficeOpenXmlExporter.buildPptx(
+            title: "季度演示",
+            slideJpegs: [(data: Data(), widthPx: 1600, heightPx: 900)],
+            pageOcrBoxes: [[OcrLineBox(text: "核心增长指标", left: 0.1, top: 0.2, right: 0.7, bottom: 0.3)]],
+            layoutMode: .editableTextOnly
+        )
+        let parsedPptx = try OfficeOpenXmlParser.parseOfficeArchive(data: pptxData, fileExtension: "pptx", fallbackTitle: "季度演示").get()
+        XCTAssertEqual(parsedPptx.format, .pptx)
+        XCTAssertEqual(parsedPptx.pptxSlides.count, 1)
+        XCTAssertEqual(parsedPptx.pptxSlides[0].textBoxes.first?.text, "核心增长指标")
+
+        // 2-Column layout detection
+        let twoColLines = [
+            OcrLineBox(text: "论文总标题", left: 0.20, top: 0.05, right: 0.80, bottom: 0.09),
+            OcrLineBox(text: "左栏第一行", left: 0.06, top: 0.16, right: 0.44, bottom: 0.20),
+            OcrLineBox(text: "左栏第二行", left: 0.06, top: 0.24, right: 0.44, bottom: 0.28),
+            OcrLineBox(text: "左栏第三行", left: 0.06, top: 0.32, right: 0.44, bottom: 0.36),
+            OcrLineBox(text: "右栏第一行", left: 0.56, top: 0.16, right: 0.94, bottom: 0.20),
+            OcrLineBox(text: "右栏第二行", left: 0.56, top: 0.24, right: 0.94, bottom: 0.28),
+            OcrLineBox(text: "右栏第三行", left: 0.56, top: 0.32, right: 0.94, bottom: 0.36)
+        ]
+        let twoColRes = DocScannerAlgorithms.detectTwoColumnLayout(lines: twoColLines)
+        XCTAssertTrue(twoColRes.isTwoColumn)
+        XCTAssertEqual(twoColRes.orderedLines.map(\.text), [
+            "论文总标题", "左栏第一行", "左栏第二行", "左栏第三行", "右栏第一行", "右栏第二行", "右栏第三行"
+        ])
+    }
+
+    // MARK: - 14. Cloud OAuth 2.0 PKCE (RFC 7636 Vector), OneDrive Graph & /PinShot-DocVault/ Sync
+
+    func testCloudOAuthPkceRfc7636OneDriveAndVaultSyncPlanner() throws {
+        // Official RFC 7636 Appendix B S256 test vector
+        let rfcVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let rfcChallenge = CloudOAuthPkceCodec.computeCodeChallengeS256(verifier: rfcVerifier)
+        XCTAssertEqual(rfcChallenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+        for provider in CloudOAuthProvider.allCases {
+            let authUrl = CloudOAuthPkceCodec.buildAuthorizationURL(
+                provider: provider,
+                clientId: "client_123",
+                state: "st_abc",
+                codeChallenge: rfcChallenge
+            )
+            XCTAssertNotNil(authUrl)
+            XCTAssertTrue(authUrl?.absoluteString.contains("code_challenge_method=S256") == true)
+        }
+
+        let cbOk = URL(string: "pinshot://oauth/callback?code=auth_code_99&state=st_abc")!
+        XCTAssertEqual(try CloudOAuthPkceCodec.extractAuthorizationCode(from: cbOk, expectedState: "st_abc").get(), "auth_code_99")
+
+        let cbBadState = URL(string: "pinshot://oauth/callback?code=auth_code_99&state=wrong")!
+        if case .failure(let err) = CloudOAuthPkceCodec.extractAuthorizationCode(from: cbBadState, expectedState: "st_abc") {
+            XCTAssertEqual(err.code, "STATE_MISMATCH")
+        } else {
+            XCTFail("Expected CSRF state mismatch failure")
+        }
+
+        let tokenJson = Data("""
+        {"access_token":"acc_tok_1","refresh_token":"ref_tok_1","expires_in":3600,"token_type":"Bearer"}
+        """.utf8)
+        let bundle = try CloudOAuthPkceCodec.parseOAuthTokenResponse(
+            tokenJson,
+            provider: .oneDrive,
+            clientId: "cid_1",
+            nowMs: 1_000_000
+        ).get()
+        XCTAssertEqual(bundle.accessToken, "acc_tok_1")
+        XCTAssertEqual(bundle.refreshToken, "ref_tok_1")
+        XCTAssertFalse(bundle.isExpiringSoon(nowMs: 1_500_000))
+        XCTAssertTrue(bundle.isExpiringSoon(nowMs: 1_000_000 + 3550 * 1000))
+
+        // Microsoft Graph OneDrive directory JSON
+        let odJson = Data("""
+        {
+          "value": [
+            {"id":"od_f1","name":"季度财报.xlsx","size":20480,"lastModifiedDateTime":"2026-12-22T10:00:00Z","file":{"mimeType":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}},
+            {"id":"od_d1","name":"PinShot-DocVault","size":0,"lastModifiedDateTime":"2026-12-22T09:00:00Z","folder":{"childCount":3}}
+          ]
+        }
+        """.utf8)
+        let odItems = try CloudDriveOpenApiCodec.parseOneDriveChildrenJSON(odJson, sourceId: "od1", currentRemoteDir: "/").get()
+        XCTAssertEqual(odItems.count, 2)
+        XCTAssertTrue(odItems[0].isDirectory)
+        XCTAssertEqual(odItems[1].name, "季度财报.xlsx")
+
+        // Bidirectional /PinShot-DocVault/ sync planner
+        let localFiles = [
+            VaultSyncFileMeta(fileName: "local_only.pdf", localPath: "/tmp/local_only.pdf", sizeBytes: 1000, modifiedMs: 5000, mimeType: "application/pdf"),
+            VaultSyncFileMeta(fileName: "same.pdf", localPath: "/tmp/same.pdf", sizeBytes: 2000, modifiedMs: 5000, mimeType: "application/pdf"),
+            VaultSyncFileMeta(fileName: "older_local.pdf", localPath: "/tmp/older_local.pdf", sizeBytes: 1500, modifiedMs: 3000, mimeType: "application/pdf")
+        ]
+        let remoteFiles = [
+            CloudDriveDocItem(id: "r1", sourceId: "s1", name: "same.pdf", remotePath: "/PinShot-DocVault/same.pdf", isDirectory: false, sizeBytes: 2000, modifiedMs: 5500, mimeType: "application/pdf", ext: "pdf"),
+            CloudDriveDocItem(id: "r2", sourceId: "s1", name: "older_local.pdf", remotePath: "/PinShot-DocVault/older_local.pdf", isDirectory: false, sizeBytes: 1800, modifiedMs: 9000, mimeType: "application/pdf", ext: "pdf"),
+            CloudDriveDocItem(id: "r3", sourceId: "s1", name: "remote_only.docx", remotePath: "/PinShot-DocVault/remote_only.docx", isDirectory: false, sizeBytes: 4096, modifiedMs: 8000, mimeType: "application/octet-stream", ext: "docx")
+        ]
+        let plan = DocVaultSyncPlanner.planBidirectionalSync(localFiles: localFiles, remoteItems: remoteFiles)
+        XCTAssertEqual(plan.toUpload.map(\.fileName), ["local_only.pdf"])
+        XCTAssertEqual(plan.toDownload.map(\.name), ["older_local.pdf", "remote_only.docx"])
+        XCTAssertEqual(plan.skippedUpToDate, ["same.pdf"])
+    }
+
+    // MARK: - 15. Four Vertical Pro Tools (Invoice Batch, Contract Diff, Photo Counter, Business Card vCard)
+
+    func testFourVerticalProToolsAlgorithms() {
+        // 1) Electronic Invoice Batch & Tax-Math Verifier
+        let inv1Text = """
+        电子发票（普通发票）
+        发票号码：24442000000088881111
+        开票日期：2026年12月20日
+        销售方名称：云端办公设备有限公司
+        不含税金额：¥1000.00
+        税额：¥130.00
+        价税合计（小写）：¥1130.00
+        """
+        let invBadMathText = """
+        发票号码：24442000000088882222
+        销售方名称：测试供应商
+        不含税金额：¥200.00
+        税额：¥26.00
+        价税合计（小写）：¥250.00
+        """
+        let r1 = InvoiceBatchAnalyzer.parseElectronicInvoice(text: inv1Text, sourceFileName: "a.pdf")
+        let r1Dup = InvoiceBatchAnalyzer.parseElectronicInvoice(text: inv1Text, sourceFileName: "a_copy.pdf")
+        let r2 = InvoiceBatchAnalyzer.parseElectronicInvoice(text: invBadMathText, sourceFileName: "b.pdf")
+
+        XCTAssertTrue(r1.taxMathValid)
+        XCTAssertFalse(r2.taxMathValid)
+
+        let batch = InvoiceBatchAnalyzer.analyzeBatch([r1, r1Dup, r2])
+        XCTAssertEqual(batch.duplicateCount, 2)
+        XCTAssertEqual(batch.taxMismatchCount, 1)
+        // Duplicate invoice amount is counted only once in reimbursement grand total (1130 + 250 = 1380)
+        XCTAssertEqual(batch.grandTotalAmount, 1380.0, accuracy: 0.01)
+
+        let reimbXlsx = InvoiceBatchAnalyzer.buildReimbursementXlsx(records: [r1, r2], applicant: "李明", department: "研发部")
+        XCTAssertEqual(Array(reimbXlsx.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+
+        // 2) Contract Anti-Tamper Diff
+        let contractA = "第一条 合同总金额为人民币 50,000 元，乙方不承担逾期违约金。"
+        let contractB = "第一条 合同总金额为人民币 80,000 元，乙方承担逾期违约金。"
+        let diff = ContractAntiTamperDiffEngine.compareContracts(originalText: contractA, revisedText: contractB)
+        XCTAssertLessThan(diff.similarityPct, 99.0)
+        XCTAssertFalse(diff.riskAlerts.isEmpty)
+        let htmlData = ContractAntiTamperDiffEngine.renderHtmlReport(diff)
+        XCTAssertTrue((String(data: htmlData, encoding: .utf8) ?? "").contains("80,000"))
+        let docxDiff = ContractAntiTamperDiffEngine.buildDocxReport(diff)
+        XCTAssertEqual(Array(docxDiff.prefix(4)), [0x50, 0x4B, 0x03, 0x04])
+
+        // 3) Photo Object Counter
+        let cw = 90, ch = 60
+        var countImg = [UInt8](repeating: 25, count: cw * ch * 4)
+        for i in 0..<(cw * ch) { countImg[i * 4 + 3] = 255 }
+        let centers = [(18, 18), (45, 18), (72, 18), (18, 42), (45, 42), (72, 42)]
+        for (cx, cy) in centers {
+            for y in (cy - 7)...(cy + 7) {
+                for x in (cx - 7)...(cx + 7) where (x - cx) * (x - cx) + (y - cy) * (y - cy) <= 49 {
+                    let o = (y * cw + x) * 4
+                    countImg[o] = 235; countImg[o + 1] = 235; countImg[o + 2] = 235
+                }
+            }
+        }
+        let detected = PhotoObjectCounterEngine.detectObjectsRgba(rgba: Data(countImg), width: cw, height: ch, preset: .steelPipes, sensitivity: 0.55)
+        XCTAssertEqual(detected.count, 6)
+        let afterRemove = PhotoObjectCounterEngine.toggleOrAddMarker(markers: detected, tapNormX: detected[0].normX, tapNormY: detected[0].normY)
+        XCTAssertFalse(afterRemove.added)
+        XCTAssertEqual(afterRemove.markers.count, 5)
+        XCTAssertEqual(afterRemove.markers.last?.index, 5)
+        let afterAdd = PhotoObjectCounterEngine.toggleOrAddMarker(markers: afterRemove.markers, tapNormX: 0.95, tapNormY: 0.95)
+        XCTAssertTrue(afterAdd.added)
+        XCTAssertEqual(afterAdd.markers.count, 6)
+
+        // 4) Business Card Extractor -> RFC 2426 vCard 3.0
+        let cardSample = """
+        张伟
+        首席架构师
+        星辰智联科技有限公司
+        研发中心
+        手机：13912345678
+        电话：021-68889999
+        邮箱：zhangwei@starlink-example.cn
+        网址：https://fwpt.cn
+        地址：上海市浦东新区张江高科技园区科苑路88号
+        """
+        let contact = BusinessCardExtractor.extractBusinessCard(from: cardSample)
+        XCTAssertEqual(contact.fullName, "张伟")
+        XCTAssertEqual(contact.jobTitle, "首席架构师")
+        XCTAssertEqual(contact.company, "星辰智联科技有限公司")
+        XCTAssertEqual(contact.mobilePhones, ["13912345678"])
+        XCTAssertEqual(contact.emails, ["zhangwei@starlink-example.cn"])
+
+        let vcf = String(data: BusinessCardExtractor.buildVCard30(contact), encoding: .utf8) ?? ""
+        XCTAssertTrue(vcf.contains("BEGIN:VCARD\r\nVERSION:3.0"))
+        XCTAssertTrue(vcf.contains("FN:张伟"))
+        XCTAssertTrue(vcf.contains("N:张;伟;;;"))
+        XCTAssertTrue(vcf.contains("TEL;TYPE=CELL,VOICE:13912345678"))
+        XCTAssertTrue(vcf.contains("END:VCARD\r\n"))
+    }
+
+    func testDeflateCompressedDocxUnpackAndParse() throws {
+        let deflateDocxBase64 = "UEsDBBQAAAAIAGgKml2i7cddawAAAHMAAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbBWMwQ3CMAwAV4n8bx14IISa9scEZYAomLSC2FFsIdie8Dzd6ablU17uTU134QCH0YMjTnLfOQe4rdfhDMs8rd9K6nrKGmAzqxdETRuVqKNU4m4e0kq0ji1jjekZM+HR+xMmYSO2wf4PwPkHUEsDBBQAAAAIAGgKml0NwyLH6QAAAEABAAARAAAAd29yZC9kb2N1bWVudC54bWyzsa/IzVEoSy0qzszPs1Uy1DNQUkjNS85PycxLt1UKDXHTtVCyt7Mpt0rJTy7NTc0rUQCqzyu2KrdVyigpKbDS1y9OzkjNTSzWyy9IzQPKpeUX5SaWALlF6frl+UUpBUX5yanFxUDjcnP0jQwMzPRzEzPzlEBGJuWnVILoAhBRBCJK7J4v2/181/4Xe9c86130cvWMZztaA1zcnvZ1P9+z8uneSc8WLn62dvGzae3PFux4uarn/Z4eEtU32uiDbAGRRWASbHdxanJJANgByfk5xQrlVnmlubZKRkr6YCUwWX2Yi/URoWEHAFBLAQIUABQAAAAIAGgKml2i7cddawAAAHMAAAATAAAAAAAAAAAAAACAAQAAAABbQ29udGVudF9UeXBlc10ueG1sUEsBAhQAFAAAAAgAaAqaXQ3DIsfpAAAAQAEAABEAAAAAAAAAAAAAAIABnAAAAHdvcmQvZG9jdW1lbnQueG1sUEsFBgAAAAACAAIAgAAAALQBAAAAAA=="
+        guard let zipData = Data(base64Encoded: deflateDocxBase64) else {
+            XCTFail("Invalid base64 DEFLATE fixture")
+            return
+        }
+        let parsed = try OfficeOpenXmlParser.parseOfficeArchive(data: zipData, fileExtension: "docx", fallbackTitle: "压缩文档").get()
+        XCTAssertEqual(parsed.format, .docx)
+        XCTAssertEqual(parsed.columnCount, 2)
+        XCTAssertEqual(parsed.docxBlocks.count, 1)
+        if case .paragraph(let txt, _) = parsed.docxBlocks[0] {
+            XCTAssertTrue(txt.contains("离线转换高清PDF压缩归档正文核验"))
+        } else {
+            XCTFail("Expected decoded DEFLATE paragraph block")
+        }
+    }
 }

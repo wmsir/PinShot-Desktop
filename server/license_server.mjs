@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const SERVER_VERSION = '1.14.0';
+export const SERVER_VERSION = '1.15.0';
 export const LICENSE_PREFIX = 'PINSHOT1';
 export const PRODUCT_ID_LIFETIME = 'cn.fwpt.pinshot.pro.lifetime';
 export const PRODUCT_ID_YEARLY = 'cn.fwpt.pinshot.pro.yearly';
@@ -56,6 +56,23 @@ export const MAX_BATCH_ISSUE_QUANTITY = 50;
 export const DEFAULT_MAX_DEVICES = 3;
 export const MAX_DEVICES_CAP = 50;
 export const MAX_BODY_BYTES = 128 * 1024;
+export const MAX_SHARE_UPLOAD_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_MAX_SHARE_TOTAL_BYTES = 5 * 1024 * 1024 * 1024;
+export const DEFAULT_SHARE_EXPIRES_HOURS = 168;
+export const MIN_SHARE_EXPIRES_HOURS = 1;
+export const MAX_SHARE_EXPIRES_HOURS = 720;
+export const MAX_COMMENTS_PER_SHARE = 200;
+export const ALLOWED_SHARE_MIMES = Object.freeze([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+  'application/pdf',
+]);
+const ALLOWED_SHARE_MIME_SET = new Set(ALLOWED_SHARE_MIMES);
+const SHARE_SHORT_ID_RE = /^[a-zA-Z0-9_-]{8,16}$/;
+const SHARE_FOLDER_SLUG_RE = /^[a-zA-Z0-9_-]{2,48}$/;
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const LEASE_DURATION_DAYS = 30;
 export const LEASE_DURATION_MS = LEASE_DURATION_DAYS * MS_PER_DAY;
@@ -1672,7 +1689,7 @@ function findStackableAccountYearlyLicense(records, nowMs, excludeLicenseId = ''
   return candidates[0];
 }
 
-function readRawBody(req) {
+function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -1681,13 +1698,15 @@ function readRawBody(req) {
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         settled = true;
-        const err = new Error('Request body too large');
+        chunks.length = 0;
+        const err = new Error('上传内容超过单次体积上限');
         err.statusCode = 413;
         err.errorCode = 'PAYLOAD_TOO_LARGE';
+        // Resume draining remaining bytes without buffering so HTTP 413 flushes cleanly before close
+        req.resume();
         reject(err);
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -1705,6 +1724,497 @@ function readRawBody(req) {
       reject(err);
     });
   });
+}
+
+function escapeHtmlText(raw) {
+  const str = String(raw ?? '');
+  let out = '';
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '&') out += '&amp;';
+    else if (ch === '<') out += '&lt;';
+    else if (ch === '>') out += '&gt;';
+    else if (ch === '"') out += '&quot;';
+    else if (ch === "'") out += '&#39;';
+    else out += ch;
+  }
+  return out;
+}
+
+function serializeSafeScriptJson(val) {
+  return JSON.stringify(val)
+    .replace(/&/g, '\\u0026')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function stripControlChars(raw, maxLen = 200) {
+  return String(raw ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function isValidShareShortId(raw) {
+  return SHARE_SHORT_ID_RE.test(String(raw || '').trim());
+}
+
+export function isValidShareFolderSlug(raw) {
+  return SHARE_FOLDER_SLUG_RE.test(String(raw || '').trim());
+}
+
+function extForShareMime(mime) {
+  switch (mime) {
+    case 'image/png':
+      return 'png';
+    case 'image/jpeg':
+      return 'jpg';
+    case 'image/webp':
+      return 'webp';
+    case 'image/gif':
+      return 'gif';
+    case 'video/mp4':
+      return 'mp4';
+    case 'application/pdf':
+      return 'pdf';
+    default:
+      return 'bin';
+  }
+}
+
+function generateShareShortId() {
+  let candidate = '';
+  while (!SHARE_SHORT_ID_RE.test(candidate)) {
+    candidate = crypto.randomBytes(9).toString('base64url').slice(0, 11);
+  }
+  return candidate;
+}
+
+function hashSharePassword(password, saltHex) {
+  const salt = Buffer.from(saltHex, 'hex');
+  return crypto.pbkdf2Sync(String(password), salt, 120_000, 32, 'sha256').toString('hex');
+}
+
+function verifySharePassword(password, saltHex, expectedHashHex) {
+  if (!password || !saltHex || !expectedHashHex) return false;
+  try {
+    const actualHex = hashSharePassword(password, saltHex);
+    const a = Buffer.from(actualHex, 'hex');
+    const b = Buffer.from(expectedHashHex, 'hex');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function parseCookies(cookieHeader) {
+  const map = new Map();
+  const raw = String(cookieHeader || '');
+  if (!raw) return map;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) {
+      try {
+        map.set(k, decodeURIComponent(v));
+      } catch {
+        map.set(k, v);
+      }
+    }
+  }
+  return map;
+}
+
+function parseUrlEncodedForm(rawBuf) {
+  const params = new URLSearchParams(rawBuf.toString('utf8'));
+  const obj = {};
+  for (const [k, v] of params.entries()) {
+    obj[k] = v;
+  }
+  return obj;
+}
+
+/**
+ * Disk-safe hosted cloud share storage under `${dataDir}/shares/` with automatic expired-item
+ * sweeping, max per-file & total byte caps, PBKDF2 password hashing, and spatial pin comments.
+ */
+export class CloudShareStore {
+  constructor(sharesDir, nowFn = () => Date.now(), options = {}) {
+    this.sharesDir = path.resolve(sharesDir);
+    this.nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
+    this.maxUploadBytes = Math.max(
+      1024,
+      Math.trunc(Number(options.maxUploadBytes || MAX_SHARE_UPLOAD_BYTES))
+    );
+    this.maxTotalBytes = Math.max(
+      this.maxUploadBytes,
+      Math.trunc(Number(options.maxTotalBytes || DEFAULT_MAX_SHARE_TOTAL_BYTES))
+    );
+    this.items = new Map(); // shortId -> metadata object
+    this.totalBytes = 0;
+    fs.mkdirSync(this.sharesDir, { recursive: true });
+    this.load();
+  }
+
+  _safeFilePair(shortId) {
+    const clean = String(shortId || '').trim();
+    if (!SHARE_SHORT_ID_RE.test(clean)) {
+      return null;
+    }
+    const metaPath = path.resolve(this.sharesDir, `${clean}.json`);
+    const binPath = path.resolve(this.sharesDir, `${clean}.bin`);
+    const prefix = this.sharesDir.endsWith(path.sep) ? this.sharesDir : `${this.sharesDir}${path.sep}`;
+    if (!metaPath.startsWith(prefix) || !binPath.startsWith(prefix)) {
+      return null;
+    }
+    return { shortId: clean, metaPath, binPath };
+  }
+
+  load() {
+    this.items.clear();
+    this.totalBytes = 0;
+    if (!fs.existsSync(this.sharesDir)) return;
+    const nowMs = this.nowFn();
+    const entries = fs.readdirSync(this.sharesDir);
+    const seenBins = new Set();
+
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const shortId = name.slice(0, -5);
+      const pair = this._safeFilePair(shortId);
+      if (!pair) continue;
+      try {
+        const raw = fs.readFileSync(pair.metaPath, 'utf8');
+        const meta = JSON.parse(raw);
+        if (!meta || typeof meta !== 'object' || !SHARE_SHORT_ID_RE.test(String(meta.shortId || ''))) {
+          continue;
+        }
+        if (!fs.existsSync(pair.binPath)) {
+          fs.rmSync(pair.metaPath, { force: true });
+          continue;
+        }
+        const stat = fs.statSync(pair.binPath);
+        const expiresAt = Math.trunc(Number(meta.expiresAt || 0));
+        if (expiresAt > 0 && nowMs >= expiresAt) {
+          fs.rmSync(pair.metaPath, { force: true });
+          fs.rmSync(pair.binPath, { force: true });
+          continue;
+        }
+        const normalized = {
+          shortId: pair.shortId,
+          title: stripControlChars(meta.title || '瞬贴云端分享', 120) || '瞬贴云端分享',
+          mimeType: ALLOWED_SHARE_MIME_SET.has(meta.mimeType) ? meta.mimeType : 'image/png',
+          sizeBytes: stat.size,
+          width: Math.max(0, Math.trunc(Number(meta.width || 0))),
+          height: Math.max(0, Math.trunc(Number(meta.height || 0))),
+          createdAt: Math.trunc(Number(meta.createdAt || nowMs)),
+          expiresAt,
+          allowDownload: meta.allowDownload !== false,
+          folderSlug: isValidShareFolderSlug(meta.folderSlug) ? String(meta.folderSlug).trim() : '',
+          passwordSaltHex: String(meta.passwordSaltHex || ''),
+          passwordHashHex: String(meta.passwordHashHex || ''),
+          manageTokenHash: String(meta.manageTokenHash || ''),
+          ownerAccountId: String(meta.ownerAccountId || ''),
+          viewCount: Math.max(0, Math.trunc(Number(meta.viewCount || 0))),
+          lastViewedAt: Math.max(0, Math.trunc(Number(meta.lastViewedAt || 0))),
+          comments: Array.isArray(meta.comments)
+            ? meta.comments
+                .filter((c) => c && typeof c === 'object' && typeof c.text === 'string')
+                .slice(0, MAX_COMMENTS_PER_SHARE)
+                .map((c, idx) => ({
+                  id: stripControlChars(c.id || `cmt_${idx + 1}`, 48),
+                  pinNumber: Math.max(1, Math.trunc(Number(c.pinNumber || idx + 1))),
+                  author: stripControlChars(c.author || '访客', 40) || '访客',
+                  text: stripControlChars(c.text, 800),
+                  xPct:
+                    c.xPct !== null && c.xPct !== undefined && Number.isFinite(Number(c.xPct))
+                      ? Math.max(0, Math.min(100, Math.round(Number(c.xPct) * 100) / 100))
+                      : null,
+                  yPct:
+                    c.yPct !== null && c.yPct !== undefined && Number.isFinite(Number(c.yPct))
+                      ? Math.max(0, Math.min(100, Math.round(Number(c.yPct) * 100) / 100))
+                      : null,
+                  createdAt: Math.trunc(Number(c.createdAt || nowMs)),
+                }))
+            : [],
+        };
+        this.items.set(pair.shortId, normalized);
+        this.totalBytes += stat.size;
+        seenBins.add(`${pair.shortId}.bin`);
+      } catch {
+        // Skip corrupted share metadata file
+      }
+    }
+
+    // Remove any orphan .bin payloads without valid .json metadata
+    for (const name of entries) {
+      if (name.endsWith('.bin') && !seenBins.has(name)) {
+        const shortId = name.slice(0, -4);
+        const pair = this._safeFilePair(shortId);
+        if (pair) {
+          try {
+            fs.rmSync(pair.binPath, { force: true });
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+
+  _writeMetaAtomic(record) {
+    const pair = this._safeFilePair(record.shortId);
+    if (!pair) throw new Error('Invalid share shortId');
+    fs.mkdirSync(this.sharesDir, { recursive: true });
+    const serialized = `${JSON.stringify(record, null, 2)}\n`;
+    const tmp = `${pair.metaPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, serialized, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmp, pair.metaPath);
+    } catch {
+      fs.copyFileSync(tmp, pair.metaPath);
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+
+  sweepExpired(nowMs = this.nowFn()) {
+    let removed = 0;
+    for (const [shortId, rec] of Array.from(this.items.entries())) {
+      if (rec.expiresAt > 0 && nowMs >= rec.expiresAt) {
+        this.deleteShare(shortId);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  getActive(shortId, nowMs = this.nowFn()) {
+    const pair = this._safeFilePair(shortId);
+    if (!pair) return { status: 'invalid', record: null };
+    const rec = this.items.get(pair.shortId);
+    if (!rec) return { status: 'not_found', record: null };
+    if (rec.expiresAt > 0 && nowMs >= rec.expiresAt) {
+      this.deleteShare(pair.shortId);
+      return { status: 'expired', record: null };
+    }
+    return { status: 'ok', record: rec, binPath: pair.binPath };
+  }
+
+  createShare({
+    title,
+    mimeType,
+    mediaBuffer,
+    password = '',
+    expiresHours = DEFAULT_SHARE_EXPIRES_HOURS,
+    allowDownload = true,
+    folderSlug = '',
+    width = 0,
+    height = 0,
+    ownerAccountId = '',
+    nowMs = this.nowFn(),
+  }) {
+    this.sweepExpired(nowMs);
+
+    const normMime = String(mimeType || '').trim().toLowerCase();
+    if (!ALLOWED_SHARE_MIME_SET.has(normMime)) {
+      const err = new Error('不支持的分享文件类型，仅支持 PNG/JPG/WebP/GIF 图片、MP4 视频与 PDF 文档');
+      err.statusCode = 415;
+      err.errorCode = 'UNSUPPORTED_MEDIA_TYPE';
+      throw err;
+    }
+
+    if (!Buffer.isBuffer(mediaBuffer) || mediaBuffer.length === 0) {
+      const err = new Error('分享文件内容不能为空');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_SHARE_PAYLOAD';
+      throw err;
+    }
+    if (mediaBuffer.length > this.maxUploadBytes) {
+      const err = new Error(`单个分享文件不能超过 ${Math.round(this.maxUploadBytes / (1024 * 1024))} MB`);
+      err.statusCode = 413;
+      err.errorCode = 'SHARE_FILE_TOO_LARGE';
+      throw err;
+    }
+    if (this.totalBytes + mediaBuffer.length > this.maxTotalBytes) {
+      const err = new Error('云端分享存储空间已达上限，请清理旧分享或稍后再试');
+      err.statusCode = 507;
+      err.errorCode = 'SHARE_STORAGE_CAP_REACHED';
+      throw err;
+    }
+
+    const cleanFolder = String(folderSlug || '').trim();
+    if (cleanFolder && !isValidShareFolderSlug(cleanFolder)) {
+      const err = new Error('团队文件夹标识仅允许使用 2–48 位英文字母、数字、连字符或下划线');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_FOLDER_SLUG';
+      throw err;
+    }
+
+    const hrsNum = Number(expiresHours);
+    if (!Number.isFinite(hrsNum) || hrsNum < MIN_SHARE_EXPIRES_HOURS || hrsNum > MAX_SHARE_EXPIRES_HOURS) {
+      const err = new Error(`分享有效期必须在 ${MIN_SHARE_EXPIRES_HOURS} 至 ${MAX_SHARE_EXPIRES_HOURS} 小时之间`);
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_EXPIRES_HOURS';
+      throw err;
+    }
+    const expiresAt = nowMs + Math.round(hrsNum * 60 * 60 * 1000);
+
+    let shortId = generateShareShortId();
+    while (this.items.has(shortId)) {
+      shortId = generateShareShortId();
+    }
+    const pair = this._safeFilePair(shortId);
+    if (!pair) {
+      throw new Error('Failed to allocate safe share ID');
+    }
+
+    const cleanPwd = String(password || '').trim();
+    let passwordSaltHex = '';
+    let passwordHashHex = '';
+    if (cleanPwd) {
+      if (cleanPwd.length > 128) {
+        const err = new Error('访问密码长度不能超过 128 位');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_PASSWORD';
+        throw err;
+      }
+      passwordSaltHex = crypto.randomBytes(16).toString('hex');
+      passwordHashHex = hashSharePassword(cleanPwd, passwordSaltHex);
+    }
+
+    const manageToken = crypto.randomBytes(24).toString('base64url');
+    const record = {
+      shortId,
+      title: stripControlChars(title || '瞬贴云端分享', 120) || '瞬贴云端分享',
+      mimeType: normMime,
+      sizeBytes: mediaBuffer.length,
+      width: Math.max(0, Math.trunc(Number(width || 0))),
+      height: Math.max(0, Math.trunc(Number(height || 0))),
+      createdAt: nowMs,
+      expiresAt,
+      allowDownload: Boolean(allowDownload),
+      folderSlug: cleanFolder,
+      passwordSaltHex,
+      passwordHashHex,
+      manageTokenHash: sha256Hex(manageToken),
+      ownerAccountId: String(ownerAccountId || '').trim(),
+      viewCount: 0,
+      lastViewedAt: 0,
+      comments: [],
+    };
+
+    fs.mkdirSync(this.sharesDir, { recursive: true });
+    const tmpBin = `${pair.binPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpBin, mediaBuffer, { mode: 0o600 });
+    try {
+      fs.renameSync(tmpBin, pair.binPath);
+    } catch {
+      fs.copyFileSync(tmpBin, pair.binPath);
+      fs.rmSync(tmpBin, { force: true });
+    }
+    this._writeMetaAtomic(record);
+
+    this.items.set(shortId, record);
+    this.totalBytes += mediaBuffer.length;
+    return { record, manageToken };
+  }
+
+  incrementView(shortId, nowMs = this.nowFn()) {
+    const { status, record } = this.getActive(shortId, nowMs);
+    if (status !== 'ok' || !record) return null;
+    record.viewCount += 1;
+    record.lastViewedAt = nowMs;
+    this._writeMetaAtomic(record);
+    return record;
+  }
+
+  addComment(shortId, { author, text, xPct, yPct, nowMs = this.nowFn() }) {
+    const { status, record } = this.getActive(shortId, nowMs);
+    if (status !== 'ok' || !record) return { status, comment: null };
+
+    const cleanText = stripControlChars(text, 800);
+    if (!cleanText) {
+      const err = new Error('批注内容不能为空');
+      err.statusCode = 400;
+      err.errorCode = 'EMPTY_COMMENT';
+      throw err;
+    }
+    if (record.comments.length >= MAX_COMMENTS_PER_SHARE) {
+      const err = new Error('当前分享页批注数量已达上限');
+      err.statusCode = 409;
+      err.errorCode = 'COMMENT_LIMIT_REACHED';
+      throw err;
+    }
+
+    let normX = null;
+    let normY = null;
+    if (xPct !== undefined && xPct !== null && xPct !== '' && yPct !== undefined && yPct !== null && yPct !== '') {
+      const xn = Number(xPct);
+      const yn = Number(yPct);
+      if (!Number.isFinite(xn) || !Number.isFinite(yn) || xn < 0 || xn > 100 || yn < 0 || yn > 100) {
+        const err = new Error('空间定点批注坐标必须在 0–100 百分比范围内');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_PIN_COORDS';
+        throw err;
+      }
+      normX = Math.round(xn * 100) / 100;
+      normY = Math.round(yn * 100) / 100;
+    }
+
+    const pinNumber = record.comments.length + 1;
+    const comment = {
+      id: `cmt_${crypto.randomBytes(6).toString('hex')}`,
+      pinNumber,
+      author: stripControlChars(author || '访客', 40) || '访客',
+      text: cleanText,
+      xPct: normX,
+      yPct: normY,
+      createdAt: nowMs,
+    };
+    record.comments.push(comment);
+    this._writeMetaAtomic(record);
+    return { status: 'ok', comment, record };
+  }
+
+  listByFolder(folderSlug, nowMs = this.nowFn()) {
+    const clean = String(folderSlug || '').trim();
+    if (!isValidShareFolderSlug(clean)) return null;
+    this.sweepExpired(nowMs);
+    const list = [];
+    for (const rec of this.items.values()) {
+      if (rec.folderSlug === clean) {
+        list.push(rec);
+      }
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list;
+  }
+
+  deleteShare(shortId) {
+    const pair = this._safeFilePair(shortId);
+    if (!pair) return false;
+    const existing = this.items.get(pair.shortId);
+    if (existing) {
+      this.totalBytes = Math.max(0, this.totalBytes - Number(existing.sizeBytes || 0));
+      this.items.delete(pair.shortId);
+    }
+    let removedDisk = false;
+    for (const p of [pair.metaPath, pair.binPath]) {
+      try {
+        if (fs.existsSync(p)) {
+          fs.rmSync(p, { force: true });
+          removedDisk = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return Boolean(existing || removedDisk);
+  }
 }
 
 function parseJsonObjectBuffer(rawBuf) {
@@ -1837,6 +2347,613 @@ export function createLicenseServer(options = {}) {
   const store = new LicenseLedgerStore(storePath, nowFn, {
     deferredSaveMs: options.ledgerDeferredSaveMs ?? process.env.PINSHOT_LEDGER_DEFERRED_SAVE_MS,
   });
+  const sharesDir =
+    options.sharesDir ||
+    process.env.PINSHOT_SHARES_DIR ||
+    path.join(path.dirname(path.resolve(storePath)), 'shares');
+  const shareStore = new CloudShareStore(sharesDir, nowFn, {
+    maxUploadBytes:
+      options.maxShareUploadBytes ??
+      Number(process.env.PINSHOT_SHARE_MAX_UPLOAD_BYTES || MAX_SHARE_UPLOAD_BYTES),
+    maxTotalBytes:
+      options.maxShareTotalBytes ??
+      Number(process.env.PINSHOT_SHARE_MAX_TOTAL_BYTES || DEFAULT_MAX_SHARE_TOTAL_BYTES),
+  });
+  const configuredPublicShareBaseUrl = String(
+    options.publicShareBaseUrl ?? process.env.PUBLIC_SHARE_BASE_URL ?? ''
+  ).trim();
+  const shareUnlockHmacKey = crypto
+    .createHash('sha256')
+    .update('pinshot-share-unlock-v1:')
+    .update(keypair.privateKey.export({ format: 'der', type: 'pkcs8' }))
+    .digest();
+
+  function resolvePublicShareBaseUrl(req) {
+    if (configuredPublicShareBaseUrl) {
+      const trimmed = configuredPublicShareBaseUrl.replace(/\/+$/, '');
+      try {
+        const u = new URL(trimmed);
+        if (!u.pathname || u.pathname === '/') {
+          return `${trimmed}/pinshot-api`;
+        }
+        return trimmed;
+      } catch {
+        return trimmed;
+      }
+    }
+    const rawProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1')
+      .split(',')[0]
+      .trim()
+      .replace(/[\r\n\0/\\]/g, '');
+    const proto =
+      rawProto === 'https' || rawProto === 'http'
+        ? rawProto
+        : rawHost.endsWith('fwpt.cn')
+          ? 'https'
+          : 'http';
+    return `${proto}://${rawHost || '127.0.0.1'}/pinshot-api`;
+  }
+
+  function resolveShareMountPrefix(req, pathname) {
+    if (pathname === '/pinshot-api' || pathname.startsWith('/pinshot-api/')) {
+      return '/pinshot-api';
+    }
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
+      .replace(/:\d+$/, '');
+    if (rawHost === 'fwpt.cn' || rawHost.endsWith('.fwpt.cn')) {
+      return '/pinshot-api';
+    }
+    if (configuredPublicShareBaseUrl) {
+      try {
+        const u = new URL(configuredPublicShareBaseUrl.replace(/\/+$/, ''));
+        if (u.pathname && u.pathname !== '/') {
+          return u.pathname.replace(/\/+$/, '');
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+    return '';
+  }
+
+  function issueShareUnlockToken(record, nowMs = nowFn()) {
+    const expMs = Math.min(
+      record.expiresAt > 0 ? record.expiresAt : nowMs + MS_PER_DAY,
+      nowMs + 7 * MS_PER_DAY
+    );
+    const sig = crypto
+      .createHmac('sha256', shareUnlockHmacKey)
+      .update(`${record.shortId}:${record.passwordHashHex}:${expMs}`, 'utf8')
+      .digest('base64url');
+    return `${expMs}.${sig}`;
+  }
+
+  function verifyShareUnlockToken(record, rawToken, nowMs = nowFn()) {
+    const tok = String(rawToken || '').trim();
+    const dot = tok.indexOf('.');
+    if (dot <= 0) return false;
+    const expMs = Number(tok.slice(0, dot));
+    const sigB64 = tok.slice(dot + 1);
+    if (!Number.isFinite(expMs) || expMs <= nowMs || !sigB64 || !BASE64URL_RE.test(sigB64)) {
+      return false;
+    }
+    const expected = crypto
+      .createHmac('sha256', shareUnlockHmacKey)
+      .update(`${record.shortId}:${record.passwordHashHex}:${expMs}`, 'utf8')
+      .digest();
+    let provided;
+    try {
+      provided = Buffer.from(sigB64, 'base64url');
+    } catch {
+      return false;
+    }
+    return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  }
+
+  function hasValidManageToken(req, parsedUrl, record) {
+    const provided = String(
+      req.headers['x-manage-token'] || parsedUrl.searchParams.get('manageToken') || ''
+    ).trim();
+    if (!provided || !record?.manageTokenHash) return false;
+    return timingSafeTokenMatch(sha256Hex(provided), record.manageTokenHash);
+  }
+
+  function isShareRequestUnlocked(req, parsedUrl, record, nowMs = nowFn()) {
+    if (!record.passwordHashHex) return true;
+    if (hasValidManageToken(req, parsedUrl, record)) return true;
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieTok = cookies.get(`ps_share_${record.shortId}`) || '';
+    if (cookieTok && verifyShareUnlockToken(record, cookieTok, nowMs)) return true;
+    const headerTok = String(
+      req.headers['x-share-unlock'] || parsedUrl.searchParams.get('unlock') || ''
+    ).trim();
+    if (headerTok && verifyShareUnlockToken(record, headerTok, nowMs)) return true;
+    const headerPwd = String(req.headers['x-share-password'] || '').trim();
+    if (headerPwd && verifySharePassword(headerPwd, record.passwordSaltHex, record.passwordHashHex)) {
+      return true;
+    }
+    return false;
+  }
+
+  function sendHtmlPage(req, res, statusCode, html, nonce, extraHeaders = {}) {
+    const buf = Buffer.from(html, 'utf8');
+    const csp = [
+      "default-src 'none'",
+      "img-src 'self' data: blob:",
+      "media-src 'self' blob:",
+      "frame-src 'self'",
+      "style-src 'unsafe-inline'",
+      nonce ? `script-src 'nonce-${nonce}'` : "script-src 'none'",
+      "connect-src 'self'",
+      "form-action 'self'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+    ].join('; ');
+    const headers = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': buf.length,
+      'Cache-Control': 'no-store',
+      'Content-Security-Policy': csp,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      ...extraHeaders,
+    };
+    applyCorsHeaders(req, headers);
+    res.writeHead(statusCode, headers);
+    res.end(buf);
+  }
+
+  function renderShareErrorHtml(statusTitle, statusDesc) {
+    const escTitle = escapeHtmlText(statusTitle);
+    const escDesc = escapeHtmlText(statusDesc);
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escTitle} · 瞬贴 PinShot</title>
+  <style>
+    :root { --bg:#0b0f19; --card:#151b2b; --ink:#f1f5f9; --muted:#94a3b8; --line:rgba(148,163,184,.2); --brand:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; }
+    .card { max-width:440px; width:100%; padding:32px 28px; border-radius:18px; background:var(--card); border:1px solid var(--line); text-align:center; box-shadow:0 20px 48px rgba(0,0,0,.35); }
+    h1 { margin:12px 0 8px; font-size:20px; }
+    p { margin:0; font-size:14px; color:var(--muted); line-height:1.6; }
+    .badge { display:inline-block; padding:4px 12px; border-radius:999px; font-size:12px; font-weight:700; background:rgba(37,99,235,.18); color:#60a5fa; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">瞬贴 PinShot 云端分享</span>
+    <h1>${escTitle}</h1>
+    <p>${escDesc}</p>
+  </main>
+</body>
+</html>`;
+  }
+
+  function renderShareUnlockHtml(record, mountPrefix, errMessage = '') {
+    const escTitle = escapeHtmlText(record.title);
+    const escErr = escapeHtmlText(errMessage);
+    const actionUrl = escapeHtmlText(`${mountPrefix}/s/${record.shortId}/unlock`);
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>密码保护 · ${escTitle} · 瞬贴 PinShot</title>
+  <style>
+    :root { --bg:#0b0f19; --card:#151b2b; --soft:#1e263b; --ink:#f1f5f9; --muted:#94a3b8; --line:rgba(148,163,184,.22); --brand:#2563eb; --danger:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; }
+    .card { max-width:440px; width:100%; padding:30px 26px; border-radius:18px; background:var(--card); border:1px solid var(--line); box-shadow:0 22px 50px rgba(0,0,0,.38); text-align:center; }
+    .badge { display:inline-block; padding:4px 12px; border-radius:999px; font-size:12px; font-weight:700; background:rgba(37,99,235,.18); color:#60a5fa; }
+    h1 { margin:14px 0 6px; font-size:19px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    p { margin:0 0 18px; color:var(--muted); font-size:13.5px; line-height:1.55; }
+    input { width:100%; height:42px; padding:0 14px; border-radius:10px; border:1px solid var(--line); background:var(--soft); color:var(--ink); font-size:14px; outline:none; }
+    input:focus { border-color:#3b82f6; }
+    button { margin-top:12px; width:100%; height:40px; border-radius:10px; border:none; background:var(--brand); color:#fff; font-size:14px; font-weight:700; cursor:pointer; }
+    button:hover { background:#3b82f6; }
+    .err { margin-top:10px; min-height:18px; color:var(--danger); font-size:12.5px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">瞬贴 PinShot 加密分享</span>
+    <h1>🔒 ${escTitle}</h1>
+    <p>该分享内容受访问密码保护，请输入密码解锁预览与空间批注。</p>
+    <form method="POST" action="${actionUrl}">
+      <input type="password" name="password" placeholder="请输入访问密码" aria-label="输入访问密码" autocomplete="off" required autofocus />
+      <button type="submit">验证并解锁查看</button>
+      ${escErr ? `<div class="err" role="alert">${escErr}</div>` : ''}
+    </form>
+  </main>
+</body>
+</html>`;
+  }
+
+  function renderInteractiveShareHtml(record, mountPrefix, nonce, unlockQueryToken = '') {
+    const escTitle = escapeHtmlText(record.title);
+    const rawSuffix = unlockQueryToken ? `?unlock=${encodeURIComponent(unlockQueryToken)}` : '';
+    const dlSuffix = unlockQueryToken
+      ? `?download=1&unlock=${encodeURIComponent(unlockQueryToken)}`
+      : '?download=1';
+    const rawUrl = `${mountPrefix}/s/${record.shortId}/raw${rawSuffix}`;
+    const downloadUrl = `${mountPrefix}/s/${record.shortId}/raw${dlSuffix}`;
+    const escRawUrl = escapeHtmlText(rawUrl);
+    const escDownloadUrl = escapeHtmlText(downloadUrl);
+    const folderUrl = record.folderSlug ? `${mountPrefix}/f/${record.folderSlug}` : '';
+    const escFolderUrl = escapeHtmlText(folderUrl);
+    const escFolderSlug = escapeHtmlText(record.folderSlug);
+    const isVideo = record.mimeType === 'video/mp4';
+    const isPdf = record.mimeType === 'application/pdf';
+
+    const cfgJson = serializeSafeScriptJson({
+      shortId: record.shortId,
+      commentsApiUrl: `${mountPrefix}/api/v1/shares/${record.shortId}/comments`,
+      statsApiUrl: `${mountPrefix}/api/v1/shares/${record.shortId}/stats`,
+      unlockToken: unlockQueryToken || '',
+      expiresAt: record.expiresAt,
+      createdAt: record.createdAt,
+      viewCount: record.viewCount,
+      comments: record.comments,
+    });
+
+    let mediaMarkup = `<img id="share-media" src="${escRawUrl}" alt="${escTitle}" draggable="false" />`;
+    if (isVideo) {
+      mediaMarkup = `<video id="share-media" controls playsinline preload="metadata" src="${escRawUrl}"></video>`;
+    } else if (isPdf) {
+      mediaMarkup = `<iframe id="share-media" class="pdf-frame" sandbox="" src="${escRawUrl}" title="${escTitle}"></iframe>`;
+    }
+
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escTitle} · 瞬贴 PinShot 云端分享</title>
+  <style>
+    :root { --bg:#0b0f19; --panel:#141a29; --soft:#1d2538; --ink:#f1f5f9; --muted:#94a3b8; --line:rgba(148,163,184,.18); --brand:#2563eb; --brand-hover:#3b82f6; --pin:#ef4444; --pin-draft:#f59e0b; }
+    @media (prefers-color-scheme: light) { :root { --bg:#f3f6fc; --panel:#ffffff; --soft:#f1f5f9; --ink:#0f172a; --muted:#475569; --line:#e2e8f0; --brand:#1d4ed8; --brand-hover:#2563eb; } }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; display:flex; flex-direction:column; }
+    .topbar { position:sticky; top:0; z-index:30; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 20px; background:var(--panel); border-bottom:1px solid var(--line); }
+    .title-group { display:flex; align-items:center; gap:10px; min-width:0; }
+    .badge { padding:4px 10px; border-radius:999px; background:rgba(37,99,235,.16); color:var(--brand-hover); font-size:12px; font-weight:700; white-space:nowrap; }
+    h1 { margin:0; font-size:16px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:48vw; }
+    .meta-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .pill { display:inline-flex; align-items:center; gap:5px; padding:4px 10px; border-radius:999px; background:var(--soft); border:1px solid var(--line); color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; text-decoration:none; }
+    .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; height:32px; padding:0 13px; border-radius:8px; border:1px solid var(--line); background:var(--soft); color:var(--ink); font-size:12.5px; font-weight:600; cursor:pointer; text-decoration:none; }
+    .btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; }
+    .btn.primary:hover { background:var(--brand-hover); }
+    .layout { flex:1; width:100%; max-width:1360px; margin:0 auto; padding:18px 16px 36px; display:grid; grid-template-columns:minmax(0,1fr) 350px; gap:16px; align-items:start; }
+    @media (max-width:980px) { .layout { grid-template-columns:1fr; } }
+    .stage-card, .side-card { background:var(--panel); border:1px solid var(--line); border-radius:16px; overflow:hidden; box-shadow:0 12px 32px rgba(0,0,0,.16); }
+    .stage-tip { padding:10px 14px; background:var(--soft); border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12.5px; color:var(--muted); }
+    .stage-body { padding:20px; display:flex; align-items:center; justify-content:center; min-height:360px; background:radial-gradient(circle at top, rgba(37,99,235,.08), transparent 65%); overflow:auto; }
+    .spatial-wrap { position:relative; display:inline-block; max-width:100%; line-height:0; cursor:crosshair; }
+    .spatial-wrap img, .spatial-wrap video { display:block; max-width:100%; max-height:76vh; border-radius:10px; box-shadow:0 10px 30px rgba(0,0,0,.26); }
+    .pdf-frame { width:min(820px, 85vw); height:72vh; border:none; border-radius:10px; background:#fff; }
+    .pin-layer { position:absolute; inset:0; pointer-events:none; }
+    .pin-dot { position:absolute; transform:translate(-50%, -50%); width:26px; height:26px; border-radius:999px; background:var(--pin); color:#fff; border:2px solid #fff; font-size:11.5px; font-weight:800; display:flex; align-items:center; justify-content:center; box-shadow:0 4px 12px rgba(0,0,0,.38); pointer-events:auto; cursor:pointer; transition:transform 140ms ease; line-height:1; }
+    .pin-dot:hover, .pin-dot.active { transform:translate(-50%, -50%) scale(1.22); background:#2563eb; z-index:10; }
+    .pin-dot.draft { background:var(--pin-draft); animation:pulse 1.1s infinite; }
+    @keyframes pulse { 0%,100% { box-shadow:0 0 0 0 rgba(245,158,11,.55); } 50% { box-shadow:0 0 0 8px rgba(245,158,11,0); } }
+    .side-card { padding:16px; display:flex; flex-direction:column; gap:12px; }
+    .side-head { display:flex; align-items:center; justify-content:space-between; }
+    .side-head h2 { margin:0; font-size:14.5px; }
+    .coord-pill { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:7px 10px; border-radius:9px; background:var(--soft); border:1px solid var(--line); font-size:12px; color:var(--muted); }
+    .field { width:100%; padding:8px 11px; border-radius:9px; border:1px solid var(--line); background:var(--soft); color:var(--ink); font-size:13px; outline:none; font-family:inherit; }
+    .field:focus { border-color:var(--brand-hover); }
+    .cmt-list { display:flex; flex-direction:column; gap:8px; max-height:420px; overflow-y:auto; }
+    .cmt-item { padding:10px 12px; border-radius:10px; background:var(--soft); border:1px solid var(--line); display:flex; flex-direction:column; gap:5px; cursor:pointer; }
+    .cmt-item.active { border-color:var(--brand-hover); box-shadow:0 0 0 2px rgba(37,99,235,.22); }
+    .cmt-top { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; }
+    .cmt-badge { display:inline-flex; align-items:center; gap:4px; padding:1px 7px; border-radius:999px; background:rgba(239,68,68,.18); color:#f87171; font-weight:700; font-size:11px; }
+    .cmt-text { margin:0; font-size:13px; line-height:1.48; white-space:pre-wrap; word-break:break-word; }
+    .status-msg { font-size:12px; color:var(--muted); min-height:16px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <span class="badge">瞬贴 PinShot</span>
+      <h1>${escTitle}</h1>
+    </div>
+    <div class="meta-bar">
+      ${folderUrl ? `<a class="pill" href="${escFolderUrl}">📁 团队空间 · ${escFolderSlug}</a>` : ''}
+      <span class="pill" id="view-count-pill">👁 ${record.viewCount} 次浏览</span>
+      <span class="pill" id="expiry-pill">有效期计算中…</span>
+      ${record.allowDownload ? `<a class="btn primary" href="${escDownloadUrl}" download>下载原文件</a>` : ''}
+    </div>
+  </header>
+  <main class="layout">
+    <section class="stage-card" aria-label="分享媒体与空间定点批注画布">
+      <div class="stage-tip">
+        <span>💡 点击画面任意位置即可打点放置 #1、#2 空间坐标批注</span>
+        ${record.width > 0 && record.height > 0 ? `<span>${record.width} × ${record.height}</span>` : ''}
+      </div>
+      <div class="stage-body">
+        <div class="spatial-wrap" id="spatial-wrap">
+          ${mediaMarkup}
+          <div class="pin-layer" id="pin-layer"></div>
+        </div>
+      </div>
+    </section>
+    <aside class="side-card" aria-label="空间定点批注列表">
+      <div class="side-head">
+        <h2>空间批注 (<span id="cmt-count">${record.comments.length}</span>)</h2>
+      </div>
+      <form id="comment-form" style="display:flex;flex-direction:column;gap:8px;">
+        <div class="coord-pill">
+          <span id="coord-label">未选定点（点击左侧画面可打点）</span>
+          <button type="button" class="btn" id="clear-coord-btn" style="height:24px;padding:0 8px;font-size:11px;display:none;">清除定点</button>
+        </div>
+        <input id="cmt-author" class="field" type="text" maxlength="40" placeholder="您的昵称（可选）" aria-label="批注署名" />
+        <textarea id="cmt-text" class="field" rows="3" maxlength="800" placeholder="点击画面选择位置后输入修改意见或批注…" aria-label="批注内容" required></textarea>
+        <button id="cmt-submit" class="btn primary" type="submit" style="height:36px;">发布批注</button>
+        <div id="cmt-status" class="status-msg" role="status"></div>
+      </form>
+      <div class="cmt-list" id="cmt-list"></div>
+    </aside>
+  </main>
+  <script nonce="${nonce}">
+    (function () {
+      var CFG = ${cfgJson};
+      var wrap = document.getElementById('spatial-wrap');
+      var pinLayer = document.getElementById('pin-layer');
+      var cmtList = document.getElementById('cmt-list');
+      var cmtCount = document.getElementById('cmt-count');
+      var coordLabel = document.getElementById('coord-label');
+      var clearBtn = document.getElementById('clear-coord-btn');
+      var form = document.getElementById('comment-form');
+      var authorEl = document.getElementById('cmt-author');
+      var textEl = document.getElementById('cmt-text');
+      var submitEl = document.getElementById('cmt-submit');
+      var statusEl = document.getElementById('cmt-status');
+      var expiryEl = document.getElementById('expiry-pill');
+
+      var draftCoord = null;
+      var activeCommentId = null;
+      var comments = Array.isArray(CFG.comments) ? CFG.comments.slice() : [];
+
+      function updateExpiry() {
+        if (!expiryEl || !CFG.expiresAt) return;
+        var rem = CFG.expiresAt - Date.now();
+        if (rem <= 0) { expiryEl.textContent = '已到期'; return; }
+        var h = Math.floor(rem / 3600000);
+        var d = Math.floor(h / 24);
+        var m = Math.floor((rem % 3600000) / 60000);
+        expiryEl.textContent = d > 0 ? ('剩余 ' + d + ' 天 ' + (h % 24) + ' 小时') : ('剩余 ' + h + ' 小时 ' + m + ' 分');
+      }
+      updateExpiry();
+      setInterval(updateExpiry, 30000);
+
+      function setDraftCoord(pt) {
+        draftCoord = pt;
+        if (pt) {
+          coordLabel.textContent = '定点坐标 (' + pt.xPct.toFixed(1) + '%, ' + pt.yPct.toFixed(1) + '%)';
+          clearBtn.style.display = 'inline-flex';
+        } else {
+          coordLabel.textContent = '未选定点（点击左侧画面可打点）';
+          clearBtn.style.display = 'none';
+        }
+        renderPins();
+      }
+
+      if (clearBtn) {
+        clearBtn.addEventListener('click', function () { setDraftCoord(null); });
+      }
+
+      if (wrap) {
+        wrap.addEventListener('click', function (ev) {
+          if (ev.target && ev.target.classList && ev.target.classList.contains('pin-dot')) return;
+          var rect = wrap.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
+          var xPct = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+          var yPct = Math.max(0, Math.min(100, ((ev.clientY - rect.top) / rect.height) * 100));
+          setDraftCoord({ xPct: Math.round(xPct * 100) / 100, yPct: Math.round(yPct * 100) / 100 });
+          if (textEl) textEl.focus();
+        });
+      }
+
+      function renderPins() {
+        if (!pinLayer) return;
+        pinLayer.textContent = '';
+        for (var i = 0; i < comments.length; i++) {
+          var c = comments[i];
+          if (typeof c.xPct !== 'number' || typeof c.yPct !== 'number') continue;
+          (function (item) {
+            var dot = document.createElement('button');
+            dot.type = 'button';
+            dot.className = 'pin-dot' + (activeCommentId === item.id ? ' active' : '');
+            dot.style.left = item.xPct + '%';
+            dot.style.top = item.yPct + '%';
+            dot.textContent = '#' + item.pinNumber;
+            dot.title = item.author + ': ' + item.text;
+            dot.addEventListener('click', function (e) {
+              e.stopPropagation();
+              activeCommentId = item.id;
+              renderPins();
+              renderComments();
+            });
+            pinLayer.appendChild(dot);
+          })(c);
+        }
+        if (draftCoord) {
+          var d = document.createElement('div');
+          d.className = 'pin-dot draft';
+          d.style.left = draftCoord.xPct + '%';
+          d.style.top = draftCoord.yPct + '%';
+          d.textContent = '#' + (comments.length + 1);
+          pinLayer.appendChild(d);
+        }
+      }
+
+      function renderComments() {
+        if (!cmtList) return;
+        cmtList.textContent = '';
+        if (cmtCount) cmtCount.textContent = String(comments.length);
+        if (comments.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'status-msg';
+          empty.textContent = '暂无批注，点击左侧画面任意位置即可添加 #1 定点批注。';
+          cmtList.appendChild(empty);
+          return;
+        }
+        for (var i = 0; i < comments.length; i++) {
+          (function (item) {
+            var card = document.createElement('div');
+            card.className = 'cmt-item' + (activeCommentId === item.id ? ' active' : '');
+            var top = document.createElement('div');
+            top.className = 'cmt-top';
+            var left = document.createElement('div');
+            var badge = document.createElement('span');
+            badge.className = 'cmt-badge';
+            badge.textContent = '#' + item.pinNumber + (typeof item.xPct === 'number' ? (' · ' + item.xPct.toFixed(0) + '%,' + item.yPct.toFixed(0) + '%') : '');
+            var author = document.createElement('strong');
+            author.style.marginLeft = '6px';
+            author.textContent = item.author || '访客';
+            left.appendChild(badge);
+            left.appendChild(author);
+            var ts = document.createElement('span');
+            ts.style.color = 'var(--muted)';
+            ts.textContent = new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false });
+            top.appendChild(left);
+            top.appendChild(ts);
+
+            var body = document.createElement('p');
+            body.className = 'cmt-text';
+            body.textContent = item.text;
+            card.appendChild(top);
+            card.appendChild(body);
+            card.addEventListener('click', function () {
+              activeCommentId = item.id;
+              renderPins();
+              renderComments();
+            });
+            cmtList.appendChild(card);
+          })(comments[i]);
+        }
+      }
+
+      renderPins();
+      renderComments();
+
+      if (form) {
+        form.addEventListener('submit', function (ev) {
+          ev.preventDefault();
+          var text = textEl ? textEl.value.trim() : '';
+          if (!text) return;
+          submitEl.disabled = true;
+          statusEl.textContent = '正在提交批注…';
+          var headers = { 'Content-Type': 'application/json' };
+          if (CFG.unlockToken) headers['X-Share-Unlock'] = CFG.unlockToken;
+          fetch(CFG.commentsApiUrl, {
+            method: 'POST',
+            headers: headers,
+            body: JSON.stringify({
+              author: authorEl ? authorEl.value.trim() : '',
+              text: text,
+              xPct: draftCoord ? draftCoord.xPct : null,
+              yPct: draftCoord ? draftCoord.yPct : null
+            })
+          })
+            .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, json: j }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.json || !res.json.ok) {
+                throw new Error((res.json && res.json.error) || '提交失败');
+              }
+              comments.push(res.json.comment);
+              activeCommentId = res.json.comment.id;
+              textEl.value = '';
+              setDraftCoord(null);
+              renderComments();
+              statusEl.textContent = '已添加批注 #' + res.json.comment.pinNumber;
+            })
+            .catch(function (err) {
+              statusEl.textContent = err && err.message ? err.message : '提交批注失败，请重试';
+            })
+            .finally(function () {
+              submitEl.disabled = false;
+            });
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+  }
+
+  function renderFolderGalleryHtml(folderSlug, items, mountPrefix) {
+    const escSlug = escapeHtmlText(folderSlug);
+    const totalViews = items.reduce((acc, it) => acc + it.viewCount, 0);
+    const cardsHtml =
+      items.length === 0
+        ? `<div class="empty">该团队共享空间暂无未过期的分享内容。</div>`
+        : items
+            .map((it) => {
+              const escTitle = escapeHtmlText(it.title);
+              const href = escapeHtmlText(`${mountPrefix}/s/${it.shortId}`);
+              const locked = Boolean(it.passwordHashHex);
+              const isImg = it.mimeType.startsWith('image/');
+              const thumb = !locked && isImg
+                ? `<img src="${escapeHtmlText(`${mountPrefix}/s/${it.shortId}/raw`)}" alt="${escTitle}" loading="lazy" />`
+                : `<div class="placeholder">${locked ? '🔒 密码保护' : it.mimeType === 'video/mp4' ? '🎬 视频录屏' : '📄 PDF 文档'}</div>`;
+              return `<a class="card" href="${href}">
+        <div class="thumb">${thumb}</div>
+        <div class="info">
+          <h3>${escTitle}</h3>
+          <div class="meta">
+            <span>👁 ${it.viewCount} 次浏览</span>
+            <span>💬 ${it.comments.length} 条批注</span>
+          </div>
+        </div>
+      </a>`;
+            })
+            .join('\n');
+
+    return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>团队共享空间 · ${escSlug} · 瞬贴 PinShot</title>
+  <style>
+    :root { --bg:#0b0f19; --panel:#141a29; --soft:#1e263b; --ink:#f1f5f9; --muted:#94a3b8; --line:rgba(148,163,184,.18); --brand:#3b82f6; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; }
+    header { padding:18px 24px; background:var(--panel); border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+    h1 { margin:0; font-size:18px; }
+    .stats { color:var(--muted); font-size:13px; }
+    main { max-width:1240px; margin:0 auto; padding:24px 18px 48px; display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:16px; }
+    .card { display:flex; flex-direction:column; border-radius:14px; overflow:hidden; background:var(--panel); border:1px solid var(--line); color:var(--ink); text-decoration:none; transition:transform 140ms ease, border-color 140ms ease; }
+    .card:hover { transform:translateY(-2px); border-color:var(--brand); }
+    .thumb { height:170px; background:var(--soft); display:flex; align-items:center; justify-content:center; overflow:hidden; }
+    .thumb img { width:100%; height:100%; object-fit:cover; }
+    .placeholder { font-size:14px; font-weight:700; color:var(--muted); }
+    .info { padding:12px 14px; display:flex; flex-direction:column; gap:6px; }
+    .info h3 { margin:0; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .meta { display:flex; align-items:center; justify-content:space-between; font-size:12px; color:var(--muted); }
+    .empty { grid-column:1/-1; padding:48px 20px; text-align:center; color:var(--muted); background:var(--panel); border-radius:14px; border:1px solid var(--line); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>📁 团队共享空间 · ${escSlug}</h1>
+    <div class="stats">共 ${items.length} 项内容 · 累计 ${totalViews} 次浏览</div>
+  </header>
+  <main>${cardsHtml}</main>
+</body>
+</html>`;
+  }
 
   // Derive a deterministic AES-256-GCM key from the server private key so paid guest order
   // license codes can survive restarts for authorized polling without ever storing plaintext on disk.
@@ -1943,9 +3060,9 @@ export function createLicenseServer(options = {}) {
     if (origin && isAllowedCorsOrigin(origin, extraCorsOrigins)) {
       headers['Access-Control-Allow-Origin'] = origin;
       headers['Vary'] = 'Origin';
-      headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+      headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
       headers['Access-Control-Allow-Headers'] =
-        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id';
+        'Authorization, Content-Type, X-Admin-Token, X-Order-Token, X-PinShot-Signature, X-PinShot-Device-Id, X-Manage-Token, X-Share-Unlock, X-Share-Password, X-Share-Title, X-Share-Mime, X-Share-Expires-Hours, X-Share-Allow-Download, X-Share-Folder';
       headers['Access-Control-Max-Age'] = '600';
     }
   }
@@ -2473,6 +3590,18 @@ export function createLicenseServer(options = {}) {
     }
 
     // Per-IP sliding-window rate limit (bypassed for /healthz and verified admin requests)
+    const shareNormalizedPath =
+      pathname === '/pinshot-api'
+        ? '/'
+        : pathname.startsWith('/pinshot-api/')
+          ? pathname.slice('/pinshot-api'.length)
+          : pathname;
+    const isSensitiveShareMutation =
+      (method === 'POST' &&
+        (shareNormalizedPath === '/api/v1/shares/upload' ||
+          /^\/(?:api\/v1\/shares|s)\/[^/]+\/(?:comments|unlock)$/.test(shareNormalizedPath))) ||
+      (method === 'DELETE' && shareNormalizedPath.startsWith('/api/v1/shares/'));
+
     if (pathname !== '/healthz' && !isStaticAdminRequest(req) && !isCachedPortalAdminRequest(req)) {
       const ip = resolveClientIp(req);
       const gen = rateLimiter.check(`gen:${ip}`, rateLimits.generalPerMin);
@@ -2486,7 +3615,7 @@ export function createLicenseServer(options = {}) {
         );
         return;
       }
-      if (sensitiveRoutes.has(pathname)) {
+      if (sensitiveRoutes.has(pathname) || isSensitiveShareMutation) {
         const sens = rateLimiter.check(`sens:${ip}`, rateLimits.sensitivePerMin);
         if (!sens.allowed) {
           sendJson(
@@ -2498,6 +3627,758 @@ export function createLicenseServer(options = {}) {
           );
           return;
         }
+      }
+    }
+
+    // ========================================================================
+    // Official Hosted Cloud Share Hub Routes (/s/*, /f/*, /api/v1/shares/*)
+    // Also transparently mounted under /pinshot-api/*
+    // ========================================================================
+    const shareMountPrefix = resolveShareMountPrefix(req, pathname);
+    if (
+      shareNormalizedPath === '/api/v1/shares/upload' ||
+      shareNormalizedPath.startsWith('/api/v1/shares/') ||
+      shareNormalizedPath.startsWith('/s/') ||
+      shareNormalizedPath.startsWith('/f/')
+    ) {
+      // 1. POST /api/v1/shares/upload (JSON dataBase64 OR raw binary body)
+      if (shareNormalizedPath === '/api/v1/shares/upload') {
+        if (method !== 'POST') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+          return;
+        }
+
+        let ownerAccountId = '';
+        const bearer = extractBearerToken(req);
+        if (bearer) {
+          try {
+            const user = await jwtVerifier.verifyAccessToken(bearer);
+            ownerAccountId = user.sub;
+          } catch {
+            // Zero-config anonymous share upload still succeeds even if cached OneID token expired
+          }
+        }
+
+        const contentType = String(req.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const isJsonUpload = contentType === 'application/json' || contentType === '';
+        const maxWireBytes = isJsonUpload
+          ? Math.ceil(shareStore.maxUploadBytes * 1.38) + 65_536
+          : shareStore.maxUploadBytes;
+
+        let rawUploadBuf;
+        try {
+          rawUploadBuf = await readRawBody(req, maxWireBytes);
+        } catch (err) {
+          sendJson(
+            req,
+            res,
+            err.statusCode || 413,
+            {
+              ok: false,
+              errorCode: err.errorCode || 'SHARE_FILE_TOO_LARGE',
+              error: err.message || '上传文件体积超过 20 MB 上限',
+            },
+            { Connection: 'close' }
+          );
+          return;
+        }
+
+        let title = '';
+        let mimeType = '';
+        let mediaBuffer = null;
+        let password = '';
+        let expiresHours = DEFAULT_SHARE_EXPIRES_HOURS;
+        let allowDownload = true;
+        let folderSlug = '';
+        let width = 0;
+        let height = 0;
+
+        if (isJsonUpload) {
+          let payload;
+          try {
+            payload = parseJsonObjectBuffer(rawUploadBuf);
+          } catch (err) {
+            sendJson(req, res, 400, {
+              ok: false,
+              errorCode: err.errorCode || 'INVALID_JSON',
+              error: '上传 JSON 请求格式无效',
+            });
+            return;
+          }
+          title = String(payload.title || '');
+          mimeType = String(payload.mimeType || '');
+          password = String(payload.password || '');
+          if (payload.expiresHours !== undefined && payload.expiresHours !== null && payload.expiresHours !== '') {
+            expiresHours = Number(payload.expiresHours);
+          }
+          allowDownload = payload.allowDownload !== false;
+          folderSlug = String(payload.folderSlug || '');
+          width = Number(payload.width || 0);
+          height = Number(payload.height || 0);
+
+          const rawB64 = String(payload.dataBase64 || '').trim();
+          const b64Part = rawB64.includes(',') ? rawB64.slice(rawB64.indexOf(',') + 1).trim() : rawB64;
+          if (!b64Part || !/^[A-Za-z0-9+/_=-]+$/.test(b64Part.replace(/\s+/g, ''))) {
+            sendJson(req, res, 400, {
+              ok: false,
+              errorCode: 'INVALID_BASE64',
+              error: '缺少有效的媒体二进制数据',
+            });
+            return;
+          }
+          mediaBuffer = Buffer.from(
+            b64Part.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/'),
+            'base64'
+          );
+        } else {
+          const decodeHeaderText = (val) => {
+            const raw = String(val || '').trim();
+            if (!raw) return '';
+            try {
+              return decodeURIComponent(raw);
+            } catch {
+              return raw;
+            }
+          };
+          title =
+            parsedUrl.searchParams.get('title') ||
+            decodeHeaderText(req.headers['x-share-title']) ||
+            '瞬贴云端分享';
+          mimeType =
+            parsedUrl.searchParams.get('mimeType') ||
+            String(req.headers['x-share-mime'] || '').trim() ||
+            contentType;
+          password = decodeHeaderText(req.headers['x-share-password']);
+          const expRaw =
+            parsedUrl.searchParams.get('expiresHours') ??
+            req.headers['x-share-expires-hours'];
+          if (expRaw !== undefined && expRaw !== null && String(expRaw).trim() !== '') {
+            expiresHours = Number(expRaw);
+          }
+          const dlRaw =
+            parsedUrl.searchParams.get('allowDownload') ??
+            req.headers['x-share-allow-download'];
+          if (dlRaw !== undefined && dlRaw !== null && String(dlRaw).trim() !== '') {
+            allowDownload = !['0', 'false', 'no'].includes(String(dlRaw).trim().toLowerCase());
+          }
+          folderSlug =
+            parsedUrl.searchParams.get('folderSlug') ||
+            String(req.headers['x-share-folder'] || '').trim();
+          width = Number(parsedUrl.searchParams.get('width') || 0);
+          height = Number(parsedUrl.searchParams.get('height') || 0);
+          mediaBuffer = rawUploadBuf;
+        }
+
+        const uploadOutcome = await serializeMutation(() => {
+          try {
+            const created = shareStore.createShare({
+              title,
+              mimeType,
+              mediaBuffer,
+              password,
+              expiresHours,
+              allowDownload,
+              folderSlug,
+              width,
+              height,
+              ownerAccountId,
+              nowMs: nowFn(),
+            });
+            const publicBase = resolvePublicShareBaseUrl(req);
+            const rec = created.record;
+            return {
+              statusCode: 201,
+              body: {
+                ok: true,
+                shortId: rec.shortId,
+                shareUrl: `${publicBase}/s/${rec.shortId}`,
+                rawUrl: `${publicBase}/s/${rec.shortId}/raw`,
+                folderUrl: rec.folderSlug ? `${publicBase}/f/${rec.folderSlug}` : null,
+                folderSlug: rec.folderSlug || null,
+                manageToken: created.manageToken,
+                expiresAt: rec.expiresAt,
+                sizeBytes: rec.sizeBytes,
+                mimeType: rec.mimeType,
+              },
+            };
+          } catch (err) {
+            return {
+              statusCode: err.statusCode || 400,
+              body: {
+                ok: false,
+                errorCode: err.errorCode || 'SHARE_UPLOAD_FAILED',
+                error: err.message || '创建云端分享失败',
+              },
+            };
+          }
+        });
+        sendJson(req, res, uploadOutcome.statusCode, uploadOutcome.body);
+        return;
+      }
+
+      // 2. GET /api/v1/shares/folders/:folderSlug (Team folder JSON API)
+      if (shareNormalizedPath.startsWith('/api/v1/shares/folders/')) {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        let slug = '';
+        try {
+          slug = decodeURIComponent(shareNormalizedPath.slice('/api/v1/shares/folders/'.length)).trim();
+        } catch {
+          slug = '';
+        }
+        const items = shareStore.listByFolder(slug, nowFn());
+        if (!items) {
+          sendJson(req, res, 400, {
+            ok: false,
+            errorCode: 'INVALID_FOLDER_SLUG',
+            error: '团队文件夹标识格式无效',
+          });
+          return;
+        }
+        const publicBase = resolvePublicShareBaseUrl(req);
+        const totalViews = items.reduce((sum, it) => sum + it.viewCount, 0);
+        sendJson(req, res, 200, {
+          ok: true,
+          folderSlug: slug,
+          folderUrl: `${publicBase}/f/${slug}`,
+          itemCount: items.length,
+          totalViews,
+          items: items.map((it) => ({
+            shortId: it.shortId,
+            title: it.title,
+            mimeType: it.mimeType,
+            sizeBytes: it.sizeBytes,
+            width: it.width,
+            height: it.height,
+            createdAt: it.createdAt,
+            expiresAt: it.expiresAt,
+            allowDownload: it.allowDownload,
+            passwordProtected: Boolean(it.passwordHashHex),
+            viewCount: it.viewCount,
+            commentCount: it.comments.length,
+            shareUrl: `${publicBase}/s/${it.shortId}`,
+            rawUrl: it.passwordHashHex ? null : `${publicBase}/s/${it.shortId}/raw`,
+          })),
+        });
+        return;
+      }
+
+      // 3. GET /f/:folderSlug (Team folder HTML gallery page)
+      if (shareNormalizedPath.startsWith('/f/')) {
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        let slug = '';
+        try {
+          slug = decodeURIComponent(shareNormalizedPath.slice('/f/'.length)).trim();
+        } catch {
+          slug = '';
+        }
+        const items = shareStore.listByFolder(slug, nowFn());
+        if (!items) {
+          sendHtmlPage(
+            req,
+            res,
+            400,
+            renderShareErrorHtml('空间地址无效', '团队共享空间标识仅允许英文字母、数字、连字符与下划线。'),
+            ''
+          );
+          return;
+        }
+        sendHtmlPage(req, res, 200, renderFolderGalleryHtml(slug, items, shareMountPrefix), '');
+        return;
+      }
+
+      // 4. /s/:shortId, /s/:shortId/raw, /s/:shortId/unlock
+      if (shareNormalizedPath.startsWith('/s/')) {
+        const rest = shareNormalizedPath.slice('/s/'.length);
+        const parts = rest.split('/');
+        const shortId = parts[0] || '';
+        const subAction = parts[1] || '';
+        if (parts.length > 2 || !isValidShareShortId(shortId) || !['', 'raw', 'unlock'].includes(subAction)) {
+          sendHtmlPage(
+            req,
+            res,
+            400,
+            renderShareErrorHtml('分享链接无效', '请检查短链接是否完整复制。'),
+            ''
+          );
+          return;
+        }
+
+        const nowMs = nowFn();
+        const lookup = shareStore.getActive(shortId, nowMs);
+        if (lookup.status === 'expired') {
+          sendHtmlPage(
+            req,
+            res,
+            410,
+            renderShareErrorHtml('此分享链接已过期', '内容已超过设定的访问有效期并已从云端安全清理。'),
+            ''
+          );
+          return;
+        }
+        if (lookup.status !== 'ok' || !lookup.record) {
+          sendHtmlPage(
+            req,
+            res,
+            404,
+            renderShareErrorHtml('未找到分享内容', '该分享链接不存在或已被创建者销毁。'),
+            ''
+          );
+          return;
+        }
+        const record = lookup.record;
+
+        // POST /s/:shortId/unlock
+        if (subAction === 'unlock') {
+          if (method !== 'POST') {
+            sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 POST' });
+            return;
+          }
+          let unlockBuf;
+          try {
+            unlockBuf = await readRawBody(req, 16 * 1024);
+          } catch (err) {
+            sendJson(req, res, err.statusCode || 400, { ok: false, errorCode: 'INVALID_REQUEST', error: '请求过大' });
+            return;
+          }
+          const ct = String(req.headers['content-type'] || '').toLowerCase();
+          const wantsJson =
+            ct.includes('application/json') ||
+            String(req.headers.accept || '').toLowerCase().includes('application/json');
+          let submittedPwd = '';
+          if (ct.includes('application/json')) {
+            try {
+              submittedPwd = String(parseJsonObjectBuffer(unlockBuf).password || '');
+            } catch {
+              submittedPwd = '';
+            }
+          } else {
+            submittedPwd = String(parseUrlEncodedForm(unlockBuf).password || '');
+          }
+
+          if (
+            record.passwordHashHex &&
+            !verifySharePassword(submittedPwd.trim(), record.passwordSaltHex, record.passwordHashHex)
+          ) {
+            if (wantsJson) {
+              sendJson(req, res, 401, {
+                ok: false,
+                errorCode: 'INVALID_SHARE_PASSWORD',
+                error: '访问密码不正确，请核对后重试',
+              });
+            } else {
+              sendHtmlPage(
+                req,
+                res,
+                401,
+                renderShareUnlockHtml(record, shareMountPrefix, '访问密码不正确，请核对后重试'),
+                ''
+              );
+            }
+            return;
+          }
+
+          const tok = issueShareUnlockToken(record, nowMs);
+          const isHttps =
+            String(req.headers['x-forwarded-proto'] || '').toLowerCase().startsWith('https');
+          const cookieVal = `ps_share_${record.shortId}=${encodeURIComponent(tok)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400${isHttps ? '; Secure' : ''}`;
+          if (wantsJson) {
+            sendJson(
+              req,
+              res,
+              200,
+              { ok: true, shortId: record.shortId, unlockToken: tok },
+              { 'Set-Cookie': cookieVal }
+            );
+          } else {
+            res.writeHead(303, {
+              Location: `${shareMountPrefix}/s/${record.shortId}`,
+              'Set-Cookie': cookieVal,
+              'Cache-Control': 'no-store',
+            });
+            res.end();
+          }
+          return;
+        }
+
+        // GET /s/:shortId/raw
+        if (subAction === 'raw') {
+          if (method !== 'GET' && method !== 'HEAD') {
+            sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+            return;
+          }
+          if (!isShareRequestUnlocked(req, parsedUrl, record, nowMs)) {
+            sendJson(req, res, 403, {
+              ok: false,
+              errorCode: 'SHARE_PASSWORD_REQUIRED',
+              error: '该分享内容受密码保护，请先输入访问密码解锁',
+            });
+            return;
+          }
+          const wantDownload = parsedUrl.searchParams.get('download') === '1';
+          if (wantDownload && !record.allowDownload) {
+            sendJson(req, res, 403, {
+              ok: false,
+              errorCode: 'DOWNLOAD_DISABLED',
+              error: '分享者已关闭原文件下载权限',
+            });
+            return;
+          }
+
+          let fileStat;
+          try {
+            fileStat = fs.statSync(lookup.binPath);
+          } catch {
+            sendJson(req, res, 404, { ok: false, errorCode: 'SHARE_NOT_FOUND', error: '媒体文件不存在' });
+            return;
+          }
+
+          const ext = extForShareMime(record.mimeType);
+          const asciiFile = `pinshot_${record.shortId}.${ext}`;
+          const disp = wantDownload
+            ? `attachment; filename="${asciiFile}"`
+            : `inline; filename="${asciiFile}"`;
+          const baseHeaders = {
+            'Content-Type': record.mimeType,
+            'Content-Disposition': disp,
+            'Content-Security-Policy': 'sandbox',
+            'X-Content-Type-Options': 'nosniff',
+            'Cross-Origin-Resource-Policy': 'same-origin',
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'private, max-age=60',
+          };
+          applyCorsHeaders(req, baseHeaders);
+
+          const rangeHeader = String(req.headers.range || '').trim();
+          if (rangeHeader.startsWith('bytes=') && fileStat.size > 0) {
+            const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+            if (m) {
+              const start = m[1] ? Number(m[1]) : 0;
+              const end = m[2] ? Math.min(fileStat.size - 1, Number(m[2])) : fileStat.size - 1;
+              if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < fileStat.size) {
+                const chunkLen = end - start + 1;
+                res.writeHead(206, {
+                  ...baseHeaders,
+                  'Content-Range': `bytes ${start}-${end}/${fileStat.size}`,
+                  'Content-Length': chunkLen,
+                });
+                if (method === 'HEAD') {
+                  res.end();
+                } else {
+                  fs.createReadStream(lookup.binPath, { start, end }).pipe(res);
+                }
+                return;
+              }
+            }
+          }
+
+          res.writeHead(200, {
+            ...baseHeaders,
+            'Content-Length': fileStat.size,
+          });
+          if (method === 'HEAD') {
+            res.end();
+          } else {
+            fs.createReadStream(lookup.binPath).pipe(res);
+          }
+          return;
+        }
+
+        // GET /s/:shortId (Interactive web share viewer)
+        if (method !== 'GET') {
+          sendJson(req, res, 405, { ok: false, errorCode: 'METHOD_NOT_ALLOWED', error: '仅支持 GET' });
+          return;
+        }
+        if (!isShareRequestUnlocked(req, parsedUrl, record, nowMs)) {
+          sendHtmlPage(
+            req,
+            res,
+            401,
+            renderShareUnlockHtml(record, shareMountPrefix, ''),
+            ''
+          );
+          return;
+        }
+
+        const isPreview = parsedUrl.searchParams.get('preview') === '1';
+        if (!isPreview) {
+          await serializeMutation(() => {
+            shareStore.incrementView(record.shortId, nowMs);
+          });
+        }
+        const nonce = crypto.randomBytes(16).toString('base64');
+        const queryUnlock = String(parsedUrl.searchParams.get('unlock') || '').trim();
+        const extraHeaders = {};
+        if (record.passwordHashHex && !parseCookies(req.headers.cookie).has(`ps_share_${record.shortId}`)) {
+          const freshTok = issueShareUnlockToken(record, nowMs);
+          extraHeaders['Set-Cookie'] =
+            `ps_share_${record.shortId}=${encodeURIComponent(freshTok)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`;
+        }
+        sendHtmlPage(
+          req,
+          res,
+          200,
+          renderInteractiveShareHtml(record, shareMountPrefix, nonce, queryUnlock),
+          nonce,
+          extraHeaders
+        );
+        return;
+      }
+
+      // 5. /api/v1/shares/:shortId[/comments|/stats|/unlock] and DELETE /api/v1/shares/:shortId
+      if (shareNormalizedPath.startsWith('/api/v1/shares/')) {
+        const rest = shareNormalizedPath.slice('/api/v1/shares/'.length);
+        const parts = rest.split('/');
+        const shortId = parts[0] || '';
+        const action = parts[1] || '';
+        if (parts.length > 2 || !isValidShareShortId(shortId)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            errorCode: 'INVALID_SHARE_ID',
+            error: '分享短链 ID 格式无效',
+          });
+          return;
+        }
+
+        // DELETE /api/v1/shares/:shortId
+        if (action === '' && method === 'DELETE') {
+          const nowMs = nowFn();
+          const lookup = shareStore.getActive(shortId, nowMs);
+          if (lookup.status === 'not_found' || lookup.status === 'expired') {
+            sendJson(req, res, 404, {
+              ok: false,
+              errorCode: 'SHARE_NOT_FOUND',
+              error: '该分享链接不存在或已过期清理',
+            });
+            return;
+          }
+          const record = lookup.record;
+          let authorized = hasValidManageToken(req, parsedUrl, record);
+          if (!authorized) {
+            const adminVerdict = await verifyAdminRequest(req);
+            if (adminVerdict.ok) {
+              authorized = true;
+            }
+          }
+          if (!authorized && record.ownerAccountId) {
+            const bearer = extractBearerToken(req);
+            if (bearer) {
+              try {
+                const user = await jwtVerifier.verifyAccessToken(bearer);
+                if (user.sub === record.ownerAccountId) {
+                  authorized = true;
+                }
+              } catch {
+                // ignore invalid JWT
+              }
+            }
+          }
+          if (!authorized) {
+            sendJson(req, res, 403, {
+              ok: false,
+              errorCode: 'SHARE_DELETE_FORBIDDEN',
+              error: '缺少有效的分享管理凭证或所属账号权限，无法删除该分享',
+            });
+            return;
+          }
+          await serializeMutation(() => {
+            shareStore.deleteShare(shortId);
+          });
+          sendJson(req, res, 200, { ok: true, deleted: true, shortId });
+          return;
+        }
+
+        // POST /api/v1/shares/:shortId/unlock
+        if (action === 'unlock' && method === 'POST') {
+          const nowMs = nowFn();
+          const lookup = shareStore.getActive(shortId, nowMs);
+          if (lookup.status === 'expired') {
+            sendJson(req, res, 410, { ok: false, errorCode: 'SHARE_EXPIRED', error: '分享链接已过期' });
+            return;
+          }
+          if (lookup.status !== 'ok' || !lookup.record) {
+            sendJson(req, res, 404, { ok: false, errorCode: 'SHARE_NOT_FOUND', error: '分享链接不存在' });
+            return;
+          }
+          let rawBuf;
+          try {
+            rawBuf = await readRawBody(req, 16 * 1024);
+          } catch (err) {
+            sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_REQUEST', error: '请求无效' });
+            return;
+          }
+          let bodyObj;
+          try {
+            bodyObj = parseJsonObjectBuffer(rawBuf);
+          } catch {
+            sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_JSON', error: 'JSON 格式无效' });
+            return;
+          }
+          const pwd = String(bodyObj.password || '').trim();
+          const record = lookup.record;
+          if (
+            record.passwordHashHex &&
+            !verifySharePassword(pwd, record.passwordSaltHex, record.passwordHashHex)
+          ) {
+            sendJson(req, res, 401, {
+              ok: false,
+              errorCode: 'INVALID_SHARE_PASSWORD',
+              error: '访问密码不正确',
+            });
+            return;
+          }
+          const tok = issueShareUnlockToken(record, nowMs);
+          const cookieVal = `ps_share_${record.shortId}=${encodeURIComponent(tok)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400`;
+          sendJson(req, res, 200, { ok: true, shortId, unlockToken: tok }, { 'Set-Cookie': cookieVal });
+          return;
+        }
+
+        // GET /api/v1/shares/:shortId/stats
+        if (action === 'stats' && method === 'GET') {
+          const nowMs = nowFn();
+          const lookup = shareStore.getActive(shortId, nowMs);
+          if (lookup.status === 'expired') {
+            sendJson(req, res, 410, { ok: false, errorCode: 'SHARE_EXPIRED', error: '分享链接已过期' });
+            return;
+          }
+          if (lookup.status !== 'ok' || !lookup.record) {
+            sendJson(req, res, 404, { ok: false, errorCode: 'SHARE_NOT_FOUND', error: '分享链接不存在' });
+            return;
+          }
+          const record = lookup.record;
+          let canReadStats = isShareRequestUnlocked(req, parsedUrl, record, nowMs);
+          if (!canReadStats) {
+            const adminVerdict = await verifyAdminRequest(req);
+            if (adminVerdict.ok) canReadStats = true;
+          }
+          if (!canReadStats && record.ownerAccountId) {
+            const bearer = extractBearerToken(req);
+            if (bearer) {
+              try {
+                const user = await jwtVerifier.verifyAccessToken(bearer);
+                if (user.sub === record.ownerAccountId) canReadStats = true;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          if (!canReadStats) {
+            sendJson(req, res, 403, {
+              ok: false,
+              errorCode: 'SHARE_PASSWORD_REQUIRED',
+              error: '该分享受密码保护，请提供管理凭证或解锁后查看统计与批注',
+            });
+            return;
+          }
+          const publicBase = resolvePublicShareBaseUrl(req);
+          sendJson(req, res, 200, {
+            ok: true,
+            shortId: record.shortId,
+            title: record.title,
+            mimeType: record.mimeType,
+            sizeBytes: record.sizeBytes,
+            width: record.width,
+            height: record.height,
+            createdAt: record.createdAt,
+            expiresAt: record.expiresAt,
+            allowDownload: record.allowDownload,
+            passwordProtected: Boolean(record.passwordHashHex),
+            folderSlug: record.folderSlug || null,
+            folderUrl: record.folderSlug ? `${publicBase}/f/${record.folderSlug}` : null,
+            shareUrl: `${publicBase}/s/${record.shortId}`,
+            viewCount: record.viewCount,
+            lastViewedAt: record.lastViewedAt,
+            commentCount: record.comments.length,
+            comments: record.comments,
+          });
+          return;
+        }
+
+        // POST /api/v1/shares/:shortId/comments
+        if (action === 'comments' && method === 'POST') {
+          const nowMs = nowFn();
+          const lookup = shareStore.getActive(shortId, nowMs);
+          if (lookup.status === 'expired') {
+            sendJson(req, res, 410, { ok: false, errorCode: 'SHARE_EXPIRED', error: '分享链接已过期' });
+            return;
+          }
+          if (lookup.status !== 'ok' || !lookup.record) {
+            sendJson(req, res, 404, { ok: false, errorCode: 'SHARE_NOT_FOUND', error: '分享链接不存在' });
+            return;
+          }
+          const record = lookup.record;
+          if (!isShareRequestUnlocked(req, parsedUrl, record, nowMs)) {
+            sendJson(req, res, 403, {
+              ok: false,
+              errorCode: 'SHARE_PASSWORD_REQUIRED',
+              error: '请先输入访问密码解锁后再发表批注',
+            });
+            return;
+          }
+          let rawBuf;
+          try {
+            rawBuf = await readRawBody(req, 32 * 1024);
+          } catch (err) {
+            sendJson(req, res, 413, { ok: false, errorCode: 'PAYLOAD_TOO_LARGE', error: '批注内容过长' });
+            return;
+          }
+          let cmtBody;
+          try {
+            cmtBody = parseJsonObjectBuffer(rawBuf);
+          } catch {
+            sendJson(req, res, 400, { ok: false, errorCode: 'INVALID_JSON', error: '批注 JSON 格式无效' });
+            return;
+          }
+
+          const addOutcome = await serializeMutation(() => {
+            try {
+              const resAdd = shareStore.addComment(shortId, {
+                author: cmtBody.author,
+                text: cmtBody.text,
+                xPct: cmtBody.xPct,
+                yPct: cmtBody.yPct,
+                nowMs: nowFn(),
+              });
+              if (resAdd.status !== 'ok' || !resAdd.comment) {
+                return {
+                  statusCode: 404,
+                  body: { ok: false, errorCode: 'SHARE_NOT_FOUND', error: '分享内容不存在或已过期' },
+                };
+              }
+              return {
+                statusCode: 201,
+                body: {
+                  ok: true,
+                  shortId,
+                  comment: resAdd.comment,
+                  commentCount: resAdd.record.comments.length,
+                },
+              };
+            } catch (err) {
+              return {
+                statusCode: err.statusCode || 400,
+                body: {
+                  ok: false,
+                  errorCode: err.errorCode || 'COMMENT_FAILED',
+                  error: err.message || '发布批注失败',
+                },
+              };
+            }
+          });
+          sendJson(req, res, addOutcome.statusCode, addOutcome.body);
+          return;
+        }
+
+        sendJson(req, res, 404, { ok: false, errorCode: 'NOT_FOUND', error: '分享接口不存在' });
+        return;
       }
     }
 
@@ -6238,6 +8119,7 @@ export function createLicenseServer(options = {}) {
   return {
     server,
     store,
+    shareStore,
     publicKey: keypair.publicKey,
     publicKeyRaw: keypair.publicKeyRaw,
     publicKeyHex: keypair.publicKeyHex,

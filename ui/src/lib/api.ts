@@ -128,23 +128,49 @@ import {
   type VocabCardItem,
   type WhisperEngineStatus,
   type WordLookupResult,
+  type DocBookScanResponse,
   type DocCloudEntry,
+  type DocCloudOAuthResult,
   type DocFrameResult,
   type DocOcrTableExtractResult,
   type DocPoint,
   type DocQuad,
   type DocRecognizedTable,
   type DocScanFilter,
+  type DocVaultSyncReport,
   type FileAssociationStatus,
+  type FormulaRecognitionResult,
+  type GalleryFolderScanResult,
+  type GalleryItemUserMeta,
   type IdCardLayoutKind,
   type LiveAssistState,
+  type LiveMaskedWindowRect,
+  type ObjectCountResult,
+  type OfficialCloudShareResult,
+  type OfficialCloudShareStats,
+  type OfficialCloudShareUploadOptions,
+  type BatchInvoiceReport,
+  type BusinessCardExtractResult,
+  type BusinessCardFields,
+  type CadVectorScene,
+  type ContractDiffReport,
+  type CountedObjectMarker,
   type PdfConvertFormat,
   type PdfSecuritySummary,
+  type PdfVisualPageEdit,
+  type PdfVisualPagePreview,
   type PhotoAiProcessResult,
   type PhotoPrivacyStripResult,
   type PhotoProMetadata,
   type PptxLayoutMode,
+  type PrintSheetComposeOptions,
+  type PrintSheetComposeResponse,
+  type RawDevelopParams,
+  type RawDevelopPreviewResponse,
+  type RenderedPdfPageResult,
+  type ScrollSubViewport,
   type SharePageOptions,
+  type SilenceAutoCutResult,
   type VisionPackId,
   type VisionPackStatus,
 } from './types';
@@ -3625,4 +3651,339 @@ export async function pickLocalDocumentPath(title = '选择要上传的文档或
     ],
   });
   return typeof selected === 'string' && selected.trim() ? selected : null;
+}
+
+export async function pickMultipleDocumentPaths(
+  title = '选择多个文档或图片',
+  extensions?: string[]
+): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const exts =
+    extensions && extensions.length > 0
+      ? extensions
+      : [
+          'pdf',
+          'ofd',
+          'docx',
+          'xlsx',
+          'pptx',
+          'md',
+          'txt',
+          ...SUPPORTED_PHOTO_EXTENSIONS,
+        ];
+  const selected = await openFileDialog({
+    title,
+    multiple: true,
+    directory: false,
+    filters: [
+      { name: '文档与票据文件', extensions: exts },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  });
+  if (Array.isArray(selected)) {
+    return selected.filter((p): p is string => typeof p === 'string' && p.length > 0);
+  }
+  return [];
+}
+
+// ---------- v1.15.0 Full Commercial Gap Closure IPC Wrappers ----------
+
+export async function docRecognizeFormulas(
+  imagePaths: string[],
+  manualExpression?: string | null
+): Promise<FormulaRecognitionResult> {
+  return invoke<FormulaRecognitionResult>('doc_recognize_formulas', {
+    imagePaths,
+    manualExpression: manualExpression ?? null,
+  });
+}
+
+export async function docBookScanProcess(params: {
+  filePath: string;
+  splitSpread: boolean;
+  rightToLeft: boolean;
+  decurveSpine: boolean;
+  eraseFingers: boolean;
+  filter: DocScanFilter;
+}): Promise<DocBookScanResponse> {
+  return invoke<DocBookScanResponse>('doc_book_scan_process', params);
+}
+
+export async function docOfficeToPdf(
+  officePath: string,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_office_to_pdf', { officePath, targetPath });
+}
+
+export async function docPdfRenderPagesPreview(
+  pdfPath: string,
+  password?: string | null
+): Promise<PdfVisualPagePreview[]> {
+  return invoke<PdfVisualPagePreview[]>('doc_pdf_render_pages_preview', {
+    pdfPath,
+    password: password ?? null,
+  });
+}
+
+export async function docLoadImagePreviewFrame(
+  filePath: string
+): Promise<PdfVisualPagePreview> {
+  return invoke<PdfVisualPagePreview>('doc_load_image_preview_frame', { filePath });
+}
+
+export async function docPdfApplyVisualEdits(
+  pdfPath: string,
+  password: string | null,
+  edits: PdfVisualPageEdit[],
+  watermarkText: string | null,
+  targetPath: string
+): Promise<string> {
+  return invoke<string>('doc_pdf_apply_visual_edits', {
+    pdfPath,
+    password,
+    edits,
+    watermarkText,
+    targetPath,
+  });
+}
+
+export async function docCloudOauthAuthorize(params: {
+  sourceId: string;
+  provider: string;
+  clientId: string;
+  clientSecret?: string | null;
+  timeoutSec?: number | null;
+}): Promise<DocCloudOAuthResult> {
+  return invoke<DocCloudOAuthResult>('doc_cloud_oauth_authorize', {
+    sourceId: params.sourceId,
+    provider: params.provider,
+    clientId: params.clientId,
+    clientSecret: params.clientSecret ?? null,
+    timeoutSec: params.timeoutSec ?? null,
+  });
+}
+
+export async function docCloudSyncVault(
+  sourceId: string,
+  localDir?: string | null
+): Promise<DocVaultSyncReport> {
+  return invoke<DocVaultSyncReport>('doc_cloud_sync_vault', {
+    sourceId,
+    localDir: localDir ?? null,
+  });
+}
+
+export async function docBatchInvoicesToXlsx(
+  filePaths: string[],
+  targetPath?: string | null
+): Promise<BatchInvoiceReport> {
+  return invoke<BatchInvoiceReport>('doc_batch_invoices_to_xlsx', {
+    filePaths,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function docCompareContracts(params: {
+  leftPath: string;
+  rightPath: string;
+  exportFormat?: string | null;
+  targetPath?: string | null;
+}): Promise<ContractDiffReport> {
+  return invoke<ContractDiffReport>('doc_compare_contracts', {
+    leftPath: params.leftPath,
+    rightPath: params.rightPath,
+    exportFormat: params.exportFormat ?? null,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+export async function docAutoCountObjects(
+  filePath: string,
+  preset: string,
+  sensitivity?: number | null
+): Promise<ObjectCountResult> {
+  return invoke<ObjectCountResult>('doc_auto_count_objects', {
+    filePath,
+    preset,
+    sensitivity: sensitivity ?? null,
+  });
+}
+
+export async function docSaveCountedProofImage(
+  filePath: string,
+  markers: CountedObjectMarker[],
+  targetPath?: string | null
+): Promise<ObjectCountResult> {
+  return invoke<ObjectCountResult>('doc_save_counted_proof_image', {
+    filePath,
+    markers,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function docBusinessCardToVcf(params: {
+  filePath?: string | null;
+  overrideFields?: BusinessCardFields | null;
+  targetPath?: string | null;
+}): Promise<BusinessCardExtractResult> {
+  return invoke<BusinessCardExtractResult>('doc_business_card_to_vcf', {
+    filePath: params.filePath ?? null,
+    overrideFields: params.overrideFields ?? null,
+    targetPath: params.targetPath ?? null,
+  });
+}
+
+export async function photoRenderPdfPage(
+  filePath: string,
+  pageIndex: number,
+  maxDim = 2200
+): Promise<RenderedPdfPageResult> {
+  return invoke<RenderedPdfPageResult>('photo_render_pdf_page', { filePath, pageIndex, maxDim });
+}
+
+export async function photoParseCadScene(filePath: string): Promise<CadVectorScene> {
+  return invoke<CadVectorScene>('photo_parse_cad_scene', { filePath });
+}
+
+export async function photoDevelopRawPreview(params: {
+  filePath?: string | null;
+  frameId?: string | null;
+  params: RawDevelopParams;
+  maxPreviewEdge?: number | null;
+}): Promise<RawDevelopPreviewResponse> {
+  return invoke<RawDevelopPreviewResponse>('photo_develop_raw_preview', {
+    filePath: params.filePath ?? null,
+    frameId: params.frameId ?? null,
+    params: params.params,
+    maxPreviewEdge: params.maxPreviewEdge ?? null,
+  });
+}
+
+export async function photoComposePrintSheet(params: {
+  sourcePaths: string[];
+  frameId?: string | null;
+  options: PrintSheetComposeOptions;
+  exportPdfPath?: string | null;
+}): Promise<PrintSheetComposeResponse> {
+  return invoke<PrintSheetComposeResponse>('photo_compose_print_sheet', {
+    sourcePaths: params.sourcePaths,
+    frameId: params.frameId ?? null,
+    options: params.options,
+    exportPdfPath: params.exportPdfPath ?? null,
+  });
+}
+
+export async function photoScanGalleryFolder(folderPath: string): Promise<GalleryFolderScanResult> {
+  return invoke<GalleryFolderScanResult>('photo_scan_gallery_folder', { folderPath });
+}
+
+export async function photoSetItemRatingTag(
+  filePath: string,
+  rating?: number | null,
+  colorTag?: string | null
+): Promise<GalleryItemUserMeta> {
+  return invoke<GalleryItemUserMeta>('photo_set_item_rating_tag', {
+    filePath,
+    rating: rating ?? null,
+    colorTag: colorTag ?? null,
+  });
+}
+
+export async function photoAiRestoreOldPhoto(params: {
+  rgbaBytes: Uint8Array;
+  width: number;
+  height: number;
+  removeScratches?: boolean;
+  colorize?: boolean;
+  warmth?: number;
+}): Promise<PhotoAiProcessResult> {
+  const packed = packBinaryCommandPayload(
+    {
+      pixelFormat: 'rgba',
+      width: params.width,
+      height: params.height,
+      removeScratches: params.removeScratches ?? true,
+      colorize: params.colorize ?? true,
+      warmth: params.warmth ?? 0.25,
+    },
+    params.rgbaBytes
+  );
+  return invoke<PhotoAiProcessResult>('photo_ai_restore_old_photo', packed);
+}
+
+export async function uploadOfficialCloudShareBinary(
+  options: OfficialCloudShareUploadOptions,
+  bytes: Uint8Array = new Uint8Array(0)
+): Promise<OfficialCloudShareResult> {
+  const packed = packBinaryCommandPayload({ ...options }, bytes);
+  return invoke<OfficialCloudShareResult>('upload_official_cloud_share_binary', packed);
+}
+
+export async function getOfficialCloudShareStats(
+  shortId: string,
+  manageToken?: string | null
+): Promise<OfficialCloudShareStats> {
+  return invoke<OfficialCloudShareStats>('get_official_cloud_share_stats', {
+    shortId,
+    manageToken: manageToken ?? null,
+  });
+}
+
+export async function deleteOfficialCloudShare(
+  shortId: string,
+  manageToken?: string | null
+): Promise<boolean> {
+  return invoke<boolean>('delete_official_cloud_share', {
+    shortId,
+    manageToken: manageToken ?? null,
+  });
+}
+
+export async function generateCursorAutoZooms(params: {
+  videoPath?: string | null;
+  project?: VideoStudioProject | null;
+  maxZoom?: number | null;
+  sensitivity?: number | null;
+}): Promise<StudioZoomSegment[]> {
+  return invoke<StudioZoomSegment[]>('generate_cursor_auto_zooms', {
+    videoPath: params.videoPath ?? null,
+    project: params.project ?? null,
+    maxZoom: params.maxZoom ?? null,
+    sensitivity: params.sensitivity ?? null,
+  });
+}
+
+export async function autoCutVideoSilences(params: {
+  videoPath?: string | null;
+  thresholdDb?: number | null;
+  minSilenceMs?: number | null;
+  padMs?: number | null;
+}): Promise<SilenceAutoCutResult> {
+  return invoke<SilenceAutoCutResult>('auto_cut_video_silences', {
+    videoPath: params.videoPath ?? null,
+    thresholdDb: params.thresholdDb ?? null,
+    minSilenceMs: params.minSilenceMs ?? null,
+    padMs: params.padMs ?? null,
+  });
+}
+
+export async function setLiveAssistMaskedWindows(
+  windowIds: number[],
+  maskStyle: 'pixelate' | 'solid' = 'pixelate'
+): Promise<LiveMaskedWindowRect[]> {
+  return invoke<LiveMaskedWindowRect[]>('set_live_assist_masked_windows', {
+    windowIds,
+    maskStyle,
+  });
+}
+
+export async function detectScrollSubviewport(
+  firstImagePath: string,
+  secondImagePath: string
+): Promise<ScrollSubViewport> {
+  return invoke<ScrollSubViewport>('detect_scroll_subviewport', {
+    firstImagePath,
+    secondImagePath,
+  });
 }

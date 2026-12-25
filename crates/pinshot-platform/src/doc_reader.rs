@@ -142,6 +142,11 @@ pub fn inspect_pdf_document(bytes: &[u8]) -> PdfDocumentSummary {
             }
         }
     }
+    if page_count == 0 {
+        if let Some(native_cnt) = pdf_page_count_native_os(bytes) {
+            page_count = native_cnt;
+        }
+    }
 
     let embedded_images = extract_pdf_embedded_jpegs(bytes, 30).len() as u32;
     PdfDocumentSummary {
@@ -189,7 +194,412 @@ pub fn extract_pdf_embedded_jpegs(bytes: &[u8], max_images: usize) -> Vec<Vec<u8
 }
 
 // =============================================================================
-// 1b. PDF Page JPEG Extraction, FlateDecode Text Extraction & Raster Fallback
+// 1b. OS-Native High-DPI Vector PDF Rasterizer (Windows.Data.Pdf & CoreGraphics)
+// =============================================================================
+
+fn composite_rgba_over_opaque_white(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        if a < 255 {
+            let inv = 255 - a;
+            px[0] = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+            px[3] = 255;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_pdf {
+    use super::{composite_rgba_over_opaque_white, PlatformError, PlatformResult, RgbaFrame};
+    use windows::{
+        core::Interface,
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::Streams::{
+            DataReader, DataWriter, IRandomAccessStream, InMemoryRandomAccessStream,
+        },
+        Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
+    };
+
+    fn load_winrt_pdf_document(bytes: &[u8]) -> PlatformResult<PdfDocument> {
+        if bytes.is_empty() {
+            return Err(PlatformError::Image("PDF 文件内容为空".to_string()));
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let mem_stream = InMemoryRandomAccessStream::new().map_err(|e| {
+            PlatformError::Image(format!("创建 PDF 内存流失败: {e}"))
+        })?;
+        let writer = DataWriter::CreateDataWriter(&mem_stream).map_err(|e| {
+            PlatformError::Image(format!("初始化 PDF 内存写入器失败: {e}"))
+        })?;
+        writer
+            .WriteBytes(bytes)
+            .map_err(|e| PlatformError::Image(format!("写入 PDF 数据流失败: {e}")))?;
+        writer
+            .StoreAsync()
+            .map_err(|e| PlatformError::Image(format!("提交 PDF 数据流失败: {e}")))?
+            .get()
+            .map_err(|e| PlatformError::Image(format!("完成 PDF 数据流写入失败: {e}")))?;
+        let _ = writer.FlushAsync().and_then(|op| op.get());
+        let _ = writer.DetachStream();
+        mem_stream
+            .Seek(0)
+            .map_err(|e| PlatformError::Image(format!("重置 PDF 数据流指针失败: {e}")))?;
+
+        let ras: IRandomAccessStream = mem_stream
+            .cast()
+            .map_err(|e| PlatformError::Image(format!("转换 PDF 随机流接口失败: {e}")))?;
+        PdfDocument::LoadFromStreamAsync(&ras)
+            .map_err(|e| PlatformError::Image(format!("启动系统 PDF 解析失败: {e}")))?
+            .get()
+            .map_err(|e| PlatformError::Image(format!("系统 PDF 引擎无法解析此文档: {e}")))
+    }
+
+    fn render_winrt_pdf_page(
+        doc: &PdfDocument,
+        page_index_0: u32,
+        max_dim: u32,
+    ) -> PlatformResult<RgbaFrame> {
+        let total = doc
+            .PageCount()
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 总页数失败: {e}")))?;
+        if total == 0 || page_index_0 >= total {
+            return Err(PlatformError::Image(format!(
+                "PDF 不存在第 {} 页（共 {} 页）",
+                page_index_0 + 1,
+                total
+            )));
+        }
+        let page = doc
+            .GetPage(page_index_0)
+            .map_err(|e| PlatformError::Image(format!("打开 PDF 第 {} 页失败: {e}", page_index_0 + 1)))?;
+        let size = page
+            .Size()
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 页面尺寸失败: {e}")))?;
+
+        let safe_max = max_dim.clamp(256, 4096);
+        let w_dip = f64::from(size.Width).max(1.0);
+        let h_dip = f64::from(size.Height).max(1.0);
+        let scale = f64::from(safe_max) / w_dip.max(h_dip);
+        let dst_w = ((w_dip * scale).round() as u32).clamp(64, 4096);
+        let dst_h = ((h_dip * scale).round() as u32).clamp(64, 4096);
+
+        let opts = PdfPageRenderOptions::new()
+            .map_err(|e| PlatformError::Image(format!("创建 PDF 渲染选项失败: {e}")))?;
+        opts.SetDestinationWidth(dst_w)
+            .map_err(|e| PlatformError::Image(format!("设置 PDF 渲染宽度失败: {e}")))?;
+        opts.SetDestinationHeight(dst_h)
+            .map_err(|e| PlatformError::Image(format!("设置 PDF 渲染高度失败: {e}")))?;
+
+        let out_stream = InMemoryRandomAccessStream::new()
+            .map_err(|e| PlatformError::Image(format!("创建 PDF 渲染输出流失败: {e}")))?;
+        let out_ras: IRandomAccessStream = out_stream
+            .cast()
+            .map_err(|e| PlatformError::Image(format!("转换 PDF 输出流接口失败: {e}")))?;
+
+        page.RenderWithOptionsToStreamAsync(&out_ras, &opts)
+            .map_err(|e| PlatformError::Image(format!("启动 PDF 矢量渲染失败: {e}")))?
+            .get()
+            .map_err(|e| PlatformError::Image(format!("渲染 PDF 第 {} 页失败: {e}", page_index_0 + 1)))?;
+
+        let out_size = out_ras
+            .Size()
+            .map_err(|e| PlatformError::Image(format!("获取 PDF 渲染结果大小失败: {e}")))?;
+        let byte_len = u32::try_from(out_size)
+            .map_err(|_| PlatformError::Image("PDF 渲染输出超出大小上限".to_string()))?;
+        if byte_len == 0 {
+            return Err(PlatformError::Image("PDF 渲染输出为空".to_string()));
+        }
+
+        out_ras
+            .Seek(0)
+            .map_err(|e| PlatformError::Image(format!("定位 PDF 渲染结果流失败: {e}")))?;
+        let input_stream = out_ras
+            .GetInputStreamAt(0)
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 渲染输入流失败: {e}")))?;
+        let reader = DataReader::CreateDataReader(&input_stream)
+            .map_err(|e| PlatformError::Image(format!("创建 PDF 数据读取器失败: {e}")))?;
+        reader
+            .LoadAsync(byte_len)
+            .map_err(|e| PlatformError::Image(format!("加载 PDF 渲染字节失败: {e}")))?
+            .get()
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 渲染缓存失败: {e}")))?;
+        let mut png_bytes = vec![0u8; byte_len as usize];
+        reader
+            .ReadBytes(&mut png_bytes)
+            .map_err(|e| PlatformError::Image(format!("拷贝 PDF 渲染像素流失败: {e}")))?;
+        let _ = reader.Close();
+
+        let decoded = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            .or_else(|_| image::load_from_memory(&png_bytes))
+            .map_err(|e| PlatformError::Image(format!("解码 PDF 渲染位图失败: {e}")))?;
+        let rgba_img = decoded.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        let mut raw = rgba_img.into_raw();
+        composite_rgba_over_opaque_white(&mut raw);
+        let frame = RgbaFrame::new(w, h, raw)?;
+        if w != dst_w || h != dst_h {
+            // WinRT `PdfPageRenderOptions.DestinationWidth/Height` is in DIPs and scales by
+            // the OS logical DPI factor (e.g. 125%–200%), giving free supersampled anti-aliasing
+            // when normalized down to the caller's exact `(dst_w, dst_h)` pixel budget.
+            Ok(super::resize_rgba_bilinear_platform(&frame, dst_w, dst_h))
+        } else {
+            Ok(frame)
+        }
+    }
+
+    pub fn page_count(bytes: &[u8]) -> Option<u32> {
+        let doc = load_winrt_pdf_document(bytes).ok()?;
+        let cnt = doc.PageCount().ok()?;
+        (cnt > 0).then_some(cnt)
+    }
+
+    pub fn render_single_page(
+        bytes: &[u8],
+        page_index_0: u32,
+        max_dim: u32,
+    ) -> PlatformResult<(RgbaFrame, u32)> {
+        let doc = load_winrt_pdf_document(bytes)?;
+        if doc.IsPasswordProtected().unwrap_or(false) {
+            return Err(PlatformError::Image(
+                "该 PDF 已加密保护，请先解锁后再查看或转换".to_string(),
+            ));
+        }
+        let total = doc
+            .PageCount()
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 总页数失败: {e}")))?;
+        let frame = render_winrt_pdf_page(&doc, page_index_0, max_dim)?;
+        Ok((frame, total))
+    }
+
+    pub fn render_all_pages(
+        bytes: &[u8],
+        max_dim: u32,
+        max_pages: usize,
+    ) -> PlatformResult<Vec<RgbaFrame>> {
+        let doc = load_winrt_pdf_document(bytes)?;
+        if doc.IsPasswordProtected().unwrap_or(false) {
+            return Err(PlatformError::Image(
+                "该 PDF 已加密保护，请先解锁后再执行转换".to_string(),
+            ));
+        }
+        let total = doc
+            .PageCount()
+            .map_err(|e| PlatformError::Image(format!("读取 PDF 总页数失败: {e}")))?;
+        if total == 0 {
+            return Err(PlatformError::Image("PDF 文档不包含任何页面".to_string()));
+        }
+        let limit = (total as usize).min(max_pages.max(1));
+        let mut out = Vec::with_capacity(limit);
+        for idx in 0..limit {
+            out.push(render_winrt_pdf_page(&doc, idx as u32, max_dim)?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_pdf {
+    use super::{composite_rgba_over_opaque_white, PlatformError, PlatformResult, RgbaFrame};
+    use std::ffi::{c_char, CStr};
+
+    extern "C" {
+        fn pinshot_macos_pdf_page_count(pdf_bytes: *const u8, pdf_len: usize) -> u32;
+        fn pinshot_macos_render_pdf_page_rgba(
+            pdf_bytes: *const u8,
+            pdf_len: usize,
+            page_index_0: u32,
+            max_dim: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_len: *mut usize,
+            err_buf: *mut c_char,
+            err_len: usize,
+        ) -> *mut u8;
+        fn pinshot_macos_free_bytes(ptr: *mut u8);
+    }
+
+    pub fn page_count(bytes: &[u8]) -> Option<u32> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let cnt = unsafe { pinshot_macos_pdf_page_count(bytes.as_ptr(), bytes.len()) };
+        (cnt > 0).then_some(cnt)
+    }
+
+    pub fn render_single_page(
+        bytes: &[u8],
+        page_index_0: u32,
+        max_dim: u32,
+    ) -> PlatformResult<(RgbaFrame, u32)> {
+        if bytes.is_empty() {
+            return Err(PlatformError::Image("PDF 文件内容为空".to_string()));
+        }
+        let total = unsafe { pinshot_macos_pdf_page_count(bytes.as_ptr(), bytes.len()) };
+        if total == 0 {
+            return Err(PlatformError::Image("无法解析 PDF 页面结构".to_string()));
+        }
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        let mut out_len = 0usize;
+        let mut err_buf = vec![0 as c_char; 512];
+        let ptr = unsafe {
+            pinshot_macos_render_pdf_page_rgba(
+                bytes.as_ptr(),
+                bytes.len(),
+                page_index_0,
+                max_dim.clamp(256, 4096),
+                &mut out_w,
+                &mut out_h,
+                &mut out_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ptr.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            return Err(PlatformError::Image(if msg.is_empty() {
+                "系统 PDF 矢量渲染失败".to_string()
+            } else {
+                msg
+            }));
+        }
+        let mut rgba = unsafe { std::slice::from_raw_parts(ptr, out_len).to_vec() };
+        unsafe { pinshot_macos_free_bytes(ptr) };
+        composite_rgba_over_opaque_white(&mut rgba);
+        let frame = RgbaFrame::new(out_w, out_h, rgba)?;
+        Ok((frame, total))
+    }
+
+    pub fn render_all_pages(
+        bytes: &[u8],
+        max_dim: u32,
+        max_pages: usize,
+    ) -> PlatformResult<Vec<RgbaFrame>> {
+        let total = page_count(bytes)
+            .ok_or_else(|| PlatformError::Image("无法读取 PDF 总页数".to_string()))?;
+        let limit = (total as usize).min(max_pages.max(1));
+        let mut out = Vec::with_capacity(limit);
+        for idx in 0..limit {
+            let (frame, _) = render_single_page(bytes, idx as u32, max_dim)?;
+            out.push(frame);
+        }
+        Ok(out)
+    }
+}
+
+fn pdf_page_count_native_os(bytes: &[u8]) -> Option<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        win_pdf::page_count(bytes)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_pdf::page_count(bytes)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = bytes;
+        None
+    }
+}
+
+/// Renders every page of an unencrypted PDF (up to `MAX_DOC_EXPORT_PAGES`) to crisp high-DPI
+/// opaque white sRGB `RgbaFrame` bitmaps using the OS-native vector PDF engine
+/// (`Windows.Data.Pdf` on Windows, `CoreGraphics CGPDFDocument` on macOS).
+pub fn render_pdf_pages_native_os(bytes: &[u8], max_dim: u32) -> PlatformResult<Vec<RgbaFrame>> {
+    let max_pages = pinshot_core::doc_scanner::MAX_DOC_EXPORT_PAGES;
+    #[cfg(target_os = "windows")]
+    {
+        win_pdf::render_all_pages(bytes, max_dim, max_pages)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac_pdf::render_all_pages(bytes, max_dim, max_pages)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (bytes, max_dim, max_pages);
+        Err(PlatformError::Image(
+            "当前系统环境暂未启用原生 PDF 矢量光栅化器".to_string(),
+        ))
+    }
+}
+
+/// Renders a single 0-based PDF page from raw bytes to a crisp high-DPI `RgbaFrame`,
+/// returning `(frame, total_page_count)`. Transparently falls back to embedded JPEG / text
+/// rasterization on platforms without a native OS PDF engine.
+pub fn render_pdf_single_page_bytes_rgba(
+    bytes: &[u8],
+    page_index: u32,
+    max_dim: u32,
+) -> PlatformResult<(RgbaFrame, u32)> {
+    let summary = pinshot_core::doc_scanner::inspect_pdf_security(bytes)
+        .map_err(PlatformError::Image)?;
+    if summary.encrypted {
+        return Err(PlatformError::Image(
+            "该 PDF 已加密保护，请先使用「PDF 解锁」输入密码后再查看".to_string(),
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(res) = win_pdf::render_single_page(bytes, page_index, max_dim) {
+        return Ok(res);
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(res) = mac_pdf::render_single_page(bytes, page_index, max_dim) {
+        return Ok(res);
+    }
+
+    // Cross-platform fallback (e.g. Linux): decode from extracted/synthesized page JPEGs
+    let pages = extract_pdf_page_jpegs_or_render(bytes)?;
+    let total = pages.len() as u32;
+    let Some((jpg_bytes, _, _)) = pages.get(page_index as usize) else {
+        return Err(PlatformError::Image(format!(
+            "PDF 不存在第 {} 页（共 {} 页）",
+            page_index + 1,
+            total
+        )));
+    };
+    let img = image::load_from_memory_with_format(jpg_bytes, image::ImageFormat::Jpeg)
+        .map_err(|e| PlatformError::Image(format!("解码 PDF 页面图像失败: {e}")))?;
+    let rgba = img.to_rgba8();
+    let frame = RgbaFrame::new(rgba.width(), rgba.height(), rgba.into_raw())?;
+    Ok((frame, total.max(1)))
+}
+
+/// Renders a single 0-based page from a local `.pdf` file at high DPI (`max_dim`),
+/// returning `(rgba_frame, total_page_count)`.
+pub fn render_pdf_single_page_rgba(
+    path: &Path,
+    page_index: u32,
+    max_dim: u32,
+) -> PlatformResult<(RgbaFrame, u32)> {
+    const MAX_PDF_RENDER_FILE_BYTES: u64 = 128 * 1024 * 1024;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| PlatformError::Image(format!("无法读取 PDF 文件信息: {e}")))?;
+    if !meta.is_file() {
+        return Err(PlatformError::Image("目标 PDF 文件不存在".to_string()));
+    }
+    if meta.len() > MAX_PDF_RENDER_FILE_BYTES {
+        return Err(PlatformError::Image(
+            "PDF 文件体积超过 128 MB 安全上限".to_string(),
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| PlatformError::Image(format!("读取 PDF 文件失败: {e}")))?;
+    render_pdf_single_page_bytes_rgba(&bytes, page_index, max_dim)
+}
+
+// =============================================================================
+// 1c. PDF Page JPEG Extraction, FlateDecode Text Extraction & Raster Fallback
 // =============================================================================
 
 fn inflate_raw_deflate_via_zip(deflate_bytes: &[u8], max_out: usize) -> Option<Vec<u8>> {
@@ -613,8 +1023,9 @@ fn render_text_preview_page_jpeg(
     Ok((jpg, w, h))
 }
 
-/// Extracts per-page JPEG images directly from scanned PDFs (zero recompression loss),
-/// or renders clean A4 preview pages from extracted text streams for pure-text PDFs.
+/// Extracts per-page JPEG images directly from pure-scanned PDFs (zero recompression loss),
+/// or rasterizes vector/text/LaTeX/Word/mixed PDFs crisply at high DPI via the OS-native PDF
+/// engine (with pure-Rust text-page synthesis fallback on headless Linux).
 pub fn extract_pdf_page_jpegs_or_render(bytes: &[u8]) -> PlatformResult<Vec<(Vec<u8>, u32, u32)>> {
     let summary = pinshot_core::doc_scanner::inspect_pdf_security(bytes)
         .map_err(PlatformError::Image)?;
@@ -628,21 +1039,51 @@ pub fn extract_pdf_page_jpegs_or_render(bytes: &[u8]) -> PlatformResult<Vec<(Vec
         bytes,
         pinshot_core::doc_scanner::MAX_DOC_EXPORT_PAGES,
     );
-    if !embedded.is_empty() {
-        let large_only: Vec<(Vec<u8>, u32, u32)> = embedded
-            .iter()
-            .filter(|(_, w, h)| *w >= 80 && *h >= 80)
-            .cloned()
-            .collect();
-        return Ok(if large_only.is_empty() {
-            embedded
-        } else {
-            large_only
-        });
+    let large_embedded: Vec<(Vec<u8>, u32, u32)> = embedded
+        .iter()
+        .filter(|(_, w, h)| *w >= 80 && *h >= 80)
+        .cloned()
+        .collect();
+    let usable_embedded = if large_embedded.is_empty() {
+        embedded
+    } else {
+        large_embedded
+    };
+
+    let text_pages = extract_pdf_text_pages(bytes);
+
+    // Pure scanned-image PDF (1 embedded full-page scan per page and no text streams):
+    // return original embedded JPEG streams directly with zero re-encoding loss!
+    if !usable_embedded.is_empty()
+        && text_pages.is_empty()
+        && usable_embedded.len() >= (summary.page_count.max(1) as usize)
+    {
+        return Ok(usable_embedded);
     }
 
-    // Pure-text / vector PDF fallback: synthesize clean A4 page preview JPEGs
-    let text_pages = extract_pdf_text_pages(bytes);
+    // Vector / text / LaTeX / Word / mixed PDF: render every page at crisp high DPI via OS-native PDF engine!
+    if let Ok(native_frames) = render_pdf_pages_native_os(bytes, 2048) {
+        if !native_frames.is_empty() {
+            let mut out = Vec::with_capacity(native_frames.len());
+            for frame in native_frames {
+                let jpg = pinshot_core::doc_scanner::encode_rgba_to_jpeg(
+                    &frame.rgba,
+                    frame.width,
+                    frame.height,
+                    90,
+                )
+                .map_err(PlatformError::Image)?;
+                out.push((jpg, frame.width, frame.height));
+            }
+            return Ok(out);
+        }
+    }
+
+    if !usable_embedded.is_empty() {
+        return Ok(usable_embedded);
+    }
+
+    // Headless pure-Rust text PDF fallback (e.g. Linux without native OS PDF service)
     let total = text_pages
         .len()
         .max(summary.page_count as usize)
@@ -1529,5 +1970,37 @@ trailer\n<< /Size 5 /Root 1 0 R >>\n%%EOF\n";
         let rendered = extract_pdf_page_jpegs_or_render(text_pdf).expect("render text pdf");
         assert_eq!(rendered.len(), 1);
         assert!(rendered[0].0.starts_with(&[0xFF, 0xD8]));
+
+        // Verify pure-vector PDF (filled red rectangle + vector stroke, zero text/JPEG) renders crisply
+        let vector_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 55 >>\nstream\n0.9 0.1 0.1 rg 50 50 200 150 re f 0 0 0 RG 5 w 20 20 m 380 280 l S\nendstream\nendobj\n\
+xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000202 00000 n \n\
+trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n308\n%%EOF\n";
+        let (single_frame, total_cnt) =
+            render_pdf_single_page_bytes_rgba(vector_pdf, 0, 1200).expect("single page render");
+        assert_eq!(total_cnt, 1);
+        assert!(single_frame.width >= 400 && single_frame.height >= 300);
+
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let native_pages =
+                render_pdf_pages_native_os(vector_pdf, 1200).expect("native vector pdf rasterizer");
+            assert_eq!(native_pages.len(), 1);
+            assert_eq!(native_pages[0].width, 1200);
+            let non_white = native_pages[0]
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[0] < 245 || px[1] < 245 || px[2] < 245)
+                .count();
+            assert!(
+                non_white > 5_000,
+                "expected crisp rasterized vector shapes on white canvas, got {non_white} ink pixels"
+            );
+        }
     }
 }

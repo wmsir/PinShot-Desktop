@@ -3,10 +3,12 @@ package cn.fwpt.pinshot.mobile.core
 import android.app.WallpaperManager
 import android.content.ContentUris
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
@@ -26,6 +28,7 @@ import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import android.provider.MediaStore
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -603,7 +606,8 @@ object AndroidPhotoViewerBridge {
         tolerance: Int,
         feather: Int,
         backdrop: CutoutBackdropPreset,
-        idPreset: IdPhotoPreset? = null
+        idPreset: IdPhotoPreset? = null,
+        useGuidedHairMatting: Boolean = true
     ): Bitmap {
         val work = if (max(source.width, source.height) > 1600) {
             val s = 1600f / max(source.width, source.height)
@@ -612,14 +616,26 @@ object AndroidPhotoViewerBridge {
             source
         }
         val rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
-        val processed = PhotoViewerAlgorithms.applySmartCutoutRgba(
-            rgba = rgba,
-            width = work.width,
-            height = work.height,
-            tolerance = tolerance,
-            feather = feather,
-            replaceRgb = backdrop.rgb
-        )
+        val processed = if (useGuidedHairMatting) {
+            PhotoViewerAlgorithms.guidedFilterSubjectCutoutRgba(
+                rgba = rgba,
+                width = work.width,
+                height = work.height,
+                tolerance = tolerance,
+                guideRadius = (feather / 3).coerceIn(2, 12),
+                eps = 0.0025f,
+                replaceRgb = backdrop.rgb
+            )
+        } else {
+            PhotoViewerAlgorithms.applySmartCutoutRgba(
+                rgba = rgba,
+                width = work.width,
+                height = work.height,
+                tolerance = tolerance,
+                feather = feather,
+                replaceRgb = backdrop.rgb
+            )
+        }
         val cutBmp = StudioBitmapEngine.rgbaBytesToBitmap(processed, work.width, work.height)
         if (work !== source) work.recycle()
         if (idPreset == null) return cutBmp
@@ -644,8 +660,381 @@ object AndroidPhotoViewerBridge {
         val ry = (min(normTop, normBottom).coerceIn(0f, 1f) * source.height).roundToInt()
         val rw = (kotlin.math.abs(normRight - normLeft) * source.width).roundToInt().coerceAtLeast(4)
         val rh = (kotlin.math.abs(normBottom - normTop) * source.height).roundToInt().coerceAtLeast(4)
-        val healed = PhotoViewerAlgorithms.applyMagicEraserRgba(rgba, source.width, source.height, rx, ry, rw, rh)
+        val healed = PhotoViewerAlgorithms.exemplarEraseRectRgba(rgba, source.width, source.height, rx, ry, rw, rh)
         return StudioBitmapEngine.rgbaBytesToBitmap(healed, source.width, source.height)
+    }
+
+    fun applyExemplarEraserBrushToBitmap(
+        source: Bitmap,
+        strokes: List<EraserBrushStroke>
+    ): Bitmap {
+        if (strokes.isEmpty()) return source.copy(Bitmap.Config.ARGB_8888, false)
+        val work = if (max(source.width, source.height) > 1600) {
+            val s = 1600f / max(source.width, source.height)
+            Bitmap.createScaledBitmap(
+                source,
+                (source.width * s).roundToInt().coerceAtLeast(8),
+                (source.height * s).roundToInt().coerceAtLeast(8),
+                true
+            )
+        } else {
+            source
+        }
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
+        val healed = PhotoViewerAlgorithms.exemplarEraseBrushStrokesRgba(rgba, work.width, work.height, strokes)
+        val bmp = StudioBitmapEngine.rgbaBytesToBitmap(healed, work.width, work.height)
+        if (work !== source) work.recycle()
+        return bmp
+    }
+
+    /**
+     * 2× / 4× Offline Edge-Preserving Super-Resolution Detail Recovery on Android Bitmap.
+     * Safely bounds output edge to ≤ 4096 px on mobile devices to prevent heap exhaustion.
+     */
+    fun superResolveBitmap(
+        source: Bitmap,
+        scaleFactor: Int = 2,
+        detailStrength: Float = 0.70f
+    ): Bitmap {
+        val safeScale = if (scaleFactor >= 4) 4 else 2
+        val maxInEdge = if (safeScale == 4) 1024 else 2048
+        val work = if (max(source.width, source.height) > maxInEdge) {
+            val s = maxInEdge.toFloat() / max(source.width, source.height)
+            Bitmap.createScaledBitmap(
+                source,
+                (source.width * s).roundToInt().coerceAtLeast(8),
+                (source.height * s).roundToInt().coerceAtLeast(8),
+                true
+            )
+        } else {
+            source
+        }
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
+        val (upRgba, outW, outH) = PhotoViewerAlgorithms.superResolveEdgePreservingRgba(
+            rgba = rgba,
+            width = work.width,
+            height = work.height,
+            scaleFactor = safeScale,
+            detailStrength = detailStrength
+        )
+        if (work !== source) work.recycle()
+        return StudioBitmapEngine.rgbaBytesToBitmap(upRgba, outW, outH)
+    }
+
+    /**
+     * Old-Photo Smart Colorize & Crease/Scratch Restoration on Android Bitmap.
+     */
+    fun restoreAndColorizeOldPhotoBitmap(
+        source: Bitmap,
+        removeCreasesAndScratches: Boolean = true,
+        colorizeStrength: Float = 0.85f,
+        contrastRestore: Float = 0.70f
+    ): Bitmap {
+        val work = if (max(source.width, source.height) > 1440) {
+            val s = 1440f / max(source.width, source.height)
+            Bitmap.createScaledBitmap(
+                source,
+                (source.width * s).roundToInt().coerceAtLeast(8),
+                (source.height * s).roundToInt().coerceAtLeast(8),
+                true
+            )
+        } else {
+            source
+        }
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
+        val restored = PhotoViewerAlgorithms.restoreAndColorizeOldPhotoRgba(
+            rgba = rgba,
+            width = work.width,
+            height = work.height,
+            removeCreasesAndScratches = removeCreasesAndScratches,
+            colorizeStrength = colorizeStrength,
+            contrastRestore = contrastRestore
+        )
+        if (work !== source) work.recycle()
+        return StudioBitmapEngine.rgbaBytesToBitmap(restored, work.width, work.height)
+    }
+
+    // ==================== 300 DPI Multi-Size A4 Print Layout & System PrintManager ====================
+
+    private fun drawA4PrintPageOnCanvas(
+        canvas: Canvas,
+        bitmaps: List<Bitmap>,
+        plan: A4PrintSheetPlan,
+        pageIndex: Int,
+        scaleFactor: Float = 1f
+    ) {
+        canvas.drawColor(Color.WHITE)
+        if (bitmaps.isEmpty()) return
+
+        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = max(0.8f, 1.5f * scaleFactor)
+            color = Color.argb(70, 148, 163, 184)
+        }
+        val cropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = max(1.0f, 2.2f * scaleFactor)
+            color = Color.rgb(71, 85, 105)
+        }
+
+        val pageSlots = plan.placements.filter { it.pageIndex == pageIndex }
+        for (slot in pageSlots) {
+            val rawBmp = bitmaps[slot.photoIndex.coerceIn(0, bitmaps.size - 1)]
+            val orientedBmp = if (slot.rotate90ForFit && rawBmp.height > rawBmp.width) {
+                val m = Matrix().apply { postRotate(90f) }
+                Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+            } else if (!slot.rotate90ForFit && rawBmp.width > rawBmp.height && slot.heightPx > slot.widthPx * 1.15f) {
+                rawBmp
+            } else {
+                rawBmp
+            }
+
+            // Center-crop source rect to match exact physical aspect ratio without distortion
+            val targetAspect = slot.widthPx.toFloat() / max(1, slot.heightPx).toFloat()
+            val srcAspect = orientedBmp.width.toFloat() / max(1, orientedBmp.height).toFloat()
+            val srcRect = if (srcAspect > targetAspect) {
+                val cw = (orientedBmp.height * targetAspect).roundToInt().coerceIn(1, orientedBmp.width)
+                val cx = (orientedBmp.width - cw) / 2
+                Rect(cx, 0, cx + cw, orientedBmp.height)
+            } else {
+                val ch = (orientedBmp.width / targetAspect).roundToInt().coerceIn(1, orientedBmp.height)
+                val cy = (orientedBmp.height - ch) / 2
+                Rect(0, cy, orientedBmp.width, cy + ch)
+            }
+
+            val dstRect = RectF(
+                slot.leftPx * scaleFactor,
+                slot.topPx * scaleFactor,
+                (slot.leftPx + slot.widthPx) * scaleFactor,
+                (slot.topPx + slot.heightPx) * scaleFactor
+            )
+            canvas.drawBitmap(orientedBmp, srcRect, dstRect, bmpPaint)
+            canvas.drawRect(dstRect, borderPaint)
+            if (orientedBmp !== rawBmp) orientedBmp.recycle()
+        }
+
+        val pageMarks = plan.cropMarks.filter { it.pageIndex == pageIndex }
+        for (mark in pageMarks) {
+            canvas.drawLine(
+                mark.x1 * scaleFactor,
+                mark.y1 * scaleFactor,
+                mark.x2 * scaleFactor,
+                mark.y2 * scaleFactor,
+                cropPaint
+            )
+        }
+    }
+
+    /**
+     * Renders a preview or full-300DPI A4 print sheet Bitmap for UI preview or image export.
+     */
+    fun renderA4PrintSheetPageBitmap(
+        bitmaps: List<Bitmap>,
+        plan: A4PrintSheetPlan,
+        pageIndex: Int = 0,
+        targetWidthPx: Int = 900
+    ): Bitmap {
+        val safeW = targetWidthPx.coerceIn(240, PhotoViewerAlgorithms.A4_300DPI_WIDTH)
+        val scale = safeW.toFloat() / plan.pageWidthPx.toFloat()
+        val safeH = (plan.pageHeightPx * scale).roundToInt().coerceAtLeast(340)
+        val sheet = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(sheet)
+        drawA4PrintPageOnCanvas(canvas, bitmaps, plan, pageIndex.coerceIn(0, max(0, plan.pageCount - 1)), scale)
+        return sheet
+    }
+
+    private fun buildA4Print300DpiPdfBytes(
+        bitmaps: List<Bitmap>,
+        plan: A4PrintSheetPlan
+    ): ByteArray {
+        val pdfDoc = PdfDocument()
+        try {
+            // Standard ISO A4 in PostScript points (595 x 842 pt @ 72 pt/in), drawn via 300-DPI coordinate matrix
+            val ptW = 595
+            val ptH = 842
+            val scaleToPt = ptW.toFloat() / plan.pageWidthPx.toFloat()
+            for (pageIdx in 0 until plan.pageCount) {
+                val pageInfo = PdfDocument.PageInfo.Builder(ptW, ptH, pageIdx + 1).create()
+                val page = pdfDoc.startPage(pageInfo)
+                drawA4PrintPageOnCanvas(page.canvas, bitmaps, plan, pageIdx, scaleToPt)
+                pdfDoc.finishPage(page)
+            }
+            val bos = ByteArrayOutputStream()
+            pdfDoc.writeTo(bos)
+            return bos.toByteArray()
+        } finally {
+            pdfDoc.close()
+        }
+    }
+
+    /**
+     * Exports a 300 DPI multi-size A4 photo print layout (`1寸 / 2寸 / 5寸 / 6寸 / 九宫格`) as a clean PDF to Downloads.
+     */
+    fun exportA4PrintLayoutPdf300Dpi(
+        context: Context,
+        bitmaps: List<Bitmap>,
+        preset: PhotoPrintSizePreset,
+        fillFirstPageWhenSingle: Boolean = true,
+        includeCropMarks: Boolean = true
+    ): Result<String> = runCatching {
+        require(bitmaps.isNotEmpty()) { "没有可排版的照片" }
+        val plan = PhotoViewerAlgorithms.computeA4PrintLayout300Dpi(
+            preset = preset,
+            photoCount = bitmaps.size,
+            fillFirstPageWhenSingle = fillFirstPageWhenSingle,
+            includeCropMarks = includeCropMarks
+        )
+        val pdfBytes = buildA4Print300DpiPdfBytes(bitmaps, plan)
+        val fname = "PinShot_A4_${preset.name}_300DPI_${System.currentTimeMillis() / 1000}.pdf"
+        StudioBitmapEngine.saveFileToDownloads(context, pdfBytes, fname, "application/pdf").getOrThrow()
+    }
+
+    /**
+     * Launches Android system PrintManager (`PrintDocumentAdapter`) with ISO A4 300-DPI attributes
+     * and corner crop marks for `1寸 / 2寸 / 5寸 / 6寸 / 九宫格` photo layouts.
+     */
+    fun printA4PhotoLayout300Dpi(
+        context: Context,
+        bitmaps: List<Bitmap>,
+        preset: PhotoPrintSizePreset,
+        fillFirstPageWhenSingle: Boolean = true,
+        includeCropMarks: Boolean = true
+    ): Result<Unit> = runCatching {
+        require(bitmaps.isNotEmpty()) { "没有可打印的照片" }
+        val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+            ?: error("当前设备不支持系统打印服务")
+        val plan = PhotoViewerAlgorithms.computeA4PrintLayout300Dpi(
+            preset = preset,
+            photoCount = bitmaps.size,
+            fillFirstPageWhenSingle = fillFirstPageWhenSingle,
+            includeCropMarks = includeCropMarks
+        )
+        val jobName = "PinShot_${preset.label}_300DPI排版打印"
+        val attrs = PrintAttributes.Builder()
+            .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+            .setResolution(PrintAttributes.Resolution("300dpi", "300 DPI", 300, 300))
+            .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
+            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+            .build()
+
+        val adapter = object : PrintDocumentAdapter() {
+            override fun onLayout(
+                oldAttributes: PrintAttributes?,
+                newAttributes: PrintAttributes?,
+                cancellationSignal: CancellationSignal?,
+                callback: LayoutResultCallback,
+                extras: Bundle?
+            ) {
+                if (cancellationSignal?.isCanceled == true) {
+                    callback.onLayoutCancelled()
+                    return
+                }
+                val info = PrintDocumentInfo.Builder("$jobName.pdf")
+                    .setContentType(PrintDocumentInfo.CONTENT_TYPE_PHOTO)
+                    .setPageCount(plan.pageCount)
+                    .build()
+                callback.onLayoutFinished(info, true)
+            }
+
+            override fun onWrite(
+                pages: Array<out PageRange>,
+                destination: ParcelFileDescriptor,
+                cancellationSignal: CancellationSignal?,
+                callback: WriteResultCallback
+            ) {
+                runCatching {
+                    val bytes = buildA4Print300DpiPdfBytes(bitmaps, plan)
+                    FileOutputStream(destination.fileDescriptor).use { fos ->
+                        fos.write(bytes)
+                        fos.flush()
+                    }
+                }.onSuccess {
+                    callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                }.onFailure { err ->
+                    callback.onWriteFailed(err.message ?: "写入打印文档失败")
+                }
+            }
+        }
+        printManager.print(jobName, adapter, attrs)
+    }
+
+    // ==================== Album Star Ratings, Color Tags & EXIF GPS Cluster Indexing ====================
+
+    fun loadStarRatings(prefs: SharedPreferences): Map<String, Int> {
+        val raw = prefs.getString("star_ratings_json", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optInt(k, 0).coerceIn(0, 5)
+                if (v > 0) map[k] = v
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveStarRatings(prefs: SharedPreferences, ratings: Map<String, Int>) {
+        val obj = JSONObject()
+        for ((k, v) in ratings) {
+            if (v in 1..5) obj.put(k, v)
+        }
+        prefs.edit().putString("star_ratings_json", obj.toString()).apply()
+    }
+
+    fun loadColorTags(prefs: SharedPreferences): Map<String, PhotoColorTag> {
+        val raw = prefs.getString("color_tags_json", null) ?: return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, PhotoColorTag>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val name = obj.optString(k, "NONE")
+                val tag = PhotoColorTag.entries.firstOrNull { it.name == name } ?: PhotoColorTag.NONE
+                if (tag != PhotoColorTag.NONE) map[k] = tag
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    fun saveColorTags(prefs: SharedPreferences, tags: Map<String, PhotoColorTag>) {
+        val obj = JSONObject()
+        for ((k, v) in tags) {
+            if (v != PhotoColorTag.NONE) obj.put(k, v.name)
+        }
+        prefs.edit().putString("color_tags_json", obj.toString()).apply()
+    }
+
+    /**
+     * Scans EXIF GPS coordinates across album items and groups them into Haversine location clusters.
+     */
+    @Suppress("DEPRECATION")
+    fun indexAlbumGpsClusters(
+        context: Context,
+        items: List<PhotoViewerAlbumItem>,
+        maxProbeCount: Int = 180
+    ): List<GpsLocationCluster> {
+        val coords = LinkedHashMap<String, Pair<Double, Double>>()
+        val latLong = FloatArray(2)
+        for (item in items.take(maxProbeCount)) {
+            if (item.isPdf) continue
+            runCatching {
+                context.contentResolver.openInputStream(Uri.parse(item.uriString))?.use { ins ->
+                    val exif = ExifInterface(ins)
+                    if (exif.getLatLong(latLong)) {
+                        val lat = latLong[0].toDouble()
+                        val lon = latLong[1].toDouble()
+                        if ((lat != 0.0 || lon != 0.0) && !lat.isNaN() && !lon.isNaN()) {
+                            coords[item.uriString] = lat to lon
+                        }
+                    }
+                }
+            }
+        }
+        return PhotoViewerAlgorithms.clusterPhotosByGps(coords)
     }
 
     fun scanAlbumDuplicates(

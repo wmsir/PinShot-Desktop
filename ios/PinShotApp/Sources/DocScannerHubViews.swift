@@ -31,6 +31,12 @@ private struct ActiveScanPage: Identifiable {
     var signatureStrokes: [[NormPoint]]
 }
 
+private struct VisualPdfEditSessionTarget: Identifiable {
+    let id = UUID()
+    let url: URL
+    let stem: String
+}
+
 private enum PdfConverterSingleAction: String {
     case toImages
     case toDocx
@@ -41,6 +47,7 @@ private enum PdfConverterSingleAction: String {
     case compressWatermark
     case encryptPdf
     case unlockPdf
+    case visualPageEditor
 }
 
 private enum MultiImageTargetFormat: String {
@@ -150,7 +157,7 @@ struct DocScannerHubView: View {
         self._bannerMessage = bannerMessage
         self.onClose = onClose
         self.onOpenCloudConfig = onOpenCloudConfig
-        self._subTab = State(initialValue: max(0, min(3, initialSubTab)))
+        self._subTab = State(initialValue: max(0, min(4, initialSubTab)))
     }
 
     var body: some View {
@@ -161,10 +168,11 @@ struct DocScannerHubView: View {
                 }
 
                 Picker("功能切换", selection: $subTab) {
-                    Text("文档扫描").tag(0)
-                    Text("识字表格").tag(1)
-                    Text("PDF 转换").tag(2)
-                    Text("网盘文档").tag(3)
+                    Text("扫描").tag(0)
+                    Text("识字公式").tag(1)
+                    Text("PDF转换").tag(2)
+                    Text("网盘").tag(3)
+                    Text("专项工具").tag(4)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 12)
@@ -203,7 +211,7 @@ struct DocScannerHubView: View {
                             onShareURL: { shareTarget = DocShareTarget(url: $0) },
                             onRequestCloudUpload: { draft in cloudUploadDraft = draft }
                         )
-                    } else {
+                    } else if subTab == 3 {
                         CloudDocsTabView(
                             sources: effectiveSources,
                             docLocalSources: $docCloudSources,
@@ -218,6 +226,12 @@ struct DocScannerHubView: View {
                                 handoffOcrToken += 1
                                 subTab = 1
                             }
+                        )
+                    } else {
+                        DocVerticalProToolsTabView(
+                            convertedFiles: $convertedFiles,
+                            onNotify: { showToast($0) },
+                            onShareURL: { shareTarget = DocShareTarget(url: $0) }
                         )
                     }
                 }
@@ -238,7 +252,7 @@ struct DocScannerHubView: View {
             reloadVault()
         }
         .onChange(of: initialSubTab) { newVal in
-            subTab = max(0, min(3, newVal))
+            subTab = max(0, min(4, newVal))
         }
         .sheet(item: $shareTarget) { target in
             DocHubShareSheet(url: target.url)
@@ -329,6 +343,8 @@ private struct DocScanTabView: View {
     @State private var selectedIndex: Int = 0
     @State private var isEditingQuad: Bool = false
     @State private var liveAutoShutterEnabled: Bool = true
+    @State private var bookScanModeEnabled: Bool = false
+    @State private var bookEraseFingersEnabled: Bool = true
     @State private var edgeTracker = LiveEdgeStabilityTracker(requiredSteadyFrames: 3)
     @State private var edgeStabilityState: LiveEdgeStabilityState?
     @State private var docTitle: String = "扫描文档_\(docHubTimestampTag())"
@@ -509,6 +525,33 @@ private struct DocScanTabView: View {
                         edgeStabilityState = nil
                         onNotify(enabled ? "已开启自动寻边稳拍：连续 3 帧稳定自动锁边" : "已关闭自动寻边稳拍")
                     }
+            }
+            .padding(8)
+            .background(StudioTheme.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(bookScanModeEnabled ? "书籍扫描模式 · 已启用双页拆解与曲面展平" : "书籍扫描模式（双页拆缝 · 书脊曲面展平 · 去手指）")
+                            .font(.caption.bold())
+                            .foregroundStyle(bookScanModeEnabled ? StudioTheme.brandText : StudioTheme.textPrimary)
+                        Text("自动识别中缝阴影拆分为左右单页，拉直弯曲字行并擦除边缘按书手指")
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+                    }
+                    Spacer()
+                    Toggle("", isOn: $bookScanModeEnabled)
+                        .labelsHidden()
+                        .onChange(of: bookScanModeEnabled) { enabled in
+                            onNotify(enabled ? "已开启书籍扫描模式：导入书页将自动拆双页、展平书脊并擦除边缘手指" : "已切换回普通单页文档扫描模式")
+                        }
+                }
+                if bookScanModeEnabled {
+                    Toggle("自动擦除边缘按书手指并补齐纸张底纹", isOn: $bookEraseFingersEnabled)
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
             }
             .padding(8)
             .background(StudioTheme.elevated)
@@ -766,6 +809,22 @@ private struct DocScanTabView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
+                    Button {
+                        splitCurrentBookSpreadPage()
+                    } label: {
+                        Label("双页拆左右", systemImage: "book.pages")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        decurveCurrentBookPage()
+                    } label: {
+                        Label("曲面展平/去手指", systemImage: "wand.and.rays")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
                     Button(role: .destructive) {
                         deleteCurrentPage()
                     } label: {
@@ -947,34 +1006,69 @@ private struct DocScanTabView: View {
     private func appendScannedImages(_ images: [UIImage], autoDetectBorders: Bool) {
         guard !images.isEmpty else { return }
         let wm = watermarkText
-        busyMessage = "正在优化扫描画质（共 \(images.count) 页）…"
+        let isBookMode = bookScanModeEnabled
+        let eraseFingers = bookEraseFingersEnabled
+        busyMessage = isBookMode
+            ? "正在拆解双页书缝、展平曲面并擦除边缘手指…"
+            : "正在优化扫描画质（共 \(images.count) 页）…"
         Task {
             let processed: [ActiveScanPage] = await Task.detached(priority: .userInitiated) {
                 var results: [ActiveScanPage] = []
                 for raw in images {
                     let norm = StudioImageEngine.normalizeOrientation(raw, maxDimension: 2200)
-                    let quad = autoDetectBorders ? DocScannerNativeEngine.autoDetectQuad(in: norm) : .full
-                    let filter: ScanEnhanceFilter = .documentWhiten
-                    let enhanced = DocScannerNativeEngine.warpAndEnhancePage(
-                        source: norm,
-                        quad: quad,
-                        filter: filter,
-                        rotationDeg: 0,
-                        watermarkText: wm,
-                        signatureStrokes: [],
-                        maxEdge: 1800
-                    )
-                    results.append(
-                        ActiveScanPage(
-                            id: UUID().uuidString,
-                            originalImage: norm,
-                            processedImage: enhanced,
+                    if isBookMode {
+                        let pair = DocScannerNativeEngine.splitBookSpread(
+                            image: norm,
+                            applyDecurve: true,
+                            eraseFingers: eraseFingers,
+                            filter: .bookCurveClean
+                        )
+                        for sideImg in [pair.left, pair.right] {
+                            let finalImg = wm.isEmpty ? sideImg : DocScannerNativeEngine.warpAndEnhancePage(
+                                source: sideImg,
+                                quad: .full,
+                                filter: .original,
+                                rotationDeg: 0,
+                                watermarkText: wm,
+                                signatureStrokes: [],
+                                maxEdge: 1800
+                            )
+                            results.append(
+                                ActiveScanPage(
+                                    id: UUID().uuidString,
+                                    originalImage: sideImg,
+                                    processedImage: finalImg,
+                                    quad: .full,
+                                    filter: .bookCurveClean,
+                                    rotationDeg: 0,
+                                    signatureStrokes: []
+                                )
+                            )
+                        }
+                    } else {
+                        let quad = autoDetectBorders ? DocScannerNativeEngine.autoDetectQuad(in: norm) : .full
+                        let filter: ScanEnhanceFilter = .documentWhiten
+                        let enhanced = DocScannerNativeEngine.warpAndEnhancePage(
+                            source: norm,
                             quad: quad,
                             filter: filter,
                             rotationDeg: 0,
-                            signatureStrokes: []
+                            watermarkText: wm,
+                            signatureStrokes: [],
+                            maxEdge: 1800
                         )
-                    )
+                        results.append(
+                            ActiveScanPage(
+                                id: UUID().uuidString,
+                                originalImage: norm,
+                                processedImage: enhanced,
+                                quad: quad,
+                                filter: filter,
+                                rotationDeg: 0,
+                                signatureStrokes: []
+                            )
+                        )
+                    }
                 }
                 return results
             }.value
@@ -983,7 +1077,75 @@ private struct DocScanTabView: View {
             pages.append(contentsOf: processed)
             selectedIndex = min(firstNew, max(0, pages.count - 1))
             isEditingQuad = false
-            onNotify("已添加 \(processed.count) 页扫描件，可继续调边或切换滤镜")
+            onNotify(isBookMode ? "书籍扫描完成：已自动拆解并展平为 \(processed.count) 页单页" : "已添加 \(processed.count) 页扫描件，可继续调边或切换滤镜")
+        }
+    }
+
+    private func splitCurrentBookSpreadPage() {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        let idx = selectedIndex
+        let src = pages[idx].processedImage
+        let eraseFingers = bookEraseFingersEnabled
+        busyMessage = "正在识别书缝阴影并拆分为左右单页…"
+        Task {
+            let pair = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.splitBookSpread(
+                    image: src,
+                    applyDecurve: true,
+                    eraseFingers: eraseFingers,
+                    filter: .bookCurveClean
+                )
+            }.value
+            busyMessage = ""
+            guard idx < pages.count else { return }
+            let leftPage = ActiveScanPage(
+                id: UUID().uuidString,
+                originalImage: pair.left,
+                processedImage: pair.left,
+                quad: .full,
+                filter: .bookCurveClean,
+                rotationDeg: 0,
+                signatureStrokes: []
+            )
+            let rightPage = ActiveScanPage(
+                id: UUID().uuidString,
+                originalImage: pair.right,
+                processedImage: pair.right,
+                quad: .full,
+                filter: .bookCurveClean,
+                rotationDeg: 0,
+                signatureStrokes: []
+            )
+            pages.remove(at: idx)
+            pages.insert(rightPage, at: idx)
+            pages.insert(leftPage, at: idx)
+            selectedIndex = idx
+            onNotify("已将跨页书稿拆分为左右 2 页并完成书脊展平")
+        }
+    }
+
+    private func decurveCurrentBookPage() {
+        guard selectedIndex >= 0, selectedIndex < pages.count else { return }
+        let idx = selectedIndex
+        let src = pages[idx].processedImage
+        let isRight = (idx % 2 == 1)
+        busyMessage = "正在执行书脊曲面字行拉直与边缘手指擦除…"
+        Task {
+            let cleaned = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.decurveAndCleanBookPage(
+                    image: src,
+                    isRightPage: isRight,
+                    eraseFingers: true,
+                    filter: .bookCurveClean
+                )
+            }.value
+            busyMessage = ""
+            if idx < pages.count {
+                pages[idx].originalImage = cleaned
+                pages[idx].processedImage = cleaned
+                pages[idx].quad = .full
+                onNotify("已完成书页曲面展平、书脊去阴影与边缘手指清除")
+            }
         }
     }
 
@@ -1268,6 +1430,9 @@ private struct OcrTableTabView: View {
     @State private var editableText: String = ""
     @State private var translatedText: String = ""
     @State private var editableRows: [[String]] = []
+    @State private var tableMergedSpans: [TableMergedSpan] = []
+    @State private var recognizedFormulas: [RecognizedFormula] = []
+    @State private var detectedTwoColumn: Bool = false
     @State private var extractedFields: [StructuredDocField] = []
     @State private var busyMessage: String = ""
 
@@ -1284,7 +1449,7 @@ private struct OcrTableTabView: View {
             if row.count == colCount { return row }
             return row + Array(repeating: "", count: colCount - row.count)
         }
-        return RecognizedTable(rows: normalized, columnCount: colCount)
+        return RecognizedTable(rows: normalized, columnCount: colCount, mergedSpans: tableMergedSpans)
     }
 
     var body: some View {
@@ -1297,6 +1462,12 @@ private struct OcrTableTabView: View {
                 }
 
                 proofreadEditorCard
+
+                FormulaRecognitionCardView(
+                    formulas: $recognizedFormulas,
+                    isTwoColumnLayout: detectedTwoColumn,
+                    onNotify: onNotify
+                )
 
                 if !translatedText.isEmpty {
                     translationResultCard
@@ -1754,10 +1925,14 @@ private struct OcrTableTabView: View {
         case .success(let parsed):
             editableText = parsed.formattedText
             editableRows = parsed.table?.rows ?? []
+            tableMergedSpans = parsed.table?.mergedSpans ?? []
+            recognizedFormulas = parsed.formulas
+            detectedTwoColumn = parsed.isTwoColumnLayout
             extractedFields = parsed.extractedFields
             translatedText = ""
             let tblHint = parsed.table.map { "，检测到 \($0.rows.count) 行表格" } ?? ""
-            onNotify("识别完成：共 \(parsed.charCount) 字\(tblHint)")
+            let fmlHint = parsed.formulas.isEmpty ? "" : "，解析 \(parsed.formulas.count) 条公式"
+            onNotify("识别完成：共 \(parsed.charCount) 字\(tblHint)\(fmlHint)")
         case .failure(let err):
             onNotify("识字失败：\(err.localizedDescription)")
         }
@@ -1844,8 +2019,10 @@ private struct OcrTableTabView: View {
     private func exportOcrToDocx() {
         let text = editableText
         let tbl = currentTable
+        let fmls = recognizedFormulas
+        let colCnt = detectedTwoColumn ? 2 : 1
         let fname = "PinShot_OCR_\(docHubTimestampTag()).docx"
-        busyMessage = "正在生成 Word (.docx)…"
+        busyMessage = "正在生成含原生表格与可编辑公式的 Word (.docx)…"
         Task {
             let data = await Task.detached(priority: .userInitiated) {
                 let paras = text.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -1853,7 +2030,10 @@ private struct OcrTableTabView: View {
                     title: "瞬贴识字文档",
                     paragraphs: paras,
                     tables: tbl.map { [$0] } ?? [],
-                    embeddedPageJpegs: []
+                    embeddedPageJpegs: [],
+                    includeImages: false,
+                    formulas: fmls,
+                    columnCount: colCnt
                 )
             }.value
             busyMessage = ""
@@ -1936,10 +2116,21 @@ private struct PdfConverterTabView: View {
     @State private var pendingSingleAction: PdfConverterSingleAction = .toDocx
     @State private var showSinglePdfImporter: Bool = false
     @State private var showMultiPdfImporter: Bool = false
+    @State private var showOfficeToPdfImporter: Bool = false
+    @State private var visualEditSession: VisualPdfEditSessionTarget? = nil
     @State private var pendingMultiImageFormat: MultiImageTargetFormat = .pdf
     @State private var showMultiImagePicker: Bool = false
     @State private var multiImageItems: [PhotosPickerItem] = []
     @State private var showTextToDocSheet: Bool = false
+
+    private var officeAllowedTypes: [UTType] {
+        var list: [UTType] = []
+        for ext in ["docx", "xlsx", "pptx"] {
+            if let t = UTType(filenameExtension: ext) { list.append(t) }
+        }
+        list.append(contentsOf: [.data, .item])
+        return list
+    }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: true) {
@@ -1948,6 +2139,7 @@ private struct PdfConverterTabView: View {
                     busyStatusBar(busyMessage)
                 }
 
+                visualEditorAndReverseOfficeCard
                 pdfFormatConvertCard
                 pdfSecurityCard
                 pdfEditToolsCard
@@ -1986,8 +2178,31 @@ private struct PdfConverterTabView: View {
                             handleMultiPdfMerge(urls)
                         }
                     }
+
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .fileImporter(
+                        isPresented: $showOfficeToPdfImporter,
+                        allowedContentTypes: officeAllowedTypes,
+                        allowsMultipleSelection: false
+                    ) { result in
+                        if case .success(let urls) = result, let url = urls.first {
+                            handleOfficeToPdfSelection(url)
+                        }
+                    }
             }
         )
+        .fullScreenCover(item: $visualEditSession) { target in
+            VisualPdfPageEditorSheet(
+                sourceURL: target.url,
+                documentStem: target.stem,
+                onSaved: { _, savedURL in
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onShareURL(savedURL)
+                },
+                onNotify: onNotify
+            )
+        }
         .photosPicker(
             isPresented: $showMultiImagePicker,
             selection: $multiImageItems,
@@ -2013,6 +2228,27 @@ private struct PdfConverterTabView: View {
                 onCancel: { showTextToDocSheet = false }
             )
         }
+    }
+
+    private var visualEditorAndReverseOfficeCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("可视化 PDF 精编盖章 · 办公文档反向转 PDF")
+                .font(.caption.bold())
+                .foregroundStyle(StudioTheme.brandText)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                converterTile("PDF 页面精编与红章", "调序旋转·涂改改字·盖公章", "seal.fill") {
+                    pendingSingleAction = .visualPageEditor
+                    showSinglePdfImporter = true
+                }
+                converterTile("Word/Excel/PPT 转 PDF", "离线排版生成高清多页 PDF", "arrow.uturn.backward.square") {
+                    showOfficeToPdfImporter = true
+                }
+            }
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
     private var pdfFormatConvertCard: some View {
@@ -2539,6 +2775,47 @@ private struct PdfConverterTabView: View {
                     onNotify("PDF 处理失败：\(err.localizedDescription)")
                 }
             }
+
+        case .visualPageEditor:
+            visualEditSession = VisualPdfEditSessionTarget(url: localURL, stem: stem)
+        }
+    }
+
+    private func handleOfficeToPdfSelection(_ url: URL) {
+        guard let localURL = copySecurityScopedFileToTemp(url) else {
+            onNotify("无法读取所选办公文档")
+            return
+        }
+        let stem = docHubSafeFileStem(url.deletingPathExtension().lastPathComponent, fallback: "Office_\(docHubTimestampTag())")
+        let origExt = url.pathExtension.uppercased()
+        busyMessage = "正在离线解析 \(origExt) 并排版生成高清多页 PDF…"
+        Task {
+            let res = await Task.detached(priority: .userInitiated) {
+                DocScannerNativeEngine.convertOfficeFileToPdf(url: localURL, titleOverride: stem)
+            }.value
+            switch res {
+            case .success(let pair):
+                let fname = "\(stem).pdf"
+                let rec = DocScannerNativeEngine.saveExportedFile(
+                    studio: studio,
+                    data: pair.0,
+                    fileName: fname,
+                    format: "pdf",
+                    sourceTag: "\(origExt) 转 PDF"
+                )
+                let savedURL = URL(fileURLWithPath: rec.filePath)
+                let thumbs = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.renderPdfPages(url: savedURL, maxPages: 12, maxEdge: 1000)
+                }.value
+                renderedPdfThumbs = thumbs
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                busyMessage = ""
+                onNotify("\(origExt) 转高清 PDF 完成：共 \(pair.1) 页（\(docHubFormatBytes(rec.sizeBytes))）")
+                onShareURL(savedURL)
+            case .failure(let err):
+                busyMessage = ""
+                onNotify("办公文档转 PDF 失败：\(err.localizedDescription)")
+            }
         }
     }
 
@@ -2709,6 +2986,7 @@ private struct CloudDocsTabView: View {
     @State private var showUploadLocalPickerSheet: Bool = false
     @State private var quickPresetSheetTarget: MediaSourcePreset?
     @State private var showSmbFilesImporter: Bool = false
+    @State private var lastVaultSyncSummary: String = ""
 
     private var selectedSource: MediaSourceConfig? {
         if let found = sources.first(where: { $0.id == selectedSourceId }) {
@@ -2738,6 +3016,7 @@ private struct CloudDocsTabView: View {
                     if src.kind == .smb {
                         smbFilesQuickCard(source: src)
                     } else {
+                        docVaultBidirectionalSyncCard(source: src)
                         cloudBrowserCard
                     }
                 }
@@ -2977,10 +3256,69 @@ private struct CloudDocsTabView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
+    private func docVaultBidirectionalSyncCard(source: MediaSourceConfig) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("双向云同步目录：/PinShot-DocVault/")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    Text(lastVaultSyncSummary.isEmpty ? "自动比对本机与「\(source.name)」文档修改时间，增量上传新成品并拉取云端新文档" : lastVaultSyncSummary)
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                }
+                Spacer()
+                if DocScannerNativeEngine.loadOAuthTokenBundle(sourceId: source.id) != nil {
+                    Text("自动续期已启用")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(StudioTheme.success)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(StudioTheme.success.opacity(0.16))
+                        .clipShape(Capsule())
+                }
+            }
+
+            Button {
+                runBidirectionalVaultSync(source: source)
+            } label: {
+                Label("一键双向同步 /PinShot-DocVault/", systemImage: "arrow.triangle.2.circlepath.icloud")
+                    .font(.caption.bold())
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(StudioTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func runBidirectionalVaultSync(source: MediaSourceConfig) {
+        busyMessage = "正在与「\(source.name)」双向同步 /PinShot-DocVault/ 文档库…"
+        Task {
+            let res = await DocScannerNativeEngine.syncDocVaultBidirectional(studio: studio, source: source)
+            busyMessage = ""
+            switch res {
+            case .success(let rep):
+                convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                let msg = "同步完成：上传 \(rep.uploadedCount) 份 · 下载 \(rep.downloadedCount) 份 · 已最新 \(rep.upToDateCount) 份"
+                lastVaultSyncSummary = msg
+                onNotify(msg)
+                if DocScannerAlgorithms.normalizeRemoteDir(currentRemoteDir) == rep.vaultRemoteDir {
+                    refreshCloudDirectory(sourceOverride: source)
+                }
+            case .failure(let err):
+                onNotify("双向同步失败：\(err.localizedDescription)")
+            }
+        }
+    }
+
     private func iconForSourceKind(_ kind: MediaSourceKind) -> String {
         switch kind {
         case .aliyunDrive: return "cloud.fill"
         case .baiduNetdisk: return "externaldrive.badge.icloud"
+        case .oneDrive: return "icloud.circle.fill"
         case .quarkDrive: return "sparkles"
         case .webDav: return "server.rack"
         case .smb: return "network"
@@ -3140,6 +3478,14 @@ private struct CloudDocsTabView: View {
                             .controlSize(.mini)
                         }
                     }
+                } else if ["docx", "xlsx", "pptx"].contains(ext) {
+                    HStack(spacing: 6) {
+                        Button("离线转高清 PDF") {
+                            downloadAndProcessCloudItem(item, action: .officeToPdf)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 } else if ["jpg", "jpeg", "png", "heic", "webp", "bmp", "tif", "tiff"].contains(ext) {
                     HStack(spacing: 6) {
                         Button("下载并识字提表") {
@@ -3264,7 +3610,7 @@ private struct CloudDocsTabView: View {
     }
 
     private enum CloudItemDownloadAction {
-        case share, pdfToDocx, pdfToXlsx, pdfToPptx, pdfToImages, imageToOcr
+        case share, pdfToDocx, pdfToXlsx, pdfToPptx, pdfToImages, officeToPdf, imageToOcr
     }
 
     private func iconForCloudItem(_ item: CloudDriveDocItem) -> String {
@@ -3452,6 +3798,23 @@ private struct CloudDocsTabView: View {
                 }
                 busyMessage = ""
                 onNotify("已将网盘 PDF 导出 \(ok)/\(imgs.count) 张图片至系统相册")
+
+            case .officeToPdf:
+                busyMessage = "已下载，正在离线转换为高清多页 PDF…"
+                let res = await Task.detached(priority: .userInitiated) {
+                    DocScannerNativeEngine.convertOfficeFileToPdf(url: localURL, titleOverride: stem)
+                }.value
+                busyMessage = ""
+                switch res {
+                case .success(let pair):
+                    let fname = "\(stem).pdf"
+                    let rec = DocScannerNativeEngine.saveExportedFile(studio: studio, data: pair.0, fileName: fname, format: "pdf", sourceTag: "网盘文档转 PDF")
+                    convertedFiles = DocScannerNativeEngine.loadConvertedFiles()
+                    onNotify("网盘文档已转为 PDF：\(fname)（共 \(pair.1) 页）")
+                    onShareURL(URL(fileURLWithPath: rec.filePath))
+                case .failure(let err):
+                    onNotify("转 PDF 失败：\(err.localizedDescription)")
+                }
 
             case .imageToOcr:
                 busyMessage = ""
@@ -4118,6 +4481,10 @@ private struct QuickCloudSourceSheet: View {
     @State private var rootPath: String
     @State private var account: String = ""
     @State private var secret: String = ""
+    @State private var oauthClientId: String = ""
+    @State private var oauthClientSecret: String = ""
+    @State private var pendingOAuthBundle: CloudOAuthTokenBundle? = nil
+    @State private var authorizingOAuth: Bool = false
     @State private var revealSecret: Bool = false
     @State private var validationError: String = ""
 
@@ -4224,6 +4591,39 @@ private struct QuickCloudSourceSheet: View {
                         }
 
                         if !activePreset.secretLabel.isEmpty {
+                            if let oauthProvider = CloudOAuthProvider.from(sourceKind: activePreset.kind) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("OAuth 2.0 安全网页授权（自动保存刷新令牌续期）")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(StudioTheme.brandText)
+                                    TextField("开放平台应用 Client ID（支持 PKCE 授权免填密钥）", text: $oauthClientId)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .autocorrectionDisabled()
+                                        .textInputAutocapitalization(.never)
+                                    SecureField("客户端密钥 Client Secret（选填）", text: $oauthClientSecret)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .autocorrectionDisabled()
+                                        .textInputAutocapitalization(.never)
+                                    Button {
+                                        startPkceWebLogin(provider: oauthProvider)
+                                    } label: {
+                                        Label(
+                                            authorizingOAuth ? "正在等待安全授权回调…" : (pendingOAuthBundle != nil ? "已获取授权与刷新令牌（点击重新授权）" : "一键拉起 \(oauthProvider.label) 安全登录授权"),
+                                            systemImage: pendingOAuthBundle != nil ? "checkmark.seal.fill" : "person.badge.key.fill"
+                                        )
+                                        .font(.caption.bold())
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                    .disabled(authorizingOAuth || oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    .buttonStyle(.bordered)
+                                }
+                                .padding(8)
+                                .background(StudioTheme.elevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(activePreset.secretLabel)
                                     .font(.caption2)
@@ -4299,7 +4699,31 @@ private struct QuickCloudSourceSheet: View {
         rootPath = preset.rootPathDefault
         account = ""
         secret = ""
+        pendingOAuthBundle = nil
         validationError = ""
+    }
+
+    private func startPkceWebLogin(provider: CloudOAuthProvider) {
+        validationError = ""
+        authorizingOAuth = true
+        let cid = oauthClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let csec = oauthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let res = await DocScannerNativeEngine.authorizeCloudDriveWithPkce(
+                provider: provider,
+                clientId: cid,
+                clientSecret: csec,
+                sourceId: ""
+            )
+            authorizingOAuth = false
+            switch res {
+            case .success(let bundle):
+                pendingOAuthBundle = bundle
+                secret = bundle.accessToken
+            case .failure(let err):
+                validationError = err.localizedDescription
+            }
+        }
     }
 
     private func submitSource() {
@@ -4316,7 +4740,7 @@ private struct QuickCloudSourceSheet: View {
                 resolvedEndpoint = CloudDriveOpenApiCodec.defaultAliyunEndpoint
             }
             if !CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: resolvedEndpoint) && trimmedSecret.isEmpty {
-                validationError = "请填写阿里云盘访问令牌 (Access Token)"
+                validationError = "请完成安全登录授权或填写阿里云盘访问令牌"
                 return
             }
         case .baiduNetdisk:
@@ -4324,7 +4748,15 @@ private struct QuickCloudSourceSheet: View {
                 resolvedEndpoint = CloudDriveOpenApiCodec.defaultBaiduEndpoint
             }
             if trimmedSecret.isEmpty {
-                validationError = "请填写百度网盘访问令牌 (Access Token)"
+                validationError = "请完成安全登录授权或填写百度网盘访问令牌"
+                return
+            }
+        case .oneDrive:
+            if resolvedEndpoint.isEmpty {
+                resolvedEndpoint = CloudDriveOpenApiCodec.defaultOneDriveEndpoint
+            }
+            if trimmedSecret.isEmpty {
+                validationError = "请完成安全登录授权或填写 OneDrive 访问令牌"
                 return
             }
         case .quarkDrive, .webDav, .cloudAlist:
@@ -4347,8 +4779,12 @@ private struct QuickCloudSourceSheet: View {
             break
         }
 
+        let sourceId = "doc_src_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(5))"
+        if let bundle = pendingOAuthBundle {
+            DocScannerNativeEngine.saveOAuthTokenBundle(bundle, forSourceId: sourceId)
+        }
         let cfg = MediaSourceConfig(
-            id: "doc_src_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(5))",
+            id: sourceId,
             name: trimmedName.isEmpty ? activePreset.kind.shortLabel : trimmedName,
             kind: activePreset.kind,
             endpoint: resolvedEndpoint,

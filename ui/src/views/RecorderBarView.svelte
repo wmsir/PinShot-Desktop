@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import { getCurrentWindow, LogicalSize } from '@tauri-apps/api/window';
   import Icon from '../components/Icon.svelte';
   import {
     addRecordingMarker,
@@ -10,7 +12,9 @@
     getCameraBubbleConfig,
     getRecordingState,
     hideRecorderBar,
+    isTauriRuntime,
     listDisplays,
+    listRecordableWindows,
     openCameraBubble,
     openTeleprompterWithText,
     pauseOrResumeRecording,
@@ -27,9 +31,16 @@
     type AudioLevelPayload,
     type CameraBubbleConfig,
     type DisplayTargetInfo,
+    type RecordableWindowInfo,
     type RecordingMarker,
     type RecordingState,
   } from '../lib/types';
+
+  interface LiveMaskedWindowSnapshot {
+    windowId: number;
+    visible: boolean;
+    maskStyle: string;
+  }
 
   let stateData = $state<RecordingState>({
     status: 'idle',
@@ -64,6 +75,11 @@
   let cameraVisible = $state(false);
   let liveDrawing = $state(false);
   let markerFlash = $state(false);
+  let maskDrawerOpen = $state(false);
+  let loadingMaskWindows = $state(false);
+  let availableWindows = $state<RecordableWindowInfo[]>([]);
+  let maskedWindowIds = $state<number[]>([]);
+  let maskStyle = $state<'pixelate' | 'solid'>('pixelate');
   let audioLevel = $state<AudioLevelPayload>({
     micLevel: 0,
     systemLevel: 0,
@@ -149,6 +165,22 @@
           if (!disposed) cameraVisible = Boolean(cfg.enabled);
         })
         .catch(() => {});
+      if (isTauriRuntime()) {
+        void invoke<{
+          maskedWindowIds?: number[];
+          maskStyle?: string;
+        }>('get_live_assist_state')
+          .then((st) => {
+            if (disposed || !st) return;
+            if (Array.isArray(st.maskedWindowIds)) {
+              maskedWindowIds = st.maskedWindowIds;
+            }
+            if (st.maskStyle === 'solid' || st.maskStyle === 'pixelate') {
+              maskStyle = st.maskStyle;
+            }
+          })
+          .catch(() => {});
+      }
       const subs = await Promise.all([
         subscribeEvent('recorder-bar-updated', () => {
           if (disposed) return;
@@ -177,6 +209,11 @@
         subscribeEvent<boolean>('live-assist-draw-mode', (drawing) => {
           if (!disposed) {
             liveDrawing = Boolean(drawing);
+          }
+        }),
+        subscribeEvent<LiveMaskedWindowSnapshot[]>('live-assist-mask-updated', (rects) => {
+          if (!disposed && Array.isArray(rects)) {
+            maskedWindowIds = rects.map((r) => r.windowId);
           }
         }),
         subscribeEvent<RecordingMarker>('recording-marker-added', () => {
@@ -276,11 +313,65 @@
     }
   }
 
+  async function syncRecorderBarWindowHeight(expanded: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      await getCurrentWindow().setSize(new LogicalSize(780, expanded ? 246 : 56));
+    } catch {
+      // Ignore window resize errors in preview environments
+    }
+  }
+
+  async function refreshMaskWindowCandidates(): Promise<void> {
+    loadingMaskWindows = true;
+    try {
+      availableWindows = await listRecordableWindows();
+    } catch (err) {
+      showErrorTip(String(err));
+    } finally {
+      loadingMaskWindows = false;
+    }
+  }
+
+  async function togglePrivacyMaskDrawer(): Promise<void> {
+    const nextOpen = !maskDrawerOpen;
+    maskDrawerOpen = nextOpen;
+    await syncRecorderBarWindowHeight(nextOpen);
+    if (nextOpen) {
+      await refreshMaskWindowCandidates();
+    }
+  }
+
+  async function applyMaskedWindows(nextIds: number[], nextStyle: 'pixelate' | 'solid'): Promise<void> {
+    maskedWindowIds = nextIds;
+    maskStyle = nextStyle;
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke('set_live_assist_masked_windows', {
+        windowIds: nextIds,
+        maskStyle: nextStyle,
+      });
+    } catch (err) {
+      showErrorTip(String(err));
+    }
+  }
+
+  async function toggleMaskedWindowId(windowId: number): Promise<void> {
+    const next = maskedWindowIds.includes(windowId)
+      ? maskedWindowIds.filter((id) => id !== windowId)
+      : [...maskedWindowIds, windowId];
+    await applyMaskedWindows(next, maskStyle);
+  }
+
   async function handleStop(): Promise<void> {
     if (busy) return;
     busy = true;
     showErrorTip('');
     liveDrawing = false;
+    if (maskDrawerOpen) {
+      maskDrawerOpen = false;
+      void syncRecorderBarWindowHeight(false);
+    }
     try {
       await stopScreenRecording();
     } catch (err) {
@@ -383,6 +474,10 @@
     busy = true;
     showErrorTip('');
     liveDrawing = false;
+    if (maskDrawerOpen) {
+      maskDrawerOpen = false;
+      void syncRecorderBarWindowHeight(false);
+    }
     try {
       await cancelScreenRecording();
     } catch (err) {
@@ -488,6 +583,20 @@
     <button
       type="button"
       class="hud-btn"
+      class:active-pill={maskDrawerOpen || maskedWindowIds.length > 0}
+      disabled={busy || (stateData.status !== 'recording' && stateData.status !== 'paused')}
+      title="勾选敏感应用窗口，录屏时自动实时跟随并打码遮挡该窗口（即使拖动或缩放窗口也不会泄密）"
+      aria-label="配置动态窗口跟随隐私遮挡"
+      aria-expanded={maskDrawerOpen}
+      onclick={() => void togglePrivacyMaskDrawer()}
+    >
+      <Icon name="lock" size={12} />
+      遮挡{#if maskedWindowIds.length > 0}<span class="mk-count">{maskedWindowIds.length}</span>{/if}
+    </button>
+
+    <button
+      type="button"
+      class="hud-btn"
       class:active-pill={cameraVisible}
       title="开启/关闭悬浮摄像头画中画气泡"
       aria-label={cameraVisible ? '关闭摄像头画中画悬浮窗' : '打开摄像头画中画悬浮窗'}
@@ -564,6 +673,96 @@
       <Icon name="x" size={13} />
     </button>
   </div>
+
+  {#if maskDrawerOpen}
+    <section class="mask-drawer" aria-label="动态窗口跟随隐私遮挡选择器">
+      <div class="mask-drawer-head">
+        <div class="mask-title-wrap">
+          <Icon name="shield-check" size={13} />
+          <strong>动态窗口隐私遮挡（拖动窗口实时跟随）</strong>
+        </div>
+        <div class="mask-head-controls">
+          <div class="mask-style-seg" role="group" aria-label="选择隐私遮挡样式">
+            <button
+              type="button"
+              class="mask-seg-btn"
+              class:active={maskStyle === 'pixelate'}
+              aria-label="切换为磨砂马赛克遮罩"
+              onclick={() => void applyMaskedWindows(maskedWindowIds, 'pixelate')}
+            >
+              磨砂打码
+            </button>
+            <button
+              type="button"
+              class="mask-seg-btn"
+              class:active={maskStyle === 'solid'}
+              aria-label="切换为纯黑遮罩"
+              onclick={() => void applyMaskedWindows(maskedWindowIds, 'solid')}
+            >
+              纯黑遮罩
+            </button>
+          </div>
+
+          {#if maskedWindowIds.length > 0}
+            <button
+              type="button"
+              class="mask-link-btn"
+              aria-label="清空全部已勾选的隐私遮挡窗口"
+              onclick={() => void applyMaskedWindows([], maskStyle)}
+            >
+              清空
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            class="mask-link-btn"
+            disabled={loadingMaskWindows}
+            aria-label="刷新当前运行窗口列表"
+            onclick={() => void refreshMaskWindowCandidates()}
+          >
+            {loadingMaskWindows ? '刷新中…' : '刷新'}
+          </button>
+
+          <button
+            type="button"
+            class="mask-link-btn"
+            aria-label="收起隐私遮挡面板"
+            onclick={() => void togglePrivacyMaskDrawer()}
+          >
+            收起
+          </button>
+        </div>
+      </div>
+
+      <div class="mask-win-list" role="group" aria-label="勾选需要录屏动态打码的运行窗口">
+        {#if availableWindows.length === 0}
+          <div class="mask-empty">
+            {loadingMaskWindows ? '正在扫描当前运行窗口…' : '暂无可遮挡的桌面窗口'}
+          </div>
+        {:else}
+          {#each availableWindows as win (win.windowId)}
+            {@const checked = maskedWindowIds.includes(win.windowId)}
+            <button
+              type="button"
+              class="mask-win-item"
+              class:checked
+              aria-pressed={checked}
+              aria-label={`${checked ? '取消遮挡' : '动态遮挡'}窗口 ${win.title || win.appName}`}
+              onclick={() => void toggleMaskedWindowId(win.windowId)}
+            >
+              <span class="mask-check">{checked ? '✓' : ''}</span>
+              <span class="mask-win-title">{win.title || '未命名窗口'}</span>
+              {#if win.appName}
+                <span class="mask-win-app">{win.appName}</span>
+              {/if}
+            </button>
+          {/each}
+        {/if}
+      </div>
+    </section>
+  {/if}
+
   {#if errorTip}
     <div class="err-tip" role="alert" title={errorTip}>{errorTip}</div>
   {/if}
@@ -587,8 +786,9 @@
     background: var(--hud-surface);
     color: var(--text-on-hud);
     display: flex;
+    flex-direction: column;
     align-items: stretch;
-    justify-content: stretch;
+    justify-content: flex-start;
     padding: 0;
     box-sizing: border-box;
   }
@@ -612,8 +812,9 @@
 
   .pill {
     width: 100%;
-    height: 100%;
+    height: 56px;
     min-height: 56px;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: flex-start;
@@ -814,5 +1015,156 @@
     color: #0f172a;
     font-size: 10px;
     font-weight: 800;
+  }
+
+  .mask-drawer {
+    flex: 1;
+    min-height: 0;
+    padding: 8px 12px 10px;
+    background: var(--hud-surface);
+    border-left: 1px solid var(--hud-border);
+    border-right: 1px solid var(--hud-border);
+    border-bottom: 1px solid var(--hud-border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .mask-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .mask-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #e2e8f0;
+  }
+
+  .mask-head-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mask-style-seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .mask-seg-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #cbd5e1;
+    background: transparent;
+  }
+
+  .mask-seg-btn.active {
+    background: #2563eb;
+    color: #ffffff;
+  }
+
+  .mask-link-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #e2e8f0;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .mask-link-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.2);
+  }
+
+  .mask-win-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    align-content: start;
+  }
+
+  .mask-empty {
+    grid-column: 1 / -1;
+    padding: 18px 8px;
+    text-align: center;
+    font-size: 11.5px;
+    color: #94a3b8;
+  }
+
+  .mask-win-item {
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(255, 255, 255, 0.05);
+    color: #e2e8f0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+    overflow: hidden;
+  }
+
+  .mask-win-item:hover {
+    background: rgba(255, 255, 255, 0.11);
+  }
+
+  .mask-win-item.checked {
+    border-color: #38bdf8;
+    background: rgba(37, 99, 235, 0.34);
+    color: #ffffff;
+  }
+
+  .mask-check {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.38);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 800;
+    flex-shrink: 0;
+  }
+
+  .mask-win-item.checked .mask-check {
+    background: #38bdf8;
+    border-color: #38bdf8;
+    color: #0f172a;
+  }
+
+  .mask-win-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mask-win-app {
+    font-size: 10px;
+    color: #94a3b8;
+    flex-shrink: 0;
+    max-width: 84px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

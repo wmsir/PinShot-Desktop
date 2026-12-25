@@ -4,6 +4,11 @@ use crate::commands::capture::{
 };
 use crate::state::AppState;
 use crate::windows;
+use base64::Engine as _;
+use pinshot_core::share_page::{
+    sanitize_share_folder_slug, sanitize_share_short_id, OfficialCloudShareResult,
+    OfficialCloudShareStats, OfficialCloudShareUploadOptions,
+};
 use pinshot_core::{
     build_public_asset_url, build_webdav_mkcol_urls, build_webdav_put_url,
     clamp_clipboard_max_items, extract_json_dot_path, format_export_file_name,
@@ -19,7 +24,7 @@ use pinshot_platform::{
 };
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +33,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_CLOUD_VIDEO_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_OFFICIAL_SHARE_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_STORED_SHARE_TOKENS: usize = 500;
 const MAX_MANIFEST_KEYS: usize = 5000;
 const SYNC_BATCH_MAX_IMAGES: usize = 30;
 const SYNC_BATCH_MAX_VIDEOS: usize = 10;
@@ -1689,6 +1696,586 @@ pub async fn upload_share_page_binary(
     })
 }
 
+// --- Official Zero-Config Hosted Cloud Share Hub (`fwpt.cn/pinshot-api`) ---
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct OfficialShareBinaryMeta {
+    options: Option<OfficialCloudShareUploadOptions>,
+    title: Option<String>,
+    mime_type: Option<String>,
+    password: Option<String>,
+    expires_hours: Option<u32>,
+    allow_download: Option<bool>,
+    folder_slug: Option<String>,
+    copy_to_clipboard: Option<bool>,
+    file_path: Option<String>,
+    pixel_format: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    beautify: Option<BeautifyConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct OfficialShareApiUploadResp {
+    ok: bool,
+    short_id: String,
+    share_url: String,
+    raw_url: String,
+    folder_url: Option<String>,
+    folder_slug: Option<String>,
+    manage_token: String,
+    expires_at: u64,
+    size_bytes: u64,
+    mime_type: String,
+    error: Option<String>,
+}
+
+fn normalize_official_share_mime(raw_mime: &str, file_path: Option<&Path>) -> Result<&'static str, String> {
+    let lower = raw_mime.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "image/png" | "png" => return Ok("image/png"),
+        "image/jpeg" | "image/jpg" | "jpg" | "jpeg" => return Ok("image/jpeg"),
+        "image/webp" | "webp" => return Ok("image/webp"),
+        "image/gif" | "gif" => return Ok("image/gif"),
+        "video/mp4" | "mp4" => return Ok("video/mp4"),
+        "application/pdf" | "pdf" => return Ok("application/pdf"),
+        _ => {}
+    }
+    if let Some(ext) = file_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        return match ext.as_str() {
+            "png" => Ok("image/png"),
+            "jpg" | "jpeg" => Ok("image/jpeg"),
+            "webp" => Ok("image/webp"),
+            "gif" => Ok("image/gif"),
+            "mp4" => Ok("video/mp4"),
+            "pdf" => Ok("application/pdf"),
+            _ => Err("官方云分享仅支持 PNG、JPEG、WebP、GIF、MP4 视频与 PDF 文档".to_string()),
+        };
+    }
+    if lower.is_empty() {
+        Ok("image/png")
+    } else {
+        Err("官方云分享仅支持 PNG、JPEG、WebP、GIF、MP4 视频与 PDF 文档".to_string())
+    }
+}
+
+fn official_share_tokens_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("official_cloud_shares.json")
+}
+
+fn load_official_share_tokens(app_data_dir: &Path) -> HashMap<String, String> {
+    let path = official_share_tokens_path(app_data_dir);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_official_share_token(app_data_dir: &Path, short_id: &str, manage_token: &str) {
+    if short_id.trim().is_empty() || manage_token.trim().is_empty() {
+        return;
+    }
+    let mut map = load_official_share_tokens(app_data_dir);
+    if map.len() >= MAX_STORED_SHARE_TOKENS && !map.contains_key(short_id) {
+        if let Some(first_key) = map.keys().next().cloned() {
+            map.remove(&first_key);
+        }
+    }
+    map.insert(short_id.trim().to_string(), manage_token.trim().to_string());
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = fs::create_dir_all(app_data_dir);
+        let target = official_share_tokens_path(app_data_dir);
+        let tmp = app_data_dir.join(format!(
+            ".official_cloud_shares_{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &target).is_err() {
+            let _ = fs::remove_file(&target);
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+}
+
+fn remove_official_share_token(app_data_dir: &Path, short_id: &str) {
+    let mut map = load_official_share_tokens(app_data_dir);
+    if map.remove(short_id.trim()).is_some() {
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = fs::write(official_share_tokens_path(app_data_dir), &bytes);
+        }
+    }
+}
+
+fn parse_official_share_error_text(status: reqwest::StatusCode, raw_text: &str) -> String {
+    let trimmed = raw_text.trim();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(msg) = json
+            .get("error")
+            .or_else(|| json.get("message"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return msg.to_string();
+        }
+    }
+    if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        "单次官方云分享文件大小不能超过 20 MB".to_string()
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "操作过于频繁，请稍候几秒再试".to_string()
+    } else if status == reqwest::StatusCode::FORBIDDEN {
+        "无权执行该分享操作，请确认访问凭证或登录状态".to_string()
+    } else if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        "该云端短链不存在或已过期失效".to_string()
+    } else {
+        format!("云端分享服务暂时不可用（状态码 {status}），请稍后重试")
+    }
+}
+
+struct PreparedOfficialShareUpload {
+    server_base_url: String,
+    bearer_token: Option<String>,
+    app_data_dir: PathBuf,
+    title: String,
+    mime_type: &'static str,
+    password: String,
+    expires_hours: u32,
+    allow_download: bool,
+    folder_slug_opt: Option<String>,
+    copy_after: bool,
+    width: u32,
+    height: u32,
+    media_bytes: Vec<u8>,
+}
+
+/// 1-click zero-config upload to PinShot's official hosted cloud share hub (`fwpt.cn/pinshot-api`).
+/// Accepts either a framed binary payload (`[u32_le meta_len][json_meta][rgba_or_file_bytes]`)
+/// or a JSON invoke body referencing a local `filePath` (e.g. MP4 / GIF / PDF / image up to 20 MB).
+#[tauri::command]
+pub async fn upload_official_cloud_share_binary(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<OfficialCloudShareResult, String> {
+    enum IncomingShareBody {
+        Raw(Vec<u8>),
+        Json(Box<OfficialShareBinaryMeta>),
+    }
+
+    let incoming = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => IncomingShareBody::Raw(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(val) => {
+            let parsed: OfficialShareBinaryMeta = serde_json::from_value(val.clone())
+                .map_err(|e| format!("解析官方云分享参数失败: {e}"))?;
+            IncomingShareBody::Json(Box::new(parsed))
+        }
+    };
+
+    let app_prep = app.clone();
+    let PreparedOfficialShareUpload {
+        server_base_url,
+        bearer_token,
+        app_data_dir,
+        title,
+        mime_type,
+        password,
+        expires_hours,
+        allow_download,
+        folder_slug_opt,
+        copy_after,
+        width,
+        height,
+        media_bytes,
+    } = tauri::async_runtime::spawn_blocking(move || -> Result<PreparedOfficialShareUpload, String> {
+        let st = app_prep.state::<AppState>();
+        let server_base_url = st
+            .effective_license_server_url()
+            .trim_end_matches('/')
+            .to_string();
+        let bearer_token = st
+            .load_fwpt_account_session()
+            .map(|s| s.access_token)
+            .filter(|t| !t.trim().is_empty());
+        let app_data_dir = st.app_data_dir.clone();
+
+        let (meta, raw_payload): (OfficialShareBinaryMeta, Vec<u8>) = match incoming {
+            IncomingShareBody::Raw(raw_bytes) => {
+                let (meta_slice, payload_slice) = parse_framed_binary_payload(&raw_bytes)?;
+                let parsed_meta = if meta_slice.is_empty() {
+                    OfficialShareBinaryMeta::default()
+                } else {
+                    serde_json::from_slice(meta_slice)
+                        .map_err(|e| format!("解析云分享元数据头失败: {e}"))?
+                };
+                (parsed_meta, payload_slice.to_vec())
+            }
+            IncomingShareBody::Json(m) => (*m, Vec::new()),
+        };
+
+        let opts = meta.options.clone().unwrap_or_default();
+        let eff_title = meta
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(opts.title.as_str())
+            .trim();
+        let clean_title = if eff_title.is_empty() {
+            "瞬贴云端分享".to_string()
+        } else {
+            eff_title.chars().take(120).collect()
+        };
+        let raw_mime = meta
+            .mime_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(opts.mime_type.as_str());
+        let clean_password = meta
+            .password
+            .as_deref()
+            .unwrap_or(opts.password.as_str())
+            .trim()
+            .to_string();
+        let raw_expires = meta.expires_hours.unwrap_or(if opts.expires_hours > 0 {
+            opts.expires_hours
+        } else {
+            168
+        });
+        let clamped_expires = raw_expires.clamp(1, 720);
+        let eff_allow_download = meta.allow_download.unwrap_or(if meta.options.is_some() {
+            opts.allow_download
+        } else {
+            true
+        });
+        let raw_folder = meta
+            .folder_slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(opts.folder_slug.as_str());
+        let folder_slug_opt = sanitize_share_folder_slug(raw_folder)?;
+        let copy_after = meta.copy_to_clipboard.unwrap_or(if meta.options.is_some() {
+            opts.copy_to_clipboard
+        } else {
+            true
+        });
+
+        let mut final_w = meta.width.unwrap_or(opts.width);
+        let mut final_h = meta.height.unwrap_or(opts.height);
+
+        let (resolved_mime, bytes): (&'static str, Vec<u8>) = if let Some(fp) = meta
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let candidate = st
+                .resolve_existing_media_path(fp, CaptureHistoryKind::Recording)
+                .or_else(|| st.resolve_existing_media_path(fp, CaptureHistoryKind::Screenshot))
+                .or_else(|| st.resolve_existing_media_path(fp, CaptureHistoryKind::Gif))
+                .unwrap_or_else(|| PathBuf::from(fp));
+            if !candidate.is_file() {
+                return Err("待分享的本地文件不存在或已被移除".to_string());
+            }
+            let file_meta =
+                fs::metadata(&candidate).map_err(|e| format!("读取待分享文件信息失败: {e}"))?;
+            if file_meta.len() == 0 {
+                return Err("待分享的文件内容为空".to_string());
+            }
+            if file_meta.len() > MAX_OFFICIAL_SHARE_UPLOAD_BYTES as u64 {
+                return Err("官方云闪传单文件上限为 20 MB，请先压缩或裁剪后再分享".to_string());
+            }
+            let mime = normalize_official_share_mime(raw_mime, Some(&candidate))?;
+            let file_bytes =
+                fs::read(&candidate).map_err(|e| format!("读取待分享文件内容失败: {e}"))?;
+            if (final_w == 0 || final_h == 0) && mime.starts_with("image/") {
+                if let Ok(decoded) = decode_image_file(&candidate) {
+                    final_w = decoded.width;
+                    final_h = decoded.height;
+                }
+            }
+            (mime, file_bytes)
+        } else {
+            if raw_payload.is_empty() {
+                return Err("缺少待分享的媒体数据".to_string());
+            }
+            let mime = normalize_official_share_mime(raw_mime, None)?;
+            let pix_fmt = meta
+                .pixel_format
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_passthrough_file = matches!(mime, "video/mp4" | "application/pdf" | "image/gif")
+                || pix_fmt == "raw_file"
+                || (matches!(pix_fmt.as_str(), "png" | "jpeg" | "jpg" | "webp")
+                    && meta.beautify.as_ref().is_none_or(|b| !b.enabled));
+
+            if is_passthrough_file {
+                if raw_payload.len() > MAX_OFFICIAL_SHARE_UPLOAD_BYTES {
+                    return Err("官方云闪传单文件上限为 20 MB，请先压缩后再分享".to_string());
+                }
+                (mime, raw_payload)
+            } else {
+                let mut decoded = decode_binary_image_payload(
+                    &raw_payload,
+                    meta.pixel_format.as_deref(),
+                    meta.width,
+                    meta.height,
+                )?;
+                if let Some(bcfg) = meta.beautify.filter(|b| b.enabled) {
+                    let (rgba, bw, bh) = render_beautified_rgba(
+                        &decoded.rgba,
+                        decoded.width,
+                        decoded.height,
+                        &bcfg,
+                    )?;
+                    decoded = RgbaFrame::new(bw, bh, rgba).map_err(|e| e.to_string())?;
+                }
+                final_w = decoded.width;
+                final_h = decoded.height;
+                let (enc_fmt, out_mime) = match mime {
+                    "image/jpeg" => (ImageExportFormat::Jpeg, "image/jpeg"),
+                    "image/webp" => (ImageExportFormat::Webp, "image/webp"),
+                    _ => (ImageExportFormat::Png, "image/png"),
+                };
+                let encoded = encode_rgba_image(&decoded, enc_fmt, 92)
+                    .map_err(|e| format!("编码分享图像失败: {e}"))?;
+                if encoded.len() > MAX_OFFICIAL_SHARE_UPLOAD_BYTES {
+                    return Err("编码后的分享图片超过 20 MB 上限，请适当缩小尺寸".to_string());
+                }
+                (out_mime, encoded)
+            }
+        };
+
+        Ok(PreparedOfficialShareUpload {
+            server_base_url,
+            bearer_token,
+            app_data_dir,
+            title: clean_title,
+            mime_type: resolved_mime,
+            password: clean_password,
+            expires_hours: clamped_expires,
+            allow_download: eff_allow_download,
+            folder_slug_opt,
+            copy_after,
+            width: final_w,
+            height: final_h,
+            media_bytes: bytes,
+        })
+    })
+    .await
+    .map_err(|e| format!("准备云端分享任务异常: {e}"))??;
+
+    let b64_data = base64::engine::general_purpose::STANDARD.encode(&media_bytes);
+    let body_json = serde_json::json!({
+        "title": title,
+        "mimeType": mime_type,
+        "dataBase64": b64_data,
+        "password": password,
+        "expiresHours": expires_hours,
+        "allowDownload": allow_download,
+        "folderSlug": folder_slug_opt.clone().unwrap_or_default(),
+        "width": width,
+        "height": height,
+    });
+
+    let client = build_upload_client(90)?;
+    let upload_url = format!("{server_base_url}/api/v1/shares/upload");
+    let mut req = client.post(&upload_url).json(&body_json);
+    if let Some(tok) = bearer_token.as_deref() {
+        if let Ok(hv) = validate_custom_header_value(&format!("Bearer {tok}")) {
+            req = req.header(reqwest::header::AUTHORIZATION, hv);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接官方云分享服务失败，请检查网络连接 ({e})"))?;
+    let status = resp.status();
+    let resp_bytes = read_bounded_bytes(resp, 512 * 1024).await?;
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    if !status.is_success() {
+        return Err(parse_official_share_error_text(status, &resp_text));
+    }
+
+    let parsed: OfficialShareApiUploadResp = serde_json::from_str(&resp_text)
+        .map_err(|_| "解析官方云分享响应数据失败".to_string())?;
+    if !parsed.ok || parsed.short_id.trim().is_empty() || parsed.share_url.trim().is_empty() {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| "云端分享创建未成功，请稍后重试".to_string()));
+    }
+
+    let short_id_save = parsed.short_id.clone();
+    let manage_tok_save = parsed.manage_token.clone();
+    let share_url_copy = parsed.share_url.clone();
+    let copied_to_clipboard = tauri::async_runtime::spawn_blocking(move || {
+        save_official_share_token(&app_data_dir, &short_id_save, &manage_tok_save);
+        if copy_after {
+            copy_text_to_clipboard(&share_url_copy).is_ok()
+        } else {
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+
+    Ok(OfficialCloudShareResult {
+        short_id: parsed.short_id,
+        share_url: parsed.share_url,
+        raw_url: parsed.raw_url,
+        folder_url: parsed.folder_url,
+        folder_slug: parsed.folder_slug.or(folder_slug_opt),
+        manage_token: parsed.manage_token,
+        expires_at: parsed.expires_at,
+        size_bytes: if parsed.size_bytes > 0 {
+            parsed.size_bytes
+        } else {
+            media_bytes.len() as u64
+        },
+        mime_type: if parsed.mime_type.is_empty() {
+            mime_type.to_string()
+        } else {
+            parsed.mime_type
+        },
+        copied_to_clipboard,
+    })
+}
+
+/// Queries live view count and numbered spatial pin comments (`#1`, `#2`...) for an official share link.
+#[tauri::command]
+pub async fn get_official_cloud_share_stats(
+    app: AppHandle,
+    short_id: String,
+    manage_token: Option<String>,
+) -> Result<OfficialCloudShareStats, String> {
+    let clean_id = sanitize_share_short_id(&short_id)?;
+    let app_prep = app.clone();
+    let id_lookup = clean_id.clone();
+    let (server_base_url, bearer_token, resolved_manage_token) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_prep.state::<AppState>();
+            let base = st
+                .effective_license_server_url()
+                .trim_end_matches('/')
+                .to_string();
+            let bearer = st
+                .load_fwpt_account_session()
+                .map(|s| s.access_token)
+                .filter(|t| !t.trim().is_empty());
+            let tok = manage_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    load_official_share_tokens(&st.app_data_dir)
+                        .get(&id_lookup)
+                        .cloned()
+                });
+            (base, bearer, tok)
+        })
+        .await
+        .map_err(|e| format!("读取分享凭证异常: {e}"))?;
+
+    let client = build_upload_client(20)?;
+    let url = format!("{server_base_url}/api/v1/shares/{clean_id}/stats");
+    let mut req = client.get(&url);
+    if let Some(tok) = resolved_manage_token.as_deref() {
+        if let Ok(hv) = validate_custom_header_value(tok) {
+            req = req.header("X-Manage-Token", hv);
+        }
+    }
+    if let Some(bearer) = bearer_token.as_deref() {
+        if let Ok(hv) = validate_custom_header_value(&format!("Bearer {bearer}")) {
+            req = req.header(reqwest::header::AUTHORIZATION, hv);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("获取分享浏览统计与批注失败 ({e})"))?;
+    let status = resp.status();
+    let resp_bytes = read_bounded_bytes(resp, 512 * 1024).await?;
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    if !status.is_success() {
+        return Err(parse_official_share_error_text(status, &resp_text));
+    }
+
+    serde_json::from_str::<OfficialCloudShareStats>(&resp_text)
+        .map_err(|e| format!("解析分享统计与空间锚点批注失败: {e}"))
+}
+
+/// Permanently deletes an official hosted cloud share using its local `manageToken` or OneID owner session.
+#[tauri::command]
+pub async fn delete_official_cloud_share(
+    app: AppHandle,
+    short_id: String,
+    manage_token: Option<String>,
+) -> Result<bool, String> {
+    let clean_id = sanitize_share_short_id(&short_id)?;
+    let app_prep = app.clone();
+    let id_lookup = clean_id.clone();
+    let (server_base_url, bearer_token, resolved_manage_token, app_data_dir) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let st = app_prep.state::<AppState>();
+            let base = st
+                .effective_license_server_url()
+                .trim_end_matches('/')
+                .to_string();
+            let bearer = st
+                .load_fwpt_account_session()
+                .map(|s| s.access_token)
+                .filter(|t| !t.trim().is_empty());
+            let tok = manage_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    load_official_share_tokens(&st.app_data_dir)
+                        .get(&id_lookup)
+                        .cloned()
+                });
+            (base, bearer, tok, st.app_data_dir.clone())
+        })
+        .await
+        .map_err(|e| format!("读取分享删除凭证异常: {e}"))?;
+
+    let client = build_upload_client(20)?;
+    let url = format!("{server_base_url}/api/v1/shares/{clean_id}");
+    let mut req = client.delete(&url);
+    if let Some(tok) = resolved_manage_token.as_deref() {
+        if let Ok(hv) = validate_custom_header_value(tok) {
+            req = req.header("X-Manage-Token", hv);
+        }
+    }
+    if let Some(bearer) = bearer_token.as_deref() {
+        if let Ok(hv) = validate_custom_header_value(&format!("Bearer {bearer}")) {
+            req = req.header(reqwest::header::AUTHORIZATION, hv);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求销毁云端分享短链失败 ({e})"))?;
+    let status = resp.status();
+    let resp_bytes = read_bounded_bytes(resp, 128 * 1024).await?;
+    let resp_text = String::from_utf8_lossy(&resp_bytes);
+    if !status.is_success() {
+        return Err(parse_official_share_error_text(status, &resp_text));
+    }
+
+    let id_cleanup = clean_id.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        remove_official_share_token(&app_data_dir, &id_cleanup);
+    })
+    .await;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,5 +2307,17 @@ mod tests {
         assert_eq!(join_remote_prefix("", "images"), "images");
         assert_eq!(join_remote_prefix("pinshot", ""), "pinshot");
         assert_eq!(join_remote_prefix("", ""), "");
+    }
+
+    #[test]
+    fn normalizes_official_share_mimes_and_rejects_executables() {
+        assert_eq!(normalize_official_share_mime("image/png", None), Ok("image/png"));
+        assert_eq!(normalize_official_share_mime("video/mp4", None), Ok("video/mp4"));
+        assert_eq!(
+            normalize_official_share_mime("", Some(Path::new("report.PDF"))),
+            Ok("application/pdf")
+        );
+        assert!(normalize_official_share_mime("text/html", None).is_err());
+        assert!(normalize_official_share_mime("image/svg+xml", None).is_err());
     }
 }

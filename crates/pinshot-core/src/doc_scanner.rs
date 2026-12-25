@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
+#[path = "doc_pro_suite.rs"]
+pub mod doc_pro_suite;
+pub use doc_pro_suite::*;
+
 pub const MAX_DOC_WARP_EDGE_PX: u32 = 3200;
 pub const A4_150_DPI_WIDTH_PX: u32 = 1240;
 pub const A4_150_DPI_HEIGHT_PX: u32 = 1754;
@@ -84,7 +88,7 @@ impl IdCardLayoutKind {
 // 1. Automatic Document Boundary Quad Detection
 // =============================================================================
 
-fn clamp01_f32(v: f32) -> f32 {
+pub(crate) fn clamp01_f32(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(0.0, 1.0)
     } else {
@@ -92,7 +96,7 @@ fn clamp01_f32(v: f32) -> f32 {
     }
 }
 
-fn clamp_u8(v: f32) -> u8 {
+pub(crate) fn clamp_u8(v: f32) -> u8 {
     if !v.is_finite() || v <= 0.0 {
         0
     } else if v >= 255.0 {
@@ -102,7 +106,7 @@ fn clamp_u8(v: f32) -> u8 {
     }
 }
 
-fn clamp_u8_f64(v: f64) -> u8 {
+pub(crate) fn clamp_u8_f64(v: f64) -> u8 {
     if !v.is_finite() || v <= 0.0 {
         0
     } else if v >= 255.0 {
@@ -555,7 +559,7 @@ fn solve_projective_3x3(src: [(f64, f64); 4], dst: [(f64, f64); 4]) -> Option<[f
     Some(h)
 }
 
-fn bilinear_sample_rgba(rgba: &[u8], width: usize, height: usize, sx: f64, sy: f64) -> [u8; 4] {
+pub(crate) fn bilinear_sample_rgba(rgba: &[u8], width: usize, height: usize, sx: f64, sy: f64) -> [u8; 4] {
     let max_x = (width - 1) as f64;
     let max_y = (height - 1) as f64;
     let cx = sx.clamp(0.0, max_x);
@@ -686,7 +690,7 @@ pub fn perspective_warp_rgba(
 // 3. Document Enhancement & Exam Handwriting Eraser Filters
 // =============================================================================
 
-struct LocalPaperBg {
+pub(crate) struct LocalPaperBg {
     cols: usize,
     rows: usize,
     width: usize,
@@ -698,7 +702,7 @@ struct LocalPaperBg {
 }
 
 impl LocalPaperBg {
-    fn estimate(rgba: &[u8], width: usize, height: usize) -> Self {
+    pub(crate) fn estimate(rgba: &[u8], width: usize, height: usize) -> Self {
         let total = width * height;
         let step_global = (total / 4096).max(1);
         let mut global_samples: Vec<(u16, f32, f32, f32)> = Vec::with_capacity(total.min(4200));
@@ -831,7 +835,7 @@ impl LocalPaperBg {
         }
     }
 
-    fn sample_rgb(&self, x: usize, y: usize) -> (f32, f32, f32, f32) {
+    pub(crate) fn sample_rgb(&self, x: usize, y: usize) -> (f32, f32, f32, f32) {
         let fx = (x as f32) * (self.cols - 1) as f32 / (self.width - 1).max(1) as f32;
         let fy = (y as f32) * (self.rows - 1) as f32 / (self.height - 1).max(1) as f32;
         let c0 = (fx.floor() as usize).min(self.cols - 1);
@@ -1499,12 +1503,12 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-struct StoredZipEntry<'a> {
-    path: String,
-    data: &'a [u8],
+pub(crate) struct StoredZipEntry<'a> {
+    pub(crate) path: String,
+    pub(crate) data: &'a [u8],
 }
 
-fn build_stored_zip(entries: &[StoredZipEntry<'_>]) -> Result<Vec<u8>, String> {
+pub(crate) fn build_stored_zip(entries: &[StoredZipEntry<'_>]) -> Result<Vec<u8>, String> {
     let estimated: usize = entries.iter().map(|e| e.data.len() + e.path.len() + 96).sum();
     let mut body = Vec::with_capacity(estimated + 256);
     let mut central = Vec::with_capacity(entries.len() * 96);
@@ -1586,7 +1590,7 @@ fn build_stored_zip(entries: &[StoredZipEntry<'_>]) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-fn escape_xml(raw: &str) -> String {
+pub(crate) fn escape_xml(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
     for ch in raw.chars() {
         let code = ch as u32;
@@ -2109,7 +2113,7 @@ const PDF_PASSWORD_PADDING: [u8; 32] = [
     0x69, 0x7A,
 ];
 
-fn md5_digest(input: &[u8]) -> [u8; 16] {
+pub(crate) fn md5_digest(input: &[u8]) -> [u8; 16] {
     const SHIFTS: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
         9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
@@ -2560,11 +2564,22 @@ pub struct DocOcrLineBox {
     pub bottom: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocMergedCellRange {
+    pub start_row: usize,
+    pub start_col: usize,
+    pub row_span: usize,
+    pub col_span: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DocRecognizedTable {
     pub rows: Vec<Vec<String>>,
     pub column_count: usize,
+    #[serde(default)]
+    pub merged_cells: Vec<DocMergedCellRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2881,7 +2896,8 @@ pub fn clean_and_format_ocr_text(raw: &str) -> String {
     out_lines.join("\n")
 }
 
-/// Reconstructs a 2D structured table from normalized OCR bounding boxes when tabular alignment exists.
+/// Reconstructs a 2D structured table (including `colSpan` / `rowSpan` merged cells)
+/// from normalized OCR bounding boxes when tabular alignment exists.
 pub fn reconstruct_table_from_boxes(lines: &[DocOcrLineBox]) -> Option<DocRecognizedTable> {
     let valid: Vec<DocOcrLineBox> = lines
         .iter()
@@ -2892,7 +2908,29 @@ pub fn reconstruct_table_from_boxes(lines: &[DocOcrLineBox]) -> Option<DocRecogn
         return None;
     }
 
-    let grouped_rows = group_ocr_boxes_into_visual_rows(&valid);
+    // Separate extra-tall row-spanning boxes from normal single-row boxes so tall boxes don't fuse rows
+    let mut heights: Vec<f32> = valid
+        .iter()
+        .map(|b| (b.bottom - b.top).max(0.004))
+        .collect();
+    heights.sort_by(f32::total_cmp);
+    let median_h = heights[heights.len() / 2];
+
+    let mut single_row_boxes = Vec::with_capacity(valid.len());
+    let mut tall_boxes = Vec::new();
+    for b in &valid {
+        if (b.bottom - b.top) > median_h * 1.75 && valid.len() >= 5 {
+            tall_boxes.push(b.clone());
+        } else {
+            single_row_boxes.push(b.clone());
+        }
+    }
+    if single_row_boxes.len() < 3 {
+        single_row_boxes = valid.clone();
+        tall_boxes.clear();
+    }
+
+    let grouped_rows = group_ocr_boxes_into_visual_rows(&single_row_boxes);
     if grouped_rows.len() < 2 {
         return None;
     }
@@ -2918,10 +2956,21 @@ pub fn reconstruct_table_from_boxes(lines: &[DocOcrLineBox]) -> Option<DocRecogn
     let mut anchors: Vec<ColAnchor> = Vec::new();
     for row_idx in seed_indices {
         let row = &grouped_rows[row_idx];
+        // Once >=2 columns are seeded, do not let a 1-box spanning banner row stretch narrow column bounds
+        if anchors.len() >= 2 && row.len() == 1 {
+            let bw = f64::from(row[0].right - row[0].left);
+            if bw > total_span * 0.48 {
+                continue;
+            }
+        }
         let mut used = vec![false; anchors.len()];
         for b in row {
             let bl = f64::from(b.left);
             let br = f64::from(b.right);
+            let bw = br - bl;
+            if anchors.len() >= 2 && bw > total_span * 0.55 {
+                continue;
+            }
             let cx = (bl + br) * 0.5;
             let mut best_idx: Option<usize> = None;
             let mut best_score = f64::MAX;
@@ -2978,48 +3027,142 @@ pub fn reconstruct_table_from_boxes(lines: &[DocOcrLineBox]) -> Option<DocRecogn
         return None;
     }
 
-    let mut matrix: Vec<Vec<String>> = Vec::with_capacity(grouped_rows.len());
-    for row in &grouped_rows {
-        let mut cells = vec![String::new(); col_count];
+    let row_count = grouped_rows.len();
+    let row_bands: Vec<(f64, f64, f64)> = grouped_rows
+        .iter()
+        .map(|r| {
+            let mt = r.iter().map(|b| f64::from(b.top)).fold(f64::MAX, f64::min);
+            let mb = r.iter().map(|b| f64::from(b.bottom)).fold(f64::MIN, f64::max);
+            (mt, mb, (mt + mb) * 0.5)
+        })
+        .collect();
+
+    let match_col_span = |bl: f64, br: f64| -> (usize, usize) {
+        let mut overlapped: Vec<usize> = Vec::new();
+        for (c, col) in anchors.iter().enumerate() {
+            let cw = (col.max_right - col.min_left).max(0.02 * total_span);
+            let ov = br.min(col.max_right) - bl.max(col.min_left);
+            if ov >= cw * 0.30 || (bl <= col.avg_cx && br >= col.avg_cx) {
+                overlapped.push(c);
+            }
+        }
+        if let (Some(&first), Some(&last)) = (overlapped.first(), overlapped.last()) {
+            (first, (last - first + 1).max(1))
+        } else {
+            let cx = (bl + br) * 0.5;
+            let mut best_c = 0usize;
+            let mut best_d = f64::MAX;
+            for (c, col) in anchors.iter().enumerate() {
+                let d = (cx - col.avg_cx).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_c = c;
+                }
+            }
+            (best_c, 1)
+        }
+    };
+
+    let mut matrix = vec![vec![String::new(); col_count]; row_count];
+    let mut covered = vec![vec![false; col_count]; row_count];
+    let mut raw_merges: Vec<DocMergedCellRange> = Vec::new();
+
+    // Place tall row-spanning boxes first
+    for tb in &tall_boxes {
+        let text = tb.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let bt = f64::from(tb.top);
+        let bb = f64::from(tb.bottom);
+        let mut r_hits: Vec<usize> = Vec::new();
+        for (r_idx, &(rt, rb, rcy)) in row_bands.iter().enumerate() {
+            let rh = (rb - rt).max(0.008);
+            let ov = bb.min(rb) - bt.max(rt);
+            if ov >= rh * 0.30 || (bt <= rcy && bb >= rcy) {
+                r_hits.push(r_idx);
+            }
+        }
+        if let (Some(&r0), Some(&r1)) = (r_hits.first(), r_hits.last()) {
+            let (c0, c_span) = match_col_span(f64::from(tb.left), f64::from(tb.right));
+            let r_span = r1 - r0 + 1;
+            matrix[r0][c0] = text.to_string();
+            for slots in covered.iter_mut().take(r0 + r_span).skip(r0) {
+                for slot in slots.iter_mut().take((c0 + c_span).min(col_count)).skip(c0) {
+                    *slot = true;
+                }
+            }
+            if r_span > 1 || c_span > 1 {
+                raw_merges.push(DocMergedCellRange {
+                    start_row: r0,
+                    start_col: c0,
+                    row_span: r_span,
+                    col_span: c_span.min(col_count - c0),
+                });
+            }
+        }
+    }
+
+    // Place regular row boxes (detecting horizontal `col_span > 1` merges)
+    for (r_idx, row) in grouped_rows.iter().enumerate() {
         let mut min_col_allowed = 0usize;
         for b in row {
             let text = b.text.trim();
             if text.is_empty() {
                 continue;
             }
-            let bl = f64::from(b.left);
-            let br = f64::from(b.right);
-            let cx = (bl + br) * 0.5;
-            let mut best_col = min_col_allowed.min(col_count - 1);
-            let mut best_score = f64::MAX;
-            for (c, col) in anchors.iter().enumerate().skip(min_col_allowed) {
-                let overlap = br.min(col.max_right) - bl.max(col.min_left);
-                let dist = (cx - col.avg_cx).abs();
-                let score = if overlap > 0.0 { dist * 0.35 } else { dist };
-                if score < best_score {
-                    best_score = score;
-                    best_col = c;
+            let (mut c0, mut c_span) = match_col_span(f64::from(b.left), f64::from(b.right));
+            if c0 < min_col_allowed && c_span == 1 {
+                c0 = min_col_allowed.min(col_count - 1);
+            }
+            c_span = c_span.min(col_count - c0);
+
+            if c_span > 1 && !covered[r_idx][c0..c0 + c_span].iter().any(|&x| x) {
+                matrix[r_idx][c0] = text.to_string();
+                for slot in covered[r_idx].iter_mut().take(c0 + c_span).skip(c0) {
+                    *slot = true;
                 }
-            }
-            if cells[best_col].is_empty() {
-                cells[best_col] = text.to_string();
-            } else if best_col + 1 < col_count && cells[best_col + 1].is_empty() {
-                best_col += 1;
-                cells[best_col] = text.to_string();
+                raw_merges.push(DocMergedCellRange {
+                    start_row: r_idx,
+                    start_col: c0,
+                    row_span: 1,
+                    col_span: c_span,
+                });
+                min_col_allowed = (c0 + c_span).min(col_count - 1);
             } else {
-                cells[best_col].push(' ');
-                cells[best_col].push_str(text);
+                while c0 + 1 < col_count && covered[r_idx][c0] {
+                    c0 += 1;
+                }
+                if matrix[r_idx][c0].is_empty() {
+                    matrix[r_idx][c0] = text.to_string();
+                } else if c0 + 1 < col_count && matrix[r_idx][c0 + 1].is_empty() && !covered[r_idx][c0 + 1] {
+                    c0 += 1;
+                    matrix[r_idx][c0] = text.to_string();
+                } else {
+                    matrix[r_idx][c0].push(' ');
+                    matrix[r_idx][c0].push_str(text);
+                }
+                covered[r_idx][c0] = true;
+                min_col_allowed = (c0 + 1).min(col_count - 1);
             }
-            min_col_allowed = (best_col + 1).min(col_count - 1);
         }
-        matrix.push(cells);
     }
 
     let keep_cols: Vec<usize> = (0..col_count)
-        .filter(|&c| matrix.iter().any(|r| !r[c].is_empty()))
+        .filter(|&c| {
+            matrix.iter().any(|r| !r[c].is_empty())
+                || raw_merges
+                    .iter()
+                    .any(|m| c >= m.start_col && c < m.start_col + m.col_span)
+        })
         .collect();
     if keep_cols.len() < 2 {
         return None;
+    }
+
+    let mut col_remap = vec![None; col_count];
+    for (new_c, &old_c) in keep_cols.iter().enumerate() {
+        col_remap[old_c] = Some(new_c);
     }
 
     let cleaned_rows: Vec<Vec<String>> = matrix
@@ -3027,9 +3170,37 @@ pub fn reconstruct_table_from_boxes(lines: &[DocOcrLineBox]) -> Option<DocRecogn
         .map(|row| keep_cols.iter().map(|&c| row[c].clone()).collect())
         .collect();
 
+    let merged_cells: Vec<DocMergedCellRange> = raw_merges
+        .into_iter()
+        .filter_map(|m| {
+            let new_start = col_remap.get(m.start_col).and_then(|&x| x)?;
+            let mut new_end = new_start;
+            for &nc in col_remap
+                .iter()
+                .take((m.start_col + m.col_span).min(col_count))
+                .skip(m.start_col)
+                .flatten()
+            {
+                new_end = new_end.max(nc);
+            }
+            let new_cspan = new_end - new_start + 1;
+            if m.row_span > 1 || new_cspan > 1 {
+                Some(DocMergedCellRange {
+                    start_row: m.start_row,
+                    start_col: new_start,
+                    row_span: m.row_span,
+                    col_span: new_cspan,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
     Some(DocRecognizedTable {
         column_count: keep_cols.len(),
         rows: cleaned_rows,
+        merged_cells,
     })
 }
 
@@ -3499,7 +3670,7 @@ pub fn table_to_markdown(table: &DocRecognizedTable) -> String {
     lines.join("\n")
 }
 
-fn excel_column_name(zero_based: usize) -> String {
+pub(crate) fn excel_column_name(zero_based: usize) -> String {
     let mut n = zero_based + 1;
     let mut chars = Vec::new();
     while n > 0 {
@@ -3510,7 +3681,7 @@ fn excel_column_name(zero_based: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn sanitize_xlsx_sheet_name(raw: &str) -> String {
+pub(crate) fn sanitize_xlsx_sheet_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -3690,6 +3861,35 @@ pub fn build_xlsx_from_table(
     }
     sst_xml.push_str("</sst>");
 
+    let mut merge_refs: Vec<String> = Vec::new();
+    for m in &table.merged_cells {
+        let r_span = m.row_span.max(1);
+        let c_span = m.col_span.max(1);
+        if (r_span > 1 || c_span > 1) && m.start_row < rows.len() && m.start_col < col_count {
+            let end_r = (m.start_row + r_span).min(rows.len());
+            let end_c = (m.start_col + c_span).min(col_count);
+            if end_r > m.start_row + 1 || end_c > m.start_col + 1 {
+                merge_refs.push(format!(
+                    "{}{}:{}{}",
+                    excel_column_name(m.start_col),
+                    m.start_row + 1,
+                    excel_column_name(end_c - 1),
+                    end_r
+                ));
+            }
+        }
+    }
+    let merge_xml = if merge_refs.is_empty() {
+        String::new()
+    } else {
+        let mut s = format!("  <mergeCells count=\"{}\">", merge_refs.len());
+        for mr in &merge_refs {
+            let _ = write!(s, "<mergeCell ref=\"{mr}\"/>");
+        }
+        s.push_str("</mergeCells>\n");
+        s
+    };
+
     let sheet_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
@@ -3697,7 +3897,7 @@ pub fn build_xlsx_from_table(
   <sheetData>\n\
     {sheet_rows_xml}\n\
   </sheetData>\n\
-</worksheet>"
+{merge_xml}</worksheet>"
     );
 
     let entries = [
@@ -4091,7 +4291,8 @@ pub fn build_pptx_from_pages(
 }
 
 /// Builds a rich editable `.docx` archive with structured headings, native Word `<w:tbl>`
-/// tables (borders + header shading), paragraphs, and optional inline page JPEGs.
+/// tables (with `<w:gridSpan>` / `<w:vMerge>` merged cells), native Microsoft Word `<m:oMathPara>`
+/// formulas, optional 2-column `<w:cols w:num="2"/>` layout, cropped inline figures, and page JPEGs.
 pub fn build_docx_from_pages_rich(
     title: &str,
     paragraphs: &[String],
@@ -4099,12 +4300,26 @@ pub fn build_docx_from_pages_rich(
     pages: &[(&[u8], u32, u32)],
     include_images: bool,
 ) -> Result<Vec<u8>, String> {
+    build_docx_from_pages_pro(title, paragraphs, tables, pages, include_images, false, &[])
+}
+
+/// Extended rich `.docx` builder with explicit 2-column layout toggle and cropped inline illustrations.
+pub fn build_docx_from_pages_pro(
+    title: &str,
+    paragraphs: &[String],
+    tables: &[DocRecognizedTable],
+    pages: &[(&[u8], u32, u32)],
+    include_images: bool,
+    two_column: bool,
+    inline_figures: &[(&[u8], u32, u32)],
+) -> Result<Vec<u8>, String> {
     let embedded: &[(&[u8], u32, u32)] = if include_images { pages } else { &[] };
     let has_non_empty_table = tables.iter().any(|t| !t.rows.is_empty());
     if title.trim().is_empty()
         && paragraphs.is_empty()
         && !has_non_empty_table
         && embedded.is_empty()
+        && inline_figures.is_empty()
     {
         return Err("导出 Word 文档需要至少包含正文、表格或页面图片".to_string());
     }
@@ -4117,6 +4332,12 @@ pub fn build_docx_from_pages_rich(
         }
         validate_jpeg_slice(jpg, idx + 1)?;
     }
+    for (idx, &(jpg, w, h)) in inline_figures.iter().enumerate() {
+        if w == 0 || h == 0 {
+            return Err(format!("第 {} 张插图尺寸无效", idx + 1));
+        }
+        validate_jpeg_slice(jpg, idx + 1)?;
+    }
 
     let mut content_types = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
@@ -4124,7 +4345,7 @@ pub fn build_docx_from_pages_rich(
   <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n\
   <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n",
     );
-    if !embedded.is_empty() {
+    if !embedded.is_empty() || !inline_figures.is_empty() {
         content_types.push_str(
             "  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>\n\
   <Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>\n",
@@ -4146,6 +4367,12 @@ pub fn build_docx_from_pages_rich(
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
   <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n",
     );
+    for idx in 1..=inline_figures.len() {
+        let _ = writeln!(
+            doc_rels,
+            "  <Relationship Id=\"rIdFig{idx}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/fig{idx}.jpg\"/>"
+        );
+    }
     for idx in 1..=embedded.len() {
         let _ = writeln!(
             doc_rels,
@@ -4166,6 +4393,7 @@ pub fn build_docx_from_pages_rich(
     doc_xml.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
 xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" \
 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
@@ -4202,6 +4430,14 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
             );
             continue;
         }
+        // Automatically embed native Microsoft Word `<m:oMathPara>` when the line is a math/chem formula!
+        if let Some(omml) = try_convert_paragraph_to_word_omml(trimmed) {
+            let _ = writeln!(
+                doc_xml,
+                "    <w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr>{omml}</w:p>"
+            );
+            continue;
+        }
         doc_xml.push_str(
             "    <w:p><w:pPr><w:spacing w:after=\"120\" w:line=\"320\" w:lineRule=\"auto\"/></w:pPr>",
         );
@@ -4222,6 +4458,7 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
         if table.rows.is_empty() {
             continue;
         }
+        let rows_n = table.rows.len();
         let cols = table
             .column_count
             .max(table.rows.iter().map(Vec::len).max().unwrap_or(1))
@@ -4257,7 +4494,57 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
             if is_header {
                 doc_xml.push_str("<w:trPr><w:tblHeader/></w:trPr>");
             }
-            for c_idx in 0..cols {
+            let mut c_idx = 0usize;
+            while c_idx < cols {
+                let active_merge = table.merged_cells.iter().find(|m| {
+                    let r_end = (m.start_row + m.row_span.max(1)).min(rows_n);
+                    let c_end = (m.start_col + m.col_span.max(1)).min(cols);
+                    r_idx >= m.start_row && r_idx < r_end && c_idx >= m.start_col && c_idx < c_end
+                });
+
+                if let Some(m) = active_merge {
+                    if c_idx > m.start_col {
+                        c_idx += 1;
+                        continue;
+                    }
+                    let eff_cspan = m.col_span.max(1).min(cols - c_idx);
+                    let eff_rspan = m.row_span.max(1).min(rows_n - m.start_row);
+                    let cell_w = col_w * eff_cspan;
+                    let gspan_xml = if eff_cspan > 1 {
+                        format!("<w:gridSpan w:val=\"{eff_cspan}\"/>")
+                    } else {
+                        String::new()
+                    };
+                    let shd = if is_header {
+                        "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>"
+                    } else {
+                        ""
+                    };
+                    if r_idx == m.start_row {
+                        let vmerge_xml = if eff_rspan > 1 {
+                            "<w:vMerge w:val=\"restart\"/>"
+                        } else {
+                            ""
+                        };
+                        let bold = if is_header { "<w:b/>" } else { "" };
+                        let cell_text = row.get(c_idx).map(String::as_str).unwrap_or("");
+                        let _ = write!(
+                            doc_xml,
+                            "<w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/>{gspan_xml}{vmerge_xml}{shd}</w:tcPr>\
+<w:p><w:pPr><w:spacing w:after=\"40\"/></w:pPr><w:r><w:rPr>{bold}<w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/></w:rPr>\
+<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+                            escape_xml(cell_text)
+                        );
+                    } else {
+                        let _ = write!(
+                            doc_xml,
+                            "<w:tc><w:tcPr><w:tcW w:w=\"{cell_w}\" w:type=\"dxa\"/>{gspan_xml}<w:vMerge/></w:tcPr><w:p/></w:tc>"
+                        );
+                    }
+                    c_idx += eff_cspan;
+                    continue;
+                }
+
                 let cell_text = row.get(c_idx).map(String::as_str).unwrap_or("");
                 let shd = if is_header {
                     "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>"
@@ -4272,10 +4559,34 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
 <w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
                     escape_xml(cell_text)
                 );
+                c_idx += 1;
             }
             doc_xml.push_str("</w:tr>\n");
         }
         doc_xml.push_str("    </w:tbl>\n    <w:p/>\n");
+    }
+
+    let fig_max_w = if two_column { 2_600_000.0f64 } else { 4_600_000.0f64 };
+    let fig_max_h = 3_600_000.0f64;
+    for (idx, &(_, raw_w, raw_h)) in inline_figures.iter().enumerate() {
+        let num = idx + 1;
+        let doc_id = 1000 + num;
+        let pw = f64::from(raw_w.max(1));
+        let ph = f64::from(raw_h.max(1));
+        let scale = (fig_max_w / pw).min(fig_max_h / ph);
+        let cx = ((pw * scale).round() as i64).max(600_000);
+        let cy = ((ph * scale).round() as i64).max(600_000);
+        let _ = writeln!(
+            doc_xml,
+            "    <w:p><w:r><w:drawing><wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">\
+<wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{doc_id}\" name=\"Figure{num}\"/>\
+<wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>\
+<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\
+<pic:pic><pic:nvPicPr><pic:cNvPr id=\"{doc_id}\" name=\"fig{num}.jpg\"/><pic:cNvPicPr/></pic:nvPicPr>\
+<pic:blipFill><a:blip r:embed=\"rIdFig{num}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>\
+<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>\
+</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+        );
     }
 
     let max_emu_w = 5_733_000.0f64;
@@ -4300,13 +4611,20 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
         );
     }
 
-    doc_xml.push_str(
-        "    <w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/></w:sectPr>\n\
+    let cols_sect_xml = if two_column {
+        "<w:cols w:num=\"2\" w:space=\"720\"/>"
+    } else {
+        ""
+    };
+    let _ = write!(
+        doc_xml,
+        "    <w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\" w:header=\"708\" w:footer=\"708\" w:gutter=\"0\"/>{cols_sect_xml}</w:sectPr>\n\
   </w:body>\n\
-</w:document>",
+</w:document>"
     );
 
-    let mut entries: Vec<StoredZipEntry<'_>> = Vec::with_capacity(5 + embedded.len());
+    let mut entries: Vec<StoredZipEntry<'_>> =
+        Vec::with_capacity(5 + embedded.len() + inline_figures.len());
     entries.push(StoredZipEntry {
         path: "[Content_Types].xml".to_string(),
         data: content_types.as_bytes(),
@@ -4327,6 +4645,12 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
         path: "word/document.xml".to_string(),
         data: doc_xml.as_bytes(),
     });
+    for (idx, &(jpg, _, _)) in inline_figures.iter().enumerate() {
+        entries.push(StoredZipEntry {
+            path: format!("word/media/fig{}.jpg", idx + 1),
+            data: jpg,
+        });
+    }
     for (idx, &(jpg, _, _)) in embedded.iter().enumerate() {
         entries.push(StoredZipEntry {
             path: format!("word/media/image{}.jpg", idx + 1),
@@ -4342,7 +4666,7 @@ xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\">\n\
 // =============================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn draw_antialiased_segment_rgba(
+pub(crate) fn draw_antialiased_segment_rgba(
     rgba: &mut [u8],
     w: usize,
     h: usize,
@@ -4393,7 +4717,7 @@ fn draw_antialiased_segment_rgba(
     }
 }
 
-fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
@@ -6864,6 +7188,7 @@ mod tests {
                 vec!["完成率".into(), "98.5%".into()],
             ],
             column_count: 2,
+            merged_cells: Vec::new(),
         };
         let docx_rich = build_docx_from_pages_rich(
             "年度报告",

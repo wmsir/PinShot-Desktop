@@ -9,7 +9,7 @@ private enum IosViewerSubMode {
 }
 
 private enum IosViewerActiveModal: String, Identifiable {
-    case exifInfo, cutoutId, magicEraser, batchToolkit, duplicates, printSheet
+    case exifInfo, cutoutId, magicEraser, visionAiStudio, batchToolkit, duplicates, printSheet
     case annotate, photoEditor, ocr, qr, splitCompare
     var id: String { rawValue }
 }
@@ -58,12 +58,17 @@ struct PhotoViewerWorkspaceView: View {
     @State private var eyedropperActive: Bool = false
     @State private var pickedColorText: String = ""
 
-    // Gallery filters & multi-select
+    // Gallery filters, ratings, color tags, GPS location clusters & multi-select
     @State private var searchQuery: String = ""
     @State private var albumFilter: String = "全部"
     @State private var sortField: ViewerSortField = .modified
     @State private var sortAsc: Bool = false
     @State private var favoritesOnly: Bool = false
+    @State private var minStarFilter: Int = 0
+    @State private var colorTagFilter: PhotoColorTag = .none
+    @State private var selectedGpsClusterId: String = ""
+    @State private var ratingsByKey: [String: Int] = Self.loadViewerRatings()
+    @State private var colorTagsByKey: [String: PhotoColorTag] = Self.loadViewerColorTags()
     @State private var selectedKeys: Set<String> = []
     @State private var thumbs: [String: UIImage] = [:]
 
@@ -76,6 +81,18 @@ struct PhotoViewerWorkspaceView: View {
     @State private var dupMaxHamming: Int = 6
     @State private var shareFileURL: URL? = nil
 
+    private var gpsClusters: [PhotoGpsCluster] {
+        PhotoViewerAlgorithms.clusterPhotosByGpsLocation(items: albumItems)
+    }
+
+    private var activeGpsClusterKeys: Set<String>? {
+        guard !selectedGpsClusterId.isEmpty,
+              let cl = gpsClusters.first(where: { $0.id == selectedGpsClusterId }) else {
+            return nil
+        }
+        return Set(cl.itemKeys)
+    }
+
     private var filteredAlbum: [PhotoViewerAlbumItem] {
         PhotoViewerAlgorithms.sortAndFilterAlbum(
             items: albumItems,
@@ -84,7 +101,12 @@ struct PhotoViewerWorkspaceView: View {
             query: searchQuery,
             albumFilter: albumFilter,
             favoritesOnly: favoritesOnly,
-            favoriteKeys: favoriteKeys
+            favoriteKeys: favoriteKeys,
+            minStarRating: minStarFilter,
+            colorTagFilter: colorTagFilter,
+            gpsClusterKeys: activeGpsClusterKeys,
+            ratingsByKey: ratingsByKey,
+            colorTagsByKey: colorTagsByKey
         )
     }
 
@@ -544,7 +566,19 @@ struct PhotoViewerWorkspaceView: View {
                 if let key = activeItem?.sourceKey {
                     let starred = favoriteKeys.contains(key)
                     dockChip(starred ? "★已藏" : "☆收藏", active: starred) { toggleFavorite(key) }
+                    let curStars = ratingsByKey[key] ?? 0
+                    dockChip(curStars > 0 ? "\(curStars)星" : "评星", active: curStars > 0) {
+                        setItemRating(key: key, stars: (curStars + 1) % 6)
+                    }
+                    let curTag = colorTagsByKey[key] ?? .none
+                    dockChip(curTag == .none ? "色标" : curTag.label, active: curTag != .none) {
+                        let allTags = PhotoColorTag.allCases
+                        if let idx = allTags.firstIndex(of: curTag) {
+                            setItemColorTag(key: key, tag: allTags[(idx + 1) % allTags.count])
+                        }
+                    }
                 }
+                dockChip("视觉精修工坊", active: true) { activeModal = .visionAiStudio }
                 dockChip("抠图证件照") { activeModal = .cutoutId }
                 dockChip("消除笔") { activeModal = .magicEraser }
                 dockChip("调色精修") { activeModal = .photoEditor }
@@ -661,16 +695,29 @@ struct PhotoViewerWorkspaceView: View {
                 .padding(.horizontal, 10)
             }
 
+            galleryRatingColorAndGpsFilterStrip
+
             if filteredAlbum.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Text("暂未载入相册图片")
+                    Text(albumItems.isEmpty ? "暂未载入相册图片" : "当前星级 / 色标 / 地点筛选条件下暂无图片")
                         .foregroundStyle(StudioTheme.textMuted)
                     HStack(spacing: 10) {
-                        Button("扫描系统相册") {
-                            Task { albumItems = await PhotoViewerNativeEngine.fetchPhotosLibraryItems(limit: 240) }
+                        if albumItems.isEmpty {
+                            Button("扫描系统相册") {
+                                Task { albumItems = await PhotoViewerNativeEngine.fetchPhotosLibraryItems(limit: 240) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        } else {
+                            Button("重置筛选条件") {
+                                minStarFilter = 0
+                                colorTagFilter = .none
+                                selectedGpsClusterId = ""
+                                favoritesOnly = false
+                                searchQuery = ""
+                            }
+                            .buttonStyle(.borderedProminent)
                         }
-                        .buttonStyle(.borderedProminent)
                         Button("打开本地文件") { showFileImporter = true }
                             .buttonStyle(.bordered)
                     }
@@ -680,60 +727,7 @@ struct PhotoViewerWorkspaceView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 6)], spacing: 6) {
                         ForEach(filteredAlbum) { item in
-                            let isSel = selectedKeys.contains(item.sourceKey)
-                            let isFav = favoriteKeys.contains(item.sourceKey)
-                            ZStack(alignment: .bottom) {
-                                Group {
-                                    if let t = thumbs[item.sourceKey] {
-                                        Image(uiImage: t).resizable().aspectRatio(contentMode: .fill)
-                                    } else {
-                                        StudioTheme.elevated
-                                            .task {
-                                                if let loaded = await PhotoViewerNativeEngine.loadThumbnail(for: item) {
-                                                    thumbs[item.sourceKey] = loaded
-                                                }
-                                            }
-                                    }
-                                }
-                                .frame(height: 112)
-                                .clipped()
-
-                                VStack {
-                                    HStack {
-                                        Button {
-                                            if isSel { selectedKeys.remove(item.sourceKey) } else { selectedKeys.insert(item.sourceKey) }
-                                        } label: {
-                                            Text(isSel ? "✓" : "+")
-                                                .font(.caption2.bold())
-                                                .foregroundStyle(.white)
-                                                .frame(width: 22, height: 22)
-                                                .background(isSel ? StudioTheme.brandPrimary : Color.black.opacity(0.55))
-                                                .clipShape(Circle())
-                                        }
-                                        Spacer()
-                                        Button { toggleFavorite(item.sourceKey) } label: {
-                                            Image(systemName: isFav ? "star.fill" : "star")
-                                                .font(.caption)
-                                                .foregroundStyle(isFav ? Color.yellow : Color.white.opacity(0.78))
-                                        }
-                                    }
-                                    .padding(4)
-                                    Spacer()
-                                }
-
-                                Text("\(item.formatLabel) · \(item.displayName)")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.65))
-                            }
-                            .frame(height: 112)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(isSel ? Color.cyan : StudioTheme.border, lineWidth: isSel ? 2 : 1))
-                            .onTapGesture { openItem(item) }
+                            galleryCellView(item: item)
                         }
                     }
                     .padding(10)
@@ -742,12 +736,185 @@ struct PhotoViewerWorkspaceView: View {
         }
     }
 
+    private var galleryRatingColorAndGpsFilterStrip: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach([0, 3, 4, 5], id: \.self) { star in
+                        let active = minStarFilter == star
+                        Button(star == 0 ? "全部星级" : "★\(star)+") {
+                            minStarFilter = star
+                        }
+                        .font(.caption2.weight(active ? .bold : .regular))
+                        .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                        .clipShape(Capsule())
+                    }
+
+                    Divider().frame(height: 14)
+
+                    ForEach(PhotoColorTag.allCases, id: \.rawValue) { tag in
+                        let active = colorTagFilter == tag
+                        Button {
+                            colorTagFilter = (colorTagFilter == tag && tag != .none) ? .none : tag
+                        } label: {
+                            HStack(spacing: 4) {
+                                if tag != .none {
+                                    Circle()
+                                        .fill(Color(uiColor: UIColor(pinHex: tag.hexColor)))
+                                        .frame(width: 8, height: 8)
+                                }
+                                Text(tag == .none ? "全部色标" : tag.label)
+                                    .font(.caption2.weight(active ? .bold : .regular))
+                            }
+                            .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                            .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+
+            if !gpsClusters.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        let allLoc = selectedGpsClusterId.isEmpty
+                        Button("全部地点") {
+                            selectedGpsClusterId = ""
+                        }
+                        .font(.caption2.weight(allLoc ? .bold : .regular))
+                        .foregroundStyle(allLoc ? .white : StudioTheme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(allLoc ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                        .clipShape(Capsule())
+
+                        ForEach(gpsClusters) { cl in
+                            let isCur = selectedGpsClusterId == cl.id
+                            Button {
+                                selectedGpsClusterId = isCur ? "" : cl.id
+                            } label: {
+                                Label("\(cl.label) (\(cl.itemKeys.count))", systemImage: "location.fill")
+                                    .font(.caption2.weight(isCur ? .bold : .regular))
+                                    .foregroundStyle(isCur ? .white : StudioTheme.brandText)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(isCur ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+            }
+        }
+    }
+
+    private func galleryCellView(item: PhotoViewerAlbumItem) -> some View {
+        let isSel = selectedKeys.contains(item.sourceKey)
+        let isFav = favoriteKeys.contains(item.sourceKey)
+        let stars = ratingsByKey[item.sourceKey] ?? 0
+        let tag = colorTagsByKey[item.sourceKey] ?? .none
+
+        return ZStack(alignment: .bottom) {
+            Group {
+                if let t = thumbs[item.sourceKey] {
+                    Image(uiImage: t).resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    StudioTheme.elevated
+                        .task {
+                            if let loaded = await PhotoViewerNativeEngine.loadThumbnail(for: item) {
+                                thumbs[item.sourceKey] = loaded
+                            }
+                        }
+                }
+            }
+            .frame(height: 112)
+            .clipped()
+
+            VStack {
+                HStack(spacing: 4) {
+                    Button {
+                        if isSel { selectedKeys.remove(item.sourceKey) } else { selectedKeys.insert(item.sourceKey) }
+                    } label: {
+                        Text(isSel ? "✓" : "+")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.white)
+                            .frame(width: 22, height: 22)
+                            .background(isSel ? StudioTheme.brandPrimary : Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                    }
+                    if tag != .none {
+                        Circle()
+                            .fill(Color(uiColor: UIColor(pinHex: tag.hexColor)))
+                            .frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                    }
+                    Spacer()
+                    if item.gpsLat != nil {
+                        Image(systemName: "location.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(Color.cyan)
+                    }
+                    Button { toggleFavorite(item.sourceKey) } label: {
+                        Image(systemName: isFav ? "star.fill" : "star")
+                            .font(.caption)
+                            .foregroundStyle(isFav ? Color.yellow : Color.white.opacity(0.78))
+                    }
+                }
+                .padding(4)
+                Spacer()
+            }
+
+            HStack(spacing: 3) {
+                if stars > 0 {
+                    Text(String(repeating: "★", count: stars))
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(Color.yellow)
+                }
+                Text("\(item.formatLabel) · \(item.displayName)")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background(Color.black.opacity(0.68))
+        }
+        .frame(height: 112)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(isSel ? Color.cyan : StudioTheme.border, lineWidth: isSel ? 2 : 1))
+        .onTapGesture { openItem(item) }
+        .contextMenu {
+            Menu("设置星级评分") {
+                Button("清除星级") { setItemRating(key: item.sourceKey, stars: 0) }
+                ForEach(1...5, id: \.self) { s in
+                    Button(String(repeating: "★", count: s) + " (\(s) 星)") {
+                        setItemRating(key: item.sourceKey, stars: s)
+                    }
+                }
+            }
+            Menu("设置颜色标签") {
+                ForEach(PhotoColorTag.allCases, id: \.rawValue) { t in
+                    Button(t.label) { setItemColorTag(key: item.sourceKey, tag: t) }
+                }
+            }
+            Button(isFav ? "取消收藏" : "加入收藏") { toggleFavorite(item.sourceKey) }
+        }
+    }
+
     // MARK: - Modal Sheets
 
     @ViewBuilder
     private func modalContent(for modal: IosViewerActiveModal) -> some View {
         switch modal {
-        case .exifInfo, .cutoutId, .magicEraser, .batchToolkit, .duplicates, .printSheet:
+        case .exifInfo, .cutoutId, .magicEraser, .visionAiStudio, .batchToolkit, .duplicates, .printSheet:
             viewerToolModalContent(for: modal)
         case .annotate, .photoEditor, .ocr, .qr, .splitCompare:
             studioHandoffModalContent(for: modal)
@@ -795,6 +962,25 @@ struct PhotoViewerWorkspaceView: View {
                 }
             }
 
+        case .visionAiStudio:
+            if let img = displayedImage {
+                IosVisionAiStudioSheet(
+                    sourceImage: img,
+                    onApply: { out, note in
+                        activeImage = out
+                        activeModal = nil
+                        bannerMessage = note
+                    },
+                    onSaveToPhotos: { out, note in
+                        Task {
+                            let res = await StudioImageEngine.saveImageToPhotos(out)
+                            bannerMessage = (try? res.get()) != nil ? "\(note)（已保存至系统相册）" : "保存相册失败"
+                            activeModal = nil
+                        }
+                    }
+                )
+            }
+
         case .batchToolkit:
             let targets = filteredAlbum.filter { selectedKeys.contains($0.sourceKey) }
             IosBatchToolkitSheet(
@@ -836,7 +1022,15 @@ struct PhotoViewerWorkspaceView: View {
             )
 
         case .printSheet:
-            IosMultiUpPrintSheet(image: displayedImage) { activeModal = nil }
+            IosMultiUpPrintSheet(
+                image: displayedImage,
+                onSharePdfURL: { url in
+                    activeModal = nil
+                    shareFileURL = url
+                },
+                onNotify: { bannerMessage = $0 },
+                onClose: { activeModal = nil }
+            )
 
         default:
             EmptyView()
@@ -892,6 +1086,47 @@ struct PhotoViewerWorkspaceView: View {
 
     // MARK: - Actions
 
+    private static func loadViewerRatings() -> [String: Int] {
+        guard let data = UserDefaults.standard.data(forKey: "pinshot_viewer_ratings_v1"),
+              let dict = try? JSONDecoder().decode([String: Int].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private static func loadViewerColorTags() -> [String: PhotoColorTag] {
+        guard let data = UserDefaults.standard.data(forKey: "pinshot_viewer_colortags_v1"),
+              let dict = try? JSONDecoder().decode([String: PhotoColorTag].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    private func setItemRating(key: String, stars: Int) {
+        let clamped = max(0, min(5, stars))
+        if clamped == 0 {
+            ratingsByKey.removeValue(forKey: key)
+        } else {
+            ratingsByKey[key] = clamped
+        }
+        if let data = try? JSONEncoder().encode(ratingsByKey) {
+            UserDefaults.standard.set(data, forKey: "pinshot_viewer_ratings_v1")
+        }
+        bannerMessage = clamped == 0 ? "已清除星级评分" : "已设为 \(clamped) 星图片"
+    }
+
+    private func setItemColorTag(key: String, tag: PhotoColorTag) {
+        if tag == .none {
+            colorTagsByKey.removeValue(forKey: key)
+        } else {
+            colorTagsByKey[key] = tag
+        }
+        if let data = try? JSONEncoder().encode(colorTagsByKey) {
+            UserDefaults.standard.set(data, forKey: "pinshot_viewer_colortags_v1")
+        }
+        bannerMessage = tag == .none ? "已清除颜色标签" : "已标记为「\(tag.label)」"
+    }
+
     private func toggleFavorite(_ key: String) {
         if favoriteKeys.contains(key) { favoriteKeys.remove(key) } else { favoriteKeys.insert(key) }
         UserDefaults.standard.set(Array(favoriteKeys), forKey: "pinshot_viewer_favs_v1")
@@ -925,6 +1160,13 @@ struct PhotoViewerWorkspaceView: View {
             dest = copied
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+        var localLat: Double? = nil
+        var localLon: Double? = nil
+        if !isPdf, let raw = try? Data(contentsOf: dest) {
+            let ex = PhotoViewerNativeEngine.readExifMetadata(from: raw)
+            localLat = ex.gpsLat
+            localLon = ex.gpsLon
+        }
         let item = PhotoViewerAlbumItem(
             id: "file_\(UUID().uuidString.prefix(8))",
             sourceKey: dest.path,
@@ -934,8 +1176,13 @@ struct PhotoViewerWorkspaceView: View {
             sizeBytes: size,
             modifiedSec: Int64(Date().timeIntervalSince1970),
             isPdf: isPdf,
-            isPhotosAsset: false
+            isPhotosAsset: false,
+            gpsLat: localLat,
+            gpsLon: localLon
         )
+        if !albumItems.contains(where: { $0.sourceKey == item.sourceKey }) {
+            albumItems.insert(item, at: 0)
+        }
         openItem(item)
     }
 
@@ -972,6 +1219,12 @@ struct PhotoViewerWorkspaceView: View {
                 activeExif = exif
                 animSeq = seq
                 activeHistogram = hist
+                if let lat = exif.gpsLat, let lon = exif.gpsLon,
+                   let idx = albumItems.firstIndex(where: { $0.sourceKey == item.sourceKey }),
+                   albumItems[idx].gpsLat == nil {
+                    albumItems[idx].gpsLat = lat
+                    albumItems[idx].gpsLon = lon
+                }
                 loading = false
             } else {
                 loading = false
@@ -1519,37 +1772,557 @@ private struct IosBatchToolkitSheet: View {
     }
 }
 
-private struct IosMultiUpPrintSheet: View {
-    let image: UIImage?
-    let onClose: () -> Void
-    @State private var perPage: Int = 1
+// MARK: - Mobile Offline Vision AI Studio (2x/4x Super-Res, Hair Matting, Exemplar Eraser, Old-Photo Restore)
+
+private struct IosVisionAiStudioSheet: View {
+    private enum VisionStudioMode: Int, CaseIterable {
+        case superRes = 0
+        case hairMatting = 1
+        case smartEraser = 2
+        case oldPhotoRestore = 3
+
+        var label: String {
+            switch self {
+            case .superRes: return "超清放大"
+            case .hairMatting: return "发丝抠图"
+            case .smartEraser: return "智能消除"
+            case .oldPhotoRestore: return "老照修复"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let sourceImage: UIImage
+    let onApply: (UIImage, String) -> Void
+    let onSaveToPhotos: (UIImage, String) -> Void
+
+    @State private var mode: VisionStudioMode = .superRes
+    @State private var previewImage: UIImage
+    @State private var showOriginalCompare: Bool = false
+    @State private var processing: Bool = false
+
+    @State private var srScale: Int = 2
+    @State private var srDetailStrength: Double = 0.65
+
+    @State private var mattingBackdrop: CutoutBackdropPreset = .idBlue
+    @State private var mattingIdPreset: IdPhotoPreset? = nil
+
+    @State private var dragStart: CGPoint? = nil
+    @State private var dragEnd: CGPoint? = nil
+
+    @State private var repairScratches: Bool = true
+    @State private var smartColorize: Bool = true
+    @State private var warmth: Double = 0.16
+
+    init(
+        sourceImage: UIImage,
+        onApply: @escaping (UIImage, String) -> Void,
+        onSaveToPhotos: @escaping (UIImage, String) -> Void
+    ) {
+        self.sourceImage = sourceImage
+        self.onApply = onApply
+        self.onSaveToPhotos = onSaveToPhotos
+        self._previewImage = State(initialValue: sourceImage)
+    }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 14) {
-                Text("支持单页高清大图打印，或一页 2 / 4 / 9 张拼版打印电子发票与证件照。")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.textMuted)
-                Picker("每页张数", selection: $perPage) {
-                    Text("每页 1 张").tag(1)
-                    Text("每页 2 张(发票)").tag(2)
-                    Text("每页 4 张(2×2)").tag(4)
-                    Text("每页 9 张(3×3)").tag(9)
+            VStack(spacing: 10) {
+                Picker("功能模式", selection: $mode) {
+                    ForEach(VisionStudioMode.allCases, id: \.rawValue) { m in
+                        Text(m.label).tag(m)
+                    }
                 }
                 .pickerStyle(.segmented)
-                Button("调用系统 AirPrint 打印") {
-                    guard let img = image else { return }
-                    let list = perPage == 1 ? [img] : Array(repeating: img, count: perPage)
-                    PhotoViewerNativeEngine.printImagesMultiUp(images: list, perPage: perPage)
-                    onClose()
+                .padding(.horizontal, 12)
+                .onChange(of: mode) { _ in
+                    previewImage = sourceImage
+                    if mode != .smartEraser {
+                        runActiveAlgorithm()
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                Spacer()
+
+                previewCanvas
+
+                controlsSection
+
+                HStack(spacing: 8) {
+                    Button(showOriginalCompare ? "显示修复后" : "对比原图") {
+                        showOriginalCompare.toggle()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("应用画布") {
+                        onApply(previewImage, "已完成\(mode.label)（\(Int(previewImage.size.width))×\(Int(previewImage.size.height))）")
+                    }
+                    .disabled(processing)
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity)
+
+                    Button("保存相册") {
+                        onSaveToPhotos(previewImage, "已完成\(mode.label)")
+                    }
+                    .disabled(processing)
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
             }
-            .padding()
+            .padding(.top, 8)
             .background(StudioTheme.canvas)
-            .navigationTitle("照片与电子发票排版打印")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消", action: onClose) } }
+            .navigationTitle("离线视觉精修工坊")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                runActiveAlgorithm()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var previewCanvas: some View {
+        GeometryReader { geo in
+            ZStack {
+                StudioTheme.stage
+
+                Image(uiImage: showOriginalCompare ? sourceImage : previewImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+
+                if mode == .smartEraser, let s = dragStart, let e = dragEnd {
+                    let r = CGRect(x: min(s.x, e.x), y: min(s.y, e.y), width: abs(e.x - s.x), height: abs(e.y - s.y))
+                    Rectangle()
+                        .fill(Color.red.opacity(0.26))
+                        .border(Color.red, width: 2)
+                        .frame(width: r.width, height: r.height)
+                        .position(x: r.midX, y: r.midY)
+                }
+
+                if processing {
+                    ProgressView("正在端侧离线精修…")
+                        .padding(12)
+                        .background(Color.black.opacity(0.76))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                VStack {
+                    HStack {
+                        Text(showOriginalCompare ? "原图预览" : "\(Int(previewImage.size.width))×\(Int(previewImage.size.height)) px")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.66))
+                            .clipShape(Capsule())
+                        Spacer()
+                    }
+                    .padding(8)
+                    Spacer()
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 4)
+                    .onChanged { val in
+                        guard mode == .smartEraser else { return }
+                        dragStart = val.startLocation
+                        dragEnd = val.location
+                    }
+                    .onEnded { val in
+                        guard mode == .smartEraser else { return }
+                        let s = val.startLocation
+                        let e = val.location
+                        dragStart = nil
+                        dragEnd = nil
+                        let norm = CGRect(
+                            x: min(s.x, e.x) / max(1, geo.size.width),
+                            y: min(s.y, e.y) / max(1, geo.size.height),
+                            width: abs(e.x - s.x) / max(1, geo.size.width),
+                            height: abs(e.y - s.y) / max(1, geo.size.height)
+                        )
+                        runPatchSmartEraser(normRect: norm)
+                    }
+            )
+        }
+        .frame(maxHeight: 320)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal, 12)
+    }
+
+    @ViewBuilder
+    private var controlsSection: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                switch mode {
+                case .superRes:
+                    Text("保边超清细节恢复放大")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    Picker("放大倍率", selection: $srScale) {
+                        Text("2× 超清细节放大").tag(2)
+                        Text("4× 极致像素重建").tag(4)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: srScale) { _ in runActiveAlgorithm() }
+
+                    Text("纹理锐度恢复：\(Int((srDetailStrength * 100).rounded()))%")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Slider(value: $srDetailStrength, in: 0.10...1.0, step: 0.05) { editing in
+                        if !editing { runActiveAlgorithm() }
+                    }
+
+                case .hairMatting:
+                    Text("主体与发丝级精细抠图换底")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(CutoutBackdropPreset.allCases, id: \.self) { bg in
+                                Button(bg.label) {
+                                    mattingBackdrop = bg
+                                    runActiveAlgorithm()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(mattingBackdrop == bg ? StudioTheme.brandPrimary : .gray)
+                            }
+                        }
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Button("保持原比例") {
+                                mattingIdPreset = nil
+                                runActiveAlgorithm()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(mattingIdPreset == nil ? StudioTheme.brandPrimary : .gray)
+
+                            ForEach(IdPhotoPreset.allCases, id: \.self) { p in
+                                Button(p.label) {
+                                    mattingIdPreset = p
+                                    runActiveAlgorithm()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(mattingIdPreset == p ? StudioTheme.brandPrimary : .gray)
+                            }
+                        }
+                    }
+
+                case .smartEraser:
+                    Text("样本块纹理匹配智能消除")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    Text("在上方画面中拖动框选路人、杂物或日期水印，算法将自动搜索周边真实纹理块由外向内无缝修补。")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.textMuted)
+                    Button("还原至原始画面") {
+                        previewImage = sourceImage
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                case .oldPhotoRestore:
+                    Text("老照片去折痕划痕与智能自然上色")
+                        .font(.caption.bold())
+                        .foregroundStyle(StudioTheme.brandText)
+                    Toggle("自动修补白裂折痕与暗色划痕", isOn: $repairScratches)
+                        .font(.caption)
+                        .onChange(of: repairScratches) { _ in runActiveAlgorithm() }
+                    Toggle("黑白/褪色老照片智能自然上色", isOn: $smartColorize)
+                        .font(.caption)
+                        .onChange(of: smartColorize) { _ in runActiveAlgorithm() }
+                    if smartColorize {
+                        Text("怀旧暖调平衡：\(Int((warmth * 100).rounded()))")
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+                        Slider(value: $warmth, in: -0.40...0.60, step: 0.05) { editing in
+                            if !editing { runActiveAlgorithm() }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .background(StudioTheme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 12)
+        }
+    }
+
+    private func runPatchSmartEraser(normRect: CGRect) {
+        processing = true
+        let cur = previewImage
+        Task.detached(priority: .userInitiated) {
+            let healed = PhotoViewerNativeEngine.applyMagicEraser(image: cur, normRect: normRect)
+            await MainActor.run {
+                previewImage = healed
+                showOriginalCompare = false
+                processing = false
+            }
+        }
+    }
+
+    private func runActiveAlgorithm() {
+        guard mode != .smartEraser else { return }
+        processing = true
+        let src = sourceImage
+        let curMode = mode
+        let scale = srScale
+        let detail = srDetailStrength
+        let bg = mattingBackdrop
+        let idP = mattingIdPreset
+        let fixScratch = repairScratches
+        let doColor = smartColorize
+        let warm = warmth
+
+        Task.detached(priority: .userInitiated) {
+            let out: UIImage
+            switch curMode {
+            case .superRes:
+                out = PhotoViewerNativeEngine.applySuperResolution(image: src, scaleFactor: scale, detailStrength: detail)
+            case .hairMatting:
+                out = PhotoViewerNativeEngine.applyVisionGuidedHairCutout(image: src, backdrop: bg, idPreset: idP)
+            case .oldPhotoRestore:
+                out = PhotoViewerNativeEngine.restoreAndColorizeOldPhoto(image: src, repairScratches: fixScratch, colorize: doColor, warmth: warm)
+            case .smartEraser:
+                out = src
+            }
+            await MainActor.run {
+                previewImage = out
+                showOriginalCompare = false
+                processing = false
+            }
+        }
+    }
+}
+
+// MARK: - 300 DPI Multi-Size Photo Print A4 Layout & AirPrint Sheet
+
+private struct IosMultiUpPrintSheet: View {
+    @EnvironmentObject private var studio: StudioStore
+
+    let image: UIImage?
+    let onSharePdfURL: (URL) -> Void
+    let onNotify: (String) -> Void
+    let onClose: () -> Void
+
+    @State private var preset: PhotoPrintLayoutPreset = .oneInch
+    @State private var copiesCount: Int = 8
+    @State private var includeCropMarks: Bool = true
+    @State private var working: Bool = false
+
+    private var currentLayout: A4PrintSheetLayout {
+        PhotoViewerAlgorithms.computeA4PrintLayout300Dpi(
+            preset: preset,
+            copiesCount: copiesCount,
+            includeCropMarks: includeCropMarks
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("选择 300 DPI 标准相片 / 证件照 A4 拼版规格")
+                            .font(.caption.bold())
+                            .foregroundStyle(StudioTheme.brandText)
+
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                            ForEach(PhotoPrintLayoutPreset.allCases, id: \.rawValue) { p in
+                                let active = preset == p
+                                Button {
+                                    preset = p
+                                    copiesCount = p.maxSlotsPerPage
+                                } label: {
+                                    Text(p.label)
+                                        .font(.caption.weight(active ? .bold : .medium))
+                                        .foregroundStyle(active ? .white : StudioTheme.textPrimary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 8)
+                                        .background(active ? StudioTheme.brandPrimary : StudioTheme.elevated)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                                }
+                            }
+                        }
+
+                        Text(preset.physicalSpecLabel)
+                            .font(.caption2)
+                            .foregroundStyle(StudioTheme.textMuted)
+
+                        if preset.maxSlotsPerPage > 1 {
+                            Stepper("本页排版张数：\(min(copiesCount, preset.maxSlotsPerPage)) 张", value: $copiesCount, in: 1...preset.maxSlotsPerPage)
+                                .font(.caption)
+                        }
+
+                        if preset != .fullA4 {
+                            Toggle("附带毫米级标准十字裁切角线", isOn: $includeCropMarks)
+                                .font(.caption)
+                        }
+                    }
+                    .padding(12)
+                    .background(StudioTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    a4LayoutVisualPreview
+
+                    VStack(spacing: 8) {
+                        Button {
+                            triggerSystemAirPrint()
+                        } label: {
+                            Label("直接调用无线打印 (AirPrint)", systemImage: "printer.fill")
+                                .font(.callout.bold())
+                                .frame(maxWidth: .infinity)
+                        }
+                        .disabled(image == nil || working)
+                        .buttonStyle(.borderedProminent)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                export300DpiPdf()
+                            } label: {
+                                Label("导出 300 DPI PDF", systemImage: "doc.richtext")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(image == nil || working)
+                            .buttonStyle(.bordered)
+
+                            Button {
+                                save300DpiSheetToPhotos()
+                            } label: {
+                                Label("存冲印大图到相册", systemImage: "photo.badge.arrow.down")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .disabled(image == nil || working)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                .padding(14)
+            }
+            .background(StudioTheme.canvas)
+            .navigationTitle("300 DPI 多规格相片排版打印")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onClose)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var a4LayoutVisualPreview: some View {
+        let layout = currentLayout
+        return VStack(spacing: 6) {
+            Text("A4 纸张（210×297 mm · 2480×3508 px）实时排版预览")
+                .font(.caption2)
+                .foregroundStyle(StudioTheme.textMuted)
+
+            Canvas { ctx, size in
+                let pageAspect = CGFloat(A4PrintSheetLayout.a4WidthPt / A4PrintSheetLayout.a4HeightPt)
+                let h = size.height
+                let w = h * pageAspect
+                let ox = (size.width - w) * 0.5
+                let sheetRect = CGRect(x: ox, y: 0, width: w, height: h)
+                ctx.fill(Path(sheetRect), with: .color(.white))
+
+                let scaleX = w / CGFloat(A4PrintSheetLayout.a4WidthPt)
+                let scaleY = h / CGFloat(A4PrintSheetLayout.a4HeightPt)
+
+                for slot in layout.slots {
+                    let r = CGRect(
+                        x: ox + CGFloat(slot.xPt) * scaleX,
+                        y: CGFloat(slot.yPt) * scaleY,
+                        width: CGFloat(slot.widthPt) * scaleX,
+                        height: CGFloat(slot.heightPt) * scaleY
+                    )
+                    ctx.fill(Path(r), with: .color(Color(red: 0.22, green: 0.48, blue: 0.88).opacity(0.24)))
+                    ctx.stroke(Path(r), with: .color(Color(red: 0.15, green: 0.38, blue: 0.82)), lineWidth: 1)
+                }
+
+                for mk in layout.cropMarks {
+                    var p = Path()
+                    p.move(to: CGPoint(x: ox + CGFloat(mk.x1Pt) * scaleX, y: CGFloat(mk.y1Pt) * scaleY))
+                    p.addLine(to: CGPoint(x: ox + CGFloat(mk.x2Pt) * scaleX, y: CGFloat(mk.y2Pt) * scaleY))
+                    ctx.stroke(p, with: .color(.gray), lineWidth: 0.7)
+                }
+            }
+            .frame(height: 230)
+            .padding(.vertical, 8)
+            .background(StudioTheme.stage)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func triggerSystemAirPrint() {
+        guard let img = image else { return }
+        let p = preset
+        let cnt = min(copiesCount, p.maxSlotsPerPage)
+        let marks = includeCropMarks
+        let pdfData = PhotoViewerNativeEngine.composeA4PrintSheet300DpiPdf(
+            images: [img],
+            preset: p,
+            copiesCount: cnt,
+            includeCropMarks: marks
+        )
+        PhotoViewerNativeEngine.presentAirPrintPdfData(pdfData, jobName: "瞬贴_\(p.label)_A4排版")
+        onClose()
+    }
+
+    private func export300DpiPdf() {
+        guard let img = image else { return }
+        working = true
+        let p = preset
+        let cnt = min(copiesCount, p.maxSlotsPerPage)
+        let marks = includeCropMarks
+        Task {
+            let pdfData = await Task.detached(priority: .userInitiated) {
+                PhotoViewerNativeEngine.composeA4PrintSheet300DpiPdf(
+                    images: [img],
+                    preset: p,
+                    copiesCount: cnt,
+                    includeCropMarks: marks
+                )
+            }.value
+            let fname = "PinShot_Print_\(p.rawValue)_\(Int(Date().timeIntervalSince1970)).pdf"
+            let url = studio.writeExportFile(pdfData, fileName: fname)
+            working = false
+            onNotify("已生成 300 DPI A4 排版 PDF：\(fname)")
+            onSharePdfURL(url)
+        }
+    }
+
+    private func save300DpiSheetToPhotos() {
+        guard let img = image else { return }
+        working = true
+        let p = preset
+        let cnt = min(copiesCount, p.maxSlotsPerPage)
+        let marks = includeCropMarks
+        Task {
+            let sheetImg = await Task.detached(priority: .userInitiated) {
+                PhotoViewerNativeEngine.composeA4PrintSheet300DpiImage(
+                    images: [img],
+                    preset: p,
+                    copiesCount: cnt,
+                    includeCropMarks: marks
+                )
+            }.value
+            let res = await StudioImageEngine.saveImageToPhotos(sheetImg)
+            working = false
+            onNotify((try? res.get()) != nil ? "300 DPI A4 排版大图（2480×3508）已保存至相册" : "保存相册失败")
+            onClose()
         }
     }
 }

@@ -124,6 +124,9 @@
   let busyAction = $state('');
   let sharpenPct = $state(35);
   let featherPx = $state(2.0);
+  let oldRemoveScratches = $state(true);
+  let oldColorize = $state(true);
+  let oldWarmth = $state(25);
   let errorNotice = $state('');
   let downloadProgress = $state<Record<string, VisionPackDownloadProgress>>({});
   let lastSummary = $state<{
@@ -330,6 +333,69 @@
         elapsedMs: res.elapsedMs,
       });
       onNotify(`发丝级智能抠图已完成（${res.modeLabel}）`);
+    } catch (err) {
+      errorNotice = err instanceof Error ? err.message : String(err);
+    } finally {
+      busyAction = '';
+    }
+  }
+
+  async function runOldPhotoRestore(onlyScratches = false): Promise<void> {
+    if (busyAction) return;
+    errorNotice = '';
+    if (!isTauriRuntime()) {
+      onNotify('请在桌面客户端中使用离线老照片修复与智能上色功能');
+      return;
+    }
+    const removeScratches = onlyScratches ? true : oldRemoveScratches;
+    const colorize = onlyScratches ? false : oldColorize;
+    if (!removeScratches && !colorize) {
+      errorNotice = '请至少勾选「修复折痕与划痕」或「黑白老照片自然上色」中的一项';
+      return;
+    }
+    const actionLabel = onlyScratches
+      ? '老照片折痕划痕修复'
+      : colorize && removeScratches
+        ? '老照片修复与智能上色'
+        : '黑白老照片智能上色';
+    busyAction = actionLabel;
+    try {
+      const src = await getCurrentRgba();
+      if (!src || src.width <= 0 || src.height <= 0) {
+        errorNotice = '请先打开一张老照片后再执行修复上色';
+        return;
+      }
+      const body = packBinaryCommandPayload(
+        {
+          pixelFormat: 'rgba',
+          width: src.width,
+          height: src.height,
+          removeScratches,
+          colorize,
+          warmth: oldWarmth / 100,
+        },
+        src.rgba
+      );
+      const res = await invoke<PhotoAiProcessResult>('photo_ai_restore_old_photo', body);
+      lastSummary = {
+        actionLabel,
+        beforeW: src.width,
+        beforeH: src.height,
+        afterW: res.width,
+        afterH: res.height,
+        modeLabel: res.modeLabel,
+        elapsedMs: res.elapsedMs,
+      };
+      onApplyResult({
+        frameId: res.frameId,
+        pngDataUrl: res.pngDataUrl,
+        width: res.width,
+        height: res.height,
+        usedAiPack: res.usedAiPack,
+        actionLabel,
+        elapsedMs: res.elapsedMs,
+      });
+      onNotify(`${actionLabel}已完成（${res.modeLabel}）`);
     } catch (err) {
       errorNotice = err instanceof Error ? err.message : String(err);
     } finally {
@@ -578,6 +644,87 @@
           复杂背景无痕消除笔
         </button>
       {/if}
+    </div>
+
+    <!-- Section 2.5: Old-Photo Crease/Scratch Restoration & Perceptual Colorization -->
+    <div class="ai-card">
+      <div class="ai-sec-head">
+        <span class="ai-sec-title">
+          <Icon name="camera" size={13} />
+          老照片修复与智能上色
+        </span>
+        <span class="ai-hint-tag">划痕还原</span>
+      </div>
+      <p class="ai-sec-desc">
+        自动识别并抚平纸质老照片的白折痕、细微划痕与霉点，为黑白或泛黄褪色照片还原自然肤色与景物色彩。
+      </p>
+
+      <label class="ai-check-line">
+        <input
+          type="checkbox"
+          bind:checked={oldRemoveScratches}
+          aria-label="启用老照片折痕与划痕自动修补"
+        />
+        <span>自动修补白折痕、黑划痕与尘点</span>
+      </label>
+
+      <label class="ai-check-line">
+        <input
+          type="checkbox"
+          bind:checked={oldColorize}
+          aria-label="启用黑白老照片自然上色"
+        />
+        <span>黑白 / 褪色老照片自然还原上色</span>
+      </label>
+
+      {#if oldColorize}
+        <label class="ai-slider-row">
+          <span class="ai-slider-meta">
+            <span>怀旧冷暖色调</span>
+            <span class="mono">{oldWarmth > 0 ? `+${oldWarmth}` : oldWarmth}</span>
+          </span>
+          <input
+            type="range"
+            min="-60"
+            max="80"
+            step="5"
+            bind:value={oldWarmth}
+            aria-label="调节老照片上色后的冷暖氛围"
+          />
+        </label>
+      {/if}
+
+      <div class="ai-btn-grid">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={Boolean(busyAction)}
+          aria-label="一键修复老照片划痕并自然上色"
+          onclick={() => void runOldPhotoRestore(false)}
+        >
+          {#if busyAction === '老照片修复与智能上色' || busyAction === '黑白老照片智能上色'}
+            <Icon name="loader" size={13} />
+          {:else}
+            <Icon name="sparkles" size={13} />
+          {/if}
+          一键修复上色
+        </button>
+
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          disabled={Boolean(busyAction)}
+          aria-label="仅修复老照片折痕与划痕不改变原有色彩"
+          onclick={() => void runOldPhotoRestore(true)}
+        >
+          {#if busyAction === '老照片折痕划痕修复'}
+            <Icon name="loader" size={13} />
+          {:else}
+            <Icon name="refresh" size={13} />
+          {/if}
+          仅去折痕划痕
+        </button>
+      </div>
     </div>
 
     <!-- Section 3: On-Demand Local Enhancement Packs Manager -->
@@ -845,6 +992,15 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+  }
+
+  .ai-check-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--text-primary);
+    cursor: pointer;
   }
 
   .ai-slider-meta {

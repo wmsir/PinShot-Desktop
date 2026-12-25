@@ -53,16 +53,16 @@ enum DocScannerNativeEngine {
     private static let convertedFilesKey = "pinshot_doc_converter_files_v1"
     private static let docCloudSourcesKey = "pinshot_doc_cloud_sources_v1"
     private static let maxWebDavXmlBytes = 8 * 1024 * 1024
-    private static let maxCloudDownloadBytes = 80 * 1024 * 1024
+    static let maxCloudDownloadBytes = 80 * 1024 * 1024
 
-    private static let cloudSession: URLSession = {
+    static let cloudSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 90
         return URLSession(configuration: cfg, delegate: DocCloudSameOriginRedirectDelegate(), delegateQueue: nil)
     }()
 
-    private static let cdnSession: URLSession = {
+    static let cdnSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 120
@@ -253,10 +253,13 @@ enum DocScannerNativeEngine {
                     return a.left < b.left
                 }
 
-                let rawText = boxes.map(\.text).joined(separator: "\n")
-                let reconstructed = DocScannerAlgorithms.reconstructParagraphs(lines: boxes)
+                let twoCol = DocScannerAlgorithms.detectTwoColumnLayout(lines: boxes)
+                let readingBoxes = twoCol.isTwoColumn ? twoCol.orderedLines : boxes
+                let rawText = readingBoxes.map(\.text).joined(separator: "\n")
+                let reconstructed = DocScannerAlgorithms.reconstructParagraphs(lines: readingBoxes)
                 let formatted = DocScannerAlgorithms.cleanAndFormatOcrText(reconstructed)
                 let table = DocScannerAlgorithms.reconstructTableFromBoxes(lines: boxes)
+                let formulas = MathChemFormulaRecognizer.extractFormulasFromOcrBoxes(boxes)
                 let fields = DocScannerAlgorithms.extractStructuredFields(text: rawText + "\n" + formatted)
                 let chars = formatted.filter { !$0.isWhitespace && !$0.isNewline }.count
 
@@ -266,7 +269,9 @@ enum DocScannerNativeEngine {
                     lines: boxes,
                     table: table,
                     extractedFields: fields,
-                    charCount: chars
+                    charCount: chars,
+                    formulas: formulas,
+                    isTwoColumnLayout: twoCol.isTwoColumn
                 ))
             } catch {
                 return .failure(makeError(102, "离线文字识别失败：\(error.localizedDescription)"))
@@ -284,6 +289,8 @@ enum DocScannerNativeEngine {
         var mergedTable: RecognizedTable? = nil
         var allFields: [StructuredDocField] = []
         var seenFieldKeys = Set<String>()
+        var allFormulas: [RecognizedFormula] = []
+        var anyTwoCol = false
 
         for (idx, img) in images.enumerated() {
             let res = await recognizeStructuredOcr(image: img)
@@ -291,6 +298,8 @@ enum DocScannerNativeEngine {
             case .failure(let err):
                 return .failure(err)
             case .success(let pageRes):
+                if pageRes.isTwoColumnLayout { anyTwoCol = true }
+                allFormulas.append(contentsOf: pageRes.formulas)
                 if !pageRes.rawText.isEmpty {
                     rawParts.append(pageRes.rawText)
                 }
@@ -311,7 +320,15 @@ enum DocScannerNativeEngine {
                 if let pageTable = pageRes.table {
                     if let existing = mergedTable {
                         if existing.columnCount == pageTable.columnCount {
-                            mergedTable = RecognizedTable(rows: existing.rows + pageTable.rows, columnCount: existing.columnCount)
+                            let rowOff = existing.rows.count
+                            let shiftedSpans = pageTable.mergedSpans.map {
+                                TableMergedSpan(startRow: $0.startRow + rowOff, startCol: $0.startCol, rowSpan: $0.rowSpan, colSpan: $0.colSpan)
+                            }
+                            mergedTable = RecognizedTable(
+                                rows: existing.rows + pageTable.rows,
+                                columnCount: existing.columnCount,
+                                mergedSpans: existing.mergedSpans + shiftedSpans
+                            )
                         } else if pageTable.rows.count * pageTable.columnCount > existing.rows.count * existing.columnCount {
                             mergedTable = pageTable
                         }
@@ -342,7 +359,9 @@ enum DocScannerNativeEngine {
             lines: allLines,
             table: mergedTable,
             extractedFields: allFields,
-            charCount: charCount
+            charCount: charCount,
+            formulas: allFormulas,
+            isTwoColumnLayout: anyTwoCol
         ))
     }
 
@@ -544,13 +563,17 @@ enum DocScannerNativeEngine {
         let combinedRaw = rawParts.joined(separator: "\n\n")
         let combinedFmt = fmtParts.joined(separator: "\n\n")
         let charCount = combinedFmt.filter { !$0.isWhitespace && !$0.isNewline }.count
+        let allFormulas = MathChemFormulaRecognizer.extractFormulasFromOcrBoxes(allLines)
+        let twoCol = pages.count == 1 ? DocScannerAlgorithms.detectTwoColumnLayout(lines: allLines).isTwoColumn : false
         let structured = OcrStructuredResult(
             rawText: combinedRaw,
             formattedText: combinedFmt,
             lines: allLines,
             table: allTables.first,
             extractedFields: allFields,
-            charCount: charCount
+            charCount: charCount,
+            formulas: allFormulas,
+            isTwoColumnLayout: twoCol
         )
 
         let paragraphs = combinedFmt
@@ -578,7 +601,9 @@ enum DocScannerNativeEngine {
             paragraphs: paragraphs,
             tables: allTables,
             embeddedPageJpegs: embedded,
-            includeImages: includeImages
+            includeImages: includeImages,
+            formulas: allFormulas,
+            columnCount: twoCol ? 2 : 1
         )
         return .success((docxData, structured, allTables.count))
     }
@@ -635,13 +660,17 @@ enum DocScannerNativeEngine {
             }
         }
 
+        let detectedFormulas = MathChemFormulaRecognizer.extractFormulasFromOcrBoxes(allLines)
+        let twoColPdf = pages.count == 1 ? DocScannerAlgorithms.detectTwoColumnLayout(lines: allLines).isTwoColumn : false
         var structured = OcrStructuredResult(
             rawText: rawParts.joined(separator: "\n\n"),
             formattedText: fmtParts.joined(separator: "\n\n"),
             lines: allLines,
             table: allTables.first,
             extractedFields: allFields,
-            charCount: fmtParts.joined(separator: "\n\n").filter { !$0.isWhitespace && !$0.isNewline }.count
+            charCount: fmtParts.joined(separator: "\n\n").filter { !$0.isWhitespace && !$0.isNewline }.count,
+            formulas: detectedFormulas,
+            isTwoColumnLayout: twoColPdf
         )
 
         // If OCR returned empty on a vector PDF, fallback to embedded PDF text
@@ -651,13 +680,18 @@ enum DocScannerNativeEngine {
             if accessed { url.stopAccessingSecurityScopedResource() }
             let cleaned = DocScannerAlgorithms.cleanAndFormatOcrText(fallbackText)
             if !cleaned.isEmpty {
+                let inlineFormulas = cleaned.components(separatedBy: .newlines)
+                    .filter { MathChemFormulaRecognizer.looksLikeFormulaOrEquation($0) }
+                    .map { MathChemFormulaRecognizer.recognizeFormula(from: $0) }
                 structured = OcrStructuredResult(
                     rawText: fallbackText,
                     formattedText: cleaned,
                     lines: [],
                     table: structured.table,
                     extractedFields: DocScannerAlgorithms.extractStructuredFields(text: cleaned),
-                    charCount: cleaned.filter { !$0.isWhitespace && !$0.isNewline }.count
+                    charCount: cleaned.filter { !$0.isWhitespace && !$0.isNewline }.count,
+                    formulas: inlineFormulas,
+                    isTwoColumnLayout: false
                 )
             }
         }
@@ -685,7 +719,9 @@ enum DocScannerNativeEngine {
             paragraphs: paragraphs,
             tables: allTables,
             embeddedPageJpegs: embedded,
-            includeImages: embedOriginalImages
+            includeImages: embedOriginalImages,
+            formulas: structured.formulas,
+            columnCount: structured.isTwoColumnLayout ? 2 : 1
         )
         return .success((docxData, structured))
     }
@@ -1079,6 +1115,7 @@ enum DocScannerNativeEngine {
 
     static func deleteDocCloudSource(id: String) {
         KeychainSecretStore.removeSecret(forKey: "doc_cloud_sec_\(id)")
+        removeOAuthTokenBundle(sourceId: id)
         let remaining = loadDocCloudSources().filter { $0.id != id }
         saveDocCloudSources(remaining)
     }
@@ -1103,28 +1140,32 @@ enum DocScannerNativeEngine {
         remoteFolderId: String = ""
     ) async -> Result<[CloudDriveDocItem], Error> {
         let normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
+        let activeSource = await ensureFreshCloudSourceToken(source)
 
-        switch source.kind {
+        switch activeSource.kind {
         case .localFiles:
-            return listLocalDocumentsDirectory(source: source, remoteDir: normDir)
+            return listLocalDocumentsDirectory(source: activeSource, remoteDir: normDir)
 
         case .aliyunDrive:
-            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
-                return await listWebDavDirectory(source: source, normDir: normDir)
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: activeSource.endpoint) {
+                return await listWebDavDirectory(source: activeSource, normDir: normDir)
             }
-            return await listAliyunDriveDirectory(source: source, normDir: normDir, hintFolderId: remoteFolderId)
+            return await listAliyunDriveDirectory(source: activeSource, normDir: normDir, hintFolderId: remoteFolderId)
 
         case .baiduNetdisk:
-            return await listBaiduNetdiskDirectory(source: source, normDir: normDir)
+            return await listBaiduNetdiskDirectory(source: activeSource, normDir: normDir)
+
+        case .oneDrive:
+            return await listOneDriveDirectory(source: activeSource, normDir: normDir)
 
         case .webDav, .cloudAlist, .quarkDrive:
-            return await listWebDavDirectory(source: source, normDir: normDir)
+            return await listWebDavDirectory(source: activeSource, normDir: normDir)
 
         case .smb:
             return .failure(makeError(140, "局域网 SMB 共享请点击下方「从系统文件打开」挂载访问，或在 NAS 中开启 WebDAV 服务以支持直连浏览与上传"))
 
         case .emby, .jellyfin:
-            return .failure(makeError(140, "当前选中的是影音媒体库，文档库请切换阿里云盘、百度网盘、夸克网盘或 WebDAV 源"))
+            return .failure(makeError(140, "当前选中的是影音媒体库，文档库请切换阿里云盘、百度网盘、OneDrive、夸克网盘或 WebDAV 源"))
         }
     }
 
@@ -1139,8 +1180,9 @@ enum DocScannerNativeEngine {
         let safeName = sanitizeFileName(fileName, fallbackExt: "bin")
         let normDir = DocScannerAlgorithms.normalizeRemoteDir(remoteDir)
         let remotePath = normDir == "/" ? "/\(safeName)" : "\(normDir)/\(safeName)"
+        let activeSource = await ensureFreshCloudSourceToken(source)
 
-        switch source.kind {
+        switch activeSource.kind {
         case .localFiles:
             guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 return .failure(makeError(150, "无法访问本机文档目录"))
@@ -1156,11 +1198,11 @@ enum DocScannerNativeEngine {
             }
 
         case .aliyunDrive:
-            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
-                return await uploadWebDavFile(source: source, remotePath: remotePath, data: data, mimeType: mimeType)
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: activeSource.endpoint) {
+                return await uploadWebDavFile(source: activeSource, remotePath: remotePath, data: data, mimeType: mimeType)
             }
             return await uploadAliyunDriveFile(
-                source: source,
+                source: activeSource,
                 normDir: normDir,
                 fileName: safeName,
                 data: data,
@@ -1169,20 +1211,28 @@ enum DocScannerNativeEngine {
 
         case .baiduNetdisk:
             return await uploadBaiduNetdiskFile(
-                source: source,
+                source: activeSource,
                 remotePath: remotePath,
                 fileName: safeName,
                 data: data
             )
 
+        case .oneDrive:
+            return await uploadOneDriveFile(
+                source: activeSource,
+                remotePath: remotePath,
+                data: data,
+                mimeType: mimeType
+            )
+
         case .webDav, .cloudAlist, .quarkDrive:
-            return await uploadWebDavFile(source: source, remotePath: remotePath, data: data, mimeType: mimeType)
+            return await uploadWebDavFile(source: activeSource, remotePath: remotePath, data: data, mimeType: mimeType)
 
         case .smb:
             return .failure(makeError(152, "SMB 局域网共享请使用「系统分享」存入系统「文件」中的共享目录，或配置 NAS WebDAV 源一键直传"))
 
         case .emby, .jellyfin:
-            return .failure(makeError(152, "当前媒体源不支持文档上传，请选择阿里云盘、百度网盘、夸克网盘或 WebDAV 源"))
+            return .failure(makeError(152, "当前媒体源不支持文档上传，请选择阿里云盘、百度网盘、OneDrive、夸克网盘或 WebDAV 源"))
         }
     }
 
@@ -1198,8 +1248,9 @@ enum DocScannerNativeEngine {
         let dir = studio.exportsDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent("cloud_\(Int(Date().timeIntervalSince1970))_\(safeName)")
+        let activeSource = await ensureFreshCloudSourceToken(source)
 
-        switch source.kind {
+        switch activeSource.kind {
         case .localFiles:
             guard let baseDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
                 return .failure(makeError(161, "无法访问本机文档目录"))
@@ -1215,16 +1266,19 @@ enum DocScannerNativeEngine {
             }
 
         case .aliyunDrive:
-            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: source.endpoint) {
-                return await downloadWebDavFile(source: source, item: item, dest: dest)
+            if CloudDriveOpenApiCodec.isAliyunWebDavBridge(endpoint: activeSource.endpoint) {
+                return await downloadWebDavFile(source: activeSource, item: item, dest: dest)
             }
-            return await downloadAliyunDriveFile(source: source, item: item, dest: dest)
+            return await downloadAliyunDriveFile(source: activeSource, item: item, dest: dest)
 
         case .baiduNetdisk:
-            return await downloadBaiduNetdiskFile(source: source, item: item, dest: dest)
+            return await downloadBaiduNetdiskFile(source: activeSource, item: item, dest: dest)
+
+        case .oneDrive:
+            return await downloadOneDriveFile(source: activeSource, item: item, dest: dest)
 
         case .webDav, .cloudAlist, .quarkDrive:
-            return await downloadWebDavFile(source: source, item: item, dest: dest)
+            return await downloadWebDavFile(source: activeSource, item: item, dest: dest)
 
         case .smb, .emby, .jellyfin:
             return .failure(makeError(163, "当前网盘源暂不支持直接下载文档"))
@@ -1972,7 +2026,7 @@ enum DocScannerNativeEngine {
 
     // MARK: - Private Helpers
 
-    private static func makeError(_ code: Int, _ message: String) -> NSError {
+    static func makeError(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "PinShotDocScanner", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
@@ -2060,7 +2114,7 @@ enum DocScannerNativeEngine {
         }
     }
 
-    private static func sanitizeFileName(_ raw: String, fallbackExt: String) -> String {
+    static func sanitizeFileName(_ raw: String, fallbackExt: String) -> String {
         let bad = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n")
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -5,8 +5,280 @@
 //! user passwords or private text are never displayed on screen.
 
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const CURSOR_TRACK_SIDECAR_VERSION: u32 = 1;
+const MAX_CURSOR_TRACK_SAMPLES: usize = 108_000;
+const MAX_AUDIO_ENVELOPE_SAMPLES: usize = 144_000;
+
+/// Global cursor trajectory sample `(t_ms, norm_x, norm_y, clicked)` persisted in `<video>.track.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CursorTrajectorySample {
+    pub t_ms: u64,
+    pub norm_x: f32,
+    pub norm_y: f32,
+    pub clicked: bool,
+}
+
+/// Sidecar `<video>.track.json` written on recording stop for Smooth Bezier Auto-Zoom,
+/// Cursor Motion Blur, and zero-dependency Audio Silence Auto-Cut envelope analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CursorTrackSidecar {
+    pub version: u32,
+    pub capture_origin_x: i32,
+    pub capture_origin_y: i32,
+    pub capture_width: u32,
+    pub capture_height: u32,
+    pub duration_ms: u64,
+    pub samples: Vec<CursorTrajectorySample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_rms_db: Vec<f32>,
+    #[serde(default)]
+    pub audio_frame_ms: u64,
+}
+
+impl Default for CursorTrackSidecar {
+    fn default() -> Self {
+        Self {
+            version: CURSOR_TRACK_SIDECAR_VERSION,
+            capture_origin_x: 0,
+            capture_origin_y: 0,
+            capture_width: 1920,
+            capture_height: 1080,
+            duration_ms: 0,
+            samples: Vec::new(),
+            audio_rms_db: Vec::new(),
+            audio_frame_ms: 25,
+        }
+    }
+}
+
+/// Returns the canonical cursor trajectory sidecar path `<video>.track.json`.
+pub fn cursor_track_sidecar_path(video_path: &Path) -> PathBuf {
+    let mut os = video_path.as_os_str().to_os_string();
+    os.push(".track.json");
+    PathBuf::from(os)
+}
+
+/// Atomically writes `<video>.track.json` next to the recorded video file.
+pub fn write_cursor_track_sidecar(
+    video_path: &Path,
+    sidecar: &CursorTrackSidecar,
+) -> Result<PathBuf, String> {
+    let target = cursor_track_sidecar_path(video_path);
+    let json = serde_json::to_string(sidecar)
+        .map_err(|e| format!("序列化光标轨迹 sidecar 失败: {e}"))?;
+    std::fs::write(&target, json).map_err(|e| format!("写入光标轨迹 sidecar 失败: {e}"))?;
+    Ok(target)
+}
+
+/// Reads `<video>.track.json` when available.
+pub fn read_cursor_track_sidecar(video_path: &Path) -> Option<CursorTrackSidecar> {
+    let path = cursor_track_sidecar_path(video_path);
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<CursorTrackSidecar>(&raw).ok()
+}
+
+/// Normalizes physical desktop cursor coordinates `(px, py)` into `[0.0..=1.0]` relative to `rect`.
+#[inline]
+pub fn normalize_cursor_to_capture_rect(
+    px: i32,
+    py: i32,
+    origin_x: i32,
+    origin_y: i32,
+    width: u32,
+    height: u32,
+) -> (f32, f32, bool) {
+    let w = width.max(16) as f32;
+    let h = height.max(16) as f32;
+    let rx = (px - origin_x) as f32 / w;
+    let ry = (py - origin_y) as f32 / h;
+    let inside = (-0.02..=1.02).contains(&rx) && (-0.02..=1.02).contains(&ry);
+    (rx.clamp(0.0, 1.0), ry.clamp(0.0, 1.0), inside)
+}
+
+/// Callback returning the current live normalized audio level `[0.0..=1.0]` during screen recording.
+pub type AudioLevelSamplerFn = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
+
+/// Background 60Hz global cursor trajectory & live audio-level observer active during screen recording.
+pub struct ActiveCursorTrajectoryRecorder {
+    stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    origin_rect: (i32, i32, u32, u32),
+    samples: Arc<Mutex<Vec<CursorTrajectorySample>>>,
+    audio_rms_db: Arc<Mutex<Vec<f32>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveCursorTrajectoryRecorder {
+    pub fn start(
+        origin_rect: (i32, i32, u32, u32),
+        target_window_id: Option<u32>,
+        audio_level_sampler: Option<AudioLevelSamplerFn>,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::with_capacity(2048)));
+        let audio_rms_db = Arc::new(Mutex::new(Vec::with_capacity(2048)));
+
+        let stop_c = Arc::clone(&stop_flag);
+        let paused_c = Arc::clone(&paused_flag);
+        let samples_c = Arc::clone(&samples);
+        let audio_c = Arc::clone(&audio_rms_db);
+
+        let handle = std::thread::Builder::new()
+            .name("pinshot-cursor-track-recorder".to_string())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut paused_accum = Duration::ZERO;
+                let mut pause_started: Option<Instant> = None;
+                let mut prev_down = crate::is_primary_mouse_button_down();
+                let mut cur_rect = (
+                    origin_rect.0,
+                    origin_rect.1,
+                    origin_rect.2.max(16),
+                    origin_rect.3.max(16),
+                );
+                let mut tick: u64 = 0;
+
+                while !stop_c.load(Ordering::Relaxed) {
+                    if paused_c.load(Ordering::Relaxed) {
+                        if pause_started.is_none() {
+                            pause_started = Some(Instant::now());
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    if let Some(ps) = pause_started.take() {
+                        paused_accum = paused_accum.saturating_add(ps.elapsed());
+                    }
+
+                    let t_ms = started
+                        .elapsed()
+                        .saturating_sub(paused_accum)
+                        .as_millis() as u64;
+                    tick = tick.saturating_add(1);
+
+                    if let Some(win_id) = target_window_id {
+                        if tick.is_multiple_of(12) {
+                            if let Some((wx, wy, ww, wh)) = crate::get_window_bounds_by_id(win_id) {
+                                cur_rect = (wx, wy, ww.max(16), wh.max(16));
+                            }
+                        }
+                    }
+
+                    if let Some((px, py)) = crate::get_cursor_position_physical() {
+                        let down = crate::is_primary_mouse_button_down();
+                        let (norm_x, norm_y, inside) = normalize_cursor_to_capture_rect(
+                            px,
+                            py,
+                            cur_rect.0,
+                            cur_rect.1,
+                            cur_rect.2,
+                            cur_rect.3,
+                        );
+                        let rising_click = down && !prev_down && inside;
+                        prev_down = down;
+
+                        if let Ok(mut guard) = samples_c.lock() {
+                            if guard.len() < MAX_CURSOR_TRACK_SAMPLES {
+                                guard.push(CursorTrajectorySample {
+                                    t_ms,
+                                    norm_x,
+                                    norm_y,
+                                    clicked: rising_click,
+                                });
+                            }
+                        }
+                    }
+
+                    // Sample audio level every ~25ms (every other 16ms tick -> ~25-32ms cadence)
+                    if let Some(ref sampler) = audio_level_sampler {
+                        if let Some(rms) = sampler() {
+                            let clamped = rms.clamp(0.0, 1.0);
+                            let db = if clamped <= 1e-5 {
+                                -90.0_f32
+                            } else {
+                                (20.0 * clamped.log10()).clamp(-90.0, 0.0)
+                            };
+                            if let Ok(mut ag) = audio_c.lock() {
+                                if ag.len() < MAX_AUDIO_ENVELOPE_SAMPLES {
+                                    ag.push(db);
+                                }
+                            }
+                        }
+                    }
+
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+            .ok();
+
+        Self {
+            stop_flag,
+            paused_flag,
+            origin_rect,
+            samples,
+            audio_rms_db,
+            handle,
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn stop_and_build(mut self, duration_ms: u64) -> CursorTrackSidecar {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let collected = self
+            .samples
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let audio_db = self
+            .audio_rms_db
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let eff_dur = duration_ms
+            .max(collected.last().map(|s| s.t_ms).unwrap_or(0))
+            .max(1);
+        let audio_frame_ms = if !audio_db.is_empty() {
+            (eff_dur / (audio_db.len() as u64)).max(10)
+        } else {
+            20
+        };
+        CursorTrackSidecar {
+            version: CURSOR_TRACK_SIDECAR_VERSION,
+            capture_origin_x: self.origin_rect.0,
+            capture_origin_y: self.origin_rect.1,
+            capture_width: self.origin_rect.2.max(16),
+            capture_height: self.origin_rect.3.max(16),
+            duration_ms: eff_dur,
+            samples: collected,
+            audio_rms_db: audio_db,
+            audio_frame_ms,
+        }
+    }
+
+    pub fn cancel(mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 /// Live input event broadcast to the transparent recording assist HUD overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,5 +711,24 @@ mod tests {
         assert_eq!(vk_to_key_spec(0x25), Some(("←", true)));
         assert_eq!(vk_to_key_spec(0x28), Some(("↓", true)));
         assert_eq!(vk_to_key_spec(0xFF), None);
+    }
+
+    #[test]
+    fn cursor_track_sidecar_normalizes_coords_and_formats_track_json_path() {
+        let vp = Path::new("rec_demo.mp4");
+        assert_eq!(
+            cursor_track_sidecar_path(vp),
+            PathBuf::from("rec_demo.mp4.track.json")
+        );
+
+        let (nx, ny, inside) = normalize_cursor_to_capture_rect(580, 370, 100, 100, 960, 540);
+        assert!(inside);
+        assert!((nx - 0.50).abs() < 1e-4);
+        assert!((ny - 0.50).abs() < 1e-4);
+
+        let (ox, oy, out_inside) = normalize_cursor_to_capture_rect(-500, 2000, 0, 0, 1920, 1080);
+        assert!(!out_inside);
+        assert_eq!(ox, 0.0);
+        assert_eq!(oy, 1.0);
     }
 }

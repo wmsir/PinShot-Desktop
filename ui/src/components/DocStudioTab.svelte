@@ -2,12 +2,20 @@
   import { onDestroy, onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon from './Icon.svelte';
+  import PdfVisualEditorModal from './PdfVisualEditorModal.svelte';
   import type { MediaSourceConfig, MediaSourcePreset } from '../lib/types';
   import {
+    docAutoCountObjects,
     docAutoDetectQuad,
+    docBatchInvoicesToXlsx,
+    docBookScanProcess,
+    docBusinessCardToVcf,
     docCloudDownloadFile,
     docCloudListDir,
+    docCloudOauthAuthorize,
+    docCloudSyncVault,
     docCloudUploadFile,
+    docCompareContracts,
     docComposeIdCardA4,
     docCopyFrameToClipboard,
     docExportDocxRich,
@@ -15,6 +23,7 @@
     docExportPptxRich,
     docExportXlsx,
     docOcrTableExtract,
+    docOfficeToPdf,
     docPdfCompressWatermark,
     docPdfConvert,
     docPdfEncrypt,
@@ -22,6 +31,8 @@
     docPdfMerge,
     docPdfSplit,
     docPdfUnlock,
+    docRecognizeFormulas,
+    docSaveCountedProofImage,
     docSaveFrameToFile,
     docScanEnhanceFile,
     frameUrl,
@@ -32,6 +43,7 @@
     pickLocalDocumentPath,
     pickLocalImagePath,
     pickLocalPdfPath,
+    pickMultipleDocumentPaths,
     pickMultipleImagePaths,
     pickMultiplePdfPaths,
     pickSaveFilePath,
@@ -87,9 +99,28 @@
     bottom: number;
   }
 
+  export interface DocMergedCellRange {
+    startRow: number;
+    startCol: number;
+    rowSpan: number;
+    colSpan: number;
+  }
+
   export interface DocRecognizedTable {
     rows: string[][];
     columnCount: number;
+    mergedCells?: DocMergedCellRange[];
+  }
+
+  export interface RecognizedFormulaItem {
+    id: string;
+    kind: string;
+    rawText: string;
+    latex: string;
+    mathml: string;
+    omml: string;
+    bounds?: DocOcrLineBox | null;
+    confidence: number;
   }
 
   export interface DocStructuredField {
@@ -108,6 +139,127 @@
     csv: string;
     pageBoxes: DocOcrLineBox[][];
     charCount: number;
+    formulas?: RecognizedFormulaItem[];
+    twoColumn?: boolean;
+  }
+
+  export interface DocBookPagePreview {
+    frameId: string;
+    width: number;
+    height: number;
+    label: string;
+  }
+
+  export interface DocBookScanResponse {
+    pages: DocBookPagePreview[];
+    splitApplied: boolean;
+    erasedFingerPixels: number;
+  }
+
+  export interface DocVaultSyncReport {
+    uploadedCount: number;
+    downloadedCount: number;
+    skippedCount: number;
+    conflictResolvedCount: number;
+    localVaultDir: string;
+    remoteVaultDir: string;
+    details: string[];
+    syncedAtEpochSec: number;
+  }
+
+  export interface ParsedInvoiceItem {
+    fileName: string;
+    invoiceType: string;
+    invoiceCode: string;
+    invoiceNumber: string;
+    issueDate: string;
+    buyerName: string;
+    buyerTaxId: string;
+    sellerName: string;
+    sellerTaxId: string;
+    itemName: string;
+    amount: number;
+    taxAmount: number;
+    totalAmount: number;
+    amountValid: boolean;
+    isDuplicate: boolean;
+    warnings: string[];
+  }
+
+  export interface BatchInvoiceReport {
+    items: ParsedInvoiceItem[];
+    sumAmount: number;
+    sumTax: number;
+    sumTotal: number;
+    duplicateCount: number;
+    anomalyCount: number;
+    savedPath: string;
+  }
+
+  export interface DiffInlineSpan {
+    kind: string;
+    text: string;
+  }
+
+  export interface ContractDiffRow {
+    index: number;
+    kind: string;
+    leftLineNo: number | null;
+    rightLineNo: number | null;
+    leftText: string;
+    rightText: string;
+    riskTag: string;
+    leftSpans: DiffInlineSpan[];
+    rightSpans: DiffInlineSpan[];
+  }
+
+  export interface ContractDiffReport {
+    leftTitle: string;
+    rightTitle: string;
+    similarityScore: number;
+    addedCount: number;
+    removedCount: number;
+    modifiedCount: number;
+    highRiskChanges: number;
+    rows: ContractDiffRow[];
+    savedReportPath: string;
+  }
+
+  export interface CountedObjectMarker {
+    id: number;
+    x: number;
+    y: number;
+    radius: number;
+    confidence: number;
+    manual: boolean;
+  }
+
+  export interface ObjectCountResult {
+    totalCount: number;
+    preset: string;
+    markers: CountedObjectMarker[];
+    previewFrameId: string;
+    width: number;
+    height: number;
+  }
+
+  export interface BusinessCardFields {
+    fullName: string;
+    title: string;
+    company: string;
+    department: string;
+    mobile: string;
+    phone: string;
+    email: string;
+    website: string;
+    address: string;
+    note: string;
+  }
+
+  export interface BusinessCardExtractResult {
+    fields: BusinessCardFields;
+    vcfContent: string;
+    savedPath: string;
   }
 
   export interface PdfSecuritySummary {
@@ -131,7 +283,8 @@
     downloadUrl: string;
   }
 
-  type SubTab = 'scan' | 'ocr' | 'pdf' | 'idcloud';
+  type SubTab = 'scan' | 'ocr' | 'pdf' | 'protools' | 'idcloud';
+  type ProToolSub = 'invoice' | 'contract' | 'counter' | 'vcard';
   type CornerKey = 'tl' | 'tr' | 'br' | 'bl';
 
   interface Props {
@@ -224,17 +377,27 @@
   let signActiveStroke = $state<DocPoint[] | null>(null);
   let signPlacement = $state<'bottomRight' | 'bottomLeft' | 'center' | 'full'>('bottomRight');
 
+  // Book Double-Page Split, 3D Spine Unwarp & Finger Eraser State
+  let showBookModePanel = $state(false);
+  let bookSplitSpread = $state(true);
+  let bookRightToLeft = $state(false);
+  let bookDecurveSpine = $state(true);
+  let bookEraseFingers = $state(true);
+  let bookScanResult = $state<DocBookScanResponse | null>(null);
+
   // =========================================================================
-  // Sub-tab 2: OCR & 2D Table Extraction -> .xlsx / Native Table .docx
+  // Sub-tab 2: OCR, Math/Chem Formula & 2D Table Extraction
   // =========================================================================
   let ocrPaths = $state<string[]>([]);
   let ocrResult = $state<DocOcrTableExtractResult | null>(null);
   let editableTableRows = $state<string[][]>([]);
   let editableOcrText = $state('');
   let xlsxSheetName = $state('识别表格');
+  let recognizedFormulas = $state<RecognizedFormulaItem[]>([]);
+  let manualFormulaInput = $state('');
 
   // =========================================================================
-  // Sub-tab 3: PDF Full Toolkit & Multi-Image Batch Converter
+  // Sub-tab 3: PDF Full Toolkit, Visual Page Editor & Reverse Office -> PDF
   // =========================================================================
   let pdfSourcePath = $state('');
   let pdfSummary = $state<PdfSecuritySummary | null>(null);
@@ -248,6 +411,48 @@
   let showPdfUnlockPwd = $state(false);
   let pdfConvertFormat = $state<PdfConvertFormat>('docx');
   let pdfConvertLayout = $state<PptxLayoutMode>('editableOverlay');
+  let showPdfVisualEditor = $state(false);
+  let officeToPdfSourcePath = $state('');
+
+  // =========================================================================
+  // Sub-tab 5 (专项工具): 4 Vertical Pro Tools State
+  // =========================================================================
+  let activeProTool = $state<ProToolSub>('invoice');
+
+  // 1. Batch Invoice Reimbursement .xlsx
+  let invoicePaths = $state<string[]>([]);
+  let invoiceReport = $state<BatchInvoiceReport | null>(null);
+
+  // 2. Contract Anti-Tamper Diff
+  let contractLeftPath = $state('');
+  let contractRightPath = $state('');
+  let contractDiffReport = $state<ContractDiffReport | null>(null);
+  let contractOnlyDiffs = $state(false);
+  let contractExportFmt = $state<'html' | 'docx' | 'pdf'>('html');
+
+  // 3. AI Object Counter (钢管/原木/药片/零件)
+  let countImagePath = $state('');
+  let countPreset = $state('steel_pipe');
+  let countSensitivity = $state(0.55);
+  let countResult = $state<ObjectCountResult | null>(null);
+  let countMarkers = $state<CountedObjectMarker[]>([]);
+  let countStageEl = $state<HTMLDivElement | null>(null);
+
+  // 4. Business Card -> .vcf
+  let bcardImagePath = $state('');
+  let bcardFields = $state<BusinessCardFields>({
+    fullName: '',
+    title: '',
+    company: '',
+    department: '',
+    mobile: '',
+    phone: '',
+    email: '',
+    website: '',
+    address: '',
+    note: '',
+  });
+  let bcardVcfPreview = $state('');
 
   // Multi-image batch export to Editable Word / Editable PPT / Encrypted PDF
   let batchPaths = $state<string[]>([]);
@@ -281,6 +486,10 @@
   let newCloudRoot = $state('/');
   let newCloudUser = $state('');
   let newCloudSecret = $state('');
+  let oauthClientId = $state('');
+  let oauthClientSecret = $state('');
+  let vaultLocalDir = $state('');
+  let vaultSyncReport = $state<DocVaultSyncReport | null>(null);
 
   const activeFilterMeta = $derived(
     SCAN_FILTERS.find((f) => f.id === scanFilter) ?? SCAN_FILTERS[2]
@@ -882,6 +1091,7 @@
       const res = await docOcrTableExtract(ocrPaths);
       ocrResult = res;
       editableOcrText = res.formattedText || res.rawText;
+      recognizedFormulas = res.formulas ?? [];
       if (res.table && res.table.rows.length > 0) {
         const cols = Math.max(1, res.table.columnCount);
         editableTableRows = res.table.rows.map((r: string[]) =>
@@ -890,10 +1100,13 @@
       } else {
         editableTableRows = [];
       }
+      const formulaHint =
+        recognizedFormulas.length > 0 ? `，识别 ${recognizedFormulas.length} 条公式` : '';
+      const colHint = res.twoColumn ? '（双栏版式已自动按阅读序重排）' : '';
       notify(
-        `识别完成：共 ${res.charCount} 字，提取 ${res.extractedFields.length} 项关键字段${
+        `识别完成：共 ${res.charCount} 字，提取 ${res.extractedFields.length} 项关键字段${formulaHint}${
           editableTableRows.length > 0 ? `，还原 ${editableTableRows.length}×${editableColCount} 表格` : ''
-        }`
+        }${colHint}`
       );
     } catch (e) {
       notify(`识字与表格提取失败：${String(e)}`, true);
@@ -1466,6 +1679,392 @@
       busyMessage = '';
     }
   }
+
+  // =========================================================================
+  // New Feature Handlers: Book Scan, Formula, Office->PDF, OAuth/Vault, Pro Tools
+  // =========================================================================
+
+  async function runBookScanProcess(): Promise<void> {
+    if (!scanSourcePath) {
+      notify('请先选择一张书籍双页或单页拍摄照片', true);
+      return;
+    }
+    busyMessage = '正在执行书籍中缝识别拆页、书脊曲面展平与边缘手指擦除…';
+    try {
+      const res = await docBookScanProcess({
+        filePath: scanSourcePath,
+        splitSpread: bookSplitSpread,
+        rightToLeft: bookRightToLeft,
+        decurveSpine: bookDecurveSpine,
+        eraseFingers: bookEraseFingers,
+        filter: scanFilter,
+      });
+      bookScanResult = res;
+      const fingerTip =
+        res.erasedFingerPixels > 0 ? `，已擦除边缘手指区域` : '';
+      notify(`书籍处理完成：已生成 ${res.pages.length} 页平整书页${fingerTip}`);
+    } catch (e) {
+      notify(`书籍拆页与展平失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runManualOrImageFormulaParse(): Promise<void> {
+    const manual = manualFormulaInput.trim();
+    if (!manual && ocrPaths.length === 0) {
+      notify('请先输入公式表达式或添加含公式的图片', true);
+      return;
+    }
+    busyMessage = '正在解析数学与化学公式结构并生成多格式代码…';
+    try {
+      const res = await docRecognizeFormulas(ocrPaths, manual || null);
+      if (manual) {
+        recognizedFormulas = [
+          ...res.formulas,
+          ...recognizedFormulas.filter((f) => !res.formulas.some((nf) => nf.rawText === f.rawText)),
+        ];
+      } else {
+        recognizedFormulas = res.formulas;
+      }
+      if (res.formulas.length === 0) {
+        notify('未识别到明显的数学或化学公式结构，请检查输入表达式', true);
+      } else {
+        notify(`已成功识别并转换 ${res.formulas.length} 条公式`);
+      }
+    } catch (e) {
+      notify(`公式转换失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function pickOfficeFileForPdfConvert(): Promise<void> {
+    const picked = await pickLocalDocumentPath('选择要转为 PDF 的 Word / Excel / PPT 文档');
+    if (picked) {
+      officeToPdfSourcePath = picked;
+    }
+  }
+
+  async function runReverseOfficeToPdf(): Promise<void> {
+    if (!officeToPdfSourcePath) {
+      notify('请先选择一份 Word (.docx)、Excel (.xlsx) 或 PPT (.pptx) 文件', true);
+      return;
+    }
+    const stem = fileBaseName(officeToPdfSourcePath).replace(/\.[^.]+$/, '') || '转换文档';
+    const target = await pickSaveFilePath(`${stem}_${timestampTag()}.pdf`, 'PDF 文档 (.pdf)', ['pdf']);
+    if (!target) return;
+    busyMessage = '正在离线解析办公文档版式并排版导出为标准 PDF…';
+    try {
+      const saved = await docOfficeToPdf(officeToPdfSourcePath, target);
+      notify(`已将办公文档转换为标准 PDF：${saved}`);
+    } catch (e) {
+      notify(`办公文档转 PDF 失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function runCloudOauthBrowserLogin(targetSourceId?: string, providerHint?: string): Promise<void> {
+    if (!oauthClientId.trim()) {
+      notify('请先填写网盘开放平台应用 Client ID', true);
+      return;
+    }
+    const sid = targetSourceId ?? activeCloudSourceId;
+    const activeSrc = docCloudSources.find((s) => s.id === sid);
+    const provider = providerHint ?? activeSrc?.kind ?? selectedQuickPreset?.kind ?? 'aliyun_drive';
+    busyMessage = '已唤起系统浏览器进行安全授权，请在浏览器页面确认同意…';
+    try {
+      const res = await docCloudOauthAuthorize({
+        sourceId: sid,
+        provider,
+        clientId: oauthClientId.trim(),
+        clientSecret: oauthClientSecret.trim() || null,
+        timeoutSec: 180,
+      });
+      await refreshCloudSources();
+      notify(res.message);
+      if (sid) {
+        await loadCloudDirectory(currentCloudDir);
+      }
+    } catch (e) {
+      notify(`网页授权未完成：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function chooseLocalVaultDir(): Promise<void> {
+    const dir = await pickDirectoryPath('选择本地扫描文档同步目录', vaultLocalDir || undefined);
+    if (dir) {
+      vaultLocalDir = dir;
+    }
+  }
+
+  async function runBidirectionalVaultSync(): Promise<void> {
+    if (!activeCloudSourceId) {
+      notify('请先选择或接入一个目标云盘', true);
+      return;
+    }
+    busyMessage = '正在双向比对本地与云端 /PinShot-DocVault 文档保险箱并增量同步…';
+    try {
+      const rep = await docCloudSyncVault(activeCloudSourceId, vaultLocalDir.trim() || null);
+      vaultSyncReport = rep;
+      notify(
+        `文档保险箱双向同步完成：上传 ${rep.uploadedCount} 份 · 下载 ${rep.downloadedCount} 份 · 已一致 ${rep.skippedCount} 份`
+      );
+    } catch (e) {
+      notify(`双向同步文档保险箱失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Pro Tool 1: Batch Invoice Reimbursement .xlsx
+  async function addInvoiceFiles(): Promise<void> {
+    const picked = await pickMultipleDocumentPaths('批量选择电子发票（PDF / OFD / 发票照片）', [
+      'pdf',
+      'ofd',
+      'jpg',
+      'jpeg',
+      'png',
+      'webp',
+      'heic',
+      'bmp',
+      'tif',
+      'tiff',
+    ]);
+    if (picked.length === 0) return;
+    const seen = new Set(invoicePaths);
+    invoicePaths = [...invoicePaths, ...picked.filter((p) => !seen.has(p))];
+    notify(`已加入 ${picked.length} 张发票，当前共 ${invoicePaths.length} 张`);
+  }
+
+  async function runBatchInvoiceParse(exportXlsx: boolean): Promise<void> {
+    if (invoicePaths.length === 0) {
+      notify('请先添加至少 1 张电子发票（PDF / OFD / 图片）', true);
+      return;
+    }
+    let target: string | null = null;
+    if (exportXlsx) {
+      target = await pickSaveFilePath(
+        `财务电子发票报销汇总表_${timestampTag()}.xlsx`,
+        'Excel 电子表格 (.xlsx)',
+        ['xlsx']
+      );
+      if (!target) return;
+    }
+    busyMessage = exportXlsx
+      ? `正在核验 ${invoicePaths.length} 张发票税额勾稽与查重并生成报销汇总表…`
+      : `正在批量解析并核验 ${invoicePaths.length} 张电子发票…`;
+    try {
+      const rep = await docBatchInvoicesToXlsx(invoicePaths, target);
+      invoiceReport = rep;
+      if (rep.savedPath) {
+        notify(`已导出财务报销汇总表：${rep.savedPath}`);
+      } else {
+        notify(
+          `解析完成：共 ${rep.items.length} 张发票，价税合计 ¥${rep.sumTotal.toFixed(2)}${
+            rep.anomalyCount > 0 ? `（发现 ${rep.anomalyCount} 项重复或勾稽异常）` : '（全部核验通过）'
+          }`
+        );
+      }
+    } catch (e) {
+      notify(`批量发票解析失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Pro Tool 2: Contract Anti-Tamper Diff
+  async function pickContractSide(side: 'left' | 'right'): Promise<void> {
+    const title = side === 'left' ? '选择基准原版合同（PDF / Word / 图片）' : '选择待核验签署版合同';
+    const picked = await pickLocalDocumentPath(title);
+    if (!picked) return;
+    if (side === 'left') contractLeftPath = picked;
+    else contractRightPath = picked;
+  }
+
+  async function runContractComparison(exportReport: boolean): Promise<void> {
+    if (!contractLeftPath || !contractRightPath) {
+      notify('请先分别选择「基准原版合同」与「待核验版本合同」', true);
+      return;
+    }
+    let target: string | null = null;
+    if (exportReport) {
+      const fmtLabels: Record<'html' | 'docx' | 'pdf', string> = {
+        html: '可视化网页比对报告 (.html)',
+        docx: 'Word 比对报告 (.docx)',
+        pdf: '标准 PDF 比对报告 (.pdf)',
+      };
+      target = await pickSaveFilePath(
+        `合同防篡改比对报告_${timestampTag()}.${contractExportFmt}`,
+        fmtLabels[contractExportFmt],
+        [contractExportFmt]
+      );
+      if (!target) return;
+    }
+    busyMessage = '正在提取双版本合同全文并执行逐字防篡改比对…';
+    try {
+      const rep = await docCompareContracts({
+        leftPath: contractLeftPath,
+        rightPath: contractRightPath,
+        exportFormat: exportReport ? contractExportFmt : null,
+        targetPath: target,
+      });
+      contractDiffReport = rep;
+      if (rep.savedReportPath) {
+        notify(`已导出合同比对报告：${rep.savedReportPath}`);
+      } else {
+        notify(
+          `比对完成：文本一致度 ${rep.similarityScore}%，修改 ${rep.modifiedCount} 处 · 新增 ${rep.addedCount} 处 · 删减 ${rep.removedCount} 处`
+        );
+      }
+    } catch (e) {
+      notify(`合同比对失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Pro Tool 3: AI Object Counter
+  async function pickCountObjectImage(): Promise<void> {
+    const picked = await pickLocalImagePath('选择要自动计数的钢管 / 原木 / 药片 / 零件照片');
+    if (picked) {
+      countImagePath = picked;
+      await runObjectAutoCount();
+    }
+  }
+
+  async function runObjectAutoCount(): Promise<void> {
+    if (!countImagePath) {
+      notify('请先选择需要计数的物品照片', true);
+      return;
+    }
+    busyMessage = '正在多尺度检测圆形/颗粒目标并自动编号计数…';
+    try {
+      const res = await docAutoCountObjects(countImagePath, countPreset, countSensitivity);
+      countResult = res;
+      countMarkers = res.markers;
+      notify(`自动计数完成：共识别到 ${res.totalCount} 个目标（点击画面可手动增删校准）`);
+    } catch (e) {
+      notify(`自动计数失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function onCountStageClick(e: MouseEvent): Promise<void> {
+    if (!countImagePath || !countStageEl) return;
+    const imgEl = countStageEl.querySelector('img');
+    if (!imgEl) return;
+    const rect = imgEl.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+
+    // Check if clicking an existing marker -> remove it; otherwise add manual marker
+    const avgRadius =
+      countMarkers.length > 0
+        ? countMarkers.reduce((s, m) => s + m.radius, 0) / countMarkers.length
+        : 0.035;
+    const hitIdx = countMarkers.findIndex(
+      (m) => Math.hypot(m.x - nx, m.y - ny) <= Math.max(0.022, m.radius * 1.15)
+    );
+
+    let nextMarkers: CountedObjectMarker[];
+    if (hitIdx >= 0) {
+      nextMarkers = countMarkers
+        .filter((_, idx) => idx !== hitIdx)
+        .map((m, idx) => ({ ...m, id: idx + 1 }));
+    } else {
+      nextMarkers = [
+        ...countMarkers,
+        {
+          id: countMarkers.length + 1,
+          x: nx,
+          y: ny,
+          radius: avgRadius,
+          confidence: 1,
+          manual: true,
+        },
+      ];
+    }
+    countMarkers = nextMarkers;
+    try {
+      countResult = await docSaveCountedProofImage(countImagePath, nextMarkers, null);
+    } catch {
+      // Keep local reactive count even if preview refresh fails
+    }
+  }
+
+  async function exportCountedProof(): Promise<void> {
+    if (!countImagePath || countMarkers.length === 0) return;
+    const stem = fileBaseName(countImagePath).replace(/\.[^.]+$/, '') || '计数结果';
+    const target = await pickSaveFilePath(
+      `${stem}_共${countMarkers.length}个_${timestampTag()}.png`,
+      'PNG 计数凭证图片 (.png)',
+      ['png']
+    );
+    if (!target) return;
+    busyMessage = '正在生成高清编号计数凭证图…';
+    try {
+      const res = await docSaveCountedProofImage(countImagePath, countMarkers, target);
+      countResult = res;
+      notify(`已保存计数凭证图（共 ${res.totalCount} 个）：${target}`);
+    } catch (e) {
+      notify(`保存计数凭证图失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  // Pro Tool 4: Business Card -> .vcf
+  async function pickBusinessCardPhoto(): Promise<void> {
+    const picked = await pickLocalImagePath('选择名片照片');
+    if (!picked) return;
+    bcardImagePath = picked;
+    busyMessage = '正在离线识别名片姓名、职务、公司与联系方式…';
+    try {
+      const res = await docBusinessCardToVcf({
+        filePath: picked,
+        overrideFields: null,
+        targetPath: null,
+      });
+      bcardFields = res.fields;
+      bcardVcfPreview = res.vcfContent;
+      notify(`已提取名片联系人：${res.fields.fullName || '可手动核对补充后导出'}`);
+    } catch (e) {
+      notify(`名片识别失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
+
+  async function exportBusinessCardVcf(): Promise<void> {
+    const nameLabel = bcardFields.fullName.trim() || '名片联系人';
+    const target = await pickSaveFilePath(
+      `${nameLabel}_${timestampTag()}.vcf`,
+      '通讯录名片文件 (.vcf)',
+      ['vcf']
+    );
+    if (!target) return;
+    busyMessage = '正在导出标准通讯录名片档 (.vcf)…';
+    try {
+      const res = await docBusinessCardToVcf({
+        filePath: bcardImagePath || null,
+        overrideFields: bcardFields,
+        targetPath: target,
+      });
+      bcardVcfPreview = res.vcfContent;
+      notify(`已导出通讯录名片文件：${res.savedPath}`);
+    } catch (e) {
+      notify(`导出名片文件失败：${String(e)}`, true);
+    } finally {
+      busyMessage = '';
+    }
+  }
 </script>
 
 <div class="doc-studio-root" class:drag-over={dragOver}>
@@ -1480,7 +2079,7 @@
       </p>
     </div>
 
-    <div class="studio-header-actions doc-subtabs" role="tablist" aria-label="文档工作台四大功能分区">
+    <div class="studio-header-actions doc-subtabs" role="tablist" aria-label="文档工作台五大功能分区">
       <button
         type="button"
         role="tab"
@@ -1496,12 +2095,12 @@
         type="button"
         role="tab"
         aria-selected={subTab === 'ocr'}
-        aria-label="切换到识字表格"
+        aria-label="切换到识字与公式表格"
         class={`btn btn-sm ${subTab === 'ocr' ? 'btn-primary' : 'btn-secondary'}`}
         onclick={() => (subTab = 'ocr')}
       >
         <Icon name="file-text" size={14} />
-        <span>识字表格</span>
+        <span>识字与公式</span>
       </button>
       <button
         type="button"
@@ -1513,6 +2112,17 @@
       >
         <Icon name="layers" size={14} />
         <span>PDF 工具箱</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={subTab === 'protools'}
+        aria-label="切换到专项工具"
+        class={`btn btn-sm ${subTab === 'protools' ? 'btn-primary' : 'btn-secondary'}`}
+        onclick={() => (subTab = 'protools')}
+      >
+        <Icon name="zap" size={14} />
+        <span>专项工具</span>
       </button>
       <button
         type="button"
@@ -1617,6 +2227,16 @@
               <span>{scanSignatureStrokes.length > 0 ? '追加手写签名' : '电子手写签名'}</span>
             </button>
 
+            <button
+              type="button"
+              class={`btn btn-sm ${showBookModePanel ? 'btn-soft' : 'btn-secondary'}`}
+              aria-label="展开拍书双页拆页与曲面展平模式"
+              onclick={() => (showBookModePanel = !showBookModePanel)}
+            >
+              <Icon name="book-open" size={13} />
+              <span>拍书拆页展平</span>
+            </button>
+
             {#if scanSignatureStrokes.length > 0}
               <button
                 type="button"
@@ -1681,6 +2301,80 @@
             {/each}
           </div>
         </div>
+
+        {#if scanSourcePath && showBookModePanel}
+          <div class="inline-wm-bar book-mode-bar">
+            <Icon name="book-open" size={14} />
+            <strong>拍书模式：</strong>
+            <label class="checkbox-row">
+              <input type="checkbox" bind:checked={bookSplitSpread} />
+              <span>双页中缝自动拆页</span>
+            </label>
+            {#if bookSplitSpread}
+              <label class="checkbox-row">
+                <input type="checkbox" bind:checked={bookRightToLeft} />
+                <span>古籍竖排右翻页序</span>
+              </label>
+            {/if}
+            <label class="checkbox-row">
+              <input type="checkbox" bind:checked={bookDecurveSpine} />
+              <span>书脊曲面拉直与去阴影</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" bind:checked={bookEraseFingers} />
+              <span>边缘按压手指智能擦除</span>
+            </label>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="立即执行书籍拆页与曲面展平"
+              disabled={Boolean(busyMessage)}
+              onclick={runBookScanProcess}
+            >
+              <Icon name="sparkles" size={13} />
+              <span>执行拆页展平</span>
+            </button>
+          </div>
+        {/if}
+
+        {#if bookScanResult && bookScanResult.pages.length > 0}
+          <div class="book-pages-grid">
+            {#each bookScanResult.pages as bp (bp.frameId)}
+              <div class="card stage-card">
+                <div class="stage-card-head">
+                  <strong>{bp.label}</strong>
+                  <div class="batch-head-actions">
+                    <span class="stage-meta mono">{bp.width} × {bp.height} px</span>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      onclick={() => copyFrameResult({ frameId: bp.frameId, width: bp.width, height: bp.height })}
+                    >
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      onclick={() => saveFrameAs({ frameId: bp.frameId, width: bp.width, height: bp.height }, 'png', 'PinShot_Book')}
+                    >
+                      保存 PNG
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-soft btn-sm"
+                      onclick={() => saveFrameAs({ frameId: bp.frameId, width: bp.width, height: bp.height }, 'pdf', 'PinShot_Book')}
+                    >
+                      保存 PDF
+                    </button>
+                  </div>
+                </div>
+                <div class="result-stage">
+                  <img src={frameUrl(bp.frameId)} alt={bp.label} class="stage-image" draggable="false" />
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
 
         {#if scanSourcePath}
           <div class="inline-wm-bar">
@@ -2002,26 +2696,106 @@
         {/if}
       </div>
 
-      {#if !ocrResult && editableTableRows.length === 0}
+      {#if !ocrResult && editableTableRows.length === 0 && recognizedFormulas.length === 0}
         <div class="card empty-dropzone">
           <div class="empty-icon-wrap">
             <Icon name="file-text" size={32} />
           </div>
-          <h3>批量图片离线高精度识字 &amp; 二维表格转 Excel</h3>
+          <h3>批量图片高精度识字、数学化学公式转 LaTeX / Word &amp; 合并单元格表格转 Excel</h3>
           <p>
-            拖入或添加财务报表、报销单、电子发票、名片或合同照片，自动还原行列结构并在线编辑单元格，自动提取发票代码、金额、税号、身份证与联系方式等关键字段。
+            拖入或添加教材试卷、科研论文、财务报表或电子发票照片：自动识别上下分式、根号、积分求和、化学方程式并一键复制 LaTeX / MathML / Word 原生公式；自动还原含跨行跨列合并单元格的表格与双栏阅读顺序。
           </p>
-          <button
-            type="button"
-            class="btn btn-primary"
-            aria-label="选择图片开始识字提取"
-            onclick={addOcrImages}
-          >
-            <Icon name="plus" size={15} />
-            <span>添加图片开始提取</span>
-          </button>
+          <div class="formula-quick-row">
+            <input
+              type="text"
+              class="studio-input"
+              placeholder="也可直接输入公式体验转换，如：∫_0^π sin(θ) dθ = 2 或 SO4^2- + 2H+ ⇌ H2SO4"
+              aria-label="输入数学或化学公式快速转换"
+              bind:value={manualFormulaInput}
+            />
+            <button
+              type="button"
+              class="btn btn-soft btn-sm"
+              onclick={runManualOrImageFormulaParse}
+            >
+              转换公式
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              aria-label="选择图片开始识字提取"
+              onclick={addOcrImages}
+            >
+              <Icon name="plus" size={14} />
+              <span>添加图片提取</span>
+            </button>
+          </div>
         </div>
       {:else}
+        <!-- Math & Chemistry Formula Recognition Panel -->
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="sparkles" size={15} /></span>
+              <span>数学与化学公式识别（LaTeX / 标准网页公式 / Word 原生可编辑公式）</span>
+              <span class="studio-count-pill">{recognizedFormulas.length} 条</span>
+            </h3>
+            <div class="batch-head-actions">
+              <input
+                type="text"
+                class="studio-input studio-input-sm"
+                placeholder="输入或微调公式，如 √(a^2+b^2)/2a"
+                aria-label="输入或微调公式表达式"
+                bind:value={manualFormulaInput}
+              />
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                onclick={runManualOrImageFormulaParse}
+              >
+                识别转换公式
+              </button>
+            </div>
+          </div>
+
+          {#if recognizedFormulas.length === 0}
+            <p class="field-hint">当前页面未检出独立数学/化学公式，可在右上角输入框粘贴或输入公式即时生成 LaTeX 与 Word 原生公式。</p>
+          {:else}
+            <div class="formula-list">
+              {#each recognizedFormulas as fm (fm.id + fm.rawText)}
+                <div class="formula-card">
+                  <div class="formula-card-top">
+                    <span class="field-cat-tag">{fm.kind === 'chemistry' ? '化学方程式' : '数学公式'}</span>
+                    <code class="mono formula-latex-code">{fm.latex}</code>
+                    <div class="batch-head-actions">
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        onclick={() => copyPlainText(fm.latex, 'LaTeX 公式')}
+                      >
+                        复制 LaTeX
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        onclick={() => copyPlainText(fm.mathml, '标准 MathML 公式')}
+                      >
+                        复制 MathML
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-soft btn-sm"
+                        onclick={() => copyPlainText(fm.omml, 'Word 原生公式代码')}
+                      >
+                        复制 Word 公式
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
         {#if ocrResult && ocrResult.extractedFields.length > 0}
           <div class="card sub-card">
             <div class="studio-section-head">
@@ -2223,6 +2997,15 @@
               <span class="file-chip mono" title={pdfSourcePath}>
                 {fileBaseName(pdfSourcePath)}
               </span>
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                aria-label="打开 PDF 可视化页面编排与涂改签章编辑器"
+                onclick={() => (showPdfVisualEditor = true)}
+              >
+                <Icon name="edit" size={13} />
+                <span>可视化页面编辑 / 涂改改字 / 盖红章</span>
+              </button>
             {/if}
           </div>
         </div>
@@ -2416,6 +3199,40 @@
               >
                 <Icon name="download" size={13} />
                 <span>开始转换导出</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 5b. Reverse Office -> PDF (.docx / .xlsx / .pptx -> .pdf) -->
+          <div class="tool-tile tool-tile-wide">
+            <div class="tool-tile-head">
+              <Icon name="repeat" size={15} />
+              <strong>办公文档反向转标准 PDF（Word / Excel / PPT 离线直转 PDF）</strong>
+            </div>
+            <div class="tool-inline-row wrap-row">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-label="选择要转为 PDF 的办公文档"
+                onclick={pickOfficeFileForPdfConvert}
+              >
+                <Icon name="folder" size={13} />
+                <span>{officeToPdfSourcePath ? '更换办公文档' : '选择 Word / Excel / PPT'}</span>
+              </button>
+              {#if officeToPdfSourcePath}
+                <span class="file-chip mono" title={officeToPdfSourcePath}>
+                  {fileBaseName(officeToPdfSourcePath)}
+                </span>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                aria-label="离线将办公文档转换为标准 PDF"
+                disabled={!officeToPdfSourcePath || Boolean(busyMessage)}
+                onclick={runReverseOfficeToPdf}
+              >
+                <Icon name="download" size={13} />
+                <span>立即导出标准 PDF</span>
               </button>
             </div>
           </div>
@@ -2679,6 +3496,472 @@
   {/if}
 
   <!-- ======================================================================= -->
+  <!-- Sub-tab 5 (专项工具): 发票汇总 .xlsx / 合同防篡改比对 / 拍照计数 / 名片 .vcf -->
+  <!-- ======================================================================= -->
+  {#if subTab === 'protools'}
+    <section class="doc-panel-stack">
+      <div class="card toolbar-card">
+        <div class="toolbar-row" role="tablist" aria-label="四大行业专项工具">
+          <button
+            type="button"
+            class={`btn btn-sm ${activeProTool === 'invoice' ? 'btn-primary' : 'btn-secondary'}`}
+            onclick={() => (activeProTool = 'invoice')}
+          >
+            <Icon name="file-text" size={14} />
+            <span>批量发票报销汇总表 (.xlsx)</span>
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${activeProTool === 'contract' ? 'btn-primary' : 'btn-secondary'}`}
+            onclick={() => (activeProTool = 'contract')}
+          >
+            <Icon name="compare" size={14} />
+            <span>合同防篡改逐字比对</span>
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${activeProTool === 'counter' ? 'btn-primary' : 'btn-secondary'}`}
+            onclick={() => (activeProTool = 'counter')}
+          >
+            <Icon name="grid" size={14} />
+            <span>拍照自动计数（钢管/原木/药片）</span>
+          </button>
+          <button
+            type="button"
+            class={`btn btn-sm ${activeProTool === 'vcard' ? 'btn-primary' : 'btn-secondary'}`}
+            onclick={() => (activeProTool = 'vcard')}
+          >
+            <Icon name="user-check" size={14} />
+            <span>名片提取转通讯录 (.vcf)</span>
+          </button>
+        </div>
+      </div>
+
+      {#if activeProTool === 'invoice'}
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="file-text" size={15} /></span>
+              <span>批量电子发票（PDF / OFD / 照片）解析核验与财务报销汇总表</span>
+              <span class="studio-count-pill">{invoicePaths.length} 张</span>
+            </h3>
+            <div class="batch-head-actions">
+              <button type="button" class="btn btn-secondary btn-sm" onclick={addInvoiceFiles}>
+                <Icon name="plus" size={13} />
+                <span>添加发票文件</span>
+              </button>
+              {#if invoicePaths.length > 0}
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => {
+                    invoicePaths = [];
+                    invoiceReport = null;
+                  }}
+                >
+                  清空
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                disabled={invoicePaths.length === 0 || Boolean(busyMessage)}
+                onclick={() => runBatchInvoiceParse(false)}
+              >
+                开始智能核验
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={invoicePaths.length === 0 || Boolean(busyMessage)}
+                onclick={() => runBatchInvoiceParse(true)}
+              >
+                <Icon name="download" size={13} />
+                <span>导出财务报销汇总表 (.xlsx)</span>
+              </button>
+            </div>
+          </div>
+
+          {#if invoicePaths.length > 0}
+            <div class="chip-list">
+              {#each invoicePaths as ip, idx (ip)}
+                <span class="file-chip mono">
+                  <span>#{idx + 1} · {fileBaseName(ip)}</span>
+                  <button
+                    type="button"
+                    class="chip-x"
+                    aria-label="移除发票"
+                    onclick={() => (invoicePaths = invoicePaths.filter((_, i) => i !== idx))}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </span>
+              {/each}
+            </div>
+          {/if}
+
+          {#if invoiceReport}
+            <div class="pdf-meta-strip">
+              <span class="meta-pill">共 {invoiceReport.items.length} 张</span>
+              <span class="meta-pill mono">不含税合计：¥{invoiceReport.sumAmount.toFixed(2)}</span>
+              <span class="meta-pill mono">税额合计：¥{invoiceReport.sumTax.toFixed(2)}</span>
+              <span class="meta-pill mono">价税总计：¥{invoiceReport.sumTotal.toFixed(2)}</span>
+              <span class={`meta-pill ${invoiceReport.anomalyCount > 0 ? 'pill-warn' : 'pill-ok'}`}>
+                {invoiceReport.anomalyCount > 0
+                  ? `检出 ${invoiceReport.anomalyCount} 项异常（重号 ${invoiceReport.duplicateCount} 项）`
+                  : '税额勾稽与查重全部通过'}
+              </span>
+            </div>
+
+            <div class="table-scroll">
+              <table class="editable-table">
+                <thead>
+                  <tr class="header-row">
+                    <td>序号</td>
+                    <td>发票号码</td>
+                    <td>开票日期</td>
+                    <td>购买方</td>
+                    <td>销售方</td>
+                    <td>项目</td>
+                    <td>不含税</td>
+                    <td>税额</td>
+                    <td>价税合计</td>
+                    <td>核验状态</td>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each invoiceReport.items as it, idx (it.fileName + idx)}
+                    <tr>
+                      <td class="mono">{idx + 1}</td>
+                      <td class="mono">{it.invoiceNumber || '-'}</td>
+                      <td class="mono">{it.issueDate || '-'}</td>
+                      <td>{it.buyerName || '-'}</td>
+                      <td>{it.sellerName || '-'}</td>
+                      <td>{it.itemName}</td>
+                      <td class="mono">{it.amount.toFixed(2)}</td>
+                      <td class="mono">{it.taxAmount.toFixed(2)}</td>
+                      <td class="mono"><strong>{it.totalAmount.toFixed(2)}</strong></td>
+                      <td>
+                        {#if it.warnings.length === 0}
+                          <span class="meta-pill pill-ok">核验通过</span>
+                        {:else}
+                          <span class="meta-pill pill-warn">{it.warnings.join('；')}</span>
+                        {/if}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {:else}
+            <div class="batch-empty">
+              <Icon name="file-text" size={26} />
+              <p>批量导入电子发票（支持 PDF、OFD 与纸质发票照片），自动提取发票代码号码、购销双方税号与金额，自动校验「不含税金额 + 税额 = 价税合计」并拦截重复报销发票号，一键生成规范财务报销汇总表 (.xlsx)。</p>
+            </div>
+          {/if}
+        </div>
+      {:else if activeProTool === 'contract'}
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="compare" size={15} /></span>
+              <span>双版本合同防篡改逐字比对与风险标注</span>
+            </h3>
+            <div class="batch-head-actions">
+              <label class="checkbox-row">
+                <input type="checkbox" bind:checked={contractOnlyDiffs} />
+                <span>仅看差异条款</span>
+              </label>
+              <select
+                class="studio-select studio-select-sm"
+                aria-label="选择差异报告导出格式"
+                bind:value={contractExportFmt}
+              >
+                <option value="html">网页对照报告 (.html)</option>
+                <option value="docx">Word 比对报告 (.docx)</option>
+                <option value="pdf">标准 PDF 报告 (.pdf)</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                disabled={!contractLeftPath || !contractRightPath || Boolean(busyMessage)}
+                onclick={() => runContractComparison(false)}
+              >
+                立即逐字比对
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={!contractLeftPath || !contractRightPath || Boolean(busyMessage)}
+                onclick={() => runContractComparison(true)}
+              >
+                <Icon name="download" size={13} />
+                <span>导出比对报告</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="quick-cloud-row">
+            <div class="id-side-box">
+              <span class="field-label">基准底稿合同（PDF / Word / OFD / 扫描图）</span>
+              <div class="id-side-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  onclick={() => pickContractSide('left')}
+                >
+                  <Icon name="folder" size={13} />
+                  <span>{contractLeftPath ? '更换底稿' : '选择原版底稿'}</span>
+                </button>
+                {#if contractLeftPath}
+                  <span class="file-name-inline mono" title={contractLeftPath}>
+                    {fileBaseName(contractLeftPath)}
+                  </span>
+                {/if}
+              </div>
+            </div>
+            <div class="id-side-box">
+              <span class="field-label">待核验签署版合同（PDF / Word / OFD / 扫描图）</span>
+              <div class="id-side-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  onclick={() => pickContractSide('right')}
+                >
+                  <Icon name="folder" size={13} />
+                  <span>{contractRightPath ? '更换待核验件' : '选择待核验件'}</span>
+                </button>
+                {#if contractRightPath}
+                  <span class="file-name-inline mono" title={contractRightPath}>
+                    {fileBaseName(contractRightPath)}
+                  </span>
+                {/if}
+              </div>
+            </div>
+          </div>
+
+          {#if contractDiffReport}
+            <div class="pdf-meta-strip">
+              <span class="meta-pill">一致度：{contractDiffReport.similarityScore}%</span>
+              <span class="meta-pill">修改：{contractDiffReport.modifiedCount} 处</span>
+              <span class="meta-pill pill-ok">新增：{contractDiffReport.addedCount} 处</span>
+              <span class="meta-pill pill-warn">删减：{contractDiffReport.removedCount} 处</span>
+              {#if contractDiffReport.highRiskChanges > 0}
+                <span class="meta-pill pill-warn">
+                  高风险金额/责任变更：{contractDiffReport.highRiskChanges} 处
+                </span>
+              {/if}
+            </div>
+
+            <div class="diff-table-wrap">
+              {#each contractDiffReport.rows.filter((r) => !contractOnlyDiffs || r.kind !== 'equal') as row (row.index)}
+                <div class={`diff-row diff-${row.kind}`}>
+                  <div class="diff-badge-col">
+                    <span class="mono">#{row.index}</span>
+                    {#if row.riskTag}
+                      <span class="risk-chip">{row.riskTag}</span>
+                    {/if}
+                  </div>
+                  <div class="diff-side">
+                    {#each row.leftSpans as sp, sIdx (sIdx)}
+                      <span class={`sp-${sp.kind}`}>{sp.text}</span>
+                    {/each}
+                  </div>
+                  <div class="diff-side">
+                    {#each row.rightSpans as sp, sIdx (sIdx)}
+                      <span class={`sp-${sp.kind}`}>{sp.text}</span>
+                    {/each}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if activeProTool === 'counter'}
+        <div class="card sub-card">
+          <div class="studio-section-head">
+            <h3 class="studio-section-title">
+              <span class="sec-icon"><Icon name="grid" size={15} /></span>
+              <span>智能拍照自动计数与交互校准（点击画面新增 / 点击已有圆点移除）</span>
+              {#if countMarkers.length > 0}
+                <span class="studio-count-pill">共 {countMarkers.length} 个</span>
+              {/if}
+            </h3>
+            <div class="batch-head-actions">
+              <button type="button" class="btn btn-secondary btn-sm" onclick={pickCountObjectImage}>
+                <Icon name="folder" size={13} />
+                <span>{countImagePath ? '更换照片' : '选择物品照片'}</span>
+              </button>
+              <select class="studio-select studio-select-sm" bind:value={countPreset}>
+                <option value="steel_pipe">钢管端面</option>
+                <option value="timber_log">原木木材</option>
+                <option value="pill_capsule">药片胶囊</option>
+                <option value="hardware_part">五金零件</option>
+                <option value="general">通用圆形/颗粒物</option>
+              </select>
+              <label class="opt-inline-lbl">
+                <span>灵敏度</span>
+                <input
+                  type="range"
+                  min="0.20"
+                  max="0.90"
+                  step="0.05"
+                  bind:value={countSensitivity}
+                />
+              </label>
+              <button
+                type="button"
+                class="btn btn-soft btn-sm"
+                disabled={!countImagePath || Boolean(busyMessage)}
+                onclick={runObjectAutoCount}
+              >
+                重新自动计数
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={!countImagePath || countMarkers.length === 0 || Boolean(busyMessage)}
+                onclick={exportCountedProof}
+              >
+                <Icon name="save" size={13} />
+                <span>保存编号凭证图</span>
+              </button>
+            </div>
+          </div>
+
+          {#if countResult}
+            <div
+              class="result-stage counter-stage"
+              role="button"
+              tabindex="0"
+              aria-label="点击新增或移除计数标记点"
+              bind:this={countStageEl}
+              onclick={(e) => void onCountStageClick(e)}
+              onkeydown={(e) => {
+                if (e.key === 'r') void runObjectAutoCount();
+              }}
+            >
+              <img
+                src={frameUrl(countResult.previewFrameId)}
+                alt="自动计数编号预览图"
+                class="stage-image counter-clickable-img"
+                draggable="false"
+              />
+            </div>
+          {:else}
+            <div class="batch-empty">
+              <Icon name="grid" size={26} />
+              <p>选择工地钢管、原木端面、药片或零件照片，自动完成编号圈注与总数统计；支持在预览图上直接点击补点或移除误检点，并导出高清编号计数凭证图片。</p>
+            </div>
+          {/if}
+        </div>
+      {:else if activeProTool === 'vcard'}
+        <div class="idcard-grid">
+          <div class="card idcard-controls">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="user-check" size={15} /></span>
+                <span>纸质名片识别与联系人核对</span>
+              </h3>
+              <button type="button" class="btn btn-primary btn-sm" onclick={pickBusinessCardPhoto}>
+                <Icon name="folder" size={13} />
+                <span>{bcardImagePath ? '更换名片照片' : '选择名片照片'}</span>
+              </button>
+            </div>
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="bc-name">姓名</label>
+                <input id="bc-name" type="text" class="studio-input" bind:value={bcardFields.fullName} />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="bc-title">职务 / 头衔</label>
+                <input id="bc-title" type="text" class="studio-input" bind:value={bcardFields.title} />
+              </div>
+            </div>
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="bc-comp">公司 / 机构</label>
+                <input id="bc-comp" type="text" class="studio-input" bind:value={bcardFields.company} />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="bc-dept">部门</label>
+                <input id="bc-dept" type="text" class="studio-input" bind:value={bcardFields.department} />
+              </div>
+            </div>
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="bc-mob">手机号码</label>
+                <input id="bc-mob" type="text" class="studio-input mono" bind:value={bcardFields.mobile} />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="bc-tel">办公固话</label>
+                <input id="bc-tel" type="text" class="studio-input mono" bind:value={bcardFields.phone} />
+              </div>
+            </div>
+
+            <div class="quick-cloud-row">
+              <div class="option-group">
+                <label class="field-label" for="bc-mail">电子邮箱</label>
+                <input id="bc-mail" type="text" class="studio-input mono" bind:value={bcardFields.email} />
+              </div>
+              <div class="option-group">
+                <label class="field-label" for="bc-web">网址</label>
+                <input id="bc-web" type="text" class="studio-input mono" bind:value={bcardFields.website} />
+              </div>
+            </div>
+
+            <div class="option-group">
+              <label class="field-label" for="bc-addr">联系地址</label>
+              <input id="bc-addr" type="text" class="studio-input" bind:value={bcardFields.address} />
+            </div>
+
+            <div class="toolbar-row">
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={Boolean(busyMessage)}
+                onclick={exportBusinessCardVcf}
+              >
+                <Icon name="download" size={14} />
+                <span>导出通讯录名片档 (.vcf)</span>
+              </button>
+              {#if bcardVcfPreview}
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  onclick={() => copyPlainText(bcardVcfPreview, '通讯录名片内容')}
+                >
+                  <Icon name="copy" size={14} />
+                  <span>复制名片编码</span>
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          <div class="card sub-card">
+            <div class="studio-section-head">
+              <h3 class="studio-section-title">
+                <span class="sec-icon"><Icon name="file-text" size={15} /></span>
+                <span>标准通讯录名片预览 (vCard 3.0)</span>
+              </h3>
+            </div>
+            <textarea
+              class="ocr-textarea mono"
+              rows={14}
+              readonly
+              placeholder="选择名片照片或填写左侧字段后，自动生成手机与电脑通讯录通用的 .vcf 标准名片内容…"
+              value={bcardVcfPreview}
+            ></textarea>
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
+  <!-- ======================================================================= -->
   <!-- Sub-tab 4: 证件与网盘（1:1 A4 证件拼版 + 主流网盘/WebDAV/SMB 文档库）      -->
   <!-- ======================================================================= -->
   {#if subTab === 'idcloud'}
@@ -2688,9 +3971,19 @@
         <div class="studio-section-head">
           <h3 class="studio-section-title">
             <span class="sec-icon"><Icon name="cloud" size={15} /></span>
-            <span>云盘与局域网文档库（WebDAV / SMB / 阿里云盘 / 百度网盘 / 夸克网盘）</span>
+            <span>云盘与局域网文档库（阿里云盘 / 百度网盘 / OneDrive / WebDAV / SMB）</span>
           </h3>
           <div class="batch-head-actions">
+            <button
+              type="button"
+              class="btn btn-soft btn-sm"
+              aria-label="双向同步云端文档保险箱"
+              disabled={!activeCloudSourceId || Boolean(busyMessage)}
+              onclick={runBidirectionalVaultSync}
+            >
+              <Icon name="repeat" size={13} />
+              <span>双向同步文档保险箱</span>
+            </button>
             <button
               type="button"
               class="btn btn-secondary btn-sm"
@@ -2819,6 +4112,55 @@
                 保存并打开文档库
               </button>
             </div>
+
+            {#if selectedQuickPreset && (selectedQuickPreset.kind === 'aliyun_drive' || selectedQuickPreset.kind === 'baidu_netdisk' || selectedQuickPreset.kind === 'one_drive')}
+              <div class="oauth-inline-box">
+                <span class="field-label">开放平台网页一键授权（支持后台令牌自动续期）：</span>
+                <div class="tool-inline-row wrap-row">
+                  <input
+                    type="text"
+                    class="studio-input studio-input-sm"
+                    placeholder="开放平台应用 Client ID"
+                    aria-label="网盘开放平台 Client ID"
+                    bind:value={oauthClientId}
+                  />
+                  <input
+                    type="password"
+                    class="studio-input studio-input-sm"
+                    placeholder="应用密钥（可选）"
+                    aria-label="网盘开放平台应用密钥"
+                    bind:value={oauthClientSecret}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-soft btn-sm"
+                    disabled={!oauthClientId.trim() || Boolean(busyMessage)}
+                    onclick={() => runCloudOauthBrowserLogin(activeCloudSourceId, selectedQuickPreset?.kind)}
+                  >
+                    <Icon name="external-link" size={13} />
+                    <span>浏览器一键安全授权</span>
+                  </button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if docCloudSources.length > 0}
+          <div class="vault-sync-strip">
+            <Icon name="shield-check" size={14} />
+            <strong>云端文档保险箱（/PinShot-DocVault）：</strong>
+            <span class="field-hint">
+              {vaultLocalDir ? `本地目录：${vaultLocalDir}` : '默认关联本机扫描归档保险箱目录'}
+            </span>
+            <button type="button" class="btn btn-ghost btn-sm" onclick={chooseLocalVaultDir}>
+              选择本地同步夹
+            </button>
+            {#if vaultSyncReport}
+              <span class="meta-pill pill-ok">
+                ↑ 上传 {vaultSyncReport.uploadedCount} · ↓ 下载 {vaultSyncReport.downloadedCount} · 一致 {vaultSyncReport.skippedCount}
+              </span>
+            {/if}
           </div>
         {/if}
 
@@ -3263,6 +4605,17 @@
     </div>
   </div>
 {/if}
+
+<PdfVisualEditorModal
+  open={showPdfVisualEditor}
+  pdfPath={pdfSourcePath}
+  initialPassword={pdfUnlockPwd}
+  onClose={() => (showPdfVisualEditor = false)}
+  onSaved={(savedPath) => {
+    void loadPdfFile(savedPath);
+  }}
+  onNotify={notify}
+/>
 
 <style>
   .doc-studio-root {
@@ -4360,5 +5713,168 @@
       background: #ffffff;
       padding: 0;
     }
+  }
+
+  .book-pages-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 12px;
+    padding-top: 8px;
+  }
+
+  .formula-quick-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: min(720px, 100%);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .formula-quick-row .studio-input {
+    flex: 1;
+    min-width: 260px;
+  }
+
+  .formula-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .formula-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .formula-card-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .formula-latex-code {
+    flex: 1;
+    min-width: 180px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow-x: auto;
+  }
+
+  .oauth-inline-box {
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .vault-sync-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+
+  .diff-table-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+
+  .diff-row {
+    display: grid;
+    grid-template-columns: 115px minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .diff-modified {
+    background: rgba(245, 158, 11, 0.08);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+
+  .diff-added {
+    background: rgba(16, 185, 129, 0.08);
+    border-color: rgba(16, 185, 129, 0.35);
+  }
+
+  .diff-removed {
+    background: rgba(239, 68, 68, 0.08);
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+
+  .diff-badge-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .risk-chip {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--status-danger);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .diff-side {
+    word-break: break-word;
+  }
+
+  .sp-removed {
+    background: rgba(239, 68, 68, 0.22);
+    color: var(--status-danger);
+    text-decoration: line-through;
+    padding: 0 2px;
+    border-radius: 3px;
+  }
+
+  .sp-added {
+    background: rgba(16, 185, 129, 0.22);
+    color: var(--status-success);
+    font-weight: 700;
+    padding: 0 2px;
+    border-radius: 3px;
+  }
+
+  .counter-stage {
+    height: 460px;
+    cursor: crosshair;
+  }
+
+  .counter-clickable-img {
+    pointer-events: auto;
+  }
+
+  .opt-inline-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
   }
 </style>

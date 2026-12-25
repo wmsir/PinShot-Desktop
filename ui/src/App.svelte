@@ -14,7 +14,7 @@
     recorder: () => import('./views/RecorderBarView.svelte'),
     gif: () => import('./views/GifBarView.svelte'),
     scroll: () => import('./views/ScrollHudView.svelte'),
-    video: () => import('./views/VideoPreviewView.svelte'),
+    video: () => import('./views/VideoStudioView.svelte'),
     ocr: () => import('./views/OcrResultView.svelte'),
     paywall: () => import('./views/PaywallView.svelte'),
     toast: () => import('./views/ToastView.svelte'),

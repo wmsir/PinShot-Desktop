@@ -1,11 +1,29 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from '../components/Icon.svelte';
   import {
     clearLiveAssistDrawings,
+    isTauriRuntime,
     setLiveAssistDrawMode,
     subscribeEvent,
   } from '../lib/api';
+
+  interface LiveMaskedWindowRect {
+    windowId: number;
+    title: string;
+    appName: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    physicalX: number;
+    physicalY: number;
+    physicalWidth: number;
+    physicalHeight: number;
+    visible: boolean;
+    maskStyle: string;
+  }
 
   interface LiveInputEventPayload {
     kind: string;
@@ -62,6 +80,7 @@
   let autoFadeEnabled = $state(true);
   let keyBadges = $state<KeyBadgeItem[]>([]);
   let strokeCount = $state(0);
+  let maskedWindows = $state<LiveMaskedWindowRect[]>([]);
 
   let ripples: ClickRipple[] = [];
   let strokes: LiveStroke[] = [];
@@ -195,6 +214,77 @@
     return Math.max(0, 1 - (elapsed - fadeStart) / AUTO_FADE_OUT_MS);
   }
 
+  function drawPrivacyShieldRect(
+    ctx: CanvasRenderingContext2D,
+    rect: LiveMaskedWindowRect
+  ): void {
+    const x = Math.round(rect.x);
+    const y = Math.round(rect.y);
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    if (w < 8 || h < 8) return;
+
+    const r = Math.min(10, Math.floor(Math.min(w, h) * 0.06));
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.clip();
+
+    if (rect.maskStyle === 'solid') {
+      ctx.fillStyle = '#0B1120';
+      ctx.fillRect(x, y, w, h);
+    } else {
+      // High-contrast opaque mosaic grid privacy shield (zero underlying pixel leakage)
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(x, y, w, h);
+      const cell = 18;
+      const palette = ['#0F172A', '#1E293B', '#172554', '#263449', '#111827'];
+      const cols = Math.ceil(w / cell);
+      const rows = Math.ceil(h / cell);
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+          const hash = ((row * 31 + col * 17 + (rect.windowId % 13)) >>> 0) % palette.length;
+          ctx.fillStyle = palette[hash];
+          ctx.fillRect(x + col * cell, y + row * cell, cell, cell);
+        }
+      }
+    }
+
+    // Subtle security badge when window is large enough
+    if (w >= 150 && h >= 64) {
+      const label = '隐私保护遮挡中';
+      ctx.font =
+        '600 12.5px "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+      const tw = ctx.measureText(label).width;
+      const pillW = Math.min(w - 16, tw + 34);
+      const pillH = 28;
+      const px = x + (w - pillW) * 0.5;
+      const py = y + (h - pillH) * 0.5;
+
+      ctx.beginPath();
+      ctx.roundRect(px, py, pillW, pillH, 14);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.34)';
+      ctx.stroke();
+
+      ctx.fillStyle = '#E2E8F0';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`🔒 ${label}`, x + w * 0.5, y + h * 0.5);
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, h - 1), r);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.42)';
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function drawFrame(now: number): boolean {
     const canvas = canvasEl;
     if (!canvas) return false;
@@ -205,6 +295,13 @@
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    // 0. Render 30Hz dynamic window-tracking privacy shields underneath presenter drawings
+    for (const mw of maskedWindows) {
+      if (mw.visible && mw.width >= 8 && mw.height >= 8) {
+        drawPrivacyShieldRect(ctx, mw);
+      }
+    }
 
     let needsMoreFrames = false;
 
@@ -470,6 +567,24 @@
     }, 120);
 
     void (async () => {
+      if (isTauriRuntime()) {
+        void invoke<{
+          drawingMode?: boolean;
+          maskedWindows?: LiveMaskedWindowRect[];
+        }>('get_live_assist_state')
+          .then((st) => {
+            if (disposed || !st) return;
+            if (typeof st.drawingMode === 'boolean') {
+              drawingMode = st.drawingMode;
+            }
+            if (Array.isArray(st.maskedWindows)) {
+              maskedWindows = st.maskedWindows;
+              scheduleRender();
+            }
+          })
+          .catch(() => {});
+      }
+
       const subs = await Promise.all([
         subscribeEvent<LiveInputEventPayload>('live-input-event', (payload) => {
           if (!disposed) handleIncomingInputEvent(payload);
@@ -482,6 +597,12 @@
         }),
         subscribeEvent('live-assist-clear', () => {
           if (!disposed) clearLocalDrawings();
+        }),
+        subscribeEvent<LiveMaskedWindowRect[]>('live-assist-masked-windows', (rects) => {
+          if (!disposed) {
+            maskedWindows = Array.isArray(rects) ? rects : [];
+            scheduleRender();
+          }
         }),
       ]);
       for (const fn of subs) {

@@ -5,6 +5,110 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+/// Upload metadata for PinShot's zero-config official hosted cloud share service (`fwpt.cn`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfficialCloudShareUploadOptions {
+    pub title: String,
+    pub mime_type: String,
+    pub password: String,
+    pub expires_hours: u32,
+    pub allow_download: bool,
+    pub folder_slug: String,
+    pub width: u32,
+    pub height: u32,
+    pub copy_to_clipboard: bool,
+}
+
+/// Response returned after publishing a 1-click official hosted cloud share link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfficialCloudShareResult {
+    pub short_id: String,
+    pub share_url: String,
+    pub raw_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_slug: Option<String>,
+    pub manage_token: String,
+    pub expires_at: u64,
+    pub size_bytes: u64,
+    pub mime_type: String,
+    pub copied_to_clipboard: bool,
+}
+
+/// Numbered spatial pin comment (`#1`, `#2`...) anchored to `(x_pct, y_pct)` on a shared frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfficialCloudShareComment {
+    pub id: String,
+    pub pin_number: u32,
+    pub author: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_pct: Option<f64>,
+    pub created_at: u64,
+}
+
+/// Live view analytics and spatial pin comments snapshot for an official cloud share.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OfficialCloudShareStats {
+    pub short_id: String,
+    pub title: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub allow_download: bool,
+    pub password_protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_url: Option<String>,
+    pub share_url: String,
+    pub view_count: u64,
+    pub last_viewed_at: u64,
+    pub comment_count: u32,
+    pub comments: Vec<OfficialCloudShareComment>,
+}
+
+/// Validates an official cloud share short ID (`[a-zA-Z0-9_-]{8,16}`).
+pub fn sanitize_share_short_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if (8..=16).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(trimmed.to_string())
+    } else {
+        Err("分享短链标识格式无效".to_string())
+    }
+}
+
+/// Validates an optional team shared folder slug (`[a-zA-Z0-9_-]{2,48}`).
+pub fn sanitize_share_folder_slug(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if (2..=48).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err("团队共享空间标识仅支持 2–48 位英文字母、数字、连字符或下划线".to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharePageOptions {
@@ -756,5 +860,23 @@ mod tests {
         assert!(image_html.contains("id=\"zoom-in\""));
         assert!(image_html.contains("id=\"download-btn\""));
         assert!(!image_html.contains("id=\"comment-form\""));
+    }
+
+    #[test]
+    fn validates_official_share_short_ids_and_folder_slugs() {
+        assert_eq!(
+            sanitize_share_short_id("Abc_123-XYZ").as_deref(),
+            Ok("Abc_123-XYZ")
+        );
+        assert!(sanitize_share_short_id("short").is_err());
+        assert!(sanitize_share_short_id("../etc/passwd").is_err());
+
+        assert_eq!(sanitize_share_folder_slug("  "), Ok(None));
+        assert_eq!(
+            sanitize_share_folder_slug("design-team_2026"),
+            Ok(Some("design-team_2026".to_string()))
+        );
+        assert!(sanitize_share_folder_slug("a").is_err());
+        assert!(sanitize_share_folder_slug("team/sub").is_err());
     }
 }

@@ -713,6 +713,580 @@ pub fn parse_baidu_precreate_upload_id_json(raw_json: &str) -> Result<String, St
         .ok_or_else(|| "百度网盘预上传未返回 uploadid".to_string())
 }
 
+/// Builds Aliyun Drive OpenAPI folder creation payload (`type: "folder"`).
+pub fn build_aliyun_create_folder_payload(
+    drive_id: &str,
+    parent_file_id: &str,
+    folder_name: &str,
+) -> serde_json::Value {
+    let parent = parent_file_id.trim();
+    let parent_id = if parent.is_empty() || parent == "/" {
+        "root"
+    } else {
+        parent
+    };
+    serde_json::json!({
+        "drive_id": drive_id.trim(),
+        "parent_file_id": parent_id,
+        "name": folder_name.trim(),
+        "type": "folder",
+        "check_name_mode": "refuse",
+    })
+}
+
+// =============================================================================
+// Cloud OAuth 2.0 PKCE + Refresh Token + OneDrive Graph + /PinShot-DocVault/ Sync
+// =============================================================================
+
+pub const ONEDRIVE_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/me/drive";
+pub const DOC_VAULT_REMOTE_DIR: &str = "/PinShot-DocVault";
+pub const DOC_VAULT_FOLDER_NAME: &str = "PinShot-DocVault";
+pub const DOC_VAULT_MANIFEST_NAME: &str = "_pinshot_vault_manifest.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudOAuthProvider {
+    AliyunDrive,
+    BaiduNetdisk,
+    OneDrive,
+}
+
+impl CloudOAuthProvider {
+    pub fn from_str_or_kind(raw: &str, kind: MediaSourceKind) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "aliyun" | "aliyun_drive" | "alipan" => Some(Self::AliyunDrive),
+            "baidu" | "baidu_netdisk" => Some(Self::BaiduNetdisk),
+            "onedrive" | "onedrive_cloud" | "microsoft" => Some(Self::OneDrive),
+            _ => match kind {
+                MediaSourceKind::AliyunDrive => Some(Self::AliyunDrive),
+                MediaSourceKind::BaiduNetdisk => Some(Self::BaiduNetdisk),
+                MediaSourceKind::OneDrive => Some(Self::OneDrive),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::AliyunDrive => "阿里云盘",
+            Self::BaiduNetdisk => "百度网盘",
+            Self::OneDrive => "OneDrive",
+        }
+    }
+
+    pub fn token_endpoint(self) -> &'static str {
+        match self {
+            Self::AliyunDrive => "https://openapi.alipan.com/oauth/access_token",
+            Self::BaiduNetdisk => "https://openapi.baidu.com/oauth/2.0/token",
+            Self::OneDrive => "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudOAuthTokenBundle {
+    pub provider: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_type: String,
+    pub expires_at_epoch_sec: u64,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl CloudOAuthTokenBundle {
+    /// Returns true if the access token has expired (or will expire within 90 seconds).
+    pub fn is_expired(&self, now_epoch_sec: u64) -> bool {
+        if self.access_token.trim().is_empty() {
+            return true;
+        }
+        if self.expires_at_epoch_sec == 0 {
+            return false;
+        }
+        now_epoch_sec.saturating_add(90) >= self.expires_at_epoch_sec
+    }
+}
+
+/// Generates an RFC 7636 OAuth 2.0 PKCE `(code_verifier, code_challenge_s256)` pair from seed entropy.
+pub fn generate_pkce_verifier_and_challenge(seed_entropy: &[u8]) -> (String, String) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+
+    let mut first = Sha256::new();
+    first.update(b"PinShot-PKCE-v1:");
+    first.update(seed_entropy);
+    let d1 = first.finalize();
+
+    let mut second = Sha256::new();
+    second.update(d1);
+    second.update(seed_entropy);
+    let d2 = second.finalize();
+
+    let mut raw_verifier = [0u8; 48];
+    raw_verifier[..32].copy_from_slice(&d1);
+    raw_verifier[32..48].copy_from_slice(&d2[..16]);
+    let verifier = URL_SAFE_NO_PAD.encode(raw_verifier);
+
+    let mut ch_hasher = Sha256::new();
+    ch_hasher.update(verifier.as_bytes());
+    let challenge = URL_SAFE_NO_PAD.encode(ch_hasher.finalize());
+    (verifier, challenge)
+}
+
+/// Builds the browser authorization URL for Aliyun Drive / Baidu Netdisk / OneDrive OAuth 2.0 PKCE.
+pub fn build_cloud_oauth_authorize_url(
+    provider: CloudOAuthProvider,
+    client_id: &str,
+    redirect_uri: &str,
+    state_nonce: &str,
+    code_challenge: &str,
+) -> Result<String, String> {
+    let cid = client_id.trim();
+    if cid.is_empty() {
+        return Err(format!("请先填写{}开放平台应用 Client ID", provider.display_name()));
+    }
+    if cid.chars().any(char::is_control) {
+        return Err("Client ID 包含非法字符".to_string());
+    }
+    let enc_cid = percent_encode_query_component(cid);
+    let enc_redir = percent_encode_query_component(redirect_uri.trim());
+    let enc_state = percent_encode_query_component(state_nonce.trim());
+    let enc_chal = percent_encode_query_component(code_challenge.trim());
+
+    let url = match provider {
+        CloudOAuthProvider::AliyunDrive => format!(
+            "https://openapi.alipan.com/oauth/authorize?client_id={enc_cid}&redirect_uri={enc_redir}&response_type=code&scope=user%3Abase%2Cfile%3Aall%3Aread%2Cfile%3Aall%3Awrite&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::BaiduNetdisk => format!(
+            "https://openapi.baidu.com/oauth/2.0/authorize?response_type=code&client_id={enc_cid}&redirect_uri={enc_redir}&scope=basic%2Cnetdisk&display=page&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+        CloudOAuthProvider::OneDrive => format!(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id={enc_cid}&response_type=code&redirect_uri={enc_redir}&response_mode=query&scope=Files.ReadWrite%20offline_access%20User.Read&state={enc_state}&code_challenge={enc_chal}&code_challenge_method=S256"
+        ),
+    };
+    Ok(url)
+}
+
+/// Parses the HTTP request target line from the loopback OAuth callback (`GET /oauth/callback?code=...&state=... HTTP/1.1`).
+pub fn parse_oauth_loopback_request_line(
+    request_head: &str,
+    expected_state: &str,
+) -> Result<String, String> {
+    let first_line = request_head.lines().next().unwrap_or("").trim();
+    let target = first_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "无效的本地回调请求格式".to_string())?;
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let mut code_val = String::new();
+    let mut state_val = String::new();
+    let mut err_val = String::new();
+    let mut err_desc = String::new();
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_v = percent_decode_utf8(&v.replace('+', " "));
+        match k {
+            "code" => code_val = decoded_v,
+            "state" => state_val = decoded_v,
+            "error" => err_val = decoded_v,
+            "error_description" => err_desc = decoded_v,
+            _ => {}
+        }
+    }
+
+    if !err_val.is_empty() {
+        let detail = if err_desc.is_empty() {
+            err_val
+        } else {
+            format!("{err_val} ({err_desc})")
+        };
+        return Err(format!("网盘授权未获通过：{detail}"));
+    }
+    if state_val != expected_state {
+        return Err("网盘授权回调状态校验不匹配，已拒绝本次会话".to_string());
+    }
+    if code_val.trim().is_empty() {
+        return Err("网盘授权回调未返回有效的授权码".to_string());
+    }
+    Ok(code_val.trim().to_string())
+}
+
+/// Builds form/JSON parameters for exchanging an OAuth authorization `code` for tokens.
+pub fn build_oauth_code_exchange_params(
+    provider: CloudOAuthProvider,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("client_id".to_string(), client_id.trim().to_string()),
+        ("code".to_string(), code.trim().to_string()),
+        ("redirect_uri".to_string(), redirect_uri.trim().to_string()),
+        ("code_verifier".to_string(), code_verifier.trim().to_string()),
+    ];
+    if !client_secret.trim().is_empty() {
+        params.push(("client_secret".to_string(), client_secret.trim().to_string()));
+    } else if provider == CloudOAuthProvider::BaiduNetdisk {
+        params.push(("client_secret".to_string(), String::new()));
+    }
+    params
+}
+
+/// Builds form/JSON parameters for refreshing an expired OAuth access token via `refresh_token`.
+pub fn build_oauth_refresh_token_params(
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), refresh_token.trim().to_string()),
+    ];
+    if !client_id.trim().is_empty() {
+        params.push(("client_id".to_string(), client_id.trim().to_string()));
+    }
+    if !client_secret.trim().is_empty() {
+        params.push(("client_secret".to_string(), client_secret.trim().to_string()));
+    }
+    params
+}
+
+/// Parses token endpoint JSON from Aliyun Drive / Baidu Netdisk / OneDrive into `CloudOAuthTokenBundle`.
+pub fn parse_oauth_token_response_json(
+    provider: CloudOAuthProvider,
+    raw_json: &str,
+    now_epoch_sec: u64,
+    fallback_refresh_token: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<CloudOAuthTokenBundle, String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("解析{}令牌响应失败: {e}", provider.display_name()))?;
+    if let Some(err) = val
+        .get("error")
+        .or_else(|| val.get("code"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let desc = val
+            .get("error_description")
+            .or_else(|| val.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(err);
+        return Err(format!("{}令牌换取失败（{err}）：{desc}", provider.display_name()));
+    }
+
+    let access_token = val
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{}未返回有效的 access_token", provider.display_name()))?
+        .to_string();
+
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_refresh_token.trim())
+        .to_string();
+
+    let expires_in = val
+        .get("expires_in")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(7200)
+        .clamp(60, 86_400 * 90);
+
+    let token_type = val
+        .get("token_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Bearer")
+        .to_string();
+
+    let provider_tag = match provider {
+        CloudOAuthProvider::AliyunDrive => "aliyun_drive",
+        CloudOAuthProvider::BaiduNetdisk => "baidu_netdisk",
+        CloudOAuthProvider::OneDrive => "onedrive",
+    };
+
+    Ok(CloudOAuthTokenBundle {
+        provider: provider_tag.to_string(),
+        access_token,
+        refresh_token,
+        token_type,
+        expires_at_epoch_sec: now_epoch_sec.saturating_add(expires_in),
+        client_id: client_id.trim().to_string(),
+        client_secret: client_secret.trim().to_string(),
+    })
+}
+
+/// Builds Microsoft Graph OneDrive directory children URL for a normalized POSIX path (`/` or `/Docs`).
+pub fn build_onedrive_children_url(dir_path: &str) -> String {
+    let norm = normalize_cloud_dir_path(dir_path);
+    if norm == "/" {
+        format!("{ONEDRIVE_GRAPH_BASE}/root/children?$top=200")
+    } else {
+        let encoded = norm
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_encode_query_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{ONEDRIVE_GRAPH_BASE}/root:/{encoded}:/children?$top=200")
+    }
+}
+
+/// Builds Microsoft Graph OneDrive direct content PUT upload URL for `(remote_dir, file_name)`.
+pub fn build_onedrive_upload_url(remote_dir: &str, file_name: &str) -> String {
+    let norm = normalize_cloud_dir_path(remote_dir);
+    let combined = if norm == "/" {
+        format!("/{}", file_name.trim_matches('/'))
+    } else {
+        format!("{norm}/{}", file_name.trim_matches('/'))
+    };
+    let encoded = combined
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_encode_query_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{ONEDRIVE_GRAPH_BASE}/root:/{encoded}:/content")
+}
+
+/// Builds Microsoft Graph OneDrive download URL for an item ID or path.
+pub fn build_onedrive_download_url(item_id_or_path: &str) -> String {
+    let trimmed = item_id_or_path.trim();
+    if trimmed.starts_with('/') {
+        let encoded = normalize_cloud_dir_path(trimmed)
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_encode_query_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("{ONEDRIVE_GRAPH_BASE}/root:/{encoded}:/content")
+    } else {
+        format!(
+            "{ONEDRIVE_GRAPH_BASE}/items/{}/content",
+            percent_encode_query_component(trimmed)
+        )
+    }
+}
+
+/// Parses Microsoft Graph OneDrive `/children` JSON into normalized `DocCloudEntry` items.
+pub fn parse_onedrive_file_list_json(
+    source_id: &str,
+    parent_dir: &str,
+    raw_json: &str,
+) -> Result<Vec<DocCloudEntry>, String> {
+    let val: serde_json::Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("解析 OneDrive 目录列表 JSON 失败: {e}"))?;
+    if let Some(err_obj) = val.get("error") {
+        let msg = err_obj
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("OneDrive 接口访问失败");
+        return Err(format!("OneDrive 接口返回错误：{msg}"));
+    }
+    let Some(items) = val.get("value").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let norm_parent = normalize_cloud_dir_path(parent_dir);
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let is_dir = item.get("folder").is_some();
+        let size_bytes = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let modified_at = item
+            .get("lastModifiedDateTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let full_path = if norm_parent == "/" {
+            format!("/{name}")
+        } else {
+            format!("{norm_parent}/{name}")
+        };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            lowercase_extension(name)
+        };
+        let download_url = item
+            .get("@microsoft.graph.downloadUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let category = classify_doc_cloud_category(name, is_dir);
+        out.push(DocCloudEntry {
+            id: id.to_string(),
+            source_id: source_id.to_string(),
+            name: name.to_string(),
+            path: if is_dir { full_path } else { id.to_string() },
+            is_dir,
+            size_bytes,
+            modified_at,
+            ext,
+            category,
+            download_url,
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocVaultSyncFileMeta {
+    pub name: String,
+    pub remote_id_or_path: String,
+    pub size_bytes: u64,
+    pub modified_epoch_sec: u64,
+    pub sha1: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocVaultManifest {
+    pub version: u32,
+    pub updated_at_epoch_sec: u64,
+    pub entries: std::collections::BTreeMap<String, DocVaultSyncFileMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocVaultSyncOp {
+    UploadLocalToRemote {
+        name: String,
+        is_conflict_lww: bool,
+    },
+    DownloadRemoteToLocal {
+        name: String,
+        remote_id_or_path: String,
+        is_conflict_lww: bool,
+    },
+    SkipAlreadySynced {
+        name: String,
+    },
+}
+
+/// Parses common timestamp strings (Unix epoch seconds, ISO-8601 `2026-08-01T10:20:30Z`,
+/// or Basic HTTP date components) into approximate epoch seconds for Last-Write-Wins comparison.
+pub fn parse_cloud_modified_epoch_sec(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if let Ok(sec) = trimmed.parse::<u64>() {
+        return if sec > 10_000_000_000 { sec / 1000 } else { sec };
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt.timestamp().max(0) as u64;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return dt.timestamp().max(0) as u64;
+    }
+    0
+}
+
+/// Computes a deterministic Last-Write-Wins (LWW) bidirectional sync plan between a local
+/// scanned/converted document folder and `/PinShot-DocVault/` on a remote cloud drive.
+pub fn plan_doc_vault_bidirectional_sync(
+    local_files: &[DocVaultSyncFileMeta],
+    remote_files: &[DocVaultSyncFileMeta],
+    prev_manifest: Option<&DocVaultManifest>,
+) -> Vec<DocVaultSyncOp> {
+    let mut local_map: std::collections::BTreeMap<String, &DocVaultSyncFileMeta> =
+        std::collections::BTreeMap::new();
+    for lf in local_files {
+        let name = lf.name.trim();
+        if name.is_empty() || name == DOC_VAULT_MANIFEST_NAME || name.starts_with('.') {
+            continue;
+        }
+        local_map.insert(name.to_string(), lf);
+    }
+
+    let mut remote_map: std::collections::BTreeMap<String, &DocVaultSyncFileMeta> =
+        std::collections::BTreeMap::new();
+    for rf in remote_files {
+        let name = rf.name.trim();
+        if name.is_empty() || name == DOC_VAULT_MANIFEST_NAME || name.starts_with('.') {
+            continue;
+        }
+        remote_map.insert(name.to_string(), rf);
+    }
+
+    let mut all_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    all_names.extend(local_map.keys().cloned());
+    all_names.extend(remote_map.keys().cloned());
+
+    let mut ops = Vec::with_capacity(all_names.len());
+
+    for name in all_names {
+        match (local_map.get(&name).copied(), remote_map.get(&name).copied()) {
+            (Some(_lf), None) => {
+                ops.push(DocVaultSyncOp::UploadLocalToRemote {
+                    name,
+                    is_conflict_lww: false,
+                });
+            }
+            (None, Some(rf)) => {
+                ops.push(DocVaultSyncOp::DownloadRemoteToLocal {
+                    name,
+                    remote_id_or_path: rf.remote_id_or_path.clone(),
+                    is_conflict_lww: false,
+                });
+            }
+            (Some(lf), Some(rf)) => {
+                let same_sha = !lf.sha1.is_empty() && !rf.sha1.is_empty() && lf.sha1 == rf.sha1;
+                let prev_rec = prev_manifest.and_then(|m| m.entries.get(&name));
+                let unchanged_since_manifest = prev_rec.is_some_and(|pr| {
+                    pr.size_bytes == lf.size_bytes
+                        && pr.size_bytes == rf.size_bytes
+                        && (pr.sha1.is_empty() || lf.sha1.is_empty() || pr.sha1 == lf.sha1)
+                        && lf.modified_epoch_sec.abs_diff(rf.modified_epoch_sec) <= 3
+                });
+                let close_time_same_size = lf.size_bytes == rf.size_bytes
+                    && (rf.modified_epoch_sec == 0
+                        || lf.modified_epoch_sec.abs_diff(rf.modified_epoch_sec) <= 3);
+
+                if same_sha || unchanged_since_manifest || close_time_same_size {
+                    ops.push(DocVaultSyncOp::SkipAlreadySynced { name });
+                } else if lf.modified_epoch_sec >= rf.modified_epoch_sec {
+                    ops.push(DocVaultSyncOp::UploadLocalToRemote {
+                        name,
+                        is_conflict_lww: true,
+                    });
+                } else {
+                    ops.push(DocVaultSyncOp::DownloadRemoteToLocal {
+                        name,
+                        remote_id_or_path: rf.remote_id_or_path.clone(),
+                        is_conflict_lww: true,
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    ops
+}
+
 /// Validates and normalizes SMB share endpoint (`\\host\share\sub` or `smb://host/share/sub`).
 /// Rejects shell metacharacters and path traversal sequences.
 pub fn normalize_smb_unc_path(raw: &str) -> Result<String, String> {
@@ -1465,5 +2039,123 @@ mod tests {
             parse_baidu_precreate_upload_id_json(r#"{"errno":0,"uploadid":"P1-xyz"}"#).unwrap(),
             "P1-xyz"
         );
+    }
+
+    #[test]
+    fn cloud_oauth_pkce_token_refresh_onedrive_and_doc_vault_sync_plan_work() {
+        let (verifier, challenge) = generate_pkce_verifier_and_challenge(b"entropy-seed-2026");
+        assert!(verifier.len() >= 43 && verifier.len() <= 128);
+        assert!(!challenge.is_empty() && verifier != challenge);
+
+        let auth_url = build_cloud_oauth_authorize_url(
+            CloudOAuthProvider::AliyunDrive,
+            "cli_9988",
+            "http://127.0.0.1:54321/oauth/callback",
+            "st_nonce_1",
+            &challenge,
+        )
+        .unwrap();
+        assert!(auth_url.starts_with("https://openapi.alipan.com/oauth/authorize?"));
+        assert!(auth_url.contains("code_challenge_method=S256"));
+
+        let req_head = "GET /oauth/callback?code=auth_code_777&state=st_nonce_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        assert_eq!(
+            parse_oauth_loopback_request_line(req_head, "st_nonce_1").unwrap(),
+            "auth_code_777"
+        );
+        assert!(parse_oauth_loopback_request_line(req_head, "wrong_state").is_err());
+
+        let bundle = parse_oauth_token_response_json(
+            CloudOAuthProvider::OneDrive,
+            r#"{"access_token":"acc_1","refresh_token":"ref_1","expires_in":3600,"token_type":"Bearer"}"#,
+            1_700_000_000,
+            "",
+            "cid_od",
+            "",
+        )
+        .unwrap();
+        assert_eq!(bundle.access_token, "acc_1");
+        assert_eq!(bundle.refresh_token, "ref_1");
+        assert!(!bundle.is_expired(1_700_003_000));
+        assert!(bundle.is_expired(1_700_003_550));
+
+        let od_entries = parse_onedrive_file_list_json(
+            "src_od",
+            "/PinShot-DocVault",
+            r#"{"value":[
+                {"id":"od_d1","name":"归档","folder":{"childCount":2},"size":0,"lastModifiedDateTime":"2026-08-01T10:00:00Z"},
+                {"id":"od_f1","name":"合同.pdf","size":12345,"lastModifiedDateTime":"2026-08-01T11:00:00Z"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(od_entries.len(), 2);
+        assert!(od_entries[0].is_dir);
+        assert_eq!(od_entries[1].id, "od_f1");
+        assert_eq!(od_entries[1].category, "pdf");
+
+        let local = vec![
+            DocVaultSyncFileMeta {
+                name: "local_only.pdf".into(),
+                remote_id_or_path: String::new(),
+                size_bytes: 1024,
+                modified_epoch_sec: 1000,
+                sha1: "aaa".into(),
+            },
+            DocVaultSyncFileMeta {
+                name: "same.docx".into(),
+                remote_id_or_path: String::new(),
+                size_bytes: 2048,
+                modified_epoch_sec: 2000,
+                sha1: "bbb".into(),
+            },
+            DocVaultSyncFileMeta {
+                name: "conflict.xlsx".into(),
+                remote_id_or_path: String::new(),
+                size_bytes: 4096,
+                modified_epoch_sec: 5000,
+                sha1: "ccc_new".into(),
+            },
+        ];
+        let remote = vec![
+            DocVaultSyncFileMeta {
+                name: "remote_only.pptx".into(),
+                remote_id_or_path: "rem_1".into(),
+                size_bytes: 3000,
+                modified_epoch_sec: 1500,
+                sha1: "ddd".into(),
+            },
+            DocVaultSyncFileMeta {
+                name: "same.docx".into(),
+                remote_id_or_path: "rem_2".into(),
+                size_bytes: 2048,
+                modified_epoch_sec: 2001,
+                sha1: "bbb".into(),
+            },
+            DocVaultSyncFileMeta {
+                name: "conflict.xlsx".into(),
+                remote_id_or_path: "rem_3".into(),
+                size_bytes: 3500,
+                modified_epoch_sec: 4000,
+                sha1: "ccc_old".into(),
+            },
+        ];
+        let plan = plan_doc_vault_bidirectional_sync(&local, &remote, None);
+        assert_eq!(plan.len(), 4);
+        assert!(plan.contains(&DocVaultSyncOp::UploadLocalToRemote {
+            name: "local_only.pdf".into(),
+            is_conflict_lww: false,
+        }));
+        assert!(plan.contains(&DocVaultSyncOp::DownloadRemoteToLocal {
+            name: "remote_only.pptx".into(),
+            remote_id_or_path: "rem_1".into(),
+            is_conflict_lww: false,
+        }));
+        assert!(plan.contains(&DocVaultSyncOp::SkipAlreadySynced {
+            name: "same.docx".into(),
+        }));
+        assert!(plan.contains(&DocVaultSyncOp::UploadLocalToRemote {
+            name: "conflict.xlsx".into(),
+            is_conflict_lww: true,
+        }));
     }
 }

@@ -3,9 +3,20 @@
   import Icon from '../components/Icon.svelte';
   import BeautifyPanel from '../components/BeautifyPanel.svelte';
   import ShareLinkModal, {
+    type OfficialShareMediaPayload,
     type SharePagePublishResult,
     type SharePagePublishSpec,
   } from '../components/ShareLinkModal.svelte';
+  import {
+    MOCKUP_BACKDROP_OPTIONS,
+    MOCKUP_FRAME_PRESETS,
+    computeMockupLayout,
+    createDefaultMockupFrameConfig,
+    drawMockupFrameToContext,
+    type MockupBackdropStyle,
+    type MockupFrameConfig,
+    type MockupFrameId,
+  } from '../lib/mockupFrames';
   import {
     ANNOTATION_COLORS,
     STICKER_PRESETS,
@@ -177,6 +188,9 @@
 
   // Panels, modals & feedback
   let showBeautifyPanel = $state(false);
+  let showMockupPanel = $state(false);
+  let mockupConfig = $state<MockupFrameConfig>(createDefaultMockupFrameConfig());
+  let contentCompositeCanvas: HTMLCanvasElement | null = null;
   let showShareModal = $state(false);
   let busy = $state(false);
   let statusNotice = $state('');
@@ -199,8 +213,14 @@
   const hasSelection = $derived(selectedIds.length > 0);
   const hasMultiSelection = $derived(selectedIds.length >= 2);
   const effectiveStepNext = $derived(customStepNext ?? getNextStepNumber(annotations));
-  const displayWidthPx = $derived(Math.max(1, Math.round(canvasWidth * zoom)));
-  const displayHeightPx = $derived(Math.max(1, Math.round(canvasHeight * zoom)));
+  const mockupLayout = $derived(
+    computeMockupLayout(Math.max(1, canvasWidth), Math.max(1, canvasHeight), mockupConfig)
+  );
+  const displayWidthPx = $derived(Math.max(1, Math.round(mockupLayout.totalWidth * zoom)));
+  const displayHeightPx = $derived(Math.max(1, Math.round(mockupLayout.totalHeight * zoom)));
+  const activeMockupPreset = $derived(
+    MOCKUP_FRAME_PRESETS.find((p) => p.id === mockupConfig.frameId) ?? MOCKUP_FRAME_PRESETS[0]
+  );
 
   const showShapeFillControl = $derived(activeTool === 'rect' || activeTool === 'ellipse');
   const showTextBgControl = $derived(activeTool === 'text' || activeTool === 'callout');
@@ -292,9 +312,11 @@
       zoom = 1;
       return;
     }
+    const totalW = Math.max(1, mockupLayout.totalWidth);
+    const totalH = Math.max(1, mockupLayout.totalHeight);
     const availW = Math.max(240, stageScrollEl.clientWidth - 64);
     const availH = Math.max(200, stageScrollEl.clientHeight - 64);
-    const ratio = Math.min(1, availW / canvasWidth, availH / canvasHeight);
+    const ratio = Math.min(1, availW / totalW, availH / totalH);
     zoom = Math.max(0.25, Math.min(4, Math.round(ratio * 100) / 100));
   }
 
@@ -348,35 +370,44 @@
     img.src = `${frameUrl(next.frameId)}?t=${next.createdAt}`;
   }
 
-  function redrawStage(): void {
-    if (!displayCanvasEl || !workCanvas || !frameLoaded) return;
-    if (displayCanvasEl.width !== canvasWidth || displayCanvasEl.height !== canvasHeight) {
-      displayCanvasEl.width = canvasWidth;
-      displayCanvasEl.height = canvasHeight;
+  function renderAnnotatedContentCanvas(includeSelectionHandles: boolean): HTMLCanvasElement {
+    if (!contentCompositeCanvas) {
+      contentCompositeCanvas = document.createElement('canvas');
     }
-    const ctx = displayCanvasEl.getContext('2d');
-    if (!ctx) return;
+    if (
+      contentCompositeCanvas.width !== canvasWidth ||
+      contentCompositeCanvas.height !== canvasHeight
+    ) {
+      contentCompositeCanvas.width = Math.max(1, canvasWidth);
+      contentCompositeCanvas.height = Math.max(1, canvasHeight);
+    }
+    const cctx = contentCompositeCanvas.getContext('2d');
+    if (!cctx || !workCanvas) return contentCompositeCanvas;
 
-    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-    ctx.drawImage(workCanvas, 0, 0);
+    cctx.clearRect(0, 0, canvasWidth, canvasHeight);
+    cctx.drawImage(workCanvas, 0, 0);
 
-    const visibleAnnotations = textDraft?.editingId
-      ? annotations.filter((it) => it.id !== textDraft?.editingId)
-      : annotations;
-    const renderItems = draftItem ? [...visibleAnnotations, draftItem] : visibleAnnotations;
+    const visibleAnnotations =
+      includeSelectionHandles && textDraft?.editingId
+        ? annotations.filter((it) => it.id !== textDraft?.editingId)
+        : annotations;
+    const renderItems =
+      includeSelectionHandles && draftItem
+        ? [...visibleAnnotations, draftItem]
+        : visibleAnnotations;
 
     if (renderItems.length > 0) {
       renderAnnotationsToContext(
-        ctx,
+        cctx,
         renderItems,
         canvasWidth,
         canvasHeight,
         1,
-        primarySelectedId,
-        activeTool === 'select' && !cropMode,
+        includeSelectionHandles ? primarySelectedId : null,
+        includeSelectionHandles && activeTool === 'select' && !cropMode,
         1,
         pixelPatchCache,
-        selectedIds
+        includeSelectionHandles ? selectedIds : []
       );
     }
 
@@ -386,8 +417,30 @@
       beautifyConfig.watermark.enabled &&
       beautifyConfig.watermark.text.trim().length > 0
     ) {
-      renderWatermarkToContext(ctx, canvasWidth, canvasHeight, beautifyConfig.watermark, 1);
+      renderWatermarkToContext(cctx, canvasWidth, canvasHeight, beautifyConfig.watermark, 1);
     }
+    return contentCompositeCanvas;
+  }
+
+  function redrawStage(): void {
+    if (!displayCanvasEl || !workCanvas || !frameLoaded) return;
+    const contentSurf = renderAnnotatedContentCanvas(true);
+    const layout = computeMockupLayout(canvasWidth, canvasHeight, mockupConfig);
+
+    if (
+      displayCanvasEl.width !== layout.totalWidth ||
+      displayCanvasEl.height !== layout.totalHeight
+    ) {
+      displayCanvasEl.width = layout.totalWidth;
+      displayCanvasEl.height = layout.totalHeight;
+    }
+    const ctx = displayCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    drawMockupFrameToContext(ctx, contentSurf, mockupConfig, layout, {
+      width: canvasWidth,
+      height: canvasHeight,
+    });
   }
 
   $effect(() => {
@@ -401,6 +454,7 @@
     void cropMode;
     void showBeautifyPanel;
     void beautifyConfig;
+    void mockupConfig;
     void textDraft;
     redrawStage();
   });
@@ -418,11 +472,11 @@
   function clientToCanvasPoint(clientX: number, clientY: number): { x: number; y: number } {
     if (!displayCanvasEl) return { x: 0, y: 0 };
     const rect = displayCanvasEl.getBoundingClientRect();
-    const scaleX = rect.width > 0 ? canvasWidth / rect.width : 1;
-    const scaleY = rect.height > 0 ? canvasHeight / rect.height : 1;
+    const scaleX = rect.width > 0 ? mockupLayout.totalWidth / rect.width : 1;
+    const scaleY = rect.height > 0 ? mockupLayout.totalHeight / rect.height : 1;
     return {
-      x: (clientX - rect.left) * scaleX,
-      y: (clientY - rect.top) * scaleY,
+      x: (clientX - rect.left) * scaleX - mockupLayout.contentX,
+      y: (clientY - rect.top) * scaleY - mockupLayout.contentY,
     };
   }
 
@@ -1058,6 +1112,8 @@
     if (e.key === 'Escape') {
       if (cropMode) {
         cropMode = false;
+      } else if (showMockupPanel) {
+        showMockupPanel = false;
       } else if (showBeautifyPanel) {
         showBeautifyPanel = false;
       } else if (activeTool !== 'select') {
@@ -1103,19 +1159,77 @@
     }
   }
 
+  function selectMockupPreset(frameId: MockupFrameId): void {
+    const found = MOCKUP_FRAME_PRESETS.find((p) => p.id === frameId);
+    const prevPreset = MOCKUP_FRAME_PRESETS.find((p) => p.id === mockupConfig.frameId);
+    const shouldSwapTitle =
+      found &&
+      (!mockupConfig.titleText.trim() ||
+        (prevPreset && mockupConfig.titleText.trim() === prevPreset.defaultTitle));
+    mockupConfig = {
+      ...mockupConfig,
+      frameId,
+      titleText: shouldSwapTitle ? found.defaultTitle : mockupConfig.titleText,
+    };
+    requestAnimationFrame(() => {
+      fitCanvasToViewport();
+      redrawStage();
+    });
+  }
+
   function flattenForExport(): { rgba: Uint8Array; width: number; height: number } {
     if (!workCanvas || canvasWidth <= 0 || canvasHeight <= 0) {
       throw new Error('当前没有可导出的图片画面');
     }
     const useBeautify = showBeautifyPanel && isPro && beautifyConfig.enabled;
-    return exportAnnotatedSelectionRgba(
-      workCanvas,
-      { x: 0, y: 0, width: canvasWidth, height: canvasHeight },
-      annotations,
-      1,
-      { x: 0, y: 0, width: canvasWidth, height: canvasHeight },
-      useBeautify ? beautifyConfig.watermark : null
-    );
+    if (mockupConfig.frameId === 'none') {
+      return exportAnnotatedSelectionRgba(
+        workCanvas,
+        { x: 0, y: 0, width: canvasWidth, height: canvasHeight },
+        annotations,
+        1,
+        { x: 0, y: 0, width: canvasWidth, height: canvasHeight },
+        useBeautify ? beautifyConfig.watermark : null
+      );
+    }
+
+    const cleanContent = renderAnnotatedContentCanvas(false);
+    const layout = computeMockupLayout(canvasWidth, canvasHeight, mockupConfig);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = Math.max(1, layout.totalWidth);
+    outCanvas.height = Math.max(1, layout.totalHeight);
+    const octx = outCanvas.getContext('2d');
+    if (!octx) {
+      throw new Error('初始化样机导出画布失败');
+    }
+    drawMockupFrameToContext(octx, cleanContent, mockupConfig, layout, {
+      width: canvasWidth,
+      height: canvasHeight,
+    });
+    const imgData = octx.getImageData(0, 0, outCanvas.width, outCanvas.height);
+    return {
+      rgba: new Uint8Array(imgData.data.buffer, imgData.data.byteOffset, imgData.data.byteLength),
+      width: outCanvas.width,
+      height: outCanvas.height,
+    };
+  }
+
+  async function buildOfficialSharePayload(): Promise<OfficialShareMediaPayload> {
+    if (!workCanvas || !frameLoaded) {
+      throw new Error('请先载入需要分享的截图画面');
+    }
+    if (textDraft) commitTextDraft();
+    const flat = flattenForExport();
+    const useBeautify =
+      showBeautifyPanel && isPro && beautifyConfig.enabled && mockupConfig.frameId === 'none';
+    return {
+      bytes: flat.rgba,
+      pixelFormat: 'rgba',
+      mimeType: 'image/png',
+      width: flat.width,
+      height: flat.height,
+      beautify: useBeautify ? beautifyConfig : undefined,
+    };
   }
 
   async function handleExportAction(action: 'copy' | 'save' | 'pin'): Promise<void> {
@@ -1320,6 +1434,11 @@
       workCanvas.height = 0;
       workCanvas = null;
     }
+    if (contentCompositeCanvas) {
+      contentCompositeCanvas.width = 0;
+      contentCompositeCanvas.height = 0;
+      contentCompositeCanvas = null;
+    }
   });
 </script>
 
@@ -1473,6 +1592,23 @@
       <button
         type="button"
         class="top-btn"
+        class:active={showMockupPanel || mockupConfig.frameId !== 'none'}
+        disabled={!frameLoaded}
+        title="为截图套用高清桌面窗口、浏览器、旗舰手机、超薄笔记本、平板或悬浮磨砂玻璃外壳"
+        aria-label="开关样机与窗口外壳面板"
+        onclick={() => {
+          showMockupPanel = !showMockupPanel;
+        }}
+      >
+        <Icon name="monitor" size={14} />
+        <span>
+          {mockupConfig.frameId === 'none' ? '样机外壳' : `外壳·${activeMockupPreset.name}`}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="top-btn"
         class:active={showBeautifyPanel}
         disabled={!frameLoaded}
         title="开关圆角阴影与渐变衬底美化面板"
@@ -1493,18 +1629,14 @@
         type="button"
         class="top-btn"
         disabled={!frameLoaded || busy}
-        title="生成带品牌署名与可选访问密码保护的静态分享页"
-        aria-label="打开品牌分享页工作室"
-        onclick={async () => {
-          if (!isPro) {
-            await openPaywall('cloud_upload').catch(() => {});
-            return;
-          }
+        title="一键生成 fwpt.cn 免配置云闪传短链与画面空间锚点批注页"
+        aria-label="打开云端短链与空间批注分享弹窗"
+        onclick={() => {
           showShareModal = true;
         }}
       >
-        <Icon name="globe" size={14} />
-        <span>分享页</span>
+        <Icon name="cloud" size={14} />
+        <span>云闪传短链</span>
       </button>
 
       <div class="sep"></div>
@@ -1909,8 +2041,8 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="crop-box"
-              style:left="{Math.round(cropRect.x * zoom)}px"
-              style:top="{Math.round(cropRect.y * zoom)}px"
+              style:left="{Math.round((mockupLayout.contentX + cropRect.x) * zoom)}px"
+              style:top="{Math.round((mockupLayout.contentY + cropRect.y) * zoom)}px"
               style:width="{Math.round(cropRect.width * zoom)}px"
               style:height="{Math.round(cropRect.height * zoom)}px"
               onmousedown={(e) => handleCropHandleDown('move', e)}
@@ -1945,8 +2077,8 @@
           {#if textDraft}
             <div
               class="inline-text-wrap"
-              style:left="{Math.round(textDraft.x * zoom)}px"
-              style:top="{Math.round(textDraft.y * zoom)}px"
+              style:left="{Math.round((mockupLayout.contentX + textDraft.x) * zoom)}px"
+              style:top="{Math.round((mockupLayout.contentY + textDraft.y) * zoom)}px"
             >
               <textarea
                 bind:this={textAreaEl}
@@ -1969,12 +2101,120 @@
   <!-- Bottom Status Strip -->
   <footer class="status-bar">
     <span class="mono">
-      {frameLoaded ? `${canvasWidth} × ${canvasHeight} px · ${annotations.length} 项标注` : '等待载入画面'}
+      {frameLoaded
+        ? `${mockupLayout.totalWidth} × ${mockupLayout.totalHeight} px${mockupConfig.frameId !== 'none' ? `（含${activeMockupPreset.name}）` : ''} · ${annotations.length} 项标注`
+        : '等待载入画面'}
     </span>
     <span class="status-tip">
-      {statusNotice || '提示：Shift+点击可多选对齐 · 双击文字或气泡可编辑 · Ctrl+V 直接粘贴叠加拼图 · Ctrl+滚轮缩放'}
+      {statusNotice || '提示：Shift+点击可多选对齐 · 双击文字或气泡可编辑 · 可一键套用设备样机外壳或生成云闪传批注短链'}
     </span>
   </footer>
+
+  {#if showMockupPanel}
+    <aside class="mockup-floating-panel" aria-label="设备样机与窗口外壳设置面板">
+      <div class="mockup-head">
+        <strong>设备与窗口样机外壳</strong>
+        <button
+          type="button"
+          class="prop-btn"
+          aria-label="关闭样机外壳面板"
+          onclick={() => (showMockupPanel = false)}
+        >
+          ✕
+        </button>
+      </div>
+
+      <div class="mockup-grid" role="group" aria-label="选择样机外壳预设">
+        {#each MOCKUP_FRAME_PRESETS as preset (preset.id)}
+          <button
+            type="button"
+            class="mockup-card"
+            class:active={mockupConfig.frameId === preset.id}
+            aria-pressed={mockupConfig.frameId === preset.id}
+            aria-label={`应用样机外壳 ${preset.name}`}
+            onclick={() => selectMockupPreset(preset.id)}
+          >
+            <span class="mockup-badge">{preset.badge}</span>
+            <span class="mockup-name">{preset.name}</span>
+          </button>
+        {/each}
+      </div>
+
+      {#if mockupConfig.frameId !== 'none'}
+        <label class="mockup-field">
+          <span>{activeMockupPreset.isUrlTitle ? '浏览器地址栏文本' : '窗口标题 / 顶部说明'}</span>
+          <input
+            type="text"
+            class="mockup-input"
+            maxlength="80"
+            value={mockupConfig.titleText}
+            placeholder={activeMockupPreset.isUrlTitle ? 'https://fwpt.cn' : '输入窗口标题（留空可隐藏）'}
+            aria-label="编辑样机外壳标题或网址文字"
+            oninput={(e) => {
+              mockupConfig = { ...mockupConfig, titleText: e.currentTarget.value };
+            }}
+          />
+        </label>
+
+        <div class="mockup-field">
+          <span>衬底背景风格</span>
+          <div class="backdrop-swatches" role="group" aria-label="选择样机外围衬底背景">
+            {#each MOCKUP_BACKDROP_OPTIONS as opt (opt.id)}
+              <button
+                type="button"
+                class="bd-swatch"
+                class:active={mockupConfig.backdropStyle === opt.id}
+                style:background={opt.previewCss}
+                title={opt.label}
+                aria-label={`衬底背景设为${opt.label}`}
+                onclick={() => {
+                  mockupConfig = { ...mockupConfig, backdropStyle: opt.id as MockupBackdropStyle };
+                }}
+              >
+                <span>{opt.label}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <label class="mockup-field">
+          <div class="mockup-row">
+            <span>外边距留白</span>
+            <span class="mono">{mockupConfig.paddingPx} px</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="140"
+            step="4"
+            value={mockupConfig.paddingPx}
+            aria-label="调节样机外边距留白像素"
+            oninput={(e) => {
+              mockupConfig = { ...mockupConfig, paddingPx: Number(e.currentTarget.value) };
+            }}
+          />
+        </label>
+
+        <label class="mockup-field">
+          <div class="mockup-row">
+            <span>立体投影强度</span>
+            <span class="mono">{Math.round(mockupConfig.shadowStrength * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.05"
+            value={mockupConfig.shadowStrength}
+            aria-label="调节样机外壳立体投影强度"
+            oninput={(e) => {
+              mockupConfig = { ...mockupConfig, shadowStrength: Number(e.currentTarget.value) };
+            }}
+          />
+        </label>
+      {/if}
+    </aside>
+  {/if}
 
   {#if showBeautifyPanel}
     <BeautifyPanel
@@ -1989,9 +2229,10 @@
     defaultTitle="瞬贴精修标注图"
     defaultBrandName="瞬贴 PinShot"
     mediaKind="image"
-    width={canvasWidth}
-    height={canvasHeight}
-    onPublish={handlePublishSharePage}
+    width={mockupLayout.totalWidth}
+    height={mockupLayout.totalHeight}
+    getOfficialMediaPayload={buildOfficialSharePayload}
+    onPublish={isPro ? handlePublishSharePage : undefined}
     onClose={() => (showShareModal = false)}
   />
 </div>
@@ -2446,5 +2687,126 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .mockup-floating-panel {
+    position: fixed;
+    top: 86px;
+    right: 16px;
+    width: 312px;
+    max-height: calc(100vh - 124px);
+    overflow-y: auto;
+    z-index: 45;
+    padding: 13px 14px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  .mockup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+
+  .mockup-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .mockup-card {
+    padding: 7px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-subtle);
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    text-align: left;
+  }
+
+  .mockup-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-card-hover);
+  }
+
+  .mockup-card.active {
+    border-color: var(--brand-primary);
+    background: var(--brand-soft);
+    color: var(--brand-text);
+  }
+
+  .mockup-badge {
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.72;
+  }
+
+  .mockup-name {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  .mockup-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .mockup-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .mockup-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .backdrop-swatches {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .bd-swatch {
+    height: 28px;
+    border-radius: 7px;
+    border: 1.5px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 4px;
+  }
+
+  .bd-swatch span {
+    font-size: 10px;
+    font-weight: 700;
+    color: #ffffff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.78);
+  }
+
+  .bd-swatch.active {
+    border-color: var(--brand-primary);
+    box-shadow: 0 0 0 2px var(--brand-ring);
   }
 </style>

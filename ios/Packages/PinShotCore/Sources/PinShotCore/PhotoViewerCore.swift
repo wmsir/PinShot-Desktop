@@ -14,7 +14,7 @@ public enum ViewerBackdropMode: String, CaseIterable, Codable, Sendable {
 }
 
 public enum ViewerSortField: String, CaseIterable, Codable, Sendable {
-    case name, modified, size, format
+    case name, modified, size, format, rating
 
     public var label: String {
         switch self {
@@ -22,7 +22,50 @@ public enum ViewerSortField: String, CaseIterable, Codable, Sendable {
         case .modified: return "修改时间"
         case .size: return "文件大小"
         case .format: return "格式"
+        case .rating: return "星级评分"
         }
+    }
+}
+
+public enum PhotoColorTag: String, CaseIterable, Codable, Sendable {
+    case none, red, amber, green, blue, purple
+
+    public var label: String {
+        switch self {
+        case .none: return "无标签"
+        case .red: return "红标"
+        case .amber: return "橙黄"
+        case .green: return "绿标"
+        case .blue: return "蓝标"
+        case .purple: return "紫标"
+        }
+    }
+
+    public var hexColor: String {
+        switch self {
+        case .none: return "#64748B"
+        case .red: return "#EF4444"
+        case .amber: return "#F59E0B"
+        case .green: return "#10B981"
+        case .blue: return "#3B82F6"
+        case .purple: return "#A855F7"
+        }
+    }
+}
+
+public struct PhotoGpsCluster: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var centerLat: Double
+    public var centerLon: Double
+    public var itemKeys: [String]
+
+    public init(id: String, label: String, centerLat: Double, centerLon: Double, itemKeys: [String]) {
+        self.id = id
+        self.label = label
+        self.centerLat = centerLat
+        self.centerLon = centerLon
+        self.itemKeys = itemKeys
     }
 }
 
@@ -134,6 +177,8 @@ public struct PhotoViewerAlbumItem: Identifiable, Codable, Equatable, Sendable {
     public var height: Int
     public var isPdf: Bool
     public var isPhotosAsset: Bool
+    public var gpsLat: Double?
+    public var gpsLon: Double?
 
     public init(
         id: String,
@@ -146,7 +191,9 @@ public struct PhotoViewerAlbumItem: Identifiable, Codable, Equatable, Sendable {
         width: Int = 0,
         height: Int = 0,
         isPdf: Bool = false,
-        isPhotosAsset: Bool = false
+        isPhotosAsset: Bool = false,
+        gpsLat: Double? = nil,
+        gpsLon: Double? = nil
     ) {
         self.id = id
         self.sourceKey = sourceKey
@@ -159,6 +206,8 @@ public struct PhotoViewerAlbumItem: Identifiable, Codable, Equatable, Sendable {
         self.height = height
         self.isPdf = isPdf
         self.isPhotosAsset = isPhotosAsset
+        self.gpsLat = gpsLat
+        self.gpsLon = gpsLon
     }
 }
 
@@ -345,17 +394,26 @@ public enum PhotoViewerAlgorithms {
         query: String = "",
         albumFilter: String = "",
         favoritesOnly: Bool = false,
-        favoriteKeys: Set<String> = []
+        favoriteKeys: Set<String> = [],
+        minStarRating: Int = 0,
+        colorTagFilter: PhotoColorTag = .none,
+        gpsClusterKeys: Set<String>? = nil,
+        ratingsByKey: [String: Int] = [:],
+        colorTagsByKey: [String: PhotoColorTag] = [:]
     ) -> [PhotoViewerAlbumItem] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let clampedMinStar = max(0, min(5, minStarRating))
         let filtered = items.filter { item in
             let albumOk = albumFilter.isEmpty || albumFilter == "全部" || item.albumName == albumFilter
             let favOk = !favoritesOnly || favoriteKeys.contains(item.sourceKey)
+            let starOk = clampedMinStar <= 0 || (ratingsByKey[item.sourceKey] ?? 0) >= clampedMinStar
+            let tagOk = colorTagFilter == .none || (colorTagsByKey[item.sourceKey] ?? .none) == colorTagFilter
+            let gpsOk = gpsClusterKeys == nil || gpsClusterKeys?.contains(item.sourceKey) == true
             let qOk = q.isEmpty
                 || item.displayName.lowercased().contains(q)
                 || item.formatLabel.lowercased().contains(q)
                 || item.albumName.lowercased().contains(q)
-            return albumOk && favOk && qOk
+            return albumOk && favOk && starOk && tagOk && gpsOk && qOk
         }
         return filtered.sorted { a, b in
             let primary: ComparisonResult
@@ -368,6 +426,10 @@ public enum PhotoViewerAlgorithms {
                 primary = a.sizeBytes == b.sizeBytes ? .orderedSame : (a.sizeBytes < b.sizeBytes ? .orderedAscending : .orderedDescending)
             case .format:
                 primary = a.formatLabel.caseInsensitiveCompare(b.formatLabel)
+            case .rating:
+                let ra = ratingsByKey[a.sourceKey] ?? 0
+                let rb = ratingsByKey[b.sourceKey] ?? 0
+                primary = ra == rb ? .orderedSame : (ra < rb ? .orderedAscending : .orderedDescending)
             }
             let final = primary == .orderedSame ? compareNaturalNames(a.displayName, b.displayName) : primary
             return ascending ? (final == .orderedAscending) : (final == .orderedDescending)

@@ -78,6 +78,9 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -100,8 +103,12 @@ import cn.fwpt.pinshot.mobile.core.AnimatedGifSequence
 import cn.fwpt.pinshot.mobile.core.CollageTemplateId
 import cn.fwpt.pinshot.mobile.core.CutoutBackdropPreset
 import cn.fwpt.pinshot.mobile.core.DuplicateCluster
+import cn.fwpt.pinshot.mobile.core.EraserBrushStroke
 import cn.fwpt.pinshot.mobile.core.ExportImageFormat
+import cn.fwpt.pinshot.mobile.core.GpsLocationCluster
 import cn.fwpt.pinshot.mobile.core.IdPhotoPreset
+import cn.fwpt.pinshot.mobile.core.NormalizedBrushPoint
+import cn.fwpt.pinshot.mobile.core.PhotoColorTag
 import cn.fwpt.pinshot.mobile.core.PhotoExifInfo
 import cn.fwpt.pinshot.mobile.core.PhotoHistogram
 import cn.fwpt.pinshot.mobile.core.PhotoViewerAlbumItem
@@ -126,11 +133,13 @@ private enum class MobileViewerSubMode {
 private enum class MobileViewerSheet {
     NONE,
     INFO_EXIF,
+    VISION_AI_STUDIO,
     CUTOUT_ID,
     MAGIC_ERASER,
     BATCH_TOOLKIT,
     DUPLICATES,
-    PRINT_SHEET
+    PRINT_SHEET,
+    RATING_TAG
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -193,12 +202,18 @@ fun PhotoViewerScreen(
     var pickedColorText by remember { mutableStateOf("") }
     var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
 
-    // Gallery filter & multi-select
+    // Gallery filter, star ratings, color tags, EXIF GPS location clusters & multi-select
     var gallerySearch by remember { mutableStateOf("") }
     var galleryBucket by remember { mutableStateOf("全部") }
     var gallerySort by remember { mutableStateOf(ViewerSortField.MODIFIED) }
     var galleryAsc by remember { mutableStateOf(false) }
     var galleryFavOnly by remember { mutableStateOf(false) }
+    var galleryMinStars by remember { mutableIntStateOf(0) }
+    var galleryColorTag by remember { mutableStateOf(PhotoColorTag.NONE) }
+    var galleryGpsClusterId by remember { mutableStateOf("") }
+    var starRatings by remember { mutableStateOf(AndroidPhotoViewerBridge.loadStarRatings(prefs)) }
+    var colorTags by remember { mutableStateOf(AndroidPhotoViewerBridge.loadColorTags(prefs)) }
+    var gpsClusters by remember { mutableStateOf<List<GpsLocationCluster>>(emptyList()) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     // Active modal sheet
@@ -213,7 +228,39 @@ fun PhotoViewerScreen(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean = size > 72
     } }
 
-    val filteredAlbum = remember(albumItems, gallerySort, galleryAsc, gallerySearch, galleryBucket, galleryFavOnly, favoriteUris) {
+    LaunchedEffect(albumItems) {
+        if (albumItems.isNotEmpty()) {
+            val clusters = withContext(Dispatchers.IO) {
+                AndroidPhotoViewerBridge.indexAlbumGpsClusters(appContext, albumItems)
+            }
+            gpsClusters = clusters
+            if (galleryGpsClusterId.isNotEmpty() && clusters.none { it.clusterId == galleryGpsClusterId }) {
+                galleryGpsClusterId = ""
+            }
+        } else {
+            gpsClusters = emptyList()
+        }
+    }
+
+    val activeGpsFilterUris = remember(gpsClusters, galleryGpsClusterId) {
+        if (galleryGpsClusterId.isBlank()) null
+        else gpsClusters.firstOrNull { it.clusterId == galleryGpsClusterId }?.uriStrings
+    }
+
+    val filteredAlbum = remember(
+        albumItems,
+        gallerySort,
+        galleryAsc,
+        gallerySearch,
+        galleryBucket,
+        galleryFavOnly,
+        favoriteUris,
+        galleryMinStars,
+        starRatings,
+        galleryColorTag,
+        colorTags,
+        activeGpsFilterUris
+    ) {
         PhotoViewerAlgorithms.sortAndFilterAlbum(
             items = albumItems,
             sortField = gallerySort,
@@ -221,12 +268,39 @@ fun PhotoViewerScreen(
             query = gallerySearch,
             bucketFilter = galleryBucket,
             favoritesOnly = galleryFavOnly,
-            favoriteUris = favoriteUris
+            favoriteUris = favoriteUris,
+            minStarRating = galleryMinStars,
+            ratingsByUri = starRatings,
+            colorTagFilter = galleryColorTag,
+            colorTagsByUri = colorTags,
+            gpsClusterUris = activeGpsFilterUris
         )
     }
 
     val buckets = remember(albumItems) {
         listOf("全部") + albumItems.map { it.bucketName }.distinct().sorted()
+    }
+
+    fun setPhotoStarRating(uriStr: String, stars: Int) {
+        val clamped = stars.coerceIn(0, 5)
+        val next = LinkedHashMap(starRatings)
+        if (clamped == 0) next.remove(uriStr) else next[uriStr] = clamped
+        starRatings = next
+        AndroidPhotoViewerBridge.saveStarRatings(prefs, next)
+    }
+
+    fun setPhotoColorTag(uriStr: String, tag: PhotoColorTag) {
+        val next = LinkedHashMap(colorTags)
+        if (tag == PhotoColorTag.NONE) next.remove(uriStr) else next[uriStr] = tag
+        colorTags = next
+        AndroidPhotoViewerBridge.saveColorTags(prefs, next)
+    }
+
+    fun cyclePhotoColorTag(uriStr: String) {
+        val entries = PhotoColorTag.entries
+        val cur = colorTags[uriStr] ?: PhotoColorTag.NONE
+        val nextTag = entries[(entries.indexOf(cur) + 1) % entries.size]
+        setPhotoColorTag(uriStr, nextTag)
     }
 
     fun toggleFavorite(uriStr: String) {
@@ -458,8 +532,12 @@ fun PhotoViewerScreen(
                                         if (pdfPageCount > 0) append(" · 第 ${pdfPageIdx + 1}/$pdfPageCount 页")
                                         else if (displayedBitmap != null) append(" · ${displayedBitmap.width}×${displayedBitmap.height}")
                                         if (gifSeq != null) append(" · 动图 ${gifSeq!!.frames.size} 帧")
+                                        val curStars = starRatings[activeItem!!.uriString] ?: 0
+                                        if (curStars > 0) append(" · ${"★".repeat(curStars)}")
+                                        val curTag = colorTags[activeItem!!.uriString] ?: PhotoColorTag.NONE
+                                        if (curTag != PhotoColorTag.NONE) append(" · ${curTag.label}")
                                     } else {
-                                        append("全格式看图 · 动图拆帧 · PDF 阅读 · 抠图证件照 · 批量处理")
+                                        append("全格式看图 · 超清与老照修复 · 抠图证件照 · 300DPI排版打印")
                                     }
                                 },
                                 color = Color(0xFF94A3B8),
@@ -580,6 +658,73 @@ fun PhotoViewerScreen(
                 }
 
                 // Album Bucket Chips & Tools
+                // Star Rating (1–5) & Color Tag Filter Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(0 to "全部星级", 1 to "1★+", 3 to "3★+", 4 to "4★+", 5 to "5★").forEach { (st, lbl) ->
+                        FilterChip(
+                            selected = galleryMinStars == st,
+                            onClick = { galleryMinStars = st },
+                            label = { Text(lbl, fontSize = 11.sp) }
+                        )
+                    }
+                    PhotoColorTag.entries.forEach { tag ->
+                        val selected = galleryColorTag == tag
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) Color(tag.badgeHex).copy(alpha = 0.28f) else Color(0xFF141A26),
+                            border = BorderStroke(1.dp, if (selected) Color(tag.badgeHex) else Color(0xFF2B364A)),
+                            modifier = Modifier.clickable { galleryColorTag = tag }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tag.badgeHex))
+                                )
+                                Text(tag.shortLabel, color = Color(0xFFE2E8F0), fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+                }
+
+                // EXIF GPS Location Cluster Filter Row
+                if (gpsClusters.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("地点聚类：", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        FilterChip(
+                            selected = galleryGpsClusterId.isEmpty(),
+                            onClick = { galleryGpsClusterId = "" },
+                            label = { Text("全部地点", fontSize = 11.sp) }
+                        )
+                        gpsClusters.forEach { cluster ->
+                            FilterChip(
+                                selected = galleryGpsClusterId == cluster.clusterId,
+                                onClick = {
+                                    galleryGpsClusterId = if (galleryGpsClusterId == cluster.clusterId) "" else cluster.clusterId
+                                },
+                                label = { Text(cluster.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -592,6 +737,73 @@ fun PhotoViewerScreen(
                             onClick = { galleryBucket = b },
                             label = { Text(b, fontSize = 11.sp) }
                         )
+                    }
+                }
+
+                // Star Rating (1–5) & Color Tag Filter Row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(0 to "全部星级", 1 to "1★+", 3 to "3★+", 4 to "4★+", 5 to "5★").forEach { (st, lbl) ->
+                        FilterChip(
+                            selected = galleryMinStars == st,
+                            onClick = { galleryMinStars = st },
+                            label = { Text(lbl, fontSize = 11.sp) }
+                        )
+                    }
+                    PhotoColorTag.entries.forEach { tag ->
+                        val selected = galleryColorTag == tag
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) Color(tag.badgeHex).copy(alpha = 0.28f) else Color(0xFF141A26),
+                            border = BorderStroke(1.dp, if (selected) Color(tag.badgeHex) else Color(0xFF2B364A)),
+                            modifier = Modifier.clickable { galleryColorTag = tag }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(tag.badgeHex))
+                                )
+                                Text(tag.shortLabel, color = Color(0xFFE2E8F0), fontSize = 10.5.sp)
+                            }
+                        }
+                    }
+                }
+
+                // EXIF GPS Location Cluster Filter Row
+                if (gpsClusters.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("地点聚类：", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        FilterChip(
+                            selected = galleryGpsClusterId.isEmpty(),
+                            onClick = { galleryGpsClusterId = "" },
+                            label = { Text("全部地点", fontSize = 11.sp) }
+                        )
+                        gpsClusters.forEach { cluster ->
+                            FilterChip(
+                                selected = galleryGpsClusterId == cluster.clusterId,
+                                onClick = {
+                                    galleryGpsClusterId = if (galleryGpsClusterId == cluster.clusterId) "" else cluster.clusterId
+                                },
+                                label = { Text(cluster.label, fontSize = 11.sp) }
+                            )
+                        }
                     }
                 }
 
@@ -685,6 +897,8 @@ fun PhotoViewerScreen(
                         items(filteredAlbum, key = { it.uriString }) { item ->
                             val isSel = item.uriString in selectedUris
                             val isFav = item.uriString in favoriteUris
+                            val itemStars = starRatings[item.uriString] ?: 0
+                            val itemTag = colorTags[item.uriString] ?: PhotoColorTag.NONE
                             var thumb by remember(item.uriString) { mutableStateOf(thumbCache[item.uriString]) }
                             LaunchedEffect(item.uriString) {
                                 if (thumb == null) {
@@ -703,8 +917,12 @@ fun PhotoViewerScreen(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(Color(0xFF141A26))
                                     .border(
-                                        width = if (isSel) 2.dp else 1.dp,
-                                        color = if (isSel) Color(0xFF38BDF8) else Color(0xFF222D40),
+                                        width = if (isSel) 2.dp else if (itemTag != PhotoColorTag.NONE) 1.5.dp else 1.dp,
+                                        color = when {
+                                            isSel -> Color(0xFF38BDF8)
+                                            itemTag != PhotoColorTag.NONE -> Color(itemTag.badgeHex)
+                                            else -> Color(0xFF222D40)
+                                        },
                                         shape = RoundedCornerShape(8.dp)
                                     )
                                     .clickable { openAlbumItem(item) }
@@ -732,31 +950,73 @@ fun PhotoViewerScreen(
                                 ) {
                                     Text(if (isSel) "✓" else "+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
-                                // Top-right star
-                                Icon(
-                                    imageVector = if (isFav) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                                    contentDescription = "收藏",
-                                    tint = if (isFav) Color(0xFFFBBF24) else Color(0xAAFFFFFF),
+                                // Top-right color tag dot + favorite star
+                                Row(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(4.dp)
-                                        .size(20.dp)
-                                        .clickable { toggleFavorite(item.uriString) }
-                                )
+                                        .padding(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (itemTag == PhotoColorTag.NONE) Color(0x880B0E14)
+                                                else Color(itemTag.badgeHex)
+                                            )
+                                            .border(1.dp, Color(0x99FFFFFF), CircleShape)
+                                            .clickable { cyclePhotoColorTag(item.uriString) }
+                                    )
+                                    Icon(
+                                        imageVector = if (isFav) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                        contentDescription = "收藏",
+                                        tint = if (isFav) Color(0xFFFBBF24) else Color(0xAAFFFFFF),
+                                        modifier = Modifier
+                                            .size(19.dp)
+                                            .clickable { toggleFavorite(item.uriString) }
+                                    )
+                                }
                                 Surface(
-                                    color = Color(0xB3080C13),
+                                    color = Color(0xC2080C13),
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = "${item.formatLabel} · ${item.displayName}",
-                                        color = Color(0xFFE2E8F0),
-                                        fontSize = 9.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                                    )
+                                    Column(modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {
+                                                for (s in 1..5) {
+                                                    Text(
+                                                        text = "★",
+                                                        color = if (s <= itemStars) Color(0xFFFBBF24) else Color(0x6694A3B8),
+                                                        fontSize = 9.5.sp,
+                                                        modifier = Modifier.clickable {
+                                                            setPhotoStarRating(item.uriString, if (itemStars == s) 0 else s)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = item.formatLabel,
+                                                color = Color(0xFF94A3B8),
+                                                fontSize = 8.5.sp,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        }
+                                        Text(
+                                            text = item.displayName,
+                                            color = Color(0xFFE2E8F0),
+                                            fontSize = 9.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1126,7 +1386,14 @@ fun PhotoViewerScreen(
                         }
                         activeItem?.uriString?.let { u ->
                             ViewerDockChip(if (u in favoriteUris) "★已藏" else "☆收藏", active = u in favoriteUris) { toggleFavorite(u) }
+                            val st = starRatings[u] ?: 0
+                            val tg = colorTags[u] ?: PhotoColorTag.NONE
+                            ViewerDockChip(
+                                label = if (st > 0) "${st}★标签" else "评星/标签",
+                                active = st > 0 || tg != PhotoColorTag.NONE
+                            ) { activeSheet = MobileViewerSheet.RATING_TAG }
                         }
+                        ViewerDockChip("超清/老照修复") { activeSheet = MobileViewerSheet.VISION_AI_STUDIO }
                         ViewerDockChip("抠图证件照") { activeSheet = MobileViewerSheet.CUTOUT_ID }
                         ViewerDockChip("消除笔") { activeSheet = MobileViewerSheet.MAGIC_ERASER }
                         ViewerDockChip("调色精修") {
@@ -1171,7 +1438,7 @@ fun PhotoViewerScreen(
                                 onNotify(if (res.isSuccess) "已设为手机桌面壁纸" else "设置壁纸失败：${res.exceptionOrNull()?.message}")
                             }
                         }
-                        ViewerDockChip("打印") { activeSheet = MobileViewerSheet.PRINT_SHEET }
+                        ViewerDockChip("300DPI打印") { activeSheet = MobileViewerSheet.PRINT_SHEET }
                         ViewerDockChip("分享") {
                             scope.launch {
                                 val f = withContext(Dispatchers.IO) { studioRepo.writeBitmapFile(displayedBitmap, "share") }
@@ -1461,31 +1728,68 @@ fun PhotoViewerScreen(
             )
         }
 
-        MobileViewerSheet.PRINT_SHEET -> {
-            var perPage by remember { mutableIntStateOf(1) }
-            AlertDialog(
-                onDismissRequest = { activeSheet = MobileViewerSheet.NONE },
-                title = { Text("照片与电子发票排版打印", fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("支持整页高清大图，或一页 2 / 4 / 9 张拼版打印电子发票与证件照。", fontSize = 12.sp, color = Color(0xFF94A3B8))
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(1 to "每页1张", 2 to "每页2张(发票)", 4 to "每页4张(2×2)", 9 to "每页9张(3×3)").forEach { (n, lbl) ->
-                                FilterChip(selected = perPage == n, onClick = { perPage = n }, label = { Text(lbl, fontSize = 11.5.sp) })
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(onClick = {
-                        val bmp = displayedBitmap ?: return@Button
-                        val list = if (perPage == 1) listOf(bmp) else List(perPage) { bmp }
-                        AndroidPhotoViewerBridge.printBitmapsMultiUp(context, list, perPage)
-                            .onFailure { onNotify("打印失败：${it.message}") }
+        MobileViewerSheet.VISION_AI_STUDIO -> {
+            val baseBmp = displayedBitmap
+            if (baseBmp != null) {
+                MobileVisionAiStudioDialog(
+                    sourceBitmap = baseBmp,
+                    onApplyToViewer = { updated, summaryTag ->
+                        activeBitmap = updated
                         activeSheet = MobileViewerSheet.NONE
-                    }) { Text("调用系统打印") }
-                },
-                dismissButton = { TextButton(onClick = { activeSheet = MobileViewerSheet.NONE }) { Text("取消") } }
+                        onNotify("已应用离线影像处理：$summaryTag (${updated.width}×${updated.height})")
+                    },
+                    onSaveToGallery = { updated, summaryTag ->
+                        scope.launch {
+                            val bytes = withContext(Dispatchers.IO) {
+                                StudioBitmapEngine.encodeBitmapBytes(updated, ExportImageFormat.PNG, 100)
+                            }
+                            val res = withContext(Dispatchers.IO) {
+                                StudioBitmapEngine.saveImageToGallery(
+                                    appContext,
+                                    bytes,
+                                    "PinShot_Vision_${System.currentTimeMillis() / 1000}.png",
+                                    "image/png"
+                                )
+                            }
+                            onNotify(
+                                if (res.isSuccess) "$summaryTag 成品已保存到系统相册 (${updated.width}×${updated.height})"
+                                else "保存到相册失败"
+                            )
+                            activeSheet = MobileViewerSheet.NONE
+                        }
+                    },
+                    onDismiss = { activeSheet = MobileViewerSheet.NONE }
+                )
+            } else {
+                activeSheet = MobileViewerSheet.NONE
+            }
+        }
+
+        MobileViewerSheet.RATING_TAG -> {
+            val item = activeItem
+            if (item != null) {
+                MobilePhotoRatingAndTagDialog(
+                    photoName = item.displayName,
+                    currentRating = starRatings[item.uriString] ?: 0,
+                    currentTag = colorTags[item.uriString] ?: PhotoColorTag.NONE,
+                    onSetRating = { stars -> setPhotoStarRating(item.uriString, stars) },
+                    onSetColorTag = { tag -> setPhotoColorTag(item.uriString, tag) },
+                    onDismiss = { activeSheet = MobileViewerSheet.NONE }
+                )
+            } else {
+                activeSheet = MobileViewerSheet.NONE
+            }
+        }
+
+        MobileViewerSheet.PRINT_SHEET -> {
+            val multiItems = remember(selectedUris, filteredAlbum) {
+                filteredAlbum.filter { it.uriString in selectedUris && !it.isPdf }
+            }
+            MobileA4PhotoPrintDialog(
+                activeBitmap = displayedBitmap,
+                selectedAlbumItems = multiItems,
+                onNotify = onNotify,
+                onDismiss = { activeSheet = MobileViewerSheet.NONE }
             )
         }
 
@@ -1521,12 +1825,13 @@ private fun MobileCutoutIdPhotoDialog(
     val scope = rememberCoroutineScope()
     var tolerance by remember { mutableFloatStateOf(42f) }
     var feather by remember { mutableFloatStateOf(18f) }
+    var useGuidedHairMatting by remember { mutableStateOf(true) }
     var backdrop by remember { mutableStateOf(CutoutBackdropPreset.ID_BLUE) }
     var selectedIdPreset by remember { mutableStateOf<IdPhotoPreset?>(null) }
     var previewBmp by remember { mutableStateOf(sourceBitmap) }
     var processing by remember { mutableStateOf(false) }
 
-    LaunchedEffect(tolerance, feather, backdrop, selectedIdPreset) {
+    LaunchedEffect(tolerance, feather, useGuidedHairMatting, backdrop, selectedIdPreset) {
         processing = true
         val res = withContext(Dispatchers.Default) {
             AndroidPhotoViewerBridge.applyCutoutToBitmap(
@@ -1534,7 +1839,8 @@ private fun MobileCutoutIdPhotoDialog(
                 tolerance = tolerance.toInt(),
                 feather = feather.toInt(),
                 backdrop = backdrop,
-                idPreset = selectedIdPreset
+                idPreset = selectedIdPreset,
+                useGuidedHairMatting = useGuidedHairMatting
             )
         }
         previewBmp = res
@@ -1562,6 +1868,14 @@ private fun MobileCutoutIdPhotoDialog(
                     }
                 }
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("发丝级边缘导向精细抠图与去杂色溢色", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                        Switch(checked = useGuidedHairMatting, onCheckedChange = { useGuidedHairMatting = it })
+                    }
                     Text("替换底色", color = Color(0xFF94A3B8), fontSize = 11.5.sp)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         CutoutBackdropPreset.entries.forEach { bg ->
@@ -1590,6 +1904,7 @@ private fun MobileCutoutIdPhotoDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MobileMagicEraserDialog(
     sourceBitmap: Bitmap,
@@ -1599,19 +1914,49 @@ private fun MobileMagicEraserDialog(
     val scope = rememberCoroutineScope()
     var working by remember { mutableStateOf(sourceBitmap.copy(Bitmap.Config.ARGB_8888, false)) }
     var stageSize by remember { mutableStateOf(IntSize(1, 1)) }
+    var brushMode by remember { mutableStateOf(true) } // true = 涂抹画笔, false = 矩形框选
+    var brushRadiusNorm by remember { mutableFloatStateOf(0.032f) }
+    var activeBrushPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
+    var processing by remember { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    Dialog(onDismissRequest = { if (!processing) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B0E14)) {
             Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column {
-                        Text("魔法消除笔 · 去水印 / 去杂物", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                        Text("在画面上拖动框选水印或杂物区域，松手即智能融边消除", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                        Text("智能纹理修补消除笔 · 去水印 / 去路人杂物", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text(
+                            if (brushMode) "手指自由涂抹杂物或水印轨迹，松手即合成周围真实纹理"
+                            else "拖动矩形框选水印或杂物区域，松手即合成周围真实纹理",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp
+                        )
                     }
-                    TextButton(onClick = onDismiss) { Text("取消") }
+                    TextButton(onClick = onDismiss, enabled = !processing) { Text("取消") }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = brushMode,
+                        onClick = { brushMode = true },
+                        label = { Text("自由涂抹画笔", fontSize = 11.5.sp) }
+                    )
+                    FilterChip(
+                        selected = !brushMode,
+                        onClick = { brushMode = false },
+                        label = { Text("矩形框选消除", fontSize = 11.5.sp) }
+                    )
+                    if (processing) {
+                        Text("正在智能合成纹理…", color = Color(0xFF38BDF8), fontSize = 11.sp)
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1619,25 +1964,75 @@ private fun MobileMagicEraserDialog(
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF141A26))
                         .onSizeChanged { stageSize = it }
-                        .pointerInput(working) {
+                        .pointerInput(working, brushMode, brushRadiusNorm, processing) {
+                            if (processing) return@pointerInput
                             detectDragGestures(
-                                onDragStart = { pos -> dragStart = pos; dragEnd = pos },
-                                onDrag = { change, _ -> change.consume(); dragEnd = change.position },
+                                onDragStart = { pos ->
+                                    if (brushMode) {
+                                        activeBrushPoints = listOf(pos)
+                                    } else {
+                                        dragStart = pos
+                                        dragEnd = pos
+                                    }
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    if (brushMode) {
+                                        activeBrushPoints = activeBrushPoints + change.position
+                                    } else {
+                                        dragEnd = change.position
+                                    }
+                                },
                                 onDragEnd = {
-                                    val s = dragStart; val e = dragEnd
-                                    dragStart = null; dragEnd = null
-                                    if (s != null && e != null && stageSize.width > 1 && stageSize.height > 1) {
-                                        scope.launch {
-                                            val healed = withContext(Dispatchers.Default) {
-                                                AndroidPhotoViewerBridge.applyMagicEraserToBitmap(
-                                                    working,
-                                                    s.x / stageSize.width,
-                                                    s.y / stageSize.height,
-                                                    e.x / stageSize.width,
-                                                    e.y / stageSize.height
-                                                )
+                                    if (stageSize.width <= 1 || stageSize.height <= 1) {
+                                        activeBrushPoints = emptyList()
+                                        dragStart = null
+                                        dragEnd = null
+                                        return@detectDragGestures
+                                    }
+                                    if (brushMode) {
+                                        val pts = activeBrushPoints
+                                        activeBrushPoints = emptyList()
+                                        if (pts.isNotEmpty()) {
+                                            processing = true
+                                            val stroke = EraserBrushStroke(
+                                                points = pts.map { p ->
+                                                    NormalizedBrushPoint(
+                                                        (p.x / stageSize.width).coerceIn(0f, 1f),
+                                                        (p.y / stageSize.height).coerceIn(0f, 1f)
+                                                    )
+                                                },
+                                                radiusNorm = brushRadiusNorm
+                                            )
+                                            scope.launch {
+                                                val healed = withContext(Dispatchers.Default) {
+                                                    AndroidPhotoViewerBridge.applyExemplarEraserBrushToBitmap(
+                                                        working,
+                                                        listOf(stroke)
+                                                    )
+                                                }
+                                                working = healed
+                                                processing = false
                                             }
-                                            working = healed
+                                        }
+                                    } else {
+                                        val s = dragStart; val e = dragEnd
+                                        dragStart = null; dragEnd = null
+                                        if (s != null && e != null) {
+                                            processing = true
+                                            scope.launch {
+                                                val healed = withContext(Dispatchers.Default) {
+                                                    AndroidPhotoViewerBridge.applyMagicEraserToBitmap(
+                                                        working,
+                                                        s.x / stageSize.width,
+                                                        s.y / stageSize.height,
+                                                        e.x / stageSize.width,
+                                                        e.y / stageSize.height
+                                                    )
+                                                }
+                                                working = healed
+                                                processing = false
+                                            }
                                         }
                                     }
                                 }
@@ -1646,7 +2041,30 @@ private fun MobileMagicEraserDialog(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(bitmap = working.asImageBitmap(), contentDescription = "消除笔画布", contentScale = ContentScale.FillBounds, modifier = Modifier.fillMaxSize())
-                    if (dragStart != null && dragEnd != null) {
+                    if (brushMode && activeBrushPoints.isNotEmpty()) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val strokeWidthPx = max(8f, min(size.width, size.height) * brushRadiusNorm * 2f)
+                            if (activeBrushPoints.size == 1) {
+                                drawCircle(
+                                    color = Color(0x88EF4444),
+                                    radius = strokeWidthPx * 0.5f,
+                                    center = activeBrushPoints[0]
+                                )
+                            } else {
+                                val path = Path().apply {
+                                    moveTo(activeBrushPoints[0].x, activeBrushPoints[0].y)
+                                    for (i in 1 until activeBrushPoints.size) {
+                                        lineTo(activeBrushPoints[i].x, activeBrushPoints[i].y)
+                                    }
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = Color(0x88EF4444),
+                                    style = Stroke(width = strokeWidthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                )
+                            }
+                        }
+                    } else if (!brushMode && dragStart != null && dragEnd != null) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val l = min(dragStart!!.x, dragEnd!!.x)
                             val t = min(dragStart!!.y, dragEnd!!.y)
@@ -1657,11 +2075,34 @@ private fun MobileMagicEraserDialog(
                         }
                     }
                 }
+                if (brushMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("画笔粗细", color = Color(0xFFCBD5E1), fontSize = 11.5.sp)
+                        Slider(
+                            value = brushRadiusNorm,
+                            onValueChange = { brushRadiusNorm = it },
+                            valueRange = 0.01f..0.09f,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { working = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false) }, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        enabled = !processing,
+                        onClick = { working = sourceBitmap.copy(Bitmap.Config.ARGB_8888, false) },
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Text("还原原图")
                     }
-                    Button(onClick = { onDone(working) }, modifier = Modifier.weight(1f)) {
+                    Button(
+                        enabled = !processing,
+                        onClick = { onDone(working) },
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Text("完成消除")
                     }
                 }

@@ -2575,6 +2575,612 @@ pub fn exemplar_inpaint_region_rgba(
     Ok((RgbaFrame::new(frame.width, frame.height, out)?, false))
 }
 
+// ============================================================================
+// 4. Old-Photo AI Colorize & Crease / Scratch Restoration
+// ============================================================================
+
+const OLD_PHOTO_COLORIZE_ONNX_NAME: &str = "old_photo_colorize.onnx";
+
+struct CachedOldPhotoSession {
+    model_path: PathBuf,
+    disk_bytes: u64,
+    session: Session,
+}
+
+static OLD_PHOTO_SESSION: OnceLock<Mutex<Option<CachedOldPhotoSession>>> = OnceLock::new();
+
+#[inline]
+fn lab_inv_f(t: f32) -> f32 {
+    if t > (6.0 / 29.0) {
+        t * t * t
+    } else {
+        3.0 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 4.0 / 29.0)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_byte(x: f32) -> u8 {
+    let c = x.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn lab_to_rgb(l: f32, a: f32, b: f32) -> [u8; 3] {
+    let fy = (l.clamp(0.0, 100.0) + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+
+    let x = 0.95047 * lab_inv_f(fx);
+    let y = lab_inv_f(fy);
+    let z = 1.08883 * lab_inv_f(fz);
+
+    let rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+    let gl = -0.969_266 * x + 1.8760108 * y + 0.0415560 * z;
+    let bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+
+    [
+        linear_to_srgb_byte(rl),
+        linear_to_srgb_byte(gl),
+        linear_to_srgb_byte(bl),
+    ]
+}
+
+/// Morphological bright/dark crease & hairline scratch detector + directional harmonic/exemplar inpainting.
+fn detect_and_heal_scratches_rgba(frame: &RgbaFrame) -> RgbaFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 7 || h < 7 {
+        return frame.clone();
+    }
+
+    let n = w * h;
+    let mut luma = vec![0.0f32; n];
+    for (idx, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+        luma[idx] =
+            0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+    }
+
+    // Morphological greyscale opening & closing with radius 2 to isolate thin bright creases & dark hairlines
+    let erode = |src: &[f32], r: usize| -> Vec<f32> {
+        let mut tmp = vec![0.0f32; n];
+        let mut dst = vec![0.0f32; n];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut m = 255.0f32;
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(w - 1);
+                for sx in x0..=x1 {
+                    m = m.min(src[row + sx]);
+                }
+                tmp[row + x] = m;
+            }
+        }
+        for y in 0..h {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r).min(h - 1);
+            for x in 0..w {
+                let mut m = 255.0f32;
+                for sy in y0..=y1 {
+                    m = m.min(tmp[sy * w + x]);
+                }
+                dst[y * w + x] = m;
+            }
+        }
+        dst
+    };
+
+    let dilate = |src: &[f32], r: usize| -> Vec<f32> {
+        let mut tmp = vec![0.0f32; n];
+        let mut dst = vec![0.0f32; n];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut m = 0.0f32;
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(w - 1);
+                for sx in x0..=x1 {
+                    m = m.max(src[row + sx]);
+                }
+                tmp[row + x] = m;
+            }
+        }
+        for y in 0..h {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r).min(h - 1);
+            for x in 0..w {
+                let mut m = 0.0f32;
+                for sy in y0..=y1 {
+                    m = m.max(tmp[sy * w + x]);
+                }
+                dst[y * w + x] = m;
+            }
+        }
+        dst
+    };
+
+    let opened = dilate(&erode(&luma, 2), 2);
+    let closed = erode(&dilate(&luma, 2), 2);
+    let local_mean = box_mean_f32(&luma, w, h, 4);
+
+    // Candidate scratch pixels: sharp top-hat (white crease/crack) or bottom-hat (black scratch/speck)
+    // confirmed by directional thinness (at least one axis across 3px span returns to local background).
+    let mut raw_mask = vec![false; n];
+    for y in 3..(h - 3) {
+        let row = y * w;
+        for x in 3..(w - 3) {
+            let idx = row + x;
+            let lv = luma[idx];
+            let top_hat = lv - opened[idx];
+            let bot_hat = closed[idx] - lv;
+            let bg = local_mean[idx];
+
+            let is_bright_crease = top_hat >= 26.0 && (lv - bg) >= 20.0;
+            let is_dark_scratch = bot_hat >= 28.0 && (bg - lv) >= 22.0;
+            if !is_bright_crease && !is_dark_scratch {
+                continue;
+            }
+
+            // Directional thinness gate across 4 orientations (span = 3 px)
+            let axes: [(isize, isize); 4] = [(3, 0), (0, 3), (3, 3), (3, -3)];
+            let mut thin_across_axis = false;
+            for (dx, dy) in axes {
+                let i1 = ((y as isize - dy) as usize) * w + ((x as isize - dx) as usize);
+                let i2 = ((y as isize + dy) as usize) * w + ((x as isize + dx) as usize);
+                let l1 = luma[i1];
+                let l2 = luma[i2];
+                if is_bright_crease && (lv - l1) >= 18.0 && (lv - l2) >= 18.0 {
+                    thin_across_axis = true;
+                    break;
+                }
+                if is_dark_scratch && (l1 - lv) >= 20.0 && (l2 - lv) >= 20.0 {
+                    thin_across_axis = true;
+                    break;
+                }
+            }
+            if thin_across_axis {
+                raw_mask[idx] = true;
+            }
+        }
+    }
+
+    // 1-pixel morphological dilation to capture antialiased scratch fringes (capped at 18% of image area)
+    let mut mask = raw_mask.clone();
+    let mut masked_count = 0usize;
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let idx = y * w + x;
+            let hit = raw_mask[idx]
+                || raw_mask[idx - 1]
+                || raw_mask[idx + 1]
+                || raw_mask[idx - w]
+                || raw_mask[idx + w];
+            if hit {
+                mask[idx] = true;
+                masked_count += 1;
+            }
+        }
+    }
+    if masked_count == 0 || masked_count * 100 > n * 22 {
+        return frame.clone();
+    }
+
+    // Iterative onion-peel exemplar + harmonic directional inpainting
+    let mut out = frame.rgba.clone();
+    let mut known: Vec<bool> = mask.iter().map(|&m| !m).collect();
+
+    for pass in 0..8usize {
+        let relax_all = pass >= 5;
+        let prev_known = known.clone();
+        let prev_rgba = out.clone();
+        let mut newly_filled = 0usize;
+
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = y * w + x;
+                if prev_known[idx] && !mask[idx] {
+                    continue;
+                }
+                if prev_known[idx] && !relax_all {
+                    continue;
+                }
+
+                let mut sum_r = 0.0f32;
+                let mut sum_g = 0.0f32;
+                let mut sum_b = 0.0f32;
+                let mut w_total = 0.0f32;
+
+                let y0 = y.saturating_sub(2);
+                let y1 = (y + 2).min(h - 1);
+                let x0 = x.saturating_sub(2);
+                let x1 = (x + 2).min(w - 1);
+
+                for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        if nx == x && ny == y {
+                            continue;
+                        }
+                        let nidx = ny * w + nx;
+                        if !prev_known[nidx] && !relax_all {
+                            continue;
+                        }
+                        let dist_sq = ((nx as isize - x as isize).pow(2)
+                            + (ny as isize - y as isize).pow(2))
+                            as f32;
+                        let weight = if prev_known[nidx] {
+                            1.0 / dist_sq.max(1.0)
+                        } else {
+                            0.2 / dist_sq.max(1.0)
+                        };
+                        let noff = nidx * 4;
+                        sum_r += f32::from(prev_rgba[noff]) * weight;
+                        sum_g += f32::from(prev_rgba[noff + 1]) * weight;
+                        sum_b += f32::from(prev_rgba[noff + 2]) * weight;
+                        w_total += weight;
+                    }
+                }
+
+                if w_total > 1e-5 {
+                    let off = idx * 4;
+                    out[off] = (sum_r / w_total).round().clamp(0.0, 255.0) as u8;
+                    out[off + 1] = (sum_g / w_total).round().clamp(0.0, 255.0) as u8;
+                    out[off + 2] = (sum_b / w_total).round().clamp(0.0, 255.0) as u8;
+                    if !known[idx] {
+                        known[idx] = true;
+                        newly_filled += 1;
+                    }
+                }
+            }
+        }
+        if newly_filled == 0 && pass >= 6 {
+            break;
+        }
+    }
+
+    RgbaFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+    }
+}
+
+fn try_old_photo_colorize_onnx(app_data_dir: &Path, frame: &RgbaFrame) -> Option<RgbaFrame> {
+    let runtime_lib = verify_ort_runtime_lib(app_data_dir)?;
+    let model_path = vision_models_dir(app_data_dir).join(OLD_PHOTO_COLORIZE_ONNX_NAME);
+    let disk_bytes = fs::metadata(&model_path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() > 64 && m.len() <= MAX_VISION_PACK_BYTES)?
+        .len();
+
+    let env = ensure_vision_ort_env(&runtime_lib).ok()?;
+    let lock = OLD_PHOTO_SESSION.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+    let needs_load = match guard.as_ref() {
+        Some(c) => c.model_path != model_path || c.disk_bytes != disk_bytes,
+        None => true,
+    };
+    if needs_load {
+        let model_bytes = fs::read(&model_path).ok()?;
+        let session = Session::builder(env)
+            .ok()?
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .ok()?
+            .commit_from_memory(&model_bytes)
+            .ok()?;
+        *guard = Some(CachedOldPhotoSession {
+            model_path,
+            disk_bytes,
+            session,
+        });
+    }
+
+    let session = &mut guard.as_mut()?.session;
+    let first_shape = session.inputs().first()?.dtype().tensor_shape()?;
+    if first_shape.len() != 4 {
+        return None;
+    }
+    let in_ch = first_shape[1];
+    let in_h = usize::try_from(first_shape[2])
+        .ok()
+        .filter(|&v| (64..=1024).contains(&v))
+        .unwrap_or(256);
+    let in_w = usize::try_from(first_shape[3])
+        .ok()
+        .filter(|&v| (64..=1024).contains(&v))
+        .unwrap_or(256);
+
+    let resized = resize_rgba_bicubic(frame, in_w as u32, in_h as u32);
+    let plane = in_w * in_h;
+
+    if in_ch == 1 {
+        // CIE Lab L-channel input (`[1, 1, H, W]` in `0..100` or `0..1`), `[1, 2, H, W]` ab output
+        let mut l_in = vec![0.0f32; plane];
+        for (i, px) in resized.rgba.as_chunks::<4>().0.iter().enumerate() {
+            l_in[i] = rgb_to_lab(px[0], px[1], px[2])[0];
+        }
+        let t = Tensor::from_array((vec![1usize, 1, in_h, in_w], l_in)).ok()?;
+        let outputs = session.run(ort::inputs![t]).ok()?;
+        let (oshape, oslice) = outputs[0].try_extract_tensor::<f32>().ok()?;
+        if oshape.len() < 4 || oshape[1] < 2 {
+            return None;
+        }
+        let oh = usize::try_from(oshape[2]).ok()?;
+        let ow = usize::try_from(oshape[3]).ok()?;
+        let oplane = ow.checked_mul(oh)?;
+        if oplane == 0 || oslice.len() < 2 * oplane {
+            return None;
+        }
+        let mut ab_small_a = vec![0.0f32; oplane];
+        let mut ab_small_b = vec![0.0f32; oplane];
+        ab_small_a.copy_from_slice(&oslice[..oplane]);
+        ab_small_b.copy_from_slice(&oslice[oplane..2 * oplane]);
+
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let mut out = frame.rgba.clone();
+        for y in 0..h {
+            let sy = ((y * oh) / h.max(1)).min(oh - 1);
+            for x in 0..w {
+                let sx = ((x * ow) / w.max(1)).min(ow - 1);
+                let off = (y * w + x) * 4;
+                let orig_l = rgb_to_lab(out[off], out[off + 1], out[off + 2])[0];
+                let a = ab_small_a[sy * ow + sx].clamp(-110.0, 110.0);
+                let b = ab_small_b[sy * ow + sx].clamp(-110.0, 110.0);
+                let [r, g, bl] = lab_to_rgb(orig_l, a, b);
+                out[off] = r;
+                out[off + 1] = g;
+                out[off + 2] = bl;
+            }
+        }
+        return RgbaFrame::new(frame.width, frame.height, out).ok();
+    }
+
+    // 3-channel RGB `[1, 3, H, W]` colorizer model -> merge predicted Lab ab with full-res original L*
+    let mut rgb_in = vec![0.0f32; 3 * plane];
+    let inv255 = 1.0f32 / 255.0;
+    for (i, px) in resized.rgba.as_chunks::<4>().0.iter().enumerate() {
+        rgb_in[i] = f32::from(px[0]) * inv255;
+        rgb_in[plane + i] = f32::from(px[1]) * inv255;
+        rgb_in[2 * plane + i] = f32::from(px[2]) * inv255;
+    }
+    let t = Tensor::from_array((vec![1usize, 3, in_h, in_w], rgb_in)).ok()?;
+    let outputs = session.run(ort::inputs![t]).ok()?;
+    let pred = extract_inpaint_output_frame(&outputs)?;
+    let pred_full = if pred.width == frame.width && pred.height == frame.height {
+        pred
+    } else {
+        resize_rgba_bicubic(&pred, frame.width, frame.height)
+    };
+    let mut out = frame.rgba.clone();
+    for (dst_px, col_px) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pred_full.rgba.as_chunks::<4>().0.iter())
+    {
+        let orig_l = rgb_to_lab(dst_px[0], dst_px[1], dst_px[2])[0];
+        let pred_lab = rgb_to_lab(col_px[0], col_px[1], col_px[2]);
+        let [r, g, b] = lab_to_rgb(orig_l, pred_lab[1], pred_lab[2]);
+        dst_px[0] = r;
+        dst_px[1] = g;
+        dst_px[2] = b;
+    }
+    RgbaFrame::new(frame.width, frame.height, out).ok()
+}
+
+/// Multi-zone perceptual CIE Lab chrominance colorization + faded silver-gelatin tonal restoration.
+fn colorize_old_photo_perceptual_lab(frame: &RgbaFrame, warmth_norm: f32) -> RgbaFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let n = w * h;
+    if n == 0 {
+        return frame.clone();
+    }
+
+    let mut l_plane = vec![0.0f32; n];
+    let mut orig_a = vec![0.0f32; n];
+    let mut orig_b = vec![0.0f32; n];
+    let mut hist = [0u32; 101];
+    let mut chroma_sum = 0.0f64;
+
+    for (idx, px) in frame.rgba.as_chunks::<4>().0.iter().enumerate() {
+        let lab = rgb_to_lab(px[0], px[1], px[2]);
+        l_plane[idx] = lab[0].clamp(0.0, 100.0);
+        orig_a[idx] = lab[1];
+        orig_b[idx] = lab[2];
+        hist[(l_plane[idx].round() as usize).min(100)] += 1;
+        chroma_sum += f64::from((lab[1] * lab[1] + lab[2] * lab[2]).sqrt());
+    }
+
+    let avg_chroma = (chroma_sum / (n as f64)) as f32;
+
+    // Gentle auto tonal stretch (1%..99%) to lift faded grey fog in vintage prints
+    let low_target = (n as u32 / 100).max(1);
+    let high_target = (n as u32).saturating_sub(low_target);
+    let mut acc = 0u32;
+    let mut p01 = 0.0f32;
+    let mut p99 = 100.0f32;
+    for (bin, &cnt) in hist.iter().enumerate() {
+        let prev = acc;
+        acc += cnt;
+        if prev < low_target && acc >= low_target {
+            p01 = bin as f32;
+        }
+        if prev < high_target && acc >= high_target {
+            p99 = bin as f32;
+            break;
+        }
+    }
+    let span = (p99 - p01).max(25.0);
+    let stretch_strength = if (p99 - p01) < 75.0 { 0.65f32 } else { 0.25f32 };
+
+    // Local spatial structure (smoothness vs micro-texture variance) for multi-zone prior
+    let smooth_l = box_mean_f32(&l_plane, w, h, (w.min(h) / 32).clamp(2, 12));
+    let mut diff_sq = vec![0.0f32; n];
+    for i in 0..n {
+        let d = l_plane[i] - smooth_l[i];
+        diff_sq[i] = d * d;
+    }
+    let local_var = box_mean_f32(&diff_sq, w, h, (w.min(h) / 28).clamp(2, 10));
+
+    let mut pred_a = vec![0.0f32; n];
+    let mut pred_b = vec![0.0f32; n];
+    let w_f = (w.max(1)) as f32;
+    let h_f = (h.max(1)) as f32;
+
+    for y in 0..h {
+        let ny = (y as f32) / h_f;
+        for x in 0..w {
+            let nx = (x as f32) / w_f;
+            let idx = y * w + x;
+            let l_raw = l_plane[idx];
+            let l_stretched = ((l_raw - p01) / span * 96.0 + 2.0).clamp(0.0, 100.0);
+            let l = l_raw * (1.0 - stretch_strength) + l_stretched * stretch_strength;
+            l_plane[idx] = l;
+
+            let tex = local_var[idx].sqrt(); // 0..~25
+            let smooth_weight = (1.0 - (tex / 11.0)).clamp(0.0, 1.0);
+            let tex_weight = ((tex - 2.5) / 12.0).clamp(0.0, 1.0);
+
+            // Zone 1: Upper-frame atmospheric sky / daylight cool blue-cyan prior
+            let sky_spatial = ((0.52 - ny) / 0.52).clamp(0.0, 1.0);
+            let sky_luma = ((l - 48.0) / 38.0).clamp(0.0, 1.0) * ((97.0 - l) / 14.0).clamp(0.15, 1.0);
+            let w_sky = sky_spatial * sky_luma * (0.45 + 0.55 * smooth_weight);
+
+            // Zone 2: Central portrait / warm skin & indoor midtone prior (L in 38..84)
+            let dx_c = (nx - 0.5) * 1.5;
+            let dy_c = (ny - 0.48) * 1.4;
+            let center_bell = (-(dx_c * dx_c + dy_c * dy_c)).exp();
+            let mid_luma = (1.0 - ((l - 62.0).abs() / 26.0)).clamp(0.0, 1.0);
+            let w_skin = center_bell * mid_luma * (0.5 + 0.5 * smooth_weight);
+
+            // Zone 3: Lower/mid textured foliage & natural earth chrominance prior
+            let ground_spatial = ((ny - 0.25) / 0.65).clamp(0.0, 1.0);
+            let veg_luma = (1.0 - ((l - 42.0).abs() / 26.0)).clamp(0.0, 1.0);
+            let w_foliage = ground_spatial * veg_luma * tex_weight * (1.0 - 0.55 * center_bell);
+
+            // Zone 4: Warm ambient daylight / golden wood & fabric midtones
+            let ambient_mid = (1.0 - ((l - 54.0).abs() / 38.0)).clamp(0.0, 1.0);
+
+            // Combine CIE Lab (a*, b*) priors with highlight/shadow roll-off (pure black/white stay neutral!)
+            let neutral_roll = ((l / 16.0).clamp(0.0, 1.0)) * (((100.0 - l) / 14.0).clamp(0.0, 1.0));
+
+            let mut a = -3.8 * w_sky + 10.5 * w_skin - 6.8 * w_foliage + 2.4 * ambient_mid;
+            let mut b = -15.5 * w_sky + 16.8 * w_skin + 12.2 * w_foliage + 7.5 * ambient_mid;
+
+            // User warmth control (-1.0 cool daylight .. +1.0 nostalgic warm kodachrome)
+            a += warmth_norm * 4.2 * ambient_mid;
+            b += warmth_norm * 11.5 * ambient_mid;
+
+            a *= neutral_roll;
+            b *= neutral_roll;
+
+            // If input already had rich color (not monochrome/sepia), blend gently instead of overwriting
+            if avg_chroma > 18.0 {
+                let keep = ((avg_chroma - 18.0) / 24.0).clamp(0.0, 0.78);
+                a = orig_a[idx] * keep + a * (1.0 - keep) + warmth_norm * 3.0 * neutral_roll;
+                b = orig_b[idx] * keep + b * (1.0 - keep) + warmth_norm * 7.5 * neutral_roll;
+            }
+
+            pred_a[idx] = a;
+            pred_b[idx] = b;
+        }
+    }
+
+    // Edge-guided chrominance regularization so color transitions smoothly lock onto luminance edges
+    let guide_norm: Vec<f32> = l_plane.iter().map(|&v| v * 0.01).collect();
+    let rad = (w.min(h) / 40).clamp(2, 8);
+    let norm_a: Vec<f32> = pred_a.iter().map(|&v| (v + 128.0) / 256.0).collect();
+    let norm_b: Vec<f32> = pred_b.iter().map(|&v| (v + 128.0) / 256.0).collect();
+    let guided_a = guided_filter_alpha(&guide_norm, &norm_a, w, h, rad);
+    let guided_b = guided_filter_alpha(&guide_norm, &norm_b, w, h, rad);
+
+    let mut out = frame.rgba.clone();
+    for idx in 0..n {
+        let off = idx * 4;
+        if out[off + 3] == 0 {
+            continue;
+        }
+        let fa = guided_a[idx] * 256.0 - 128.0;
+        let fb = guided_b[idx] * 256.0 - 128.0;
+        let [r, g, b] = lab_to_rgb(l_plane[idx], fa, fb);
+        out[off] = r;
+        out[off + 1] = g;
+        out[off + 2] = b;
+    }
+
+    RgbaFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+    }
+}
+
+/// Restores vintage / scanned old photos by healing bright creases & dark hairline scratches
+/// and performing perceptual CIE Lab chrominance colorization (automatically accelerated by
+/// `old_photo_colorize.onnx` when imported, with instant 0-MB built-in restoration out-of-the-box).
+/// `warmth` accepts either normalized `-1.0..=1.0` or percentage `-100.0..=100.0`.
+pub fn restore_and_colorize_old_photo_rgba(
+    app_data_dir: &Path,
+    frame: &RgbaFrame,
+    remove_scratches: bool,
+    colorize: bool,
+    warmth: f32,
+) -> PlatformResult<(RgbaFrame, bool)> {
+    validate_rgba_frame(frame)?;
+    let warmth_norm = if warmth.abs() > 1.5 {
+        (warmth / 100.0).clamp(-1.0, 1.0)
+    } else {
+        warmth.clamp(-1.0, 1.0)
+    };
+
+    let mut working = if remove_scratches {
+        detect_and_heal_scratches_rgba(frame)
+    } else {
+        frame.clone()
+    };
+
+    if !colorize {
+        // Still apply subtle halo-free micro-detail recovery when only repairing scratches
+        let crisp = edge_aware_unsharp_rgba(&working, 0.22);
+        return Ok((crisp, false));
+    }
+
+    if let Some(onnx_colored) = try_old_photo_colorize_onnx(app_data_dir, &working) {
+        if warmth_norm.abs() > 0.02 {
+            let mut adjusted = onnx_colored.rgba.clone();
+            for px in adjusted.as_chunks_mut::<4>().0 {
+                if px[3] == 0 {
+                    continue;
+                }
+                let lab = rgb_to_lab(px[0], px[1], px[2]);
+                let roll = ((lab[0] / 16.0).clamp(0.0, 1.0))
+                    * (((100.0 - lab[0]) / 14.0).clamp(0.0, 1.0));
+                let [r, g, b] = lab_to_rgb(
+                    lab[0],
+                    lab[1] + warmth_norm * 3.5 * roll,
+                    lab[2] + warmth_norm * 9.0 * roll,
+                );
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+            }
+            working = RgbaFrame::new(onnx_colored.width, onnx_colored.height, adjusted)?;
+        } else {
+            working = onnx_colored;
+        }
+        return Ok((working, true));
+    }
+
+    let colorized = colorize_old_photo_perceptual_lab(&working, warmth_norm);
+    let refined = edge_aware_unsharp_rgba(&colorized, 0.20);
+    Ok((refined, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2944,6 +3550,81 @@ mod tests {
         .expect("single4");
         assert_eq!(single4.mode, InpaintInputMode::SingleInput4ChFloat32);
         assert_eq!(single4.fixed_height, Some(256));
+    }
+
+    #[test]
+    fn old_photo_scratch_restoration_and_perceptual_colorization_work() {
+        let dir = temp_test_dir("old_photo");
+        let w = 48u32;
+        let h = 48u32;
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        // Monochrome greyscale vintage gradient (L ~ 45..78)
+        for y in 0..h {
+            for x in 0..w {
+                let g = (95 + (y * 80) / h + ((x * 7 + y * 3) % 9)) as u8;
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off] = g;
+                rgba[off + 1] = g;
+                rgba[off + 2] = g;
+                rgba[off + 3] = 255;
+            }
+        }
+        // Inject a sharp bright white vertical crease at x = 20 and a dark scratch at y = 30
+        for y in 6..42 {
+            let off = ((y * w + 20) * 4) as usize;
+            rgba[off] = 252;
+            rgba[off + 1] = 252;
+            rgba[off + 2] = 252;
+        }
+        for x in 8..40 {
+            let off = ((30 * w + x) * 4) as usize;
+            rgba[off] = 8;
+            rgba[off + 1] = 8;
+            rgba[off + 2] = 8;
+        }
+
+        let src = RgbaFrame::new(w, h, rgba).expect("old photo frame");
+        let (restored, used_ai) =
+            restore_and_colorize_old_photo_rgba(&dir, &src, true, true, 0.35)
+                .expect("restore and colorize");
+        assert!(!used_ai);
+        assert_eq!((restored.width, restored.height), (w, h));
+
+        // 1. White crease at (20, 18) must be healed down close to surrounding midtone (~130), not 252!
+        let crease_off = ((18 * w + 20) * 4) as usize;
+        let crease_luma = (u16::from(restored.rgba[crease_off])
+            + u16::from(restored.rgba[crease_off + 1])
+            + u16::from(restored.rgba[crease_off + 2]))
+            / 3;
+        assert!(
+            crease_luma < 190,
+            "expected bright white crease to be healed, got luma={crease_luma}"
+        );
+
+        // 2. Dark scratch at (14, 30) must be lifted close to surrounding midtone, not 8!
+        let dark_off = ((30 * w + 14) * 4) as usize;
+        let dark_luma = (u16::from(restored.rgba[dark_off])
+            + u16::from(restored.rgba[dark_off + 1])
+            + u16::from(restored.rgba[dark_off + 2]))
+            / 3;
+        assert!(
+            dark_luma > 80,
+            "expected dark scratch to be healed, got luma={dark_luma}"
+        );
+
+        // 3. Monochrome input must gain non-zero perceptual color chrominance (R != B)
+        let mut colored_pixels = 0usize;
+        for px in restored.rgba.as_chunks::<4>().0 {
+            if px[0].abs_diff(px[2]) >= 6 {
+                colored_pixels += 1;
+            }
+        }
+        assert!(
+            colored_pixels > (w * h / 4) as usize,
+            "expected natural Lab colorization on monochrome photo, got {colored_pixels} colored pixels"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

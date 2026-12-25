@@ -126,6 +126,7 @@ import cn.fwpt.pinshot.mobile.core.OcrStructuredResult
 import cn.fwpt.pinshot.mobile.core.OfficeOpenXmlExporter
 import cn.fwpt.pinshot.mobile.core.PdfPageSizeMode
 import cn.fwpt.pinshot.mobile.core.PptxLayoutMode
+import cn.fwpt.pinshot.mobile.core.RecognizedFormula
 import cn.fwpt.pinshot.mobile.core.RecognizedTable
 import cn.fwpt.pinshot.mobile.core.ScanEnhanceFilter
 import cn.fwpt.pinshot.mobile.core.ScanQuad
@@ -133,6 +134,7 @@ import cn.fwpt.pinshot.mobile.core.ScannedDocumentRecord
 import cn.fwpt.pinshot.mobile.core.ScannedPageItem
 import cn.fwpt.pinshot.mobile.core.StructuredDocField
 import cn.fwpt.pinshot.mobile.core.StudioBitmapEngine
+import cn.fwpt.pinshot.mobile.core.TableMergedRegion
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -200,7 +202,7 @@ fun DocScannerHubScreen(
     val appContext = remember(context) { context.applicationContext }
     val scope = rememberCoroutineScope()
 
-    var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab.coerceIn(0, 3)) }
+    var selectedSubTab by remember(initialSubTab) { mutableIntStateOf(initialSubTab.coerceIn(0, 4)) }
     var busyMessage by remember { mutableStateOf("") }
     var localBanner by remember { mutableStateOf("") }
 
@@ -284,7 +286,41 @@ fun DocScannerHubScreen(
     var preferLiveCameraAfterPermission by remember { mutableStateOf(true) }
     var showIdCardDialog by remember { mutableStateOf(false) }
     var showSignatureDialog by remember { mutableStateOf(false) }
+    var bookScanModeEnabled by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    suspend fun ingestBookSpreadAsPages(
+        sourceBmp: Bitmap,
+        defaultFilter: ScanEnhanceFilter = ScanEnhanceFilter.BOOK_CURVE_CLEAN
+    ): List<ActiveScanPage> = withContext(Dispatchers.Default) {
+        val (leftBmp, rightBmp) = AndroidDocHubBridge.splitAndEnhanceBookSpreadBitmap(
+            source = sourceBmp,
+            filter = defaultFilter,
+            eraseFingers = true,
+            decurvePages = true,
+            watermarkText = scanWatermark
+        )
+        val leftFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, leftBmp, "book_left")
+        val rightFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, rightBmp, "book_right")
+        leftBmp.recycle()
+        rightBmp.recycle()
+        listOf(
+            ActiveScanPage(
+                id = "pg_${UUID.randomUUID().toString().take(8)}",
+                originalPath = leftFile.absolutePath,
+                processedPath = leftFile.absolutePath,
+                quad = ScanQuad.FULL,
+                filter = defaultFilter
+            ),
+            ActiveScanPage(
+                id = "pg_${UUID.randomUUID().toString().take(8)}",
+                originalPath = rightFile.absolutePath,
+                processedPath = rightFile.absolutePath,
+                quad = ScanQuad.FULL,
+                filter = defaultFilter
+            )
+        )
+    }
 
     suspend fun ingestBitmapAsScanPage(
         sourceBmp: Bitmap,
@@ -361,29 +397,37 @@ fun DocScannerHubScreen(
         pendingCameraFile = null
         if (success && camFile != null && camFile.isFile) {
             scope.launch {
-                busyMessage = "正在自动切边与文档增白..."
+                busyMessage = if (bookScanModeEnabled) "正在去手指、双页拆书并展平书脊曲面..." else "正在自动切边与文档增白..."
                 val res = withContext(Dispatchers.IO) {
                     runCatching {
                         val bmp = StudioBitmapEngine.loadBitmapFromFile(camFile.absolutePath, 2400)
                             ?: error("无法解析拍摄的照片")
-                        val page = ingestBitmapAsScanPage(bmp)
+                        val pages = if (bookScanModeEnabled) {
+                            ingestBookSpreadAsPages(bmp)
+                        } else {
+                            listOf(ingestBitmapAsScanPage(bmp))
+                        }
                         bmp.recycle()
                         runCatching { camFile.delete() }
-                        page
+                        pages
                     }
                 }
                 busyMessage = ""
-                res.onSuccess { page ->
-                    scanPages = scanPages + page
+                res.onSuccess { pages ->
+                    scanPages = scanPages + pages
                     activePageIndex = scanPages.lastIndex
                     quadEditMode = false
-                    val isMeaningful = page.quad != ScanQuad.FULL
-                    val tracked = liveEdgeTracker.update(page.quad, isValidDocument = isMeaningful)
+                    val lastPage = pages.last()
+                    val isMeaningful = lastPage.quad != ScanQuad.FULL
+                    val tracked = liveEdgeTracker.update(lastPage.quad, isValidDocument = isMeaningful)
                     liveEdgeState = tracked
                     val steadyHint = if (liveAutoShutterEnabled && tracked.shouldAutoCapture) {
                         " · 稳拍已锁定"
                     } else ""
-                    postMessage("已拍摄并自动切边（当前共 ${scanPages.size} 页$steadyHint）")
+                    postMessage(
+                        if (bookScanModeEnabled) "已双页拆书并展平曲面（新增 ${pages.size} 页，共 ${scanPages.size} 页）"
+                        else "已拍摄并自动切边（当前共 ${scanPages.size} 页$steadyHint）"
+                    )
                 }.onFailure { err ->
                     postMessage("拍照导入失败：${err.message}")
                 }
@@ -441,13 +485,19 @@ fun DocScannerHubScreen(
     ) { uris ->
         if (uris.isNotEmpty()) {
             scope.launch {
-                busyMessage = "正在批量导入并自动切边 (${uris.size} 页)..."
+                busyMessage = if (bookScanModeEnabled) {
+                    "正在批量拆书展平 (${uris.size} 张跨页)..."
+                } else {
+                    "正在批量导入并自动切边 (${uris.size} 页)..."
+                }
                 val added = withContext(Dispatchers.IO) {
-                    uris.take(24).mapNotNull { u ->
-                        val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, u, 2200) ?: return@mapNotNull null
-                        val page = runCatching { ingestBitmapAsScanPage(bmp) }.getOrNull()
+                    uris.take(24).flatMap { u ->
+                        val bmp = StudioBitmapEngine.loadBitmapFromUri(appContext, u, 2200) ?: return@flatMap emptyList()
+                        val pages = runCatching {
+                            if (bookScanModeEnabled) ingestBookSpreadAsPages(bmp) else listOf(ingestBitmapAsScanPage(bmp))
+                        }.getOrDefault(emptyList())
                         bmp.recycle()
-                        page
+                        pages
                     }
                 }
                 busyMessage = ""
@@ -464,7 +514,7 @@ fun DocScannerHubScreen(
     }
 
     // =========================================================================
-    // Tab 1 · High-Precision OCR & Smart Table State
+    // Tab 1 · High-Precision OCR, Formula & Smart Table State
     // =========================================================================
     var ocrSourceCount by remember { mutableIntStateOf(0) }
     var ocrRawText by remember { mutableStateOf("") }
@@ -474,6 +524,9 @@ fun DocScannerHubScreen(
     var normalizePunct by remember { mutableStateOf(true) }
     var removeBlankLines by remember { mutableStateOf(true) }
     var ocrFields by remember { mutableStateOf<List<StructuredDocField>>(emptyList()) }
+    var ocrFormulas by remember { mutableStateOf<List<RecognizedFormula>>(emptyList()) }
+    var ocrColumnLayoutCount by remember { mutableIntStateOf(1) }
+    var ocrTableMerges by remember { mutableStateOf<List<TableMergedRegion>>(emptyList()) }
     var editableTableRows by remember { mutableStateOf<List<List<String>>>(emptyList()) }
     var showTableEditor by remember { mutableStateOf(false) }
     var editingCell by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -492,13 +545,17 @@ fun DocScannerHubScreen(
         ocrEditedText = formatted
         ocrCharCount = result.charCount.takeIf { it > 0 } ?: formatted.length
         ocrFields = result.extractedFields
+        ocrFormulas = result.formulas
+        ocrColumnLayoutCount = result.columnLayoutCount
         translatedText = ""
         val tbl = result.table
         if (tbl != null && tbl.rows.isNotEmpty()) {
             editableTableRows = tbl.rows
+            ocrTableMerges = tbl.mergedRegions
             showTableEditor = true
         } else {
             editableTableRows = emptyList()
+            ocrTableMerges = emptyList()
             showTableEditor = false
         }
     }
@@ -996,7 +1053,7 @@ fun DocScannerHubScreen(
     }
 
     // =========================================================================
-    // Tab 3 · Cloud Drive Documents & Local Vault State
+    // Tab 3 · Cloud Drive Documents, OAuth PKCE & Local Vault State
     // =========================================================================
     var selectedSourceId by remember(allCloudSources) {
         mutableStateOf(allCloudSources.firstOrNull()?.id ?: "")
@@ -1008,6 +1065,51 @@ fun DocScannerHubScreen(
     var cloudLoading by remember { mutableStateOf(false) }
     var cloudError by remember { mutableStateOf("") }
     var showQuickCloudSetupDialog by remember { mutableStateOf(false) }
+    var showOAuthPkceDialog by remember { mutableStateOf(false) }
+    var vaultSyncStatusText by remember { mutableStateOf("") }
+    var visualEditPdfUri by remember { mutableStateOf<Uri?>(null) }
+    var visualEditPdfTitle by remember { mutableStateOf("") }
+
+    val visualPdfEditorPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            visualEditPdfTitle = queryDocUriDisplayName(appContext, uri)
+                ?.substringBeforeLast('.')
+                ?.ifBlank { null } ?: defaultTimestampTitle("PDF文档")
+            visualEditPdfUri = uri
+        }
+    }
+
+    val reverseOfficeToPdfPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val rawName = queryDocUriDisplayName(appContext, uri) ?: "办公文档.docx"
+            val stem = rawName.substringBeforeLast('.').ifBlank { defaultTimestampTitle("办公转PDF") }
+            scope.launch {
+                busyMessage = "正在离线解析「$rawName」并排版生成高清 PDF..."
+                val res = AndroidDocHubBridge.convertOfficeUriToPdf(appContext, uri, rawName)
+                    .mapCatching { (pdfBytes, parsed) ->
+                        val rec = recordExportedFile(
+                            bytes = pdfBytes,
+                            fileName = "$stem.pdf",
+                            format = "pdf",
+                            sourceTag = "${parsed.format.label}转PDF",
+                            mimeType = MIME_PDF
+                        ).getOrThrow()
+                        rec to parsed.format.label
+                    }
+                busyMessage = ""
+                res.onSuccess { (rec, fmtLabel) ->
+                    postMessage("已将 $fmtLabel 转为高清 PDF：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
+                    onShareFile(File(rec.filePath), MIME_PDF)
+                }.onFailure { err ->
+                    postMessage("办公文档转 PDF 失败：${err.message}")
+                }
+            }
+        }
+    }
 
     val selectedCloudSource = remember(allCloudSources, selectedSourceId) {
         allCloudSources.firstOrNull { it.id == selectedSourceId } ?: allCloudSources.firstOrNull()
@@ -1112,8 +1214,8 @@ fun DocScannerHubScreen(
             }
         }
 
-        // 4 Segmented Sub-Tab Strip
-        val tabLabels = listOf("文档扫描", "识字表格", "PDF 转换", "网盘文档")
+        // 5 Segmented Sub-Tab Strip
+        val tabLabels = listOf("文档扫描", "识字公式", "PDF转换", "网盘同步", "专项工具")
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1227,6 +1329,7 @@ fun DocScannerHubScreen(
                     docTitle = docTitle,
                     watermarkText = scanWatermark,
                     quadEditMode = quadEditMode,
+                    bookScanModeEnabled = bookScanModeEnabled,
                     liveAutoShutterEnabled = liveAutoShutterEnabled,
                     liveEdgeState = liveEdgeState,
                     pptxLayoutMode = pptxLayoutMode,
@@ -1235,6 +1338,89 @@ fun DocScannerHubScreen(
                     onSelectPptxLayoutMode = { pptxLayoutMode = it },
                     onToggleDocxIncludeImages = { pdfEmbedOriginalImages = !pdfEmbedOriginalImages },
                     onToggleDocxExtractTables = { docxExtractTables = !docxExtractTables },
+                    onToggleBookScanMode = { enabled ->
+                        bookScanModeEnabled = enabled
+                        postMessage(if (enabled) "已开启书籍双页拆拍模式：拍摄或导入跨页自动拆左右页、展平书脊曲面并去边缘手指" else "已切换为单页文档扫描模式")
+                    },
+                    onSplitActiveBookSpread = {
+                        val idx = activePageIndex
+                        if (idx in scanPages.indices) {
+                            val cur = scanPages[idx]
+                            scope.launch {
+                                busyMessage = "正在检测中缝阴影、去边缘手指并拆分展平左右双页..."
+                                val splitRes = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = StudioBitmapEngine.loadBitmapFromFile(cur.processedPath, 2200)
+                                            ?: error("无法读取当前扫描页")
+                                        try {
+                                            ingestBookSpreadAsPages(bmp, cur.filter)
+                                        } finally {
+                                            bmp.recycle()
+                                        }
+                                    }
+                                }
+                                busyMessage = ""
+                                splitRes.onSuccess { twoPages ->
+                                    val mutable = scanPages.toMutableList()
+                                    mutable.removeAt(idx)
+                                    mutable.addAll(idx, twoPages)
+                                    scanPages = mutable
+                                    activePageIndex = idx
+                                    postMessage("已将跨页拆分为左、右两页并完成书脊曲面展平（当前共 ${scanPages.size} 页）")
+                                }.onFailure { err -> postMessage("双页拆书失败：${err.message}") }
+                            }
+                        }
+                    },
+                    onDecurveActiveBookPage = {
+                        val idx = activePageIndex
+                        if (idx in scanPages.indices) {
+                            val cur = scanPages[idx]
+                            scope.launch {
+                                busyMessage = "正在执行三维书页曲面展平与书脊阴影补偿..."
+                                val res = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = StudioBitmapEngine.loadBitmapFromFile(cur.processedPath, 2000)
+                                            ?: error("无法读取当前扫描页")
+                                        val flat = AndroidDocHubBridge.decurveBookPageBitmap(bmp, isLeftPage = (idx % 2 == 0))
+                                        val outFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, flat, "book_decurve")
+                                        flat.recycle()
+                                        bmp.recycle()
+                                        cur.copy(processedPath = outFile.absolutePath)
+                                    }
+                                }
+                                busyMessage = ""
+                                res.onSuccess { updated ->
+                                    scanPages = scanPages.mapIndexed { i, p -> if (i == idx) updated else p }
+                                    postMessage("已完成当前页书脊曲面展平与阴影匀光")
+                                }.onFailure { err -> postMessage("曲面展平失败：${err.message}") }
+                            }
+                        }
+                    },
+                    onEraseFingersActivePage = {
+                        val idx = activePageIndex
+                        if (idx in scanPages.indices) {
+                            val cur = scanPages[idx]
+                            scope.launch {
+                                busyMessage = "正在消除按书边缘手指并智能修补纸张底纹..."
+                                val res = withContext(Dispatchers.Default) {
+                                    runCatching {
+                                        val bmp = StudioBitmapEngine.loadBitmapFromFile(cur.processedPath, 2000)
+                                            ?: error("无法读取当前扫描页")
+                                        val cleaned = AndroidDocHubBridge.eraseEdgeFingersBitmap(bmp)
+                                        val outFile = AndroidDocHubBridge.saveBitmapToScannerDir(appContext, cleaned, "finger_clean")
+                                        cleaned.recycle()
+                                        bmp.recycle()
+                                        cur.copy(processedPath = outFile.absolutePath)
+                                    }
+                                }
+                                busyMessage = ""
+                                res.onSuccess { updated ->
+                                    scanPages = scanPages.mapIndexed { i, p -> if (i == idx) updated else p }
+                                    postMessage("已自动消除边缘手指并融边补全纸张纹理")
+                                }.onFailure { err -> postMessage("去边缘手指失败：${err.message}") }
+                            }
+                        }
+                    },
                     onToggleLiveAutoShutter = { enabled ->
                         liveAutoShutterEnabled = enabled
                         liveEdgeTracker.reset()
@@ -1433,7 +1619,9 @@ fun DocScannerHubScreen(
                                             paragraphs = paragraphs,
                                             tables = if (docxExtractTables) listOfNotNull(ocrRes?.table) else emptyList(),
                                             embeddedPageJpegs = jpegs,
-                                            includeImages = pdfEmbedOriginalImages
+                                            includeImages = pdfEmbedOriginalImages,
+                                            formulas = ocrRes?.formulas.orEmpty(),
+                                            twoColumnLayout = (ocrRes?.columnLayoutCount ?: 1) >= 2
                                         )
                                         recordExportedFile(docxBytes, "$titleClean.docx", "docx", "扫描转Word", true, MIME_DOCX)
                                     } finally {
@@ -1567,10 +1755,41 @@ fun DocScannerHubScreen(
                     ocrRawText = ocrRawText,
                     ocrEditedText = ocrEditedText,
                     ocrCharCount = ocrCharCount,
+                    ocrColumnLayoutCount = ocrColumnLayoutCount,
                     addCjkSpacing = addCjkSpacing,
                     normalizePunct = normalizePunct,
                     removeBlankLines = removeBlankLines,
                     ocrFields = ocrFields,
+                    ocrFormulas = ocrFormulas,
+                    onAddOrUpdateFormula = { fm ->
+                        ocrFormulas = listOf(fm) + ocrFormulas.filterNot { it.latex == fm.latex }
+                        postMessage("已解析${fm.kind.label}：可一键复制 LaTeX / MathML 或导出含公式 Word")
+                    },
+                    onExportFormulaDocx = { formulasToEmbed ->
+                        scope.launch {
+                            busyMessage = "正在生成内嵌原生公式的可编辑 Word (.docx)..."
+                            val res = withContext(Dispatchers.IO) {
+                                val title = defaultTimestampTitle("公式与识字结果")
+                                val paragraphs = ocrEditedText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+                                val tables = if (editableTableRows.isNotEmpty()) {
+                                    listOf(RecognizedTable(editableTableRows, editableTableRows.maxOfOrNull { it.size } ?: 1, ocrTableMerges))
+                                } else emptyList()
+                                val bytes = OfficeOpenXmlExporter.buildDocx(
+                                    title = title,
+                                    paragraphs = paragraphs,
+                                    tables = tables,
+                                    formulas = formulasToEmbed,
+                                    twoColumnLayout = ocrColumnLayoutCount >= 2
+                                )
+                                recordExportedFile(bytes, "$title.docx", "docx", "公式Word导出", true, MIME_DOCX)
+                            }
+                            busyMessage = ""
+                            res.onSuccess { rec ->
+                                postMessage("已导出含原生公式的 Word 文档：${rec.title}")
+                                onShareFile(File(rec.filePath), MIME_DOCX)
+                            }.onFailure { err -> postMessage("导出失败：${err.message}") }
+                        }
+                    },
                     editableTableRows = editableTableRows,
                     showTableEditor = showTableEditor,
                     translatedText = translatedText,
@@ -1649,9 +1868,15 @@ fun DocScannerHubScreen(
                                     "docx" -> {
                                         val paragraphs = ocrEditedText.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
                                         val tables = if (editableTableRows.isNotEmpty()) {
-                                            listOf(RecognizedTable(editableTableRows, editableTableRows.maxOfOrNull { it.size } ?: 1))
+                                            listOf(RecognizedTable(editableTableRows, editableTableRows.maxOfOrNull { it.size } ?: 1, ocrTableMerges))
                                         } else emptyList()
-                                        val bytes = OfficeOpenXmlExporter.buildDocx(title, paragraphs, tables)
+                                        val bytes = OfficeOpenXmlExporter.buildDocx(
+                                            title = title,
+                                            paragraphs = paragraphs,
+                                            tables = tables,
+                                            formulas = ocrFormulas,
+                                            twoColumnLayout = ocrColumnLayoutCount >= 2
+                                        )
                                         recordExportedFile(bytes, "$title.docx", "docx", "识字转Word", true, MIME_DOCX)
                                     }
                                     "md" -> {
@@ -1714,7 +1939,7 @@ fun DocScannerHubScreen(
                             val res = withContext(Dispatchers.IO) {
                                 val cols = max(1, editableTableRows.maxOfOrNull { it.size } ?: 1)
                                 val norm = normalizeTableRows(editableTableRows, cols)
-                                val bytes = OfficeOpenXmlExporter.buildXlsx("识别表格", RecognizedTable(norm, cols))
+                                val bytes = OfficeOpenXmlExporter.buildXlsx("识别表格", RecognizedTable(norm, cols, ocrTableMerges))
                                 val fname = "${defaultTimestampTitle("识字表格")}.xlsx"
                                 recordExportedFile(bytes, fname, "xlsx", "表格识别", true, MIME_XLSX)
                             }
@@ -1752,6 +1977,12 @@ fun DocScannerHubScreen(
 
                 2 -> PdfConverterSubTabContent(
                     convertedFiles = convertedFiles,
+                    onStartVisualPdfEditor = { visualPdfEditorPicker.launch(arrayOf(MIME_PDF)) },
+                    onStartReverseOfficeToPdf = {
+                        reverseOfficeToPdfPicker.launch(
+                            arrayOf(MIME_DOCX, MIME_XLSX, MIME_PPTX, "application/zip", "*/*")
+                        )
+                    },
                     onStartPdfToImages = { showPdfToImagesOptionsDialog = true },
                     onStartPdfToWord = { showPdfToWordOptionsDialog = true },
                     onStartPdfToExcel = {
@@ -1820,7 +2051,7 @@ fun DocScannerHubScreen(
                     }
                 )
 
-                else -> CloudDriveAndVaultSubTabContent(
+                3 -> CloudDriveAndVaultSubTabContent(
                     mediaSources = allCloudSources,
                     removableDocCloudIds = docCloudSources.map { it.id }.toSet(),
                     selectedSource = selectedCloudSource,
@@ -1830,6 +2061,7 @@ fun DocScannerHubScreen(
                     cloudSearchQuery = cloudSearchQuery,
                     cloudLoading = cloudLoading,
                     cloudError = cloudError,
+                    vaultSyncStatusText = vaultSyncStatusText,
                     scannedDocs = scannedDocs,
                     convertedFiles = convertedFiles,
                     onSelectSource = { src ->
@@ -1837,6 +2069,51 @@ fun DocScannerHubScreen(
                         loadCloudDir(src, "/")
                     },
                     onOpenQuickCloudSetup = { showQuickCloudSetupDialog = true },
+                    onOpenOAuthPkceAuth = { showOAuthPkceDialog = true },
+                    onSyncDocVaultBidirectional = {
+                        val src = selectedCloudSource
+                        if (src == null) {
+                            postMessage("请先连接阿里云盘、百度网盘、OneDrive 或 NAS 网盘源")
+                            showQuickCloudSetupDialog = true
+                        } else {
+                            scope.launch {
+                                busyMessage = "正在双向同步 ${src.name} 的 /PinShot-DocVault/ 文档库..."
+                                val syncRes = AndroidDocHubBridge.syncDocVaultBidirectional(appContext, src)
+                                val refreshedLocal = withContext(Dispatchers.IO) {
+                                    AndroidDocHubBridge.loadConvertedFiles(appContext)
+                                }
+                                convertedFiles = refreshedLocal
+                                busyMessage = ""
+                                syncRes.onSuccess { report ->
+                                    vaultSyncStatusText = report.summary
+                                    postMessage(report.summary)
+                                    loadCloudDir(src, currentRemoteDir)
+                                }.onFailure { err ->
+                                    postMessage("双向同步失败：${err.message}")
+                                }
+                            }
+                        }
+                    },
+                    onConvertCloudOfficeToPdf = { item ->
+                        val src = selectedCloudSource ?: return@CloudDriveAndVaultSubTabContent
+                        scope.launch {
+                            busyMessage = "正在下载「${item.name}」并离线排版转为 PDF..."
+                            val res = withContext(Dispatchers.IO) {
+                                AndroidDocHubBridge.downloadCloudDriveFile(appContext, src, item).mapCatching { file ->
+                                    val (pdfBytes, parsed) = AndroidDocHubBridge.convertOfficeUriToPdf(
+                                        appContext, Uri.fromFile(file), item.name
+                                    ).getOrThrow()
+                                    val stem = item.name.substringBeforeLast('.').ifBlank { "网盘文档" }
+                                    recordExportedFile(pdfBytes, "$stem.pdf", "pdf", "网盘${parsed.format.label}转PDF", true, MIME_PDF).getOrThrow()
+                                }
+                            }
+                            busyMessage = ""
+                            res.onSuccess { rec ->
+                                postMessage("已将网盘办公文档转为 PDF：${rec.title}")
+                                onShareFile(File(rec.filePath), MIME_PDF)
+                            }.onFailure { err -> postMessage("网盘办公文档转 PDF 失败：${err.message}") }
+                        }
+                    },
                     onDeleteDocCloudSource = { src ->
                         scope.launch {
                             val remaining = withContext(Dispatchers.IO) {
@@ -2068,6 +2345,16 @@ fun DocScannerHubScreen(
                         postMessage("已删除「${rec.title}」")
                     }
                 )
+
+                else -> VerticalProToolsSubTabContent(
+                    onSaveExportedBytes = { bytes, fileName, fmt, tag, mime ->
+                        recordExportedFile(bytes, fileName, fmt, tag, true, mime)
+                    },
+                    onShareFile = onShareFile,
+                    onCopyText = onCopyText,
+                    onSetBusy = { busyMessage = it },
+                    onNotify = { postMessage(it) }
+                )
             }
         }
     }
@@ -2075,6 +2362,48 @@ fun DocScannerHubScreen(
     // =========================================================================
     // Dialogs & Modal Sheets
     // =========================================================================
+
+    val editingPdfUri = visualEditPdfUri
+    if (editingPdfUri != null) {
+        VisualPdfPageEditorDialog(
+            pdfUri = editingPdfUri,
+            initialTitle = visualEditPdfTitle.ifBlank { "PDF文档" },
+            onDismiss = { visualEditPdfUri = null },
+            onSaveEditedPdf = { pdfBytes, fileName ->
+                visualEditPdfUri = null
+                scope.launch {
+                    val saved = recordExportedFile(pdfBytes, fileName, "pdf", "PDF可视化精编", true, MIME_PDF)
+                    saved.onSuccess { rec ->
+                        postMessage("已保存精编盖章后的标准 PDF：${rec.title}（${formatDocBytes(rec.sizeBytes)}）")
+                        onShareFile(File(rec.filePath), MIME_PDF)
+                    }.onFailure { err ->
+                        postMessage("保存精编 PDF 失败：${err.message}")
+                    }
+                }
+            },
+            onNotify = { postMessage(it) }
+        )
+    }
+
+    if (showOAuthPkceDialog) {
+        OAuthPkceCloudAuthDialog(
+            initialSource = selectedCloudSource,
+            onDismiss = { showOAuthPkceDialog = false },
+            onAuthorizedAndSaved = { savedSrc, _ ->
+                showOAuthPkceDialog = false
+                scope.launch {
+                    docCloudSources = withContext(Dispatchers.IO) {
+                        AndroidDocHubBridge.loadDocCloudSources(appContext)
+                    }
+                    selectedSourceId = savedSrc.id
+                    selectedSubTab = 3
+                    loadCloudDir(savedSrc, "/")
+                    postMessage("已完成「${savedSrc.name}」安全授权并启用后台静默续期")
+                }
+            },
+            onNotify = { postMessage(it) }
+        )
+    }
 
     if (showLiveCameraDialog) {
         LiveDocumentCameraDialog(
@@ -2087,25 +2416,33 @@ fun DocScannerHubScreen(
             },
             onPhotoCaptured = { camFile, liveQuad ->
                 scope.launch {
-                    busyMessage = "正在自动切边与文档增白..."
+                    busyMessage = if (bookScanModeEnabled) "正在双页拆书与书脊曲面展平..." else "正在自动切边与文档增白..."
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
                             val bmp = StudioBitmapEngine.loadBitmapFromFile(camFile.absolutePath, 2400)
                                 ?: error("无法解析实时拍摄的照片")
-                            val page = ingestBitmapAsScanPage(bmp, fallbackQuad = liveQuad)
+                            val pages = if (bookScanModeEnabled) {
+                                ingestBookSpreadAsPages(bmp)
+                            } else {
+                                listOf(ingestBitmapAsScanPage(bmp, fallbackQuad = liveQuad))
+                            }
                             bmp.recycle()
                             runCatching { camFile.delete() }
-                            page
+                            pages
                         }
                     }
                     busyMessage = ""
-                    res.onSuccess { page ->
-                        scanPages = scanPages + page
+                    res.onSuccess { pages ->
+                        scanPages = scanPages + pages
                         activePageIndex = scanPages.lastIndex
                         quadEditMode = false
-                        val meaningful = page.quad != ScanQuad.FULL
-                        liveEdgeState = liveEdgeTracker.update(page.quad, isValidDocument = meaningful)
-                        postMessage("已连续拍摄并自动切边（当前共 ${scanPages.size} 页）")
+                        val lastPage = pages.last()
+                        val meaningful = lastPage.quad != ScanQuad.FULL
+                        liveEdgeState = liveEdgeTracker.update(lastPage.quad, isValidDocument = meaningful)
+                        postMessage(
+                            if (bookScanModeEnabled) "已连续拍摄并拆分为左右双页（当前共 ${scanPages.size} 页）"
+                            else "已连续拍摄并自动切边（当前共 ${scanPages.size} 页）"
+                        )
                     }.onFailure { err ->
                         runCatching { camFile.delete() }
                         postMessage("扫描页处理失败：${err.message}")
@@ -2689,6 +3026,7 @@ private fun ScannerSubTabContent(
     docTitle: String,
     watermarkText: String,
     quadEditMode: Boolean,
+    bookScanModeEnabled: Boolean,
     liveAutoShutterEnabled: Boolean,
     liveEdgeState: LiveEdgeStabilityState?,
     pptxLayoutMode: PptxLayoutMode,
@@ -2697,6 +3035,10 @@ private fun ScannerSubTabContent(
     onSelectPptxLayoutMode: (PptxLayoutMode) -> Unit,
     onToggleDocxIncludeImages: () -> Unit,
     onToggleDocxExtractTables: () -> Unit,
+    onToggleBookScanMode: (Boolean) -> Unit,
+    onSplitActiveBookSpread: () -> Unit,
+    onDecurveActiveBookPage: () -> Unit,
+    onEraseFingersActivePage: () -> Unit,
     onToggleLiveAutoShutter: (Boolean) -> Unit,
     onDocTitleChange: (String) -> Unit,
     onWatermarkChange: (String) -> Unit,
@@ -2803,6 +3145,33 @@ private fun ScannerSubTabContent(
                     onCheckedChange = onToggleLiveAutoShutter
                 )
             }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(StudioPalette.Elevated)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (bookScanModeEnabled) "书籍双页拆拍模式 · 已开启" else "书籍双页拆拍模式（跨页自动拆左右页）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (bookScanModeEnabled) StudioPalette.BrandText else StudioPalette.TextPrimary
+                    )
+                    Text(
+                        "自动识别书脊中缝拆分为左右两页，执行三维书页曲面展平、中缝消影与按书边缘手指消除",
+                        fontSize = 10.5.sp,
+                        color = StudioPalette.TextMuted
+                    )
+                }
+                Switch(
+                    checked = bookScanModeEnabled,
+                    onCheckedChange = onToggleBookScanMode
+                )
+            }
             if (scanPages.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -2895,6 +3264,15 @@ private fun ScannerSubTabContent(
                             if (activePage.signatureStrokes.isEmpty()) "电子签名" else "已签名(${activePage.signatureStrokes.size}笔)",
                             fontSize = 11.5.sp
                         )
+                    }
+                    OutlinedButton(onClick = onSplitActiveBookSpread, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
+                        Text("双页拆书", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(onClick = onDecurveActiveBookPage, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
+                        Text("曲面展平", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(onClick = onEraseFingersActivePage, contentPadding = STUDIO_BTN_PAD, shape = RoundedCornerShape(9.dp)) {
+                        Text("去边缘手指", fontSize = 11.5.sp)
                     }
                 }
             }
@@ -3288,10 +3666,14 @@ private fun OcrTableSubTabContent(
     ocrRawText: String,
     ocrEditedText: String,
     ocrCharCount: Int,
+    ocrColumnLayoutCount: Int,
     addCjkSpacing: Boolean,
     normalizePunct: Boolean,
     removeBlankLines: Boolean,
     ocrFields: List<StructuredDocField>,
+    ocrFormulas: List<RecognizedFormula>,
+    onAddOrUpdateFormula: (RecognizedFormula) -> Unit,
+    onExportFormulaDocx: (List<RecognizedFormula>) -> Unit,
     editableTableRows: List<List<String>>,
     showTableEditor: Boolean,
     translatedText: String,
@@ -3361,7 +3743,9 @@ private fun OcrTableSubTabContent(
         StudioSectionCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "识字校对" + if (ocrSourceCount > 0) " · $ocrSourceCount 页 · $ocrCharCount 字" else "",
+                    "识字校对" +
+                        (if (ocrSourceCount > 0) " · $ocrSourceCount 页 · $ocrCharCount 字" else "") +
+                        (if (ocrColumnLayoutCount >= 2) " · 双栏版式" else ""),
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StudioPalette.BrandText,
@@ -3527,6 +3911,14 @@ private fun OcrTableSubTabContent(
             }
         }
 
+        // Math & Chemical Formula Recognition Card
+        FormulaRecognitionSectionCard(
+            formulas = ocrFormulas,
+            onAddOrUpdateFormula = onAddOrUpdateFormula,
+            onCopyText = onCopyText,
+            onExportFormulaDocx = onExportFormulaDocx
+        )
+
         // Interactive Smart Table Editor Card
         StudioSectionCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3642,6 +4034,8 @@ private fun OcrTableSubTabContent(
 @Composable
 private fun PdfConverterSubTabContent(
     convertedFiles: List<ConvertedFileRecord>,
+    onStartVisualPdfEditor: () -> Unit,
+    onStartReverseOfficeToPdf: () -> Unit,
     onStartPdfToImages: () -> Unit,
     onStartPdfToWord: () -> Unit,
     onStartPdfToExcel: () -> Unit,
@@ -3668,10 +4062,14 @@ private fun PdfConverterSubTabContent(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         StudioSectionCard {
-            Text("PDF 与全格式办公文档转换", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = StudioPalette.TextPrimary)
-            Text("全流程端侧离线转换，文件无需上传陌生服务器，保护合同与隐私文档安全", fontSize = 11.5.sp, color = StudioPalette.TextMuted)
+            Text("PDF 页面精编、盖章与全格式双向互转", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = StudioPalette.TextPrimary)
+            Text("全流程端侧离线处理，支持可视化页面重排改字盖红章，以及 Word / Excel / PPT 与 PDF 双向离线互转", fontSize = 11.5.sp, color = StudioPalette.TextMuted)
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    ConverterActionTile("PDF 页面精编与红章", "重排旋转 · 涂改液改字 · 高亮 · 电子红章", "精编", Modifier.weight(1f), onStartVisualPdfEditor)
+                    ConverterActionTile("Word/Excel/PPT 转 PDF", "离线高保真反向排版生成多页 PDF", "转PDF", Modifier.weight(1f), onStartReverseOfficeToPdf)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     ConverterActionTile("PDF 转 Word", "还原段落与表格 (.docx)", "DOCX", Modifier.weight(1f), onStartPdfToWord)
                     ConverterActionTile("PDF 转 Excel", "智能提取表格 (.xlsx)", "XLSX", Modifier.weight(1f), onStartPdfToExcel)
@@ -3856,10 +4254,14 @@ private fun CloudDriveAndVaultSubTabContent(
     cloudSearchQuery: String,
     cloudLoading: Boolean,
     cloudError: String,
+    vaultSyncStatusText: String,
     scannedDocs: List<ScannedDocumentRecord>,
     convertedFiles: List<ConvertedFileRecord>,
     onSelectSource: (MediaSourceConfig) -> Unit,
     onOpenQuickCloudSetup: () -> Unit,
+    onOpenOAuthPkceAuth: () -> Unit,
+    onSyncDocVaultBidirectional: () -> Unit,
+    onConvertCloudOfficeToPdf: (CloudDriveDocItem) -> Unit,
     onDeleteDocCloudSource: (MediaSourceConfig) -> Unit,
     onOpenCloudConfigTab: () -> Unit,
     onNavigateUp: () -> Unit,
@@ -3900,11 +4302,18 @@ private fun CloudDriveAndVaultSubTabContent(
                     modifier = Modifier.weight(1f)
                 )
                 Button(
+                    onClick = onOpenOAuthPkceAuth,
+                    contentPadding = STUDIO_BTN_PAD,
+                    shape = RoundedCornerShape(9.dp)
+                ) {
+                    Text("安全授权登录", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
                     onClick = onOpenQuickCloudSetup,
                     contentPadding = STUDIO_BTN_PAD,
                     shape = RoundedCornerShape(9.dp)
                 ) {
-                    Text("直连网盘", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Text("手动添加", fontSize = 11.5.sp)
                 }
                 OutlinedButton(
                     onClick = onOpenCloudConfigTab,
@@ -3916,10 +4325,39 @@ private fun CloudDriveAndVaultSubTabContent(
             }
 
             Text(
-                "原生支持阿里云盘、百度网盘官方直连，以及夸克网盘（WebDAV 聚合）、群晖 / 飞牛 / 极空间与 SMB 共享；令牌均采用本机硬件加密存储",
+                "支持阿里云盘、百度网盘、OneDrive 安全授权登录（PKCE + 后台静默续期），以及夸克网盘、群晖 / 飞牛 / 极空间与 SMB 共享；一键双向同步 /PinShot-DocVault/",
                 fontSize = 11.sp,
                 color = StudioPalette.TextMuted
             )
+
+            if (selectedSource != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = StudioPalette.BrandSoft,
+                    border = BorderStroke(1.dp, StudioPalette.BrandRing),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("云端专属文档库 /PinShot-DocVault/", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = StudioPalette.BrandText)
+                                Text(
+                                    vaultSyncStatusText.ifBlank { "将本地转换成品与网盘 /PinShot-DocVault/ 目录双向增量同步，冲突自动保留副本" },
+                                    fontSize = 11.sp,
+                                    color = StudioPalette.TextSecondary
+                                )
+                            }
+                            Button(
+                                onClick = onSyncDocVaultBidirectional,
+                                contentPadding = STUDIO_BTN_PAD,
+                                shape = RoundedCornerShape(9.dp)
+                            ) {
+                                Text("一键双向同步", fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
 
             if (mediaSources.isEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -4062,6 +4500,7 @@ private fun CloudDriveAndVaultSubTabContent(
                                 onOpenDir = { onOpenDirectory(item) },
                                 onDownloadShare = { onDownloadAndShareCloudItem(item) },
                                 onConvertPdf = { fmt -> onConvertCloudPdf(item, fmt) },
+                                onConvertOfficeToPdf = { onConvertCloudOfficeToPdf(item) },
                                 onImportImage = { runOcr -> onImportCloudImageToScanner(item, runOcr) }
                             )
                         }
@@ -4145,10 +4584,12 @@ private fun CloudDriveItemCard(
     onOpenDir: () -> Unit,
     onDownloadShare: () -> Unit,
     onConvertPdf: (String) -> Unit,
+    onConvertOfficeToPdf: () -> Unit,
     onImportImage: (Boolean) -> Unit
 ) {
     val ext = item.extension.lowercase(Locale.ROOT)
     val isPdf = !item.isDirectory && ext == "pdf"
+    val isOffice = !item.isDirectory && ext in setOf("docx", "xlsx", "pptx")
     val isImage = !item.isDirectory && ext in setOf("jpg", "jpeg", "png", "webp", "bmp")
 
     Column(
@@ -4205,6 +4646,13 @@ private fun CloudDriveItemCard(
                 StudioChipButton("下载转 PPT") { onConvertPdf("pptx") }
                 StudioChipButton("下载转 Excel") { onConvertPdf("xlsx") }
                 StudioChipButton("下载转图片") { onConvertPdf("jpg") }
+            }
+        } else if (isOffice) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StudioChipButton("下载离线转 PDF") { onConvertOfficeToPdf() }
             }
         } else if (isImage) {
             FlowRow(

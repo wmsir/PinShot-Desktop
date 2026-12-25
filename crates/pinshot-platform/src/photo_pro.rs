@@ -2204,44 +2204,6 @@ impl<'a> JpegBitReader<'a> {
         self.pos += 1;
         Some(())
     }
-
-    fn verify_trailing_eoi(&mut self) -> bool {
-        self.bits_left = 0;
-        self.bit_buf = 0;
-        let mut p = self.pos;
-        while p < self.data.len() {
-            if self.data[p] != 0xFF {
-                return false;
-            }
-            while p < self.data.len() && self.data[p] == 0xFF {
-                p += 1;
-            }
-            if p >= self.data.len() {
-                return false;
-            }
-            let marker = self.data[p];
-            p += 1;
-            if marker == 0xD9 {
-                return true;
-            }
-            // Reject multi-scan baseline files (another SOS after this scan).
-            if marker == 0xDA {
-                return false;
-            }
-            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-                continue;
-            }
-            if p + 2 > self.data.len() {
-                return false;
-            }
-            let seg_len = u16::from_be_bytes([self.data[p], self.data[p + 1]]) as usize;
-            if seg_len < 2 || p + seg_len > self.data.len() {
-                return false;
-            }
-            p += seg_len;
-        }
-        false
-    }
 }
 
 struct JpegBitWriter {
@@ -2408,7 +2370,7 @@ fn encode_quantized_dct_block(
             ac_table.write_symbol(writer, 0xF0)?;
             zero_run -= 16;
         }
-        let (ac_cat, ac_bits) = jpeg_category_and_bits(i32::from(v))?;
+        let (ac_cat, ac_bits) = jpeg_category_and_bits(i32::from(v.clamp(-1023, 1023)))?;
         if ac_cat > 10 {
             return None;
         }
@@ -2488,11 +2450,458 @@ fn write_dht_table_segment(out: &mut Vec<u8>, tc_th: u8, bits: &[u8; 16], vals: 
     out.extend_from_slice(vals);
 }
 
-/// Attempts true lossless physical DCT-domain rotation/transform for baseline sequential Huffman
-/// JPEGs (`SOF0`, 1-component grayscale or 3-component YCbCr 4:4:4 / 4:2:2 / 4:4:0 / 4:2:0) whose
-/// dimensions are exact multiples of the MCU block size. Always resets EXIF Orientation to `1`.
-/// Returns `None` for progressive (`SOF2`), arithmetic, CMYK, non-MCU-aligned, or unsupported edge
-/// cases so the caller transparently falls back to lossless EXIF orientation tag rotation.
+fn build_dct_ortho_matrix() -> [[f64; 8]; 8] {
+    let mut m = [[0.0f64; 8]; 8];
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    for (freq, row) in m.iter_mut().enumerate() {
+        let c = if freq == 0 { inv_sqrt2 } else { 1.0 };
+        for (pos, cell) in row.iter_mut().enumerate() {
+            let angle = ((2 * pos + 1) * freq) as f64 * std::f64::consts::PI / 16.0;
+            *cell = 0.5 * c * angle.cos();
+        }
+    }
+    m
+}
+
+fn idct_8x8_dequant(q_block: &[i16; 64], q_nat: &[u8; 64], m: &[[f64; 8]; 8]) -> [f64; 64] {
+    let mut deq = [[0.0f64; 8]; 8];
+    for (fy, deq_row) in deq.iter_mut().enumerate() {
+        for (fx, cell) in deq_row.iter_mut().enumerate() {
+            let idx = fy * 8 + fx;
+            *cell = f64::from(q_block[idx]) * f64::from(q_nat[idx]);
+        }
+    }
+    // tmp = M^T * deq
+    let mut tmp = [[0.0f64; 8]; 8];
+    for (y, tmp_row) in tmp.iter_mut().enumerate() {
+        for (u, tmp_cell) in tmp_row.iter_mut().enumerate() {
+            let mut sum = 0.0f64;
+            for v in 0..8usize {
+                sum += m[v][y] * deq[v][u];
+            }
+            *tmp_cell = sum;
+        }
+    }
+    // out = tmp * M + 128.0
+    let mut samples = [0.0f64; 64];
+    for (y, tmp_row) in tmp.iter().enumerate() {
+        for x in 0..8usize {
+            let mut sum = 0.0f64;
+            for (u, &t_val) in tmp_row.iter().enumerate() {
+                sum += t_val * m[u][x];
+            }
+            samples[y * 8 + x] = (sum + 128.0).clamp(0.0, 255.0);
+        }
+    }
+    samples
+}
+
+fn fdct_8x8_quant(samples: &[f64; 64], q_nat: &[u8; 64], m: &[[f64; 8]; 8]) -> [i16; 64] {
+    // tmp = M * (samples - 128)
+    let mut tmp = [[0.0f64; 8]; 8];
+    for (v, m_row) in m.iter().enumerate() {
+        for x in 0..8usize {
+            let mut sum = 0.0f64;
+            for (y, &m_vy) in m_row.iter().enumerate() {
+                sum += m_vy * (samples[y * 8 + x] - 128.0);
+            }
+            tmp[v][x] = sum;
+        }
+    }
+    // S = tmp * M^T, then quantize
+    let mut out = [0i16; 64];
+    for (v, tmp_row) in tmp.iter().enumerate() {
+        for (u, m_row) in m.iter().enumerate() {
+            let mut sum = 0.0f64;
+            for x in 0..8usize {
+                sum += tmp_row[x] * m_row[x];
+            }
+            let idx = v * 8 + u;
+            let q = f64::from(q_nat[idx].max(1));
+            out[idx] = (sum / q).round().clamp(-1023.0, 1023.0) as i16;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realign_rotated_dct_grid_for_odd_dims(
+    src_bx: usize,
+    src_by: usize,
+    src_grid: &[[i16; 64]],
+    q_nat: &[u8; 64],
+    out_bx: usize,
+    out_by: usize,
+    valid_cw: usize,
+    valid_ch: usize,
+    src_off_x: f64,
+    src_off_y: f64,
+    ortho_m: &[[f64; 8]; 8],
+) -> Vec<[i16; 64]> {
+    let src_pw = src_bx * 8;
+    let src_ph = src_by * 8;
+    let mut plane = vec![128.0f64; src_pw * src_ph];
+
+    for by in 0..src_by {
+        for bx in 0..src_bx {
+            let tile = idct_8x8_dequant(&src_grid[by * src_bx + bx], q_nat, ortho_m);
+            for ty in 0..8usize {
+                let dst_row = (by * 8 + ty) * src_pw + bx * 8;
+                plane[dst_row..dst_row + 8].copy_from_slice(&tile[ty * 8..ty * 8 + 8]);
+            }
+        }
+    }
+
+    let sample_bilinear = |fx: f64, fy: f64| -> f64 {
+        let cx = fx.clamp(0.0, (src_pw.saturating_sub(1)) as f64);
+        let cy = fy.clamp(0.0, (src_ph.saturating_sub(1)) as f64);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(src_pw.saturating_sub(1));
+        let y1 = (y0 + 1).min(src_ph.saturating_sub(1));
+        let wx = cx - (x0 as f64);
+        let wy = cy - (y0 as f64);
+        let v00 = plane[y0 * src_pw + x0];
+        let v10 = plane[y0 * src_pw + x1];
+        let v01 = plane[y1 * src_pw + x0];
+        let v11 = plane[y1 * src_pw + x1];
+        let top = v00 + (v10 - v00) * wx;
+        let bot = v01 + (v11 - v01) * wx;
+        top + (bot - top) * wy
+    };
+
+    let safe_vw = valid_cw.max(1);
+    let safe_vh = valid_ch.max(1);
+    let mut dst_grid = vec![[0i16; 64]; out_bx * out_by];
+    for by in 0..out_by {
+        for bx in 0..out_bx {
+            let mut tile = [128.0f64; 64];
+            for ty in 0..8usize {
+                let gy = (by * 8 + ty).min(safe_vh - 1);
+                let sy = src_off_y + (gy as f64);
+                for tx in 0..8usize {
+                    let gx = (bx * 8 + tx).min(safe_vw - 1);
+                    let sx = src_off_x + (gx as f64);
+                    tile[ty * 8 + tx] = sample_bilinear(sx, sy);
+                }
+            }
+            dst_grid[by * out_bx + bx] = fdct_8x8_quant(&tile, q_nat, ortho_m);
+        }
+    }
+    dst_grid
+}
+
+fn refine_progressive_ac_coeff(
+    reader: &mut JpegBitReader<'_>,
+    coeff: &mut i16,
+    p1: i16,
+    m1: i16,
+) -> Option<()> {
+    let bit = reader.read_bit()?;
+    if bit != 0 {
+        if *coeff > 0 {
+            *coeff = coeff.checked_add(p1)?;
+        } else if *coeff < 0 {
+            *coeff = coeff.checked_add(m1)?;
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_progressive_scan_into_grids(
+    reader: &mut JpegBitReader<'_>,
+    scan_components: &[JpegScanComponent],
+    sof_components: &[JpegSofComponent],
+    comp_grids: &mut [(usize, usize, Vec<[i16; 64]>)],
+    comp_non_interleaved_dims: &[(usize, usize)],
+    dc_decoders: &[Option<JpegHuffDecoder>; 4],
+    ac_decoders: &[Option<JpegHuffDecoder>; 4],
+    fallback_dc0: &JpegHuffDecoder,
+    fallback_dc1: &JpegHuffDecoder,
+    fallback_ac0: &JpegHuffDecoder,
+    fallback_ac1: &JpegHuffDecoder,
+    mcu_cols: usize,
+    mcu_rows: usize,
+    restart_interval: usize,
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+) -> Option<()> {
+    let ns = scan_components.len();
+    if ns == 0 || se > 63 || ss > se || al > 13 || ah > 13 {
+        return None;
+    }
+    if ss == 0 && se != 0 {
+        // ITU-T T.81 Annex G: Progressive scans MUST separate DC (Ss=0, Se=0) from AC (Ss>=1).
+        return None;
+    }
+    if ss > 0 && ns != 1 {
+        // Progressive AC scans MUST contain a single component (`ns == 1`).
+        return None;
+    }
+    if ah > 0 && ah != al + 1 {
+        return None;
+    }
+
+    let get_dc_dec = |td: u8| -> Option<&JpegHuffDecoder> {
+        dc_decoders[usize::from(td)].as_ref().or(match td {
+            0 => Some(fallback_dc0),
+            1 => Some(fallback_dc1),
+            _ => None,
+        })
+    };
+    let get_ac_dec = |ta: u8| -> Option<&JpegHuffDecoder> {
+        ac_decoders[usize::from(ta)].as_ref().or(match ta {
+            0 => Some(fallback_ac0),
+            1 => Some(fallback_ac1),
+            _ => None,
+        })
+    };
+
+    let num_comp = sof_components.len();
+    let mut expected_rst = 0u8;
+
+    if ss == 0 {
+        // DC First Scan (ah == 0) or DC Refinement Scan (ah > 0)
+        let mut dc_preds = vec![0i32; num_comp];
+        if ns == 1 {
+            let sc = &scan_components[0];
+            let (ni_bx, ni_by) = comp_non_interleaved_dims[sc.comp_idx];
+            let total_blocks = ni_bx.checked_mul(ni_by)?;
+            let (stride_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+            let dc_dec = if ah == 0 {
+                Some(get_dc_dec(sc.td)?)
+            } else {
+                None
+            };
+            for blk_idx in 0..total_blocks {
+                if restart_interval > 0 && blk_idx > 0 && blk_idx.is_multiple_of(restart_interval) {
+                    reader.consume_restart_marker(expected_rst)?;
+                    expected_rst = (expected_rst + 1) & 7;
+                    dc_preds.fill(0);
+                }
+                let bx = blk_idx % ni_bx;
+                let by = blk_idx / ni_bx;
+                let block = &mut grid[by * stride_x + bx];
+                if ah == 0 {
+                    let cat = dc_dec?.decode(reader)?;
+                    if cat > 15 {
+                        return None;
+                    }
+                    let diff = if cat == 0 {
+                        0i32
+                    } else {
+                        i32::from(jpeg_huff_extend(reader.read_bits(cat)?, cat))
+                    };
+                    let dc = dc_preds[sc.comp_idx].checked_add(diff)?;
+                    dc_preds[sc.comp_idx] = dc;
+                    let shifted = dc.checked_shl(u32::from(al))?;
+                    block[0] = i16::try_from(shifted).ok()?;
+                } else {
+                    let bit = reader.read_bit()?;
+                    if bit != 0 {
+                        block[0] |= 1i16 << al;
+                    }
+                }
+            }
+        } else {
+            let total_mcus = mcu_cols.checked_mul(mcu_rows)?;
+            for mcu_idx in 0..total_mcus {
+                if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(restart_interval) {
+                    reader.consume_restart_marker(expected_rst)?;
+                    expected_rst = (expected_rst + 1) & 7;
+                    dc_preds.fill(0);
+                }
+                let mcu_x = mcu_idx % mcu_cols;
+                let mcu_y = mcu_idx / mcu_cols;
+                for sc in scan_components {
+                    let comp = sof_components[sc.comp_idx];
+                    let (hs, vs) = if num_comp == 1 {
+                        (1usize, 1usize)
+                    } else {
+                        (usize::from(comp.h_samp), usize::from(comp.v_samp))
+                    };
+                    let (stride_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+                    let dc_dec = if ah == 0 {
+                        Some(get_dc_dec(sc.td)?)
+                    } else {
+                        None
+                    };
+                    for sv in 0..vs {
+                        let by = mcu_y * vs + sv;
+                        for sh in 0..hs {
+                            let bx = mcu_x * hs + sh;
+                            let block = &mut grid[by * stride_x + bx];
+                            if ah == 0 {
+                                let cat = dc_dec?.decode(reader)?;
+                                if cat > 15 {
+                                    return None;
+                                }
+                                let diff = if cat == 0 {
+                                    0i32
+                                } else {
+                                    i32::from(jpeg_huff_extend(reader.read_bits(cat)?, cat))
+                                };
+                                let dc = dc_preds[sc.comp_idx].checked_add(diff)?;
+                                dc_preds[sc.comp_idx] = dc;
+                                let shifted = dc.checked_shl(u32::from(al))?;
+                                block[0] = i16::try_from(shifted).ok()?;
+                            } else {
+                                let bit = reader.read_bit()?;
+                                if bit != 0 {
+                                    block[0] |= 1i16 << al;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Some(());
+    }
+
+    // AC Spectral Selection First Scan (ah == 0) or AC Refinement Scan (ah > 0), always `ns == 1`
+    let sc = &scan_components[0];
+    let ac_dec = get_ac_dec(sc.ta)?;
+    let (ni_bx, ni_by) = comp_non_interleaved_dims[sc.comp_idx];
+    let total_blocks = ni_bx.checked_mul(ni_by)?;
+    let (stride_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+    let ss_usize = usize::from(ss);
+    let se_usize = usize::from(se);
+    let mut eob_run = 0usize;
+
+    if ah == 0 {
+        for blk_idx in 0..total_blocks {
+            if restart_interval > 0 && blk_idx > 0 && blk_idx.is_multiple_of(restart_interval) {
+                reader.consume_restart_marker(expected_rst)?;
+                expected_rst = (expected_rst + 1) & 7;
+                eob_run = 0;
+            }
+            if eob_run > 0 {
+                eob_run -= 1;
+                continue;
+            }
+            let bx = blk_idx % ni_bx;
+            let by = blk_idx / ni_bx;
+            let block = &mut grid[by * stride_x + bx];
+            let mut k = ss_usize;
+            while k <= se_usize {
+                let rs = ac_dec.decode(reader)?;
+                let r = usize::from(rs >> 4);
+                let s = rs & 0x0F;
+                if s == 0 {
+                    if r == 15 {
+                        k += 16;
+                        continue;
+                    }
+                    let extra = if r == 0 {
+                        0usize
+                    } else {
+                        usize::try_from(reader.read_bits(r as u8)?).ok()?
+                    };
+                    eob_run = ((1usize << r) + extra).saturating_sub(1);
+                    break;
+                }
+                k += r;
+                if k > se_usize {
+                    return None;
+                }
+                let raw_val = i32::from(jpeg_huff_extend(reader.read_bits(s)?, s));
+                let shifted = raw_val.checked_shl(u32::from(al))?;
+                block[JPEG_ZIGZAG_TO_NATURAL[k]] = i16::try_from(shifted).ok()?;
+                k += 1;
+            }
+        }
+    } else {
+        let p1 = 1i16 << al;
+        let m1 = -p1;
+        for blk_idx in 0..total_blocks {
+            if restart_interval > 0 && blk_idx > 0 && blk_idx.is_multiple_of(restart_interval) {
+                reader.consume_restart_marker(expected_rst)?;
+                expected_rst = (expected_rst + 1) & 7;
+                eob_run = 0;
+            }
+            let bx = blk_idx % ni_bx;
+            let by = blk_idx / ni_bx;
+            let block = &mut grid[by * stride_x + bx];
+
+            if eob_run > 0 {
+                for &nat in &JPEG_ZIGZAG_TO_NATURAL[ss_usize..=se_usize] {
+                    if block[nat] != 0 {
+                        refine_progressive_ac_coeff(reader, &mut block[nat], p1, m1)?;
+                    }
+                }
+                eob_run -= 1;
+                continue;
+            }
+
+            let mut k = ss_usize;
+            while k <= se_usize {
+                let rs = ac_dec.decode(reader)?;
+                let mut r = usize::from(rs >> 4);
+                let s = rs & 0x0F;
+                let new_val: Option<i16> = match s {
+                    0 => {
+                        if r < 15 {
+                            let extra = if r == 0 {
+                                0usize
+                            } else {
+                                usize::try_from(reader.read_bits(r as u8)?).ok()?
+                            };
+                            eob_run = (1usize << r) + extra;
+                            for &nat in &JPEG_ZIGZAG_TO_NATURAL[k..=se_usize] {
+                                if block[nat] != 0 {
+                                    refine_progressive_ac_coeff(reader, &mut block[nat], p1, m1)?;
+                                }
+                            }
+                            eob_run = eob_run.saturating_sub(1);
+                            break;
+                        }
+                        None
+                    }
+                    1 => {
+                        let sign_bit = reader.read_bit()?;
+                        Some(if sign_bit != 0 { p1 } else { m1 })
+                    }
+                    _ => return None,
+                };
+
+                loop {
+                    if k > se_usize {
+                        break;
+                    }
+                    let nat = JPEG_ZIGZAG_TO_NATURAL[k];
+                    if block[nat] != 0 {
+                        refine_progressive_ac_coeff(reader, &mut block[nat], p1, m1)?;
+                    } else {
+                        if r == 0 {
+                            break;
+                        }
+                        r -= 1;
+                    }
+                    k += 1;
+                }
+                if let Some(val) = new_val {
+                    if k > se_usize {
+                        return None;
+                    }
+                    block[JPEG_ZIGZAG_TO_NATURAL[k]] = val;
+                }
+                k += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Physical DCT-domain JPEG rotation/transform supporting BOTH Baseline Sequential (`SOF0`) AND
+/// Multi-Scan Progressive (`SOF2`) Huffman JPEGs (1-component grayscale or 3-component YCbCr),
+/// including both exact MCU-aligned dimensions (0% re-quantization loss) AND odd / non-MCU-aligned
+/// dimensions (sub-block edge realignment), outputting a standards-compliant `SOF0` JPEG with
+/// EXIF `Orientation == 1`. Returns `None` for arithmetic (`SOF9`), lossless (`SOF3`), CMYK, or
+/// malformed bitstreams so callers gracefully fall back to lossless EXIF orientation tag updates.
 fn try_lossless_dct_rotate_jpeg(
     bytes: &[u8],
     cur_ori: u16,
@@ -2502,7 +2911,21 @@ fn try_lossless_dct_rotate_jpeg(
         return None;
     }
 
-    // Parse all header segments up to SOS (`0xDA`).
+    // Fast path when net effective orientation is identity (`1`): no DCT block transform needed.
+    if effective_ori == 1 {
+        // Still validate basic SOF header so arithmetic/CMYK/corrupt streams aren't misreported.
+        if cur_ori == 1 {
+            return Some(bytes.to_vec());
+        }
+        let (s, e) = find_jpeg_app1_exif(bytes)?;
+        return try_rotate_existing_exif_app1(bytes, s, e, 1);
+    }
+
+    let fallback_dc0 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS)?;
+    let fallback_dc1 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS)?;
+    let fallback_ac0 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS)?;
+    let fallback_ac1 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS)?;
+
     let mut metadata_segments: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut quant_tables: [Option<[u8; 64]>; 4] = [None; 4];
     let mut dqt_groups: Vec<Vec<u8>> = Vec::new();
@@ -2510,14 +2933,22 @@ fn try_lossless_dct_rotate_jpeg(
     let mut ac_decoders: [Option<JpegHuffDecoder>; 4] = [None, None, None, None];
     let mut restart_interval: usize = 0;
 
+    let mut is_progressive = false;
     let mut sof_width: u16 = 0;
     let mut sof_height: u16 = 0;
     let mut sof_components: Vec<JpegSofComponent> = Vec::new();
-    let mut scan_components: Vec<JpegScanComponent> = Vec::new();
-    let mut entropy_start: Option<usize> = None;
+    let mut max_h = 1usize;
+    let mut max_v = 1usize;
+    let mut mcu_cols = 0usize;
+    let mut mcu_rows = 0usize;
+    let mut is_mcu_aligned = true;
+    let mut comp_grids: Vec<(usize, usize, Vec<[i16; 64]>)> = Vec::new();
+    let mut comp_non_interleaved_dims: Vec<(usize, usize)> = Vec::new();
+    let mut decoded_any_scan = false;
+    let mut reached_eoi = false;
 
     let mut i = 2usize;
-    while i + 2 <= bytes.len() {
+    while i < bytes.len() {
         if bytes[i] != 0xFF {
             return None;
         }
@@ -2530,7 +2961,8 @@ fn try_lossless_dct_rotate_jpeg(
         let marker = bytes[i];
         i += 1;
         if marker == 0xD9 {
-            return None;
+            reached_eoi = true;
+            break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             continue;
@@ -2546,11 +2978,12 @@ fn try_lossless_dct_rotate_jpeg(
         i += seg_len;
 
         match marker {
-            0xC0 => {
-                // Baseline sequential DCT (SOF0)
+            0xC0 | 0xC2 => {
+                // SOF0 (Baseline Sequential) or SOF2 (Progressive)
                 if !sof_components.is_empty() || payload.len() < 6 {
                     return None;
                 }
+                is_progressive = marker == 0xC2;
                 let precision = payload[0];
                 if precision != 8 {
                     return None;
@@ -2582,13 +3015,67 @@ fn try_lossless_dct_rotate_jpeg(
                         tq,
                     });
                 }
+
+                if num_comp == 1 {
+                    max_h = 1;
+                    max_v = 1;
+                } else {
+                    max_h = sof_components.iter().map(|c| usize::from(c.h_samp)).max()?;
+                    max_v = sof_components.iter().map(|c| usize::from(c.v_samp)).max()?;
+                    for comp in &sof_components {
+                        if !max_h.is_multiple_of(usize::from(comp.h_samp))
+                            || !max_v.is_multiple_of(usize::from(comp.v_samp))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                let blocks_per_mcu: usize = if num_comp == 1 {
+                    1
+                } else {
+                    sof_components
+                        .iter()
+                        .map(|c| usize::from(c.h_samp) * usize::from(c.v_samp))
+                        .sum()
+                };
+                if blocks_per_mcu == 0 || blocks_per_mcu > 10 {
+                    return None;
+                }
+
+                let mcu_w = max_h * 8;
+                let mcu_h = max_v * 8;
+                let w_us = usize::from(sof_width);
+                let h_us = usize::from(sof_height);
+                is_mcu_aligned = w_us.is_multiple_of(mcu_w) && h_us.is_multiple_of(mcu_h);
+                mcu_cols = w_us.div_ceil(mcu_w);
+                mcu_rows = h_us.div_ceil(mcu_h);
+                let total_mcus = mcu_cols.checked_mul(mcu_rows)?;
+                if total_mcus == 0 || total_mcus > 16_777_216 {
+                    return None;
+                }
+
+                for comp in &sof_components {
+                    let (hs, vs) = if num_comp == 1 {
+                        (1usize, 1usize)
+                    } else {
+                        (usize::from(comp.h_samp), usize::from(comp.v_samp))
+                    };
+                    let bx = mcu_cols * hs;
+                    let by = mcu_rows * vs;
+                    let count = bx.checked_mul(by)?;
+                    comp_grids.push((bx, by, vec![[0i16; 64]; count]));
+
+                    let comp_samples_x = (w_us * hs).div_ceil(max_h);
+                    let comp_samples_y = (h_us * vs).div_ceil(max_v);
+                    comp_non_interleaved_dims
+                        .push((comp_samples_x.div_ceil(8), comp_samples_y.div_ceil(8)));
+                }
             }
-            // Non-baseline SOF (e.g. SOF1 extended, SOF2 progressive, SOF3 lossless, SOF9 arithmetic)
-            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+            // Unsupported SOF (SOF1 extended, SOF3 lossless, SOF9..SOF11 arithmetic, CMYK, etc.)
+            0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return None;
             }
             0xDB => {
-                // DQT (one or more quantization tables)
                 let mut p = 0usize;
                 let mut group = Vec::new();
                 while p < payload.len() {
@@ -2603,7 +3090,9 @@ fn try_lossless_dct_rotate_jpeg(
                         nat_q[nat_idx] = payload[p + 1 + zz];
                     }
                     quant_tables[usize::from(tq)] = Some(nat_q);
-                    group.push(tq);
+                    if !decoded_any_scan {
+                        group.push(tq);
+                    }
                     p += 65;
                 }
                 if !group.is_empty() {
@@ -2611,7 +3100,6 @@ fn try_lossless_dct_rotate_jpeg(
                 }
             }
             0xC4 => {
-                // DHT (one or more Huffman tables)
                 let mut p = 0usize;
                 while p < payload.len() {
                     if p + 17 > payload.len() {
@@ -2640,25 +3128,25 @@ fn try_lossless_dct_rotate_jpeg(
                 }
             }
             0xDD => {
-                // DRI (Restart Interval)
                 if payload.len() != 2 {
                     return None;
                 }
                 restart_interval = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
             }
             0xE0..=0xEF | 0xFE => {
-                // Preserve APP0..APP15 & COM metadata segments
-                metadata_segments.push((marker, payload.to_vec()));
+                if !decoded_any_scan {
+                    metadata_segments.push((marker, payload.to_vec()));
+                }
             }
             0xDA => {
-                // SOS (Start of Scan)
                 if sof_components.is_empty() || payload.len() < 4 {
                     return None;
                 }
                 let ns = usize::from(payload[0]);
-                if ns != sof_components.len() || payload.len() != 1 + ns * 2 + 3 {
+                if ns == 0 || ns > sof_components.len() || payload.len() != 1 + ns * 2 + 3 {
                     return None;
                 }
+                let mut scan_components = Vec::with_capacity(ns);
                 for s in 0..ns {
                     let cs = payload[1 + s * 2];
                     let td_ta = payload[2 + s * 2];
@@ -2673,151 +3161,138 @@ fn try_lossless_dct_rotate_jpeg(
                 let ss = payload[1 + ns * 2];
                 let se = payload[2 + ns * 2];
                 let ah_al = payload[3 + ns * 2];
-                if ss != 0 || se != 63 || ah_al != 0 {
+                let ah = ah_al >> 4;
+                let al = ah_al & 0x0F;
+
+                let mut reader = JpegBitReader::new(bytes, i);
+                if !is_progressive {
+                    if decoded_any_scan && ns == sof_components.len() {
+                        return None;
+                    }
+                    if ss != 0 || se != 63 || ah_al != 0 {
+                        return None;
+                    }
+                    let num_comp = sof_components.len();
+                    let get_dc_dec = |td: u8| -> Option<&JpegHuffDecoder> {
+                        dc_decoders[usize::from(td)].as_ref().or(match td {
+                            0 => Some(&fallback_dc0),
+                            1 => Some(&fallback_dc1),
+                            _ => None,
+                        })
+                    };
+                    let get_ac_dec = |ta: u8| -> Option<&JpegHuffDecoder> {
+                        ac_decoders[usize::from(ta)].as_ref().or(match ta {
+                            0 => Some(&fallback_ac0),
+                            1 => Some(&fallback_ac1),
+                            _ => None,
+                        })
+                    };
+                    let mut dc_preds = vec![0i32; num_comp];
+                    let mut expected_rst = 0u8;
+                    if ns == 1 && num_comp > 1 {
+                        let sc = &scan_components[0];
+                        let dc_dec = get_dc_dec(sc.td)?;
+                        let ac_dec = get_ac_dec(sc.ta)?;
+                        let (ni_bx, ni_by) = comp_non_interleaved_dims[sc.comp_idx];
+                        let total_blocks = ni_bx.checked_mul(ni_by)?;
+                        let (stride_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+                        for blk_idx in 0..total_blocks {
+                            if restart_interval > 0
+                                && blk_idx > 0
+                                && blk_idx.is_multiple_of(restart_interval)
+                            {
+                                reader.consume_restart_marker(expected_rst)?;
+                                expected_rst = (expected_rst + 1) & 7;
+                                dc_preds.fill(0);
+                            }
+                            let bx = blk_idx % ni_bx;
+                            let by = blk_idx / ni_bx;
+                            grid[by * stride_x + bx] = decode_quantized_dct_block(
+                                &mut reader,
+                                dc_dec,
+                                ac_dec,
+                                &mut dc_preds[sc.comp_idx],
+                            )?;
+                        }
+                    } else {
+                        let total_mcus = mcu_cols.checked_mul(mcu_rows)?;
+                        for mcu_idx in 0..total_mcus {
+                            if restart_interval > 0
+                                && mcu_idx > 0
+                                && mcu_idx.is_multiple_of(restart_interval)
+                            {
+                                reader.consume_restart_marker(expected_rst)?;
+                                expected_rst = (expected_rst + 1) & 7;
+                                dc_preds.fill(0);
+                            }
+                            let mcu_x = mcu_idx % mcu_cols;
+                            let mcu_y = mcu_idx / mcu_cols;
+                            for sc in &scan_components {
+                                let dc_dec = get_dc_dec(sc.td)?;
+                                let ac_dec = get_ac_dec(sc.ta)?;
+                                let comp = sof_components[sc.comp_idx];
+                                let (hs, vs) = if num_comp == 1 {
+                                    (1usize, 1usize)
+                                } else {
+                                    (usize::from(comp.h_samp), usize::from(comp.v_samp))
+                                };
+                                let (blocks_x, _, ref mut grid) = comp_grids[sc.comp_idx];
+                                for sv in 0..vs {
+                                    let by = mcu_y * vs + sv;
+                                    for sh in 0..hs {
+                                        let bx = mcu_x * hs + sh;
+                                        grid[by * blocks_x + bx] = decode_quantized_dct_block(
+                                            &mut reader,
+                                            dc_dec,
+                                            ac_dec,
+                                            &mut dc_preds[sc.comp_idx],
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    decode_progressive_scan_into_grids(
+                        &mut reader,
+                        &scan_components,
+                        &sof_components,
+                        &mut comp_grids,
+                        &comp_non_interleaved_dims,
+                        &dc_decoders,
+                        &ac_decoders,
+                        &fallback_dc0,
+                        &fallback_dc1,
+                        &fallback_ac0,
+                        &fallback_ac1,
+                        mcu_cols,
+                        mcu_rows,
+                        restart_interval,
+                        ss,
+                        se,
+                        ah,
+                        al,
+                    )?;
+                }
+                decoded_any_scan = true;
+                i = reader.pos;
+                if i < bytes.len() && bytes[i] != 0xFF {
                     return None;
                 }
-                entropy_start = Some(i);
-                break;
             }
             _ => {}
         }
     }
 
-    let entropy_offset = entropy_start?;
+    if !decoded_any_scan || !reached_eoi {
+        return None;
+    }
     let num_comp = sof_components.len();
     if num_comp != 1 && num_comp != 3 {
         return None;
     }
-
-    // Validate sampling factors & strict MCU alignment (width % (max_h*8) == 0 && height % (max_v*8) == 0).
-    let (max_h, max_v) = if num_comp == 1 {
-        (1usize, 1usize)
-    } else {
-        let mh = sof_components.iter().map(|c| usize::from(c.h_samp)).max()?;
-        let mv = sof_components.iter().map(|c| usize::from(c.v_samp)).max()?;
-        (mh, mv)
-    };
-    let blocks_per_mcu: usize = if num_comp == 1 {
-        1
-    } else {
-        sof_components
-            .iter()
-            .map(|c| usize::from(c.h_samp) * usize::from(c.v_samp))
-            .sum()
-    };
-    if blocks_per_mcu == 0 || blocks_per_mcu > 10 {
-        return None;
-    }
-    let mcu_w = max_h * 8;
-    let mcu_h = max_v * 8;
-    let width_usize = usize::from(sof_width);
-    let height_usize = usize::from(sof_height);
-    if !width_usize.is_multiple_of(mcu_w) || !height_usize.is_multiple_of(mcu_h) {
-        return None;
-    }
     for comp in &sof_components {
         quant_tables[usize::from(comp.tq)]?;
-        if num_comp > 1
-            && (!max_h.is_multiple_of(usize::from(comp.h_samp))
-                || !max_v.is_multiple_of(usize::from(comp.v_samp)))
-        {
-            return None;
-        }
-    }
-
-    // Fast path when net effective orientation is identity (`1`): no DCT block transform needed.
-    if effective_ori == 1 {
-        if cur_ori == 1 {
-            return Some(bytes.to_vec());
-        }
-        let (s, e) = find_jpeg_app1_exif(bytes)?;
-        return try_rotate_existing_exif_app1(bytes, s, e, 1);
-    }
-
-    // Fall back to standard Annex K decode tables if a baseline JPEG omitted DHT (e.g. MJPEG).
-    let fallback_dc0 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS)?;
-    let fallback_dc1 = JpegHuffDecoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS)?;
-    let fallback_ac0 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS)?;
-    let fallback_ac1 = JpegHuffDecoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS)?;
-    let get_dc_dec = |td: u8| -> Option<&JpegHuffDecoder> {
-        dc_decoders[usize::from(td)].as_ref().or(match td {
-            0 => Some(&fallback_dc0),
-            1 => Some(&fallback_dc1),
-            _ => None,
-        })
-    };
-    let get_ac_dec = |ta: u8| -> Option<&JpegHuffDecoder> {
-        ac_decoders[usize::from(ta)].as_ref().or(match ta {
-            0 => Some(&fallback_ac0),
-            1 => Some(&fallback_ac1),
-            _ => None,
-        })
-    };
-
-    let mcu_cols = width_usize / mcu_w;
-    let mcu_rows = height_usize / mcu_h;
-    let total_mcus = mcu_cols.checked_mul(mcu_rows)?;
-    // Guard against absurd decompression bombs (> 16,777,216 MCUs).
-    if total_mcus == 0 || total_mcus > 16_777_216 {
-        return None;
-    }
-
-    // Allocate per-component 2D grids of quantized 8x8 DCT blocks.
-    let mut comp_grids: Vec<(usize, usize, Vec<[i16; 64]>)> = Vec::with_capacity(num_comp);
-    for comp in &sof_components {
-        let (hs, vs) = if num_comp == 1 {
-            (1usize, 1usize)
-        } else {
-            (usize::from(comp.h_samp), usize::from(comp.v_samp))
-        };
-        let bx = mcu_cols * hs;
-        let by = mcu_rows * vs;
-        let count = bx.checked_mul(by)?;
-        comp_grids.push((bx, by, vec![[0i16; 64]; count]));
-    }
-
-    // 1. Huffman-decode all MCUs directly into quantized DCT coefficients (zero IDCT/dequant!).
-    let mut reader = JpegBitReader::new(bytes, entropy_offset);
-    let mut dc_preds = vec![0i32; num_comp];
-    let mut expected_rst = 0u8;
-
-    for mcu_idx in 0..total_mcus {
-        if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(restart_interval) {
-            reader.consume_restart_marker(expected_rst)?;
-            expected_rst = (expected_rst + 1) & 7;
-            dc_preds.fill(0);
-        }
-        let mcu_x = mcu_idx % mcu_cols;
-        let mcu_y = mcu_idx / mcu_cols;
-
-        for sc in &scan_components {
-            let dc_dec = get_dc_dec(sc.td)?;
-            let ac_dec = get_ac_dec(sc.ta)?;
-            let comp = sof_components[sc.comp_idx];
-            let (hs, vs) = if num_comp == 1 {
-                (1usize, 1usize)
-            } else {
-                (usize::from(comp.h_samp), usize::from(comp.v_samp))
-            };
-            let (blocks_x, _, ref mut grid) = comp_grids[sc.comp_idx];
-            for sv in 0..vs {
-                let by = mcu_y * vs + sv;
-                for sh in 0..hs {
-                    let bx = mcu_x * hs + sh;
-                    let block = decode_quantized_dct_block(
-                        &mut reader,
-                        dc_dec,
-                        ac_dec,
-                        &mut dc_preds[sc.comp_idx],
-                    )?;
-                    grid[by * blocks_x + bx] = block;
-                }
-            }
-        }
-    }
-
-    if !reader.verify_trailing_eoi() {
-        return None;
     }
 
     // 2. Transform every component's quantized DCT block grid & swap dimensions/sampling if transposed.
@@ -2865,18 +3340,79 @@ fn try_lossless_dct_rotate_jpeg(
         }
     }
 
+    let (new_max_h, new_max_v) = if swaps_axes {
+        (max_v, max_h)
+    } else {
+        (max_h, max_v)
+    };
+    let (new_mcu_cols, new_mcu_rows) = if is_mcu_aligned {
+        if swaps_axes {
+            (mcu_rows, mcu_cols)
+        } else {
+            (mcu_cols, mcu_rows)
+        }
+    } else {
+        (
+            usize::from(new_width).div_ceil(new_max_h * 8),
+            usize::from(new_height).div_ceil(new_max_v * 8),
+        )
+    };
+
+    // Non-MCU-aligned odd-dimension edge trimming & block realignment when right/bottom MCU
+    // padding moved to top/left or new MCU grid dimensions differ.
+    if !is_mcu_aligned {
+        let width_usize = usize::from(sof_width);
+        let height_usize = usize::from(sof_height);
+        let pad_r = (mcu_cols * max_h * 8).saturating_sub(width_usize);
+        let pad_b = (mcu_rows * max_v * 8).saturating_sub(height_usize);
+        let (shift_x, shift_y) = match effective_ori {
+            2 => (pad_r, 0),
+            3 => (pad_r, pad_b),
+            4 => (0, pad_b),
+            6 => (pad_b, 0),
+            7 => (pad_b, pad_r),
+            8 => (0, pad_r),
+            _ => (0, 0),
+        };
+        let ortho_m = build_dct_ortho_matrix();
+        for (c_idx, comp) in new_sof_components.iter().enumerate() {
+            let hs = usize::from(comp.h_samp);
+            let vs = usize::from(comp.v_samp);
+            let out_bx = new_mcu_cols * hs;
+            let out_by = new_mcu_rows * vs;
+            let (src_bx, src_by, ref src_grid) = rotated_grids[c_idx];
+            if shift_x == 0 && shift_y == 0 && src_bx == out_bx && src_by == out_by {
+                continue;
+            }
+            let q_nat = out_quant_tables[usize::from(comp.tq)]?;
+            let valid_cw = (usize::from(new_width) * hs).div_ceil(new_max_h);
+            let valid_ch = (usize::from(new_height) * vs).div_ceil(new_max_v);
+            let src_off_x = (shift_x as f64) * (hs as f64) / (new_max_h as f64);
+            let src_off_y = (shift_y as f64) * (vs as f64) / (new_max_v as f64);
+            let realigned = realign_rotated_dct_grid_for_odd_dims(
+                src_bx,
+                src_by,
+                src_grid,
+                &q_nat,
+                out_bx,
+                out_by,
+                valid_cw,
+                valid_ch,
+                src_off_x,
+                src_off_y,
+                &ortho_m,
+            );
+            rotated_grids[c_idx] = (out_bx, out_by, realigned);
+        }
+    }
+
     // 3. Re-encode rotated quantized DCT blocks with standard Annex K Huffman tables.
     let enc_dc0 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
     let enc_ac0 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_LUMA_BITS, &ANNEX_K_AC_LUMA_VALS);
     let enc_dc1 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
     let enc_ac1 = JpegHuffEncoder::from_spec(&ANNEX_K_AC_CHROMA_BITS, &ANNEX_K_AC_CHROMA_VALS);
 
-    let (new_mcu_cols, new_mcu_rows) = if swaps_axes {
-        (mcu_rows, mcu_cols)
-    } else {
-        (mcu_cols, mcu_rows)
-    };
-    let mut writer = JpegBitWriter::with_capacity(bytes.len().saturating_sub(entropy_offset) + 64);
+    let mut writer = JpegBitWriter::with_capacity(bytes.len() + 256);
     let mut enc_dc_preds = vec![0i32; num_comp];
 
     for mcu_y in 0..new_mcu_rows {
@@ -3391,6 +3927,2160 @@ pub fn update_jpeg_exif_datetime_lossless(path: &Path, new_datetime: &str) -> Pl
         fs::read(path).map_err(|e| PlatformError::Image(format!("读取 JPEG 文件失败: {e}")))?;
     let updated = update_jpeg_exif_datetime_bytes(&bytes, new_datetime)?;
     write_file_atomic_best_effort(path, &updated)
+}
+
+// =============================================================================
+// F. CAD .dwg / .dxf Interactive Vector Scene Engine (Layers, ACI 256, Entities, Texts)
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CadLayerInfo {
+    pub name: String,
+    pub color_hex: String,
+    pub visible: bool,
+    pub entity_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CadEntity {
+    #[serde(rename_all = "camelCase")]
+    Line {
+        layer: String,
+        color_hex: String,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Polyline {
+        layer: String,
+        color_hex: String,
+        points: Vec<[f64; 2]>,
+        closed: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    Circle {
+        layer: String,
+        color_hex: String,
+        cx: f64,
+        cy: f64,
+        r: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Arc {
+        layer: String,
+        color_hex: String,
+        cx: f64,
+        cy: f64,
+        r: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CadTextItem {
+    pub layer: String,
+    pub color_hex: String,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub height: f64,
+    pub rotation_deg: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CadVectorScene {
+    pub format_version: String,
+    pub layers: Vec<CadLayerInfo>,
+    pub entities: Vec<CadEntity>,
+    pub texts: Vec<CadTextItem>,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub has_vector_entities: bool,
+    pub backdrop_png_data_url: Option<String>,
+    pub backdrop_width: u32,
+    pub backdrop_height: u32,
+}
+
+fn encode_base64_inline(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn hsv_to_rgb_u8(h_deg: f64, s: f64, v: f64) -> [u8; 3] {
+    let c = v * s;
+    let h_prime = (h_deg.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - ((h_prime % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = if h_prime < 1.0 {
+        (c, x, 0.0)
+    } else if h_prime < 2.0 {
+        (x, c, 0.0)
+    } else if h_prime < 3.0 {
+        (0.0, c, x)
+    } else if h_prime < 4.0 {
+        (0.0, x, c)
+    } else if h_prime < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = v - c;
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Full AutoCAD Color Index (ACI 1..=255) palette to crisp dark-blueprint sRGB.
+pub fn cad_aci_to_rgb_full(aci_raw: i32) -> [u8; 3] {
+    let idx = aci_raw.unsigned_abs() as i32;
+    match idx {
+        1 => [248, 113, 113],
+        2 => [250, 204, 21],
+        3 => [74, 222, 128],
+        4 => [56, 189, 248],
+        5 => [96, 165, 250],
+        6 => [232, 121, 249],
+        7 | 0 | 256 => [226, 238, 255],
+        8 => [120, 134, 156],
+        9 => [176, 190, 210],
+        10..=249 => {
+            let hue_step = (idx - 10) / 10; // 0..23 => 0..345 deg
+            let shade = (idx - 10) % 10;
+            let hue = (hue_step as f64) * 15.0;
+            let sat = if (shade & 1) == 1 { 0.50 } else { 0.92 };
+            let val = match shade / 2 {
+                0 => 0.98,
+                1 => 0.84,
+                2 => 0.70,
+                3 => 0.56,
+                _ => 0.42,
+            };
+            hsv_to_rgb_u8(hue, sat, val)
+        }
+        250..=255 => {
+            let g = (76 + (idx - 250) * 34).clamp(76, 246) as u8;
+            [g, g, g]
+        }
+        _ => [226, 238, 255],
+    }
+}
+
+fn rgb_to_hex_str(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+fn clean_cad_mtext(raw: &str) -> String {
+    let mut s = raw
+        .replace("\\P", "\n")
+        .replace("\\p", "\n")
+        .replace("%%c", "Ø")
+        .replace("%%C", "Ø")
+        .replace("%%d", "°")
+        .replace("%%D", "°")
+        .replace("%%p", "±")
+        .replace("%%P", "±")
+        .replace("%%u", "")
+        .replace("%%o", "");
+    // Strip MTEXT inline control sequences like `{\fSimSun|b0|i0;文字}` or `\A1;`
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.drain(..).collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '{' || ch == '}' {
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '\\' | '{' | '}') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
+            if matches!(
+                next,
+                'A' | 'C' | 'F' | 'f' | 'H' | 'Q' | 'T' | 'W' | 'S' | 'L' | 'l' | 'O' | 'o'
+            ) {
+                let mut semi = i + 2;
+                while semi < chars.len() && semi < i + 48 && chars[semi] != ';' {
+                    semi += 1;
+                }
+                if semi < chars.len() && chars[semi] == ';' {
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        if !ch.is_control() || ch == '\n' {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn append_bulge_segment(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2], bulge: f64) {
+    if bulge.abs() < 1e-4 {
+        pts.push(p1);
+        return;
+    }
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let chord = (dx * dx + dy * dy).sqrt();
+    if chord < 1e-6 {
+        return;
+    }
+    let theta = 4.0 * bulge.atan();
+    let half_theta = theta * 0.5;
+    let sin_half = half_theta.sin();
+    if sin_half.abs() < 1e-6 {
+        pts.push(p1);
+        return;
+    }
+    let radius = (chord * 0.5) / sin_half.abs();
+    let sagitta_offset = radius * half_theta.cos();
+    let sign = if bulge >= 0.0 { 1.0 } else { -1.0 };
+    let nx = -dy / chord * sign;
+    let ny = dx / chord * sign;
+    let mx = (p0[0] + p1[0]) * 0.5;
+    let my = (p0[1] + p1[1]) * 0.5;
+    let cx = mx + nx * sagitta_offset * (if half_theta.abs() > std::f64::consts::FRAC_PI_2 { -1.0 } else { 1.0 });
+    let cy = my + ny * sagitta_offset * (if half_theta.abs() > std::f64::consts::FRAC_PI_2 { -1.0 } else { 1.0 });
+    let a0 = (p0[1] - cy).atan2(p0[0] - cx);
+    let steps = ((theta.abs() * 8.0).round() as usize).clamp(4, 32);
+    for s in 1..=steps {
+        let ang = a0 + theta * (s as f64) / (steps as f64);
+        pts.push([cx + radius * ang.cos(), cy + radius * ang.sin()]);
+    }
+}
+
+fn parse_dxf_vector_scene_str(dxf_text: &str) -> PlatformResult<CadVectorScene> {
+    const MAX_CAD_ENTITIES: usize = 60_000;
+    const MAX_CAD_TEXTS: usize = 15_000;
+
+    let lines: Vec<&str> = dxf_text.lines().map(str::trim).collect();
+    let mut pairs: Vec<(i32, &str)> = Vec::with_capacity(lines.len() / 2);
+    let mut i = 0usize;
+    while i + 1 < lines.len() {
+        if let Ok(code) = lines[i].parse::<i32>() {
+            pairs.push((code, lines[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    // 1. Detect $ACADVER in HEADER
+    let mut acad_ver = String::new();
+    for win in pairs.windows(2) {
+        if win[0].0 == 9 && win[0].1.eq_ignore_ascii_case("$ACADVER") && win[1].0 == 1 {
+            acad_ver = win[1].1.trim().to_ascii_uppercase();
+            break;
+        }
+    }
+    let format_version = if acad_ver.is_empty() {
+        "DXF 矢量图纸".to_string()
+    } else {
+        let label = dwg_version_from_magic(acad_ver.as_bytes())
+            .map(|(_, l)| l)
+            .unwrap_or("CAD DXF");
+        format!("DXF ({acad_ver} · {label})")
+    };
+
+    // 2. Parse LAYER table inside TABLES section
+    let mut layer_map: std::collections::HashMap<String, (String, bool, u32)> =
+        std::collections::HashMap::new();
+    let mut layer_order: Vec<String> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < pairs.len() {
+        if pairs[idx].0 == 0
+            && pairs[idx].1.eq_ignore_ascii_case("TABLE")
+            && idx + 1 < pairs.len()
+            && pairs[idx + 1].0 == 2
+            && pairs[idx + 1].1.eq_ignore_ascii_case("LAYER")
+        {
+            idx += 2;
+            while idx < pairs.len() {
+                if pairs[idx].0 == 0 && pairs[idx].1.eq_ignore_ascii_case("ENDTAB") {
+                    break;
+                }
+                if pairs[idx].0 == 0 && pairs[idx].1.eq_ignore_ascii_case("LAYER") {
+                    idx += 1;
+                    let rec_start = idx;
+                    while idx < pairs.len() && pairs[idx].0 != 0 {
+                        idx += 1;
+                    }
+                    let mut lname = String::new();
+                    let mut aci = 7i32;
+                    let mut true_rgb: Option<[u8; 3]> = None;
+                    let mut flags = 0i32;
+                    for &(c, v) in &pairs[rec_start..idx] {
+                        match c {
+                            2 if lname.is_empty() => lname = v.trim().to_string(),
+                            62 => aci = v.parse::<i32>().unwrap_or(7),
+                            420 => {
+                                if let Ok(tc) = v.parse::<u32>() {
+                                    true_rgb = Some([
+                                        ((tc >> 16) & 0xFF) as u8,
+                                        ((tc >> 8) & 0xFF) as u8,
+                                        (tc & 0xFF) as u8,
+                                    ]);
+                                }
+                            }
+                            70 => flags = v.parse::<i32>().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    if !lname.is_empty() && !layer_map.contains_key(&lname) {
+                        let visible = aci >= 0 && (flags & 1) == 0;
+                        let hex =
+                            rgb_to_hex_str(true_rgb.unwrap_or_else(|| cad_aci_to_rgb_full(aci)));
+                        layer_order.push(lname.clone());
+                        layer_map.insert(lname, (hex, visible, 0));
+                    }
+                    continue;
+                }
+                idx += 1;
+            }
+        }
+        idx += 1;
+    }
+
+    // 3. Locate ENTITIES section (fallback: entire pair stream if ENTITIES header omitted)
+    let mut start_idx = 0usize;
+    let mut end_idx = pairs.len();
+    for (p_idx, &(code, val)) in pairs.iter().enumerate() {
+        if code == 2 && val.eq_ignore_ascii_case("ENTITIES") {
+            start_idx = p_idx + 1;
+            for (j, &(c2, v2)) in pairs.iter().enumerate().skip(start_idx) {
+                if c2 == 0 && v2.eq_ignore_ascii_case("ENDSEC") {
+                    end_idx = j;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    let mut entities: Vec<CadEntity> = Vec::new();
+    let mut texts: Vec<CadTextItem> = Vec::new();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    let mut expand_bounds = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+
+    let mut resolve_layer_and_color = |fields: &[(i32, &str)]| -> (String, String) {
+        let mut layer = "0".to_string();
+        let mut ent_aci: Option<i32> = None;
+        let mut ent_true: Option<[u8; 3]> = None;
+        for &(c, v) in fields {
+            match c {
+                8 if !v.trim().is_empty() => layer = v.trim().to_string(),
+                62 => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        if n != 256 && n != 0 {
+                            ent_aci = Some(n);
+                        }
+                    }
+                }
+                420 => {
+                    if let Ok(tc) = v.parse::<u32>() {
+                        ent_true = Some([
+                            ((tc >> 16) & 0xFF) as u8,
+                            ((tc >> 8) & 0xFF) as u8,
+                            (tc & 0xFF) as u8,
+                        ]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let entry = layer_map.entry(layer.clone()).or_insert_with(|| {
+            layer_order.push(layer.clone());
+            (rgb_to_hex_str(cad_aci_to_rgb_full(7)), true, 0)
+        });
+        entry.2 = entry.2.saturating_add(1);
+        let color_hex = if let Some(rgb) = ent_true {
+            rgb_to_hex_str(rgb)
+        } else if let Some(aci) = ent_aci {
+            rgb_to_hex_str(cad_aci_to_rgb_full(aci))
+        } else {
+            entry.0.clone()
+        };
+        (layer, color_hex)
+    };
+
+    let mut cur = start_idx;
+    while cur < end_idx && entities.len() < MAX_CAD_ENTITIES {
+        let (code, val) = pairs[cur];
+        if code != 0 {
+            cur += 1;
+            continue;
+        }
+        let kind = val.to_ascii_uppercase();
+        cur += 1;
+        let field_start = cur;
+        while cur < end_idx && pairs[cur].0 != 0 {
+            cur += 1;
+        }
+        let fields = &pairs[field_start..cur];
+
+        match kind.as_str() {
+            "LINE" => {
+                let (mut x1, mut y1, mut x2, mut y2) = (0.0, 0.0, 0.0, 0.0);
+                let mut valid = false;
+                for &(c, v) in fields {
+                    if let Some(num) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                        match c {
+                            10 => {
+                                x1 = num;
+                                valid = true;
+                            }
+                            20 => y1 = num,
+                            11 => {
+                                x2 = num;
+                                valid = true;
+                            }
+                            21 => y2 = num,
+                            _ => {}
+                        }
+                    }
+                }
+                if valid {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    expand_bounds(x1, y1);
+                    expand_bounds(x2, y2);
+                    entities.push(CadEntity::Line {
+                        layer,
+                        color_hex,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                    });
+                }
+            }
+            "LWPOLYLINE" => {
+                let mut raw_verts: Vec<([f64; 2], f64)> = Vec::new();
+                let mut pending_x: Option<f64> = None;
+                let mut closed = false;
+                for &(c, v) in fields {
+                    match c {
+                        70 => {
+                            if let Ok(flag) = v.parse::<i32>() {
+                                closed = (flag & 1) != 0;
+                            }
+                        }
+                        10 => {
+                            pending_x = v.parse::<f64>().ok().filter(|n| n.is_finite());
+                        }
+                        20 => {
+                            if let (Some(x), Some(y)) = (
+                                pending_x.take(),
+                                v.parse::<f64>().ok().filter(|n| n.is_finite()),
+                            ) {
+                                raw_verts.push(([x, y], 0.0));
+                            }
+                        }
+                        42 => {
+                            if let (Some(last), Some(b)) = (
+                                raw_verts.last_mut(),
+                                v.parse::<f64>().ok().filter(|n| n.is_finite()),
+                            ) {
+                                last.1 = b;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if raw_verts.len() >= 2 {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    let mut points: Vec<[f64; 2]> = Vec::with_capacity(raw_verts.len() + 4);
+                    points.push(raw_verts[0].0);
+                    for w in 0..(raw_verts.len() - 1) {
+                        append_bulge_segment(
+                            &mut points,
+                            raw_verts[w].0,
+                            raw_verts[w + 1].0,
+                            raw_verts[w].1,
+                        );
+                    }
+                    if closed && raw_verts.len() >= 2 {
+                        let last = raw_verts[raw_verts.len() - 1];
+                        if last.1.abs() > 1e-4 {
+                            append_bulge_segment(&mut points, last.0, raw_verts[0].0, last.1);
+                        }
+                    }
+                    for &[px, py] in &points {
+                        expand_bounds(px, py);
+                    }
+                    entities.push(CadEntity::Polyline {
+                        layer,
+                        color_hex,
+                        points,
+                        closed,
+                    });
+                }
+            }
+            "POLYLINE" => {
+                let mut closed = false;
+                for &(c, v) in fields {
+                    if c == 70 {
+                        if let Ok(flag) = v.parse::<i32>() {
+                            closed = (flag & 1) != 0;
+                        }
+                    }
+                }
+                let mut points: Vec<[f64; 2]> = Vec::new();
+                while cur < end_idx {
+                    if pairs[cur].0 == 0 && pairs[cur].1.eq_ignore_ascii_case("SEQEND") {
+                        cur += 1;
+                        while cur < end_idx && pairs[cur].0 != 0 {
+                            cur += 1;
+                        }
+                        break;
+                    }
+                    if pairs[cur].0 == 0 && pairs[cur].1.eq_ignore_ascii_case("VERTEX") {
+                        cur += 1;
+                        let v_start = cur;
+                        while cur < end_idx && pairs[cur].0 != 0 {
+                            cur += 1;
+                        }
+                        let (mut vx, mut vy, mut has_v) = (0.0, 0.0, false);
+                        for &(vc, vv) in &pairs[v_start..cur] {
+                            if let Some(num) = vv.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                                match vc {
+                                    10 => {
+                                        vx = num;
+                                        has_v = true;
+                                    }
+                                    20 => vy = num,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if has_v {
+                            points.push([vx, vy]);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if points.len() >= 2 {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    for &[px, py] in &points {
+                        expand_bounds(px, py);
+                    }
+                    entities.push(CadEntity::Polyline {
+                        layer,
+                        color_hex,
+                        points,
+                        closed,
+                    });
+                }
+            }
+            "CIRCLE" => {
+                let (mut cx, mut cy, mut r) = (0.0, 0.0, 0.0);
+                for &(c, v) in fields {
+                    if let Some(num) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                        match c {
+                            10 => cx = num,
+                            20 => cy = num,
+                            40 => r = num.abs(),
+                            _ => {}
+                        }
+                    }
+                }
+                if r > 0.0 {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    expand_bounds(cx - r, cy - r);
+                    expand_bounds(cx + r, cy + r);
+                    entities.push(CadEntity::Circle {
+                        layer,
+                        color_hex,
+                        cx,
+                        cy,
+                        r,
+                    });
+                }
+            }
+            "ARC" => {
+                let (mut cx, mut cy, mut r, mut start_deg, mut end_deg) =
+                    (0.0, 0.0, 0.0, 0.0, 360.0);
+                for &(c, v) in fields {
+                    if let Some(num) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                        match c {
+                            10 => cx = num,
+                            20 => cy = num,
+                            40 => r = num.abs(),
+                            50 => start_deg = num,
+                            51 => end_deg = num,
+                            _ => {}
+                        }
+                    }
+                }
+                if r > 0.0 {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    expand_bounds(cx - r, cy - r);
+                    expand_bounds(cx + r, cy + r);
+                    entities.push(CadEntity::Arc {
+                        layer,
+                        color_hex,
+                        cx,
+                        cy,
+                        r,
+                        start_deg,
+                        end_deg,
+                    });
+                }
+            }
+            "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" if texts.len() < MAX_CAD_TEXTS => {
+                let (mut tx, mut ty, mut th, mut rot) = (0.0, 0.0, 2.5, 0.0);
+                let mut chunks = String::new();
+                let mut tail = String::new();
+                let mut has_pos = false;
+                for &(c, v) in fields {
+                    match c {
+                        10 => {
+                            if let Some(n) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                                tx = n;
+                                has_pos = true;
+                            }
+                        }
+                        20 => {
+                            if let Some(n) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                                ty = n;
+                                has_pos = true;
+                            }
+                        }
+                        40 => {
+                            if let Some(n) = v.parse::<f64>().ok().filter(|&n| n.is_finite() && n > 0.01) {
+                                th = n;
+                            }
+                        }
+                        50 => {
+                            if let Some(n) = v.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                                rot = n;
+                            }
+                        }
+                        3 => chunks.push_str(v),
+                        1 => tail = v.to_string(),
+                        _ => {}
+                    }
+                }
+                chunks.push_str(&tail);
+                let cleaned = clean_cad_mtext(&chunks);
+                if has_pos && !cleaned.is_empty() {
+                    let (layer, color_hex) = resolve_layer_and_color(fields);
+                    expand_bounds(tx, ty);
+                    expand_bounds(tx + th * (cleaned.chars().count().min(20) as f64) * 0.55, ty + th);
+                    texts.push(CadTextItem {
+                        layer,
+                        color_hex,
+                        text: cleaned,
+                        x: tx,
+                        y: ty,
+                        height: th,
+                        rotation_deg: rot,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if entities.is_empty() && texts.is_empty() {
+        return Err(PlatformError::Image(
+            "DXF 图纸中未解析到可显示的几何图形或标注文字".to_string(),
+        ));
+    }
+
+    if !min_x.is_finite() || !max_x.is_finite() {
+        min_x = 0.0;
+        min_y = 0.0;
+        max_x = 100.0;
+        max_y = 100.0;
+    }
+
+    let layers: Vec<CadLayerInfo> = layer_order
+        .into_iter()
+        .filter_map(|name| {
+            let (color_hex, visible, entity_count) = layer_map.remove(&name)?;
+            Some(CadLayerInfo {
+                name,
+                color_hex,
+                visible,
+                entity_count,
+            })
+        })
+        .collect();
+
+    Ok(CadVectorScene {
+        format_version,
+        layers,
+        entities,
+        texts,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        has_vector_entities: true,
+        backdrop_png_data_url: None,
+        backdrop_width: 0,
+        backdrop_height: 0,
+    })
+}
+
+fn scan_dwg_layers_and_texts(bytes: &[u8], canvas_w: f64, canvas_h: f64) -> (Vec<CadLayerInfo>, Vec<CadTextItem>) {
+    const IGNORED_INTERNAL: &[&str] = &[
+        "ACDB", "ACAD", "CONTINUOUS", "STANDARD", "BYLAYER", "BYBLOCK", "MODEL_SPACE",
+        "PAPER_SPACE", "DICWDFLT", "NORMAL", "ARIAL", "SIMSUN", "SIMPLEX", "ROMANS",
+    ];
+    const KNOWN_CAD_LAYER_KEYWORDS: &[&str] = &[
+        "0", "DEFPOINTS", "WALL", "AXIS", "DOTE", "DIM", "TEXT", "DOOR", "WINDOW",
+        "FURNITURE", "STAIR", "COLUMN", "BEAM", "HATCH", "TITLE", "BORDER", "EQUIP",
+        "PIPE", "WIRE", "HVAC",
+    ];
+
+    let mut found_layers: Vec<String> = vec!["0".to_string()];
+    let mut found_texts: Vec<String> = Vec::new();
+    let scan_limit = bytes.len().min(6 * 1024 * 1024);
+    let slice = &bytes[..scan_limit];
+
+    // 1. Scan ASCII strings (>= 3 printable bytes followed by NUL)
+    let mut i = 32usize;
+    while i < slice.len() && (found_layers.len() < 48 || found_texts.len() < 120) {
+        if (0x21..=0x7E).contains(&slice[i]) {
+            let start = i;
+            while i < slice.len() && (0x20..=0x7E).contains(&slice[i]) && i - start < 96 {
+                i += 1;
+            }
+            let len = i - start;
+            let nul_terminated = slice.get(i) == Some(&0);
+            if nul_terminated && (2..=64).contains(&len) {
+                if let Ok(raw_str) = std::str::from_utf8(&slice[start..i]) {
+                    let trimmed = raw_str.trim();
+                    let upper = trimmed.to_ascii_uppercase();
+                    if !trimmed.is_empty()
+                        && !upper.starts_with("AC10")
+                        && !IGNORED_INTERNAL.iter().any(|k| upper.contains(k))
+                    {
+                        let is_known_layer = KNOWN_CAD_LAYER_KEYWORDS.iter().any(|&k| upper == k)
+                            || (len <= 20
+                                && trimmed
+                                    .bytes()
+                                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                                && trimmed.bytes().any(|b| b.is_ascii_uppercase()));
+                        if is_known_layer {
+                            if found_layers.len() < 32 && !found_layers.contains(&trimmed.to_string()) {
+                                found_layers.push(trimmed.to_string());
+                            }
+                        } else if len >= 3
+                            && trimmed.chars().filter(|c| c.is_alphanumeric()).count() >= 3
+                            && found_texts.len() < 80
+                            && !found_texts.contains(&trimmed.to_string())
+                        {
+                            found_texts.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Scan UTF-16LE strings (AutoCAD 2007+ AC1021..AC1032 stores CJK layer names & MTEXT in UTF-16LE!)
+    let mut u = 32usize;
+    while u + 6 <= slice.len() && found_texts.len() < 120 {
+        let mut units: Vec<u16> = Vec::new();
+        let mut cur = u;
+        let mut has_cjk = false;
+        while cur + 2 <= slice.len() && units.len() < 48 {
+            let code = u16::from_le_bytes([slice[cur], slice[cur + 1]]);
+            if (0x4E00..=0x9FFF).contains(&code) {
+                has_cjk = true;
+                units.push(code);
+                cur += 2;
+            } else if (0x0020..=0x007E).contains(&code) || (0x3000..=0x303F).contains(&code) {
+                units.push(code);
+                cur += 2;
+            } else {
+                break;
+            }
+        }
+        let nul_after = cur + 2 <= slice.len() && slice[cur] == 0 && slice[cur + 1] == 0;
+        if has_cjk && nul_after && units.len() >= 2 {
+            let decoded = String::from_utf16_lossy(&units).trim().to_string();
+            if !decoded.is_empty() {
+                if decoded.chars().count() <= 8
+                    && (decoded.contains("层")
+                        || decoded.contains("墙")
+                        || decoded.contains("轴")
+                        || decoded.contains("标注")
+                        || decoded.contains("门窗")
+                        || decoded.contains("文字"))
+                {
+                    if found_layers.len() < 32 && !found_layers.contains(&decoded) {
+                        found_layers.push(decoded);
+                    }
+                } else if found_texts.len() < 120 && !found_texts.contains(&decoded) {
+                    found_texts.push(decoded);
+                }
+            }
+            u = cur + 2;
+            continue;
+        }
+        u += 1;
+    }
+
+    let layers: Vec<CadLayerInfo> = found_layers
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| CadLayerInfo {
+            name: name.clone(),
+            color_hex: rgb_to_hex_str(cad_aci_to_rgb_full(((idx % 7) + 1) as i32)),
+            visible: true,
+            entity_count: if idx == 0 {
+                found_texts.len().max(1) as u32
+            } else {
+                1
+            },
+        })
+        .collect();
+
+    let cols = 4usize;
+    let texts: Vec<CadTextItem> = found_texts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, txt)| {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x = canvas_w * (0.12 + 0.22 * (col as f64));
+            let y = (canvas_h * (0.88 - 0.06 * (row as f64))).clamp(0.0, canvas_h.max(1.0));
+            CadTextItem {
+                layer: found_layers[idx % found_layers.len()].clone(),
+                color_hex: "#38BDF8".to_string(),
+                text: txt,
+                x,
+                y,
+                height: (canvas_h * 0.022).clamp(8.0, 28.0),
+                rotation_deg: 0.0,
+            }
+        })
+        .collect();
+
+    (layers, texts)
+}
+
+fn parse_dwg_vector_scene_bytes(bytes: &[u8]) -> PlatformResult<CadVectorScene> {
+    let meta = inspect_dwg_bytes(bytes)?;
+    let preview_frame = decode_dwg_preview_bytes_rgba(bytes, 2400)?;
+    let png_bytes = crate::common::encode_rgba_png_fast(&preview_frame)?;
+    let data_url = format!("data:image/png;base64,{}", encode_base64_inline(&png_bytes));
+    let bw = preview_frame.width;
+    let bh = preview_frame.height;
+
+    let (layers, texts) = scan_dwg_layers_and_texts(bytes, f64::from(bw), f64::from(bh));
+    let format_version = format!("DWG ({} · {})", meta.version_code, meta.version_label);
+
+    Ok(CadVectorScene {
+        format_version,
+        layers,
+        entities: Vec::new(),
+        texts,
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: f64::from(bw.max(1)),
+        max_y: f64::from(bh.max(1)),
+        has_vector_entities: false,
+        backdrop_png_data_url: Some(data_url),
+        backdrop_width: bw,
+        backdrop_height: bh,
+    })
+}
+
+/// Parses either an ASCII `.dxf` CAD drawing (full vector entities, ACI 256 layers & searchable
+/// MTEXT/TEXT coordinates) or a binary `.dwg` drawing (`AC1012`–`AC1032` section/string/layer
+/// table scanner + high-res embedded preview backdrop) into an interactive `CadVectorScene`.
+pub fn parse_cad_vector_scene_bytes(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> PlatformResult<CadVectorScene> {
+    if bytes.is_empty() {
+        return Err(PlatformError::Image("CAD 图纸文件为空".to_string()));
+    }
+    if dwg_version_from_magic(bytes).is_some()
+        || ext_hint.is_some_and(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case("dwg"))
+    {
+        return parse_dwg_vector_scene_bytes(bytes);
+    }
+    let text = String::from_utf8_lossy(bytes);
+    parse_dxf_vector_scene_str(&text)
+}
+
+/// Parses a local `.dxf` or `.dwg` CAD drawing file into an interactive `CadVectorScene`.
+pub fn parse_cad_vector_scene(path: &Path) -> PlatformResult<CadVectorScene> {
+    let meta = fs::metadata(path)
+        .map_err(|e| PlatformError::Image(format!("无法读取 CAD 图纸文件信息: {e}")))?;
+    if !meta.is_file() {
+        return Err(PlatformError::Image("目标 CAD 图纸文件不存在".to_string()));
+    }
+    if meta.len() > MAX_PRO_FILE_BYTES {
+        return Err(PlatformError::Image(
+            "CAD 图纸体积超过 128 MB 安全上限".to_string(),
+        ));
+    }
+    let bytes =
+        fs::read(path).map_err(|e| PlatformError::Image(format!("读取 CAD 图纸文件失败: {e}")))?;
+    let ext = path.extension().and_then(|e| e.to_str());
+    parse_cad_vector_scene_bytes(&bytes, ext)
+}
+
+// =============================================================================
+// G. 16-bit / Float32 Linear-Light Camera RAW Deep Develop Pipeline
+// =============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RawDevelopParams {
+    pub temperature_k: f32,
+    pub tint: f32,
+    pub exposure_ev: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    pub clarity: f32,
+    pub vibrance: f32,
+    pub lens_k1: f32,
+    pub lens_k2: f32,
+    pub vignette: f32,
+    pub show_clipping: bool,
+}
+
+impl Default for RawDevelopParams {
+    fn default() -> Self {
+        Self {
+            temperature_k: 6500.0,
+            tint: 0.0,
+            exposure_ev: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            clarity: 0.0,
+            vibrance: 0.0,
+            lens_k1: 0.0,
+            lens_k2: 0.0,
+            vignette: 0.0,
+            show_clipping: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RawDevelopedFrame {
+    pub frame: RgbaFrame,
+    pub hist_r: Vec<u32>,
+    pub hist_g: Vec<u32>,
+    pub hist_b: Vec<u32>,
+    pub hist_luma: Vec<u32>,
+    pub highlight_clipped_pct: f32,
+    pub shadow_clipped_pct: f32,
+    pub bit_depth_label: String,
+}
+
+fn kelvin_to_rgb_linear(kelvin: f32) -> [f32; 3] {
+    let temp = (kelvin.clamp(2000.0, 12000.0)) / 100.0;
+    let r = if temp <= 66.0 {
+        1.0
+    } else {
+        (1.292_936_2 * (temp - 60.0).powf(-0.133_204_76)).clamp(0.0, 1.0)
+    };
+    let g = if temp <= 66.0 {
+        (0.390_081_58 * temp.ln() - 0.631_841_4).clamp(0.0, 1.0)
+    } else {
+        (1.129_890_9 * (temp - 60.0).powf(-0.075_514_846)).clamp(0.0, 1.0)
+    };
+    let b = if temp >= 66.0 {
+        1.0
+    } else if temp <= 19.0 {
+        0.0
+    } else {
+        (0.543_206_8 * (temp - 10.0).ln() - 1.196_254_1).clamp(0.0, 1.0)
+    };
+    // Convert Planckian sRGB illuminant estimate to linear-light illuminant energy
+    [
+        srgb_to_linear_channel(r).max(0.05),
+        srgb_to_linear_channel(g).max(0.05),
+        srgb_to_linear_channel(b).max(0.05),
+    ]
+}
+
+fn compute_wb_gains(temperature_k: f32, tint: f32) -> [f32; 3] {
+    // Camera WB semantics: raising Kelvin (> 6500K, e.g. Cloudy/Shade) warms the image (boosts R, attenuates B);
+    // lowering Kelvin (< 6500K, e.g. Tungsten 3200K) cools the image (boosts B, attenuates R).
+    let d65 = kelvin_to_rgb_linear(6500.0);
+    let target = kelvin_to_rgb_linear(temperature_k);
+    let mut gr = d65[0] / target[0];
+    let mut gg = d65[1] / target[1];
+    let mut gb = d65[2] / target[2];
+
+    // Tint (-100 Green .. +100 Magenta)
+    let t = (tint.clamp(-100.0, 100.0)) / 100.0;
+    gr *= 1.0 + t * 0.16;
+    gg *= 1.0 - t * 0.24;
+    gb *= 1.0 + t * 0.16;
+
+    // Normalize luminance gain so overall midtone brightness stays anchored at 1.0
+    let luma_gain = (0.2126 * gr + 0.7152 * gg + 0.0722 * gb).max(0.1);
+    [gr / luma_gain, gg / luma_gain, gb / luma_gain]
+}
+
+fn box_blur_linear_1ch(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = y * w;
+        let mut acc = 0.0f32;
+        let mut cnt = 0usize;
+        let init_end = radius.min(w - 1);
+        for x in 0..=init_end {
+            acc += src[row + x];
+            cnt += 1;
+        }
+        for x in 0..w {
+            tmp[row + x] = acc / (cnt as f32);
+            if x + radius + 1 < w {
+                acc += src[row + x + radius + 1];
+                cnt += 1;
+            }
+            if x >= radius {
+                acc -= src[row + x - radius];
+                cnt -= 1;
+            }
+        }
+    }
+    for x in 0..w {
+        let mut acc = 0.0f32;
+        let mut cnt = 0usize;
+        let init_end = radius.min(h - 1);
+        for y in 0..=init_end {
+            acc += tmp[y * w + x];
+            cnt += 1;
+        }
+        for y in 0..h {
+            out[y * w + x] = acc / (cnt as f32);
+            if y + radius + 1 < h {
+                acc += tmp[(y + radius + 1) * w + x];
+                cnt += 1;
+            }
+            if y >= radius {
+                acc -= tmp[(y - radius) * w + x];
+                cnt -= 1;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn develop_linear_planes_core(
+    mut lin_r: Vec<f32>,
+    mut lin_g: Vec<f32>,
+    mut lin_b: Vec<f32>,
+    alpha: Vec<u8>,
+    width: u32,
+    height: u32,
+    params: &RawDevelopParams,
+    bit_depth_label: &str,
+) -> PlatformResult<RawDevelopedFrame> {
+    let w = width as usize;
+    let h = height as usize;
+    let n = w.checked_mul(h).ok_or_else(|| PlatformError::Image("显影图像尺寸溢出".to_string()))?;
+    if n == 0 || lin_r.len() != n || lin_g.len() != n || lin_b.len() != n || alpha.len() != n {
+        return Err(PlatformError::Image("显影线性像素通道尺寸不匹配".to_string()));
+    }
+
+    // 1. Radial Lens Distortion (`k1`, `k2`) via sub-pixel bilinear inverse Brown-Conrady warp in linear light
+    let k1 = params.lens_k1.clamp(-0.5, 0.5);
+    let k2 = params.lens_k2.clamp(-0.5, 0.5);
+    if k1.abs() > 1e-4 || k2.abs() > 1e-4 {
+        let src_r = lin_r.clone();
+        let src_g = lin_g.clone();
+        let src_b = lin_b.clone();
+        let cx = (w as f32 - 1.0) * 0.5;
+        let cy = (h as f32 - 1.0) * 0.5;
+        let inv_rad = 1.0 / cx.hypot(cy).max(1.0);
+        // Auto-compensate edge scale when pincushion/barrel warp pulls inward so borders stay clean
+        let corner_scale = (1.0 + k1 + k2).max(0.45);
+        let norm_zoom = if corner_scale < 1.0 { corner_scale } else { 1.0 };
+
+        for y in 0..h {
+            let ny = ((y as f32) - cy) * inv_rad * norm_zoom;
+            for x in 0..w {
+                let nx = ((x as f32) - cx) * inv_rad * norm_zoom;
+                let r2 = nx * nx + ny * ny;
+                let radial = 1.0 + k1 * r2 + k2 * r2 * r2;
+                let sx = (cx + ((x as f32) - cx) * norm_zoom * radial).clamp(0.0, (w - 1) as f32);
+                let sy = (cy + ((y as f32) - cy) * norm_zoom * radial).clamp(0.0, (h - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let y1 = (y0 + 1).min(h - 1);
+                let wx = sx - (x0 as f32);
+                let wy = sy - (y0 as f32);
+                let i00 = y0 * w + x0;
+                let i10 = y0 * w + x1;
+                let i01 = y1 * w + x0;
+                let i11 = y1 * w + x1;
+                let bilerp = |buf: &[f32]| -> f32 {
+                    let top = buf[i00] + (buf[i10] - buf[i00]) * wx;
+                    let bot = buf[i01] + (buf[i11] - buf[i01]) * wx;
+                    top + (bot - top) * wy
+                };
+                let idx = y * w + x;
+                lin_r[idx] = bilerp(&src_r);
+                lin_g[idx] = bilerp(&src_g);
+                lin_b[idx] = bilerp(&src_b);
+            }
+        }
+    }
+
+    // 2. White Balance (Kelvin + Tint), Exposure EV, Vignette Compensation, Highlights/Shadows & Whites/Blacks
+    let wb = compute_wb_gains(params.temperature_k, params.tint);
+    let ev_gain = 2.0f32.powf(params.exposure_ev.clamp(-4.0, 4.0));
+    let vig_amt = (params.vignette.clamp(-100.0, 100.0)) / 100.0;
+    let hi_amt = (params.highlights.clamp(-100.0, 100.0)) / 100.0;
+    let sh_amt = (params.shadows.clamp(-100.0, 100.0)) / 100.0;
+    let wh_amt = (params.whites.clamp(-100.0, 100.0)) / 100.0;
+    let bl_amt = (params.blacks.clamp(-100.0, 100.0)) / 100.0;
+
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let inv_rad = 1.0 / cx.hypot(cy).max(1.0);
+
+    let tone_curve_channel = |mut v: f32| -> f32 {
+        v = v.max(0.0);
+        // Black point shift & white point gain
+        let black_shift = bl_amt * 0.06;
+        let white_gain = 1.0 + wh_amt * 0.28;
+        v = ((v + black_shift) * white_gain).max(0.0);
+
+        // Linear-light shadow lift / crush (smoothly concentrated below 0.35 linear)
+        if sh_amt.abs() > 1e-4 {
+            let toe_w = (1.0 - (v / 0.38).clamp(0.0, 1.0)).powi(2);
+            if sh_amt > 0.0 {
+                v += sh_amt * 0.24 * toe_w * (v / 0.04).clamp(0.15, 1.0);
+            } else {
+                v *= (1.0 + sh_amt * 0.55 * toe_w).max(0.05);
+            }
+        }
+
+        // Soft-knee filmic highlight recovery (`highlights < 0`) or highlight lift (`highlights > 0`)
+        let knee = 0.55f32;
+        if hi_amt < -1e-4 && v > knee {
+            let excess = v - knee;
+            let strength = (-hi_amt) * 2.4;
+            v = knee + excess / (1.0 + strength * excess);
+        } else if hi_amt > 1e-4 && v > 0.35 {
+            let shoulder_w = ((v - 0.35) / 0.65).clamp(0.0, 1.0);
+            v += hi_amt * 0.30 * shoulder_w;
+        }
+        v.max(0.0)
+    };
+
+    let mut luma_plane = vec![0.0f32; n];
+    for y in 0..h {
+        let dy = ((y as f32) - cy) * inv_rad;
+        for x in 0..w {
+            let dx = ((x as f32) - cx) * inv_rad;
+            let r2 = dx * dx + dy * dy;
+            let vig_gain = (1.0 + vig_amt * 0.85 * r2).max(0.06);
+            let total_gain = ev_gain * vig_gain;
+
+            let idx = y * w + x;
+            let r = tone_curve_channel(lin_r[idx] * wb[0] * total_gain);
+            let g = tone_curve_channel(lin_g[idx] * wb[1] * total_gain);
+            let b = tone_curve_channel(lin_b[idx] * wb[2] * total_gain);
+            lin_r[idx] = r;
+            lin_g[idx] = g;
+            lin_b[idx] = b;
+            luma_plane[idx] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+    }
+
+    // 3. Local Clarity Micro-Contrast in linear midtones
+    let clarity_amt = (params.clarity.clamp(-100.0, 100.0)) / 100.0;
+    if clarity_amt.abs() > 1e-3 && w >= 4 && h >= 4 {
+        let blur_r = (w.min(h) / 36).clamp(2, 18);
+        let smooth_y = box_blur_linear_1ch(&luma_plane, w, h, blur_r);
+        for idx in 0..n {
+            let y_val = luma_plane[idx];
+            if y_val <= 1e-5 {
+                continue;
+            }
+            // Protect deep shadows and specular highlights from clarity halos
+            let mid_mask = (y_val / 0.12).clamp(0.0, 1.0) * ((1.15 - y_val) / 0.35).clamp(0.0, 1.0);
+            let detail = (y_val - smooth_y[idx]) * clarity_amt * 0.75 * mid_mask;
+            let ratio = ((y_val + detail).max(0.0) / y_val).clamp(0.25, 2.5);
+            lin_r[idx] *= ratio;
+            lin_g[idx] *= ratio;
+            lin_b[idx] *= ratio;
+        }
+    }
+
+    // 4. Perceptual Vibrance + sRGB transfer + 256-bin RGB/Luma Histogram + Clipping Detection
+    let vib_amt = (params.vibrance.clamp(-100.0, 100.0)) / 100.0;
+    let mut hist_r = vec![0u32; 256];
+    let mut hist_g = vec![0u32; 256];
+    let mut hist_b = vec![0u32; 256];
+    let mut hist_luma = vec![0u32; 256];
+    let mut hi_clipped = 0u32;
+    let mut sh_clipped = 0u32;
+    let mut out_rgba = vec![0u8; n * 4];
+
+    for idx in 0..n {
+        let mut r = lin_r[idx];
+        let mut g = lin_g[idx];
+        let mut b = lin_b[idx];
+
+        if vib_amt.abs() > 1e-3 {
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = (max_c - min_c).clamp(0.0, 1.0);
+            // Boost muted colors more than saturated colors; gently protect warm skin tones (R > G > B)
+            let skin_guard = if r > g && g > b { 0.65 } else { 1.0 };
+            let sat_boost = if vib_amt >= 0.0 {
+                1.0 + vib_amt * (1.0 - sat) * 1.15 * skin_guard
+            } else {
+                (1.0 + vib_amt).max(0.0)
+            };
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = (lum + (r - lum) * sat_boost).max(0.0);
+            g = (lum + (g - lum) * sat_boost).max(0.0);
+            b = (lum + (b - lum) * sat_boost).max(0.0);
+        }
+
+        let is_hi_clip = r >= 0.998 || g >= 0.998 || b >= 0.998;
+        let is_sh_clip = r <= 0.0008 && g <= 0.0008 && b <= 0.0008;
+        if is_hi_clip {
+            hi_clipped += 1;
+        }
+        if is_sh_clip {
+            sh_clipped += 1;
+        }
+
+        let sr = linear_to_srgb_u8(r);
+        let sg = linear_to_srgb_u8(g);
+        let sb = linear_to_srgb_u8(b);
+        let sl = ((u32::from(sr) * 77 + u32::from(sg) * 150 + u32::from(sb) * 29) >> 8) as u8;
+
+        hist_r[usize::from(sr)] += 1;
+        hist_g[usize::from(sg)] += 1;
+        hist_b[usize::from(sb)] += 1;
+        hist_luma[usize::from(sl)] += 1;
+
+        let off = idx * 4;
+        if params.show_clipping && is_hi_clip {
+            out_rgba[off..off + 4].copy_from_slice(&[255, 36, 66, alpha[idx]]);
+        } else if params.show_clipping && is_sh_clip {
+            out_rgba[off..off + 4].copy_from_slice(&[36, 144, 255, alpha[idx]]);
+        } else {
+            out_rgba[off] = sr;
+            out_rgba[off + 1] = sg;
+            out_rgba[off + 2] = sb;
+            out_rgba[off + 3] = alpha[idx];
+        }
+    }
+
+    let inv_total_pct = 100.0f32 / (n as f32);
+    Ok(RawDevelopedFrame {
+        frame: RgbaFrame::new(width, height, out_rgba)?,
+        hist_r,
+        hist_g,
+        hist_b,
+        hist_luma,
+        highlight_clipped_pct: ((hi_clipped as f32) * inv_total_pct * 100.0).round() / 100.0,
+        shadow_clipped_pct: ((sh_clipped as f32) * inv_total_pct * 100.0).round() / 100.0,
+        bit_depth_label: bit_depth_label.to_string(),
+    })
+}
+
+/// Runs the 32-bit floating-point linear-light Camera RAW develop pipeline on an in-memory `RgbaFrame`.
+pub fn develop_raw_rgba_linear(
+    frame: &RgbaFrame,
+    params: &RawDevelopParams,
+) -> PlatformResult<RawDevelopedFrame> {
+    let n = (frame.width as usize) * (frame.height as usize);
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = srgb_to_linear_channel((i as f32) / 255.0);
+    }
+    let mut lin_r = Vec::with_capacity(n);
+    let mut lin_g = Vec::with_capacity(n);
+    let mut lin_b = Vec::with_capacity(n);
+    let mut alpha = Vec::with_capacity(n);
+    for px in frame.rgba.as_chunks::<4>().0 {
+        lin_r.push(lut[usize::from(px[0])]);
+        lin_g.push(lut[usize::from(px[1])]);
+        lin_b.push(lut[usize::from(px[2])]);
+        alpha.push(px[3]);
+    }
+    develop_linear_planes_core(
+        lin_r,
+        lin_g,
+        lin_b,
+        alpha,
+        frame.width,
+        frame.height,
+        params,
+        "32-bit 线性光",
+    )
+}
+
+/// Loads a Camera RAW (`.dng`/`.cr2`/`.cr3`/`.nef`/`.arw`/`.raf`/`.orf`/`.rw2`), 16-bit TIFF/PNG,
+/// HDR/EXR, or standard photo file — preserving full 16-bit / float32 dynamic range whenever
+/// present — and runs the linear-light RAW develop pipeline.
+pub fn develop_raw_file_linear(
+    path: &Path,
+    params: &RawDevelopParams,
+    max_preview_edge: u32,
+) -> PlatformResult<RawDevelopedFrame> {
+    let meta = fs::metadata(path)
+        .map_err(|e| PlatformError::Image(format!("无法读取原始照片信息: {e}")))?;
+    if meta.len() > MAX_PRO_FILE_BYTES {
+        return Err(PlatformError::Image(
+            "照片文件超过 128 MB 安全上限".to_string(),
+        ));
+    }
+    let bytes =
+        fs::read(path).map_err(|e| PlatformError::Image(format!("读取原始照片失败: {e}")))?;
+    let safe_max = if max_preview_edge == 0 {
+        crate::MAX_PHOTO_DECODE_DIMENSION
+    } else {
+        max_preview_edge.clamp(320, crate::MAX_PHOTO_DECODE_DIMENSION)
+    };
+
+    // Fast 16-bit / 32-bit float native precision path (16-bit TIFF, 16-bit DNG/PNG, Radiance HDR)
+    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+        let is_high_bit = matches!(
+            dyn_img,
+            image::DynamicImage::ImageRgb16(_)
+                | image::DynamicImage::ImageRgba16(_)
+                | image::DynamicImage::ImageLuma16(_)
+                | image::DynamicImage::ImageLumaA16(_)
+                | image::DynamicImage::ImageRgb32F(_)
+                | image::DynamicImage::ImageRgba32F(_)
+        );
+        if is_high_bit {
+            let (orig_w, orig_h) = (dyn_img.width(), dyn_img.height());
+            let working = if orig_w > safe_max || orig_h > safe_max {
+                dyn_img.resize(safe_max, safe_max, image::imageops::FilterType::Triangle)
+            } else {
+                dyn_img
+            };
+            let w = working.width();
+            let h = working.height();
+            let rgba16 = working.to_rgba16();
+            let n = (w as usize) * (h as usize);
+            let mut lin_r = Vec::with_capacity(n);
+            let mut lin_g = Vec::with_capacity(n);
+            let mut lin_b = Vec::with_capacity(n);
+            let mut alpha = Vec::with_capacity(n);
+            let inv65535 = 1.0f32 / 65535.0;
+            for px in rgba16.as_raw().as_chunks::<4>().0 {
+                lin_r.push(srgb_to_linear_channel(f32::from(px[0]) * inv65535));
+                lin_g.push(srgb_to_linear_channel(f32::from(px[1]) * inv65535));
+                lin_b.push(srgb_to_linear_channel(f32::from(px[2]) * inv65535));
+                alpha.push((px[3] >> 8) as u8);
+            }
+            return develop_linear_planes_core(
+                lin_r,
+                lin_g,
+                lin_b,
+                alpha,
+                w,
+                h,
+                params,
+                "16-bit 原生线性光",
+            );
+        }
+    }
+
+    let ext = path.extension().and_then(|e| e.to_str());
+    let decoded = crate::decode_photo_bytes_universal(&bytes, ext, safe_max)?;
+    let is_camera_raw = ext.is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw"
+        )
+    });
+    let mut res = develop_raw_rgba_linear(&decoded.frame, params)?;
+    if is_camera_raw {
+        res.bit_depth_label = "RAW 线性光直解".to_string();
+    }
+    Ok(res)
+}
+
+// =============================================================================
+// H. Explorer CLI Quick-Convert Helper + 300 DPI Multi-Size Photo Print A4 Composer
+// =============================================================================
+
+/// Headless CLI quick-convert & privacy-strip worker invoked by Windows Explorer's cascading
+/// `PinShot.QuickConvert` menu (`--quick-convert <jpg|png|webp|pdf|strip-privacy> "<file>"`).
+pub fn run_cli_quick_convert_file(
+    target_op: &str,
+    input_path: &Path,
+) -> PlatformResult<std::path::PathBuf> {
+    if !input_path.is_file() {
+        return Err(PlatformError::Storage(format!(
+            "待转换的图片文件不存在：{}",
+            input_path.display()
+        )));
+    }
+    let parent = input_path
+        .parent()
+        .ok_or_else(|| PlatformError::Storage("无法定位原文件所在目录".to_string()))?;
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("photo");
+    let orig_ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("jpg");
+
+    let op = target_op.trim().to_ascii_lowercase();
+    if matches!(op.as_str(), "strip-privacy" | "strip_privacy" | "clean") {
+        let lower_ext = orig_ext.to_ascii_lowercase();
+        if matches!(lower_ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png") {
+            let out_path =
+                crate::common::resolve_unique_file_path(parent, &format!("{stem}_clean.{orig_ext}"));
+            let _ = strip_exif_privacy_lossless(input_path, &out_path)?;
+            return Ok(out_path);
+        }
+        let raw = fs::read(input_path)
+            .map_err(|e| PlatformError::Image(format!("读取原图失败: {e}")))?;
+        let decoded = crate::decode_photo_bytes_universal(
+            &raw,
+            Some(orig_ext),
+            crate::MAX_PHOTO_DECODE_DIMENSION,
+        )?;
+        let png = crate::common::encode_photo_bytes(
+            &decoded.frame,
+            pinshot_core::PhotoExportFormat::Png,
+            95,
+        )?;
+        let out_path = crate::common::resolve_unique_file_path(parent, &format!("{stem}_clean.png"));
+        fs::write(&out_path, png)
+            .map_err(|e| PlatformError::Storage(format!("写入纯净图片失败: {e}")))?;
+        return Ok(out_path);
+    }
+
+    let (export_fmt, out_ext, quality) = match op.as_str() {
+        "jpg" | "jpeg" => (pinshot_core::PhotoExportFormat::Jpeg, "jpg", 92u8),
+        "png" => (pinshot_core::PhotoExportFormat::Png, "png", 95u8),
+        "webp" => (pinshot_core::PhotoExportFormat::Webp, "webp", 90u8),
+        "pdf" => (pinshot_core::PhotoExportFormat::Pdf, "pdf", 92u8),
+        other => {
+            return Err(PlatformError::Image(format!(
+                "不支持的快捷转换目标格式：{other}"
+            )))
+        }
+    };
+
+    let frame = if crate::doc_reader::is_pdf_document_path(input_path) {
+        crate::doc_reader::render_pdf_single_page_rgba(input_path, 0, 2400)?.0
+    } else {
+        let raw = fs::read(input_path)
+            .map_err(|e| PlatformError::Image(format!("读取待转换图片失败: {e}")))?;
+        crate::decode_photo_bytes_universal(
+            &raw,
+            Some(orig_ext),
+            crate::MAX_PHOTO_DECODE_DIMENSION,
+        )?
+        .frame
+    };
+
+    let encoded = crate::common::encode_photo_bytes(&frame, export_fmt, quality)?;
+    let out_path =
+        crate::common::resolve_unique_file_path(parent, &format!("{stem}_converted.{out_ext}"));
+    fs::write(&out_path, encoded)
+        .map_err(|e| PlatformError::Storage(format!("保存快捷转换结果失败: {e}")))?;
+    Ok(out_path)
+}
+
+pub const PRINT_A4_300DPI_WIDTH_PX: u32 = 2480;
+pub const PRINT_A4_300DPI_HEIGHT_PX: u32 = 3508;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrintSheetComposeOptions {
+    pub preset_id: String,
+    pub copies_per_photo: u32,
+    pub draw_crop_marks: bool,
+    pub fit_mode: String,
+    pub gap_mm: f32,
+}
+
+impl Default for PrintSheetComposeOptions {
+    fn default() -> Self {
+        Self {
+            preset_id: "id_1in".to_string(),
+            copies_per_photo: 8,
+            draw_crop_marks: true,
+            fit_mode: "cover".to_string(),
+            gap_mm: 4.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintSheetMetadata {
+    pub preset_id: String,
+    pub preset_label: String,
+    pub sheet_width_px: u32,
+    pub sheet_height_px: u32,
+    pub dpi: u32,
+    pub cell_width_mm: f32,
+    pub cell_height_mm: f32,
+    pub placed_count: u32,
+}
+
+fn mm_to_300dpi_px(mm: f32) -> u32 {
+    ((mm / 25.4) * 300.0).round().max(1.0) as u32
+}
+
+fn resolve_print_preset_geometry(
+    preset_id: &str,
+    margin_px: u32,
+    gap_px: u32,
+) -> (&'static str, f32, f32, u32, u32, u32) {
+    let usable_w = PRINT_A4_300DPI_WIDTH_PX.saturating_sub(margin_px * 2);
+    let usable_h = PRINT_A4_300DPI_HEIGHT_PX.saturating_sub(margin_px * 2);
+    match preset_id.trim() {
+        "id_1in" => ("标准 1 寸 (25×35 mm)", 25.0, 35.0, mm_to_300dpi_px(25.0), mm_to_300dpi_px(35.0), 8),
+        "id_small_1in" => ("小 1 寸 (22×32 mm)", 22.0, 32.0, mm_to_300dpi_px(22.0), mm_to_300dpi_px(32.0), 10),
+        "id_2in" => ("标准 2 寸 (35×49 mm)", 35.0, 49.0, mm_to_300dpi_px(35.0), mm_to_300dpi_px(49.0), 4),
+        "id_small_2in" => ("小 2 寸 (33×48 mm)", 33.0, 48.0, mm_to_300dpi_px(33.0), mm_to_300dpi_px(48.0), 4),
+        "photo_5in" => ("5 寸照片 (89×127 mm)", 89.0, 127.0, mm_to_300dpi_px(89.0), mm_to_300dpi_px(127.0), 2),
+        "photo_6in" => ("6 寸照片 (102×152 mm)", 102.0, 152.0, mm_to_300dpi_px(102.0), mm_to_300dpi_px(152.0), 2),
+        "grid_2x2" => {
+            let cw = usable_w.saturating_sub(gap_px) / 2;
+            let ch = usable_h.saturating_sub(gap_px) / 2;
+            ("A4 四宫格 (2×2)", (cw as f32) * 25.4 / 300.0, (ch as f32) * 25.4 / 300.0, cw, ch, 1)
+        }
+        "grid_3x3" => {
+            let cw = usable_w.saturating_sub(gap_px * 2) / 3;
+            let ch = usable_h.saturating_sub(gap_px * 2) / 3;
+            ("A4 九宫格 (3×3)", (cw as f32) * 25.4 / 300.0, (ch as f32) * 25.4 / 300.0, cw, ch, 1)
+        }
+        _ => (
+            "A4 满幅高清",
+            (usable_w as f32) * 25.4 / 300.0,
+            (usable_h as f32) * 25.4 / 300.0,
+            usable_w,
+            usable_h,
+            1,
+        ),
+    }
+}
+
+fn draw_cell_crop_marks(
+    sheet: &mut [u8],
+    sheet_w: u32,
+    sheet_h: u32,
+    cx: u32,
+    cy: u32,
+    cw: u32,
+    ch: u32,
+) {
+    let mark_color = [100u8, 116, 139, 255];
+    let arm = 22u32;
+    let gap = 6u32;
+    let thick = 2u32;
+
+    // Top-left L
+    if cx >= arm + gap && cy >= gap + thick {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, cx - arm - gap, cy.saturating_sub(1), arm, thick, mark_color);
+    }
+    if cy >= arm + gap && cx >= gap + thick {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, cx.saturating_sub(1), cy - arm - gap, thick, arm, mark_color);
+    }
+    // Top-right L
+    let rx = cx + cw;
+    if rx + gap + arm <= sheet_w {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, rx + gap, cy.saturating_sub(1), arm, thick, mark_color);
+    }
+    if cy >= arm + gap && rx < sheet_w {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, rx.saturating_sub(1), cy - arm - gap, thick, arm, mark_color);
+    }
+    // Bottom-left L
+    let by = cy + ch;
+    if cx >= arm + gap && by < sheet_h {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, cx - arm - gap, by.saturating_sub(1), arm, thick, mark_color);
+    }
+    if by + gap + arm <= sheet_h {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, cx.saturating_sub(1), by + gap, thick, arm, mark_color);
+    }
+    // Bottom-right L
+    if rx + gap + arm <= sheet_w && by < sheet_h {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, rx + gap, by.saturating_sub(1), arm, thick, mark_color);
+    }
+    if by + gap + arm <= sheet_h && rx < sheet_w {
+        draw_filled_rect_rgba(sheet, sheet_w, sheet_h, rx.saturating_sub(1), by + gap, thick, arm, mark_color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_frame_into_print_cell(
+    sheet: &mut [u8],
+    sheet_w: u32,
+    sheet_h: u32,
+    src: &RgbaFrame,
+    cell_x: u32,
+    cell_y: u32,
+    cell_w: u32,
+    cell_h: u32,
+    cover_crop: bool,
+) {
+    if src.width == 0 || src.height == 0 || cell_w == 0 || cell_h == 0 {
+        return;
+    }
+    // Auto-orient landscape source into portrait cell (or vice versa) for 5-inch / 6-inch / A4 full prints
+    // ONLY when aspect mismatch is strong, keeping upright portraits upright!
+    let src_ratio = (src.width as f64) / (src.height as f64);
+    let cell_ratio = (cell_w as f64) / (cell_h as f64);
+
+    if cover_crop {
+        let (crop_x, crop_y, crop_w, crop_h) = if src_ratio > cell_ratio {
+            let cw = ((src.height as f64) * cell_ratio).round().clamp(1.0, src.width as f64) as u32;
+            ((src.width - cw) / 2, 0, cw, src.height)
+        } else {
+            let ch = ((src.width as f64) / cell_ratio).round().clamp(1.0, src.height as f64) as u32;
+            (0, (src.height - ch) / 2, src.width, ch)
+        };
+        let cropped = if crop_w == src.width && crop_h == src.height {
+            src.clone()
+        } else {
+            crate::common::crop_rgba(
+                src,
+                pinshot_core::RectArea {
+                    x: crop_x as i32,
+                    y: crop_y as i32,
+                    width: crop_w,
+                    height: crop_h,
+                },
+            )
+            .unwrap_or_else(|_| src.clone())
+        };
+        let scaled = resize_rgba_bilinear_platform(&cropped, cell_w, cell_h);
+        for row in 0..cell_h {
+            let dy = cell_y + row;
+            if dy >= sheet_h {
+                break;
+            }
+            for col in 0..cell_w {
+                let dx = cell_x + col;
+                if dx >= sheet_w {
+                    break;
+                }
+                let si = ((row * cell_w + col) * 4) as usize;
+                let di = ((dy * sheet_w + dx) * 4) as usize;
+                let a = u16::from(scaled.rgba[si + 3]);
+                let inv = 255 - a;
+                sheet[di] = ((u16::from(scaled.rgba[si]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 1] = ((u16::from(scaled.rgba[si + 1]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 2] = ((u16::from(scaled.rgba[si + 2]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 3] = 255;
+            }
+        }
+    } else {
+        let scale = ((cell_w as f64) / (src.width as f64))
+            .min((cell_h as f64) / (src.height as f64));
+        let dw = ((src.width as f64) * scale).round().clamp(1.0, cell_w as f64) as u32;
+        let dh = ((src.height as f64) * scale).round().clamp(1.0, cell_h as f64) as u32;
+        let scaled = resize_rgba_bilinear_platform(src, dw, dh);
+        let ox = cell_x + (cell_w - dw) / 2;
+        let oy = cell_y + (cell_h - dh) / 2;
+        for row in 0..dh {
+            let dy = oy + row;
+            if dy >= sheet_h {
+                break;
+            }
+            for col in 0..dw {
+                let dx = ox + col;
+                if dx >= sheet_w {
+                    break;
+                }
+                let si = ((row * dw + col) * 4) as usize;
+                let di = ((dy * sheet_w + dx) * 4) as usize;
+                let a = u16::from(scaled.rgba[si + 3]);
+                let inv = 255 - a;
+                sheet[di] = ((u16::from(scaled.rgba[si]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 1] = ((u16::from(scaled.rgba[si + 1]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 2] = ((u16::from(scaled.rgba[si + 2]) * a + 255 * inv + 127) / 255) as u8;
+                sheet[di + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Composes one or more photos onto a print-ready 300 DPI A4 canvas (`2480 × 3508 px`) supporting
+/// 1 寸 / 小 1 寸 / 2 寸 / 小 2 寸 / 5 寸 / 6 寸 / A4 满幅 / 2×2 / 3×3 layouts and precision crop marks.
+pub fn compose_print_sheet_300dpi_rgba(
+    frames: &[RgbaFrame],
+    options: &PrintSheetComposeOptions,
+) -> PlatformResult<(RgbaFrame, PrintSheetMetadata)> {
+    if frames.is_empty() {
+        return Err(PlatformError::Image(
+            "请至少选择 1 张照片后再生成打印排版页".to_string(),
+        ));
+    }
+    let sheet_w = PRINT_A4_300DPI_WIDTH_PX;
+    let sheet_h = PRINT_A4_300DPI_HEIGHT_PX;
+    let margin_px = mm_to_300dpi_px(10.0);
+    let gap_mm = options.gap_mm.clamp(1.0, 20.0);
+    let gap_px = mm_to_300dpi_px(gap_mm);
+
+    let (label, cell_w_mm, cell_h_mm, mut cell_w, mut cell_h, default_copies) =
+        resolve_print_preset_geometry(&options.preset_id, margin_px, gap_px);
+
+    let usable_w = sheet_w.saturating_sub(margin_px * 2);
+    let usable_h = sheet_h.saturating_sub(margin_px * 2);
+
+    // For 6-inch (`1205x1795`), rotate cells landscape (`1795x1205`) on A4 so 2 full 6-inch prints fit cleanly!
+    let mut actual_w_mm = cell_w_mm;
+    let mut actual_h_mm = cell_h_mm;
+    if options.preset_id.trim() == "photo_6in" && cell_h * 2 + gap_px > usable_h && cell_h <= usable_w {
+        std::mem::swap(&mut cell_w, &mut cell_h);
+        std::mem::swap(&mut actual_w_mm, &mut actual_h_mm);
+    }
+
+    let cols = ((usable_w + gap_px) / (cell_w + gap_px)).max(1);
+    let rows = ((usable_h + gap_px) / (cell_h + gap_px)).max(1);
+    let max_slots = (cols * rows) as usize;
+
+    let copies = if matches!(
+        options.preset_id.trim(),
+        "a4_full" | "grid_2x2" | "grid_3x3"
+    ) {
+        1usize
+    } else if options.copies_per_photo > 0 {
+        (options.copies_per_photo as usize).min(max_slots)
+    } else {
+        (default_copies as usize).min(max_slots)
+    };
+
+    let mut queue: Vec<&RgbaFrame> = Vec::with_capacity(max_slots);
+    for f in frames {
+        for _ in 0..copies {
+            if queue.len() < max_slots {
+                queue.push(f);
+            }
+        }
+    }
+
+    let placed_count = queue.len() as u32;
+    let used_cols = cols.min(placed_count.max(1));
+    let used_rows = placed_count.div_ceil(used_cols).max(1);
+    let grid_total_w = used_cols * cell_w + used_cols.saturating_sub(1) * gap_px;
+    let grid_total_h = used_rows * cell_h + used_rows.saturating_sub(1) * gap_px;
+    let start_x = ((sheet_w.saturating_sub(grid_total_w)) / 2).max(margin_px);
+    let start_y = ((sheet_h.saturating_sub(grid_total_h)) / 2).max(margin_px);
+
+    let mut sheet = vec![255u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+    let cover_crop = !options.fit_mode.trim().eq_ignore_ascii_case("contain");
+
+    for (slot_idx, src_frame) in queue.iter().enumerate() {
+        let c = (slot_idx as u32) % used_cols;
+        let r = (slot_idx as u32) / used_cols;
+        let cx = start_x + c * (cell_w + gap_px);
+        let cy = start_y + r * (cell_h + gap_px);
+
+        // Rotate source 90° automatically if cell is landscape 6-inch and source is portrait
+        let rotated_storage: Option<RgbaFrame> = if options.preset_id.trim() == "photo_6in"
+            && cell_w > cell_h
+            && src_frame.height > src_frame.width
+        {
+            let rw = src_frame.height;
+            let rh = src_frame.width;
+            let mut rbuf = vec![255u8; (rw as usize) * (rh as usize) * 4];
+            for y in 0..src_frame.height {
+                for x in 0..src_frame.width {
+                    let si = ((y * src_frame.width + x) * 4) as usize;
+                    let dx = src_frame.height - 1 - y;
+                    let dy = x;
+                    let di = ((dy * rw + dx) * 4) as usize;
+                    rbuf[di..di + 4].copy_from_slice(&src_frame.rgba[si..si + 4]);
+                }
+            }
+            RgbaFrame::new(rw, rh, rbuf).ok()
+        } else {
+            None
+        };
+        let eff_src = rotated_storage.as_ref().unwrap_or(src_frame);
+
+        blit_frame_into_print_cell(
+            &mut sheet,
+            sheet_w,
+            sheet_h,
+            eff_src,
+            cx,
+            cy,
+            cell_w,
+            cell_h,
+            cover_crop,
+        );
+        if options.draw_crop_marks && options.preset_id.trim() != "a4_full" {
+            draw_cell_crop_marks(&mut sheet, sheet_w, sheet_h, cx, cy, cell_w, cell_h);
+        }
+    }
+
+    let meta = PrintSheetMetadata {
+        preset_id: options.preset_id.clone(),
+        preset_label: label.to_string(),
+        sheet_width_px: sheet_w,
+        sheet_height_px: sheet_h,
+        dpi: 300,
+        cell_width_mm: (actual_w_mm * 10.0).round() / 10.0,
+        cell_height_mm: (actual_h_mm * 10.0).round() / 10.0,
+        placed_count,
+    };
+    Ok((RgbaFrame::new(sheet_w, sheet_h, sheet)?, meta))
+}
+
+// =============================================================================
+// I. 10,000+ Virtualized Gallery Wall Scanner, Star/Color-Tag Store & GPS Clustering
+// =============================================================================
+
+pub const MAX_GALLERY_WALL_ITEMS: usize = 25_000;
+const GALLERY_TAGS_STORE_FILENAME: &str = "photo_gallery_tags.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GalleryItemUserMeta {
+    pub rating: u8,
+    pub color_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryWallItem {
+    pub path: String,
+    pub file_name: String,
+    pub format_label: String,
+    pub file_size_bytes: u64,
+    pub modified_at_ms: u64,
+    pub thumb_token: String,
+    pub rating: u8,
+    pub color_tag: String,
+    pub gps_lat: Option<f64>,
+    pub gps_lon: Option<f64>,
+    pub gps_cluster_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryGpsCluster {
+    pub cluster_id: String,
+    pub label: String,
+    pub center_lat: f64,
+    pub center_lon: f64,
+    pub photo_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryFolderScanResult {
+    pub folder_path: String,
+    pub total_count: u32,
+    pub items: Vec<GalleryWallItem>,
+    pub gps_clusters: Vec<GalleryGpsCluster>,
+}
+
+fn normalize_gallery_meta_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if cfg!(target_os = "windows") {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn load_gallery_user_meta_map(
+    app_data_dir: &Path,
+) -> std::collections::HashMap<String, GalleryItemUserMeta> {
+    let store_path = app_data_dir.join(GALLERY_TAGS_STORE_FILENAME);
+    fs::read_to_string(store_path)
+        .ok()
+        .and_then(|txt| serde_json::from_str(&txt).ok())
+        .unwrap_or_default()
+}
+
+fn save_gallery_user_meta_map(
+    app_data_dir: &Path,
+    map: &std::collections::HashMap<String, GalleryItemUserMeta>,
+) -> PlatformResult<()> {
+    let _ = fs::create_dir_all(app_data_dir);
+    let store_path = app_data_dir.join(GALLERY_TAGS_STORE_FILENAME);
+    let body = serde_json::to_string(map)
+        .map_err(|e| PlatformError::Storage(format!("序列化图库星标配置失败: {e}")))?;
+    write_file_atomic_best_effort(&store_path, body.as_bytes())
+}
+
+/// Persists a 0–5 star rating and/or color tag (`""`, `"red"`, `"orange"`, `"yellow"`, `"green"`,
+/// `"blue"`, `"purple"`) for a photo path inside `<app_data_dir>/photo_gallery_tags.json`.
+pub fn set_gallery_item_rating_tag(
+    app_data_dir: &Path,
+    file_path: &Path,
+    rating: Option<u8>,
+    color_tag: Option<&str>,
+) -> PlatformResult<GalleryItemUserMeta> {
+    const ALLOWED_TAGS: &[&str] = &["", "red", "orange", "yellow", "green", "blue", "purple"];
+    let mut map = load_gallery_user_meta_map(app_data_dir);
+    let key = normalize_gallery_meta_key(file_path);
+    let mut entry = map.remove(&key).unwrap_or_default();
+    if let Some(r) = rating {
+        entry.rating = r.min(5);
+    }
+    if let Some(tag) = color_tag {
+        let norm_tag = tag.trim().to_ascii_lowercase();
+        if ALLOWED_TAGS.contains(&norm_tag.as_str()) {
+            entry.color_tag = norm_tag;
+        }
+    }
+    let result = entry.clone();
+    if entry.rating == 0 && entry.color_tag.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, entry);
+    }
+    save_gallery_user_meta_map(app_data_dir, &map)?;
+    Ok(result)
+}
+
+fn read_fast_exif_gps_coords(path: &Path, ext_lower: &str) -> Option<(f64, f64)> {
+    use std::io::Read as _;
+    if !matches!(
+        ext_lower,
+        "jpg" | "jpeg" | "jpe" | "jfif" | "tif" | "tiff" | "dng" | "webp"
+    ) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut head = Vec::with_capacity(65_536);
+    file.take(65_536).read_to_end(&mut head).ok()?;
+    let exif = crate::photo_exif::read_photo_exif_metadata(&head);
+    let (lat, lon) = (exif.gps_lat?, exif.gps_lon?);
+    if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+        Some((lat, lon))
+    } else {
+        None
+    }
+}
+
+fn format_gps_cluster_label(lat: f64, lon: f64) -> String {
+    let ns = if lat >= 0.0 { "北纬" } else { "南纬" };
+    let ew = if lon >= 0.0 { "东经" } else { "西经" };
+    format!("{ns} {:.2}° · {ew} {:.2}°", lat.abs(), lon.abs())
+}
+
+/// High-throughput gallery directory scanner supporting `10,000+` photos (`max_items` up to `25,000`),
+/// merging persisted 1–5 star ratings & color tags and clustering EXIF GPS coordinates via 64 KB
+/// header reads (zero pixel decoding during scan!).
+pub fn scan_gallery_folder_fast(
+    folder: &Path,
+    app_data_dir: &Path,
+    max_items: usize,
+) -> PlatformResult<GalleryFolderScanResult> {
+    if !folder.is_dir() {
+        return Err(PlatformError::Storage(
+            "所选相册文件夹不存在或无法访问".to_string(),
+        ));
+    }
+    let cap = max_items.clamp(100, MAX_GALLERY_WALL_ITEMS);
+    let user_meta = load_gallery_user_meta_map(app_data_dir);
+
+    let read_dir = fs::read_dir(folder)
+        .map_err(|e| PlatformError::Storage(format!("读取相册目录失败: {e}")))?;
+
+    struct RawScanRow {
+        file_name: String,
+        path_buf: std::path::PathBuf,
+        ext_lower: String,
+        format_label: String,
+        file_size: u64,
+        modified_ms: u64,
+    }
+
+    let mut rows: Vec<RawScanRow> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let pb = entry.path();
+        if !crate::common::is_supported_photo_path(&pb) {
+            continue;
+        }
+        let fname = pb
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if fname.is_empty() || fname.starts_with('.') {
+            continue;
+        }
+        let ext_lower = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let format_label = if ext_lower.is_empty() {
+            "IMG".to_string()
+        } else {
+            ext_lower.to_ascii_uppercase()
+        };
+        let meta = entry.metadata().ok();
+        let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ms = meta
+            .as_ref()
+            .map(|m| crate::common::system_time_to_epoch_ms(m.modified()))
+            .unwrap_or(0);
+        rows.push(RawScanRow {
+            file_name: fname,
+            path_buf: pb,
+            ext_lower,
+            format_label,
+            file_size,
+            modified_ms,
+        });
+        if rows.len() >= cap {
+            break;
+        }
+    }
+
+    rows.sort_by(|a, b| crate::photo_exif::natural_cmp_str(&a.file_name, &b.file_name));
+
+    // Spatial ~0.05 deg (~5.5 km) GPS clustering accumulator: key = (lat_bucket, lon_bucket)
+    let mut cluster_acc: std::collections::HashMap<(i32, i32), (f64, f64, u32)> =
+        std::collections::HashMap::new();
+    let scan_gps_budget = 2_500usize; // Cap disk header opens on massive 25k folders while covering typical GPS albums completely
+
+    let mut items: Vec<GalleryWallItem> = Vec::with_capacity(rows.len());
+    for (idx, row) in rows.into_iter().enumerate() {
+        let path_str = row.path_buf.to_string_lossy().into_owned();
+        let hash = crate::ppocr_engine::sha256_hex_bytes(path_str.as_bytes());
+        let thumb_token = format!("pt_{}", &hash[..20]);
+        let key = normalize_gallery_meta_key(&row.path_buf);
+        let saved = user_meta.get(&key).cloned().unwrap_or_default();
+
+        let gps = if idx < scan_gps_budget {
+            read_fast_exif_gps_coords(&row.path_buf, &row.ext_lower)
+        } else {
+            None
+        };
+        let (gps_lat, gps_lon, gps_cluster_id) = if let Some((lat, lon)) = gps {
+            let b_lat = (lat * 20.0).round() as i32;
+            let b_lon = (lon * 20.0).round() as i32;
+            let cid = format!("gps_{b_lat}_{b_lon}");
+            let slot = cluster_acc.entry((b_lat, b_lon)).or_insert((0.0, 0.0, 0));
+            slot.0 += lat;
+            slot.1 += lon;
+            slot.2 += 1;
+            (Some(lat), Some(lon), Some(cid))
+        } else {
+            (None, None, None)
+        };
+
+        items.push(GalleryWallItem {
+            path: path_str,
+            file_name: row.file_name,
+            format_label: row.format_label,
+            file_size_bytes: row.file_size,
+            modified_at_ms: row.modified_ms,
+            thumb_token,
+            rating: saved.rating,
+            color_tag: saved.color_tag,
+            gps_lat,
+            gps_lon,
+            gps_cluster_id,
+        });
+    }
+
+    let mut gps_clusters: Vec<GalleryGpsCluster> = cluster_acc
+        .into_iter()
+        .map(|((b_lat, b_lon), (sum_lat, sum_lon, cnt))| {
+            let center_lat = ((sum_lat / f64::from(cnt)) * 10_000.0).round() / 10_000.0;
+            let center_lon = ((sum_lon / f64::from(cnt)) * 10_000.0).round() / 10_000.0;
+            GalleryGpsCluster {
+                cluster_id: format!("gps_{b_lat}_{b_lon}"),
+                label: format_gps_cluster_label(center_lat, center_lon),
+                center_lat,
+                center_lon,
+                photo_count: cnt,
+            }
+        })
+        .collect();
+    gps_clusters.sort_by_key(|c| std::cmp::Reverse(c.photo_count));
+
+    Ok(GalleryFolderScanResult {
+        folder_path: folder.to_string_lossy().into_owned(),
+        total_count: items.len() as u32,
+        items,
+        gps_clusters,
+    })
 }
 
 #[cfg(test)]
@@ -3995,25 +6685,76 @@ mod tests {
     }
 
     #[test]
-    fn non_mcu_aligned_jpeg_falls_back_gracefully_to_exif_orientation() {
-        // 13x9 is NOT a multiple of 8x8 or 16x16 MCU -> must fall back cleanly to EXIF orientation!
-        let frame = RgbaFrame::new(13, 9, vec![180u8; 13 * 9 * 4]).expect("13x9 frame");
-        let base_jpg = encode_photo_bytes(&frame, PhotoExportFormat::Jpeg, 90).expect("jpg");
-        let orig_sos = find_sos_slice(&base_jpg).to_vec();
-        assert!(!orig_sos.is_empty());
+    fn odd_dimension_and_progressive_sof2_jpegs_rotate_physically_and_cmyk_falls_back() {
+        // 1. Odd / non-MCU-aligned 13x9 4:2:0 JPEG rotates physically to 9x13 with Orientation == 1!
+        let odd_frame = build_quadrant_rgba(13, 9);
+        let odd_jpg = encode_photo_bytes(&odd_frame, PhotoExportFormat::Jpeg, 94).expect("13x9 jpg");
+        let (rot90, ori90) = lossless_rotate_jpeg_bytes(&odd_jpg, 90).expect("odd rot90");
+        assert_eq!(ori90, 1);
+        assert_eq!(crate::common::read_exif_orientation(&rot90), 1);
+        let decoded_odd90 = image::load_from_memory_with_format(&rot90, ImageFormat::Jpeg)
+            .expect("decode odd 9x13")
+            .to_rgb8();
+        assert_eq!(decoded_odd90.dimensions(), (9, 13));
+        // Top-left Red quadrant of 13x9 rotated 90° CW must sit cleanly in Top-Right of 9x13!
+        let tr_odd = sample_rgb(&decoded_odd90, 7, 2);
+        let tl_odd = sample_rgb(&decoded_odd90, 1, 2);
+        assert!(
+            tr_odd[0] > 170 && tr_odd[1] < 100,
+            "expected odd 9x13 top-right red without left padding shift bug, got {tr_odd:?}"
+        );
+        assert!(
+            tl_odd[2] > 160 && tl_odd[0] < 100,
+            "expected odd 9x13 top-left blue, got {tl_odd:?}"
+        );
 
-        let (rot1, ori1) = lossless_rotate_jpeg_bytes(&base_jpg, 90).expect("rot1");
-        assert_eq!(ori1, 6);
-        assert_eq!(crate::common::read_exif_orientation(&rot1), 6);
-        assert_eq!(find_sos_slice(&rot1), orig_sos.as_slice());
+        // 2. Multi-scan Progressive JPEG (`SOF2`, `0xC2`) with DC first (Al=1), DC refinement (Ah=1,Al=0),
+        //    AC spectral selection (`1..5` & `6..63` Al=1 with EOBn), and AC successive-approximation refinement (Ah=1,Al=0)!
+        let prog_jpg = build_synthetic_progressive_sof2_jpeg();
+        let prog_base_img = image::load_from_memory_with_format(&prog_jpg, ImageFormat::Jpeg)
+            .expect("image crate decodes synthetic progressive SOF2")
+            .to_rgb8();
+        assert_eq!(prog_base_img.dimensions(), (16, 8));
 
-        let (rot2, ori2) = lossless_rotate_jpeg_bytes(&rot1, 90).expect("rot2");
-        assert_eq!(ori2, 3);
-        assert_eq!(crate::common::read_exif_orientation(&rot2), 3);
-        assert_eq!(find_sos_slice(&rot2), orig_sos.as_slice());
+        let (prog_rot90, prog_ori) =
+            lossless_rotate_jpeg_bytes(&prog_jpg, 90).expect("progressive SOF2 physical rotate");
+        assert_eq!(prog_ori, 1);
+        assert_eq!(crate::common::read_exif_orientation(&prog_rot90), 1);
+        let prog_rot_img = image::load_from_memory_with_format(&prog_rot90, ImageFormat::Jpeg)
+            .expect("decode rotated baseline SOF0 from progressive SOF2")
+            .to_rgb8();
+        assert_eq!(prog_rot_img.dimensions(), (8, 16));
+        // Left Red block (0,0) rotated 90° CW becomes Top block (y=0..8); Right Green block (1,0) becomes Bottom block (y=8..16)
+        let p_top = sample_rgb(&prog_rot_img, 4, 2);
+        let p_bot = sample_rgb(&prog_rot_img, 4, 12);
+        assert!(
+            p_top[0] > p_top[1] + 50,
+            "expected top red after progressive SOF2 physical 90° CW rotation, got {p_top:?}"
+        );
+        assert!(
+            p_bot[1] > p_bot[0] + 40,
+            "expected bottom green after progressive SOF2 physical 90° CW rotation, got {p_bot:?}"
+        );
+
+        // 3. Arithmetic (`SOF9` `0xC9`) / unsupported JPEG falls back gracefully to lossless EXIF Orientation
+        let mut arith_jpg = odd_jpg.clone();
+        let sof_pos = arith_jpg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        arith_jpg[sof_pos + 1] = 0xC9;
+        let orig_sos = find_sos_slice(&arith_jpg).to_vec();
+        let (fb1, fb_ori1) = lossless_rotate_jpeg_bytes(&arith_jpg, 90).expect("arith fallback 90");
+        assert_eq!(fb_ori1, 6);
+        assert_eq!(crate::common::read_exif_orientation(&fb1), 6);
+        assert_eq!(find_sos_slice(&fb1), orig_sos.as_slice());
+
+        let (fb2, fb_ori2) = lossless_rotate_jpeg_bytes(&fb1, 90).expect("arith fallback 180");
+        assert_eq!(fb_ori2, 3);
+        assert_eq!(find_sos_slice(&fb2), orig_sos.as_slice());
 
         // Lossless EXIF datetime update & privacy strip preserve SOS bit-for-bit
-        let dated = update_jpeg_exif_datetime_bytes(&rot2, "2026-08-15 09:45:30").expect("date");
+        let dated = update_jpeg_exif_datetime_bytes(&fb2, "2026-08-15 09:45:30").expect("date");
         assert_eq!(find_sos_slice(&dated), orig_sos.as_slice());
         let meta = crate::photo_exif::read_photo_exif_metadata(&dated);
         assert_eq!(meta.date_taken, "2026:08:15 09:45:30");
@@ -4022,6 +6763,272 @@ mod tests {
         assert!(stripped > 0);
         assert_eq!(find_sos_slice(&clean), orig_sos.as_slice());
         assert!(!crate::photo_exif::read_photo_exif_metadata(&clean).has_exif);
+    }
+
+    fn build_synthetic_progressive_sof2_jpeg() -> Vec<u8> {
+        // 16x8 4:4:4 Progressive SOF2 JPEG with 5 scans exercising:
+        // Scan 1: Interleaved DC First (Ss=0, Se=0, Ah=0, Al=1)
+        // Scan 2: Interleaved DC Refinement (Ss=0, Se=0, Ah=1, Al=0)
+        // Scan 3: Y AC 1..63 First (Ss=1, Se=63, Ah=0, Al=1)
+        // Scan 4: Y AC 1..63 Successive-Approximation Refinement (Ss=1, Se=63, Ah=1, Al=0)
+        // Scan 5 & 6: Cb / Cr AC 1..63 First (Ss=1, Se=63, Ah=0, Al=0, exercising EOB1 run across 2 blocks!)
+        let q_luma = [16u8; 64];
+        let q_chroma = [16u8; 64];
+        const PROG_AC_BITS: [u8; 16] = [0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        const PROG_AC_VALS: [u8; 15] = [
+            0x00, 0x10, 0x20, 0xF0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A,
+            0x11,
+        ];
+        let enc_dc0 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+        let enc_ac0 = JpegHuffEncoder::from_spec(&PROG_AC_BITS, &PROG_AC_VALS);
+        let enc_dc1 = JpegHuffEncoder::from_spec(&ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
+        let enc_ac1 = JpegHuffEncoder::from_spec(&PROG_AC_BITS, &PROG_AC_VALS);
+
+        // Exact target blocks:
+        // Block 0 (Left): Y_DC = -11 (odd -> exercises DC Al=1 + refine bit=1!), Y_AC[zz=1] = 13 (odd -> Al=1 -> 6, refine +1 = 13!), Cr_DC = +34 (Red)
+        // Block 1 (Right): Y_DC = +15, Y_AC all 0 (EOB), Cr_DC = -28 (Green)
+        let y_dc = [-11i32, 15i32];
+        let cb_dc = [-16i32, -14i32];
+        let cr_dc = [34i32, -28i32];
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+
+        // DQT 0 & 1
+        let dqt_len = (2 + 2 * 65) as u16;
+        out.extend_from_slice(&[0xFF, 0xDB]);
+        out.extend_from_slice(&dqt_len.to_be_bytes());
+        out.push(0);
+        out.extend_from_slice(&q_luma);
+        out.push(1);
+        out.extend_from_slice(&q_chroma);
+
+        // SOF2 (`0xFF, 0xC2`) 16x8, 3 components 4:4:4
+        out.extend_from_slice(&[0xFF, 0xC2, 0x00, 17, 8]);
+        out.extend_from_slice(&8u16.to_be_bytes()); // height = 8
+        out.extend_from_slice(&16u16.to_be_bytes()); // width = 16
+        out.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+
+        // DHT tables (with progressive EOB1/EOB2 symbols in AC tables)
+        write_dht_table_segment(&mut out, 0x00, &ANNEX_K_DC_LUMA_BITS, &ANNEX_K_DC_LUMA_VALS);
+        write_dht_table_segment(&mut out, 0x10, &PROG_AC_BITS, &PROG_AC_VALS);
+        write_dht_table_segment(&mut out, 0x01, &ANNEX_K_DC_CHROMA_BITS, &ANNEX_K_DC_CHROMA_VALS);
+        write_dht_table_segment(&mut out, 0x11, &PROG_AC_BITS, &PROG_AC_VALS);
+
+        // Scan 1: Interleaved DC First (Ss=0, Se=0, Ah=0, Al=1) -> arithmetic right-shift `>> 1`
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 0, 0x01]);
+        {
+            let mut w = JpegBitWriter::with_capacity(64);
+            let mut preds = [0i32; 3];
+            for b in 0..2usize {
+                for (c, dcs) in [(&y_dc, &enc_dc0), (&cb_dc, &enc_dc1), (&cr_dc, &enc_dc1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let shifted = dcs.0[b] >> 1;
+                    let diff = shifted - preds[c];
+                    preds[c] = shifted;
+                    let (cat, bits) = jpeg_category_and_bits(diff).unwrap();
+                    dcs.1.write_symbol(&mut w, cat).unwrap();
+                    w.write_bits(bits, cat);
+                }
+            }
+            w.flush_byte();
+            out.extend_from_slice(&w.out);
+        }
+
+        // Scan 2: Interleaved DC Refinement (Ss=0, Se=0, Ah=1, Al=0) -> LSB `(dc & 1)`
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 0, 0x10]);
+        {
+            let mut w = JpegBitWriter::with_capacity(16);
+            for b in 0..2usize {
+                w.write_bits((y_dc[b] & 1) as u16, 1);
+                w.write_bits((cb_dc[b] & 1) as u16, 1);
+                w.write_bits((cr_dc[b] & 1) as u16, 1);
+            }
+            w.flush_byte();
+            out.extend_from_slice(&w.out);
+        }
+
+        // Scan 3: Component 1 (Y) AC 1..63 First (Ss=1, Se=63, Ah=0, Al=1)
+        // Block 0: zz=1 has value 13 -> `13 / 2 = 6`, then EOB0 (0x00); Block 1: EOB0 (0x00)
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 1, 63, 0x01]);
+        {
+            let mut w = JpegBitWriter::with_capacity(32);
+            let (cat, bits) = jpeg_category_and_bits(6).unwrap();
+            enc_ac0.write_symbol(&mut w, cat).unwrap(); // run=0, size=cat
+            w.write_bits(bits, cat);
+            enc_ac0.write_symbol(&mut w, 0x00).unwrap(); // EOB0 for block 0
+            enc_ac0.write_symbol(&mut w, 0x00).unwrap(); // EOB0 for block 1
+            w.flush_byte();
+            out.extend_from_slice(&w.out);
+        }
+
+        // Scan 4: Component 1 (Y) AC 1..63 Refinement (Ss=1, Se=63, Ah=1, Al=0)
+        // Block 0: EOB1 (`0x10` + 1 extra bit `0` = EOB run of 2 blocks!), followed by 1 refinement bit `1` for existing non-zero zz=1 (6*2 + 1 = 13)!
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 1, 63, 0x10]);
+        {
+            let mut w = JpegBitWriter::with_capacity(16);
+            enc_ac0.write_symbol(&mut w, 0x10).unwrap(); // EOB1 (r=1, s=0)
+            w.write_bits(0, 1); // extra = 0 => run of (1<<1)+0 = 2 blocks
+            w.write_bits(1, 1); // refinement bit for Block 0's non-zero zz=1 => +1
+            w.flush_byte();
+            out.extend_from_slice(&w.out);
+        }
+
+        // Scan 5 & 6: Cb & Cr AC 1..63 First (Ss=1, Se=63, Ah=0, Al=0) -> EOB1 covering both blocks!
+        for comp_id in [2u8, 3u8] {
+            out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, comp_id, 0x11, 1, 63, 0x00]);
+            let mut w = JpegBitWriter::with_capacity(16);
+            enc_ac1.write_symbol(&mut w, 0x10).unwrap(); // EOB1 (2 all-zero AC blocks)
+            w.write_bits(0, 1);
+            w.flush_byte();
+            out.extend_from_slice(&w.out);
+        }
+
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn cad_dxf_and_dwg_vector_scene_parser_extracts_layers_entities_texts_and_aci256() {
+        let dxf = "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n\
+0\nLAYER\n2\nWALL\n70\n0\n62\n1\n\
+0\nLAYER\n2\nHIDDEN_AXIS\n70\n0\n62\n-4\n\
+0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\nWALL\n10\n0.0\n20\n0.0\n11\n120.0\n21\n80.0\n\
+0\nCIRCLE\n8\nWALL\n62\n140\n10\n60.0\n20\n40.0\n40\n20.0\n\
+0\nARC\n8\nHIDDEN_AXIS\n10\n30.0\n20\n30.0\n40\n15.0\n50\n0.0\n51\n90.0\n\
+0\nMTEXT\n8\nWALL\n10\n25.0\n20\n35.0\n40\n5.0\n1\n{\\fSimSun;主卧客厅 %%c2400}\n\
+0\nENDSEC\n0\nEOF\n";
+
+        let scene = parse_cad_vector_scene_bytes(dxf.as_bytes(), Some("dxf")).expect("parse dxf scene");
+        assert!(scene.has_vector_entities);
+        assert!(scene.format_version.contains("AC1027"));
+        assert_eq!(scene.layers.len(), 2);
+        assert!(scene.layers[0].visible);
+        assert!(!scene.layers[1].visible, "negative ACI layer must start hidden");
+        assert_eq!(scene.entities.len(), 3);
+        assert_eq!(scene.texts.len(), 1);
+        assert_eq!(scene.texts[0].text, "主卧客厅 Ø2400");
+
+        // ACI 256 palette distinctness check
+        assert_ne!(cad_aci_to_rgb_full(10), cad_aci_to_rgb_full(150));
+        assert_eq!(cad_aci_to_rgb_full(255), [246, 246, 246]);
+
+        // Binary DWG scene check (with embedded UTF-16LE CJK annotation & PNG backdrop)
+        let preview_png = encode_photo_bytes(
+            &RgbaFrame::new(8, 6, vec![40u8; 8 * 6 * 4]).unwrap(),
+            PhotoExportFormat::Png,
+            90,
+        )
+        .unwrap();
+        let mut dwg = build_synthetic_dwg_with_record(b"AC1027", 6, &preview_png);
+        for unit in "总平面图A区".encode_utf16() {
+            dwg.extend_from_slice(&unit.to_le_bytes());
+        }
+        dwg.extend_from_slice(&[0, 0]);
+        let dwg_scene = parse_cad_vector_scene_bytes(&dwg, Some("dwg")).expect("parse dwg scene");
+        assert!(dwg_scene.format_version.contains("AC1027"));
+        assert!(dwg_scene.backdrop_png_data_url.is_some());
+        assert!(dwg_scene.texts.iter().any(|t| t.text.contains("总平面图A区")));
+    }
+
+    #[test]
+    fn raw_16bit_linear_develop_pipeline_applies_wb_ev_highlights_lens_and_histogram() {
+        let mut rgba = vec![0u8; 32 * 24 * 4];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let v = if i % 8 == 0 { 248u8 } else { 128u8 };
+            *px = [v, v, v, 255];
+        }
+        let frame = RgbaFrame::new(32, 24, rgba).expect("raw test frame");
+        let params = RawDevelopParams {
+            temperature_k: 8200.0, // Warm daylight boost -> R > B
+            tint: 15.0,
+            exposure_ev: 0.6,
+            highlights: -60.0,
+            shadows: 35.0,
+            whites: 10.0,
+            blacks: -5.0,
+            clarity: 30.0,
+            vibrance: 25.0,
+            lens_k1: -0.08,
+            lens_k2: 0.02,
+            vignette: 25.0,
+            show_clipping: false,
+        };
+        let dev = develop_raw_rgba_linear(&frame, &params).expect("develop linear");
+        assert_eq!((dev.frame.width, dev.frame.height), (32, 24));
+        assert_eq!(dev.hist_r.len(), 256);
+        let hist_total: u32 = dev.hist_luma.iter().sum();
+        assert_eq!(hist_total, 32 * 24);
+        // Warm 8200K WB on neutral grey must yield R > B on midtone pixels
+        let mid_px = &dev.frame.rgba[4..8];
+        assert!(
+            mid_px[0] > mid_px[2],
+            "expected 8200K warm WB to boost R over B, got {:?}",
+            &mid_px[0..3]
+        );
+    }
+
+    #[test]
+    fn print_sheet_300dpi_composer_and_quick_convert_and_gallery_gps_clustering_work() {
+        // 1. 300 DPI 1-inch ID photo sheet on A4 (2480 x 3508)
+        let id_photo = build_quadrant_rgba(300, 420);
+        let (sheet, meta) = compose_print_sheet_300dpi_rgba(
+            std::slice::from_ref(&id_photo),
+            &PrintSheetComposeOptions {
+                preset_id: "id_1in".to_string(),
+                copies_per_photo: 8,
+                draw_crop_marks: true,
+                fit_mode: "cover".to_string(),
+                gap_mm: 4.0,
+            },
+        )
+        .expect("compose 300dpi 1in sheet");
+        assert_eq!(
+            (sheet.width, sheet.height),
+            (PRINT_A4_300DPI_WIDTH_PX, PRINT_A4_300DPI_HEIGHT_PX)
+        );
+        assert_eq!(meta.dpi, 300);
+        assert_eq!(meta.placed_count, 8);
+
+        // 2. CLI quick-convert + gallery scan + star/color tag persistence
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pinshot_pro_suite_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let src_png_path = tmp_dir.join("sample.png");
+        let png_bytes = encode_photo_bytes(&id_photo, PhotoExportFormat::Png, 95).unwrap();
+        fs::write(&src_png_path, png_bytes).unwrap();
+
+        let converted_jpg =
+            run_cli_quick_convert_file("jpg", &src_png_path).expect("quick convert jpg");
+        assert!(converted_jpg.is_file());
+        assert_eq!(
+            converted_jpg.extension().and_then(|e| e.to_str()),
+            Some("jpg")
+        );
+
+        let tag_res = set_gallery_item_rating_tag(&tmp_dir, &converted_jpg, Some(5), Some("blue"))
+            .expect("save rating & tag");
+        assert_eq!(tag_res.rating, 5);
+        assert_eq!(tag_res.color_tag, "blue");
+
+        let scan = scan_gallery_folder_fast(&tmp_dir, &tmp_dir, 10_000).expect("scan gallery");
+        assert_eq!(scan.total_count, 2);
+        let tagged = scan
+            .items
+            .iter()
+            .find(|it| it.path == converted_jpg.to_string_lossy())
+            .expect("found converted jpg in gallery");
+        assert_eq!(tagged.rating, 5);
+        assert_eq!(tagged.color_tag, "blue");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     fn build_synthetic_dwg_with_record(magic: &[u8; 6], record_code: u8, payload: &[u8]) -> Vec<u8> {

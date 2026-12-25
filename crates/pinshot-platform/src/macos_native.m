@@ -638,6 +638,180 @@ void pinshot_macos_free_bytes(uint8_t *ptr) {
     }
 }
 
+/**
+ * Returns the page count of an unencrypted PDF byte buffer via CoreGraphics CGPDFDocument,
+ * or 0 if invalid / unreadable.
+ */
+uint32_t pinshot_macos_pdf_page_count(const uint8_t *pdf_bytes, size_t pdf_len) {
+    if (pdf_bytes == NULL || pdf_len == 0) {
+        return 0;
+    }
+    CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+        kCFAllocatorDefault,
+        pdf_bytes,
+        (CFIndex)pdf_len,
+        kCFAllocatorNull
+    );
+    if (cf_data == NULL) {
+        return 0;
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(cf_data);
+    if (provider == NULL) {
+        CFRelease(cf_data);
+        return 0;
+    }
+    CGPDFDocumentRef doc = CGPDFDocumentCreateWithProvider(provider);
+    CGDataProviderRelease(provider);
+    CFRelease(cf_data);
+    if (doc == NULL) {
+        return 0;
+    }
+    size_t count = CGPDFDocumentGetNumberOfPages(doc);
+    CGPDFDocumentRelease(doc);
+    return count > (size_t)UINT32_MAX ? UINT32_MAX : (uint32_t)count;
+}
+
+/**
+ * Rasterizes a 0-based page of a PDF buffer onto an opaque white sRGB RGBA8 bitmap at high DPI
+ * using CoreGraphics CGPDFDocument + CGContextDrawPDFPage.
+ * Caller MUST free the returned pointer with `pinshot_macos_free_bytes`.
+ */
+uint8_t *pinshot_macos_render_pdf_page_rgba(
+    const uint8_t *pdf_bytes,
+    size_t pdf_len,
+    uint32_t page_index_0,
+    uint32_t max_dim,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    size_t *out_len,
+    char *err_buf,
+    size_t err_len
+) {
+    if (pdf_bytes == NULL || pdf_len == 0 || out_w == NULL || out_h == NULL || out_len == NULL) {
+        pinshot_write_err(err_buf, err_len, @"PDF 渲染参数无效");
+        return NULL;
+    }
+    @autoreleasepool {
+        CFDataRef cf_data = CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            pdf_bytes,
+            (CFIndex)pdf_len,
+            kCFAllocatorNull
+        );
+        if (cf_data == NULL) {
+            pinshot_write_err(err_buf, err_len, @"无法创建 PDF 内存数据流");
+            return NULL;
+        }
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(cf_data);
+        if (provider == NULL) {
+            CFRelease(cf_data);
+            pinshot_write_err(err_buf, err_len, @"无法初始化 PDF 数据提供器");
+            return NULL;
+        }
+        CGPDFDocumentRef doc = CGPDFDocumentCreateWithProvider(provider);
+        CGDataProviderRelease(provider);
+        CFRelease(cf_data);
+        if (doc == NULL) {
+            pinshot_write_err(err_buf, err_len, @"无法解析 PDF 文档结构");
+            return NULL;
+        }
+
+        if (!CGPDFDocumentIsUnlocked(doc)) {
+            CGPDFDocumentRelease(doc);
+            pinshot_write_err(err_buf, err_len, @"该 PDF 已加密保护，请先解锁后再查看或转换");
+            return NULL;
+        }
+
+        size_t total_pages = CGPDFDocumentGetNumberOfPages(doc);
+        if (total_pages == 0 || (size_t)page_index_0 >= total_pages) {
+            CGPDFDocumentRelease(doc);
+            pinshot_write_err(err_buf, err_len, @"PDF 页码超出有效范围");
+            return NULL;
+        }
+
+        CGPDFPageRef page = CGPDFDocumentGetPage(doc, (size_t)page_index_0 + 1);
+        if (page == NULL) {
+            CGPDFDocumentRelease(doc);
+            pinshot_write_err(err_buf, err_len, @"无法读取指定 PDF 页面");
+            return NULL;
+        }
+
+        CGRect box = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
+        if (box.size.width <= 1.0 || box.size.height <= 1.0) {
+            box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+        }
+        CGFloat pageW = box.size.width > 1.0 ? box.size.width : 595.0;
+        CGFloat pageH = box.size.height > 1.0 ? box.size.height : 842.0;
+        int rot = CGPDFPageGetRotationAngle(page);
+        int normRot = ((rot % 360) + 360) % 360;
+        if (normRot == 90 || normRot == 270) {
+            CGFloat tmp = pageW;
+            pageW = pageH;
+            pageH = tmp;
+        }
+
+        uint32_t safeMax = max_dim >= 256 ? (max_dim <= 4096 ? max_dim : 4096) : 2048;
+        double longest = (double)(pageW > pageH ? pageW : pageH);
+        double scale = (double)safeMax / (longest > 1.0 ? longest : 1.0);
+        uint32_t w = (uint32_t)fmax(64.0, llround((double)pageW * scale));
+        uint32_t h = (uint32_t)fmax(64.0, llround((double)pageH * scale));
+
+        size_t byteLen = (size_t)w * (size_t)h * 4;
+        uint8_t *rgba = (uint8_t *)malloc(byteLen);
+        if (rgba == NULL) {
+            CGPDFDocumentRelease(doc);
+            pinshot_write_err(err_buf, err_len, @"分配 PDF 高清渲染画布内存失败");
+            return NULL;
+        }
+        memset(rgba, 255, byteLen);
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (cs == NULL) {
+            cs = CGColorSpaceCreateDeviceRGB();
+        }
+        CGBitmapInfo info = kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast;
+        CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, (size_t)w * 4, cs, info);
+        CGColorSpaceRelease(cs);
+        if (ctx == NULL) {
+            free(rgba);
+            CGPDFDocumentRelease(doc);
+            pinshot_write_err(err_buf, err_len, @"无法创建 PDF 渲染位图上下文");
+            return NULL;
+        }
+
+        CGRect targetRect = CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h);
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, targetRect);
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSaveGState(ctx);
+        CGAffineTransform pdfXform = CGPDFPageGetDrawingTransform(
+            page,
+            kCGPDFCropBox,
+            targetRect,
+            0,
+            true
+        );
+        CGContextConcatCTM(ctx, pdfXform);
+        CGContextDrawPDFPage(ctx, page);
+        CGContextRestoreGState(ctx);
+
+        CGContextRelease(ctx);
+        CGPDFDocumentRelease(doc);
+
+        size_t pxCount = (size_t)w * (size_t)h;
+        for (size_t i = 0; i < pxCount; i++) {
+            rgba[i * 4 + 3] = 255;
+        }
+
+        *out_w = w;
+        *out_h = h;
+        *out_len = byteLen;
+        return rgba;
+    }
+}
+
 static NSMutableSet *g_pinshot_active_drag_sources = nil;
 
 @interface PinShotFileDragSource : NSObject <NSDraggingSource>

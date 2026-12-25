@@ -362,6 +362,36 @@ describe('api.ts contract & UI compliance', () => {
     expect(invoked).toContain('doc_cloud_list_dir');
     expect(invoked).toContain('doc_cloud_download_file');
     expect(invoked).toContain('doc_cloud_upload_file');
+    // v1.15.0 Full 15-Item Commercial Gap Closure (Formulas, Book Mode, Office->PDF, Visual PDF Editor,
+    // Cloud OAuth/Vault Sync, 4 Vertical Tools, Native Vector PDF, CAD Scene, 16-bit RAW, Print, 10k Gallery,
+    // Old-Photo AI, Official Hosted Cloud Share Hub, Bezier Auto-Zoom, Silence Cut, Live Window Mask & Subviewport)
+    expect(invoked).toContain('doc_recognize_formulas');
+    expect(invoked).toContain('doc_book_scan_process');
+    expect(invoked).toContain('doc_office_to_pdf');
+    expect(invoked).toContain('doc_pdf_render_pages_preview');
+    expect(invoked).toContain('doc_load_image_preview_frame');
+    expect(invoked).toContain('doc_pdf_apply_visual_edits');
+    expect(invoked).toContain('doc_cloud_oauth_authorize');
+    expect(invoked).toContain('doc_cloud_sync_vault');
+    expect(invoked).toContain('doc_batch_invoices_to_xlsx');
+    expect(invoked).toContain('doc_compare_contracts');
+    expect(invoked).toContain('doc_auto_count_objects');
+    expect(invoked).toContain('doc_save_counted_proof_image');
+    expect(invoked).toContain('doc_business_card_to_vcf');
+    expect(invoked).toContain('photo_render_pdf_page');
+    expect(invoked).toContain('photo_parse_cad_scene');
+    expect(invoked).toContain('photo_develop_raw_preview');
+    expect(invoked).toContain('photo_compose_print_sheet');
+    expect(invoked).toContain('photo_scan_gallery_folder');
+    expect(invoked).toContain('photo_set_item_rating_tag');
+    expect(invoked).toContain('photo_ai_restore_old_photo');
+    expect(invoked).toContain('upload_official_cloud_share_binary');
+    expect(invoked).toContain('get_official_cloud_share_stats');
+    expect(invoked).toContain('delete_official_cloud_share');
+    expect(invoked).toContain('generate_cursor_auto_zooms');
+    expect(invoked).toContain('auto_cut_video_silences');
+    expect(invoked).toContain('detect_scroll_subviewport');
+    expect(invoked).toContain('set_live_assist_masked_windows');
     expect(DEFAULT_BEAUTIFY_PRESETS.length).toBeGreaterThanOrEqual(12);
     expect(CAPTURE_SIZE_PRESETS.length).toBeGreaterThanOrEqual(5);
   });
@@ -458,7 +488,7 @@ describe('api.ts contract & UI compliance', () => {
 
     const pkg = JSON.parse(readFileSync(resolve(__dirname, '../../../package.json'), 'utf8')) as { version: string };
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.14.0');
+    expect(APP_VERSION).toBe('1.15.0');
     expect(DEFAULT_FREE_PIN_LIMIT).toBe(5);
     expect(TRIAL_DURATION_DAYS).toBe(7);
     expect(AUTO_UPGRADE_LIFETIME_YEARS).toBe(3);

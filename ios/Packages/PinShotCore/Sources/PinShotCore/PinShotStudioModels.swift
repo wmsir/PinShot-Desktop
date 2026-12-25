@@ -632,7 +632,20 @@ public let defaultMediaSourcePresets: [MediaSourcePreset] = [
         rootPathDefault: "/",
         accountLabel: "账号备注（可留空）",
         secretLabel: "访问令牌 (Access Token)",
-        hint: "填写百度网盘访问令牌后，支持直连浏览云端目录、下载文档互转与分片直传扫描成品；令牌由系统安全加密保存。",
+        hint: "支持 OAuth 2.0 安全授权自动续期或填写访问令牌，直连浏览云端目录、下载文档互转并双向同步 /PinShot-DocVault/ 文档库。",
+        supportsDocHub: true
+    ),
+    MediaSourcePreset(
+        id: "one_drive",
+        name: "OneDrive（官方直连）",
+        kind: .oneDrive,
+        category: "主流网盘",
+        endpointDefault: "https://graph.microsoft.com/v1.0",
+        endpointPlaceholder: "https://graph.microsoft.com/v1.0",
+        rootPathDefault: "/",
+        accountLabel: "客户端应用 ID（选填，用于自动续期）",
+        secretLabel: "访问令牌 (Access Token)",
+        hint: "支持 OAuth 2.0 安全授权自动续期，直连浏览 OneDrive 云端目录、在线转换文档并一键双向同步 /PinShot-DocVault/ 文档库。",
         supportsDocHub: true
     ),
     MediaSourcePreset(

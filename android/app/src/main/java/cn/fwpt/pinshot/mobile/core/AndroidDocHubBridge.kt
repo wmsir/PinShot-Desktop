@@ -1,7 +1,9 @@
 package cn.fwpt.pinshot.mobile.core
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
@@ -13,6 +15,9 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.provider.ContactsContract
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import jcifs.smb.SmbFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,22 +35,31 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.io.StringReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Android native bridge for PinShot Document Scanner, High-Precision OCR/Table,
@@ -336,8 +350,72 @@ object AndroidDocHubBridge {
         return out
     }
 
+    // -------------------------------------------------------------------------
+    // Book Scan Mode (Central Spine Split, 3D Polynomial Decurve & Finger Erase)
+    // -------------------------------------------------------------------------
+
+    fun eraseEdgeFingersBitmap(source: Bitmap): Bitmap {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(source)
+        val cleaned = DocScannerAlgorithms.eraseEdgeFingersRgba(rgba, source.width, source.height)
+        return StudioBitmapEngine.rgbaBytesToBitmap(cleaned, source.width, source.height)
+    }
+
+    fun decurveBookPageBitmap(source: Bitmap, isLeftPage: Boolean = true): Bitmap {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(source)
+        val flat = DocScannerAlgorithms.decurveBookPageRgba(rgba, source.width, source.height, isLeftPage)
+        return StudioBitmapEngine.rgbaBytesToBitmap(flat, source.width, source.height)
+    }
+
+    fun splitAndEnhanceBookSpreadBitmap(
+        source: Bitmap,
+        filter: ScanEnhanceFilter = ScanEnhanceFilter.BOOK_CURVE_CLEAN,
+        eraseFingers: Boolean = true,
+        decurvePages: Boolean = true,
+        watermarkText: String = "",
+        maxEdge: Int = 2000
+    ): Pair<Bitmap, Bitmap> {
+        val cap = maxEdge.coerceIn(512, 3000)
+        val work = if (max(source.width, source.height) > cap) {
+            val s = cap.toFloat() / max(source.width, source.height)
+            Bitmap.createScaledBitmap(
+                source,
+                max(16, (source.width * s).roundToInt()),
+                max(16, (source.height * s).roundToInt()),
+                true
+            )
+        } else {
+            source
+        }
+        try {
+            var rgba = StudioBitmapEngine.bitmapToRgbaBytes(work)
+            if (eraseFingers) {
+                rgba = DocScannerAlgorithms.eraseEdgeFingersRgba(rgba, work.width, work.height)
+            }
+            val split = DocScannerAlgorithms.splitBookSpreadRgba(rgba, work.width, work.height)
+            var leftRgba = split.leftRgba
+            var rightRgba = split.rightRgba
+            if (decurvePages) {
+                leftRgba = DocScannerAlgorithms.decurveBookPageRgba(leftRgba, split.leftWidth, split.leftHeight, isLeftPage = true)
+                rightRgba = DocScannerAlgorithms.decurveBookPageRgba(rightRgba, split.rightWidth, split.rightHeight, isLeftPage = false)
+            }
+            if (filter != ScanEnhanceFilter.ORIGINAL) {
+                leftRgba = DocScannerAlgorithms.applyScanEnhanceFilterRgba(leftRgba, split.leftWidth, split.leftHeight, filter)
+                rightRgba = DocScannerAlgorithms.applyScanEnhanceFilterRgba(rightRgba, split.rightWidth, split.rightHeight, filter)
+            }
+            val leftBmp = StudioBitmapEngine.rgbaBytesToBitmap(leftRgba, split.leftWidth, split.leftHeight)
+            val rightBmp = StudioBitmapEngine.rgbaBytesToBitmap(rightRgba, split.rightWidth, split.rightHeight)
+            if (watermarkText.isNotBlank()) {
+                drawDocumentWatermark(Canvas(leftBmp), leftBmp.width, leftBmp.height, watermarkText)
+                drawDocumentWatermark(Canvas(rightBmp), rightBmp.width, rightBmp.height, watermarkText)
+            }
+            return leftBmp to rightBmp
+        } finally {
+            if (work !== source) work.recycle()
+        }
+    }
+
     // =========================================================================
-    // 2. High-Precision Offline Structured OCR, Table & Batch Recognition
+    // 2. High-Precision Offline Structured OCR, Table, Formula & Batch Recognition
     // =========================================================================
 
     suspend fun recognizeStructuredOcr(bitmap: Bitmap): Result<OcrStructuredResult> = withContext(Dispatchers.Default) {
@@ -353,11 +431,13 @@ object AndroidDocHubBridge {
                 )
             }
             val rawText = ocrData.fullText
+            val isTwoColumn = DocScannerAlgorithms.detectTwoColumnLayout(boxes)
             val reconstructed = DocScannerAlgorithms.reconstructParagraphs(boxes)
             val formattedText = DocScannerAlgorithms.cleanAndFormatOcrText(
                 reconstructed.ifBlank { rawText }
             )
             val table = DocScannerAlgorithms.reconstructTableFromBoxes(boxes)
+            val formulas = DocScannerAlgorithms.recognizeFormulasFromBoxes(boxes)
             val fields = DocScannerAlgorithms.extractStructuredFields(formattedText.ifBlank { rawText })
             val charCount = formattedText.count { !it.isWhitespace() }
             OcrStructuredResult(
@@ -366,7 +446,9 @@ object AndroidDocHubBridge {
                 lines = boxes,
                 table = table,
                 extractedFields = fields,
-                charCount = charCount
+                charCount = charCount,
+                formulas = formulas,
+                columnLayoutCount = if (isTwoColumn) 2 else 1
             )
         }
     }
@@ -384,11 +466,15 @@ object AndroidDocHubBridge {
             val allLines = mutableListOf<OcrLineBox>()
             val detectedTables = mutableListOf<RecognizedTable>()
             val mergedFields = mutableListOf<StructuredDocField>()
+            val mergedFormulas = mutableListOf<RecognizedFormula>()
             val seenFields = mutableSetOf<String>()
+            val seenFormulas = mutableSetOf<String>()
+            var maxColLayout = 1
             var yOffset = 0f
 
             bitmaps.forEachIndexed { idx, bmp ->
                 val pageRes = recognizeStructuredOcr(bmp).getOrThrow()
+                if (pageRes.columnLayoutCount > maxColLayout) maxColLayout = pageRes.columnLayoutCount
                 val header = if (pageBreak) "--- 第 ${idx + 1} 页 ---\n" else ""
                 if (pageRes.rawText.isNotBlank()) rawParts.add("$header${pageRes.rawText}")
                 if (pageRes.formattedText.isNotBlank()) formattedParts.add("$header${pageRes.formattedText}")
@@ -405,6 +491,9 @@ object AndroidDocHubBridge {
                 pageRes.extractedFields.forEach { f ->
                     if (seenFields.add("${f.label}|${f.value}")) mergedFields.add(f)
                 }
+                pageRes.formulas.forEach { fm ->
+                    if (fm.latex.isNotBlank() && seenFormulas.add(fm.latex)) mergedFormulas.add(fm)
+                }
             }
 
             val sep = if (pageBreak) "\n\n" else "\n"
@@ -417,7 +506,9 @@ object AndroidDocHubBridge {
                 lines = allLines,
                 table = mergedTable,
                 extractedFields = mergedFields,
-                charCount = combinedFormatted.count { !it.isWhitespace() }
+                charCount = combinedFormatted.count { !it.isWhitespace() },
+                formulas = mergedFormulas,
+                columnLayoutCount = maxColLayout
             )
         }
     }
@@ -646,6 +737,8 @@ object AndroidDocHubBridge {
                     }
                 }
 
+                val mergedFormulas = perPageOcr.flatMap { it.formulas }.distinctBy { it.latex }
+                val twoColLayout = perPageOcr.any { it.columnLayoutCount >= 2 }
                 val combinedRaw = rawParts.joinToString("\n\n")
                 val combinedFormatted = formattedParts.joinToString("\n\n")
                 val primaryTable = mergeRecognizedTables(extractedTables)
@@ -655,7 +748,9 @@ object AndroidDocHubBridge {
                     lines = allLines,
                     table = primaryTable,
                     extractedFields = mergedFields,
-                    charCount = combinedFormatted.count { !it.isWhitespace() }
+                    charCount = combinedFormatted.count { !it.isWhitespace() },
+                    formulas = mergedFormulas,
+                    columnLayoutCount = if (twoColLayout) 2 else 1
                 )
 
                 val paragraphs = ocrResult.formattedText
@@ -688,7 +783,9 @@ object AndroidDocHubBridge {
                     paragraphs = paragraphs,
                     tables = docxTables,
                     embeddedPageJpegs = embedded,
-                    includeImages = embedOriginalImages
+                    includeImages = embedOriginalImages,
+                    formulas = mergedFormulas,
+                    twoColumnLayout = twoColLayout
                 )
                 docxBytes to ocrResult
             } finally {
@@ -1212,7 +1309,9 @@ object AndroidDocHubBridge {
     }
 
     fun deleteDocCloudSource(context: Context, sourceId: String): List<MediaSourceConfig> {
-        SecureSecretStore(context).removeSecret("doc_cloud_sec_$sourceId")
+        val store = SecureSecretStore(context)
+        store.removeSecret("doc_cloud_sec_$sourceId")
+        store.removeSecret("doc_cloud_oauth_$sourceId")
         ALIYUN_DRIVE_ID_CACHE.remove(sourceId)
         ALIYUN_FOLDER_ID_CACHE.keys.removeIf { it.startsWith("$sourceId|") }
         val remaining = loadDocCloudSources(context).filterNot { it.id == sourceId }
@@ -1237,7 +1336,31 @@ object AndroidDocHubBridge {
         return remaining
     }
 
+    fun saveOAuthTokenBundle(context: Context, sourceId: String, bundle: CloudOAuthTokenBundle) {
+        val store = SecureSecretStore(context)
+        store.putSecret("doc_cloud_oauth_$sourceId", bundle.toJson().toString())
+        store.putSecret("doc_cloud_sec_$sourceId", bundle.accessToken.trim())
+    }
+
+    fun loadOAuthTokenBundle(context: Context, sourceId: String): CloudOAuthTokenBundle? {
+        val raw = SecureSecretStore(context).getSecret("doc_cloud_oauth_$sourceId")
+        return CloudOAuthTokenBundle.fromJson(raw)
+    }
+
     private fun resolveCloudAccessToken(context: Context?, source: MediaSourceConfig): String {
+        if (context != null) {
+            val bundle = loadOAuthTokenBundle(context, source.id)
+            if (bundle != null) {
+                val active = if (CloudOAuthPkceEngine.isTokenExpiringSoon(bundle) && bundle.refreshToken.isNotBlank()) {
+                    refreshOAuthTokenBundleBlocking(context, source.id, bundle).getOrDefault(bundle)
+                } else {
+                    bundle
+                }
+                if (active.accessToken.isNotBlank()) {
+                    return active.accessToken.trim()
+                }
+            }
+        }
         val raw = source.secret.trim().ifEmpty {
             if (context != null) {
                 val store = SecureSecretStore(context)
@@ -1248,7 +1371,7 @@ object AndroidDocHubBridge {
             }
         }
         val cleaned = raw.trim().removePrefix("Bearer ").removePrefix("bearer ").trim()
-        if (cleaned.isEmpty()) error("未配置网盘授权访问令牌（Access Token），请先完善网盘授权")
+        if (cleaned.isEmpty()) error("未配置网盘授权访问令牌，请先完成网盘安全授权登录")
         if (cleaned.contains('\r') || cleaned.contains('\n')) error("网盘访问令牌包含非法换行字符")
         return cleaned
     }
@@ -2025,10 +2148,18 @@ object AndroidDocHubBridge {
                     }
                 }
 
+                MediaSourceKind.ONE_DRIVE -> {
+                    if (CloudOAuthPkceEngine.isOneDriveGraphEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        listOneDriveGraphDirectory(source, normDir, token)
+                    } else {
+                        listWebDavDirectoryInternal(source, normDir)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE,
-                MediaSourceKind.ONE_DRIVE -> {
+                MediaSourceKind.QUARK_DRIVE -> {
                     listWebDavDirectoryInternal(source, normDir)
                 }
 
@@ -2074,10 +2205,10 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN ->
-                    error("当前来源为影音媒体库，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享来管理文档")
+                    error("当前来源为影音媒体库，请选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享来管理文档")
 
                 MediaSourceKind.LOCAL_DEVICE ->
-                    error("请在网盘来源中选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享以浏览云端目录")
+                    error("请在网盘来源中选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享以浏览云端目录")
             }
         }
     }
@@ -2114,10 +2245,18 @@ object AndroidDocHubBridge {
                     }
                 }
 
+                MediaSourceKind.ONE_DRIVE -> {
+                    if (CloudOAuthPkceEngine.isOneDriveGraphEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        uploadOneDriveGraphFile(source, normDir, safeName, bytes, mimeType, token)
+                    } else {
+                        uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE,
-                MediaSourceKind.ONE_DRIVE -> {
+                MediaSourceKind.QUARK_DRIVE -> {
                     uploadWebDavFileInternal(source, normDir, logicalTarget, bytes, mimeType)
                 }
 
@@ -2136,7 +2275,7 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN, MediaSourceKind.LOCAL_DEVICE ->
-                    error("当前来源不支持文档上传，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享")
+                    error("当前来源不支持文档上传，请选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享")
             }
         }
     }
@@ -2171,10 +2310,18 @@ object AndroidDocHubBridge {
                     }
                 }
 
+                MediaSourceKind.ONE_DRIVE -> {
+                    if (CloudOAuthPkceEngine.isOneDriveGraphEndpoint(source.endpoint)) {
+                        val token = resolveCloudAccessToken(context, source)
+                        downloadOneDriveGraphFile(source, item, dstFile, token)
+                    } else {
+                        downloadWebDavFileInternal(source, item, dstFile)
+                    }
+                }
+
                 MediaSourceKind.WEB_DAV,
                 MediaSourceKind.CLOUD_ALIST,
-                MediaSourceKind.QUARK_DRIVE,
-                MediaSourceKind.ONE_DRIVE -> {
+                MediaSourceKind.QUARK_DRIVE -> {
                     downloadWebDavFileInternal(source, item, dstFile)
                 }
 
@@ -2207,8 +2354,1445 @@ object AndroidDocHubBridge {
                 }
 
                 MediaSourceKind.EMBY, MediaSourceKind.JELLYFIN, MediaSourceKind.LOCAL_DEVICE ->
-                    error("当前来源不支持文档下载，请选择阿里云盘、百度网盘、WebDAV、网盘聚合或 SMB 共享")
+                    error("当前来源不支持文档下载，请选择阿里云盘、百度网盘、OneDrive、WebDAV、网盘聚合或 SMB 共享")
             }
+        }
+    }
+
+    // =========================================================================
+    // 6. OneDrive Microsoft Graph, OAuth 2.0 PKCE + Auto Refresh & DocVault Sync
+    // =========================================================================
+
+    private fun buildOneDriveGraphChildrenUrl(fullDir: String): HttpUrl {
+        val norm = DocScannerAlgorithms.normalizeRemoteDir(fullDir)
+        val base = "https://graph.microsoft.com/v1.0/me/drive/root".toHttpUrlOrNull()!!
+        return if (norm == "/") {
+            base.newBuilder().addPathSegment("children").addQueryParameter("\$top", "200").build()
+        } else {
+            val b = HttpUrl.Builder().scheme("https").host("graph.microsoft.com")
+                .addPathSegment("v1.0").addPathSegment("me").addPathSegment("drive")
+            val encodedPath = norm.split('/').filter { it.isNotEmpty() }.joinToString("/")
+            b.addPathSegment("root:$encodedPath:").addPathSegment("children")
+                .addQueryParameter("\$top", "200")
+                .build()
+        }
+    }
+
+    private fun listOneDriveGraphDirectory(
+        source: MediaSourceConfig,
+        normDir: String,
+        token: String
+    ): List<CloudDriveDocItem> {
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        val fullDir = combineLogicalPath(rootNorm, normDir)
+        val url = buildOneDriveGraphChildrenUrl(fullDir)
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val json = executeSameOrigin(req).use { resp ->
+            val body = readBoundedText(resp, MAX_PROPFIND_XML_BYTES)
+            if (!resp.isSuccessful && body.isBlank()) error("OneDrive 目录读取失败 (HTTP ${resp.code})")
+            body
+        }
+        return CloudOAuthPkceEngine.parseOneDriveFileListJson(json, source.id, normDir).getOrThrow()
+    }
+
+    private fun uploadOneDriveGraphFile(
+        source: MediaSourceConfig,
+        normDir: String,
+        safeName: String,
+        bytes: ByteArray,
+        mimeType: String,
+        token: String
+    ): String {
+        val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+        val logicalTarget = if (normDir == "/") "/$safeName" else "$normDir/$safeName"
+        val fullTarget = combineLogicalPath(rootNorm, logicalTarget).trimStart('/')
+        val url = HttpUrl.Builder()
+            .scheme("https")
+            .host("graph.microsoft.com")
+            .addPathSegment("v1.0")
+            .addPathSegment("me")
+            .addPathSegment("drive")
+            .addPathSegment("root:/$fullTarget:")
+            .addPathSegment("content")
+            .build()
+        val mt = runCatching { mimeType.toMediaType() }.getOrDefault("application/octet-stream".toMediaType())
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .put(bytes.toRequestBody(mt))
+            .build()
+        executeSameOrigin(req).use { resp ->
+            if (!resp.isSuccessful) {
+                val errBody = readBoundedText(resp, 32_768)
+                error("OneDrive 上传失败 (HTTP ${resp.code})：${errBody.take(160)}")
+            }
+        }
+        return logicalTarget
+    }
+
+    private fun downloadOneDriveGraphFile(
+        source: MediaSourceConfig,
+        item: CloudDriveDocItem,
+        dstFile: File,
+        token: String
+    ): File {
+        val url = if (item.providerFileId.isNotBlank()) {
+            "https://graph.microsoft.com/v1.0/me/drive/items/${item.providerFileId}/content".toHttpUrlOrNull()!!
+        } else {
+            val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+            val full = combineLogicalPath(rootNorm, item.remotePath).trimStart('/')
+            HttpUrl.Builder().scheme("https").host("graph.microsoft.com")
+                .addPathSegment("v1.0").addPathSegment("me").addPathSegment("drive")
+                .addPathSegment("root:/$full:").addPathSegment("content").build()
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        val resp = httpClient.newCall(req).execute()
+        if (resp.code in setOf(301, 302, 303, 307, 308)) {
+            val loc = resp.header("Location")
+            resp.close()
+            if (loc.isNullOrBlank()) error("OneDrive 未返回有效下载地址")
+            streamSignedHttpsDownload(loc, dstFile, customUserAgent = null)
+        } else {
+            resp.use { r ->
+                if (!r.isSuccessful) error("OneDrive 下载失败 (HTTP ${r.code})")
+                val body = r.body ?: error("OneDrive 返回空文件内容")
+                body.byteStream().use { ins ->
+                    FileOutputStream(dstFile).use { fos ->
+                        val buf = ByteArray(16_384)
+                        var total = 0L
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_CLOUD_DOWNLOAD_BYTES) error("文件超过 80 MB 单次下载上限")
+                            fos.write(buf, 0, n)
+                        }
+                    }
+                }
+            }
+        }
+        return dstFile
+    }
+
+    /**
+     * Binds an ephemeral local loopback listener `http://127.0.0.1:<port>/oauth/callback`
+     * (when `customRedirectUri` is blank) and generates a PKCE S256 session.
+     */
+    fun createOAuthPkceLoopbackSession(
+        provider: CloudOAuthProvider,
+        clientId: String,
+        customRedirectUri: String = ""
+    ): Pair<CloudOAuthPkceSession, ServerSocket?> {
+        val useLoopback = customRedirectUri.isBlank() ||
+            customRedirectUri.startsWith("http://127.0.0.1", ignoreCase = true) ||
+            customRedirectUri.startsWith("http://localhost", ignoreCase = true)
+        val server = if (useLoopback && customRedirectUri.isBlank()) {
+            runCatching { ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) }.getOrNull()
+        } else null
+        val redirect = when {
+            customRedirectUri.isNotBlank() -> customRedirectUri.trim()
+            server != null -> "http://127.0.0.1:${server.localPort}/oauth/callback"
+            else -> "http://127.0.0.1:53682/oauth/callback"
+        }
+        val session = CloudOAuthPkceEngine.createPkceSession(
+            provider = provider,
+            clientId = clientId,
+            redirectUri = redirect
+        )
+        return session to server
+    }
+
+    fun launchOAuthAuthorizeInBrowser(context: Context, authorizeUrl: String): Result<Unit> = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authorizeUrl)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+
+    suspend fun awaitLoopbackOAuthCode(
+        serverSocket: ServerSocket,
+        session: CloudOAuthPkceSession,
+        timeoutMs: Int = 90_000
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            serverSocket.use { srv ->
+                srv.soTimeout = timeoutMs.coerceIn(5_000, 180_000)
+                srv.accept().use { sock ->
+                    sock.soTimeout = 10_000
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+                    val reqLine = reader.readLine().orEmpty()
+                    val rawTarget = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\"/></head>" +
+                        "<body style=\"font-family:sans-serif;text-align:center;padding:36px\">" +
+                        "<h2>网盘授权已完成</h2><p>请直接切回瞬贴应用继续同步文档。</p></body></html>"
+                    val htmlBytes = html.toByteArray(StandardCharsets.UTF_8)
+                    val httpResp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\n" +
+                        "Content-Length: ${htmlBytes.size}\r\nConnection: close\r\n\r\n"
+                    sock.getOutputStream().apply {
+                        write(httpResp.toByteArray(StandardCharsets.US_ASCII))
+                        write(htmlBytes)
+                        flush()
+                    }
+                    CloudOAuthPkceEngine.parseRedirectCallbackOrCode(
+                        callbackUrlOrCode = "http://127.0.0.1$rawTarget",
+                        expectedState = session.state
+                    ).getOrThrow()
+                }
+            }
+        }
+    }
+
+    suspend fun exchangeOAuthCodeForTokens(
+        context: Context,
+        sourceId: String,
+        session: CloudOAuthPkceSession,
+        callbackUrlOrCode: String,
+        clientSecret: String = ""
+    ): Result<CloudOAuthTokenBundle> = withContext(Dispatchers.IO) {
+        runCatching {
+            val code = CloudOAuthPkceEngine.parseRedirectCallbackOrCode(callbackUrlOrCode, session.state).getOrThrow()
+            val req = when (session.provider) {
+                CloudOAuthProvider.ALIYUN_DRIVE -> {
+                    val payload = JSONObject().apply {
+                        put("client_id", session.clientId)
+                        if (clientSecret.isNotBlank()) put("client_secret", clientSecret.trim())
+                        put("grant_type", "authorization_code")
+                        put("code", code)
+                        put("code_verifier", session.codeVerifier)
+                    }
+                    Request.Builder()
+                        .url(session.provider.tokenEndpoint)
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                }
+                CloudOAuthProvider.BAIDU_NETDISK -> {
+                    val url = session.provider.tokenEndpoint.toHttpUrlOrNull()!!.newBuilder()
+                        .addQueryParameter("grant_type", "authorization_code")
+                        .addQueryParameter("code", code)
+                        .addQueryParameter("client_id", session.clientId)
+                        .addQueryParameter("client_secret", clientSecret.trim())
+                        .addQueryParameter("redirect_uri", session.redirectUri)
+                        .addQueryParameter("code_verifier", session.codeVerifier)
+                        .build()
+                    Request.Builder().url(url).get().build()
+                }
+                CloudOAuthProvider.ONE_DRIVE -> {
+                    val form = FormBody.Builder()
+                        .add("client_id", session.clientId)
+                        .add("grant_type", "authorization_code")
+                        .add("code", code)
+                        .add("redirect_uri", session.redirectUri)
+                        .add("code_verifier", session.codeVerifier)
+                        .apply { if (clientSecret.isNotBlank()) add("client_secret", clientSecret.trim()) }
+                        .build()
+                    Request.Builder().url(session.provider.tokenEndpoint).post(form).build()
+                }
+            }
+            val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, 256 * 1024) }
+            val bundle = CloudOAuthPkceEngine.parseOAuthTokenResponseJson(
+                provider = session.provider,
+                json = json,
+                clientId = session.clientId,
+                clientSecret = clientSecret.trim(),
+                redirectUri = session.redirectUri
+            ).getOrThrow()
+            saveOAuthTokenBundle(context, sourceId, bundle)
+            bundle
+        }
+    }
+
+    private fun refreshOAuthTokenBundleBlocking(
+        context: Context,
+        sourceId: String,
+        bundle: CloudOAuthTokenBundle
+    ): Result<CloudOAuthTokenBundle> = runCatching {
+        if (bundle.refreshToken.isBlank()) error("缺少 refresh_token，无法自动续期")
+        if (bundle.clientId.isBlank()) error("缺少 client_id，无法自动续期")
+        val req = when (bundle.provider) {
+            CloudOAuthProvider.ALIYUN_DRIVE -> {
+                val payload = JSONObject().apply {
+                    put("client_id", bundle.clientId)
+                    if (bundle.clientSecret.isNotBlank()) put("client_secret", bundle.clientSecret)
+                    put("grant_type", "refresh_token")
+                    put("refresh_token", bundle.refreshToken)
+                }
+                Request.Builder()
+                    .url(bundle.provider.tokenEndpoint)
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            }
+            CloudOAuthProvider.BAIDU_NETDISK -> {
+                val url = bundle.provider.tokenEndpoint.toHttpUrlOrNull()!!.newBuilder()
+                    .addQueryParameter("grant_type", "refresh_token")
+                    .addQueryParameter("refresh_token", bundle.refreshToken)
+                    .addQueryParameter("client_id", bundle.clientId)
+                    .addQueryParameter("client_secret", bundle.clientSecret)
+                    .build()
+                Request.Builder().url(url).get().build()
+            }
+            CloudOAuthProvider.ONE_DRIVE -> {
+                val form = FormBody.Builder()
+                    .add("client_id", bundle.clientId)
+                    .add("grant_type", "refresh_token")
+                    .add("refresh_token", bundle.refreshToken)
+                    .apply { if (bundle.clientSecret.isNotBlank()) add("client_secret", bundle.clientSecret) }
+                    .build()
+                Request.Builder().url(bundle.provider.tokenEndpoint).post(form).build()
+            }
+        }
+        val json = executeSameOrigin(req).use { resp -> readBoundedText(resp, 256 * 1024) }
+        val refreshed = CloudOAuthPkceEngine.parseOAuthTokenResponseJson(
+            provider = bundle.provider,
+            json = json,
+            fallbackRefreshToken = bundle.refreshToken,
+            clientId = bundle.clientId,
+            clientSecret = bundle.clientSecret,
+            redirectUri = bundle.redirectUri
+        ).getOrThrow()
+        saveOAuthTokenBundle(context, sourceId, refreshed)
+        refreshed
+    }
+
+    suspend fun refreshOAuthTokenNow(
+        context: Context,
+        sourceId: String
+    ): Result<CloudOAuthTokenBundle> = withContext(Dispatchers.IO) {
+        val existing = loadOAuthTokenBundle(context, sourceId)
+            ?: return@withContext Result.failure(IllegalStateException("当前网盘源尚未绑定 OAuth 自动续期令牌"))
+        refreshOAuthTokenBundleBlocking(context, sourceId, existing)
+    }
+
+    private fun ensureCloudVaultFolderExists(
+        context: Context,
+        source: MediaSourceConfig,
+        vaultDir: String
+    ) {
+        val normVault = DocScannerAlgorithms.normalizeRemoteDir(vaultDir)
+        if (normVault == "/") return
+        val folderName = normVault.substringAfterLast('/')
+        when (source.kind) {
+            MediaSourceKind.ALIYUN_DRIVE -> {
+                if (CloudDriveOpenApiParser.isAliyunOpenApiEndpoint(source.endpoint)) {
+                    val token = resolveCloudAccessToken(context, source)
+                    val base = requireTrustedAliyunBase(source.endpoint)
+                    val driveId = resolveAliyunDriveId(base, source, token)
+                    val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+                    val parentFull = computeLogicalParent(combineLogicalPath(rootNorm, normVault))
+                    val parentId = runCatching { resolveAliyunPathToFileId(base, source.id, driveId, parentFull, token) }.getOrDefault("root")
+                    val payload = JSONObject().apply {
+                        put("drive_id", driveId)
+                        put("parent_file_id", parentId)
+                        put("name", folderName)
+                        put("type", "folder")
+                        put("check_name_mode", "refuse")
+                    }
+                    runCatching { postAliyunJson(base, "/adrive/v1.0/openFile/create", token, payload) }
+                } else {
+                    ensureWebDavFolderInternal(source, normVault)
+                }
+            }
+            MediaSourceKind.ONE_DRIVE -> {
+                if (CloudOAuthPkceEngine.isOneDriveGraphEndpoint(source.endpoint)) {
+                    val token = resolveCloudAccessToken(context, source)
+                    val rootNorm = DocScannerAlgorithms.normalizeRemoteDir(source.rootPath)
+                    val parentFull = computeLogicalParent(combineLogicalPath(rootNorm, normVault))
+                    val childrenUrl = buildOneDriveGraphChildrenUrl(parentFull)
+                    val payload = JSONObject().apply {
+                        put("name", folderName)
+                        put("folder", JSONObject())
+                        put("@microsoft.graph.conflictBehavior", "replace")
+                    }
+                    val req = Request.Builder()
+                        .url(childrenUrl)
+                        .header("Authorization", "Bearer $token")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    runCatching { executeSameOrigin(req).close() }
+                } else {
+                    ensureWebDavFolderInternal(source, normVault)
+                }
+            }
+            MediaSourceKind.BAIDU_NETDISK -> {
+                if (!CloudDriveOpenApiParser.isBaiduOpenApiEndpoint(source.endpoint)) {
+                    ensureWebDavFolderInternal(source, normVault)
+                } else {
+                    val token = resolveCloudAccessToken(context, source)
+                    val fullDir = baiduFullPath(source, normVault)
+                    val url = "${CloudDriveOpenApiParser.BAIDU_XPAN_BASE}/rest/2.0/xpan/file".toHttpUrlOrNull()!!
+                        .newBuilder().addQueryParameter("method", "create").addQueryParameter("access_token", token).build()
+                    val form = FormBody.Builder()
+                        .add("path", fullDir)
+                        .add("isdir", "1")
+                        .add("rtype", "0")
+                        .build()
+                    runCatching {
+                        executeSameOrigin(Request.Builder().url(url).header("User-Agent", "pan.baidu.com").post(form).build()).close()
+                    }
+                }
+            }
+            MediaSourceKind.WEB_DAV, MediaSourceKind.CLOUD_ALIST, MediaSourceKind.QUARK_DRIVE -> {
+                ensureWebDavFolderInternal(source, normVault)
+            }
+            MediaSourceKind.SMB -> {
+                runCatching {
+                    val dirUrl = resolveSmbTargetUrl(source, normVault, isDir = true)
+                    val ctx = MediaSourceClient.createSmbContext(source.username, source.secret)
+                    var smbDir: SmbFile? = null
+                    try {
+                        smbDir = SmbFile(dirUrl, ctx)
+                        if (!smbDir.exists()) smbDir.mkdirs()
+                    } finally {
+                        runCatching { smbDir?.close() }
+                        runCatching { ctx.close() }
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun computeLogicalParent(path: String): String {
+        val norm = DocScannerAlgorithms.normalizeRemoteDir(path).trimEnd('/')
+        if (norm.isEmpty() || norm == "/") return "/"
+        val idx = norm.lastIndexOf('/')
+        return if (idx <= 0) "/" else norm.substring(0, idx)
+    }
+
+    private fun ensureWebDavFolderInternal(source: MediaSourceConfig, normDir: String) {
+        runCatching {
+            val baseUrl = requireHttpUrl(source.endpoint)
+            val rootPrefix = resolveWebDavRootPrefix(baseUrl, source.rootPath)
+            val fullDir = combineLogicalPath(rootPrefix, normDir)
+            val targetUrl = buildWebDavFullUrl(baseUrl, fullDir, trailingSlash = true)
+            val auth = buildAuthHeader(source)
+            val req = Request.Builder()
+                .url(targetUrl)
+                .method("MKCOL", null)
+                .apply { if (auth.isNotEmpty()) header("Authorization", auth) }
+                .build()
+            executeSameOrigin(req).close()
+        }
+    }
+
+    /**
+     * 1-Tap Bidirectional `/PinShot-DocVault/` document synchronization between
+     * local exported documents and the connected Cloud Drive / NAS source.
+     */
+    suspend fun syncDocVaultBidirectional(
+        context: Context,
+        source: MediaSourceConfig,
+        vaultDir: String = CloudOAuthPkceEngine.DOC_VAULT_REMOTE_DIR
+    ): Result<DocVaultSyncReport> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normVault = if (source.rootPath.endsWith("PinShot-DocVault", ignoreCase = true)) {
+                "/"
+            } else {
+                DocScannerAlgorithms.normalizeRemoteDir(vaultDir)
+            }
+            ensureCloudVaultFolderExists(context, source, normVault)
+
+            val remoteItems = listCloudDriveDirectory(source, normVault, context).getOrDefault(emptyList())
+            val localConverted = loadConvertedFiles(context)
+            val localFiles = localConverted.mapNotNull { rec ->
+                val f = File(rec.filePath)
+                if (!f.isFile) null else LocalVaultSyncFile(
+                    fileName = f.name,
+                    localPath = f.absolutePath,
+                    sizeBytes = f.length(),
+                    modifiedMs = f.lastModified(),
+                    mimeType = CloudDriveOpenApiParser.guessDocMimeType(f.extension, isDirectory = false)
+                )
+            }.distinctBy { it.fileName }
+
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val syncSnapKey = "vault_sync_snap_${source.id}"
+            val lastSnapJson = runCatching { JSONObject(prefs.getString(syncSnapKey, "{}") ?: "{}") }.getOrDefault(JSONObject())
+            val lastSizes = HashMap<String, Long>()
+            for (k in lastSnapJson.keys()) {
+                lastSizes[k] = lastSnapJson.optLong(k, -1L)
+            }
+
+            val plan = CloudOAuthPkceEngine.planBidirectionalVaultSync(localFiles, remoteItems, lastSizes)
+            var uploaded = 0
+            var downloaded = 0
+            var skipped = 0
+            var conflicts = 0
+            val nextSnap = JSONObject()
+
+            for (step in plan) {
+                when (step.action) {
+                    VaultSyncActionKind.SKIP_UP_TO_DATE -> {
+                        skipped++
+                        step.localFile?.let { nextSnap.put(step.fileName, it.sizeBytes) }
+                    }
+                    VaultSyncActionKind.UPLOAD_TO_CLOUD -> {
+                        val loc = step.localFile ?: continue
+                        val bytes = File(loc.localPath).readBytes()
+                        uploadFileToCloudDrive(source, normVault, step.targetFileName, bytes, loc.mimeType, context).getOrThrow()
+                        uploaded++
+                        nextSnap.put(step.targetFileName, bytes.size.toLong())
+                    }
+                    VaultSyncActionKind.UPLOAD_CONFLICT_COPY -> {
+                        val loc = step.localFile ?: continue
+                        val bytes = File(loc.localPath).readBytes()
+                        uploadFileToCloudDrive(source, normVault, step.targetFileName, bytes, loc.mimeType, context).getOrThrow()
+                        conflicts++
+                        uploaded++
+                        nextSnap.put(step.targetFileName, bytes.size.toLong())
+                    }
+                    VaultSyncActionKind.DOWNLOAD_TO_LOCAL -> {
+                        val rem = step.remoteItem ?: continue
+                        val dlFile = downloadCloudDriveFile(context, source, rem).getOrThrow()
+                        val bytes = dlFile.readBytes()
+                        val ext = rem.extension.ifBlank { rem.name.substringAfterLast('.', "pdf") }
+                        saveExportedFile(context, bytes, rem.name, ext, "文档库同步")
+                        downloaded++
+                        nextSnap.put(rem.name, bytes.size.toLong())
+                    }
+                }
+            }
+
+            prefs.edit().putString(syncSnapKey, nextSnap.toString()).apply()
+            val displayVault = if (normVault == "/") source.rootPath else normVault
+            val summary = "双向同步完成（$displayVault）：上传 $uploaded 份 · 下载 $downloaded 份 · 已最新 $skipped 份" +
+                if (conflicts > 0) " · 保留冲突副本 $conflicts 份" else ""
+            DocVaultSyncReport(
+                vaultDir = displayVault,
+                uploadedCount = uploaded,
+                downloadedCount = downloaded,
+                skippedCount = skipped,
+                conflictCount = conflicts,
+                summary = summary
+            )
+        }
+    }
+
+    // =========================================================================
+    // 7. Offline Office -> PDF Reverse Converter (High-DPI PdfDocument Canvas)
+    // =========================================================================
+
+    suspend fun convertOfficeUriToPdf(
+        context: Context,
+        officeUri: Uri,
+        fileNameHint: String = ""
+    ): Result<Pair<ByteArray, ParsedOfficeDocument>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rawName = fileNameHint.ifBlank { queryUriFileName(context, officeUri).ifBlank { "办公文档.docx" } }
+            val rawBytes = context.contentResolver.openInputStream(officeUri)?.use { it.readBytes() }
+                ?: error("无法读取所选办公文档")
+            val parsed = OfficeReverseDocumentParser.parseOfficeArchive(rawBytes, rawName).getOrThrow()
+            val pdfBytes = renderParsedOfficeToPdfBytes(parsed).getOrThrow()
+            pdfBytes to parsed
+        }
+    }
+
+    fun renderParsedOfficeToPdfBytes(parsed: ParsedOfficeDocument): Result<ByteArray> = runCatching {
+        when (parsed.format) {
+            OfficeFormatKind.DOCX -> renderDocxAstToPdfBytes(parsed)
+            OfficeFormatKind.XLSX -> renderXlsxAstToPdfBytes(parsed)
+            OfficeFormatKind.PPTX -> renderPptxAstToPdfBytes(parsed)
+        }
+    }
+
+    private fun wrapTextLines(text: String, paint: Paint, maxWidth: Float): List<String> {
+        if (text.isEmpty()) return listOf("")
+        val widthCap = maxWidth.coerceAtLeast(24f)
+        val out = mutableListOf<String>()
+        for (rawLine in text.replace("\r\n", "\n").split('\n')) {
+            if (rawLine.isEmpty()) {
+                out.add("")
+                continue
+            }
+            var idx = 0
+            while (idx < rawLine.length) {
+                val taken = paint.breakText(rawLine, idx, rawLine.length, true, widthCap, null).coerceAtLeast(1)
+                out.add(rawLine.substring(idx, idx + taken))
+                idx += taken
+            }
+        }
+        return out.ifEmpty { listOf("") }
+    }
+
+    private fun parseColorSafe(hex: String, fallback: Int = Color.parseColor("#0F172A")): Int =
+        runCatching { Color.parseColor(if (hex.startsWith("#")) hex else "#$hex") }.getOrDefault(fallback)
+
+    private fun renderDocxAstToPdfBytes(parsed: ParsedOfficeDocument): ByteArray {
+        val pageW = 595
+        val pageH = 842
+        val marginX = 44f
+        val marginTop = 52f
+        val marginBot = 50f
+        val fullW = pageW - marginX * 2f
+        val colGap = 22f
+        val twoCol = parsed.twoColumnLayout
+        val colW = if (twoCol) (fullW - colGap) * 0.5f else fullW
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#94A3B8")
+            style = Paint.Style.STROKE
+            strokeWidth = 0.9f
+        }
+        val headerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#EFF6FF")
+            style = Paint.Style.FILL
+        }
+        val altFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F8FAFC")
+            style = Paint.Style.FILL
+        }
+        val formulaBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F1F5F9")
+            style = Paint.Style.FILL
+        }
+        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#64748B")
+            textSize = 9f
+            textAlign = Paint.Align.CENTER
+        }
+
+        val pdf = PdfDocument()
+        try {
+            var pageNum = 1
+            var page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+            var canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+            var activeCol = 0
+            var y = marginTop
+
+            fun startNextPage() {
+                canvas.drawText("${parsed.title} · 第 $pageNum 页", pageW * 0.5f, pageH - 22f, footerPaint)
+                pdf.finishPage(page)
+                pageNum++
+                page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+                canvas = page.canvas
+                canvas.drawColor(Color.WHITE)
+                activeCol = 0
+                y = marginTop
+            }
+
+            fun advanceColumnOrPage(neededH: Float) {
+                if (y + neededH <= pageH - marginBot) return
+                if (twoCol && activeCol == 0) {
+                    activeCol = 1
+                    y = marginTop
+                } else {
+                    startNextPage()
+                }
+            }
+
+            for (para in parsed.paragraphs) {
+                if (para.pageBreakBefore && y > marginTop + 4f) {
+                    startNextPage()
+                }
+                if (para.text.isBlank()) continue
+                val spanFull = !twoCol || para.headingLevel == 1
+                if (spanFull && activeCol == 1) {
+                    startNextPage()
+                }
+                val availW = if (spanFull) fullW else colW
+                val xLeft = if (spanFull || activeCol == 0) marginX else marginX + colW + colGap
+
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = parseColorSafe(para.colorHex)
+                    textSize = para.fontSizePt.coerceIn(8.5f, 26f)
+                    typeface = when {
+                        para.isFormula -> Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+                        para.bold -> Typeface.DEFAULT_BOLD
+                        else -> Typeface.DEFAULT
+                    }
+                }
+                val lines = wrapTextLines(para.text, paint, if (para.isFormula) availW - 16f else availW)
+                val lineH = paint.fontSpacing * 1.32f
+                if (para.isFormula) {
+                    val boxH = lines.size * lineH + 12f
+                    advanceColumnOrPage(boxH)
+                    val curX = if (spanFull || activeCol == 0) marginX else marginX + colW + colGap
+                    val rect = RectF(curX, y - paint.fontSpacing * 0.78f, curX + availW, y - paint.fontSpacing * 0.78f + boxH)
+                    canvas.drawRoundRect(rect, 6f, 6f, formulaBgPaint)
+                    for (ln in lines) {
+                        canvas.drawText(ln, curX + 8f, y + 3f, paint)
+                        y += lineH
+                    }
+                    y += 10f
+                } else {
+                    for (ln in lines) {
+                        advanceColumnOrPage(lineH)
+                        val curX = if (spanFull || activeCol == 0) marginX else marginX + colW + colGap
+                        val drawX = if (para.alignCenter) curX + (availW - paint.measureText(ln)) * 0.5f else curX
+                        canvas.drawText(ln, drawX.coerceAtLeast(curX), y, paint)
+                        y += lineH
+                    }
+                    y += if (para.headingLevel > 0) 8f else 5f
+                }
+            }
+
+            // Render Tables across full width
+            if (parsed.tables.isNotEmpty()) {
+                if (activeCol == 1) startNextPage()
+                for (tbl in parsed.tables) {
+                    y = drawRecognizedTableOnPdfPages(
+                        pdf = pdf,
+                        currentPageHolder = arrayOf(page),
+                        pageNumHolder = intArrayOf(pageNum),
+                        pageW = pageW,
+                        pageH = pageH,
+                        marginX = marginX,
+                        marginTop = marginTop,
+                        marginBot = marginBot,
+                        startY = y + 8f,
+                        table = tbl,
+                        headerFillPaint = headerFillPaint,
+                        altFillPaint = altFillPaint,
+                        borderPaint = borderPaint,
+                        footerPaint = footerPaint,
+                        docTitle = parsed.title
+                    ).also { (newPage, newNum, _) ->
+                        page = newPage
+                        canvas = page.canvas
+                        pageNum = newNum
+                    }.third + 14f
+                }
+            }
+
+            // Render Embedded Images
+            for (img in parsed.images) {
+                val bmp = BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size) ?: continue
+                try {
+                    if (activeCol == 1) startNextPage()
+                    val maxImgW = fullW
+                    val maxImgH = pageH - marginTop - marginBot - 24f
+                    val rawW = if (img.widthPt > 10f) img.widthPt else bmp.width * 0.5f
+                    val rawH = if (img.heightPt > 10f) img.heightPt else bmp.height * 0.5f
+                    val sc = min(1f, min(maxImgW / max(1f, rawW), maxImgH / max(1f, rawH)))
+                    val dw = rawW * sc
+                    val dh = rawH * sc
+                    if (y + dh > pageH - marginBot) startNextPage()
+                    val left = marginX + (fullW - dw) * 0.5f
+                    canvas.drawBitmap(bmp, null, RectF(left, y, left + dw, y + dh), Paint(Paint.FILTER_BITMAP_FLAG))
+                    y += dh + 12f
+                } finally {
+                    bmp.recycle()
+                }
+            }
+
+            canvas.drawText("${parsed.title} · 第 $pageNum 页", pageW * 0.5f, pageH - 22f, footerPaint)
+            pdf.finishPage(page)
+            val baos = ByteArrayOutputStream(32_768)
+            pdf.writeTo(baos)
+            baos.toByteArray()
+        } finally {
+            pdf.close()
+        }
+    }
+
+    private fun drawRecognizedTableOnPdfPages(
+        pdf: PdfDocument,
+        currentPageHolder: Array<PdfDocument.Page>,
+        pageNumHolder: IntArray,
+        pageW: Int,
+        pageH: Int,
+        marginX: Float,
+        marginTop: Float,
+        marginBot: Float,
+        startY: Float,
+        table: RecognizedTable,
+        headerFillPaint: Paint,
+        altFillPaint: Paint,
+        borderPaint: Paint,
+        footerPaint: Paint,
+        docTitle: String
+    ): Triple<PdfDocument.Page, Int, Float> {
+        var page = currentPageHolder[0]
+        var canvas = page.canvas
+        var pageNum = pageNumHolder[0]
+        var y = startY
+        val cols = max(1, max(table.columnCount, table.rows.maxOfOrNull { it.size } ?: 1))
+        val tableW = pageW - marginX * 2f
+
+        // Compute proportional column widths based on text lengths
+        val weights = FloatArray(cols) { 6f }
+        for (row in table.rows.take(50)) {
+            for (c in 0 until cols) {
+                val len = row.getOrNull(c).orEmpty().sumOf { if (it.code > 127) 2 else 1 }.toFloat()
+                if (len > weights[c]) weights[c] = min(36f, len)
+            }
+        }
+        val weightSum = weights.sum().coerceAtLeast(1f)
+        val colWidths = FloatArray(cols) { c -> (weights[c] / weightSum) * tableW }
+        val colOffsets = FloatArray(cols + 1)
+        for (c in 0 until cols) colOffsets[c + 1] = colOffsets[c] + colWidths[c]
+
+        val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#1E293B")
+            textSize = 9.5f
+        }
+        val headTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        val rowHeights = FloatArray(table.rows.size) { rIdx ->
+            val p = if (rIdx == 0) headTextPaint else cellPaint
+            var maxLines = 1
+            for (c in 0 until cols) {
+                val merge = table.mergedRegions.firstOrNull { it.startRow == rIdx && it.startCol == c }
+                val spanW = if (merge != null) {
+                    colOffsets[(c + merge.colSpan).coerceAtMost(cols)] - colOffsets[c]
+                } else colWidths[c]
+                val txt = table.rows[rIdx].getOrNull(c).orEmpty()
+                if (txt.isNotEmpty()) {
+                    val lns = wrapTextLines(txt, p, spanW - 10f)
+                    if (lns.size > maxLines && (merge == null || merge.rowSpan == 1)) maxLines = lns.size
+                }
+            }
+            max(20f, maxLines * p.fontSpacing * 1.25f + 8f)
+        }
+
+        for (rIdx in table.rows.indices) {
+            val rh = rowHeights[rIdx]
+            if (y + rh > pageH - marginBot) {
+                canvas.drawText("$docTitle · 第 $pageNum 页", pageW * 0.5f, pageH - 22f, footerPaint)
+                pdf.finishPage(page)
+                pageNum++
+                page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+                canvas = page.canvas
+                canvas.drawColor(Color.WHITE)
+                y = marginTop
+            }
+            val p = if (rIdx == 0) headTextPaint else cellPaint
+            for (c in 0 until cols) {
+                val covering = table.mergedRegions.firstOrNull { m ->
+                    rIdx in m.startRow until m.endRowExclusive && c in m.startCol until m.endColExclusive
+                }
+                if (covering != null && (rIdx != covering.startRow || c != covering.startCol)) {
+                    continue
+                }
+                val cEnd = (c + (covering?.colSpan ?: 1)).coerceAtMost(cols)
+                val rEnd = (rIdx + (covering?.rowSpan ?: 1)).coerceAtMost(table.rows.size)
+                val cellW = colOffsets[cEnd] - colOffsets[c]
+                var cellH = 0f
+                for (rr in rIdx until rEnd) {
+                    if (y + cellH + rowHeights[rr] <= pageH - marginBot + 1f || rr == rIdx) {
+                        cellH += rowHeights[rr]
+                    }
+                }
+                val rect = RectF(marginX + colOffsets[c], y, marginX + colOffsets[c] + cellW, y + cellH)
+                when {
+                    rIdx == 0 -> canvas.drawRect(rect, headerFillPaint)
+                    rIdx % 2 == 0 -> canvas.drawRect(rect, altFillPaint)
+                }
+                canvas.drawRect(rect, borderPaint)
+                val txt = table.rows[rIdx].getOrNull(c).orEmpty()
+                if (txt.isNotEmpty()) {
+                    val lines = wrapTextLines(txt, p, cellW - 8f)
+                    var ty = rect.top + p.fontSpacing * 0.95f + 2f
+                    for (ln in lines) {
+                        if (ty > rect.bottom - 3f) break
+                        canvas.drawText(ln, rect.left + 4f, ty, p)
+                        ty += p.fontSpacing * 1.22f
+                    }
+                }
+            }
+            y += rh
+        }
+        return Triple(page, pageNum, y)
+    }
+
+    private fun renderXlsxAstToPdfBytes(parsed: ParsedOfficeDocument): ByteArray {
+        val pageW = 842
+        val pageH = 595
+        val marginX = 32f
+        val marginTop = 46f
+        val marginBot = 36f
+        val headerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EFF6FF"); style = Paint.Style.FILL }
+        val altFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F8FAFC"); style = Paint.Style.FILL }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#94A3B8"); style = Paint.Style.STROKE; strokeWidth = 0.85f }
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 14f; typeface = Typeface.DEFAULT_BOLD }
+        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#64748B"); textSize = 9f; textAlign = Paint.Align.CENTER }
+
+        val pdf = PdfDocument()
+        try {
+            var pageNum = 1
+            val sheets = parsed.sheets.ifEmpty { listOf(ParsedOfficeSheet(parsed.title, RecognizedTable(listOf(listOf("（空白工作表）")), 1))) }
+            for (sheet in sheets) {
+                var page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+                page.canvas.drawColor(Color.WHITE)
+                page.canvas.drawText("${parsed.title} · ${sheet.name}", marginX, 30f, titlePaint)
+                val (endPage, endNum, _) = drawRecognizedTableOnPdfPages(
+                    pdf = pdf,
+                    currentPageHolder = arrayOf(page),
+                    pageNumHolder = intArrayOf(pageNum),
+                    pageW = pageW,
+                    pageH = pageH,
+                    marginX = marginX,
+                    marginTop = marginTop,
+                    marginBot = marginBot,
+                    startY = marginTop,
+                    table = sheet.table,
+                    headerFillPaint = headerFillPaint,
+                    altFillPaint = altFillPaint,
+                    borderPaint = borderPaint,
+                    footerPaint = footerPaint,
+                    docTitle = "${parsed.title} - ${sheet.name}"
+                )
+                endPage.canvas.drawText("${sheet.name} · 第 $endNum 页", pageW * 0.5f, pageH - 16f, footerPaint)
+                pdf.finishPage(endPage)
+                pageNum = endNum + 1
+            }
+            val baos = ByteArrayOutputStream(32_768)
+            pdf.writeTo(baos)
+            return baos.toByteArray()
+        } finally {
+            pdf.close()
+        }
+    }
+
+    private fun renderPptxAstToPdfBytes(parsed: ParsedOfficeDocument): ByteArray {
+        val pdf = PdfDocument()
+        try {
+            val slides = parsed.slides
+            if (slides.isEmpty()) {
+                val p = pdf.startPage(PdfDocument.PageInfo.Builder(960, 540, 1).create())
+                p.canvas.drawColor(Color.WHITE)
+                pdf.finishPage(p)
+            } else {
+                slides.forEachIndexed { idx, slide ->
+                    val pw = slide.widthPt.roundToInt().coerceIn(320, 1600)
+                    val ph = slide.heightPt.roundToInt().coerceIn(240, 1200)
+                    val page = pdf.startPage(PdfDocument.PageInfo.Builder(pw, ph, idx + 1).create())
+                    val canvas = page.canvas
+                    canvas.drawColor(Color.WHITE)
+
+                    for (img in slide.images) {
+                        val bmp = BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size) ?: continue
+                        try {
+                            val dst = RectF(img.xPt, img.yPt, img.xPt + img.widthPt, img.yPt + img.heightPt)
+                            canvas.drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
+
+                    val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(226, 255, 255, 255)
+                        style = Paint.Style.FILL
+                    }
+                    for (sp in slide.shapes) {
+                        val box = RectF(sp.xPt, sp.yPt, sp.xPt + sp.widthPt, sp.yPt + sp.heightPt)
+                        if (sp.hasWhiteBackdrop) {
+                            canvas.drawRoundRect(box, 4f, 4f, backdropPaint)
+                        }
+                        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = parseColorSafe(sp.colorHex)
+                            textSize = sp.fontSizePt.coerceIn(9f, 64f)
+                            typeface = if (sp.bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        }
+                        val wrapped = wrapTextLines(sp.text, tp, box.width() - 6f)
+                        var ty = box.top + tp.fontSpacing * 0.92f
+                        for (ln in wrapped) {
+                            if (ty > ph - 4f) break
+                            canvas.drawText(ln, box.left + 3f, ty, tp)
+                            ty += tp.fontSpacing * 1.18f
+                        }
+                    }
+                    pdf.finishPage(page)
+                }
+            }
+            val baos = ByteArrayOutputStream(32_768)
+            pdf.writeTo(baos)
+            return baos.toByteArray()
+        } finally {
+            pdf.close()
+        }
+    }
+
+    // =========================================================================
+    // 8. Interactive Visual PDF Page Editor Renderer & Vector Red Official Seal
+    // =========================================================================
+
+    fun drawOfficialSealOnCanvas(
+        canvas: Canvas,
+        dstRect: RectF,
+        config: OfficialSealConfig
+    ) {
+        val sealColor = parseColorSafe(config.colorHex, Color.parseColor("#D92D20"))
+        val alphaColor = Color.argb(224, Color.red(sealColor), Color.green(sealColor), Color.blue(sealColor))
+        val minSide = min(dstRect.width(), dstRect.height()).coerceAtLeast(24f)
+        val cx = dstRect.centerX()
+        val cy = dstRect.centerY()
+        val rx = dstRect.width() * 0.46f
+        val ry = if (config.shape == OfficialSealShape.OVAL) dstRect.height() * 0.36f else rx
+
+        val outerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = alphaColor
+            style = Paint.Style.STROKE
+            strokeWidth = max(2.2f, minSide * 0.036f)
+        }
+        val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = alphaColor
+            style = Paint.Style.STROKE
+            strokeWidth = max(1f, minSide * 0.012f)
+        }
+        canvas.drawOval(RectF(cx - rx, cy - ry, cx + rx, cy + ry), outerPaint)
+        canvas.drawOval(RectF(cx - rx * 0.91f, cy - ry * 0.91f, cx + rx * 0.91f, cy + ry * 0.91f), innerPaint)
+
+        // Center 5-pointed star
+        if (config.showCenterStar) {
+            val starR = min(rx, ry) * 0.27f
+            val innerR = starR * 0.382f
+            val starPath = Path()
+            for (i in 0 until 10) {
+                val r = if (i % 2 == 0) starR else innerR
+                val ang = -PI / 2.0 + i * (PI / 5.0)
+                val px = cx + (cos(ang) * r).toFloat()
+                val py = cy - ry * 0.04f + (sin(ang) * r).toFloat()
+                if (i == 0) starPath.moveTo(px, py) else starPath.lineTo(px, py)
+            }
+            starPath.close()
+            canvas.drawPath(
+                starPath,
+                Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = alphaColor
+                    style = Paint.Style.FILL
+                }
+            )
+        }
+
+        // Top radial curved unit characters
+        val unitChars = config.topUnitText.trim()
+        if (unitChars.isNotEmpty()) {
+            val charPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = alphaColor
+                typeface = Typeface.DEFAULT_BOLD
+                textAlign = Paint.Align.CENTER
+                textSize = (min(rx, ry) * 0.22f).coerceIn(8f, 44f)
+            }
+            val n = unitChars.length
+            val sweepDeg = (n * 17f).coerceIn(60f, 210f)
+            val startDeg = -90f - sweepDeg * 0.5f
+            val stepDeg = if (n > 1) sweepDeg / (n - 1) else 0f
+            val textRx = rx * 0.71f
+            val textRy = ry * 0.71f
+            for (i in 0 until n) {
+                val deg = if (n == 1) -90f else startDeg + i * stepDeg
+                val rad = deg * (PI / 180.0)
+                val px = cx + (cos(rad) * textRx).toFloat()
+                val py = cy + (sin(rad) * textRy).toFloat()
+                canvas.save()
+                canvas.translate(px, py)
+                canvas.rotate(deg + 90f)
+                canvas.drawText(unitChars[i].toString(), 0f, charPaint.textSize * 0.34f, charPaint)
+                canvas.restore()
+            }
+        }
+
+        // Bottom horizontal seal title & optional code
+        val botLabel = config.bottomLabelText.trim()
+        if (botLabel.isNotEmpty()) {
+            val botPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = alphaColor
+                typeface = Typeface.DEFAULT_BOLD
+                textAlign = Paint.Align.CENTER
+                textSize = (min(rx, ry) * 0.19f).coerceIn(7.5f, 36f)
+            }
+            canvas.drawText(botLabel, cx, cy + ry * 0.56f, botPaint)
+        }
+        val codeText = config.centerCodeText.trim()
+        if (codeText.isNotEmpty()) {
+            val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = alphaColor
+                typeface = Typeface.MONOSPACE
+                textAlign = Paint.Align.CENTER
+                textSize = (min(rx, ry) * 0.13f).coerceIn(6.5f, 24f)
+            }
+            canvas.drawText(codeText, cx, cy + ry * 0.76f, codePaint)
+        }
+    }
+
+    fun applyVisualAnnotationsToPageBitmap(
+        basePage: Bitmap,
+        rotationDeg: Int,
+        annotations: List<PdfPageMarkupAnnotation>
+    ): Bitmap {
+        val normRot = ((rotationDeg % 360) + 360) % 360
+        val rotated = if (normRot != 0) {
+            val m = Matrix().apply { postRotate(normRot.toFloat()) }
+            Bitmap.createBitmap(basePage, 0, 0, basePage.width, basePage.height, m, true)
+        } else {
+            basePage.copy(Bitmap.Config.ARGB_8888, true)
+        }
+        val mutable = if (rotated.isMutable) rotated else {
+            rotated.copy(Bitmap.Config.ARGB_8888, true).also { if (rotated !== basePage) rotated.recycle() }
+        }
+        if (annotations.isEmpty()) return mutable
+
+        val canvas = Canvas(mutable)
+        val w = mutable.width.toFloat()
+        val h = mutable.height.toFloat()
+        val scaleFactor = max(1f, min(w, h) / 595f)
+
+        for (ann in annotations) {
+            val l = (min(ann.leftNorm, ann.rightNorm).coerceIn(0f, 1f) * w)
+            val t = (min(ann.topNorm, ann.bottomNorm).coerceIn(0f, 1f) * h)
+            val r = (max(ann.leftNorm, ann.rightNorm).coerceIn(0f, 1f) * w).coerceAtLeast(l + 4f)
+            val b = (max(ann.topNorm, ann.bottomNorm).coerceIn(0f, 1f) * h).coerceAtLeast(t + 4f)
+            val rect = RectF(l, t, r, b)
+
+            when (ann.kind) {
+                PdfMarkupKind.WHITEOUT_REPLACE -> {
+                    val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.WHITE
+                        style = Paint.Style.FILL
+                    }
+                    canvas.drawRoundRect(rect, 3f, 3f, whitePaint)
+                    if (ann.replacementText.isNotBlank()) {
+                        val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = parseColorSafe(ann.colorHex)
+                            textSize = (ann.textSizeSp * scaleFactor).coerceIn(9f, 96f)
+                            typeface = Typeface.DEFAULT
+                        }
+                        val lines = wrapTextLines(ann.replacementText, tp, rect.width() - 6f)
+                        var ty = rect.top + tp.fontSpacing * 0.88f + 2f
+                        for (ln in lines) {
+                            canvas.drawText(ln, rect.left + 3f, ty, tp)
+                            ty += tp.fontSpacing * 1.15f
+                        }
+                    }
+                }
+                PdfMarkupKind.HIGHLIGHT -> {
+                    val hlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.argb(106, 250, 204, 21)
+                        style = Paint.Style.FILL
+                    }
+                    canvas.drawRoundRect(rect, 4f, 4f, hlPaint)
+                }
+                PdfMarkupKind.UNDERLINE -> {
+                    val ulPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = parseColorSafe(ann.colorHex, Color.parseColor("#DC2626"))
+                        style = Paint.Style.STROKE
+                        strokeWidth = max(2.2f, 2.5f * scaleFactor)
+                        strokeCap = Paint.Cap.ROUND
+                    }
+                    canvas.drawLine(rect.left, rect.bottom, rect.right, rect.bottom, ulPaint)
+                }
+                PdfMarkupKind.OFFICIAL_SEAL -> {
+                    drawOfficialSealOnCanvas(canvas, rect, ann.sealConfig ?: OfficialSealConfig())
+                }
+            }
+        }
+        return mutable
+    }
+
+    suspend fun exportVisuallyEditedPdf(
+        context: Context,
+        pdfUri: Uri,
+        pageStates: List<PdfVisualPageState>,
+        quality: Int = 90
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val activeStates = pageStates.filter { !it.deleted }
+            if (activeStates.isEmpty()) error("请至少保留 1 页有效 PDF 页面")
+            val q = quality.coerceIn(50, 98)
+            val inputs = mutableListOf<PdfPageInput>()
+            val pfd = context.contentResolver.openFileDescriptor(pdfUri, "r")
+                ?: error("无法读取源 PDF 文档")
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    for (st in activeStates.take(Pdf14Exporter.MAX_PDF_PAGES)) {
+                        if (st.originalPageIndex !in 0 until renderer.pageCount) continue
+                        renderer.openPage(st.originalPageIndex).use { page ->
+                            val rawBmp = renderSinglePdfPage(page, 1800)
+                            val editedBmp = applyVisualAnnotationsToPageBitmap(rawBmp, st.rotationDeg, st.annotations)
+                            try {
+                                val jpg = StudioBitmapEngine.encodeBitmapBytes(editedBmp, ExportImageFormat.JPEG, q)
+                                inputs.add(PdfPageInput(editedBmp.width, editedBmp.height, jpg))
+                            } finally {
+                                if (editedBmp !== rawBmp) editedBmp.recycle()
+                                rawBmp.recycle()
+                            }
+                        }
+                    }
+                }
+            }
+            if (inputs.isEmpty()) error("未能生成编辑后的 PDF 页面")
+            Pdf14Exporter.buildPdfFromJpegs(inputs, PdfPageSizeMode.FIT_IMAGE, marginPt = 0.0).getOrThrow()
+        }
+    }
+
+    // =========================================================================
+    // 9. Four Vertical Pro Tools Native Bridge
+    //    (Batch Invoice Audit, Contract Anti-Tamper Diff, Object Counter, vCard Contacts)
+    // =========================================================================
+
+    private fun queryUriFileName(context: Context, uri: Uri): String {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0).orEmpty() else ""
+            }.orEmpty()
+        }.getOrDefault("").ifBlank { uri.lastPathSegment?.substringAfterLast('/').orEmpty() }
+    }
+
+    suspend fun extractTextFromImageOrPdfUri(
+        context: Context,
+        uri: Uri,
+        maxPdfPages: Int = 8
+    ): Result<Pair<String, List<OcrLineBox>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val mime = context.contentResolver.getType(uri).orEmpty().lowercase(Locale.ROOT)
+            val name = queryUriFileName(context, uri)
+            val isPdf = mime.contains("pdf") || name.endsWith(".pdf", ignoreCase = true)
+            if (isPdf) {
+                val pages = renderPdfPagesToBitmaps(context, uri, maxPages = maxPdfPages, maxEdge = 1600).getOrThrow()
+                try {
+                    val res = batchRecognizeOcr(pages, pageBreak = false).getOrThrow()
+                    res.formattedText.ifBlank { res.rawText } to res.lines
+                } finally {
+                    pages.forEach { it.recycle() }
+                }
+            } else {
+                val bmp = StudioBitmapEngine.loadBitmapFromUri(context, uri, 2200)
+                    ?: error("无法读取图片：$name")
+                try {
+                    val res = recognizeStructuredOcr(bmp).getOrThrow()
+                    res.formattedText.ifBlank { res.rawText } to res.lines
+                } finally {
+                    bmp.recycle()
+                }
+            }
+        }
+    }
+
+    suspend fun batchAuditInvoicesFromUris(
+        context: Context,
+        uris: List<Uri>
+    ): Result<InvoiceAuditSummary> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (uris.isEmpty()) error("请至少选择 1 张电子发票图片或 PDF")
+            val parsedList = uris.take(40).mapIndexed { idx, uri ->
+                val name = queryUriFileName(context, uri).ifBlank { "电子发票_${idx + 1}" }
+                val (text, _) = extractTextFromImageOrPdfUri(context, uri, maxPdfPages = 2).getOrThrow()
+                DocScannerAlgorithms.parseElectronicInvoice(text, name)
+            }
+            DocScannerAlgorithms.auditInvoiceBatch(parsedList)
+        }
+    }
+
+    suspend fun compareContractsFromUris(
+        context: Context,
+        originalUri: Uri,
+        revisedUri: Uri
+    ): Result<ContractDiffReport> = withContext(Dispatchers.IO) {
+        runCatching {
+            val origName = queryUriFileName(context, originalUri).substringBeforeLast('.').ifBlank { "原版合同" }
+            val revName = queryUriFileName(context, revisedUri).substringBeforeLast('.').ifBlank { "比对版合同" }
+            val (origText, _) = extractTextFromImageOrPdfUri(context, originalUri, maxPdfPages = 15).getOrThrow()
+            val (revText, _) = extractTextFromImageOrPdfUri(context, revisedUri, maxPdfPages = 15).getOrThrow()
+            DocScannerAlgorithms.computeContractAntiTamperDiff(origText, revText, origName, revName)
+        }
+    }
+
+    fun exportContractDiffPdf(report: ContractDiffReport): Result<ByteArray> = runCatching {
+        val pageW = 842
+        val pageH = 595
+        val marginX = 32f
+        val marginTop = 48f
+        val marginBot = 36f
+        val colIdxW = 46f
+        val sideW = (pageW - marginX * 2f - colIdxW) * 0.5f
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A"); textSize = 15f; typeface = Typeface.DEFAULT_BOLD }
+        val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#334155"); textSize = 9.5f }
+        val alertPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B45309"); textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CBD5E1"); style = Paint.Style.STROKE; strokeWidth = 0.8f }
+        val normalTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1E293B"); textSize = 9.5f }
+        val delTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B91C1C"); textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD }
+        val addTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#15803D"); textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD }
+        val modTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#B45309"); textSize = 9.5f; typeface = Typeface.DEFAULT_BOLD }
+
+        val pdf = PdfDocument()
+        try {
+            var pageNum = 1
+            var page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+            var canvas = page.canvas
+            canvas.drawColor(Color.WHITE)
+            var y = 34f
+            canvas.drawText("合同防篡改逐字比对报告", marginX, y, titlePaint)
+            y += 16f
+            canvas.drawText(
+                "基准版：${report.originalTitle}  |  比对版：${report.revisedTitle}  |  一致性：${report.similarityPct}%  |  修改段：${report.modifiedClauseCount}  |  删 -${report.removedCharCount} 字 / 增 +${report.addedCharCount} 字",
+                marginX, y, metaPaint
+            )
+            y += 14f
+            for (alert in report.highRiskAlerts.take(5)) {
+                canvas.drawText("【高风险预警】$alert", marginX, y, alertPaint)
+                y += 13f
+            }
+            y += 6f
+
+            for (row in report.rows) {
+                val leftLines = wrapTextLines(row.originalText.ifBlank { "（无）" }, normalTextPaint, sideW - 10f)
+                val rightLines = wrapTextLines(row.revisedText.ifBlank { "（无）" }, normalTextPaint, sideW - 10f)
+                val rowH = max(leftLines.size, rightLines.size) * 13f + 10f
+                if (y + rowH > pageH - marginBot) {
+                    pdf.finishPage(page)
+                    pageNum++
+                    page = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create())
+                    canvas = page.canvas
+                    canvas.drawColor(Color.WHITE)
+                    y = marginTop
+                }
+                val bgColor = when (row.kind) {
+                    ContractDiffKind.REMOVED -> Color.parseColor("#FEF2F2")
+                    ContractDiffKind.ADDED -> Color.parseColor("#F0FDF4")
+                    ContractDiffKind.MODIFIED -> Color.parseColor("#FFFBEB")
+                    ContractDiffKind.UNCHANGED -> Color.WHITE
+                }
+                val bgPaint = Paint().apply { color = bgColor; style = Paint.Style.FILL }
+                val rIdxRect = RectF(marginX, y, marginX + colIdxW, y + rowH)
+                val rLeftRect = RectF(marginX + colIdxW, y, marginX + colIdxW + sideW, y + rowH)
+                val rRightRect = RectF(marginX + colIdxW + sideW, y, marginX + colIdxW + sideW * 2f, y + rowH)
+                canvas.drawRect(rIdxRect, bgPaint); canvas.drawRect(rLeftRect, bgPaint); canvas.drawRect(rRightRect, bgPaint)
+                canvas.drawRect(rIdxRect, borderPaint); canvas.drawRect(rLeftRect, borderPaint); canvas.drawRect(rRightRect, borderPaint)
+
+                canvas.drawText("#${row.clauseIndex}", rIdxRect.left + 8f, y + 15f, metaPaint)
+                val lp = when (row.kind) {
+                    ContractDiffKind.REMOVED -> delTextPaint
+                    ContractDiffKind.MODIFIED -> modTextPaint
+                    else -> normalTextPaint
+                }
+                val rp = when (row.kind) {
+                    ContractDiffKind.ADDED -> addTextPaint
+                    ContractDiffKind.MODIFIED -> modTextPaint
+                    else -> normalTextPaint
+                }
+                leftLines.forEachIndexed { i, ln -> canvas.drawText(ln, rLeftRect.left + 5f, y + 14f + i * 13f, lp) }
+                rightLines.forEachIndexed { i, ln -> canvas.drawText(ln, rRightRect.left + 5f, y + 14f + i * 13f, rp) }
+                y += rowH
+            }
+
+            pdf.finishPage(page)
+            val baos = ByteArrayOutputStream(32_768)
+            pdf.writeTo(baos)
+            baos.toByteArray()
+        } finally {
+            pdf.close()
+        }
+    }
+
+    fun detectObjectsInBitmap(
+        bitmap: Bitmap,
+        preset: ObjectCountPreset,
+        sensitivity: Float
+    ): List<DetectedObjectMarker> {
+        val rgba = StudioBitmapEngine.bitmapToRgbaBytes(bitmap)
+        return DocScannerAlgorithms.detectObjectsForCountingRgba(rgba, bitmap.width, bitmap.height, preset, sensitivity)
+    }
+
+    fun renderObjectCountProofBitmap(
+        source: Bitmap,
+        markers: List<DetectedObjectMarker>,
+        preset: ObjectCountPreset
+    ): Bitmap {
+        val footerH = max(56, (source.height * 0.075f).roundToInt())
+        val out = Bitmap.createBitmap(source.width, source.height + footerH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawBitmap(source, 0f, 0f, null)
+
+        val minDim = min(source.width, source.height).toFloat().coerceAtLeast(100f)
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(216, 22, 163, 74)
+            style = Paint.Style.FILL
+        }
+        val manualFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(224, 37, 99, 235)
+            style = Paint.Style.FILL
+        }
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = max(2f, minDim * 0.0045f)
+        }
+        val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+        }
+
+        for (m in markers) {
+            val cx = m.xNorm * source.width
+            val cy = m.yNorm * source.height
+            val r = (m.radiusNorm * minDim).coerceIn(minDim * 0.016f, minDim * 0.075f)
+            canvas.drawCircle(cx, cy, r, if (m.manual) manualFillPaint else fillPaint)
+            canvas.drawCircle(cx, cy, r, ringPaint)
+            numPaint.textSize = (r * 0.96f).coerceIn(10f, 44f)
+            canvas.drawText(m.index.toString(), cx, cy + numPaint.textSize * 0.35f, numPaint)
+        }
+
+        val bannerPaint = Paint().apply { color = Color.parseColor("#0F172A"); style = Paint.Style.FILL }
+        canvas.drawRect(0f, source.height.toFloat(), source.width.toFloat(), out.height.toFloat(), bannerPaint)
+        val bannerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = (footerH * 0.36f).coerceIn(13f, 34f)
+        }
+        val stampStr = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        canvas.drawText(
+            "${preset.label}核验凭证 · 共计 ${markers.size} ${preset.unitName} · $stampStr",
+            18f,
+            source.height + footerH * 0.63f,
+            bannerTextPaint
+        )
+        return out
+    }
+
+    suspend fun recognizeBusinessCardBitmap(bitmap: Bitmap): Result<BusinessCardProfile> =
+        withContext(Dispatchers.Default) {
+            runCatching {
+                val ocr = recognizeStructuredOcr(bitmap).getOrThrow()
+                DocScannerAlgorithms.extractBusinessCardProfile(
+                    text = ocr.formattedText.ifBlank { ocr.rawText },
+                    lines = ocr.lines
+                )
+            }
+        }
+
+    fun importVCardToSystemContacts(
+        context: Context,
+        vcfFile: File,
+        profile: BusinessCardProfile
+    ): Result<Unit> = runCatching {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", vcfFile)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "text/x-vcard")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val startedVcf = runCatching {
+            context.startActivity(viewIntent)
+            true
+        }.getOrDefault(false)
+        if (!startedVcf) {
+            val insertIntent = Intent(ContactsContract.Intents.Insert.ACTION).apply {
+                type = ContactsContract.RawContacts.CONTENT_TYPE
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(ContactsContract.Intents.Insert.NAME, profile.fullName)
+                if (profile.organization.isNotBlank()) putExtra(ContactsContract.Intents.Insert.COMPANY, profile.organization)
+                if (profile.title.isNotBlank()) putExtra(ContactsContract.Intents.Insert.JOB_TITLE, profile.title)
+                profile.mobilePhones.firstOrNull()?.let { putExtra(ContactsContract.Intents.Insert.PHONE, it) }
+                profile.workPhones.firstOrNull()?.let { putExtra(ContactsContract.Intents.Insert.SECONDARY_PHONE, it) }
+                profile.emails.firstOrNull()?.let { putExtra(ContactsContract.Intents.Insert.EMAIL, it) }
+                if (profile.address.isNotBlank()) putExtra(ContactsContract.Intents.Insert.POSTAL, profile.address)
+            }
+            context.startActivity(insertIntent)
         }
     }
 }

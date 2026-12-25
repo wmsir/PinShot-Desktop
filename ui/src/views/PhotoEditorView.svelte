@@ -1,15 +1,20 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PhotoAiPanel, { type PhotoAiAppliedPayload } from '../components/PhotoAiPanel.svelte';
   import PhotoBatchModal from '../components/PhotoBatchModal.svelte';
+  import PhotoCadViewerOverlay from '../components/PhotoCadViewerOverlay.svelte';
   import PhotoCollageModal from '../components/PhotoCollageModal.svelte';
   import PhotoDuplicateModal from '../components/PhotoDuplicateModal.svelte';
   import PhotoFileAssocModal from '../components/PhotoFileAssocModal.svelte';
   import PhotoGalleryGrid from '../components/PhotoGalleryGrid.svelte';
+  import PhotoGalleryWallModal from '../components/PhotoGalleryWallModal.svelte';
   import PhotoInfoDrawer from '../components/PhotoInfoDrawer.svelte';
   import PhotoOfdCanvas from '../components/PhotoOfdCanvas.svelte';
+  import PhotoPrintModal from '../components/PhotoPrintModal.svelte';
+  import PhotoRawDevelopPanel from '../components/PhotoRawDevelopPanel.svelte';
   import {
     closePhotoEditor,
     copyEditedPhotoBinary,
@@ -89,7 +94,6 @@
     type PhotoRenderMetrics,
   } from '../lib/photoEditor';
   import {
-    PRINT_LAYOUT_OPTIONS,
     SLIDESHOW_INTERVAL_OPTIONS,
     VIEWER_BACKDROP_OPTIONS,
     clampPanOffset,
@@ -107,7 +111,6 @@
     sortAndFilterSiblings,
     toggleFavoritePath,
     upsertViewerTab,
-    type MultiUpPrintLayout,
     type PhotoViewerPrefs,
     type PhotoViewerTab,
     type SlideshowTransitionId,
@@ -132,11 +135,12 @@
   } from '../lib/types';
 
   type WorkspaceMode = 'viewer' | 'editor' | 'gallery';
-  type InspectorTab = 'adjust' | 'crop' | 'cutout' | 'ai' | 'annotate' | 'frame' | 'export';
+  type InspectorTab = 'adjust' | 'raw' | 'crop' | 'cutout' | 'ai' | 'annotate' | 'frame' | 'export';
   type CropDragKind = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
   const MODE_TABS: Array<{ id: InspectorTab; icon: IconName; label: string }> = [
     { id: 'adjust', icon: 'sliders', label: '调色滤镜' },
+    { id: 'raw', icon: 'camera', label: '深度显影' },
     { id: 'crop', icon: 'scissors', label: '裁剪变换' },
     { id: 'cutout', icon: 'user', label: '抠图美颜' },
     { id: 'ai', icon: 'sparkles', label: '画质增强' },
@@ -298,12 +302,30 @@
   let trashArmTimer: ReturnType<typeof setTimeout> | null = null;
   let icoLayerIndex = $state(0);
   let printSheetOpen = $state(false);
-  let printLayout = $state<MultiUpPrintLayout>(1);
   let printSheetPaths = $state<string[]>([]);
+  let dedicatedPrintSheetUrl = $state<string | null>(null);
+  let showGalleryWallModal = $state(false);
+  let cadOverlayOpen = $state(false);
+  let rawPreviewDataUrl = $state<string | null>(null);
   let pdfExtracting = $state(false);
+  let pdfPageIndex = $state(0);
+  let pdfRenderedUrl = $state<string | null>(null);
+  let pdfRenderedW = $state(0);
+  let pdfRenderedH = $state(0);
+  let pdfRendering = $state(false);
+  let pdfZoom = $state(1.0);
+  let pdfNativeIframeMode = $state(false);
 
   const isDocumentSession = $derived(
     session?.documentKind === 'pdf' || session?.documentKind === 'ofd'
+  );
+  const isCadDrawing = $derived(
+    Boolean(
+      session?.sourcePath &&
+        (/\.(dxf|dwg)$/i.test(session.sourcePath) ||
+          session.formatLabel === 'DXF' ||
+          session.formatLabel === 'DWG')
+    )
   );
   const isCurrentFavorited = $derived(
     Boolean(session?.sourcePath && favoritePaths.includes(session.sourcePath))
@@ -598,6 +620,19 @@
     animFrameIndex = 0;
     animStepUrl = null;
     icoLayerIndex = 0;
+    rawPreviewDataUrl = null;
+    pdfPageIndex = 0;
+    pdfRenderedUrl = null;
+    pdfRenderedW = 0;
+    pdfRenderedH = 0;
+    pdfZoom = 1.0;
+    pdfNativeIframeMode = false;
+    cadOverlayOpen = Boolean(
+      next?.sourcePath &&
+        (/\.(dxf|dwg)$/i.test(next.sourcePath) ||
+          next.formatLabel === 'DXF' ||
+          next.formatLabel === 'DWG')
+    );
     historyStack.clear();
     syncHistoryFlags();
     dirty = false;
@@ -631,6 +666,11 @@
         void getCurrentWindow().setTitle(
           `${next.fileName} (${next.formatLabel} · ${next.multiPageCount ?? 1}页) — 极速看图 · 瞬贴 PinShot`
         );
+      }
+      if (next.documentKind === 'pdf' && next.sourcePath && isTauriRuntime()) {
+        void renderNativePdfPage(0);
+      } else if (next.documentKind === 'pdf') {
+        pdfNativeIframeMode = true;
       }
       return;
     }
@@ -1135,9 +1175,8 @@
   }
 
   function handlePrintPhoto(): void {
-    if (!sourceImage) return;
-    contextMenu = null;
-    window.print();
+    if (!session) return;
+    openMultiUpPrintModal();
   }
 
   async function handleToggleAlwaysOnTop(): Promise<void> {
@@ -2253,7 +2292,18 @@
 
   function onWindowKeyDown(e: KeyboardEvent): void {
     if (e.isComposing || e.keyCode === 229) return;
-    if (showBatchModal || showCollageModal || showFileAssocModal || renameModalOpen || showShortcutModal) return;
+    if (
+      showBatchModal ||
+      showCollageModal ||
+      showFileAssocModal ||
+      showDuplicateModal ||
+      showGalleryWallModal ||
+      printSheetOpen ||
+      renameModalOpen ||
+      showShortcutModal
+    ) {
+      return;
+    }
 
     if (e.key === 'Escape') {
       if (minimalMode) {
@@ -2532,6 +2582,46 @@
     }
   }
 
+  let pdfRenderReqSeq = 0;
+
+  async function renderNativePdfPage(targetPageIdx: number): Promise<void> {
+    if (!session || session.documentKind !== 'pdf' || !session.sourcePath) return;
+    const totalPages = Math.max(1, session.multiPageCount ?? session.pdfSummary?.pageCount ?? 1);
+    const clampedIdx = Math.max(0, Math.min(totalPages - 1, targetPageIdx));
+    pdfPageIndex = clampedIdx;
+    if (!isTauriRuntime()) {
+      pdfNativeIframeMode = true;
+      return;
+    }
+    const reqSeq = ++pdfRenderReqSeq;
+    pdfRendering = true;
+    try {
+      const res = await invoke<{
+        frameId: string;
+        pngDataUrl: string;
+        width: number;
+        height: number;
+        pageIndex: number;
+      }>('photo_render_pdf_page', {
+        filePath: session.sourcePath,
+        pageIndex: clampedIdx,
+        maxDim: 2200,
+      });
+      if (reqSeq !== pdfRenderReqSeq) return;
+      pdfRenderedUrl = res.pngDataUrl;
+      pdfRenderedW = res.width;
+      pdfRenderedH = res.height;
+      pdfNativeIframeMode = false;
+    } catch {
+      if (reqSeq !== pdfRenderReqSeq) return;
+      pdfNativeIframeMode = true;
+    } finally {
+      if (reqSeq === pdfRenderReqSeq) {
+        pdfRendering = false;
+      }
+    }
+  }
+
   async function handleExtractPdfImages(): Promise<void> {
     if (!session?.sourcePath || pdfExtracting) return;
     const dir = await pickDirectoryPath('选择 PDF 提取图片输出文件夹');
@@ -2615,13 +2705,15 @@
           ? [session.sourcePath]
           : [];
     printSheetPaths = paths;
-    printLayout = paths.length >= 4 ? 4 : paths.length >= 2 ? 2 : 1;
     printSheetOpen = true;
   }
 
-  function executeMultiUpPrint(): void {
+  function triggerDedicatedSheetPrint(sheetPngDataUrl: string): void {
+    dedicatedPrintSheetUrl = sheetPngDataUrl;
     printSheetOpen = false;
-    setTimeout(() => window.print(), 80);
+    setTimeout(() => {
+      window.print();
+    }, 100);
   }
 
   onMount(() => {
@@ -2781,6 +2873,17 @@
       >
         <Icon name="folder" size={14} />
         相册文件夹
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-sm btn-soft"
+        title="60 帧虚拟滚动万张大图照片墙（星级打分 / 颜色标签 / 拍摄地点聚合）"
+        aria-label="打开万张照片墙与星级地点管理"
+        onclick={() => (showGalleryWallModal = true)}
+      >
+        <Icon name="grid" size={14} />
+        万图照片墙
       </button>
 
       {#if session}
@@ -2959,6 +3062,21 @@
             </div>
           {/if}
         </div>
+      {/if}
+
+      {#if isCadDrawing && workspaceMode === 'viewer'}
+        <button
+          type="button"
+          class="btn btn-sm"
+          class:btn-soft={cadOverlayOpen}
+          class:btn-secondary={!cadOverlayOpen}
+          title="切换工程图纸矢量图层控制、两点测距标尺与图纸文字定位"
+          aria-label="切换工程图纸交互矢量视图"
+          onclick={() => (cadOverlayOpen = !cadOverlayOpen)}
+        >
+          <Icon name="layers" size={13} />
+          {cadOverlayOpen ? '退出矢量视图' : '图纸矢量交互'}
+        </button>
       {/if}
 
       {#if session?.sourcePath && !isDocumentSession}
@@ -3222,6 +3340,7 @@
               onclick={() => {
                 activeTab = tab.id;
                 if (tab.id !== 'annotate') textDraftOpen = false;
+                if (tab.id !== 'raw') rawPreviewDataUrl = null;
               }}
             >
               <Icon name={tab.icon} size={18} />
@@ -3280,17 +3399,87 @@
             </button>
           </div>
         {:else if session?.documentKind === 'pdf' && session.rawMediaToken}
+          {@const totalPdfPages = Math.max(1, session.multiPageCount ?? session.pdfSummary?.pageCount ?? 1)}
           <div class="pe-doc-shell">
             <div class="pe-doc-bar no-print" role="toolbar" tabindex="-1" aria-label="PDF 文档查看器工具栏">
               <div class="pe-doc-meta">
                 <span class="pe-pill pe-pill-anim mono">PDF {session.pdfSummary?.pdfVersion ?? '1.4'}</span>
                 <strong>{session.pdfSummary?.title || session.fileName}</strong>
-                <span class="pe-pill mono">共 {session.multiPageCount ?? session.pdfSummary?.pageCount ?? 1} 页</span>
+                <span class="pe-pill mono">共 {totalPdfPages} 页</span>
+                {#if pdfRenderedW > 0 && pdfRenderedH > 0 && !pdfNativeIframeMode}
+                  <span class="pe-pill mono">高清矢量页 {pdfRenderedW}×{pdfRenderedH}</span>
+                {/if}
                 {#if session.pdfSummary && session.pdfSummary.embeddedImageCount > 0}
                   <span class="pe-pill mono">含 {session.pdfSummary.embeddedImageCount} 张内嵌图</span>
                 {/if}
               </div>
               <div class="pe-doc-acts">
+                {#if !pdfNativeIframeMode && session.sourcePath}
+                  <div class="pe-pdf-pager" role="group" aria-label="PDF 分页与缩放控制">
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={pdfPageIndex <= 0 || pdfRendering}
+                      aria-label="上一页 PDF"
+                      onclick={() => void renderNativePdfPage(pdfPageIndex - 1)}
+                    >
+                      ‹ 上一页
+                    </button>
+                    <span class="mono pe-pdf-page-ind">
+                      {pdfPageIndex + 1} / {totalPdfPages}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      disabled={pdfPageIndex >= totalPdfPages - 1 || pdfRendering}
+                      aria-label="下一页 PDF"
+                      onclick={() => void renderNativePdfPage(pdfPageIndex + 1)}
+                    >
+                      下一页 ›
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-label="缩小 PDF 页面"
+                      onclick={() => (pdfZoom = Math.max(0.4, Number((pdfZoom - 0.15).toFixed(2))))}
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost mono"
+                      aria-label="重置 PDF 页面为 100% 缩放"
+                      onclick={() => (pdfZoom = 1.0)}
+                    >
+                      {Math.round(pdfZoom * 100)}%
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-secondary"
+                      aria-label="放大 PDF 页面"
+                      onclick={() => (pdfZoom = Math.min(3.0, Number((pdfZoom + 0.15).toFixed(2))))}
+                    >
+                      +
+                    </button>
+                  </div>
+                {/if}
+                {#if session.sourcePath}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    aria-label="在高清单页矢量渲染与连续滚动视图之间切换"
+                    onclick={() => {
+                      if (pdfNativeIframeMode) {
+                        pdfNativeIframeMode = false;
+                        if (!pdfRenderedUrl) void renderNativePdfPage(pdfPageIndex);
+                      } else {
+                        pdfNativeIframeMode = true;
+                      }
+                    }}
+                  >
+                    {pdfNativeIframeMode ? '切换高清矢量单页' : '连续滚动视图'}
+                  </button>
+                {/if}
                 <button
                   type="button"
                   class="btn btn-sm btn-soft"
@@ -3312,11 +3501,31 @@
                 </button>
               </div>
             </div>
-            <iframe
-              class="pe-pdf-frame"
-              title={`PDF 预览：${session.fileName}`}
-              src={photoRawUrl(session.rawMediaToken)}
-            ></iframe>
+            {#if !pdfNativeIframeMode && (pdfRenderedUrl || pdfRendering)}
+              <div class="pe-pdf-native-stage">
+                {#if pdfRendering && !pdfRenderedUrl}
+                  <div class="pe-empty-card card">
+                    <Icon name="loader" size={22} />
+                    <strong>正在以系统高清矢量引擎渲染第 {pdfPageIndex + 1} 页…</strong>
+                  </div>
+                {:else if pdfRenderedUrl}
+                  <div class="pe-pdf-page-card" style:width={`${Math.round(860 * pdfZoom)}px`}>
+                    <img
+                      src={pdfRenderedUrl}
+                      alt={`${session.fileName} 第 ${pdfPageIndex + 1} 页`}
+                      class="pe-pdf-page-img"
+                      draggable="false"
+                    />
+                  </div>
+                {/if}
+              </div>
+            {:else}
+              <iframe
+                class="pe-pdf-frame"
+                title={`PDF 预览：${session.fileName}`}
+                src={photoRawUrl(session.rawMediaToken)}
+              ></iframe>
+            {/if}
           </div>
         {:else if session?.documentKind === 'ofd' && session.ofdDocument}
           <PhotoOfdCanvas
@@ -3352,6 +3561,15 @@
               </button>
               <button
                 type="button"
+                class="btn btn-secondary"
+                aria-label="打开万张照片虚拟滚动照片墙"
+                onclick={() => (showGalleryWallModal = true)}
+              >
+                <Icon name="grid" size={14} />
+                万图照片墙（星级/地点）
+              </button>
+              <button
+                type="button"
                 class="btn btn-soft"
                 aria-label="在桌面创建独立极速看图快捷方式"
                 onclick={() => void handleCreateDesktopShortcut()}
@@ -3361,6 +3579,13 @@
               </button>
             </div>
           </div>
+        {:else if isCadDrawing && cadOverlayOpen && workspaceMode === 'viewer' && session?.sourcePath}
+          <PhotoCadViewerOverlay
+            filePath={session.sourcePath}
+            fileName={session.fileName}
+            onNotify={flashToast}
+            onClose={() => (cadOverlayOpen = false)}
+          />
         {:else}
           <!-- Multi-Size ICO Layer Switcher Pill -->
           {#if workspaceMode === 'viewer' && session?.formatLabel === 'ICO' && (session.multiPageCount ?? 1) > 1}
@@ -3461,6 +3686,17 @@
                 onpointerup={onCanvasPointerUp}
                 onpointercancel={onCanvasPointerUp}
               ></canvas>
+
+              {#if workspaceMode === 'editor' && activeTab === 'raw' && rawPreviewDataUrl && !showOriginal}
+                <img
+                  src={rawPreviewDataUrl}
+                  alt="16 位深度显影实时预览"
+                  class="pe-raw-live-img no-print"
+                  draggable="false"
+                  style:width={`${displayCssW}px`}
+                  style:height={`${displayCssH}px`}
+                />
+              {/if}
 
               <!-- Interactive 8-Handle Crop Box Overlay (Editor Crop Tab) -->
               {#if workspaceMode === 'editor' && activeTab === 'crop' && !showOriginal}
@@ -4785,6 +5021,25 @@
                 </div>
               </section>
             </div>
+          {:else if activeTab === 'raw'}
+            <PhotoRawDevelopPanel
+              filePath={session?.sourcePath ?? null}
+              frameId={session?.frameId ?? null}
+              formatLabel={session?.formatLabel ?? ''}
+              onPreviewDataUrl={(url) => {
+                rawPreviewDataUrl = url;
+              }}
+              onApplyDeveloped={(res) => {
+                rawPreviewDataUrl = null;
+                handleApplyAiImageResult({
+                  ...res,
+                  usedAiPack: false,
+                  actionLabel: '16 位深度相机显影',
+                  elapsedMs: 0,
+                });
+              }}
+              onNotify={flashToast}
+            />
           {:else if activeTab === 'ai'}
             <PhotoAiPanel
               getCurrentRgba={async () => (sourceImage ? renderFullResRgba(false) : null)}
@@ -5447,87 +5702,49 @@
     </div>
   {/if}
 
-  <!-- Multi-Up Photo / Electronic Invoice Sheet Print Modal -->
+  <!-- 300 DPI Multi-Size Photo & ID Print Studio Modal -->
   {#if printSheetOpen}
-    <div
-      class="pe-modal-scrim no-print"
-      role="dialog"
-      aria-modal="true"
-      aria-label="照片与电子发票排版打印"
-      tabindex="-1"
-      use:modalFocus
-      onclick={(e) => {
-        if (e.target === e.currentTarget) printSheetOpen = false;
-      }}
-      onkeydown={(e) => {
-        if (e.key === 'Escape') printSheetOpen = false;
-      }}
-    >
-      <div class="pe-shortcut-modal card">
-        <div class="pe-panel-head">
-          <h3>单图 / 一页多张排版打印</h3>
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            aria-label="关闭打印排版设置"
-            onclick={() => (printSheetOpen = false)}
-          >
-            <Icon name="x" size={14} />
-          </button>
-        </div>
-        <p class="subtitle">适合电子发票上下双拼、2×2 票据合印或 3×3 证件照与相册索引纸质打印。</p>
-        <div class="pe-print-opts">
-          {#each PRINT_LAYOUT_OPTIONS as opt (opt.perPage)}
-            <button
-              type="button"
-              class="pe-format-card"
-              class:active={printLayout === opt.perPage}
-              aria-label={`选择${opt.label}打印排版`}
-              onclick={() => (printLayout = opt.perPage)}
-            >
-              <strong>{opt.label}</strong>
-              <span>{opt.desc}</span>
-            </button>
-          {/each}
-        </div>
-        {#if printLayout > 1 && sortedSiblings.length > 1}
-          <div class="pe-print-pick-note">
-            当前待打印照片：{printSheetPaths.length} 张（可在「图库」中勾选多张电子发票或照片后点击「拼版打印」）
-          </div>
-        {/if}
-        <div class="pe-modal-acts">
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            aria-label="取消打印"
-            onclick={() => (printSheetOpen = false)}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            aria-label="立即调用系统打印"
-            onclick={executeMultiUpPrint}
-          >
-            立即打印
-          </button>
-        </div>
-      </div>
+    <div class="no-print">
+      <PhotoPrintModal
+        sourcePaths={printSheetPaths}
+        activeFrameId={session?.frameId ?? null}
+        defaultStem={baseStemFromSession('_300dpi_print')}
+        onClose={() => (printSheetOpen = false)}
+        onTriggerSystemPrint={triggerDedicatedSheetPrint}
+        onNotify={flashToast}
+      />
     </div>
   {/if}
 
-  <!-- Dedicated Multi-Up Print Sheet (Visible Only During @media print When Multi-Up Selected) -->
-  {#if printLayout > 1 && printSheetPaths.length > 0}
-    <div class={`pe-print-sheet print-only cols-${printLayout}`}>
-      {#each printSheetPaths as p (p)}
-        {@const sib = sortedSiblings.find((s) => s.path === p)}
-        {#if sib?.thumbToken}
-          <div class="pe-print-cell">
-            <img src={photoRawUrl(sib.thumbToken)} alt={sib.fileName} />
-          </div>
-        {/if}
-      {/each}
+  <!-- 10,000+ Virtualized Photo Gallery Wall Modal (Stars / Color Tags / GPS Clustering) -->
+  {#if showGalleryWallModal}
+    <div class="no-print">
+      <PhotoGalleryWallModal
+        initialFolderPath={session?.folderPath ?? null}
+        activePath={session?.sourcePath ?? null}
+        onOpenPhoto={(p) => {
+          showGalleryWallModal = false;
+          workspaceMode = 'viewer';
+          void handleOpenPath(p);
+        }}
+        onOpenBatchWithPaths={(paths) => {
+          showGalleryWallModal = false;
+          openBatchToolkit(paths);
+        }}
+        onPrintSelected={(paths) => {
+          showGalleryWallModal = false;
+          openMultiUpPrintModal(paths);
+        }}
+        onNotify={flashToast}
+        onClose={() => (showGalleryWallModal = false)}
+      />
+    </div>
+  {/if}
+
+  <!-- Dedicated 300 DPI Composed A4 Print Sheet (Visible Only During @media print) -->
+  {#if dedicatedPrintSheetUrl}
+    <div class="pe-dedicated-a4-print print-only">
+      <img src={dedicatedPrintSheetUrl} alt="300 DPI A4 打印排版成品页" />
     </div>
   {/if}
 </div>
@@ -7094,6 +7311,50 @@
     background: #1e293b;
   }
 
+  .pe-pdf-pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pe-pdf-page-ind {
+    font-size: 12px;
+    padding: 0 6px;
+    color: var(--text-primary);
+  }
+
+  .pe-pdf-native-stage {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+    padding: 20px;
+    background: #1e293b;
+  }
+
+  .pe-pdf-page-card {
+    max-width: 100%;
+    background: #ffffff;
+    border-radius: 4px;
+    box-shadow: 0 18px 42px rgba(2, 6, 23, 0.45);
+    overflow: hidden;
+  }
+
+  .pe-pdf-page-img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .pe-raw-live-img {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    object-fit: fill;
+  }
+
   .pe-ico-bar {
     position: absolute;
     top: 14px;
@@ -7111,56 +7372,40 @@
     font-size: 12px;
   }
 
-  .pe-print-opts {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .pe-print-pick-note {
-    font-size: 12px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: var(--bg-surface-subtle);
-    color: var(--text-secondary);
-  }
-
   .print-only {
     display: none;
   }
 
   @media print {
+    @page {
+      size: A4 portrait;
+      margin: 0;
+    }
     .no-print {
       display: none !important;
     }
-    .print-only {
-      display: grid !important;
-      width: 100%;
-      gap: 10mm;
-      padding: 6mm;
-      box-sizing: border-box;
-    }
-    .pe-print-sheet.cols-2 {
-      grid-template-columns: 1fr;
-    }
-    .pe-print-sheet.cols-4 {
-      grid-template-columns: repeat(2, 1fr);
-    }
-    .pe-print-sheet.cols-9 {
-      grid-template-columns: repeat(3, 1fr);
-    }
-    .pe-print-cell {
-      display: flex;
+    .pe-dedicated-a4-print.print-only {
+      display: flex !important;
       align-items: center;
       justify-content: center;
-      border: 0.5pt dashed #cbd5e1;
-      padding: 4mm;
-      break-inside: avoid;
+      width: 210mm;
+      height: 297mm;
+      margin: 0 auto;
+      padding: 0;
+      background: #ffffff !important;
+      overflow: hidden;
     }
-    .pe-print-cell img {
-      max-width: 100%;
-      max-height: 115mm;
+    .pe-dedicated-a4-print.print-only img {
+      width: 100%;
+      height: 100%;
       object-fit: contain;
+      display: block;
+    }
+    .pe-dedicated-a4-print.print-only ~ * {
+      display: none !important;
+    }
+    .pe-shell:has(.pe-dedicated-a4-print) .pe-body {
+      display: none !important;
     }
     .pe-shell,
     .pe-body,

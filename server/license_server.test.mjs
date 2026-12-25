@@ -89,6 +89,10 @@ async function startTestServer(options = {}) {
     huaweiIapPublicKeyPem: options.huaweiIapPublicKeyPem ?? '',
     huaweiIapBridgeSecret: options.huaweiIapBridgeSecret ?? '',
     storePath,
+    sharesDir: options.sharesDir,
+    maxShareUploadBytes: options.maxShareUploadBytes,
+    maxShareTotalBytes: options.maxShareTotalBytes,
+    publicShareBaseUrl: options.publicShareBaseUrl,
     now: options.now,
     authIssuer: options.authIssuer ?? TEST_ISSUER,
     jwksProvider: options.jwksProvider,
@@ -240,7 +244,7 @@ test('GET /healthz, GET /api/v1/plans, CORS allowlist, and admin Bearer auth on 
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
     assert.equal(health.json.version, SERVER_VERSION);
-    assert.equal(health.json.version, '1.14.0');
+    assert.equal(health.json.version, '1.15.0');
     assert.equal(health.json.publicKeyHex.length, 64);
     assert.equal(health.json.recordCount, 0);
     assert.equal(health.json.orderCount, 0);
@@ -1284,7 +1288,7 @@ test('Super-Admin Console Auth (Static / OneID Admin / FWPT Portal JWT + 60s cac
       Authorization: `Bearer ${oneIdAdminJwt()}`,
     });
     assert.equal(okOneId.status, 200);
-    assert.equal(okOneId.json.serverVersion, '1.14.0');
+    assert.equal(okOneId.json.serverVersion, '1.15.0');
 
     // Portal Super-Admin JWT succeeds & is cached for 60s (failures above were NOT cached)
     const beforeCalls = portalVerifyCalls;
@@ -3054,6 +3058,329 @@ test('Super-Admin order edit & delete endpoints validate updates and guard paid 
     );
     assert.equal(delForce.status, 200);
     assert.equal(delForce.json.deleted, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Official Hosted Cloud Share Hub: upload JSON & binary, view analytics, preview=1, spatial pin comments, CSP/XSS safety, team folders & manageToken/OneID delete', async () => {
+  let clockMs = 1_766_000_000_000;
+  const rsaKey = createTestRsaKey('fwpt-share-key');
+  const srv = await startTestServer({
+    now: () => clockMs,
+    authPublicKeys: { [rsaKey.kid]: rsaKey.publicKey },
+  });
+
+  try {
+    // 1x1 PNG sample bytes
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+
+    // 1. Upload public share with XSS attempt in title & team folderSlug + X-Forwarded-Proto/Host
+    const up = await srv.requestJson(
+      'POST',
+      '/api/v1/shares/upload',
+      {
+        title: '首页走查 <script>alert("xss")</script>',
+        mimeType: 'image/png',
+        dataBase64: pngBytes.toString('base64'),
+        expiresHours: 24,
+        allowDownload: true,
+        folderSlug: 'design-sprint-12',
+        width: 1920,
+        height: 1080,
+      },
+      {
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'fwpt.cn',
+      }
+    );
+    assert.equal(up.status, 201);
+    assert.equal(up.json.ok, true);
+    assert.match(up.json.shortId, /^[a-zA-Z0-9_-]{8,16}$/);
+    assert.equal(up.json.shareUrl, `https://fwpt.cn/pinshot-api/s/${up.json.shortId}`);
+    assert.equal(up.json.rawUrl, `https://fwpt.cn/pinshot-api/s/${up.json.shortId}/raw`);
+    assert.equal(up.json.folderUrl, 'https://fwpt.cn/pinshot-api/f/design-sprint-12');
+    assert.ok(up.json.manageToken.length >= 20);
+    assert.equal(up.json.expiresAt, clockMs + 24 * 60 * 60 * 1000);
+    const { shortId, manageToken } = up.json;
+
+    // 2. ?preview=1 does NOT increment viewCount; normal GET /s/:id and /pinshot-api/s/:id DO increment
+    const prevRes = await fetch(`${srv.baseUrl}/s/${shortId}?preview=1`);
+    assert.equal(prevRes.status, 200);
+    const prevHtml = await prevRes.text();
+    assert.ok(!prevHtml.includes('<script>alert("xss")</script>'), 'XSS title must be escaped');
+    assert.ok(prevHtml.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
+    assert.match(prevRes.headers.get('content-security-policy') || '', /script-src 'nonce-/);
+
+    let stats = await srv.requestJson('GET', `/api/v1/shares/${shortId}/stats`);
+    assert.equal(stats.status, 200);
+    assert.equal(stats.json.viewCount, 0);
+
+    const view1 = await fetch(`${srv.baseUrl}/s/${shortId}`);
+    assert.equal(view1.status, 200);
+    const view2 = await fetch(`${srv.baseUrl}/pinshot-api/s/${shortId}`);
+    assert.equal(view2.status, 200);
+
+    stats = await srv.requestJson('GET', `/api/v1/shares/${shortId}/stats`);
+    assert.equal(stats.json.viewCount, 2);
+
+    // 3. Raw media endpoint enforces CSP sandbox + nosniff and serves exact bytes (+ HTTP 206 Range)
+    const rawRes = await fetch(`${srv.baseUrl}/s/${shortId}/raw`);
+    assert.equal(rawRes.status, 200);
+    assert.equal(rawRes.headers.get('content-security-policy'), 'sandbox');
+    assert.equal(rawRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(rawRes.headers.get('content-type'), 'image/png');
+    const fetchedBuf = Buffer.from(await rawRes.arrayBuffer());
+    assert.deepEqual(fetchedBuf, pngBytes);
+
+    const rangeRes = await fetch(`${srv.baseUrl}/pinshot-api/s/${shortId}/raw`, {
+      headers: { Range: 'bytes=0-15' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal((await rangeRes.arrayBuffer()).byteLength, 16);
+
+    // 4. Post spatial pin comments (#1, #2) and verify coordinates & XSS safety
+    const cmt1 = await srv.requestJson('POST', `/api/v1/shares/${shortId}/comments`, {
+      author: '李设计师',
+      text: '此处按钮间距建议调整为 12px',
+      xPct: 34.56,
+      yPct: 78.12,
+    });
+    assert.equal(cmt1.status, 201);
+    assert.equal(cmt1.json.comment.pinNumber, 1);
+    assert.equal(cmt1.json.comment.xPct, 34.56);
+    assert.equal(cmt1.json.comment.yPct, 78.12);
+
+    const cmt2 = await srv.requestJson('POST', `/api/v1/shares/${shortId}/comments`, {
+      author: '测试<b>注入</b>',
+      text: '底部对齐检查 </script><img src=x onerror=alert(1)>',
+      xPct: 62.5,
+      yPct: 91.0,
+    });
+    assert.equal(cmt2.status, 201);
+    assert.equal(cmt2.json.comment.pinNumber, 2);
+    assert.equal(cmt2.json.commentCount, 2);
+
+    // Reject out-of-range coordinates
+    const badCoord = await srv.requestJson('POST', `/api/v1/shares/${shortId}/comments`, {
+      author: 'Bob',
+      text: 'invalid coords',
+      xPct: 140,
+      yPct: -5,
+    });
+    assert.equal(badCoord.status, 400);
+    assert.equal(badCoord.json.errorCode, 'INVALID_PIN_COORDS');
+
+    // Verify rendered HTML safely escapes comment script breakouts
+    const pageWithCmts = await (await fetch(`${srv.baseUrl}/s/${shortId}?preview=1`)).text();
+    assert.ok(!pageWithCmts.includes('</script><img src=x'));
+
+    // 5. Binary upload with OneID Bearer + allowDownload=false in same team folder
+    const aliceToken = signTestOneIdJwt(rsaKey, { sub: 'usr_share_owner', _nowMs: clockMs });
+    const binRes = await fetch(
+      `${srv.baseUrl}/api/v1/shares/upload?folderSlug=design-sprint-12&allowDownload=false&expiresHours=48`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${aliceToken}`,
+          'Content-Type': 'video/mp4',
+          'X-Share-Title': encodeURIComponent('动效录屏走查'),
+        },
+        body: Buffer.from('00000018667479706d703432', 'hex'),
+      }
+    );
+    assert.equal(binRes.status, 201);
+    const binJson = await binRes.json();
+    assert.equal(binJson.ok, true);
+
+    // Download blocked when allowDownload=false, while inline preview succeeds
+    const dlBlocked = await fetch(`${srv.baseUrl}/s/${binJson.shortId}/raw?download=1`);
+    assert.equal(dlBlocked.status, 403);
+    const inlineOk = await fetch(`${srv.baseUrl}/s/${binJson.shortId}/raw`);
+    assert.equal(inlineOk.status, 200);
+
+    // 6. Team Folder JSON API & HTML gallery page
+    const folderApi = await srv.requestJson('GET', '/api/v1/shares/folders/design-sprint-12');
+    assert.equal(folderApi.status, 200);
+    assert.equal(folderApi.json.itemCount, 2);
+    assert.equal(folderApi.json.totalViews, 2);
+
+    const folderHtmlRes = await fetch(`${srv.baseUrl}/f/design-sprint-12`);
+    assert.equal(folderHtmlRes.status, 200);
+    const folderHtml = await folderHtmlRes.text();
+    assert.ok(folderHtml.includes('design-sprint-12'));
+    assert.ok(folderHtml.includes('动效录屏走查'));
+
+    // 7. DELETE authorization: forbidden without token, allowed with X-Manage-Token or OneID owner
+    const delForbidden = await srv.requestJson('DELETE', `/api/v1/shares/${shortId}`);
+    assert.equal(delForbidden.status, 403);
+
+    const delByToken = await srv.requestJson('DELETE', `/api/v1/shares/${shortId}`, undefined, {
+      'X-Manage-Token': manageToken,
+    });
+    assert.equal(delByToken.status, 200);
+    assert.equal(delByToken.json.deleted, true);
+
+    const afterDel = await fetch(`${srv.baseUrl}/s/${shortId}`);
+    assert.equal(afterDel.status, 404);
+
+    // OneID owner can delete their own share without X-Manage-Token
+    const delByOwner = await srv.requestJson('DELETE', `/api/v1/shares/${binJson.shortId}`, undefined, {
+      Authorization: `Bearer ${aliceToken}`,
+    });
+    assert.equal(delByOwner.status, 200);
+    assert.equal(delByOwner.json.deleted, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Official Hosted Cloud Share Hub: PBKDF2 password gate, expiry sweep, path sanitization, MIME whitelist & size/cap guards', async () => {
+  let clockMs = 1_766_500_000_000;
+  const srv = await startTestServer({
+    now: () => clockMs,
+    maxShareUploadBytes: 4096,
+    maxShareTotalBytes: 6144,
+    publicShareBaseUrl: 'https://fwpt.cn/pinshot-api',
+  });
+
+  try {
+    // 1. Reject disallowed MIME types (e.g. text/html or image/svg+xml) and invalid folder traversal slugs
+    const svgReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'svg xss',
+      mimeType: 'image/svg+xml',
+      dataBase64: Buffer.from('<svg onload=alert(1)>').toString('base64'),
+    });
+    assert.equal(svgReject.status, 415);
+    assert.equal(svgReject.json.errorCode, 'UNSUPPORTED_MEDIA_TYPE');
+
+    const slugReject = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'bad folder',
+      mimeType: 'image/png',
+      dataBase64: Buffer.alloc(64, 1).toString('base64'),
+      folderSlug: '../etc/passwd',
+    });
+    assert.equal(slugReject.status, 400);
+    assert.equal(slugReject.json.errorCode, 'INVALID_FOLDER_SLUG');
+
+    // 2. Reject single file exceeding maxShareUploadBytes (4096 B)
+    const tooBig = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'too large',
+      mimeType: 'application/pdf',
+      dataBase64: Buffer.alloc(5000, 7).toString('base64'),
+    });
+    assert.equal(tooBig.status, 413);
+
+    // 3. Password-protected share lifecycle (PBKDF2 disk safety + HMAC unlock cookie/token)
+    const payloadA = Buffer.alloc(3000, 0x41);
+    const prot = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: '内部架构评审图',
+      mimeType: 'image/webp',
+      dataBase64: payloadA.toString('base64'),
+      password: 'PinShot#2026',
+      expiresHours: 2,
+    });
+    assert.equal(prot.status, 201);
+    assert.equal(prot.json.shareUrl, `https://fwpt.cn/pinshot-api/s/${prot.json.shortId}`);
+    const sid = prot.json.shortId;
+
+    // Verify plaintext password & manageToken are NEVER written to metadata JSON on disk
+    const metaOnDisk = fs.readFileSync(path.join(srv.tmpDir, 'shares', `${sid}.json`), 'utf8');
+    assert.equal(metaOnDisk.includes('PinShot#2026'), false);
+    assert.equal(metaOnDisk.includes(prot.json.manageToken), false);
+
+    // Locked share blocks page content (401 password gate), /raw (403), comments (403), and stats (403)
+    const lockedPage = await fetch(`${srv.baseUrl}/s/${sid}`);
+    assert.equal(lockedPage.status, 401);
+    assert.ok((await lockedPage.text()).includes('请输入访问密码'));
+
+    const lockedRaw = await fetch(`${srv.baseUrl}/s/${sid}/raw`);
+    assert.equal(lockedRaw.status, 403);
+
+    const lockedCmt = await srv.requestJson('POST', `/api/v1/shares/${sid}/comments`, {
+      text: 'blocked',
+      xPct: 10,
+      yPct: 10,
+    });
+    assert.equal(lockedCmt.status, 403);
+
+    const lockedStats = await srv.requestJson('GET', `/api/v1/shares/${sid}/stats`);
+    assert.equal(lockedStats.status, 403);
+
+    // ManageToken allows creator to query stats directly inside PinShot client without interactive unlock
+    const creatorStats = await srv.requestJson('GET', `/api/v1/shares/${sid}/stats`, undefined, {
+      'X-Manage-Token': prot.json.manageToken,
+    });
+    assert.equal(creatorStats.status, 200);
+    assert.equal(creatorStats.json.viewCount, 0);
+
+    // Wrong password rejected (401); correct password issues HttpOnly cookie & unlockToken
+    const wrongUnlock = await srv.requestJson('POST', `/api/v1/shares/${sid}/unlock`, {
+      password: 'wrong',
+    });
+    assert.equal(wrongUnlock.status, 401);
+
+    const okUnlock = await srv.requestJson('POST', `/api/v1/shares/${sid}/unlock`, {
+      password: 'PinShot#2026',
+    });
+    assert.equal(okUnlock.status, 200);
+    const cookieHeader = (okUnlock.headers.get('set-cookie') || '').split(';')[0];
+    assert.match(cookieHeader, /^ps_share_/);
+
+    // With unlock cookie, viewer page (200), /raw (200), and spatial pin comment (201) all succeed!
+    // Also verify Nginx stripped-prefix mount (GET /s/:id with publicShareBaseUrl=/pinshot-api) prefixes asset & API URLs with /pinshot-api
+    const unlockedView = await fetch(`${srv.baseUrl}/s/${sid}`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(unlockedView.status, 200);
+    const unlockedHtml = await unlockedView.text();
+    assert.ok(unlockedHtml.includes(`/pinshot-api/s/${sid}/raw`));
+    assert.ok(unlockedHtml.includes(`/pinshot-api/api/v1/shares/${sid}/comments`));
+
+    const unlockedRaw = await fetch(`${srv.baseUrl}/s/${sid}/raw`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(unlockedRaw.status, 200);
+    assert.deepEqual(Buffer.from(await unlockedRaw.arrayBuffer()), payloadA);
+
+    const unlockedCmt = await srv.requestJson(
+      'POST',
+      `/api/v1/shares/${sid}/comments`,
+      { author: '评审员', text: '解锁后打点通过', xPct: 50, yPct: 50 },
+      { Cookie: cookieHeader }
+    );
+    assert.equal(unlockedCmt.status, 201);
+
+    // 4. Total storage cap guard (maxTotalBytes = 6144, current = 3000 -> 3500 B rejected with 507)
+    const capBlocked = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'exceeds total cap',
+      mimeType: 'image/jpeg',
+      dataBase64: Buffer.alloc(3500, 0x42).toString('base64'),
+      expiresHours: 24,
+    });
+    assert.equal(capBlocked.status, 507);
+    assert.equal(capBlocked.json.errorCode, 'SHARE_STORAGE_CAP_REACHED');
+
+    // 5. Advance clock past 2-hour expiry -> expired item is swept from disk, freeing storage cap!
+    clockMs += 3 * 60 * 60 * 1000;
+    const expiredPage = await fetch(`${srv.baseUrl}/s/${sid}`);
+    assert.equal(expiredPage.status, 410);
+    assert.equal(fs.existsSync(path.join(srv.tmpDir, 'shares', `${sid}.bin`)), false);
+
+    const afterSweepOk = await srv.requestJson('POST', '/api/v1/shares/upload', {
+      title: 'fits after expiry sweep',
+      mimeType: 'image/jpeg',
+      dataBase64: Buffer.alloc(3500, 0x42).toString('base64'),
+      expiresHours: 24,
+    });
+    assert.equal(afterSweepOk.status, 201);
+
+    // Path traversal IDs rejected cleanly
+    const travRes = await fetch(`${srv.baseUrl}/s/..%2Flicenses`);
+    assert.equal(travRes.status, 400);
   } finally {
     await srv.close();
   }

@@ -24,6 +24,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.58", features = [
+  "Data_Pdf",
   "Foundation",
   "Foundation_Collections",
   "Globalization",

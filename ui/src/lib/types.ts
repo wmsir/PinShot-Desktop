@@ -5,7 +5,7 @@
 
 export const APP_DISPLAY_NAME = '瞬贴 PinShot';
 export const APP_IDENTIFIER = 'cn.fwpt.pinshot.desktop';
-export const APP_VERSION = '1.14.0';
+export const APP_VERSION = '1.15.0';
 export const DEVELOPER_LEGAL_ENTITY = 'fwpt.cn';
 export const DEVELOPER_ENTITY_ICP = '陕ICP备2026025219号';
 export const SUPPORT_EMAIL = 'admin@fwpt.cn';
@@ -329,6 +329,7 @@ export interface StudioCursorConfig {
   clickRipple: boolean;
   rippleColor: string;
   hideWhenIdle: boolean;
+  motionBlur?: number;
 }
 
 export interface StudioClipSegment {
@@ -349,6 +350,13 @@ export interface StudioZoomSegment {
   focusY: number;
   autoFollow: boolean;
   easingMs: number;
+  endFocusX?: number | null;
+  endFocusY?: number | null;
+  bezierP1X?: number;
+  bezierP1Y?: number;
+  bezierP2X?: number;
+  bezierP2Y?: number;
+  motionBlur?: number;
 }
 
 export type StudioAnnotationKind =
@@ -2890,9 +2898,17 @@ export interface DocOcrLineBox {
   bottom: number;
 }
 
+export interface DocMergedCellRange {
+  startRow: number;
+  startCol: number;
+  rowSpan: number;
+  colSpan: number;
+}
+
 export interface DocRecognizedTable {
   rows: string[][];
   columnCount: number;
+  mergedCells?: DocMergedCellRange[];
 }
 
 export interface DocStructuredField {
@@ -2900,6 +2916,21 @@ export interface DocStructuredField {
   label: string;
   value: string;
   category: string;
+}
+
+export interface RecognizedFormulaItem {
+  id: string;
+  kind: string;
+  rawText: string;
+  latex: string;
+  mathml: string;
+  omml: string;
+  bounds?: { text: string; left: number; top: number; right: number; bottom: number } | null;
+  confidence: number;
+}
+
+export interface FormulaRecognitionResult {
+  formulas: RecognizedFormulaItem[];
 }
 
 export interface DocOcrTableExtractResult {
@@ -2911,6 +2942,8 @@ export interface DocOcrTableExtractResult {
   csv: string;
   pageBoxes: DocOcrLineBox[][];
   charCount: number;
+  formulas?: RecognizedFormulaItem[];
+  twoColumn?: boolean;
 }
 
 export interface PdfSecuritySummary {
@@ -2932,4 +2965,418 @@ export interface DocCloudEntry {
   ext: string;
   category: string;
   downloadUrl: string;
+}
+
+// ---------- v1.15.0 Full Commercial Gap Closure DTOs ----------
+
+export interface DocBookPagePreview {
+  frameId: string;
+  width: number;
+  height: number;
+  label: string;
+}
+
+export interface DocBookScanResponse {
+  pages: DocBookPagePreview[];
+  splitApplied: boolean;
+  erasedFingerPixels: number;
+}
+
+export type PdfStampShape = 'circle' | 'oval' | 'rect';
+export type PdfAnnotationKind =
+  | 'whiteout'
+  | 'highlight'
+  | 'underline'
+  | 'text'
+  | 'stamp'
+  | 'signature';
+
+export interface PdfStampSpec {
+  shape: PdfStampShape;
+  topText: string;
+  centerText: string;
+  bottomText: string;
+  colorHex: string;
+  hasStar: boolean;
+}
+
+export interface PdfPageAnnotation {
+  id: string;
+  kind: PdfAnnotationKind;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  colorHex: string;
+  fontSize: number;
+  opacity: number;
+  strokes: DocPoint[][];
+  stamp: PdfStampSpec | null;
+}
+
+export interface PdfVisualPageEdit {
+  sourcePageIndex: number | null;
+  insertImagePath: string | null;
+  rotationDeg: number;
+  annotations: PdfPageAnnotation[];
+  overlayPngBase64: string | null;
+}
+
+export interface PdfVisualPagePreview {
+  pageIndex: number;
+  frameId: string;
+  width: number;
+  height: number;
+}
+
+export interface DocCloudOAuthResult {
+  sourceId: string;
+  provider: string;
+  authorized: boolean;
+  hasRefreshToken: boolean;
+  expiresAtEpochSec: number;
+  message: string;
+}
+
+export interface DocVaultSyncReport {
+  uploadedCount: number;
+  downloadedCount: number;
+  skippedCount: number;
+  conflictResolvedCount: number;
+  localVaultDir: string;
+  remoteVaultDir: string;
+  details: string[];
+  syncedAtEpochSec: number;
+}
+
+export interface ParsedInvoiceItem {
+  fileName: string;
+  invoiceType: string;
+  invoiceCode: string;
+  invoiceNumber: string;
+  issueDate: string;
+  buyerName: string;
+  buyerTaxId: string;
+  sellerName: string;
+  sellerTaxId: string;
+  itemName: string;
+  amount: number;
+  taxAmount: number;
+  totalAmount: number;
+  amountValid: boolean;
+  isDuplicate: boolean;
+  warnings: string[];
+}
+
+export interface BatchInvoiceReport {
+  items: ParsedInvoiceItem[];
+  sumAmount: number;
+  sumTax: number;
+  sumTotal: number;
+  duplicateCount: number;
+  anomalyCount: number;
+  savedPath: string;
+}
+
+export interface DiffInlineSpan {
+  kind: string;
+  text: string;
+}
+
+export interface ContractDiffRow {
+  index: number;
+  kind: string;
+  leftLineNo: number | null;
+  rightLineNo: number | null;
+  leftText: string;
+  rightText: string;
+  riskTag: string;
+  leftSpans: DiffInlineSpan[];
+  rightSpans: DiffInlineSpan[];
+}
+
+export interface ContractDiffReport {
+  leftTitle: string;
+  rightTitle: string;
+  similarityScore: number;
+  addedCount: number;
+  removedCount: number;
+  modifiedCount: number;
+  highRiskChanges: number;
+  rows: ContractDiffRow[];
+  savedReportPath: string;
+}
+
+export interface CountedObjectMarker {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  confidence: number;
+  manual: boolean;
+}
+
+export interface ObjectCountResult {
+  totalCount: number;
+  preset: string;
+  markers: CountedObjectMarker[];
+  previewFrameId: string;
+  width: number;
+  height: number;
+}
+
+export interface BusinessCardFields {
+  fullName: string;
+  title: string;
+  company: string;
+  department: string;
+  mobile: string;
+  phone: string;
+  email: string;
+  website: string;
+  address: string;
+  note: string;
+}
+
+export interface BusinessCardExtractResult {
+  fields: BusinessCardFields;
+  vcfContent: string;
+  savedPath: string;
+}
+
+export interface RenderedPdfPageResult {
+  pageIndex: number;
+  pageCount: number;
+  width: number;
+  height: number;
+  pngDataUrl: string;
+}
+
+export interface CadLayerInfo {
+  name: string;
+  colorHex: string;
+  visible: boolean;
+  entityCount: number;
+}
+
+export type CadEntity =
+  | { kind: 'line'; layer: string; colorHex: string; x1: number; y1: number; x2: number; y2: number }
+  | { kind: 'polyline'; layer: string; colorHex: string; points: [number, number][]; closed: boolean }
+  | { kind: 'circle'; layer: string; colorHex: string; cx: number; cy: number; r: number }
+  | { kind: 'arc'; layer: string; colorHex: string; cx: number; cy: number; r: number; startDeg: number; endDeg: number };
+
+export interface CadTextItem {
+  layer: string;
+  colorHex: string;
+  text: string;
+  x: number;
+  y: number;
+  height: number;
+  rotationDeg: number;
+}
+
+export interface CadVectorScene {
+  formatVersion: string;
+  layers: CadLayerInfo[];
+  entities: CadEntity[];
+  texts: CadTextItem[];
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  hasVectorEntities: boolean;
+  backdropPngDataUrl: string | null;
+  backdropWidth: number;
+  backdropHeight: number;
+}
+
+export interface RawDevelopParams {
+  temperatureK: number;
+  tint: number;
+  exposureEv: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  clarity: number;
+  vibrance: number;
+  lensK1: number;
+  lensK2: number;
+  vignette: number;
+  showClipping: boolean;
+}
+
+export interface RawDevelopPreviewResponse {
+  frameId: string;
+  pngDataUrl: string;
+  width: number;
+  height: number;
+  histR: number[];
+  histG: number[];
+  histB: number[];
+  histLuma: number[];
+  highlightClippedPct: number;
+  shadowClippedPct: number;
+  bitDepthLabel: string;
+}
+
+export interface PrintSheetComposeOptions {
+  presetId: string;
+  copiesPerPhoto: number;
+  drawCropMarks: boolean;
+  fitMode: 'cover' | 'contain';
+  gapMm: number;
+}
+
+export interface PrintSheetMetadata {
+  presetId: string;
+  presetLabel: string;
+  sheetWidthPx: number;
+  sheetHeightPx: number;
+  dpi: number;
+  cellWidthMm: number;
+  cellHeightMm: number;
+  placedCount: number;
+}
+
+export interface PrintSheetComposeResponse {
+  frameId: string;
+  pngDataUrl: string;
+  metadata: PrintSheetMetadata;
+  savedPdfPath: string | null;
+}
+
+export interface GalleryItemUserMeta {
+  rating: number;
+  colorTag: string;
+}
+
+export interface GalleryWallItem {
+  path: string;
+  fileName: string;
+  formatLabel: string;
+  fileSizeBytes: number;
+  modifiedAtMs: number;
+  thumbToken: string;
+  rating: number;
+  colorTag: string;
+  gpsLat: number | null;
+  gpsLon: number | null;
+  gpsClusterId: string | null;
+}
+
+export interface GalleryGpsCluster {
+  clusterId: string;
+  label: string;
+  centerLat: number;
+  centerLon: number;
+  photoCount: number;
+}
+
+export interface GalleryFolderScanResult {
+  folderPath: string;
+  totalCount: number;
+  items: GalleryWallItem[];
+  gpsClusters: GalleryGpsCluster[];
+}
+
+export interface OfficialCloudShareUploadOptions {
+  title: string;
+  mimeType: string;
+  password?: string;
+  expiresHours?: number;
+  allowDownload?: boolean;
+  folderSlug?: string;
+  width?: number;
+  height?: number;
+  copyToClipboard?: boolean;
+  filePath?: string;
+  pixelFormat?: 'rgba' | 'png' | 'raw_file';
+  beautify?: BeautifyConfig;
+}
+
+export interface OfficialCloudShareResult {
+  shortId: string;
+  shareUrl: string;
+  rawUrl: string;
+  folderUrl?: string | null;
+  folderSlug?: string | null;
+  manageToken: string;
+  expiresAt: number;
+  sizeBytes: number;
+  mimeType: string;
+  copiedToClipboard: boolean;
+}
+
+export interface OfficialCloudShareComment {
+  id: string;
+  pinNumber: number;
+  author: string;
+  text: string;
+  xPct?: number | null;
+  yPct?: number | null;
+  createdAt: number;
+}
+
+export interface OfficialCloudShareStats {
+  shortId: string;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  createdAt: number;
+  expiresAt: number;
+  allowDownload: boolean;
+  passwordProtected: boolean;
+  folderSlug?: string | null;
+  folderUrl?: string | null;
+  shareUrl: string;
+  viewCount: number;
+  lastViewedAt: number;
+  commentCount: number;
+  comments: OfficialCloudShareComment[];
+}
+
+export interface AudioKeepRange {
+  startMs: number;
+  endMs: number;
+}
+
+export interface SilenceAutoCutResult {
+  keepRanges: AudioKeepRange[];
+  segments: StudioClipSegment[];
+  envelopeDb: number[];
+  frameMs: number;
+  originalDurationMs: number;
+  keptDurationMs: number;
+  removedSilenceMs: number;
+  removedCount: number;
+}
+
+export interface LiveMaskedWindowRect {
+  windowId: number;
+  title: string;
+  appName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  physicalX: number;
+  physicalY: number;
+  physicalWidth: number;
+  physicalHeight: number;
+  visible: boolean;
+  maskStyle: string;
+}
+
+export interface ScrollSubViewport {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  stickyTopRows: number;
+  stickyBottomRows: number;
+  hasNestedFrame: boolean;
 }
